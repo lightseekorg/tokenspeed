@@ -305,7 +305,7 @@ A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
 and `changed_paths`), and each `CI-Extra-Changes: <path>` line in the description
 counts as a changed path, such as a kernel family directory whose tests should
-also run. The scan job reads both from the pull request
+also run. The scan or plan job reads both from the pull request
 (`test/ci_system/pr_test_scope.py`), so re-run the workflows after adding the
 label or editing the description.
 
@@ -453,10 +453,13 @@ not enter default CI matrices.
 
 ### Vendor path filtering
 
-Each vendor PR workflow starts with a `scan` job that classifies the changed
-files with `test/ci_system/ci_path_filter.py --runner-group <group>` and skips
-its GPU matrix jobs when nothing requires that runner group. The first
-matching rule decides (`ci_path_filter.py` holds the full lists):
+Each vendor PR workflow starts with a job that classifies the changed files
+with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
+matrix jobs when nothing requires that runner group. `AMD MI350 Tests` and
+`AMD MI450 Tests` call the shared `.github/workflows/ci-pipeline.yml`, whose
+`plan` job runs `test/ci_system/plan.py --runner-group <group>`; the other
+workflows have their own `scan` job. The first matching rule decides
+(`ci_path_filter.py` holds the full lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
