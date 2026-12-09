@@ -24,9 +24,10 @@
 //! Every metric keeps the name, labels and buckets the Python engine gave
 //! it, and reaches the same two outputs:
 //!
-//! * Prometheus: the series go to this process's multiprocess files in
-//!   `PROMETHEUS_MULTIPROC_DIR` (`prom`), which the engine's `/metrics`
-//!   endpoint already aggregates.
+//! * Prometheus: each exporter owns standard real-PID multiprocess files in
+//!   a private directory below `PROMETHEUS_MULTIPROC_DIR/rust` (`prom`). The
+//!   engine's collector merges those files and the Python writers' root files
+//!   once, preserving the standard aggregation semantics.
 //! * Output plugins: each update is a `MetricEvent` for the node's relay
 //!   process (`relay`), which runs the plugins; a gauge left unchanged is
 //!   re-sent at most once a second.
@@ -113,7 +114,7 @@ pub struct MetricsConfig {
     pub relay_endpoint: Option<String>,
 }
 
-/// The process's outputs, shared by every metric.
+/// One producer's outputs, shared by its metrics.
 #[derive(Debug)]
 pub struct Exporter {
     prom: Option<Mutex<PromFiles>>,
@@ -1143,37 +1144,67 @@ impl EngineMetrics {
                 names,
             ),
             prefix_host_gain_tokens: Metric::counter(
-                exporter, "tokenspeed:prefix_host_gain_tokens",
-                "Additional resumable tokens supplied by Host over the same probe's Device-only route.", names,
+                exporter,
+                "tokenspeed:prefix_host_gain_tokens",
+                "Additional resumable tokens supplied by Host over the same probe's Device-only route.",
+                names,
             ),
             prefix_unresumable_kv_tokens: Metric::counter(
-                exporter, "tokenspeed:prefix_unresumable_kv_tokens",
-                "Matched KV tokens beyond the usable recovery point; not historical missed tokens.", names,
+                exporter,
+                "tokenspeed:prefix_unresumable_kv_tokens",
+                "Matched KV tokens beyond the usable recovery point; not historical missed tokens.",
+                names,
             ),
             gds_outcomes: Metric::counter(
-                exporter, "tokenspeed:gds_outcomes", "Committed GDS placement and retention outcomes by kind.",
+                exporter,
+                "tokenspeed:gds_outcomes",
+                "Committed GDS placement and retention outcomes by kind.",
                 &["model_name", "app_key", "dp_rank", "outcome"],
             ),
             gds_watermark: Metric::gauge(
-                exporter, "tokenspeed:gds_watermark", "Device GDS normal-eviction watermark.", names,
+                exporter,
+                "tokenspeed:gds_watermark",
+                "Device GDS normal-eviction watermark.",
+                names,
             ),
-            gds_host_watermark: Metric::gauge(exporter, "tokenspeed:gds_host_watermark", "Host pressure logical GDS watermark.", names),
+            gds_host_watermark: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_host_watermark",
+                "Host pressure logical GDS watermark.",
+                names,
+            ),
             exported_gds: GdsStats::default(),
-            cache_releases: Metric::counter(exporter, "tokenspeed:cache_releases",
+            cache_releases: Metric::counter(
+                exporter,
+                "tokenspeed:cache_releases",
                 "Actual physical pool releases, including request and transfer teardown.",
-                &["model_name", "app_key", "dp_rank", "tier", "group", "unit"]),
+                &["model_name", "app_key", "dp_rank", "tier", "group", "unit"],
+            ),
             exported_cache_releases: Vec::new(),
-            checkpoint_events: Metric::counter(exporter, "tokenspeed:checkpoint_events",
+            checkpoint_events: Metric::counter(
+                exporter,
+                "tokenspeed:checkpoint_events",
                 "In-forward checkpoint production lifecycle events, independent of eviction policy.",
-                &["model_name", "app_key", "dp_rank", "event"]),
-            gds_recovery_units: Metric::gauge(exporter, "tokenspeed:gds_recovery_units",
+                &["model_name", "app_key", "dp_rank", "event"],
+            ),
+            gds_recovery_units: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_recovery_units",
                 "Recovery availability; device_ready is a subset of ready.",
-                &["model_name", "app_key", "dp_rank", "state"]),
-            gds_dependency_metadata: Metric::gauge(exporter, "tokenspeed:gds_dependency_metadata",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
+            gds_dependency_metadata: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_dependency_metadata",
                 "Resident recovery dependency metadata entries.",
-                &["model_name", "app_key", "dp_rank", "kind"]),
-            gds_plan_seconds: Metric::counter(exporter, "tokenspeed:gds_plan_seconds",
-                "CPU wall time spent selecting committed GDS plans; excludes failed attempts.", names),
+                &["model_name", "app_key", "dp_rank", "kind"],
+            ),
+            gds_plan_seconds: Metric::counter(
+                exporter,
+                "tokenspeed:gds_plan_seconds",
+                "CPU wall time spent selecting committed GDS plans; excludes failed attempts.",
+                names,
+            ),
             exported_compiles: 0,
             exported_compile_seconds: 0.0,
         }
@@ -1833,14 +1864,19 @@ impl KvTransferMetrics {
         Self {
             labels: [model_name.to_owned(), app_key.to_owned()],
             handoffs: Metric::counter(
-                exporter, "tokenspeed:kv_handoffs",
+                exporter,
+                "tokenspeed:kv_handoffs",
                 "Registered prefill rooms reaching a replica-agreed terminal state, once per request.",
                 &["model_name", "app_key", "outcome"],
             ),
-            prefill_handoff: handoff_duration("tokenspeed:prefill_kv_handoff_seconds",
-                "Final prompt handoff on prefill to replica-agreed successful transfer retirement."),
-            decode_wait: handoff_duration("tokenspeed:decode_kv_wait_seconds",
-                "Decode landing manifest submission to replica-agreed complete KV arrival."),
+            prefill_handoff: handoff_duration(
+                "tokenspeed:prefill_kv_handoff_seconds",
+                "Final prompt handoff on prefill to replica-agreed successful transfer retirement.",
+            ),
+            decode_wait: handoff_duration(
+                "tokenspeed:decode_kv_wait_seconds",
+                "Decode landing manifest submission to replica-agreed complete KV arrival.",
+            ),
             latency: Metric::histogram(
                 exporter,
                 "tokenspeed:kv_transfer_latency_seconds",

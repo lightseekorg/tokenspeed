@@ -54,6 +54,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
+from tokenspeed.runtime.models.engram_group_store import tcp_store_address
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,
     STATIC_EP_DISPATCH_ALGORITHMS,
@@ -1022,6 +1023,9 @@ class ServerArgs:
     prefill_graph_decoder_capture_token_sizes: list[int] | None = None
     # Request capacities for inline attention; unset keeps the minimum per bucket.
     prefill_graph_capture_batch_sizes: list[int] | None = None
+    # Eager prefills pad to the row tile their model's fast paths take; refused
+    # where none does.
+    enable_eager_prefill_padding: bool = False
     cudagraph_capture_sizes: list[int] | None = None
     enable_nan_detection: bool = False
     enable_nvtx: bool = False
@@ -3840,11 +3844,30 @@ class ServerArgs:
         if (
             type(self.engram_group_size) is not int
             or self.engram_group_size < 2
-            or not self.engram_group_store
+            or (self.device != "npu" and not self.engram_group_store)
         ):
             raise ValueError(
                 "Engram group shards need --engram-group-size >= 2 and --engram-group-store"
             )
+        if self.device == "npu":
+            if (
+                self.engram_group_size != self.mapping.nprocs_per_node
+                or self.mapping.nnodes != 1
+            ):
+                raise ValueError(
+                    "Ascend Engram shards require one engine in one scale-up domain"
+                )
+            if (
+                self.engram_group_store is not None
+                or self.engram_host_table
+                or self.engram_host_table_alloc != "auto"
+            ):
+                raise ValueError(
+                    "Ascend Engram shards use the device process group and NPU HBM"
+                )
+        if self.engram_group_store is not None:
+            # Reject malformed tcp://HOST:PORT before the model starts loading.
+            tcp_store_address(self.engram_group_store)
         if self.engram_group_size < self.mapping.world_size:
             raise ValueError(
                 "Engram group size must include all GPUs of the participating engines"
@@ -3855,9 +3878,13 @@ class ServerArgs:
             raise ValueError(
                 "Engram group shards are immutable and stay mapped while peers serve"
             )
-        if self.load_format not in ("auto", "safetensors", "dummy"):
+        # Apart from dummy weights, each format loads only this rank's Engram
+        # table rows: the safetensors paths use get_slice, and runai_streamer
+        # range-reads those rows from object-store checkpoints.
+        if self.load_format not in ("auto", "safetensors", "runai_streamer", "dummy"):
             raise ValueError(
-                "Engram group shards require safetensors, auto or dummy loading"
+                "Engram group shards require safetensors, auto, runai_streamer "
+                "or dummy loading"
             )
         if (
             self.engram_host_table_layout != "auto"
@@ -5572,13 +5599,16 @@ class ServerArgs:
             "--engram-group-size",
             type=int,
             default=ServerArgs.engram_group_size,
-            help="Total GPUs sharing the V4.1 Engram tables in one NVLink domain. "
-            "All workers need access to the same IMEX channel.",
+            help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "NVLink workers require a shared IMEX channel and --engram-group-store.",
         )
         parser.add_argument(
             "--engram-group-store",
             default=ServerArgs.engram_group_store,
-            help="Fresh shared directory for the Engram group startup rendezvous.",
+            help="Startup rendezvous of the Engram group, fresh for each launch: "
+            "tcp://HOST:PORT of a store served by `python -m "
+            "tokenspeed.runtime.models.engram_group_store --serve HOST:PORT`, or "
+            "a directory on a filesystem every worker sees.",
         )
         parser.add_argument(
             "--engram-host-table-dir",
@@ -6184,6 +6214,13 @@ class ServerArgs:
             "Other recurrent scans capture one variant per compatible count and "
             "default to 4 within the bucket's valid range. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
+        )
+        parser.add_argument(
+            "--enable-eager-prefill-padding",
+            action="store_true",
+            help="Pad an eager prefill to whole row tiles where the model's fast "
+            "paths take only those (Kimi-K3's TP8 Iris MoE tail on gfx950), the "
+            "way a prefill graph replay pads. Refused where no such path runs.",
         )
         parser.add_argument(
             "--enable-nan-detection",

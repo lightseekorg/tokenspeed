@@ -166,6 +166,7 @@ def test_triton_bf16_moe_matches_torch(
         torch.empty((num_tokens, 4), device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     expected = torch.zeros((num_tokens, 128), device="cuda", dtype=torch.float32)
@@ -278,6 +279,7 @@ def test_triton_bf16_moe_token_count():
             torch.empty((tokens, num_experts), device="cuda"),
             topk_weights=topk_weights[:tokens],
             topk_ids=topk_ids[:tokens],
+            routing_staged=False,
         )
 
     def tiles(tokens):
@@ -346,7 +348,14 @@ def test_deferred_bf16_routes_keep_route_order(ep_rank: int) -> None:
     topk_weights = torch.full((5, 2), 0.5, device="cuda")
 
     routes, route_weights, route_map = kernel_moe_apply(
-        plan, x, weights, None, topk_weights, topk_ids, do_finalize=False
+        plan,
+        x,
+        weights,
+        None,
+        topk_weights,
+        topk_ids,
+        do_finalize=False,
+        routing_staged=False,
     )
 
     assert route_weights is None and route_map is None
@@ -372,8 +381,11 @@ def test_deferred_bf16_routes_keep_route_order(ep_rank: int) -> None:
         topk_ids,
         do_finalize=False,
         deferred_out=destination,
+        routing_staged=False,
     )
     assert supplied.data_ptr() == destination.data_ptr()
     assert torch.equal(supplied, routes)
     with pytest.raises(ValueError, match="unfinalized"):
-        kernel_moe_apply(plan, x, weights, None, topk_weights, topk_ids)
+        kernel_moe_apply(
+            plan, x, weights, None, topk_weights, topk_ids, routing_staged=False
+        )

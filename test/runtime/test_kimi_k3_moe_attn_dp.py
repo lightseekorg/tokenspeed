@@ -599,7 +599,16 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
 
         replica_rows_out = torch.empty_like(hidden)
 
-        def gather_rows(value, group, scattered, dp_rank=dp_rank, out=replica_rows_out):
+        def gather_rows(
+            value,
+            group,
+            scattered,
+            dp_rank=dp_rank,
+            out=replica_rows_out,
+            *,
+            safe=True,
+        ):
+            _ = safe
             gathered[dp_rank].append(value.clone())
             return out
 

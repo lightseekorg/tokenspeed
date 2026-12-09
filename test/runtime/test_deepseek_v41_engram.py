@@ -1166,6 +1166,23 @@ def test_engram_host_table_server_arg():
         parser.parse_args(["--model", "x", "--engram-host-table-alloc", "thp"])
 
 
+def test_engram_group_server_args_take_tcp_stores_and_runai_streamer():
+    """Groups accept tcp:// stores and runai_streamer; bad values fail early."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    group = {"model": "x", "engram_group_size": 2}
+    for store in ("/shared/run-42/engram", "tcp://10.0.0.1:29600"):
+        for load_format in ("auto", "safetensors", "runai_streamer", "dummy"):
+            args = ServerArgs(
+                **group, engram_group_store=store, load_format=load_format
+            )
+            assert (args.engram_group_store, args.load_format) == (store, load_format)
+    with pytest.raises(ValueError, match="HOST:PORT"):
+        ServerArgs(**group, engram_group_store="tcp://10.0.0.1")
+    with pytest.raises(ValueError, match="runai_streamer or dummy loading"):
+        ServerArgs(**group, engram_group_store="tcp://10.0.0.1:29600", load_format="pt")
+
+
 def test_resolve_engram_host_alloc_follows_the_cli(monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -2171,3 +2188,96 @@ def test_aligned_row_boundaries():
     # Six-byte rows align every four rows: one empty owner and a partial final block.
     bounds = engram.aligned_row_boundaries(11, 6, size=4, granularity=8)
     assert bounds == (0, 0, 4, 8, 11)
+
+
+@pytest.mark.parametrize("tokens", [0, 3, 8192])
+def test_ascend_mapped_host_engram_rows(tokens):
+    pytest.importorskip("torch_npu")
+    if not engram.current_platform().is_ascend_950:
+        pytest.skip("requires Ascend 950 mapped host memory")
+    table = RowShardedEngramEmbedding(
+        259,
+        64,
+        _mapping(0, 1, 1),
+        torch.device("npu"),
+        EngramHostAlloc("shared", "mmap", "interleave"),
+        1,
+    )
+    row = torch.arange(259)[:, None]
+    weight = ((row + torch.arange(64)) % 13 - 6).to(torch.float8_e4m3fn)
+    scales = (124 + (row + torch.arange(2)) % 5).byte()
+    table.weight_loader(table.weight, weight)
+    table.weight_loader(table.scale, scales)
+    # Four hash columns; repeat IDs on opposite sides of gather program boundaries.
+    ids = ((torch.arange(tokens * 4).view(tokens, 4) * 53) % 263) - 2
+    for sign in (1, -1):
+        table.weight_loader(table.weight, (weight.float() * sign).to(weight.dtype))
+        expected = (
+            (
+                weight.float().unflatten(-1, (-1, 32))
+                * sign
+                * scales.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+            )
+            .flatten(1)
+            .bfloat16()
+        )
+        result = table(ids.npu(), query_shard=None).cpu()
+        wanted = expected[ids.clamp(0, 258)].masked_fill(
+            ((ids < 0) | (ids >= 259)).unsqueeze(-1), 0
+        )
+        torch.testing.assert_close(result, wanted, rtol=0, atol=0)
+
+
+def _ascend_shared_host_table_worker(rank, directory):
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    torch.npu.set_device(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    global_server_args_dict["engram_host_table_dir"] = str(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=(directory / "rendezvous").as_uri(),
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        table = RowShardedEngramEmbedding(
+            259,
+            64,
+            _mapping(rank, 1, 2),
+            torch.device("npu", rank),
+            EngramHostAlloc("shared", "mmap", "interleave"),
+            1,
+        )
+        ids = torch.tensor([[258, 127, rank, -1]])
+        for value in (1, 2):
+            if rank == 0:
+                weight = (
+                    (torch.arange(259) % 7 + value)[:, None]
+                    .expand(-1, 64)
+                    .to(torch.float8_e4m3fn)
+                )
+                table.weight_loader(table.weight, weight)
+                table.weight_loader(
+                    table.scale, torch.full((259, 2), 128, dtype=torch.uint8)
+                )
+            dist.barrier()
+            expected = ((ids % 7 + value) * 2).masked_fill(ids < 0, 0)
+            torch.testing.assert_close(
+                table(ids.npu(), query_shard=None).cpu(),
+                expected[:, :, None].expand(-1, -1, 64).bfloat16(),
+                rtol=0,
+                atol=0,
+            )
+            dist.barrier()
+        del table
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ascend_two_ranks_read_one_host_engram(tmp_path):
+    pytest.importorskip("torch_npu")
+    if not engram.current_platform().is_ascend_950 or torch.npu.device_count() < 2:
+        pytest.skip("requires two Ascend 950 devices")
+    mp.spawn(_ascend_shared_host_table_worker, args=(tmp_path,), nprocs=2)

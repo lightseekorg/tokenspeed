@@ -164,7 +164,9 @@ def _load_input_scales(layer, *, experts, rank, size):
 def _run_layers(layers, inputs, routing, manager):
     manager.prefetch_first()
     for layer in layers:
-        inputs = layer(inputs, routing, inputs.shape[0], inputs.shape[0])
+        inputs = layer(
+            inputs, routing, inputs.shape[0], inputs.shape[0], routing_staged=False
+        )
     return inputs
 
 
@@ -413,7 +415,13 @@ def test_owned_loading_and_full_expert_compute(device, quant, num_layers):
 
         def expected_output(inputs, route):
             for layer in resident:
-                inputs = layer(inputs, route, inputs.shape[0], inputs.shape[0])
+                inputs = layer(
+                    inputs,
+                    route,
+                    inputs.shape[0],
+                    inputs.shape[0],
+                    routing_staged=False,
+                )
             return inputs
 
         # Warm up the real peer-reader path before capturing its eager breaks.

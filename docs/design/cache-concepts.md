@@ -3303,7 +3303,13 @@ parameter; a group of one rank selects every row whole.
   every rank, and each rank expands them to FlatKV slots
   (`kpool_expand_pools`). The selection treats rows independently under the
   batch's `max_num_pools`, so a row selects what the whole batch selects
-  for it.
+  for it. The split saves each rank the other ranks' rows and adds a fixed
+  cost (the all-gather, the re-ordering and extra launches), so its
+  gate weighs the selection's work, the rows times the batch's
+  `max_num_pools` (the window every row's selection spans), rather than
+  either alone: a short chunk over a long prefix splits, as does a long
+  chunk with no prefix (`_PREFILL_SPLIT_MIN_ROW_POOLS`). The plan's host
+  lengths decide it, equal on every rank.
 * **Decode splits each row's pages.** A decode round has too few rows
   (requests times the verify width) to share, over long histories. Rank `r`
   scores every row's index pages `r, r + P, ...` and keeps their best
@@ -3313,6 +3319,10 @@ parameter; a group of one rank selects every row whole.
   rank expands (`kpool_decode_expand_pools`). A rank scores a pool as the
   whole-row scorer does, so the merge selects the whole row's pools. The row count is static per captured graph, so whether a round
   splits, and its collective, are fixed per graph and equal on every rank.
+  The split adds a fixed cost (the candidate selection, all-gather and
+  merge) that only the saved page reads of long enough histories repay; a
+  graph cannot see the histories, so the row gate is a compromise over the
+  history lengths served (`_DECODE_SPLIT_MIN_ROWS`).
 * **Exactness.** Either split selects the set of pools the replicated
   selection does, except pools whose FP32 scores tie a row's
   `topk_pools`-th within rounding. The gfx950 scorers round a row's scores
@@ -3568,7 +3578,9 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
   *Storage vs. visibility*). Backends index their learned geometry by the
   bound id with no fallback (`CacheGroupGeometry.granularity_of` raises on
   unknown ids). Block drafters with attention layers use either target-owned full history
-  or a draft-owned sliding group checked by `check_block_drafter_storage`;
+  or a draft-owned sliding group checked by `check_block_drafter_storage`.
+  The ordinary and Kimi-K3 recipes give a block draft whose every layer
+  slides its own window group through `CacheRecipe.draft_window_tokens`.
   V4.1's same-checkpoint DSpark uses the target SWA group's extra fields. ✓
 * Capacity has three shapes and no more, and one place to read the scheduler's
   concurrency (see *The cache pipeline* above). ✓

@@ -37,3 +37,23 @@ copy fills the rest of the run. Sorting stays on the device, so the launch
 grids do not depend on the ids. Each program of the sorted path reads several
 rows at once to keep more host reads in flight. Smaller lookups keep one
 unsorted row per program, where sorting would cost more than it saves.
+
+## Ascend peer Engram tables
+
+On Ascend 950, `--engram-group-size` selects HBM row sharding with
+DeepEP-Ascend across one engine in a single scale-up domain. Each worker
+loads only its local E4M3 and UE8M0 checkpoint rows. Once all workers publish
+the immutable tables, TokenSpeed releases their CPU staging storage. Each
+Engram layer fetches its global hash IDs from the owning NPUs. The native
+FP8 projection consumes the retrieved E4M3 codes and packed UE8M0 scales.
+Invalid IDs yield zero codes and unit scales. BF16 consumers expand the
+same retrieved rows. Each chunk owns its result before the next fetch
+reuses the receive buffer, whose capacity is bounded at startup.
+
+For host offload on Ascend 950, the writer fills a shared packed table and
+each worker registers its mapping with CANN before the first gather.
+`host_uint8_row_gather` reads the registered address directly. Small batches
+read one host row per ID. At 32,768 IDs the Ascend implementation switches
+to sorting on the NPU and reads each distinct valid row once. A second
+kernel fills duplicates from device memory in their original positions.
+Negative and out-of-range IDs return zero rows.

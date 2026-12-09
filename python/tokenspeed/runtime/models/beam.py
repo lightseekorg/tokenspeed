@@ -1086,6 +1086,7 @@ class BeamVendorMoE(BeamMoE):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
 
 

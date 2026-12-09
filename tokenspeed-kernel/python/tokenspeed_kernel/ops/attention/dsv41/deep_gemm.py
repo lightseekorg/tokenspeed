@@ -83,6 +83,26 @@ from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 
 platform = current_platform()
 
+if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        ascend_deep_gemm_dsv41_index_topk,
+    )
+
+    register_kernel(
+        "attention",
+        "dsv41_index_topk",
+        name="ascend_deep_gemm_dsv41_index_topk",
+        solution="deep_gemm",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_shards": frozenset({1}),
+            "index_heads": frozenset(range(4, 65, 4)),
+        },
+    )(ascend_deep_gemm_dsv41_index_topk)
+
 if platform.is_blackwell and has_optional_package("deep_gemm"):
     prepare_cuda_toolkit_env()
     import deep_gemm
@@ -444,20 +464,26 @@ def _pack_index_keys(cache, page_table, history_rows):
     history_rows gives the consecutive query rows sharing one history. Returns
     (keys, scales) for all histories back to back, the flattened history page
     list they came from, and each row's int32 start.
-    Host ints only drive slicing and fills, so no host-device copy or sync.
+    Host ints only drive slicing and fills, so no host-device copy or sync:
+    the same launches replay correctly from a CUDA graph, and no freed pinned
+    staging buffer leaves a CUDA event for the pinned allocator's background
+    thread to query while a breakable graph captures its next segment.
     """
     page_size = 64
     span = page_table.shape[1] * page_size
-    starts = torch.empty(
-        page_table.shape[0], dtype=torch.int32, device=page_table.device
-    )
-    rows = []
+    device = page_table.device
+    if len(history_rows) == 1:
+        pages = page_table[0]
+        starts = torch.zeros(page_table.shape[0], dtype=torch.int32, device=device)
+        return gather_index_pages(cache, pages, page_size), pages, starts
+    starts = torch.empty(page_table.shape[0], dtype=torch.int32, device=device)
+    first_rows = []
     first = 0
     for run, count in enumerate(history_rows):
-        rows.append(page_table[first : first + 1])
+        first_rows.append(page_table[first : first + 1])
         starts[first : first + count].fill_(run * span)
         first += count
-    pages = rows[0][0] if len(rows) == 1 else torch.cat(rows).reshape(-1)
+    pages = torch.cat(first_rows).reshape(-1)
     return gather_index_pages(cache, pages, page_size), pages, starts
 
 

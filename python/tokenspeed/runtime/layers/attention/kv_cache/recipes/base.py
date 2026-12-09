@@ -31,6 +31,9 @@ from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.layers.attention.configs.base import (
     SoftmaxAttnConfig,
 )
+from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import (
     configured_token_limit,
 )
@@ -339,6 +342,32 @@ class CacheRecipe(ABC):
         if self.draft_attn_config is None:
             return 0
         return self.draft_model_config.num_attention_layers
+
+    @cached_property
+    def draft_window_tokens(self) -> int | None:
+        """The window a block draft whose every layer slides retains, or None
+        when the draft joins the full-attention group.
+
+        Such a draft owns a sliding-window group: its layers read nothing
+        older than the window, so the group keeps that window rather than the
+        whole history. KVP leaves it unsharded: PD cannot transfer a GQA
+        draft's K/V head rows out of a page-sharded group, and MLA DCP decode
+        reads no sliding window, so an MLA draft whose layers all slide is
+        configured without KVP (``MLAConfig.generate``), as every GQA draft is.
+        """
+        config = self.draft_attn_config
+        softmax = config.component(SoftmaxAttnConfig) if self.num_draft_layers else None
+        if (
+            not isinstance(softmax, (MHAConfig, MLAConfig))
+            or isinstance(softmax, DSAConfig)
+            or not config.draft_block_decode
+        ):
+            return None
+        from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
+
+        return get_dflash_window_tokens(
+            self.draft_model_config.hf_config, self.num_draft_layers
+        )
 
     @property
     def layer_kv_head_counts(self) -> tuple[int, ...] | None:

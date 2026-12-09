@@ -521,11 +521,19 @@ def test_plan_radix_path_matches_reference_after_deterministic_threshold() -> No
     assert _row_sets(actual) == _row_sets(expected)
 
 
+@pytest.mark.parametrize(
+    ("pools", "window_width", "selection_columns"),
+    ((513, 1024, 3 * 1024), (2049, 2560, 2560 + _TOPK)),
+    ids=("sort", "radix"),
+)
 def test_plan_workspace_cap_tiles_rows_while_running_real_scorer(
     monkeypatch: pytest.MonkeyPatch,
+    pools: int,
+    window_width: int,
+    selection_columns: int,
 ) -> None:
     tokens = 3
-    causal_len = 513 * _POOL
+    causal_len = pools * _POOL
     (
         q,
         cache,
@@ -540,6 +548,7 @@ def test_plan_workspace_cap_tiles_rows_while_running_real_scorer(
     ) = _setup_rows((causal_len,), seed=75)
     q = q.expand(tokens, -1, -1).contiguous()
     weights = weights.expand(tokens, -1).contiguous()
+    weights[1:].mul_(torch.tensor((-1.0, 0.5), device=_DEVICE)[:, None])
     req_ids = torch.zeros(tokens, dtype=torch.int32, device=_DEVICE)
     causal = torch.full((tokens,), causal_len, dtype=torch.int32, device=_DEVICE)
     workspace_slots, row_starts, row_ends, max_num_pools = _build_physical_plan(
@@ -549,40 +558,41 @@ def test_plan_workspace_cap_tiles_rows_while_running_real_scorer(
     plan_scorer = getattr(gluon_kpool_select, _score_plan_logits_name)
 
     def tracked_plan_scorer(q_tile, *args, **kwargs):
-        calls.append(int(q_tile.shape[0]))
+        calls.append((int(q_tile.shape[0]), kwargs["window_cols"]))
         return plan_scorer(q_tile, *args, **kwargs)
 
-    monkeypatch.setattr(
-        gluon_kpool_select,
-        _score_plan_logits_name,
-        tracked_plan_scorer,
-    )
-    window_width = 1024
-    one_row_bytes = 3 * window_width * torch.float32.itemsize + 4
-    selected = gluon_kpool_select._select_pools_chunked_gluon(
-        q,
-        cache,
-        weights,
-        causal,
-        req_ids,
-        index_table,
-        pool_workspace_slots=workspace_slots,
-        row_starts=row_starts,
-        row_ends=row_ends,
-        pool_size=_POOL,
-        page_size=_PAGE,
-        topk_pools=_TOPK,
-        softmax_scale=_SCALE,
-        max_num_pools=max_num_pools,
-        chunk_pools=8192,
-        max_logits_bytes=one_row_bytes,
-        score_logits=getattr(gluon_kpool_select, _score_logits_name),
-        score_plan_logits=tracked_plan_scorer,
-        logical_topk=getattr(gluon_kpool_select, _logical_topk_name),
-    )
+    def select(max_logits_bytes: int | None) -> torch.Tensor:
+        return gluon_kpool_select._select_pools_gluon(
+            q,
+            cache,
+            weights,
+            causal,
+            req_ids,
+            index_table,
+            pool_workspace_slots=workspace_slots,
+            row_starts=row_starts,
+            row_ends=row_ends,
+            pool_size=_POOL,
+            page_size=_PAGE,
+            topk_pools=_TOPK,
+            softmax_scale=_SCALE,
+            max_num_pools=max_num_pools,
+            max_logits_bytes=max_logits_bytes,
+            score_logits=getattr(gluon_kpool_select, _score_logits_name),
+            score_plan_logits=tracked_plan_scorer,
+            logical_topk=getattr(gluon_kpool_select, _logical_topk_name),
+        )
 
-    assert calls == [1, 1, 1]
-    assert selected.shape == (tokens, _TOPK)
+    whole = select(None)
+    assert calls == [(tokens, window_width)]
+    calls.clear()
+    one_row_bytes = selection_columns * torch.float32.itemsize + 8
+    tiled = select(one_row_bytes)
+
+    assert calls == [(1, window_width)] * tokens
+    assert [sorted(row) for row in tiled.tolist()] == [
+        sorted(row) for row in whole.tolist()
+    ]
 
 
 @pytest.mark.parametrize("nonfinite", (float("nan"), float("inf")))
