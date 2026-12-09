@@ -3271,6 +3271,26 @@ _MHC_ATTN_MAX_ROWS = 16
 _MHC_FFN_MAX_ROWS = 336
 
 
+def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:
+    """Let ``fork``'s coefficient branch read ``residual`` on its aux stream.
+
+    Eager forwards need no ``record_stream``: the caller holds ``residual``
+    until the fork's scope has closed, and the scope's exit makes the main
+    stream wait for the branch. The residual was allocated on the main stream,
+    and the caching allocator hands a freed block only to later allocations
+    of that stream, whose kernels are queued after the join and so after the
+    branch's read. A recorded aux stream instead keeps each freed residual
+    reserved until the aux stream reaches the free's event; with the host a
+    whole prefill step ahead, every layer's residual waits at once (40 x 1.25
+    GiB at 32k tokens) and the step takes new segments around them.
+
+    Under a graph capture the record is kept, so captured graphs, their pools
+    and the CUDA-graph memory reserve probed from them are unchanged.
+    """
+    if enabled and torch.cuda.is_current_stream_capturing():
+        residual.record_stream(fork.aux_stream)
+
+
 def _v41_hc_post_pre(
     residual,
     pre_mix,
@@ -3681,8 +3701,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # they gather on the HC stream while the FFN runs. Both forks join
         # inside this layer's graph segment: the FFN holds no graph break.
         prefetch = engram_prefetch is not None and can_overlap
-        if ffn_overlap:
-            residual.record_stream(self.hc_stream_fork.aux_stream)
+        _share_hc_residual(residual, self.hc_stream_fork, ffn_overlap)
         if prefetch:
             engram_prefetch.hash_ids.record_stream(self.engram_prefetch_fork.aux_stream)
         engram_rows = None
@@ -3828,8 +3847,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         captured = residual.mean(dim=1) if capture_input else None
         overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
-        if overlap:
-            residual.record_stream(self.hc_stream_fork.aux_stream)
+        _share_hc_residual(residual, self.hc_stream_fork, overlap)
         with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
             # Submit independent coefficients before the sublayer, also in eager.
             with fork.branch():
