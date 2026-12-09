@@ -159,6 +159,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
 )
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
+from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.multimodal.inputs import (
@@ -330,8 +331,16 @@ class HostProcess:
     """A running host, with the ``multiprocessing.Process`` surface the
     headless launcher supervises its ranks through."""
 
-    def __init__(self, popen: subprocess.Popen, sentinel: int) -> None:
+    def __init__(
+        self,
+        popen: subprocess.Popen,
+        sentinel: int,
+        *,
+        prometheus_dir: str | None = None,
+    ) -> None:
         self._popen = popen
+        self._prometheus_dir = prometheus_dir
+        self._metrics_cleaned = False
         #: Readable once the process exits, which is what
         #: ``multiprocessing.connection.wait`` needs of a sentinel: the read
         #: end of a pipe whose only write end the process holds.
@@ -345,9 +354,25 @@ class HostProcess:
     @property
     def exitcode(self) -> int | None:
         # Negative for a signal, as ``multiprocessing`` reports it.
-        return self._popen.poll()
+        code = self._popen.poll()
+        if code is not None:
+            self._cleanup_metrics()
+        return code
+
+    def _cleanup_metrics(self) -> None:
+        if self._metrics_cleaned or self._prometheus_dir is None:
+            return
+        try:
+            mark_process_dead(self.pid, path=self._prometheus_dir)
+        except OSError as error:
+            # Metric cleanup must not interrupt cleanup of the other ranks.
+            # Leave the latch unset so the next join/poll can retry.
+            logger.warning(f"Failed to clean exited host {self.pid} metrics: {error}")
+        else:
+            self._metrics_cleaned = True
 
     def is_alive(self) -> bool:
+        # Called by the launcher's signal handler: no metric I/O here.
         return self._popen.poll() is None
 
     def join(self, timeout: float | None = None) -> None:
@@ -355,6 +380,8 @@ class HostProcess:
             self._popen.wait(timeout)
         except subprocess.TimeoutExpired:
             pass
+        else:
+            self._cleanup_metrics()
 
     def terminate(self) -> None:
         if self.is_alive():
@@ -464,11 +491,26 @@ def start_rust_host(
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
         parent.send((server_args, port_args, metrics_relay_endpoint))
-        return HostProcess(popen, sentinel), parent
+        return (
+            HostProcess(
+                popen,
+                sentinel,
+                prometheus_dir=host_env.get("PROMETHEUS_MULTIPROC_DIR"),
+            ),
+            parent,
+        )
     except BaseException:
         if popen is not None:
             popen.kill()
             popen.wait()
+            # This spawn failed before a HostProcess could own its cleanup.
+            try:
+                if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
+                    mark_process_dead(popen.pid, path=directory)
+            except OSError as error:
+                logger.warning(
+                    f"Failed to clean exited host {popen.pid} metrics: {error}"
+                )
         parent.close()
         os.close(sentinel)
         raise

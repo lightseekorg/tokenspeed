@@ -29,7 +29,7 @@ For a fork or another allowed repository, enable hardware jobs after you complet
    | `TOKENSPEED_NPU_CI_REPOSITORY` | Set the full `owner/repository` value for forks. The official `lightseekorg/tokenspeed` repository is already on the allowlist. |
    | `TOKENSPEED_NPU_ARM_CI_ENABLED` | In other allowed repositories, set to `true` only after deployment requirements are met. Leave unset to disable hardware jobs. Upstream does not require this variable. |
 
-3. Open an **Ascend NPU Tests** run and confirm that the `select` job completes. A matching change must produce `should_run=true` before GitHub schedules the hardware job.
+3. Open an **Ascend NPU Tests** run and confirm that the `pipeline / plan` job completes. A matching change must plan the operator task before GitHub schedules the hardware job.
 
 In other allowed repositories, leaving `TOKENSPEED_NPU_ARM_CI_ENABLED` unset skips the hardware job without entering a runner queue. A positive selection result does not mean the operators have run. Verify execution through the phase reports and uploaded evidence.
 
@@ -49,7 +49,7 @@ The workflow has the following triggers and execution boundaries:
 
 ### Change selection behavior
 
-The GitHub-hosted `select` job checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/npu/changes.py`. Selection uses the same GitHub API change-list checks as the independent NPU workflow:
+The GitHub-hosted `plan` job of the shared `.github/workflows/ci-pipeline.yml` checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/plan.py --selector npu-manifest`, which selects with `test/ci_system/npu/changes.py`. Selection uses the same GitHub API change-list checks as the independent NPU workflow:
 
 - **PRs:** Read every page of `/pulls/<number>/files` with 100 files per page. The current PR head and base must match the event before and after reading. The file count must remain stable and match the complete response. More than 3,000 files, duplicates, malformed paths, or partial responses fail selection.
 - **Pushes:** Read `/compare/<before>...<after>`. Both SHAs must be nonzero. Responses with 300 or more files fail because the compare API can truncate the list. Creating a branch with an all-zero `before` fails selection instead of guessing missing changes.
@@ -58,11 +58,11 @@ The GitHub-hosted `select` job checks out the event commit, runs the CPU-only AP
 
 The selector uses the event's PR identity and the complete API file list without depending on the parents of GitHub's temporary test-merge commit. GitHub can supply an older test-merge SHA while refreshing that reference. The hardware job still checks out and verifies the event's exact `GITHUB_SHA`; selection does not substitute the PR head SHA. The selection step receives only the read-permission `GITHUB_TOKEN` through `GH_TOKEN`; no token is passed to operator test processes.
 
-Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the NPU caller and shared task workflow. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
+Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the NPU caller and the NPU task workflow. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
 
-Any matching path selects every registered operator. Unrelated changes emit `should_run=false` and `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
+Any matching path selects every registered operator. Unrelated changes plan no task, and the plan log shows `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
 
-The caller passes the selected `test/ci/ut/npu-operators.yaml` task to `.github/workflows/run-ci-task-matrix.yml` with the dedicated NPU runner label. This shared workflow invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
+The caller passes the selected `test/ci/ut/npu-operators.yaml` task to `.github/workflows/ci-run-npu.yml` with the dedicated NPU runner label. This workflow invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
 
 NPU CI implementation and operator tests live under `test/ci_system/npu/` and `test/ci/npu/`; new operators do not require changes to GPU task lists. The dedicated `npu` matrix group selects the `tokenspeed-npu-arm64-` runner family. AMD MI350, AMD MI450, and NVIDIA groups exclude that runner. GPU path selection also ignores NPU-only task YAML changes.
 
@@ -85,7 +85,7 @@ The `tests/` directory contains the registered operator scripts. Each `<operator
 
 ### CI phase order
 
-Before invoking the pipeline, the shared workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
+Before invoking the pipeline, the NPU task workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
 
 The task runs exactly two sequential commands:
 
@@ -96,7 +96,7 @@ Accuracy tests for all operators finish before performance tests begin. The exec
 
 Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment, and the scheduler owns the exclusive NPU allocation.
 
-The shared workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
+The NPU task workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
 
 ### Test coverage and performance measurements
 
@@ -132,7 +132,7 @@ Test subprocesses run in private process groups. Completion, nonzero exit, timeo
 
 ### Cleanup behavior
 
-The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the shared workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
+The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the NPU task workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
 
 ## Runner deployment contract and evidence locations
 
@@ -150,7 +150,7 @@ The scheduler retains the NPU allocation for the lifetime of the ephemeral runne
 
 ### Evidence locations
 
-The shared workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
+The NPU task workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
 
 | Location | Contents |
 | --- | --- |

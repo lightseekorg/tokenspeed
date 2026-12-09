@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+import os
 import warnings
 
 import torch
@@ -42,6 +43,7 @@ from tokenspeed_kernel.signature import (
 )
 
 platform = current_platform()
+_FUSED_NVFP4_ROUTING = os.environ.get("TOKENSPEED_FUSED_NVFP4_ROUTING") == "1"
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1999,6 +2001,7 @@ if platform.is_nvidia:
         MAX_ROUTES as MXFP8_ROUTING_MAX_ROUTES,
     )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        allocate_routing_slot,
         trtllm_fp4_block_scale_moe_routing_tile_n,
     )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
@@ -2660,24 +2663,8 @@ if platform.is_nvidia:
         )
         if tile is None:
             return None
-        # TRT-LLM's getMaxNumCtasInBatchDim: a tile per reachable expert, then whole tiles.
-        reached = min(num_experts, routes)
-        max_ctas = reached + (routes - reached) // tile
-
-        def ints(size: int) -> torch.Tensor:
-            return torch.empty(size, dtype=torch.int32, device=topk_ids.device)
-
-        return TrtllmMoERoutingMetadataSlot(
-            tile_n=tile,
-            total_num_padded_tokens=ints(1),
-            expanded_idx_to_permuted_idx=ints(routes),
-            permuted_idx_to_token_idx=ints(max_ctas * tile + 1),
-            expert_weights=topk_weights,
-            expert_count_histogram=ints(max(2 * num_experts, 512)),
-            num_tokens_per_expert=ints(num_experts),
-            cta_idx_xy_to_batch_idx=ints(max_ctas),
-            cta_idx_xy_to_mn_limit=ints(max_ctas),
-            num_non_exiting_ctas=ints(1),
+        return allocate_routing_slot(
+            topk_ids, topk_weights, num_experts=num_experts, tile_n=tile
         )
 
     def _autotune_mxfp4_situ_moe(
@@ -3964,6 +3951,46 @@ if platform.is_nvidia:
                 f"NVFP4 MoE at hidden size {hidden} (padded for the fused kernels) "
                 "takes bf16 input and returns a finalized output of its own"
             )
+        if (
+            _FUSED_NVFP4_ROUTING
+            and not routed
+            and not do_finalize
+            and enable_pdl
+            and activation_type is None  # default SwiGLU
+            and not prequantized
+            and x_quantized is None
+            and output is None
+            and routing_prepared is None
+            and topk_ids is None
+            and topk_weights is None
+            and not AutoTuner.get().is_tuning_mode
+        ):
+            from tokenspeed_kernel.ops.moe._flashinfer.fused_nvfp4 import (
+                supports_fused_routing,
+                try_fused_routing,
+            )
+
+            if supports_fused_routing(x, w, router_logits):
+                with torch.cuda.device(x.device):
+                    kwargs = _nvfp4_runner_kwargs(
+                        w, _spec, ActivationType.Swiglu.value, enable_pdl
+                    )
+                    kwargs.update(
+                        n_group=w._n_group,
+                        topk_group=w._topk_group,
+                        routed_scaling_factor=1.0,
+                        routing_method_type=w._routing_method_type,
+                    )
+                    result = try_fused_routing(
+                        x,
+                        w,
+                        router_logits,
+                        kwargs,
+                        tune_max_num_tokens=get_autotune_max_num_tokens(),
+                    )
+                if result is not None:
+                    return result
+
         if prequantized:
             hs_fp4, hs_scale = x
         elif x_quantized is None:
@@ -4071,6 +4098,7 @@ if platform.is_nvidia:
                 topk_group=getattr(w, "_topk_group", 0),
                 routed_scaling_factor=getattr(w, "_routed_scaling_factor", 1.0),
                 routing_method_type=getattr(w, "_routing_method_type", 0),
+                norm_topk_prob=getattr(w, "_normalize_topk_weights", True),
                 **common_kwargs,
             )
         if do_finalize:
@@ -4119,6 +4147,7 @@ if platform.is_nvidia:
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -4177,6 +4206,7 @@ if platform.is_nvidia:
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
         },
         # One below in-kernel routing: this wins only for plans with routing_mode="precomputed_topk".
         priority=Priority.PERFORMANT + 3,

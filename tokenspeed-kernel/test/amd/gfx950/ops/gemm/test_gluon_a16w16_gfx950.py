@@ -54,6 +54,7 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd._triton import triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import (  # noqa: E402
     skinny as skinny_module,
 )
@@ -64,7 +65,15 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
     supports_gluon_mm_a16w16_prefill_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+    DECODE_M_BUCKETS,
+    DECODE_MIN_M,
+    SPLITK_COUNTER_STRIDE,
+    _choose_decode_bucket,
     _choose_mfma_lds_mediumm_config,
+    _decode_configs,
+    _decode_tile_rows,
+    _decode_weight_nt,
+    _derived_decode_config,
     _get_partial_scratch,
     _launch_decode_config,
     _supports_mfma_lds_smallm,
@@ -364,6 +373,30 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     assert not supports_gluon_mm_a16w16_prefill_gfx950(7168, 2304, 1536)
 
 
+def test_prefill_routes_qwen4_in_proj_and_qkv_with_busy_cus() -> None:
+    # GDN in_proj spans 49 workgroups across N: 6144 tokens launch 1176
+    # workgroups over five rounds (92% busy); 3072 tokens launch 588 over
+    # three, 76.6% busy, just under the bound.
+    n, k = 12352, 2048
+    assert supports_gluon_mm_a16w16_prefill_gfx950(6144, n, k)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, n, k)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, n, k)
+    # QKV spans 36: 1536 tokens launch 216 workgroups in one round (84%).
+    assert supports_gluon_mm_a16w16_prefill_gfx950(1536, 9216, k)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(2048, 9216, k)
+    # The PLE key/value projection keeps hipBLASLt.
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(8192, 10240, k)
+    # mm takes the kernel there, with one BF16 rounding of the FP32 product.
+    torch.manual_seed(0)
+    a = torch.randn((6144, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    expected = launch_gluon_mm_a16w16_prefill_gfx950(a, b, torch.bfloat16)
+    torch.testing.assert_close(
+        expected, torch_mm(a, b, None, None, torch.bfloat16), atol=_ATOL, rtol=_RTOL
+    )
+    assert torch.equal(mm(a, b), expected)
+
+
 # Kimi K3 TP8 decode shapes covering split-K (router with FP32 output, shared
 # expert gate/up), N not a multiple of BLOCK_N (qkvfab), M not a multiple of
 # BLOCK_M, and the single-pass path.
@@ -502,6 +535,23 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(193, 13312, 2560)
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 13312, 2560)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 13312, 2560)
+    # Qwen4 out_proj / o_proj: the measured 17-64 rows only. The MTP fc keeps
+    # hipBLASLt.
+    assert [
+        rows
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+        if supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 4096)
+    ] == [17, 32, 33, 64]
+    assert not any(
+        supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 2048)
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+    )
+    # Its large projections keep hipBLASLt at every row count.
+    for n in (12352, 9216, 10240, 248320):
+        assert not any(
+            supports_gluon_mm_a16w16_decode_gfx950(rows, n, 2048)
+            for rows in (2, 16, 17, 64, 128, 256)
+        )
 
 
 # The K3.1 TP8 speculative-verify buckets at ragged and full row counts, twice
@@ -541,6 +591,13 @@ _QWEN38_TP1_BUCKETS = [
     ((13312, 2560), (193, 196, 256)),
 ]
 
+# Qwen4-35B-A3B TP1 buckets, whose configs follow from the shape
+# (_DERIVED_DECODE_BUCKETS): MoE router at verify rows (four a request) and
+# draft rows, at both edges of each bucket.
+_QWEN4_TP1_BUCKETS = [
+    ((256, 2048), (17, 40, 64, 65, 129, 200, 256)),
+]
+
 
 @pytest.mark.parametrize(
     "n,k,rows",
@@ -549,6 +606,7 @@ _QWEN38_TP1_BUCKETS = [
         for (n, k), rows in _K31_VERIFY_BUCKETS
         + _K31_DSPARK_BUCKETS
         + _QWEN38_TP1_BUCKETS
+        + _QWEN4_TP1_BUCKETS
     ],
 )
 def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
@@ -583,13 +641,18 @@ def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
     rows_per_tile = config[0] + config[8]
     counters = zeroed_state(
-        -(-m // rows_per_tile) * -(-n // config[1]), dtype=torch.int32, device="cuda"
+        -(-m // rows_per_tile) * -(-n // config[1]) * SPLITK_COUNTER_STRIDE,
+        dtype=torch.int32,
+        device="cuda",
     )
     for _ in range(2):
         a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
         # Rows past M guard against stores of a partial last row tile.
         out = torch.full((m + 64, n), float("nan"), device="cuda", dtype=torch.bfloat16)
-        _launch_decode_config(a, b, out[:m], counters, config, warm=False)
+        # Both weight cache hints: one row tile reads the weight once.
+        _launch_decode_config(
+            a, b, out[:m], counters, config, m <= rows_per_tile, warm=False
+        )
         torch.testing.assert_close(
             out[:m], _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
         )
@@ -598,9 +661,9 @@ def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
 
 
 # Kimi K3 shared gate/up, the Muse TP8 pre-expert projection, whose 64-row
-# bucket splits K, and the indexer wq_b, which has only a 32-row and a 64-row
-# tile.
-@pytest.mark.parametrize("n,k", [(1536, 7168), (512, 8192), (4096, 1536)])
+# bucket splits K, the indexer wq_b, which has only a 32-row and a 64-row
+# tile, and the Qwen4 MoE router, whose configs are derived from its shape.
+@pytest.mark.parametrize("n,k", [(1536, 7168), (512, 8192), (4096, 1536), (256, 2048)])
 def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
     torch.manual_seed(0)
     a = torch.randn((64, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -628,6 +691,96 @@ def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
         run,
         (2, 6, 7, 12, 14, 16, 20, 27, 32, 40, 48, 61, 64),
     )
+
+
+# Kimi K3 shared gate/up (32-row tiles up to 128 rows, then row tails), the
+# Qwen3.8 MTP fc (a 32-row tile for 64 rows), the Kimi K3 KDA projection (a
+# tile per bucket), the Qwen4 router (derived, 64-row tiles to 256 rows) and
+# the Kimi K3 shared down (two 64-row tiles measured faster non-temporal).
+@pytest.mark.parametrize(
+    "n,k,cached",
+    [
+        (1536, 7168, {64, 128, 288}),
+        (2560, 2560, {64}),
+        (6288, 7168, set()),
+        (256, 2048, {128, 256}),
+        (7168, 768, {256}),
+    ],
+)
+def test_decode_gemm_weight_hint_follows_row_tiles_and_measurements(
+    n: int, k: int, cached: set[int]
+) -> None:
+    configs = _decode_configs(n, k)
+    row_tiles: dict[int, set[int]] = {}
+    for m in range(DECODE_MIN_M, DECODE_M_BUCKETS[-1] + 1):
+        bucket = _choose_decode_bucket(m, n, k)
+        if bucket is not None:
+            tiles = triton.cdiv(m, _decode_tile_rows(configs[bucket]))
+            row_tiles.setdefault(bucket, set()).add(tiles)
+    assert set(row_tiles) == set(configs)
+    hints = {bucket: _decode_weight_nt(n, k, bucket) for bucket in configs}
+    # A bucket whose launches all read the weight once copies it non-temporally;
+    # one that re-reads it for a second row tile does only where that measured
+    # faster.
+    assert all(hints[bucket] for bucket, tiles in row_tiles.items() if tiles == {1})
+    assert {bucket for bucket, hint in hints.items() if not hint} == cached
+
+
+# Shapes and CU counts beyond the measured ones: ragged N, a K that is not a
+# power of two, a long K that splits deep, and GPUs with fewer CUs. The
+# derived config must launch and keep one BF16 rounding of the FP32 sum.
+@pytest.mark.parametrize(
+    "n,k,bucket,cus",
+    [
+        (1000, 2560, 32, 256),
+        (2048, 4096, 128, 256),
+        (640, 2048, 64, 80),
+        (3000, 1536, 128, 304),
+        (256, 16384, 256, 256),
+        (512, 7168, 32, 104),
+    ],
+)
+def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
+    n: int, k: int, bucket: int, cus: int
+) -> None:
+    torch.manual_seed(0)
+    config = _derived_decode_config(bucket, n, k, cus)
+    block_m, block_n, _, _, _, _, split_k, _ = config
+    # At most one program per CU, unless the tiles alone exceed the CUs.
+    tiles = triton.cdiv(bucket, block_m) * triton.cdiv(n, block_n)
+    assert split_k == 1 or tiles * split_k <= cus
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    counters = zeroed_state(
+        tiles * SPLITK_COUNTER_STRIDE, dtype=torch.int32, device=b.device
+    )
+    for m in (bucket // 2 + 1, bucket):
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+        out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        _launch_decode_config(
+            a, b, out, counters, config, bucket <= block_m, warm=False
+        )
+        torch.testing.assert_close(
+            out, _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+        )
+        assert not bool(counters.any())
+
+
+def test_qwen4_decode_row_count_does_not_recompile() -> None:
+    # The router's four derived buckets (17-32, 33-64, 65-128, 129-256 rows).
+    torch.manual_seed(0)
+    n, k = 256, 2048
+    a = torch.randn((256, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+
+    def run(rows):
+        out = _decode(a[:rows], b, torch.bfloat16)
+        torch.testing.assert_close(out, torch.mm(a[:rows], b.T), atol=1e-4, rtol=_RTOL)
+
+    for rows in (17, 32, 33, 64, 65, 128, 129, 256):
+        run(rows)
+    with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
+        for rows in (20, 27, 40, 61, 72, 100, 160, 200, 255):
+            run(rows)
 
 
 @pytest.mark.parametrize("m", [2, 7, 16, 24, 32])

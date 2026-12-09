@@ -366,6 +366,7 @@ struct FakeDevice {
     released: Arc<Mutex<Vec<(String, i32)>>>,
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    forward_gate: Arc<Gate>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
     /// Cache ops run and not acknowledged yet, in the order they ran, each
@@ -1133,6 +1134,7 @@ impl DataPlane for FakeDevice {
     }
 
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        self.forward_gate.pass();
         *self.commits.lock().unwrap() += 1;
         Ok(pending)
     }
@@ -1784,6 +1786,7 @@ struct Rank {
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    forward_gate: Arc<Gate>,
     /// What the rank's cache acknowledgments wait on.
     ack_gate: Arc<Gate>,
     /// The rank's cache acknowledgments: poll, kind, op id.
@@ -1940,6 +1943,7 @@ impl Drop for Engine {
         // A store query still waiting would hold its executor's close.
         for rank in &self.ranks {
             rank.storage_gate.open();
+            rank.forward_gate.open();
         }
         for rank in &mut self.ranks {
             if let Some(thread) = rank.thread.take() {
@@ -1997,6 +2001,8 @@ struct Pd {
 struct Setup {
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
+    /// Keep test producers alive through post-run gauge assertions.
+    metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Resident slots; decode can hold more requests than it forwards.
     resident_requests: Option<usize>,
     /// The fake device exposes the collective NCCL sleep region.
@@ -2464,6 +2470,11 @@ fn run_rank<F: Frontend>(
                     relay_endpoint: None,
                 })
                 .unwrap();
+                setup
+                    .metrics_exporters
+                    .lock()
+                    .unwrap()
+                    .push(exporter.clone());
                 EngineMetrics::new(
                     &exporter,
                     &EngineLabels {
@@ -2527,6 +2538,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
+        forward_gate: Gate::opened(),
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -2615,6 +2627,7 @@ async fn start_ranks_with(
                 scheduler: Arc::default(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
+                forward_gate: device.forward_gate.clone(),
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
                 idle_forwards: device.idle_forwards.clone(),
@@ -2758,6 +2771,7 @@ impl Frontend for ScriptedFrontend {
 /// What a scripted run reads back from one rank.
 struct ScriptedRank {
     outcome: Result<(), String>,
+    _metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Its engine's control replies, on the engine's first rank.
     replies: Vec<ControlOutput>,
     finished: Vec<(String, String)>,
@@ -2965,6 +2979,7 @@ fn run_scripted_live(
                 let plans = plans.lock().unwrap();
                 ScriptedRank {
                     outcome,
+                    _metrics_exporters: setup.metrics_exporters.clone(),
                     replies: replies.lock().unwrap().clone(),
                     finished: finished.lock().unwrap().clone(),
                     outputs: outputs.lock().unwrap().clone(),
@@ -3543,6 +3558,87 @@ async fn idle_load_reports_preserve_resident_cache_capacity() {
     assert_eq!(load.num_waiting_uncached_tokens, Some(0));
     assert!(load.kv_used_pages > 0, "reclaimable prefixes stay resident");
     assert_eq!(load.kv_total_pages, 512);
+}
+
+async fn assert_pending_work_reported_before_forward_completion(
+    engine: Engine,
+    expected_pending_tokens: i64,
+) {
+    *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+    let stream = engine
+        .client
+        .generate(request("cached-work", 33, budget(1)))
+        .await
+        .unwrap();
+    let mut observed = Vec::new();
+    let reported = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshots = engine.client.fresh_loads(Duration::from_secs(3));
+            let values: Vec<_> = snapshots
+                .iter()
+                .map(|(_, load)| {
+                    (
+                        load.num_running,
+                        load.num_waiting,
+                        load.num_waiting_uncached_tokens,
+                    )
+                })
+                .collect();
+            if observed.last() != Some(&values) {
+                observed.push(values);
+            }
+            if let Some((_, load)) = snapshots
+                .iter()
+                .find(|(_, load)| load.num_waiting_uncached_tokens == Some(expected_pending_tokens))
+            {
+                break *load;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    engine.ranks[0].forward_gate.open();
+    assert_eq!(tokens(&collect(stream).await), [1000]);
+    assert!(
+        reported.is_ok(),
+        "cached work was hidden until forward completion: {observed:?}"
+    );
+    let load = reported.unwrap();
+    assert_eq!(
+        (load.num_running, load.num_waiting),
+        (0, 1),
+        "running and waiting requests must be disjoint"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_cached_work_reaches_frontend_before_forward_completion() {
+    let engine = start_engine(0).await;
+    run(&engine.client, request("warm", 32, budget(1))).await;
+    assert_pending_work_reported_before_forward_completion(engine, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::SharedL2,
+        Setup {
+            pool: Some(Arc::new(Mutex::new(FakePool {
+                held: HashMap::from([("cached-work".to_owned(), 2)]),
+                ..FakePool::default()
+            }))),
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_pending_work_reported_before_forward_completion(engine, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncached_work_reaches_frontend_before_forward_completion() {
+    assert_pending_work_reported_before_forward_completion(start_engine(0).await, 33).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10528,13 +10624,25 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
 }
 
 /// Read the real Prometheus files without involving a server or GPU.
-fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+fn exported_metric_values(
+    directory: &Path,
+    kind: &str,
+    suffix: Option<&str>,
+) -> HashMap<String, f64> {
     Python::attach(|py| {
         let globals = PyDict::new(py);
         globals
             .set_item("directory", directory.to_str().unwrap())
             .unwrap();
-        py.run(c"import glob, json\nfrom prometheus_client.mmap_dict import MmapedDict\nvalues = {json.loads(key)[1]: value for path in glob.glob(directory + '/gauge_*.db') for key, value, *_ in MmapedDict.read_all_values_from_file(path)}", Some(&globals), None).unwrap();
+        globals
+            .set_item(
+                "helper_path",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/prometheus.py"),
+            )
+            .unwrap();
+        globals.set_item("kind", kind).unwrap();
+        globals.set_item("suffix", suffix).unwrap();
+        py.run(c"import importlib.util\nspec = importlib.util.spec_from_file_location('ts_test_metrics', helper_path)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nvalues = {sample['name']: sample['value'] for sample in module.collect_samples(directory) if sample['kind'] == kind and (suffix is None or sample['name'].endswith(suffix))}", Some(&globals), None).unwrap();
         globals
             .get_item("values")
             .unwrap()
@@ -10544,21 +10652,12 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
     })
 }
 
-/// Histogram sample counts after the metrics adapter's real multiprocess export.
+fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+    exported_metric_values(directory, "gauge", None)
+}
+
 fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        globals
-            .set_item("directory", directory.to_str().unwrap())
-            .unwrap();
-        py.run(c"from prometheus_client import CollectorRegistry, multiprocess\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry, path=directory)\nvalues = {sample.name: sample.value for metric in registry.collect() for sample in metric.samples if sample.name.endswith('_count')}", Some(&globals), None).unwrap();
-        globals
-            .get_item("values")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap()
-    })
+    exported_metric_values(directory, "histogram", Some("_count"))
 }
 
 #[test]
