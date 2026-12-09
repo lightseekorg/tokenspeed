@@ -2037,12 +2037,17 @@ class GlmDsaSparseAttentionMixin:
                 index_slots, index_mask = resolve_write_slots(
                     out_cache_loc, placement, shared_topk
                 )
+                # Folding the MLA prologue into the index-K write saves one
+                # launch on a single stream, but when decode_topk_fork carries
+                # an aux stream it would serialize query absorption ahead of
+                # the forked top-k instead of overlapping them.
                 if (
                     projected_q is not None
                     and decode_query is None
                     and decode_ctx is not None
                     and decode_start == 0
                     and decode_end == num_attn_tokens
+                    and self.decode_topk_fork.aux_stream is None
                 ):
                     folded_prologue = self._index_launch_prologue(
                         projected_q, latent_cache, decode_ctx, decode_locs
