@@ -7,7 +7,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-import plan as ci_plan
+import plan
 import pytest
 import yaml
 from pipeline import build_matrix, merge_env, shell_run
@@ -130,7 +130,7 @@ def test_amd_workflow_builds_architecture_matrices(
     stages = pipeline["with"]["stages"].split()
     assert stages == ["import-check", "unit-test", "model-test"]
     monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
-    values = ci_plan.plan(
+    values = plan.plan(
         group,
         stages,
         "pull_request",
