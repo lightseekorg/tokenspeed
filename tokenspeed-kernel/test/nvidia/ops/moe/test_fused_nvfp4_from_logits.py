@@ -49,6 +49,7 @@ class _PackedExperts(torch.nn.Module):
 
         self._spec = _ExpertPartition()
         self._routing_method_type = RoutingMethodType.RenormalizeNaive
+        self._normalize_topk_weights = True
         self._routing_logits_dtype = torch.bfloat16
         self._correction_bias = None
         self._n_group = 0

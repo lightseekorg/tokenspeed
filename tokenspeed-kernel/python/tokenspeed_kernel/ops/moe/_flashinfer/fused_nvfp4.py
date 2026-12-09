@@ -69,6 +69,7 @@ def supports_fused_routing(
         and w.intermediate_size_per_partition == 640
         and w.gemm2_weights_fp4_shuffled.shape[1] == x.shape[1]
         and w._routing_method_type == RoutingMethodType.RenormalizeNaive
+        and w._normalize_topk_weights
         and w._correction_bias is None
         and not w._n_group
         and not w._topk_group
