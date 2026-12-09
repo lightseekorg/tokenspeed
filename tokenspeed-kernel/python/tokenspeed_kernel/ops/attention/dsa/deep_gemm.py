@@ -473,6 +473,29 @@ def _mxfp4_index_pages(index_k_cache: torch.Tensor, page_size: int) -> torch.Ten
     return index_k_cache.view(-1, page_size * _MXFP4_ROW_BYTES)
 
 
+def _mxfp4_scoring_weights(
+    weights: torch.Tensor,
+    softmax_scale: float,
+    logits_dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reuse pre-folded contiguous head weights in ``logits_dtype`` when
+    ``softmax_scale == 1.0``; otherwise apply ``softmax_scale`` via
+    ``combine_topk_weights``."""
+    if (
+        softmax_scale == 1.0
+        and weights.dtype == logits_dtype
+        and weights.is_contiguous()
+    ):
+        return weights
+    return combine_topk_weights(
+        weights,
+        None,
+        softmax_scale,
+        out=torch.empty(weights.shape, dtype=logits_dtype, device=device),
+    )
+
+
 def _fused_scoring_topk(
     q_values: torch.Tensor,
     keys: tuple[torch.Tensor, torch.Tensor],
@@ -877,12 +900,7 @@ if _HAS_DEEP_GEMM:
                 q.contiguous().view(torch.int8).unsqueeze(1),
                 q_scales.contiguous().unsqueeze(1),
             ),
-            combine_topk_weights(
-                weights,
-                None,
-                softmax_scale,
-                out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
-            ),
+            _mxfp4_scoring_weights(weights, softmax_scale, logits_dtype, q.device),
             _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
             seq_lens,
             block_table,
@@ -1070,12 +1088,7 @@ if _HAS_DEEP_GEMM:
         )
         return _deep_gemm_dsa_prefill_topk_impl(
             (q.contiguous().view(torch.int8), q_scales.contiguous()),
-            combine_topk_weights(
-                weights,
-                None,
-                softmax_scale,
-                out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
-            ),
+            _mxfp4_scoring_weights(weights, softmax_scale, logits_dtype, q.device),
             (codes.view(torch.int8), scales),
             row_starts,
             row_ends,
@@ -1431,12 +1444,7 @@ if _HAS_DEEP_GEMM:
                 q.contiguous().view(torch.int8).unsqueeze(1),
                 q_scales.contiguous().unsqueeze(1),
             ),
-            combine_topk_weights(
-                weights,
-                None,
-                softmax_scale,
-                out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
-            ),
+            _mxfp4_scoring_weights(weights, softmax_scale, logits_dtype, q.device),
             _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
             local_page_table,
             query_requests,
