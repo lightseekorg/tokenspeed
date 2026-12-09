@@ -563,9 +563,9 @@ def test_pipeline_outputs_match_plan(monkeypatch, name):
     stages = caller["with"]["stages"].split()
     routing = None
     if "ut_1gpu_backend" in caller["with"]:
-        routing = ci_plan.UnitTestRouting("gb200", "gb200", "b200v2", 1, 0, False)
+        routing = plan.UnitTestRouting("gb200", "gb200", "b200v2", 1, 0, False)
     monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
-    values = ci_plan.plan(
+    values = plan.plan(
         caller["with"]["runner_group"],
         stages,
         "workflow_dispatch",

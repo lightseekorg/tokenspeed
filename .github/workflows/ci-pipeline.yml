@@ -148,7 +148,8 @@ jobs:
     needs: plan
     if: |
       needs.plan.outputs.gb200_unit_test_has_tasks == 'true' &&
-      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY)
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.gb200_unit_test_matrix || '{"include":[]}') }}
