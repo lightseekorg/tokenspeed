@@ -900,6 +900,65 @@ def test_gluon_qsa_block_topk_select_with_group_maxima_edge_rows(cols, batch) ->
     )
 
 
+def _dense_top_group_rows(cols, generator):
+    """Score rows whose top groups hold more scores above the selection's
+    bound than its candidate list does (4032): every score below 1 is in a
+    group the selection must not need."""
+    base = torch.rand(cols, generator=generator)
+    groups = cols // _GROUP
+    rows = []
+    # 600 groups of 16 distinct high scores: the threshold falls inside them.
+    distinct = base.clone()
+    picked = torch.randperm(groups, generator=generator)[:600]
+    distinct.view(-1, _GROUP)[picked] = 2.0 + torch.rand(
+        (600, _GROUP), generator=generator
+    )
+    rows.append(distinct)
+    # Equal scores across the top groups: the smaller ids win the ties.
+    tied = base.clone()
+    tied.view(-1, _GROUP)[picked] = 9.0
+    rows.append(tied)
+    # Two score levels in each top group, the threshold among the lower ties.
+    levels = base.clone()
+    levels.view(-1, _GROUP)[picked] = 3.0
+    levels.view(-1, _GROUP)[picked[:300], ::3] = 5.0
+    rows.append(levels)
+    # Fewer finite candidates than topk groups' worth: NaN and -inf members.
+    holes = distinct.clone()
+    holes.view(-1, _GROUP)[picked, 1::2] = float("nan")
+    holes.view(-1, _GROUP)[picked, 2::4] = float("-inf")
+    rows.append(holes)
+    return torch.stack(rows)
+
+
+# Rows whose candidates overflow the list are selected from the scores of the
+# kept groups alone: the scores of every group whose maximum is below the
+# bound may hold anything (here +inf, which a pass over the whole row would
+# select). Batches from 1024 rows run fewer warps per row.
+@pytest.mark.parametrize("cols", [32784, 100000, 262144])
+@pytest.mark.parametrize("batch", [6, 1030])
+def test_gluon_qsa_block_topk_select_overflowing_candidates_read_kept_groups(
+    cols, batch
+) -> None:
+    generator = torch.Generator(device="cpu").manual_seed(cols + batch)
+    if batch > 1024:
+        cols = min(cols, 40000)
+    cases = _dense_top_group_rows(cols, generator)
+    logits = cases.repeat(batch // cases.shape[0] + 1, 1)[:batch].cuda()
+    lengths = torch.full((batch,), cols, dtype=torch.int32, device="cuda")
+    lengths[batch // 2 :] -= torch.arange(batch - batch // 2, device="cuda").int() % 15
+    group_max = _group_maxima(logits, lengths, 512)
+    expected = _reference_topk(logits, 512, lengths)
+    groups = cols // _GROUP
+    unread = group_max[:, :groups] < 1.0
+    assert int(unread.sum(1).min()) > groups - 700
+    logits[:, : groups * _GROUP].view(batch, groups, _GROUP)[unread] = float("inf")
+    selected = launch_gluon_qsa_block_topk_select_gfx950(
+        logits, 512, lengths=lengths, group_max=group_max
+    )
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
+
 def test_gluon_qsa_block_topk_select_rejects_misshapen_group_maxima() -> None:
     logits = torch.zeros((2, 40000), device="cuda")
     lengths = torch.full((2,), 40000, dtype=torch.int32, device="cuda")

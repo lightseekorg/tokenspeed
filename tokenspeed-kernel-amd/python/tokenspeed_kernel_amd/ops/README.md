@@ -3450,9 +3450,16 @@ increasing order rather than by score.
      bound are compacted into the list, in column order.
   Steps 3 and 4 follow unchanged, so the ids, their order and the ties are
   those of the selection without the maxima: any list holding every score
-  at or above the `topk`-th largest gives the same result. A list overflow
-  (more than 4032 groups or candidates, more than 1984 tightened groups) or
-  a `topk`-th maximum in the last bucket takes the recovery over the whole
+  at or above the `topk`-th largest gives the same result. More than 4032
+  candidates (neighbouring blocks of a passage that score alike) do not fit
+  the list: the tightened groups still hold every score at or above the
+  bound, so the same radix passes and column-order write run over their
+  scores, read from the row once a pass (about 32 KB), instead of over the
+  list. Qwen4-35B-A3B decode at 128k tokens meets this in one to two of
+  ten layers a step at 32-64 requests; such a launch takes 33-40 us where
+  the whole-row recovery took 75 us (a launch without such rows 19-21 us).
+  More than 4032 listed groups, more than 1984 tightened groups or a
+  `topk`-th maximum in the last bucket take the recovery over the whole
   row. Per row, 2 x 32 KB of maxima and about 32 KB of scores at 512k tokens
   instead of 2 x 512 KB. On Qwen4-35B-A3B decode scores the tightened bound leaves
   861-1815 candidates at 128k-1M tokens (the bucket edge alone up to 3400,

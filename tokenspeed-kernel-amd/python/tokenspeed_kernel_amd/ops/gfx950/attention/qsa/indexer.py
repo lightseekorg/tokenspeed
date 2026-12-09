@@ -907,8 +907,12 @@ def _list_group_candidates(
     #     bucket tightens the bound: at least TOPK groups, so TOPK scores,
     #     are at or above it;
     #  d. the scores of those groups at or above it are the candidates.
-    # Returns the candidate count, or LIST_CAP + 1 when a list overflows or
-    # the maxima give no bound (the caller then selects from the full row).
+    # Returns the candidate count, the kept-group count and the key bound.
+    # The count is LIST_CAP + 1 when a list overflows or the maxima give no
+    # bound, and past LIST_CAP when the candidates overflow theirs. Only then
+    # is the kept-group count not -1: those groups' ids are in the group
+    # histogram's storage and hold every score at or above the bound, for
+    # _select_kept_groups.
     THREADS: gl.constexpr = 64 * num_warps
     DIGIT_SHIFT: gl.constexpr = 20
     # Group maxima per lane and load.
@@ -953,6 +957,8 @@ def _list_group_candidates(
     digit, above, _, live_groups = _pick_digit(group_hist, TOPK, BINS, num_warps)
     bound = _key_score(((digit.to(gl.uint32) + 1) << DIGIT_SHIFT) - 1)
     listed = gl.to_tensor(LIST_CAP + 1)
+    kept_groups = gl.to_tensor(-1)
+    kept_bound = gl.to_tensor(0).to(gl.uint32)
     if (live_groups > TOPK) & (digit < BINS - 1):
         # b. List the groups at or above the bound, in column order.
         groups = gl.to_tensor(0)
@@ -1055,7 +1061,87 @@ def _list_group_candidates(
                         gl.reshape(s_cols, [THREADS * SCORE_GROUP]), entry_slot, 0
                     )
                     listed += count
-    return listed
+                if listed > LIST_CAP:
+                    kept_groups = top_groups
+                    kept_bound = key_bound
+    return listed, kept_groups, kept_bound
+
+
+@gluon.jit
+def _select_kept_groups(
+    out_row,
+    row_desc,
+    n_cols,
+    kept_ids,
+    kept_groups,
+    key_bound,
+    hist_smem,
+    TOPK: gl.constexpr,
+    SCORE_GROUP: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    # Recovery when the candidates of _list_group_candidates overflow the LDS
+    # list, as with many near-equal scores in the kept groups: the selection
+    # of _radix_digits and _write_selected over the scores of the kept groups
+    # (``kept_ids``, in column order) with keys up to ``key_bound``, read
+    # from the row once per pass. Every score at or above the TOPK-th largest
+    # is one of them, so the selection is that of the whole row. Returns the
+    # selected count.
+    THREADS: gl.constexpr = 64 * num_warps
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, SCORE_GROUP], [64, 1], [num_warps, 1], [1, 0]
+    )
+    lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, layout))
+    member = gl.arange(0, SCORE_GROUP, layout=gl.SliceLayout(0, layout))
+    prefix = gl.to_tensor(0).to(gl.uint32)
+    shift = gl.to_tensor(32).to(gl.uint32)
+    remaining = gl.to_tensor(TOPK)
+    bucket = gl.to_tensor(TOPK + 1)
+    selected = gl.to_tensor(0)
+    for p in gl.static_range(4):
+        if bucket > remaining:
+            hist = hist_smem.slice(256 * (4 + p), 256)
+            for first in range(0, kept_groups, THREADS):
+                entry = first + lane
+                group = kept_ids.gather(gl.minimum(entry, kept_ids.shape[0] - 1), 0)
+                # Lanes past the last group read past the row.
+                base = gl.where(entry < kept_groups, group * SCORE_GROUP, n_cols)
+                cols = base[:, None] + member[None, :]
+                scores = cdna4.buffer.load(row_desc, cols)
+                keys = _select_key(scores)
+                live = (cols < n_cols) & (scores >= _FP32_LOWEST) & (keys <= key_bound)
+                if p > 0:
+                    live = live & ((keys >> shift) == prefix)
+                _count_digits(hist, keys, live, 24 - 8 * p)
+            gl.barrier()
+            digit, before, bucket, total = _pick_digit(hist, remaining, 256, num_warps)
+            if p == 0:
+                selected = gl.minimum(total, TOPK)
+                remaining = selected
+            prefix = (prefix << 8) | digit.to(gl.uint32)
+            remaining -= before
+            shift = gl.to_tensor(24 - 8 * p).to(gl.uint32)
+    written_above = gl.to_tensor(0)
+    equal_seen = gl.to_tensor(0)
+    for first in range(0, kept_groups, THREADS):
+        entry = first + lane
+        group = kept_ids.gather(gl.minimum(entry, kept_ids.shape[0] - 1), 0)
+        base = gl.where(entry < kept_groups, group * SCORE_GROUP, n_cols)
+        cols = base[:, None] + member[None, :]
+        scores = cdna4.buffer.load(row_desc, cols)
+        keys = _select_key(scores)
+        written_above, equal_seen = _write_selected(
+            out_row,
+            cols,
+            keys >> shift,
+            (cols < n_cols) & (scores >= _FP32_LOWEST) & (keys <= key_bound),
+            prefix,
+            remaining,
+            written_above,
+            equal_seen,
+            num_warps,
+        )
+    return selected
 
 
 @gluon.jit
@@ -1178,7 +1264,9 @@ def gluon_qsa_block_topk_select_gfx950(
     #  4. The ids above the threshold and the first ones equal to it are
     #     written in increasing column order: ties keep the smallest block
     #     ids, like the portable bitonic selection.
-    # Candidates overflowing the list take _select_full_rows instead.
+    # Candidates overflowing the list take _select_full_rows instead, or
+    # _select_kept_groups when they are the scores of the kept groups of
+    # _list_group_candidates.
     # CHUNKED rows longer than chunk_min_cols take steps 1 and 2 from the
     # histogram and compaction passes over chunks (the same list). With
     # SCORE_GROUP > 0, rows longer than group_min_cols take them from the
@@ -1246,11 +1334,14 @@ def gluon_qsa_block_topk_select_gfx950(
                 gl.BlockedLayout([HIST_SIZE // THREADS], [64], [num_warps], [0]),
             )
         )
+        # Kept groups of an overflowing candidate list (_list_group_candidates).
+        kept_groups = gl.to_tensor(-1)
+        kept_bound = gl.to_tensor(0).to(gl.uint32)
         if SCORE_GROUP > 0:
             if n_cols > group_min_cols:
                 # The launcher checks 16-byte aligned rows of group maxima.
                 gmax_ptr = gl.multiple_of(group_max + row.to(gl.int64) * stride_g_n, 16)
-                listed = _list_group_candidates(
+                listed, kept_groups, kept_bound = _list_group_candidates(
                     row_desc,
                     cdna4.buffer.make_buffer_descriptor(
                         gmax_ptr, gl.cdiv(n_cols, SCORE_GROUP) * 4
@@ -1372,6 +1463,19 @@ def gluon_qsa_block_topk_select_gfx950(
                 num_warps,
             )
             selected = gl.minimum(listed, TOPK)
+        elif kept_groups >= 0:
+            selected = _select_kept_groups(
+                out_row,
+                row_desc,
+                n_cols,
+                group_hist,
+                kept_groups,
+                kept_bound,
+                hist_smem.slice(GROUP_REGION, 8 * 256),
+                TOPK,
+                max(SCORE_GROUP, 1),
+                num_warps,
+            )
         else:
             selected = _select_full_rows(
                 out_row,
