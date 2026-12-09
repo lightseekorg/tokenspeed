@@ -155,12 +155,15 @@ def stage_steps(
     GROUPS: gl.constexpr,
     CACHE: gl.constexpr,
 ):
-    """Copy 16 rows' ``GROUPS`` E4M3 groups into LDS, past the caches, in
+    """Copy 16 rows' E4M3 groups into LDS past the caches.
+
+    Copy 16 rows' ``GROUPS`` E4M3 groups into LDS, past the caches, in
     one round trip, as K steps of 128 bytes (4 groups): row ``m``'s codes
     from byte ``code_off[m]`` of ``codes``, its exponents ``SCALE_STRIDE``
     bytes apart from byte ``scale_off[m]`` of ``scales`` (rows not ``live``
     and groups past ``GROUPS`` read as zero codes, exponent 127). Returns
-    the ``[16, SP, 128]`` codes and ``[16, SP, 4]`` exponents."""
+    the ``[16, SP, 128]`` codes and ``[16, SP, 4]`` exponents.
+    """
     SP: gl.constexpr = _step_rows(GROUPS)
     NW: gl.constexpr = gl.num_warps()
     codes = codes.to(gl.pointer_type(gl.uint8), bitcast=True)
@@ -211,9 +214,12 @@ def _stage_groups(
     GROUPS: gl.constexpr,
     CACHE: gl.constexpr,
 ):
-    """:func:`stage_steps` of one buffer: row ``m``'s codes from byte
+    """Copy 16 rows' E4M3 groups of one buffer into LDS.
+
+    :func:`stage_steps` of one buffer: row ``m``'s codes from byte
     ``row_byte[m] + col_byte``, its exponents from ``scale_byte[m]``
-    (``CACHE`` the loads' policy)."""
+    (``CACHE`` the loads' policy).
+    """
     return stage_steps(
         ptr, row_byte + col_byte, ptr, scale_byte, live, SCALE_STRIDE, GROUPS, CACHE
     )
@@ -227,8 +233,11 @@ def _step_rows(groups):
 
 @gluon.constexpr_function
 def _split(num_warps, n):
-    """K-split warp groups of an ``n``-column task: every wave owns 16
-    columns of one split (no weight load is replicated)."""
+    """Return the K-split warp groups of an ``n``-column task.
+
+    K-split warp groups of an ``n``-column task: every wave owns 16
+    columns of one split (no weight load is replicated).
+    """
     return int(num_warps) * 16 // int(n)
 
 
@@ -271,10 +280,13 @@ def _issue_groups(w, w_col, ws, ws_col, N: gl.constexpr, GROUPS: gl.constexpr):
 
 @gluon.jit
 def _group_chain(a_smem, s_smem, wts, acc):
-    """``acc`` plus the K steps of ``wts`` (:func:`_issue_groups`) times the
+    """Add K steps of scaled E4M3 MFMAs to ``acc``.
+
+    ``acc`` plus the K steps of ``wts`` (:func:`_issue_groups`) times the
     rows in LDS (:func:`stage_steps`): one scaled E4M3 MFMA a step (the
     group exponents applied by the MFMA), summed on its warp group's chain;
-    the chains add in order at the end through LDS."""
+    the chains add in order at the end through LDS.
+    """
     codes, scales = wts
     S: gl.constexpr = codes[0].shape[0]
     N: gl.constexpr = codes[0].shape[2]
@@ -302,8 +314,11 @@ def _group_chain(a_smem, s_smem, wts, acc):
 
 @gluon.jit
 def _sum_splits(chains, layout: gl.constexpr):
-    """``chains [S, 16, N]`` summed over the splits in order (S 2 or 4), as
-    ``[16, N]`` in ``layout``."""
+    """Sum K-split chains in order.
+
+    ``chains [S, 16, N]`` summed over the splits in order (S 2 or 4), as
+    ``[16, N]`` in ``layout``.
+    """
     S: gl.constexpr = chains.shape[0]
     N: gl.constexpr = chains.shape[2]
     NW: gl.constexpr = gl.num_warps()
@@ -448,9 +463,12 @@ def shd_stage(
     RANK: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """Task ``task`` of shd: output columns ``64 task ..`` of every row, this
+    """Run task ``task`` of shd: 64 output columns.
+
+    Task ``task`` of shd: output columns ``64 task ..`` of every row, this
     rank's partial to every rank's ``spart`` (the fold adds it to the
-    rank's routed partial, off the routed experts' path)."""
+    rank's routed partial, off the routed experts' path).
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()

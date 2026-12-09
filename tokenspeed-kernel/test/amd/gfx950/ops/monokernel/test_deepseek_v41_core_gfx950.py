@@ -18,8 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The DeepSeek V4.1 attention core (att, atc) on a slice of the FFN plan,
-against the regular selected_attention_rope."""
+"""Tests of the DeepSeek V4.1 attention core (att, atc).
+
+The DeepSeek V4.1 attention core (att, atc) on a slice of the FFN plan,
+against the regular selected_attention_rope.
+"""
 
 from __future__ import annotations
 
@@ -45,8 +48,11 @@ LAYER = 3
 
 
 def _arena(rows, fmt, pad):
-    """``rows`` in a paged cache of format ``fmt`` whose pages are ``pad``
-    bytes apart past their records (rows at slots ``0 ..``)."""
+    """Place ``rows`` in a padded paged cache.
+
+    ``rows`` in a paged cache of format ``fmt`` whose pages are ``pad``
+    bytes apart past their records (rows at slots ``0 ..``).
+    """
     width = {"swa": 528, "global": 288}[fmt]
     pages = (rows.shape[0] + 63) // 64
     stride = 64 * width + pad

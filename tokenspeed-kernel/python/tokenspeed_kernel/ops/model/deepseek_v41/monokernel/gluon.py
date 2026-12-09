@@ -353,8 +353,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         ), float(engram["eps"])
 
     def _engram_ops(weights, inputs, residual_out, rows: int) -> tuple:
-        """``engram.EngramOps``'s fields (its epsilon last) for the next
-        layer's hash ids and row mask, with fresh scratch."""
+        """Return engram.EngramOps's fields for the next layer.
+
+        ``engram.EngramOps``'s fields (its epsilon last) for the next
+        layer's hash ids and row mask, with fresh scratch.
+        """
         hashes, mask = inputs
         table, table_s, start, end, total, wkv, wkv_s, qw, kw = weights.engram
         _require(
@@ -385,8 +388,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         )
 
     def _compress_ops(weights, comp, x, rows: int) -> tuple:
-        """``compress.CompressOps``'s fields (its constants apart) for a
-        ``CompressorWrite``, with fresh scratch."""
+        """Return compress.CompressOps's fields for a CompressorWrite.
+
+        ``compress.CompressOps``'s fields (its constants apart) for a
+        ``CompressorWrite``, with fresh scratch.
+        """
         ratio = weights.compress_dims[0]
         w, norm, wk, k_norm = weights.compress
         tail = comp.tail
@@ -453,8 +459,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         )
 
     def _select_ops(select, index_out, rows: int) -> tuple[tuple, tuple]:
-        """``index.SelectOps``'s fields (its constants apart) for an
-        ``IndexSelection``, with fresh scratch."""
+        """Return index.SelectOps's fields for an IndexSelection.
+
+        ``index.SelectOps``'s fields (its constants apart) for an
+        ``IndexSelection``, with fresh scratch.
+        """
         _require(
             select.kind in ("full", "produce", "reindex")
             and (select.candidates is None) == (select.kind != "reindex"),
@@ -565,8 +574,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         return (woa, wob, wob_s)
 
     def _core_ops(core: tuple) -> tuple[tuple, tuple[int, int]]:
-        """``core.CoreOps``'s fields (its constants last) from the attention
-        core's operands, and the core's (window, top-k) widths."""
+        """Return core.CoreOps's fields and the core's widths.
+
+        ``core.CoreOps``'s fields (its constants last) from the attention
+        core's operands, and the core's (window, top-k) widths.
+        """
         q, swa, swa_slots, swa_lens, glb, glb_slots, glb_lens = core[:7]
         sink, positions, rope, scale = core[7:]
         rows, heads = q.shape[:2]
@@ -838,14 +850,17 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         entry: tuple | None,
         mixes: tuple | None,
     ) -> None:
-        """Launch one layer's attention front for one decode step on this
+        """Launch one layer's attention front for one decode step.
+
+        Launch one layer's attention front for one decode step on this
         rank: the rotated query to q_out, its normed latent's E4M3 codes and
         exponents to qc_out and qs_out, and the rows' SWA records into swa;
         with index_out, the indexer's packed query and head weights from the
         BF16 input x, and the select's top-k selection; with entry, x8 and
         x8s (and x) from the residual streams first. The arguments are those
         of deepseek_v41_front_decode, with the packed weights in place of the
-        layer."""
+        layer.
+        """
         _require(entry is None or weights.entry is not None, "no attention entry")
         _require(weights.front is not None, "no attention front")
         _require(index_out is None or weights.index is not None, "no indexer query")

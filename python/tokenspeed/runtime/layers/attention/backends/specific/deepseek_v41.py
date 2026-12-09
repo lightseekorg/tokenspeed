@@ -2270,13 +2270,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> IndexSelection:
-        """An index source's decode selection for a kernel outside this
+        """Build an index source's decode selection for an outside kernel.
+
+        An index source's decode selection for a kernel outside this
         backend (a decode monokernel's attention front) to run: the scoring
         geometry and the outputs select_global's replicated-cache decode
         fills, which the forward's later readers (forward_v41,
         decode_core_inputs, its Reuse and Reindex layers) take as this
         layer's selection. The caller's kernel must fill the outputs before
-        any of them runs."""
+        any of them runs.
+        """
 
         owner, source = self.spec.kv_owners[layer_id], self.spec.index_sources[layer_id]
         if (
@@ -2334,8 +2337,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         )
         key = (layer_id, forward_mode, id(positions), id(request_indices))
         self._prepared_selections[key] = (positions, request_indices, (slots, lens))
+        if reindex:
+            kind = "reindex"
+        elif produce:
+            kind = "produce"
+        else:
+            kind = "full"
         return IndexSelection(
-            kind="reindex" if reindex else "produce" if produce else "full",
+            kind=kind,
             cache=index_cache,
             table=geometry.table,
             visible=geometry.lengths,
@@ -2364,10 +2373,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> CompressorWrite:
-        """A KV source's decode compressor write for a kernel outside this
+        """Build a KV source's decode compressor write for an outside kernel.
+
+        A KV source's decode compressor write for a kernel outside this
         backend (a decode monokernel's attention front) to run, as compress
         and write_global run it: the step's pair plan, the compressor tail
-        and the owner's caches and block table."""
+        and the owner's caches and block table.
+        """
         if (
             not forward_mode.is_decode()
             or self.kvp_size > 1
@@ -2623,8 +2635,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> torch.Tensor | None:
-        """The decode window's int64 SWA write slots, or None when the rows
-        are not that window (the layer then writes them through forward_v41)."""
+        """Return the decode window's SWA write slots.
+
+        The decode window's int64 SWA write slots, or None when the rows
+        are not that window (the layer then writes them through forward_v41).
+        """
         if not forward_mode.is_decode():
             return None
         window = self._window(positions, request_indices, forward_mode)
@@ -2637,14 +2652,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> tuple:
-        """The operands of a decode step's attention outside this backend (a
+        """Return a decode layer's attention core operands.
+
+        The operands of a decode step's attention outside this backend (a
         decode monokernel's attention core) for layer ``layer_id``, whose SWA
         rows a kernel outside it wrote at :meth:`decode_swa_slots`: the
         window's int32 read slots and lengths, the global cache and the
         layer's int32 global selection (its source's, or for an index source
         the one :meth:`prepare_global_selection` prepared) and lengths, as
         forward_v41's decode reads them. A window-only layer has no global
-        cache: the last three are None."""
+        cache: the last three are None.
+        """
         if self.kvp_size > 1:
             raise ValueError("V4.1 decode core inputs need a local KV cache")
         metadata = self.query_metadata(forward_mode)

@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The attention core of a DeepSeek V4.1 decode layer at the head of its
+"""The attention core of a DeepSeek V4.1 decode FFN launch.
+
+The attention core of a DeepSeek V4.1 decode layer at the head of its
 FFN launch: from the rotated query (the front launch's output) to the
 attention output, as TokenSpeed's gfx950 decode path computes it
 (``gluon_dsv41_selected_attention_gfx950`` and its reduce, with the inverse
@@ -71,8 +73,11 @@ def tiles(swa_width: int, global_width: int) -> int:
 
 
 def unit_words(world: int) -> int:
-    """Words of one att task's state: FP32 ``P V`` [heads, 512], then (max,
-    sum) a head."""
+    """Return the words of one att task's state.
+
+    Words of one att task's state: FP32 ``P V`` [heads, 512], then (max,
+    sum) a head.
+    """
     heads = local_heads(world)
     return heads * int(HEAD_DIM) + 2 * heads
 
@@ -135,8 +140,11 @@ def _mfma(num_warps):
 
 @gluon.jit
 def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr):
-    """Tile ``tile`` of row ``row``'s SWA window, dequantized into
-    ``kv_shared``; returns the keys' validity in the score layout."""
+    """Load a tile of a row's SWA window into LDS.
+
+    Tile ``tile`` of row ``row``'s SWA window, dequantized into
+    ``kv_shared``; returns the keys' validity in the score layout.
+    """
     length = gl.minimum(gl.maximum(gl.load(ops.swa_lens + row), 0), ops.SWA_W)
     slot_row = row.to(tl.int64) * ops.SWA_W
     rows_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, RAW))
@@ -169,8 +177,11 @@ def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
 
 @gluon.jit
 def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr):
-    """Tile ``tile`` of row ``row``'s top-k global rows, dequantized into
-    ``kv_shared``; returns the keys' validity in the score layout."""
+    """Load a tile of a row's top-k global rows into LDS.
+
+    Tile ``tile`` of row ``row``'s top-k global rows, dequantized into
+    ``kv_shared``; returns the keys' validity in the score layout.
+    """
     length = gl.minimum(gl.maximum(gl.load(ops.glb_lens + row), 0), ops.GLB_W)
     slot_row = row.to(tl.int64) * ops.GLB_W
     rows_layout: gl.constexpr = gl.SliceLayout(
@@ -283,8 +294,11 @@ def att_stage(mb, task, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def atc_stage(mb, task, ops, STAGE: gl.constexpr):
-    """Task ``task`` of atc: dims ``64 (task % 8) ..`` of heads ``16 (task
-    // 8 % (heads / 16)) ..`` of row ``task // (heads / 2)``."""
+    """Run task ``task`` of atc.
+
+    Task ``task`` of atc: dims ``64 (task % 8) ..`` of heads ``16 (task
+    // 8 % (heads / 16)) ..`` of row ``task // (heads / 2)``.
+    """
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     R: gl.constexpr = schedule.rows(mb.plan)

@@ -1652,8 +1652,11 @@ class DeepseekV41Attention(nn.Module):
 
     @property
     def indexer_reads_fp8(self) -> bool:
-        """Whether the indexer, if any, projects its query from the q
-        latent's group-32 E4M3 codes."""
+        """Whether the indexer projects its query from the q latent's codes.
+
+        Whether the indexer, if any, projects its query from the q
+        latent's group-32 E4M3 codes.
+        """
         return self.indexer is None or isinstance(
             self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
         )
@@ -3015,11 +3018,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
 
     def _front_entry(self, hidden_states, pre_mix, pending_post, capture_input):
-        """The attention entry of a fronted layer the previous launch left no
+        """Compute a fronted layer's attention entry.
+
+        The attention entry of a fronted layer the previous launch left no
         boundary for (the first layer, an Engram write or a stage end before
         it), as _attention_sublayer computes it: the completed residual, the
         attention input, its group-32 E4M3 codes and scales, the sublayer's
-        (pre, post, comb) mixes and the input tap."""
+        (pre, post, comb) mixes and the input tap.
+        """
         residual, x, mixes, _ = _v41_hc_post_pre(
             hidden_states,
             pre_mix,
@@ -3055,7 +3061,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         return residual, x, codes, scales, mixes, captured
 
     def _front(self, ctx, rows: V41RowPlan, entry, streams, joined: bool):
-        """The first launch of a decode step's layer: the monokernel's
+        """Run the first launch of a decode step's layer.
+
+        The first launch of a decode step's layer: the monokernel's
         attention front from ``entry()``'s boundary, or with ``streams``
         (the residual streams and incoming pre mix) from them, the front's
         entry computing the boundary; after a ``joined`` launch it computes
@@ -3064,7 +3072,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         the attention core's
         operands for the FFN launch (the rotated query first) and the
         boundary's (residual, mixes, tap), or None when the rows are not the
-        decode window (nothing ran)."""
+        decode window (nothing ran).
+        """
         attn = self.attn
         backend, mode = ctx.attn_backend, ctx.forward_mode
         positions, requests = rows.source.positions, rows.source.request_indices
@@ -3745,8 +3754,10 @@ class DeepseekV41Model(nn.Module):
         stage_end: int,
     ) -> tuple[torch.Tensor, torch.Tensor, V41HCPost | V41HCJoined | None]:
         """Finish an incoming post before Engram; capture the input after it.
+
         A decode monokernel launch before an Engram layer writes the Engram
-        itself and hands the layer its boundary."""
+        itself and hands the layer its boundary.
+        """
         if layer.engram is not None and not isinstance(pending_post, V41HCJoined):
             if pending_post is not None:
                 hidden = pending_post.finish(hidden)
@@ -3814,8 +3825,11 @@ class DeepseekV41Model(nn.Module):
             backend.prepare_prefill_stage(ctx, rows, decoder=decoder)
 
     def _joins_stages(self, ctx: ForwardContext, rows: int, image_mask) -> bool:
-        """Whether a launch at a stage's end computes the next stage's first
-        attention boundary: a decode monokernel step, which narrows no rows."""
+        """Whether a stage's last launch computes the next stage's boundary.
+
+        Whether a launch at a stage's end computes the next stage's first
+        attention boundary: a decode monokernel step, which narrows no rows.
+        """
         return self.monokernel is not None and self.monokernel.serves(
             ctx, rows, image_mask
         )

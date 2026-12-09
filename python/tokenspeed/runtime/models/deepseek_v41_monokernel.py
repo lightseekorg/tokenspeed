@@ -318,29 +318,44 @@ class DeepseekV41Monokernel:
             )
 
     def enters(self, layer_id: int) -> bool:
-        """Whether layer ``layer_id``'s front starts from its residual
-        streams (no launch computes its input)."""
+        """Whether a layer's front starts from its residual streams.
+
+        Whether layer ``layer_id``'s front starts from its residual
+        streams (no launch computes its input).
+        """
         return layer_id in self._entered
 
     def fronts(self, layer_id: int) -> bool:
-        """Whether layer ``layer_id`` runs as the front launch and the FFN
-        launch from the attention output (it was packed with them)."""
+        """Whether a layer runs as the front and FFN launches.
+
+        Whether layer ``layer_id`` runs as the front launch and the FFN
+        launch from the attention output (it was packed with them).
+        """
         return layer_id in self._fronted
 
     def no_global(self, rows: int) -> tuple[torch.Tensor, ...]:
-        """The attention core's global cache, slots and lengths for a
-        window-only layer: a placeholder page and no rows."""
+        """Return a window-only layer's global core operands.
+
+        The attention core's global cache, slots and lengths for a
+        window-only layer: a placeholder page and no rows.
+        """
         glb, slots, lens = self._no_global
         return glb, slots[:rows], lens[:rows]
 
     def front_mixes(self, layer_id: int) -> bool:
-        """Whether layer ``layer_id``'s front computes the attention mixes of
-        the boundary the previous launch ended with (:meth:`run_front`)."""
+        """Whether a layer's front computes the boundary's attention mixes.
+
+        Whether layer ``layer_id``'s front computes the attention mixes of
+        the boundary the previous launch ended with (:meth:`run_front`).
+        """
         return layer_id in self._front_mixes
 
     def engram_joins(self, layer_id: int) -> bool:
-        """Whether layer ``layer_id``'s launch can end with the next layer's
-        Engram write and its attention boundary (:attr:`engram_inputs`)."""
+        """Whether a layer's launch can end with the next Engram write.
+
+        Whether layer ``layer_id``'s launch can end with the next layer's
+        Engram write and its attention boundary (:attr:`engram_inputs`).
+        """
         return layer_id in self._engram_joining
 
     def joins(self, layer_id: int) -> bool:
@@ -535,7 +550,9 @@ class DeepseekV41Monokernel:
         proj: bool,
         core: tuple | None,
     ) -> tuple[torch.Tensor, ...]:
-        """Launch layer ``layer_id``'s FFN half (from the attention output,
+        """Launch a layer's FFN half.
+
+        Launch layer ``layer_id``'s FFN half (from the attention output,
         ``attn_part`` ``[rows, heads, 512]``, with ``proj``: a layer that
         :meth:`fronts`; from the rotated query with ``core``, the attention
         core's operands). Returns the residual after
@@ -546,7 +563,8 @@ class DeepseekV41Monokernel:
         pre, post and comb mixes, the attention input, its E4M3 codes
         and scales, and the streams' mean. A join of a layer that
         :meth:`engram_joins` also writes the next layer's Engram from
-        :attr:`engram_inputs`, which the caller sets before the call."""
+        :attr:`engram_inputs`, which the caller sets before the call.
+        """
         rows = attn_part.shape[0]
         outputs = tuple(t[:rows] for t in self.outputs[layer_id])
         residual_out, pre_out, post_out, comb_out, out = outputs[:5]
@@ -597,7 +615,9 @@ class DeepseekV41Monokernel:
         entry: tuple[torch.Tensor, torch.Tensor] | None,
         mixes: tuple[torch.Tensor, ...] | None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
-        """Launch layer ``layer_id``'s attention front (a layer that
+        """Launch a layer's attention front.
+
+        Launch layer ``layer_id``'s attention front (a layer that
         :meth:`fronts`) from its input's E4M3 codes and scales, or with
         ``entry`` (a layer that :meth:`enters`; ``codes``, ``scales`` and
         ``x`` then None) from its residual streams and incoming pre mix: it
@@ -610,7 +630,8 @@ class DeepseekV41Monokernel:
         comb), the input and its codes and exponents. With ``mixes`` (the
         boundary's pre, post and comb outputs of a layer that
         :meth:`front_mixes`) it computes them first from the previous
-        launch's join partials."""
+        launch's join partials.
+        """
         entered = None
         if entry is not None:
             rows = entry[0].shape[0]

@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The DeepSeek V4.1 attention front launch against the regular decode path:
+"""Tests of the DeepSeek V4.1 attention front launch.
+
+The DeepSeek V4.1 attention front launch against the regular decode path:
 wq_a_wkv, rmsnorm_quantize_fp8_group32, wq_b and rope_pad_query_swa_scatter;
 an entered front's entry against mhc_mixes and mhc_apply_pre_quantize_fp8; an
 index source's query, selection and compressor against the regular indexer
-projection, index_topk and the compressor chain."""
+projection, index_topk and the compressor chain.
+"""
 
 from __future__ import annotations
 
@@ -270,9 +273,12 @@ class _Front:
 
 @pytest.mark.parametrize("rows", [1, 6, 24])
 def test_entered_front_matches_regular_entry(rows):
-    """ent, exa and emx: the attention mixes, input and its codes from the
+    """Check an entered front against the regular entry.
+
+    ent, exa and emx: the attention mixes, input and its codes from the
     residual streams; the query then equals a plain front's from the same
-    codes."""
+    codes.
+    """
     g = torch.Generator().manual_seed(51 + rows)
     res = torch.randn(rows, 4, H, generator=g).bfloat16().cuda()
     pre_in = torch.rand(rows, 4, generator=g).cuda()
@@ -311,8 +317,11 @@ def test_entered_front_matches_regular_entry(rows):
 
 
 def _index_query(f, g):
-    """The indexer's query operands and outputs: the BF16 input, its wq_b
-    (MXFP8), weights_proj and the packed query's buffers."""
+    """Build the indexer's query operands and outputs.
+
+    The indexer's query operands and outputs: the BF16 input, its wq_b
+    (MXFP8), weights_proj and the packed query's buffers.
+    """
     rows = f.rows
     x = torch.randn(rows, H, generator=g).bfloat16().cuda()
     iw, iws = _e4m3((4096, 1280), g)
@@ -326,8 +335,11 @@ def _index_query(f, g):
 
 
 def _check_index_query(f, x, weights, out, scale):
-    """iqb and iqw against the regular indexer projection, rope_weights_inplace
-    and _pack_index_q, from the launch's own q latent codes."""
+    """Check iqb and iqw against the regular indexer query.
+
+    iqb and iqw against the regular indexer projection, rope_weights_inplace
+    and _pack_index_q, from the launch's own q latent codes.
+    """
     iw, iws, wp = weights
     iq, iqs, iqw = out
     q = _regular_mm(f.qc, f.qs, iw, iws).unflatten(-1, (32, 128)).contiguous()
@@ -369,9 +381,12 @@ def _check_index_query(f, x, weights, out, scale):
     ],
 )
 def test_index_front_matches_regular_selection(kind, rows, group):
-    """iqb, iqw and the selection (isc, isl, ibm, ibs, imr) against the
+    """Check an index front against the regular selection.
+
+    iqb, iqw and the selection (isc, isl, ibm, ibs, imr) against the
     regular indexer query and index_topk (the gfx950 CSA2 scorer, its
-    selects and the global slots) from the launch's own query."""
+    selects and the global slots) from the launch's own query.
+    """
     g = torch.Generator().manual_seed(23 + rows)
     ratio = 2 if kind == "full" else 1
     vis = 20000
@@ -490,10 +505,13 @@ def _rms(x, w, eps):
 
 @pytest.mark.parametrize("ratio,rows", [(2, 1), (2, 6), (2, 24), (1, 6)])
 def test_kv_source_front_matches_regular_compressor(ratio, rows):
-    """cpj, cwr and ctl against the regular chain: the projection,
+    """Check a KV source's front against the regular compressor.
+
+    cpj, cwr and ctl against the regular chain: the projection,
     compressor_pool and its RMSNorm (ratio 2; the RMSNorm alone at 1), the
     tail scatter, wk and the key norm, the RoPE and the global and index
-    cache packs."""
+    cache packs.
+    """
     g = torch.Generator().manual_seed(41 + rows)
     W, P, TP = 64, rows * 64 + 8, 4 * rows + 8
     table = (torch.randperm(P - 1, generator=g) + 1)[: rows * W].view(rows, W)

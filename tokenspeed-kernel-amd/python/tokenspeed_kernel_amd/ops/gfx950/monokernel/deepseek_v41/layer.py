@@ -702,14 +702,17 @@ def front_plan(
     entered: bool,
     mixes: bool,
 ) -> Plan:
-    """The attention front's plan for ``rows`` token rows of requests of
+    """Return the attention front's plan.
+
+    The attention front's plan for ``rows`` token rows of requests of
     ``chain`` tokens; for an index source (``select`` one of ``SELECTS``)
     with the indexer's query and the top-k selection, for a KV source
     (``compress_ratio`` 1 or 2, else 0) with its compressor first; with
     ``entered``, from the residual streams (the attention entry first);
     with ``mixes``, the layer's attention mixes from the previous launch's
     join partials first (fmx, on CTAs that wait on qn otherwise). It
-    exchanges nothing with other ranks."""
+    exchanges nothing with other ranks.
+    """
     if mixes and entered:
         raise ValueError("an entered front computes its mixes in its entry")
     if not 1 <= rows <= MAX_ROWS or rows % chain:
@@ -784,7 +787,9 @@ def gluon_deepseek_v41_front_gfx950(
     SELECT_DIMS: gl.constexpr,
     COMPRESS_DIMS: gl.constexpr,
 ):
-    """A decoder layer's attention front at decode, one CTA a grid slot
+    """Run a decoder layer's attention front at decode.
+
+    A decoder layer's attention front at decode, one CTA a grid slot
     (``launch_gluon_deepseek_v41_front_gfx950`` launches it): with the plan's
     stages, the attention mixes from the previous launch's join partials
     (fmx), the entry from the residual streams (ent, exa, emx), the q and kv

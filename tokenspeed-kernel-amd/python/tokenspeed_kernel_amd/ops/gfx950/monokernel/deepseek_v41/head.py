@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The attention's output projections at the head of a DeepSeek V4.1 FFN
+"""The attention output projections of a DeepSeek V4.1 FFN launch.
+
+The attention's output projections at the head of a DeepSeek V4.1 FFN
 launch: from the attention output to this rank's ``wo_b`` partial at every
 rank (``aput``'s output), as TokenSpeed's gfx950 decode path computes it
 (``grouped_bf16_projection_quantize_fp8``, then the MXFP8 decode GEMM):
@@ -60,15 +62,21 @@ COLUMNS = gl.constexpr(32)
 
 
 def wob_columns(rows: int) -> int:
-    """Output columns of a wob task: 32 up to 8 rows (more, smaller tasks
-    finish sooner), else 64 (fewer tasks over the wider rows)."""
+    """Return the output columns of a wob task.
+
+    Output columns of a wob task: 32 up to 8 rows (more, smaller tasks
+    finish sooner), else 64 (fewer tasks over the wider rows).
+    """
     return 32 if rows <= 8 else 64
 
 
 @gluon.constexpr_function
 def wob_n(rows):
-    """:func:`wob_columns` at compile time (the JIT scanner refuses a call to
-    a plain helper)."""
+    """Return :func:`wob_columns` at compile time.
+
+    :func:`wob_columns` at compile time (the JIT scanner refuses a call to
+    a plain helper).
+    """
     return 32 if int(rows) <= 8 else 64
 
 
@@ -150,8 +158,11 @@ def _bf16_layout(num_warps):
 
 @gluon.constexpr_function
 def _split_layout(num_warps):
-    """Rank-3 BF16 MFMA layout of a woa task: a warp group a K split, the
-    rest of its warps over the 32 columns."""
+    """Return the rank-3 BF16 MFMA layout of a woa task.
+
+    Rank-3 BF16 MFMA layout of a woa task: a warp group a K split, the
+    rest of its warps over the 32 columns.
+    """
     return gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
@@ -162,10 +173,13 @@ def _split_layout(num_warps):
 
 @gluon.jit
 def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of woa: a group's columns ``32 (c % 32) ..`` (group
+    """Run task ``task`` of woa: 32 columns of a group.
+
+    Task ``task`` of woa: a group's columns ``32 (c % 32) ..`` (group
     ``c // 32``) of 16-row tile ``task // C`` (``c = task % C``, ``C`` the
     tasks of a tile). With ``FROM_CORE`` its input is the attention core's
-    output (``core.py``'s ``xo``), else ``ops.attn``."""
+    output (``core.py``'s ``xo``), else ``ops.attn``.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -248,9 +262,12 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
 
 @gluon.jit
 def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of wob: output columns ``N c ..`` (:func:`wob_columns`)
+    """Run task ``task`` of wob: a tile's output columns.
+
+    Task ``task`` of wob: output columns ``N c ..`` (:func:`wob_columns`)
     of 16-row tile ``task // C`` (``c = task % C``, ``C`` the tasks of a
-    tile), to every rank's ``apart``."""
+    tile), to every rank's ``apart``.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()

@@ -177,8 +177,11 @@ def test_seam_folds_posts_and_mixes(rows, chain):
 
 
 def _proj_worker(rank, port, rows):
-    """woa, wob and the seam past 16 rows: wob's tasks take a 16-row tile and
-    raise the tile's flags, which the seam polls."""
+    """Run woa, wob and the seam past 16 rows.
+
+    woa, wob and the seam past 16 rows: wob's tasks take a 16-row tile and
+    raise the tile's flags, which the seam polls.
+    """
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",

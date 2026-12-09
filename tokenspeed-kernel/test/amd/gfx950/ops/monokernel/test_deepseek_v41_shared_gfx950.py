@@ -58,10 +58,12 @@ I = FLASH_TP4.inter
 
 def _assert_near(got, want, scales=None):
     """At most 1% of ``got``'s bytes differ from ``want``'s, each by a little.
+
     With ``(got, want)`` group-32 ``scales`` the bytes are E4M3 codes: in a
     group whose exponents agree, a code sits at most one step off, or within
     7 (1/64 of the E4M3 range: the sums' rounding near zero) of the other.
-    Without them they are UE8M0 exponents, at most one apart."""
+    Without them they are UE8M0 exponents, at most one apart.
+    """
     differ = got.view(torch.uint8) != want.view(torch.uint8)
     assert differ.float().mean().item() < 1e-2, differ.float().mean().item()
     if scales is None:

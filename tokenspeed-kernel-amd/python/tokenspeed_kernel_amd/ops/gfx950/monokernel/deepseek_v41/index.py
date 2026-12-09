@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""An index source's top-k selection in its attention front, after the
+"""An index source's top-k selection in its decode attention front.
+
+An index source's top-k selection in its attention front, after the
 indexer's query (``front.py``'s iqb and iqw), as TokenSpeed's gfx950 decode
 path selects (``index_topk``: the CSA2 scorer, the radix select and, for the
 candidate source, the block select; then ``global_slots``):
@@ -93,9 +95,12 @@ def stages(
     group: int,
     reindex: bool,
 ) -> tuple[Stage, ...]:
-    """The selection's stages; isc scores ``group`` rows (a request's,
+    """Return the selection's stages.
+
+    The selection's stages; isc scores ``group`` rows (a request's,
     sharing their keys) a task. A Reindex source's imr selects from the
-    scores (its candidates' rows fit LDS): no isl."""
+    scores (its candidates' rows fit LDS): no isl.
+    """
     names = ("isc", "imr") if reindex else ("isc", "isl", "imr")
     names += ("ibm", "ibs") if produce else ()
     at = dict(zip(names, placement({n: bases[n] for n in names}, names)))
@@ -122,8 +127,11 @@ def stages(
 
 @gluon.jit
 def load_cv(ptr, offsets, mask=None, other=None):
-    """``ptr[offsets]`` past the caches (a buffer load: a plain load's
-    ``.cv`` is volatile, one element at a time)."""
+    """Load ``ptr[offsets]`` past the caches.
+
+    ``ptr[offsets]`` past the caches (a buffer load: a plain load's
+    ``.cv`` is volatile, one element at a time).
+    """
     return cdna4.buffer_load(
         ptr, offsets.to(gl.int32), mask=mask, other=other, cache=".cv"
     )
@@ -137,8 +145,11 @@ def store_wt(ptr, offsets, values, mask=None):
 
 @gluon.jit
 def wait_rows(mb, R: gl.constexpr):
-    """Wait until every row's compressor task (``compress.py``'s cwr) has
-    written its rows."""
+    """Wait for every row's compressor task to write its rows.
+
+    Wait until every row's compressor task (``compress.py``'s cwr) has
+    written its rows.
+    """
     lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
     r = gl.minimum(gl.arange(0, 64 * gl.num_warps(), lanes), R - 1)
     mb.poll_flags("cwf", mb.row_offset(r))
@@ -187,10 +198,13 @@ class SelectOps:
 
 @gluon.constexpr_function
 def _layouts(num_warps):
-    """The scores' layouts: keys (MFMA rows, over the warps) times heads
+    """Return the scores' layouts.
+
+    The scores' layouts: keys (MFMA rows, over the warps) times heads
     (columns), so a lane holds 4 heads of a key and the head sum stays
     mostly in the lane. Returns the scores', the query's, the keys', the
-    query exponents' and the key exponents' layouts."""
+    query exponents' and the key exponents' layouts.
+    """
     mfma = cdna4.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 128],
@@ -206,9 +220,12 @@ def _layouts(num_warps):
 
 @gluon.jit
 def _query_raw(ops, row, base: gl.constexpr):
-    """Heads ``base ..`` (16) of row ``row``'s query, past the caches, in
+    """Load 16 heads of a row's index query.
+
+    Heads ``base ..`` (16) of row ``row``'s query, past the caches, in
     16-byte vectors: E2M1 values (``[64, 16]``: a head a column),
-    exponents and head weights."""
+    exponents and head weights.
+    """
     NW: gl.constexpr = gl.num_warps()
     vl: gl.constexpr = gl.BlockedLayout([16, 1], [4, 16], [1, NW], [0, 1])
     dims = gl.arange(0, PACKED, layout=gl.SliceLayout(1, vl))[:, None]
@@ -244,13 +261,12 @@ def _weights_layout(weights, mfma: gl.constexpr):
 
 
 @gluon.jit
-def _tile_rows(ops, row, start, end, vis, kl, CACHE: gl.constexpr):
-    """Keys ``start ..`` (512) of row ``row``'s scored keys: the byte
-    offsets of their values and exponents in the cache and which are live,
-    in the keys' layout of the MFMA operand (one table lookup a key). With
-    ``CACHE`` ``.cv`` the keys load with int32 byte offsets
-    (:func:`load_cv`): a live key past 2 GiB of the cache traps instead of
-    reading another page."""
+def _tile_rows(ops, row, start, end, vis, kl):
+    """The cache byte offsets of a row's 512 scored keys from ``start``.
+
+    Returns the int64 offsets of keys ``start ..`` of row ``row``'s scored
+    keys (their values, their exponents) and which are live, in the keys'
+    layout of the MFMA operand (one table lookup a key)."""
     cols = start + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, kl))
     pages, page_rows, valid = indexer._csa2_page_rows(
         cols,
@@ -267,26 +283,25 @@ def _tile_rows(ops, row, start, end, vis, kl, CACHE: gl.constexpr):
         ops.CAND,
     )
     base = pages * ops.page_stride
-    scale_at = base + PAGE * PACKED + page_rows.to(gl.int64) * SCALES
-    if CACHE != "":
-        # A page's exponents follow its values: the last byte a key reads.
-        last = gl.max(gl.where(valid, scale_at, 0), axis=0)
-        if last + SCALES > 2**31 - 1:
-            mailbox._trap()
-    return (base + page_rows.to(gl.int64) * PACKED, scale_at, valid)
+    return (
+        base + page_rows.to(gl.int64) * PACKED,
+        base + PAGE * PACKED + page_rows.to(gl.int64) * SCALES,
+        valid,
+    )
 
 
 @gluon.jit
 def _tile_load(ops, rows, mfma, kl, ksl, CACHE: gl.constexpr):
-    """The keys of :func:`_tile_rows`: their MXFP4 values (``[512, 64]``)
-    and exponents, and which are live (in the score layout)."""
+    """The MXFP4 values and exponents of :func:`_tile_rows`'s keys.
+
+    Returns the keys' values (``[512, 64]``) and exponents, and which are
+    live (in the score layout). With ``CACHE`` (past the caches) the buffer
+    loads take int32 offsets from a 64-bit base, the tile's lowest live
+    byte; a tile whose live bytes span 2 GiB or more (its pages far apart)
+    loads them with volatile global loads, element by element."""
     key_at, scale_at, valid = rows
     dims = gl.arange(0, PACKED, layout=gl.SliceLayout(0, kl))[None, :]
     at = key_at[:, None] + dims
-    if CACHE == "":
-        key = gl.load(ops.cache + at, mask=valid[:, None], other=0)
-    else:
-        key = load_cv(ops.cache, at, mask=valid[:, None], other=0)
     sl: gl.constexpr = gl.SliceLayout(1, ksl)
     sat = (
         gl.convert_layout(scale_at, sl)[:, None]
@@ -294,25 +309,41 @@ def _tile_load(ops, rows, mfma, kl, ksl, CACHE: gl.constexpr):
     )
     svalid = gl.convert_layout(valid, sl)[:, None]
     if CACHE == "":
+        key = gl.load(ops.cache + at, mask=valid[:, None], other=0)
         key_scales = gl.load(ops.cache + sat, mask=svalid, other=127)
     else:
-        key_scales = load_cv(ops.cache, sat, mask=svalid, other=127)
+        # A page's exponents follow its values: the span ends at the last
+        # live key's exponents.
+        hi = gl.max(gl.where(valid, scale_at + SCALES, 0), axis=0)
+        lo = gl.minimum(gl.min(gl.where(valid, key_at, hi), axis=0), hi)
+        if hi - lo <= 2**31 - 1:
+            key = load_cv(ops.cache + lo, at - lo, mask=valid[:, None], other=0)
+            key_scales = load_cv(ops.cache + lo, sat - lo, mask=svalid, other=127)
+        else:
+            key = gl.load(ops.cache + at, mask=valid[:, None], other=0, volatile=True)
+            key_scales = gl.load(ops.cache + sat, mask=svalid, other=127, volatile=True)
     return key, key_scales, gl.convert_layout(valid, gl.SliceLayout(1, mfma))
 
 
 @gluon.jit
 def _tile_keys(ops, row, start, end, vis, mfma, kl, ksl, CACHE: gl.constexpr):
-    """Keys ``start ..`` (512) of row ``row``'s scored keys: their MXFP4
-    values and exponents, and which are live (in the score layout)."""
+    """Load 512 of a row's scored keys.
+
+    Keys ``start ..`` (512) of row ``row``'s scored keys: their MXFP4
+    values and exponents, and which are live (in the score layout).
+    """
     return _tile_load(
-        ops, _tile_rows(ops, row, start, end, vis, kl, CACHE), mfma, kl, ksl, CACHE
+        ops, _tile_rows(ops, row, start, end, vis, kl), mfma, kl, ksl, CACHE
     )
 
 
 @gluon.jit
 def _score(q0, s0, w0, q1, s1, w1, key, key_scales, mfma: gl.constexpr):
-    """``_qtile_score``: the head weights' sum of the ReLU of the products
-    (``[512 keys, 16 heads]`` products a head group)."""
+    """Score a key tile against two head groups.
+
+    ``_qtile_score``: the head weights' sum of the ReLU of the products
+    (``[512 keys, 16 heads]`` products a head group).
+    """
     zero = gl.zeros([BLOCK_N, GROUP], gl.float32, mfma)
     h0 = cdna4.mfma_scaled(
         a=key,
@@ -345,9 +376,12 @@ def _visible(ops, row):
 
 @gluon.jit
 def _scored(ops, vis):
-    """A row's scored columns: a Reindex row's candidates' rows; a Full
+    """Return a row's scored columns.
+
+    A row's scored columns: a Reindex row's candidates' rows; a Full
     row's visible rows to the end of their last 8-row block (the block
-    select reads whole blocks)."""
+    select reads whole blocks).
+    """
     if ops.CAND >= 0:
         end = ops.CAND * BLOCK_ROWS
     else:
@@ -357,19 +391,21 @@ def _scored(ops, vis):
 
 @gluon.constexpr_function
 def group_rows(plan, cand):
-    """Rows an isc task scores: a request's (the plan's chain) for a Full
-    source, whose rows read the same keys; one for a Reindex source."""
+    """Return the rows an isc task scores.
+
+    Rows an isc task scores: a request's (the plan's chain) for a Full
+    source, whose rows read the same keys; one for a Reindex source.
+    """
     return 1 if cand >= 0 else plan.plan.chain
 
 
 @gluon.jit
-def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem, FRESH: gl.constexpr):
-    """The cache pages of tiles ``t0 ..`` (``PAGE_TILES`` of them) of a Full
-    row's isc task (tile ``t`` the 512 keys from ``first + t S 512``) into
-    ``pages_smem``: entry ``8 (t - t0) + p`` the page of its keys ``64 p ..``
-    (-1 past the table). With ``FRESH`` the keys load past the caches with
-    int32 byte offsets (:func:`load_cv`): a page past 2 GiB of the cache
-    traps instead of reading another page."""
+def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem):
+    """Load the cache pages of a Full row's isc tiles into LDS.
+
+    The pages of tiles ``t0 ..`` (``PAGE_TILES`` of them; tile ``t`` the 512
+    keys from ``first + t S 512``) go to ``pages_smem``: entry ``8 (t - t0)
+    + p`` the page of its keys ``64 p ..`` (-1 past the table)."""
     NW: gl.constexpr = gl.num_warps()
     ENTRIES: gl.constexpr = PAGE_TILES * (BLOCK_N // PAGE)
     pl: gl.constexpr = gl.BlockedLayout([ENTRIES // (64 * NW)], [64], [NW], [0])
@@ -380,10 +416,6 @@ def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem, FRESH: gl.cons
         mask=column < ops.table_width,
         other=-1,
     )
-    if FRESH:
-        last = gl.max(gl.where(page < ops.num_pages, page, 0), axis=0)
-        if (last.to(gl.int64) + 1) * ops.page_stride > 2**31 - 1:
-            mailbox._trap()
     gl.barrier()
     pages_smem.store(page)
     gl.barrier()
@@ -391,8 +423,11 @@ def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem, FRESH: gl.cons
 
 @gluon.jit
 def _tile_rows_lds(ops, pages_smem, t, tile, end, vis, kl):
-    """:func:`_tile_rows` of a Full row's tile ``t`` (keys ``tile ..``)
-    from its pages in ``pages_smem`` (:func:`_load_pages`)."""
+    """Return a Full row's tile offsets from its pages in LDS.
+
+    :func:`_tile_rows` of a Full row's tile ``t`` (keys ``tile ..``)
+    from its pages in ``pages_smem`` (:func:`_load_pages`).
+    """
     k = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, kl))
     cols = tile + k
     physical = pages_smem.gather(
@@ -410,13 +445,16 @@ def _tile_rows_lds(ops, pages_smem, t, tile, end, vis, kl):
 
 @gluon.jit
 def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of isc: chunks ``task % S``, ``+ S`` .. of the scored
+    """Run task ``task`` of isc: score a group's key chunks.
+
+    Task ``task`` of isc: chunks ``task % S``, ``+ S`` .. of the scored
     keys of the ``G`` rows of group ``task // S``: the keys load once, by
     the group's row of most visible keys, for every row of its request.
     With ``FRESH`` (a KV source, whose compressor writes its rows in this
     launch) it waits for them and reads the keys past the caches. The key
     addresses (and without ``FRESH`` the first keys) load before the wait
-    on the query; a tile's keys load under the previous tile's scores."""
+    on the query; a tile's keys load under the previous tile's scores.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     G: gl.constexpr = group_rows(mb.plan, ops.CAND)
@@ -450,10 +488,10 @@ def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
         gl.int32, [PAGE_TILES * (BLOCK_N // PAGE)], pl
     )
     if FULL:
-        _load_pages(ops, lead, first, S, 0, pages_smem, FRESH)
+        _load_pages(ops, lead, first, S, 0, pages_smem)
         rows = _tile_rows_lds(ops, pages_smem, 0, first, lead_end, lead_vis, layouts[2])
     else:
-        rows = _tile_rows(ops, lead, first, lead_end, lead_vis, layouts[2], CACHE)
+        rows = _tile_rows(ops, lead, first, lead_end, lead_vis, layouts[2])
     if not FRESH:
         key, key_scales, live = _tile_load(
             ops, rows, mfma, layouts[2], layouts[4], CACHE
@@ -510,14 +548,12 @@ def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
             next_end = gl.where(step < tiles, lead_end, 0)
             if FULL:
                 if (step % PAGE_TILES == 0) & (step < tiles):
-                    _load_pages(ops, lead, first, S, step, pages_smem, FRESH)
+                    _load_pages(ops, lead, first, S, step, pages_smem)
                 nrows = _tile_rows_lds(
                     ops, pages_smem, step, next_tile, next_end, lead_vis, layouts[2]
                 )
             else:
-                nrows = _tile_rows(
-                    ops, lead, next_tile, next_end, lead_vis, layouts[2], CACHE
-                )
+                nrows = _tile_rows(ops, lead, next_tile, next_end, lead_vis, layouts[2])
             nkey, nkey_scales, nlive = _tile_load(
                 ops, nrows, mfma, layouts[2], layouts[4], CACHE
             )
@@ -575,8 +611,11 @@ def _wait_scores(mb, ops, row):
 
 @gluon.jit
 def _chunk_width(ops, row, C: gl.constexpr):
-    """Columns of row ``row``'s select chunks: its live logits over ``C``,
-    in 256-column steps."""
+    """Return the columns of a row's select chunks.
+
+    Columns of row ``row``'s select chunks: its live logits over ``C``,
+    in 256-column steps.
+    """
     if ops.CAND >= 0:
         live = ops.CAND * BLOCK_ROWS
     else:
@@ -586,8 +625,11 @@ def _chunk_width(ops, row, C: gl.constexpr):
 
 @gluon.jit
 def isl_stage(mb, task, ops, STAGE: gl.constexpr):
-    """Task ``task`` of isl: the top 512 of chunk ``task % C`` of row ``task
-    // C``'s logits, as the row's final select's candidates."""
+    """Run task ``task`` of isl: the top 512 of a chunk.
+
+    Task ``task`` of isl: the top 512 of chunk ``task % C`` of row ``task
+    // C``'s logits, as the row's final select's candidates.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     C: gl.constexpr = schedule.stage_tasks(mb.plan, "isl") // R
@@ -670,8 +712,11 @@ def isl_stage(mb, task, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def _merge_select(mb, row, ops, STAGE: gl.constexpr):
-    """imr's select of a Full source's row ``row``: the top 512 of its
-    chunks' picks (isl's), position-sorted."""
+    """Select a Full source row's top 512 from its chunks' picks.
+
+    imr's select of a Full source's row ``row``: the top 512 of its
+    chunks' picks (isl's), position-sorted.
+    """
     R: gl.constexpr = schedule.rows(mb.plan)
     C: gl.constexpr = schedule.stage_tasks(mb.plan, "isl") // R
     NW: gl.constexpr = gl.num_warps()
@@ -721,9 +766,12 @@ def _merge_select(mb, row, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def _cand_select(mb, row, ops, STAGE: gl.constexpr):
-    """imr's select of a Reindex source's row ``row``: the top 512 of its
+    """Select a Reindex source row's top 512 from its candidates.
+
+    imr's select of a Reindex source's row ``row``: the top 512 of its
     candidates' scores (isc's), position-sorted (the candidate blocks
-    ascend)."""
+    ascend).
+    """
     _wait_scores(mb, ops, row)
     mb.stamp(STAGE, trace.READY)
     indexer.select_program(
@@ -761,9 +809,12 @@ def _cand_select(mb, row, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def imr_stage(mb, row, ops, STAGE: gl.constexpr):
-    """Row ``row`` of imr: the top 512 of its chunks' picks (a Reindex
+    """Run row ``row`` of imr: the final top 512 and its slots.
+
+    Row ``row`` of imr: the top 512 of its chunks' picks (a Reindex
     source's: of its candidates' scores), position-sorted, and their global
-    cache slots."""
+    cache slots.
+    """
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     if schedule.has_stage(mb.plan, "isl"):
@@ -798,8 +849,11 @@ def imr_stage(mb, row, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def ibm_stage(mb, task, ops, STAGE: gl.constexpr):
-    """Task ``task`` of ibm: the maxima of a C-th of row ``task // C``'s
-    visible 8-row blocks (``gluon_dsv41_index_block_max_gfx950``)."""
+    """Run task ``task`` of ibm: block maxima of a row's chunk.
+
+    Task ``task`` of ibm: the maxima of a C-th of row ``task // C``'s
+    visible 8-row blocks (``gluon_dsv41_index_block_max_gfx950``).
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     C: gl.constexpr = schedule.stage_tasks(mb.plan, "ibm") // R
@@ -831,8 +885,11 @@ def ibm_stage(mb, task, ops, STAGE: gl.constexpr):
 
 @gluon.jit
 def ibs_stage(mb, row, ops, STAGE: gl.constexpr):
-    """Row ``row`` of ibs: its best ``cand_capacity`` blocks, position-sorted
-    (``index_block_select``)."""
+    """Run row ``row`` of ibs: its best blocks.
+
+    Row ``row`` of ibs: its best ``cand_capacity`` blocks, position-sorted
+    (``index_block_select``).
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     C: gl.constexpr = schedule.stage_tasks(mb.plan, "ibm") // R

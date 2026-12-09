@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The next layer's Engram write at the tail of an FFN launch, between the
+"""The next layer's Engram write at the tail of an FFN launch.
+
+The next layer's Engram write at the tail of an FFN launch, between the
 join (``seam.py``: the streams after the FFN post) and the next layer's
 attention entry (``entry.py``), as TokenSpeed's gfx950 decode path computes
 it (``DeepseekV41Engram``: the TP-sharded MXFP8 table's gather and
@@ -120,9 +122,12 @@ class EngramOps:
 
 @gluon.jit
 def egt_stage(mb, task, ops, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of egt: hash column ``task % 24`` of row ``task // 24``,
+    """Run task ``task`` of egt: gather a row's hash column.
+
+    Task ``task`` of egt: hash column ``task % 24`` of row ``task // 24``,
     when this rank owns its table row (rank 0 for an id past the table:
-    zeros)."""
+    zeros).
+    """
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     W: gl.constexpr = schedule.world(mb.plan)
@@ -176,8 +181,11 @@ def egt_stage(mb, task, ops, RANK: gl.constexpr, STAGE: gl.constexpr):
 
 @gluon.jit
 def ewk_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of ewk: wkv's columns ``32 t ..`` of every row, ``t``
-    the task's index in this rank's share."""
+    """Run task ``task`` of ewk: 32 of wkv's columns.
+
+    Task ``task`` of ewk: wkv's columns ``32 t ..`` of every row, ``t``
+    the task's index in this rank's share.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -261,8 +269,11 @@ def ewk_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
 
 @gluon.jit
 def egg_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of egg: stream ``task % 4`` of row ``task // 4``:
-    ``normalized_dot_gate``."""
+    """Run task ``task`` of egg: a stream's normalized-dot gate.
+
+    Task ``task`` of egg: stream ``task % 4`` of row ``task // 4``:
+    ``normalized_dot_gate``.
+    """
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     row = task // HC

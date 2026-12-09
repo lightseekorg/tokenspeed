@@ -1030,8 +1030,11 @@ def _select_gather_launch_metadata(grid, kernel, args):
 
 @gluon.jit
 def _select_load(ptr, offsets, mask, other, CACHE: gl.constexpr):
-    """``ptr[offsets]``; with ``CACHE`` a buffer load with that cache policy
-    (a plain load's ``.cv`` would be volatile: one element at a time)."""
+    """Load the selection's logits or ids.
+
+    ``ptr[offsets]``; with ``CACHE`` a buffer load with that cache policy
+    (a plain load's ``.cv`` would be volatile: one element at a time).
+    """
     if CACHE == "":
         return gl.load(ptr + offsets, mask=mask, other=other)
     return gl.amd.cdna4.buffer_load(ptr, offsets, mask=mask, other=other, cache=CACHE)

@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The attention entry of a layer whose input no launch computed (the first
+"""The attention entry of a layer whose input no launch computed.
+
+The attention entry of a layer whose input no launch computed (the first
 layer, a layer after an Engram write), at the head of its attention front:
 from the complete residual streams to the attention sublayer's mixes and its
 input, as ``mhc_mixes`` and ``mhc_apply_pre_quantize_fp8`` compute them (the
@@ -59,8 +61,11 @@ def regions(hidden: int) -> tuple[tuple[str, int], ...]:
 def stages(
     bases: dict[str, int], rows: int, hidden: int, after: tuple[str, ...]
 ) -> tuple[Stage, ...]:
-    """The entry's stages; ent also reads ``after`` (an FFN launch's tail:
-    the Engram's streams and the FFN pre)."""
+    """Return the entry's stages.
+
+    The entry's stages; ent also reads ``after`` (an FFN launch's tail:
+    the Engram's streams and the FFN pre).
+    """
     ent, exa, emx = placement(bases, ("ent", "exa", "emx"))
     return (
         Stage(
@@ -83,8 +88,11 @@ def stages(
 
 @aggregate
 class EntryOps:
-    """The entry's operands. The field names follow ``seam.TailOps`` where
-    the stages read them alike."""
+    """The entry's operands.
+
+    The entry's operands. The field names follow ``seam.TailOps`` where
+    the stages read them alike.
+    """
 
     res: gl.tensor  # BF16 [R, 4, H] the complete residual streams
     pre_in: gl.tensor  # FP32 [R, 4] the incoming pre mix (the collapse's)
@@ -104,9 +112,12 @@ class EntryOps:
 def ent_stage(
     mb, task, ops, H: gl.constexpr, ENGRAM: gl.constexpr, STAGE: gl.constexpr
 ):
-    """Task ``task`` of ent: columns ``32 task ..`` of every row. With
+    """Run task ``task`` of ent: 32 columns of every row.
+
+    Task ``task`` of ent: columns ``32 task ..`` of every row. With
     ``ENGRAM`` (an FFN launch's tail) the streams are the Engram's, written
-    in the launch, and the collapse's pre the FFN sublayer's (``fmx``)."""
+    in the launch, and the collapse's pre the FFN sublayer's (``fmx``).
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -145,8 +156,11 @@ def ent_stage(
 
 @gluon.jit
 def wait_input(mb, first, COUNT: gl.constexpr):
-    """Wait until exa tasks ``first .. first + COUNT`` have written the
-    attention input."""
+    """Wait for exa tasks to write the attention input.
+
+    Wait until exa tasks ``first .. first + COUNT`` have written the
+    attention input.
+    """
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     q = gl.minimum(gl.arange(0, triton.next_power_of_2(COUNT), lanes), COUNT - 1)
     mb.poll_flags("exf", first + q)

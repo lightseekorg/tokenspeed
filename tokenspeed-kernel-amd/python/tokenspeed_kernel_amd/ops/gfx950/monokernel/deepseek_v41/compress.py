@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""A KV source's compressor in its attention front, ahead of the index
+"""A KV source's compressor in its decode attention front.
+
+A KV source's compressor in its attention front, ahead of the index
 selection that scores its rows, as TokenSpeed's gfx950 decode path writes
 them (``DeepseekV41Compressor``, ``compressor_pool``, ``indexer.key``, the
 RoPE and ``write_global``'s cache packs):
@@ -215,8 +217,11 @@ def _rms(x, weight, eps: gl.constexpr, n: gl.constexpr):
 
 @gluon.jit
 def _rope(x, cs, ROPE_FROM: gl.constexpr):
-    """``x`` (BF16 values, 1-D) with the interleaved RoPE of its dims
-    ``ROPE_FROM ..`` (``rope_inplace``), rounded to BF16."""
+    """Apply the interleaved RoPE to a BF16 row.
+
+    ``x`` (BF16 values, 1-D) with the interleaved RoPE of its dims
+    ``ROPE_FROM ..`` (``rope_inplace``), rounded to BF16.
+    """
     n: gl.constexpr = x.shape[0]
     pairs: gl.constexpr = gl.BlockedLayout([1, 2], [64, 1], [gl.num_warps(), 1], [1, 0])
     even, odd = gl.split(gl.convert_layout(gl.reshape(x, [n // 2, 2]), pairs))
@@ -252,8 +257,11 @@ def _e2m1(x):
 
 @gluon.jit
 def _pack_global(ops, x, slot):
-    """``_pack_kernel``'s ``global`` row: 16-value groups, E4M3 scales of the
-    floored amax over 6, E2M1 values."""
+    """Pack a global cache row.
+
+    ``_pack_kernel``'s ``global`` row: 16-value groups, E4M3 scales of the
+    floored amax over 6, E2M1 values.
+    """
     NW: gl.constexpr = gl.num_warps()
     gl_: gl.constexpr = gl.BlockedLayout([1, 16], [64, 1], [NW, 1], [1, 0])
     g = gl.convert_layout(gl.reshape(x, [D // 16, 16]), gl_)
@@ -276,8 +284,11 @@ def _pack_global(ops, x, slot):
 
 @gluon.jit
 def _pack_index(ops, x, slot):
-    """``_pack_kernel``'s ``index`` row: 32-value groups, UE8M0 exponents of
-    the floored amax times the rounded 1 / 6, E2M1 values."""
+    """Pack an index cache row.
+
+    ``_pack_kernel``'s ``index`` row: 32-value groups, UE8M0 exponents of
+    the floored amax times the rounded 1 / 6, E2M1 values.
+    """
     NW: gl.constexpr = gl.num_warps()
     gl_: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [NW, 1], [1, 0])
     g = gl.convert_layout(gl.reshape(x, [KD // 32, 32]), gl_)
@@ -303,8 +314,11 @@ def _pack_index(ops, x, slot):
 
 @gluon.jit
 def cwr_stage(mb, row, ops, fops, STAGE: gl.constexpr):
-    """Row ``row`` of cwr: its latent, global row and index key, written at
-    its global slot."""
+    """Write a row's compressed global row and index key.
+
+    Row ``row`` of cwr: its latent, global row and index key, written at
+    its global slot.
+    """
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     N: gl.constexpr = 2 * D if ops.RATIO == 2 else D

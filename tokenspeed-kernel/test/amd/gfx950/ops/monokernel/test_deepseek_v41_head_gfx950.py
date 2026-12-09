@@ -18,9 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The DeepSeek V4.1 attention output projections (woa, wob) on a slice
+"""Tests of the DeepSeek V4.1 attention output projections.
+
+The DeepSeek V4.1 attention output projections (woa, wob) on a slice
 of the FFN plan, against grouped_bf16_projection_quantize_fp8 and the regular
-MXFP8 decode GEMM."""
+MXFP8 decode GEMM.
+"""
 
 from __future__ import annotations
 

@@ -93,8 +93,11 @@ def up_n(rows):
 
 
 def down_columns(rows: int) -> int:
-    """Output columns of a down task: 64 for one row (more tasks for the
-    grid), else 128 (every wave a 16-column tile; fewer rounds)."""
+    """Return the output columns of a down task.
+
+    Output columns of a down task: 64 for one row (more tasks for the
+    grid), else 128 (every wave a 16-column tile; fewer rounds).
+    """
     return 64 if rows == 1 else 128
 
 
@@ -259,12 +262,15 @@ def up_rows(rows):
 
 @gluon.jit
 def _pick_units(mb, R: gl.constexpr, M: gl.constexpr):
-    """The launch's picks (row-major, route-minor) as units of ``M`` picks
+    """Group the launch's picks into units of one expert.
+
+    The launch's picks (row-major, route-minor) as units of ``M`` picks
     of one expert: ``(p, ep, rank, lead, earlier)``, the pick indices, their
     experts (padding picks -1 - p, matching nothing), each pick's rank among
     its expert's picks, whether it leads a unit, and the pick order (``q <
     p``). :func:`_expert_picks` and :func:`live_rounds` both count units
-    from it, so they agree on them."""
+    from it, so they agree on them.
+    """
     P: gl.constexpr = R * TOP_K
     PP: gl.constexpr = triton.next_power_of_2(P)
     NW: gl.constexpr = gl.num_warps()
@@ -283,11 +289,14 @@ def _pick_units(mb, R: gl.constexpr, M: gl.constexpr):
 
 @gluon.jit
 def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
-    """Unit ``u`` of the launch's experts, in leading-pick order (picks
+    """Return unit ``u`` of the launch's experts.
+
+    Unit ``u`` of the launch's experts, in leading-pick order (picks
     row-major, route-minor): ``(active, expert, rows, routes, live)``, the
     last three ``[M]``. A unit is ``M`` consecutive picks of one expert (a row
     picks an expert once), so an expert with more than ``M`` picks has a
-    unit for each ``M`` of them."""
+    unit for each ``M`` of them.
+    """
     P: gl.constexpr = R * TOP_K
     PP: gl.constexpr = triton.next_power_of_2(P)
     NW: gl.constexpr = gl.num_warps()
@@ -313,9 +322,12 @@ def _expert_picks(mb, u, R: gl.constexpr, M: gl.constexpr):
 
 @gluon.jit
 def live_rounds(mb, task, NB: gl.constexpr):
-    """Rounds of a CTA's ``task, task + grid, ..`` of a stage of ``NB``
+    """Count a CTA's stage rounds that reach a live unit.
+
+    Rounds of a CTA's ``task, task + grid, ..`` of a stage of ``NB``
     tasks a unit of the launch's experts (:func:`_expert_picks`) that reach
-    a live unit."""
+    a live unit.
+    """
     R: gl.constexpr = schedule.rows(mb.plan)
     M: gl.constexpr = up_rows(R)
     G: gl.constexpr = schedule.grid(mb.plan)

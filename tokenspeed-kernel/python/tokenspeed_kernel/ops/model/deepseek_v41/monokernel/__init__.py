@@ -81,7 +81,9 @@ class FusedFfnLayer:
 
 @dataclass(frozen=True)
 class IndexSelection:
-    """An index source's top-k selection for its attention front: the
+    """An index source's top-k selection for its attention front.
+
+    An index source's top-k selection for its attention front: the
     geometry the regular ``index_topk`` scores with and the outputs it fills.
 
     Attributes:
@@ -126,7 +128,9 @@ class IndexSelection:
 
 @dataclass(frozen=True)
 class CompressorWrite:
-    """A KV source's compressor write for its attention front: the step's
+    """A KV source's compressor write for its attention front.
+
+    A KV source's compressor write for its attention front: the step's
     pair plan and the caches the regular ``compress`` and ``write_global``
     fill.
 
@@ -421,7 +425,9 @@ def deepseek_v41_front_decode(
     entry: tuple | None,
     mixes: tuple[torch.Tensor, ...] | None,
 ) -> None:
-    """One decode step of a packed layer's attention front: wq_a_wkv, the q
+    """Run one decode step of a packed layer's attention front.
+
+    One decode step of a packed layer's attention front: wq_a_wkv, the q
     and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
     launch; for an index source also the indexer's query and its top-k
     selection. It exchanges nothing with other ranks.

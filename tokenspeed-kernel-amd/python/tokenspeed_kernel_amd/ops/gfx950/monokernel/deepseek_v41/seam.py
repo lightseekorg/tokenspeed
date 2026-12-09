@@ -144,8 +144,11 @@ def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
 
 
 def tail_stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
-    """The join stage of a launch with the next layer's boundary (the next
-    layer's front computes the mixes from its partials: :class:`MixOps`)."""
+    """Return the join stage of a launch with the next boundary.
+
+    The join stage of a launch with the next layer's boundary (the next
+    layer's front computes the mixes from its partials: :class:`MixOps`).
+    """
     (join,) = placement(bases, ("join",))
     return (
         Stage(
@@ -160,8 +163,11 @@ def tail_stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, .
 
 @aggregate
 class MixOps:
-    """A front's mix task (fmx): the layer's attention mixes from the
-    previous launch's join partials. The field names follow :class:`TailOps`."""
+    """The operands of a front's mix task (fmx).
+
+    A front's mix task (fmx): the layer's attention mixes from the
+    previous launch's join partials. The field names follow :class:`TailOps`.
+    """
 
     hc_scale: gl.tensor  # FP32 [3]
     hc_base: gl.tensor  # FP32 [24]
@@ -425,9 +431,12 @@ def seam_stage(
 
 @gluon.jit
 def load_fn(fn_ptr, task, H: gl.constexpr):
-    """The mixes' weights of seam task ``task``'s columns, a ``[partial,
+    """Load the mixes' weights of a seam task's columns.
+
+    The mixes' weights of seam task ``task``'s columns, a ``[partial,
     column]`` tile a stream: partial ``1 + j`` is mix ``j`` (0 and ``SP - 1``
-    are the squares)."""
+    are the squares).
+    """
     ml: gl.constexpr = _mix_layout(gl.num_warps())
     wj = gl.arange(0, 32, gl.SliceLayout(1, gl.SliceLayout(0, ml)))
     wc = task * COLUMNS + gl.arange(
@@ -462,12 +471,15 @@ def publish(
     SPR: gl.constexpr,
     part_out,
 ):
-    """Seam task ``task``'s collapse of the streams ``outs`` (``[RP, 32]``
+    """Publish a seam task's collapse and partial sums.
+
+    Seam task ``task``'s collapse of the streams ``outs`` (``[RP, 32]``
     each in :func:`_cols_layout`) with the mixes ``pre``: ``y`` as words
     under the task's flag (``YW``, ``YFLAG``), and the partial sums of
     ``y^2``, the 24 mixes (``fn``, from :func:`load_fn`) and the streams'
     squares (``SPR``), with ``part_out`` also to FP32 ``[R, T, SP]`` in
-    global memory (the next launch's mixes)."""
+    global memory (the next launch's mixes).
+    """
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     cl: gl.constexpr = _cols_layout(gl.num_warps())

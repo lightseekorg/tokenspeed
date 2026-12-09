@@ -73,8 +73,11 @@ def slice_k(rows: int) -> int:
 
 @gluon.constexpr_function
 def slice_n(rows):
-    """:func:`slice_k` at compile time (the JIT scanner refuses a call to a
-    plain helper)."""
+    """Return :func:`slice_k` at compile time.
+
+    :func:`slice_k` at compile time (the JIT scanner refuses a call to a
+    plain helper).
+    """
     return int(SPLIT_SLICE) if int(rows) <= int(SPLIT_ROWS) else int(SLICE)
 
 
@@ -112,9 +115,12 @@ class RouterOps:
 
 @gluon.jit
 def router_stage(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of router, for every row: its slice of ``bf16(y w)``
+    """Run task ``task`` of router for every row.
+
+    Task ``task`` of router, for every row: its slice of ``bf16(y w)``
     from the seam's ``y`` (the MoE input without its norm scale, so the
-    router waits on neither the norm nor xq) times the gate."""
+    router waits on neither the norm nor xq) times the gate.
+    """
     if schedule.rows(mb.plan) <= SPLIT_ROWS:
         _router_split(mb, task, ops, nops, H, STAGE)
     else:
@@ -123,9 +129,12 @@ def router_stage(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
 
 @gluon.jit
 def _router_split(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
-    """:func:`router_stage` of up to 16 rows: experts ``32 b ..`` over K
+    """Run :func:`router_stage` up to 16 rows.
+
+    :func:`router_stage` of up to 16 rows: experts ``32 b ..`` over K
     ``1024 s ..`` (task ``s * 12 + b``), the K split over the waves (a rank-3
-    MFMA), the waves' chains added at the end."""
+    MFMA), the waves' chains added at the end.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -198,8 +207,11 @@ def _router_split(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
 
 @gluon.jit
 def _router_rows(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
-    """:func:`router_stage` past 16 rows: experts ``16 b ..`` over K slice
-    ``s`` of 512 (task ``s * 24 + b``), wave ``w`` rows ``16 w ..``."""
+    """Run :func:`router_stage` past 16 rows.
+
+    :func:`router_stage` past 16 rows: experts ``16 b ..`` over K slice
+    ``s`` of 512 (task ``s * 24 + b``), wave ``w`` rows ``16 w ..``.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()

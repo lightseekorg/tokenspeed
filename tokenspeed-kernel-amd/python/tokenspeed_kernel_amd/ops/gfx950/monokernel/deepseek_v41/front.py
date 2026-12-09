@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The attention front of a DeepSeek V4.1 layer: from the attention input's
+"""The attention front of a DeepSeek V4.1 decode layer.
+
+The attention front of a DeepSeek V4.1 layer: from the attention input's
 group-32 E4M3 codes (the previous launch's xa) to the rotated query and this
 step's SWA rows, as TokenSpeed's gfx950 decode path computes them
 (``wq_a_wkv``, ``rmsnorm_quantize_fp8_group32``, ``wq_b`` and
@@ -103,8 +105,11 @@ def regions() -> tuple[tuple[str, int], ...]:
 def stages(
     bases: dict[str, int], rows: int, world: int, entry: bool
 ) -> tuple[Stage, ...]:
-    """The front's stages; with ``entry`` its input is the launch's entry's
-    (``entry.py``)."""
+    """Return the front's stages.
+
+    The front's stages; with ``entry`` its input is the launch's entry's
+    (``entry.py``).
+    """
     qkv, qn, kv, wqb = placement(bases, ("qkv", "qn", "kv", "wqb"))
     return (
         Stage(
@@ -182,10 +187,13 @@ def _stage_rows(
     ROW_BYTES: gl.constexpr,
     GROUPS: gl.constexpr,
 ):
-    """:func:`shared._stage_groups` for codes and exponents in two tensors:
+    """Copy 16 rows' E4M3 groups into LDS from two tensors.
+
+    :func:`shared._stage_groups` for codes and exponents in two tensors:
     ``GROUPS`` groups from column ``col0`` of 16 rows ``rows`` (``live`` of
     them), row-major ``ROW_BYTES`` codes and ``ROW_BYTES / 32`` exponents a
-    row."""
+    row.
+    """
     return shared.stage_steps(
         codes,
         rows * ROW_BYTES + col0,
@@ -200,9 +208,12 @@ def _stage_rows(
 
 @gluon.jit
 def qkv_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of qkv: split ``task % 5`` of columns ``64 (task // 5)
+    """Run task ``task`` of qkv: one split of 64 columns.
+
+    Task ``task`` of qkv: split ``task % 5`` of columns ``64 (task // 5)
     ..`` of ``[q | kv]`` for every row, as FP32 partials (qn and kv add the
-    splits: no split waits on another)."""
+    splits: no split waits on another).
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -247,11 +258,14 @@ def qkv_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.con
 
 @gluon.jit
 def _qkv_row(mb, row, col0, N: gl.constexpr):
-    """Row ``row``'s ``N`` columns of ``[q | kv]`` from ``col0``: the qkv
+    """Add a row's qkv split partials into BF16 columns.
+
+    Row ``row``'s ``N`` columns of ``[q | kv]`` from ``col0``: the qkv
     splits' partials, polled as they land, added in split order and rounded
     to BF16 (the GEMM's output), as FP32 ``[GP, 32]`` in
     :func:`moe_input._group_layout`: groups past the ``N / 32`` (to a power
-    of two ``GP``) are zero."""
+    of two ``GP``) are zero.
+    """
     G: gl.constexpr = N // 32
     GP: gl.constexpr = triton.next_power_of_2(G)
     # A pair a column a thread at most (no copies): GP / 16 columns.
@@ -335,8 +349,11 @@ def _pairs(x):
 
 @gluon.jit
 def _rope_pairs(even, odd, cs, pair, rope):
-    """``even, odd`` (columns ``2 p, 2 p + 1``) after ``_rotate_interleaved``
-    where ``rope``: cosine ``cs[pair]``, sine ``cs[32 + pair]``."""
+    """Rotate interleaved column pairs.
+
+    ``even, odd`` (columns ``2 p, 2 p + 1``) after ``_rotate_interleaved``
+    where ``rope``: cosine ``cs[pair]``, sine ``cs[32 + pair]``.
+    """
     cosine = gl.load(cs + pair, mask=rope, other=1.0)
     sine = gl.load(cs + ROPE_DIM // 2 + pair, mask=rope, other=0.0)
     lo = gl.where(rope, _rotate(even, odd, cosine, sine, False), even)
@@ -355,8 +372,11 @@ def _rotate(value, partner, cosine, sine, odd):
 
 @gluon.jit
 def kv_stage(mb, row, ops, page_stride, pages, EPS: gl.constexpr, STAGE: gl.constexpr):
-    """Row ``row`` of kv: ``swa_rope_insert``'s SWA row of its kv, in the
-    SWA cache of ``pages`` pages ``page_stride`` bytes apart."""
+    """Write row ``row``'s SWA record.
+
+    Row ``row`` of kv: ``swa_rope_insert``'s SWA row of its kv, in the
+    SWA cache of ``pages`` pages ``page_stride`` bytes apart.
+    """
     mb.stamp(STAGE, trace.START)
     x = _qkv_row(mb, row, Q_RANK, KV_DIM)
     mb.stamp(STAGE, trace.READY)
@@ -428,8 +448,11 @@ def wqb_weights(task, ops):
 
 @gluon.jit
 def wqb_stage(mb, task, ops, wts, STAGE: gl.constexpr):
-    """Task ``task`` of wqb: query columns ``32 task ..`` of every row, with
-    its weights ``wts`` from :func:`wqb_weights`."""
+    """Run task ``task`` of wqb: 32 query columns.
+
+    Task ``task`` of wqb: query columns ``32 task ..`` of every row, with
+    its weights ``wts`` from :func:`wqb_weights`.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -500,8 +523,11 @@ def iqb_weights(task, iops):
 
 @gluon.jit
 def _e2m1(x):
-    """``_e2m1_encode``: the E2M1 code of ``x`` (nearest, ties to the even
-    code), as int32."""
+    """Encode ``x`` as E2M1 codes.
+
+    ``_e2m1_encode``: the E2M1 code of ``x`` (nearest, ties to the even
+    code), as int32.
+    """
     a = gl.minimum(gl.abs(x), 6.0)
     code = (
         (a > 0.25).to(gl.int32)
@@ -517,9 +543,12 @@ def _e2m1(x):
 
 @gluon.jit
 def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
-    """Task ``task`` of iqb: index query columns ``32 task ..`` (group
+    """Run task ``task`` of iqb: 32 index query columns.
+
+    Task ``task`` of iqb: index query columns ``32 task ..`` (group
     ``task % 4`` of head ``task // 4``) of every row, with its weights
-    ``wts`` from :func:`iqb_weights`."""
+    ``wts`` from :func:`iqb_weights`.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)

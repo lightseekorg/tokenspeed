@@ -235,9 +235,12 @@ def _regular_moe(x, x8, x8s, module, shared, gate_w, bias):
 
 
 def _assert_mostly_close(got, want):
-    """The MoE output against the regular path's: the shared expert's sums
+    """Check the MoE output against the regular path's.
+
+    The MoE output against the regular path's: the shared expert's sums
     add in another order than the regular GEMM's, so some E4M3 codes of its
-    SiLU output sit one step off, and every output column moves a little."""
+    SiLU output sit one step off, and every output column moves a little.
+    """
     top = want.float().abs().max().item()
     close = torch.isclose(got, want, rtol=2**-6, atol=2**-7 * top)
     err = (got.float() - want.float()).abs().max().item()
