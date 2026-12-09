@@ -78,6 +78,7 @@ from cuda.bindings.driver import CUstream
 from cutlass import BFloat16, Float16, Float32, Int32, Int64, const_expr, cute
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental.cuda import tensor_map as tmap
 from quack.compile_utils import make_fake_tensor
 from tokenspeed_kernel.platform import current_platform
 
@@ -247,6 +248,23 @@ def _sts_f32x4(byte_addr: Int32, values, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ldg_b32x4(byte_addr: Int64, *, loc=None, ip=None):
+    """16-byte global load as four 32-bit words."""
+    value = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(byte_addr)],
+        "ld.global.v4.b32 {$0,$1,$2,$3}, [$4];",
+        "=r,=r,=r,=r,l",
+        False,
+        loc,
+        ip,
+    )
+    return [
+        Int32(llvm.extractvalue(T.i32(), value, [i], loc=loc, ip=ip)) for i in range(4)
+    ]
+
+
+@dsl_user_op
 def _sts_b32x4(byte_addr: Int32, words, *, loc=None, ip=None):
     """Store four 32-bit words to a 16-byte aligned shared-memory address."""
     _asm(
@@ -385,6 +403,219 @@ def _tmem_ld_x8_b32(tmem_addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tmem_ld_x8_f32(tmem_addr: Int32, *, loc=None, ip=None):
+    """Load 8 FP32 columns per lane from TMEM (32x32b.x8)."""
+    value = _asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [Int32(tmem_addr)],
+        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,r",
+        True,
+        loc,
+        ip,
+    )
+    return [
+        Float32(llvm.extractvalue(T.f32(), value, [i], loc=loc, ip=ip))
+        for i in range(8)
+    ]
+
+
+@dsl_user_op
+def _tmem_ld_x16_f32(tmem_addr: Int32, *, loc=None, ip=None):
+    """Load 16 FP32 columns per lane from TMEM (32x32b.x16)."""
+    regs = ",".join(f"${i}" for i in range(16))
+    value = _asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        [Int32(tmem_addr)],
+        f"tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{regs}}}, [$16];",
+        ",".join(["=f"] * 16 + ["r"]),
+        True,
+        loc,
+        ip,
+    )
+    return [
+        Float32(llvm.extractvalue(T.f32(), value, [i], loc=loc, ip=ip))
+        for i in range(16)
+    ]
+
+
+@dsl_user_op
+def _tmem_ld_x32_f32(tmem_addr: Int32, *, loc=None, ip=None):
+    """Load 32 FP32 columns per lane from TMEM (32x32b.x32)."""
+    regs = ",".join(f"${i}" for i in range(32))
+    value = _asm(
+        llvm.StructType.get_literal([T.f32()] * 32),
+        [Int32(tmem_addr)],
+        f"tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{regs}}}, [$32];",
+        ",".join(["=f"] * 32 + ["r"]),
+        True,
+        loc,
+        ip,
+    )
+    return [
+        Float32(llvm.extractvalue(T.f32(), value, [i], loc=loc, ip=ip))
+        for i in range(32)
+    ]
+
+
+@dsl_user_op
+def _tcgen05_mma_k32_bf16(
+    tmem_d: Int32,
+    a_desc: Int64,
+    b_desc: Int64,
+    idesc: Int32,
+    accumulate: Int32,
+    commit_bar: Int32,
+    do_commit: Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Issue two K16 BF16 tcgen05.mma steps for a 64B-swizzled K=32 tile."""
+    _asm(
+        None,
+        [
+            Int32(tmem_d),
+            Int64(a_desc),
+            Int64(b_desc),
+            Int32(idesc),
+            Int32(accumulate),
+            Int32(commit_bar),
+            Int32(do_commit),
+        ],
+        "{ .reg .pred e, p0, pt, pc; .reg .b64 a1, b1; "
+        "elect.sync _|e, 0xffffffff; "
+        "setp.eq.b32 pt, 0, 0; "
+        "setp.ne.b32 p0, $4, 0; "
+        "setp.ne.b32 pc, $6, 0; and.pred pc, pc, e; "
+        "add.s64 a1, $1, 2; add.s64 b1, $2, 2; "
+        "@e tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, $3, p0; "
+        "@e tcgen05.mma.cta_group::1.kind::f16 [$0], a1, b1, $3, pt; "
+        "@pc tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$5]; }",
+        "r,l,l,r,r,r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _tcgen05_mma_k64_bf16(
+    tmem_d: Int32,
+    a_desc: Int64,
+    b_desc: Int64,
+    idesc: Int32,
+    accumulate: Int32,
+    commit_bar: Int32,
+    do_commit: Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Issue four K16 BF16 tcgen05.mma steps for a 128B-swizzled K=64 tile."""
+    _asm(
+        None,
+        [
+            Int32(tmem_d),
+            Int64(a_desc),
+            Int64(b_desc),
+            Int32(idesc),
+            Int32(accumulate),
+            Int32(commit_bar),
+            Int32(do_commit),
+        ],
+        "{ .reg .pred e, p0, pt, pc; .reg .b64 a1, a2, a3, b1, b2, b3; "
+        "elect.sync _|e, 0xffffffff; "
+        "setp.eq.b32 pt, 0, 0; "
+        "setp.ne.b32 p0, $4, 0; "
+        "setp.ne.b32 pc, $6, 0; and.pred pc, pc, e; "
+        "add.s64 a1, $1, 2; add.s64 a2, $1, 4; add.s64 a3, $1, 6; "
+        "add.s64 b1, $2, 2; add.s64 b2, $2, 4; add.s64 b3, $2, 6; "
+        "@e tcgen05.mma.cta_group::1.kind::f16 [$0], $1, $2, $3, p0; "
+        "@e tcgen05.mma.cta_group::1.kind::f16 [$0], a1, b1, $3, pt; "
+        "@e tcgen05.mma.cta_group::1.kind::f16 [$0], a2, b2, $3, pt; "
+        "@e tcgen05.mma.cta_group::1.kind::f16 [$0], a3, b3, $3, pt; "
+        "@pc tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$5]; }",
+        "r,l,l,r,r,r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _store_shared_bf16x2_3term_pair(
+    is_even: Int32,
+    addr0: Int32,
+    addr1: Int32,
+    addr2: Int32,
+    val: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Split FP32 val = m0 + m1 + m2, pair (lane 2i, 2i+1) via xor-1 shuffle,
+    and store three bank-conflict-free 32-bit bf16x2 words from even lanes."""
+    _asm(
+        None,
+        [
+            Int32(is_even),
+            Int32(addr0),
+            Int32(addr1),
+            Int32(addr2),
+            Float32(val),
+        ],
+        "{ .reg .pred p; .reg .b16 b0, b1, b2; .reg .f32 f0, r1, f1, r2, o0, o1, o2; "
+        ".reg .b32 p0, p1, p2; "
+        "setp.ne.b32 p, $0, 0; "
+        "cvt.rn.bf16.f32 b0, $4; cvt.f32.bf16 f0, b0; sub.f32 r1, $4, f0; "
+        "cvt.rn.bf16.f32 b1, r1; cvt.f32.bf16 f1, b1; sub.f32 r2, r1, f1; "
+        "cvt.rn.bf16.f32 b2, r2; cvt.f32.bf16 r2, b2; "
+        "shfl.sync.bfly.b32 o0, f0, 1, 0x1f, 0xffffffff; "
+        "shfl.sync.bfly.b32 o1, f1, 1, 0x1f, 0xffffffff; "
+        "shfl.sync.bfly.b32 o2, r2, 1, 0x1f, 0xffffffff; "
+        "cvt.rn.bf16x2.f32 p0, o0, f0; "
+        "cvt.rn.bf16x2.f32 p1, o1, f1; "
+        "cvt.rn.bf16x2.f32 p2, o2, r2; "
+        "@p st.shared.b32 [$1], p0; "
+        "@p st.shared.b32 [$2], p1; "
+        "@p st.shared.b32 [$3], p2; }",
+        "r,r,r,r,f,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _store_shared_b32_zero_if(cond: Int32, addr: Int32, *, loc=None, ip=None):
+    """Predicated 32-bit zero store to SMEM."""
+    _asm(
+        None,
+        [Int32(cond), Int32(addr)],
+        "{ .reg .pred p; setp.ne.b32 p, $0, 0; @p st.shared.b32 [$1], 0; }",
+        "r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+def _smem_desc_s64b(smem_byte_addr: Int32) -> Int64:
+    """64-bit Blackwell tcgen05.mma SMEM descriptor for K-major SWIZZLE_64B."""
+    return ((Int64(smem_byte_addr) & Int64(0x3FFFF)) >> Int64(4)) | Int64(
+        (1 << 16) | (32 << 32) | (1 << 46) | (4 << 61)
+    )
+
+
+def _smem_desc_s128b(smem_byte_addr: Int32) -> Int64:
+    """64-bit Blackwell tcgen05.mma SMEM descriptor for K-major SWIZZLE_128B."""
+    return ((Int64(smem_byte_addr) & Int64(0x3FFFF)) >> Int64(4)) | Int64(
+        (1 << 16) | (64 << 32) | (1 << 46) | (2 << 61)
+    )
+
+
+@dsl_user_op
 def _tmem_wait_ld(*, loc=None, ip=None):
     _asm(None, [], "tcgen05.wait::ld.sync.aligned;", "~{memory}", True, loc, ip)
 
@@ -414,6 +645,107 @@ def _bulk_load(
         True,
         loc,
         ip,
+    )
+
+
+@dsl_user_op
+def _tma_load_3d(
+    smem_addr: Int32,
+    desc_ptr: Int64,
+    mbar_addr: Int32,
+    c0: Int32,
+    c1: Int32,
+    c2: Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """3D TMA tiled load into shared memory (normal L2 caching for reused weights)."""
+    _asm(
+        None,
+        [
+            Int32(smem_addr),
+            Int64(desc_ptr),
+            Int32(c0),
+            Int32(c1),
+            Int32(c2),
+            Int32(mbar_addr),
+        ],
+        "cp.async.bulk.tensor.3d.shared::cta.global.tile."
+        "mbarrier::complete_tx::bytes [$0], [$1, {$2, $3, $4}], [$5];",
+        "r,l,r,r,r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def _tma_load_4d_evict_first(
+    smem_addr: Int32,
+    desc_ptr: Int64,
+    mbar_addr: Int32,
+    c0: Int32,
+    c1: Int32,
+    c2: Int32,
+    c3: Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """4D TMA tiled load into shared memory with L2 evict-first hint."""
+    _asm(
+        None,
+        [
+            Int32(smem_addr),
+            Int64(desc_ptr),
+            Int32(c0),
+            Int32(c1),
+            Int32(c2),
+            Int32(c3),
+            Int32(mbar_addr),
+        ],
+        "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+        "cp.async.bulk.tensor.4d.shared::cta.global.tile."
+        "mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[$0], [$1, {$2, $3, $4, $5}], [$6], pol; }",
+        "r,l,r,r,r,r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+def _tma_s0_supported(checkpoint_state: torch.Tensor) -> bool:
+    """Whether checkpoint_state meets Blackwell 4D TMA 16B alignment and stride bounds."""
+    if checkpoint_state.dtype != torch.bfloat16:
+        return False
+    s0, s1, s2, s3 = checkpoint_state.stride()
+    return (
+        s3 == 1
+        and s2 == 128
+        and ((s0 | s1) & 7) == 0
+        and (checkpoint_state.data_ptr() & 15) == 0
+        and 0 < checkpoint_state.shape[0] < (1 << 31)
+        and s0 < (1 << 39)
+        and s1 < (1 << 39)
+    )
+
+
+def _make_s0_tmap(state: cute.Tensor):
+    """Build a 4D 128B-swizzled TMA descriptor for [pages, heads, 128, 128] BF16 state."""
+    return tmap.create_tensor_map_tiled(
+        global_address=state.iterator.toint(),
+        dtype=BFloat16,
+        global_dims=(128, 128, Int32(state.shape[1]), Int32(state.shape[0])),
+        global_strides=(
+            Int64(128 * 2 // 16),
+            Int64(state.stride[1]) * 2 // 16,
+            Int64(state.stride[0]) * 2 // 16,
+        ),
+        box_dims=(64, 128, 1, 1),
+        swizzle=tmap.TensorMapSwizzle.s128b,
+        l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
     )
 
 
@@ -551,6 +883,10 @@ class _Shared(NamedTuple):
     records: cute.Tensor | None
     tmem: cute.Tensor | None
     tmem_addr: Int32 | None
+    s0: cute.Tensor | None
+    s0_addr: Int32 | None
+    s0_barriers: object | None
+    fb_barriers: object | None
     token_barrier: object
     state_barrier: object
     weight_barrier: object
@@ -591,6 +927,7 @@ class RecoverSsmVerify:
         factored: bool,
         *,
         state_is_f32: bool,
+        state_aligned_16b: bool,
     ) -> None:
         # The value channels' history sums split the CTA into THREADS / VT
         # groups of threads; history block b lands in key split b's partial.
@@ -603,7 +940,7 @@ class RecoverSsmVerify:
         self.capacity = capacity
         self.bounded_gate = bounded_gate
         self.factored = factored
-        # Datacenter Blackwell (sm_100/103/107) whole-head tiles offload S_0
+        # Datacenter Blackwell (sm_100/sm_103/sm_107) whole-head tiles offload S_0
         # into 64 32-bit TMEM columns (128 BF16 key channels, two to a
         # column) and compute V-row = tidx projections without
         # SMEM partials. An FP32 state needs two tcgen05.ld per key split
@@ -617,15 +954,32 @@ class RecoverSsmVerify:
             and value_dim == 128
             and current_platform().arch_version.major == 10
         )
+        # 16B-aligned BF16 whole-head states (window >= 4) stream S_0 asynchronously
+        # via 4D TMA into tcgen05.mma (SS mode, 3-term BF16 residual M' = M_0 + M_1 + M_2);
+        # small windows (W < 4) and odd-stride states keep the low-overhead TMEM path.
+        self.use_tma_s0 = self.use_tmem and state_aligned_16b and window >= 4
+        self.mma_n = _round_up(6 * window, 8) if self.use_tma_s0 else 0
+        # 4 K-tiles of [mma_n rows x 32 BF16] = 4 * mma_n * 64 bytes = 64 * mma_n FP32 words.
+        self.mma_b_words = 64 * self.mma_n if self.use_tma_s0 else 0
         self.padded_columns = _round_up(2 * window, 4)
         self.column_vectors = self.padded_columns // 4
         # tile_times_columns works on multiples of 16 rows, so the factored
         # rows round up to one; the TMEM path does not use it and keeps only
         # the 2 * window active rows.
+        # On the TMA+MMA path, factored norms & pair sums use 0 extra_rows:
+        # diagonal items read shared.tokens directly (Warp 0), while off-diagonal
+        # items store only W-1 rows of k_j * e^{-G_j} in the unused tail of
+        # history_rows (Warps 1..3), saving 5 KiB SMEM (6 CTAs/SM) and doing
+        # only W*(W+2) reductions total instead of 4x that.
+        self.tma_in_reg_factored = self.use_tma_s0 and factored
         self.extra_rows = (
-            (2 * window if self.use_tmem else _round_up(2 * window, 16))
-            if factored
-            else 0
+            0
+            if self.tma_in_reg_factored
+            else (
+                (2 * window if self.use_tmem else _round_up(2 * window, 16))
+                if factored
+                else 0
+            )
         )
         self.tile_rows = value_tile_rows + self.extra_rows
         self.rows_per_thread = self.tile_rows // 16
@@ -635,6 +989,15 @@ class RecoverSsmVerify:
         # records fit behind them.
         self.history_row = self.extra_rows if self.use_tmem else self.tile_rows
         self.history_rows = _round_up(max(capacity - window, 0), 16)
+        # _store_history_rows writes blocks of history_rows // 4 rows; place
+        # kg_row strictly past every block that can ever be written for count <= capacity - window.
+        hist_block = self.history_rows // 4
+        self.used_history_rows = (
+            _round_up(max(capacity - window, 0), hist_block) if hist_block > 0 else 0
+        )
+        self.kg_rows = (window - 1) if self.tma_in_reg_factored else 0
+        self.kg_row = self.used_history_rows if self.tma_in_reg_factored else 0
+        self.use_tma_gate = False
         # A 128-row tile starts its record loads (its key channel's keys and
         # decays, its value channel's u) with the CTA, so they fly during the
         # token and base copies; at two CTAs per SM it has registers to spare
@@ -693,8 +1056,18 @@ class RecoverSsmVerify:
         # The +4 words shift consecutive rows and splits across shared-memory banks.
         self.partial_row_stride = self.padded_columns + 4
         self.partial_split_stride = self.tile_rows * self.partial_row_stride + 4
-        self.tile_only_words = (self.extra_rows + self.history_rows) * key_dim
-        if self.use_tmem:
+        # Full 32 KiB S_0 lands in prologue; extra_rows + history_rows finish
+        # before Pack B, so B aliases them at tile_addr (1024B aligned).
+        self.tile_only_words = max(
+            (self.extra_rows + self.history_rows) * key_dim,
+            (self.kg_row + self.kg_rows) * key_dim,
+            self.mma_b_words,
+        )
+        if self.use_tma_s0:
+            # 16 KiB S_0 uses 1x 16 KiB SWIZZLE_128B (K=0..63 in prologue,
+            # K=64..127 overlapped in Phase 2); tile holds history_rows/B + M.
+            self.tile_words = self.tile_only_words + key_dim * self.padded_columns
+        elif self.use_tmem:
             # 16 KiB (4 KiB/warp) XOR-swizzled GMEM->TMEM staging aliases the
             # combined post-load tile (extra_rows + history_rows) and columns M.
             self.tile_words = max(
@@ -718,8 +1091,10 @@ class RecoverSsmVerify:
         self.token_elems = window * (3 * key_dim + value_tile_rows)
         self.gate_step_words = 0 if factored else window * key_dim
         self.norm_words = 0
-        # 512 bytes cover alignment padding between regions and the four mbarriers.
+        # 512 bytes cover alignment padding between regions and the mbarriers.
         columns_bytes = 0 if self.use_tmem else 4 * key_dim * self.padded_columns
+        s0_bytes = 16384 if self.use_tma_s0 else 0
+        slack_bytes = 256 if self.use_tma_s0 else 512
         self.smem_bytes = (
             4 * self.tile_words
             + columns_bytes
@@ -727,8 +1102,9 @@ class RecoverSsmVerify:
             + 4 * self.sums.words
             + 4 * self.history_words
             + 2 * self.token_elems
+            + s0_bytes
             + (16 if self.use_tmem else 0)
-            + 512
+            + slack_bytes
         )
 
     # Shared-memory index maps, each used by both the producer and the consumer.
@@ -778,7 +1154,7 @@ class RecoverSsmVerify:
         lower_bound: Float32,
         stream: CUstream,
     ):
-        self.kernel(
+        args = (
             q.iterator,
             k.iterator,
             v.iterator,
@@ -801,20 +1177,137 @@ class RecoverSsmVerify:
             correction.stride[0],
             correction.stride[1],
             correction.stride[2],
-        ).launch(
-            grid=[
-                self.value_dim // self.value_tile_rows,
-                state_indices.shape[0],
-                q.shape[1],
-            ],
-            block=[THREADS, 1, 1],
-            smem=self.smem_bytes,
-            stream=stream,
+        )
+        grid = [
+            self.value_dim // self.value_tile_rows,
+            state_indices.shape[0],
+            q.shape[1],
+        ]
+        if const_expr(self.use_tma_s0):
+            s0_tmap = _make_s0_tmap(retained[0])
+            self.kernel_tma(s0_tmap, *args).launch(
+                grid=grid,
+                block=[THREADS, 1, 1],
+                smem=self.smem_bytes,
+                stream=stream,
+            )
+        else:
+            self.kernel(*args).launch(
+                grid=grid,
+                block=[THREADS, 1, 1],
+                smem=self.smem_bytes,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel_tma(
+        self,
+        s0_tmap: cutlass.GridConstant[tmap.TensorMap],
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        a_log,
+        dt_bias,
+        retained: tuple,
+        correction,
+        out,
+        query_start_loc,
+        state_indices,
+        lower_bound: Float32,
+        q_token_stride: Int64,
+        k_token_stride: Int64,
+        v_token_stride: Int64,
+        gate_token_stride: Int64,
+        beta_token_stride: Int64,
+        out_token_stride: Int64,
+        correction_slot_stride: Int64,
+        correction_head_stride: Int64,
+        correction_position_stride: Int64,
+    ):
+        self._kernel_body(
+            s0_tmap,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            a_log,
+            dt_bias,
+            retained,
+            correction,
+            out,
+            query_start_loc,
+            state_indices,
+            lower_bound,
+            q_token_stride,
+            k_token_stride,
+            v_token_stride,
+            gate_token_stride,
+            beta_token_stride,
+            out_token_stride,
+            correction_slot_stride,
+            correction_head_stride,
+            correction_position_stride,
         )
 
     @cute.kernel
     def kernel(
         self,
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        a_log,
+        dt_bias,
+        retained: tuple,
+        correction,
+        out,
+        query_start_loc,
+        state_indices,
+        lower_bound: Float32,
+        q_token_stride: Int64,
+        k_token_stride: Int64,
+        v_token_stride: Int64,
+        gate_token_stride: Int64,
+        beta_token_stride: Int64,
+        out_token_stride: Int64,
+        correction_slot_stride: Int64,
+        correction_head_stride: Int64,
+        correction_position_stride: Int64,
+    ):
+        self._kernel_body(
+            None,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            a_log,
+            dt_bias,
+            retained,
+            correction,
+            out,
+            query_start_loc,
+            state_indices,
+            lower_bound,
+            q_token_stride,
+            k_token_stride,
+            v_token_stride,
+            gate_token_stride,
+            beta_token_stride,
+            out_token_stride,
+            correction_slot_stride,
+            correction_head_stride,
+            correction_position_stride,
+        )
+
+    @cute.jit
+    def _kernel_body(
+        self,
+        s0_tmap,
         q,
         k,
         v,
@@ -890,6 +1383,10 @@ class RecoverSsmVerify:
                 # The early record loads branch on it at once.
                 count = applied_length(count, self.capacity - W)
             history_keys, history_decays, history_us = self._early_history_registers()
+            recover_preload_hist = self.use_tma_s0 and self.history_rows > 0
+            if const_expr(recover_preload_hist):
+                history_keys = cute.make_rmem_tensor((self.history_rows,), Float32)
+                history_decays = cute.make_rmem_tensor((self.history_rows,), Float32)
             self._start_early_history(
                 retained,
                 slot,
@@ -904,12 +1401,29 @@ class RecoverSsmVerify:
             if tidx == 0:
                 cute.arch.mbarrier_init(shared.token_barrier, 1)
                 cute.arch.mbarrier_init(shared.state_barrier, 1)
+                if const_expr(self.use_tma_s0):
+                    for bi in cutlass.range_constexpr(3):
+                        cute.arch.mbarrier_init(shared.s0_barriers + bi, 1)
             cute.arch.mbarrier_init_fence()
             if tidx == 0:
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     shared.token_barrier, W * (3 * K + VT) * 2
                 )
             cute.arch.barrier()
+            if const_expr(self.use_tma_s0):
+                self._start_tma_s0_prologue(shared, s0_tmap, live_page, head, tidx)
+            if const_expr(recover_preload_hist):
+                rec_cnt = applied_length(count, self.capacity - W)
+                if rec_cnt > 0:
+                    self._load_history_channel(
+                        retained,
+                        slot,
+                        head,
+                        rec_cnt,
+                        tidx,
+                        history_keys,
+                        history_decays,
+                    )
             self._copy_token_rows(
                 shared,
                 q,
@@ -953,7 +1467,7 @@ class RecoverSsmVerify:
                 shared.sums[self.sums.beta + tidx] = _div(
                     Float32(1.0), Float32(1.0) + _exp(-raw_beta)
                 )
-            if const_expr(self.use_tmem):
+            if const_expr(self.use_tmem and not self.use_tma_s0):
                 self._load_base_tile(
                     shared,
                     retained,
@@ -986,8 +1500,12 @@ class RecoverSsmVerify:
                 history_keys,
                 history_decays,
                 history_us,
-                False,
+                recover_preload_hist,
                 tmem_warp,
+                s0_tmap,
+                live_page,
+                None,
+                False,
             )
 
             # Phase 3, one thread per value channel.
@@ -1061,6 +1579,10 @@ class RecoverSsmVerify:
         early_us,
         channel_loaded: cutlass.Constexpr[bool],
         tmem_warp: Int32,
+        s0_tmap=None,
+        live_page: Int64 = Int64(0),
+        early_gates=None,
+        us_loaded: cutlass.Constexpr[bool] = False,
     ):
         """Phases 1 and 2 on the token rows in shared memory.
 
@@ -1115,7 +1637,9 @@ class RecoverSsmVerify:
                         history_keys,
                         history_decays,
                     )
-            steps = self._key_channel(shared, tidx, gate_bias, gate_scale, lower_bound)
+            steps = self._key_channel(
+                shared, tidx, gate_bias, gate_scale, lower_bound, early_gates
+            )
             if const_expr(self.defer_window_records):
                 for t in cutlass.range_constexpr(W):
                     decay_steps[t] = steps[t]
@@ -1161,8 +1685,13 @@ class RecoverSsmVerify:
                         shared, history_keys, history_decays, record_start, tidx
                     )
         cute.arch.barrier()
-
-        if const_expr(not self.factored):
+        if const_expr(self.tma_in_reg_factored):
+            # 4-warp balanced factored sums (Warp 0: 3W diag from tokens;
+            # Warps 1..3: off-diag from kg_row + M); _finalize_coefficients &
+            # _store_key_records run in Step 4 overlapped with S_0 K=64..127 TMA!
+            self._tma_fast_factored_sums(shared, warp, lane)
+            cute.arch.barrier()
+        elif const_expr(not self.factored):
             self._pairwise_sums(shared, tidx, lane)
             cute.arch.barrier()
             self._finalize_coefficients(shared.sums, tidx)
@@ -1184,22 +1713,59 @@ class RecoverSsmVerify:
         projections = None
         if const_expr(self.use_tmem):
             projections = cute.make_rmem_tensor((2 * W,), Float32)
-            if const_expr(has_history):
-                if record_start > 0:
-                    self._history_times_columns(shared, record_start, warp, lane)
-                    cute.arch.barrier()
-                    self._tmem_project_and_history(
-                        shared,
-                        retained,
-                        record_slot,
-                        record_head,
-                        record_start,
-                        value_start,
-                        tidx,
-                        tmem_warp,
-                        projections,
-                        True,
-                    )
+            if const_expr(self.use_tma_s0):
+                # Single unified TMA+MMA path: overlaps _finalize_coefficients,
+                # _store_key_records, and u @ D with S_0 K=64..127 TMA!
+                self._tma_mma_project_and_history(
+                    shared,
+                    s0_tmap,
+                    live_page,
+                    retained,
+                    record_slot,
+                    record_head,
+                    record_start,
+                    records_keys,
+                    valid_tokens,
+                    value_start,
+                    tidx,
+                    warp,
+                    lane,
+                    tmem_warp,
+                    projections,
+                    has_history and self.history_rows > 0,
+                    early_us,
+                    us_loaded,
+                )
+            else:
+                if const_expr(has_history):
+                    if record_start > 0:
+                        self._history_times_columns(shared, record_start, warp, lane)
+                        cute.arch.barrier()
+                        self._tmem_project_and_history(
+                            shared,
+                            retained,
+                            record_slot,
+                            record_head,
+                            record_start,
+                            value_start,
+                            tidx,
+                            tmem_warp,
+                            projections,
+                            True,
+                        )
+                    else:
+                        self._tmem_project_and_history(
+                            shared,
+                            retained,
+                            record_slot,
+                            record_head,
+                            record_start,
+                            value_start,
+                            tidx,
+                            tmem_warp,
+                            projections,
+                            False,
+                        )
                 else:
                     self._tmem_project_and_history(
                         shared,
@@ -1213,37 +1779,26 @@ class RecoverSsmVerify:
                         projections,
                         False,
                     )
-            else:
-                self._tmem_project_and_history(
+                if const_expr(self.factored):
+                    self._tmem_factored_sums(shared, tidx, lane)
+                    cute.arch.barrier()
+                    self._finalize_coefficients(shared.sums, tidx)
+                    cute.arch.barrier()
+                else:
+                    cute.arch.barrier()
+            # On use_tma_s0, _store_key_records already ran overlapped with S_0 K=64..127 TMA.
+            if const_expr(not self.use_tma_s0):
+                # A TMEM tile spans the whole head, so split_value is False.
+                self._store_key_records(
                     shared,
                     retained,
                     record_slot,
                     record_head,
                     record_start,
-                    value_start,
+                    records_keys,
+                    valid_tokens,
                     tidx,
-                    tmem_warp,
-                    projections,
-                    False,
                 )
-            if const_expr(self.factored):
-                self._tmem_factored_sums(shared, tidx, lane)
-                cute.arch.barrier()
-                self._finalize_coefficients(shared.sums, tidx)
-                cute.arch.barrier()
-            else:
-                cute.arch.barrier()
-            # A TMEM tile spans the whole head, so split_value is False.
-            self._store_key_records(
-                shared,
-                retained,
-                record_slot,
-                record_head,
-                record_start,
-                records_keys,
-                valid_tokens,
-                tidx,
-            )
             return decay_steps, projections
 
         if const_expr(has_history and not self.merge_history_pass):
@@ -1458,9 +2013,20 @@ class RecoverSsmVerify:
 
     def _allocate_shared(self) -> _Shared:
         smem = cutlass.memory.SmemAllocator()
+        # Allocate TMA S_0 first at offset 0 so its base satisfies 1024B
+        # alignment for both 64B and 128B hardware swizzle with zero padding.
+        s0 = None
+        s0_addr = None
+        if const_expr(self.use_tma_s0):
+            s0 = smem.allocate_tensor(
+                BFloat16, cute.make_layout((128 * 64,)), byte_alignment=1024
+            )
+            s0_addr = Int32(s0.iterator.toint())
         if const_expr(self.use_tmem):
             scratch = smem.allocate_tensor(
-                Float32, cute.make_layout((self.tile_words,)), byte_alignment=128
+                Float32,
+                cute.make_layout((self.tile_words,)),
+                byte_alignment=1024 if self.use_tma_s0 else 128,
             )
             tile = cute.make_tensor(
                 scratch.iterator, cute.make_layout((self.tile_words,))
@@ -1513,7 +2079,12 @@ class RecoverSsmVerify:
                 Int32, cute.make_layout((1,)), byte_alignment=16
             )
             tmem_addr = Int32(tmem.iterator.toint())
-        barriers = smem.allocate_array(Int64, num_elems=5 if self.copy_records else 4)
+        num_barriers = (
+            10
+            if self.use_tma_gate
+            else (7 if self.use_tma_s0 else (5 if self.copy_records else 4))
+        )
+        barriers = smem.allocate_array(Int64, num_elems=num_barriers)
         return _Shared(
             tile=tile,
             tile_addr=Int32(tile.iterator.toint()),
@@ -1529,6 +2100,10 @@ class RecoverSsmVerify:
             records=records,
             tmem=tmem,
             tmem_addr=tmem_addr,
+            s0=s0,
+            s0_addr=s0_addr,
+            s0_barriers=barriers + 4 if self.use_tma_s0 else None,
+            fb_barriers=barriers + 7 if self.use_tma_gate else None,
             token_barrier=barriers,
             state_barrier=barriers + 1,
             weight_barrier=barriers + 2,
@@ -1713,6 +2288,342 @@ class RecoverSsmVerify:
         cute.arch.barrier()
 
     @cute.jit
+    def _start_tma_s0_prologue(
+        self,
+        shared: _Shared,
+        s0_tmap,
+        page: Int64,
+        head: Int32,
+        tidx: Int32,
+    ):
+        """Launch the first 16 KiB 128B-swizzled TMA K-half (K=0..63) of S_0 asynchronously."""
+        if tidx == 0:
+            desc_ptr = s0_tmap.get_ptr().toint()
+            bar = shared.s0_barriers
+            cute.arch.mbarrier_arrive_and_expect_tx(bar, 16384)
+            _tma_load_4d_evict_first(
+                shared.s0_addr,
+                desc_ptr,
+                Int32(bar.toint()),
+                Int32(0),
+                Int32(0),
+                Int32(head),
+                Int32(page),
+            )
+
+    @cute.jit
+    def _tma_fast_factored_sums(self, shared: _Shared, warp: Int32, lane: Int32):
+        """4-warp balanced factored norms & pair sums (W*(W+2) reductions total).
+
+        Warp 0 computes the 3W diagonal items (key_norm, query_norm,
+        query_key_pairs[t, t]) directly from ``shared.tokens`` in 3-wide
+        interleaved butterfly reductions. Warps 1..3 split ``column_vectors``
+        to compute the W*(W-1) off-diagonal pairs from ``kg_row`` and ``M``
+        using 128-bit ``_lds_f32x4`` and 4-wide interleaved butterfly reductions.
+        """
+        K = self.key_dim
+        W = self.window
+        active_cols = 2 * W
+        table = self.sums
+        chunk = lane // KEY_SPLITS
+        split = lane % KEY_SPLITS
+        key0 = 32 * chunk + 4 * split
+        if warp == 0:
+            for t in cutlass.range_constexpr(W):
+                kt = _lds_bf16x4(shared.tokens_addr + (self.token_k + t * K + key0) * 2)
+                qt = _lds_bf16x4(shared.tokens_addr + (self.token_q + t * K + key0) * 2)
+                kn = kt[0] * kt[0] + kt[1] * kt[1] + kt[2] * kt[2] + kt[3] * kt[3]
+                qn = qt[0] * qt[0] + qt[1] * qt[1] + qt[2] * qt[2] + qt[3] * qt[3]
+                qk = qt[0] * kt[0] + qt[1] * kt[1] + qt[2] * kt[2] + qt[3] * kt[3]
+                for off in (16, 8, 4, 2, 1):
+                    kn = kn + cute.arch.shuffle_sync_bfly(
+                        kn, offset=off, mask=-1, mask_and_clamp=31
+                    )
+                    qn = qn + cute.arch.shuffle_sync_bfly(
+                        qn, offset=off, mask=-1, mask_and_clamp=31
+                    )
+                    qk = qk + cute.arch.shuffle_sync_bfly(
+                        qk, offset=off, mask=-1, mask_and_clamp=31
+                    )
+                if lane == 0:
+                    shared.sums[table.key_norm + t] = kn
+                    shared.sums[table.query_norm + t] = qn
+                    shared.sums[table.query_key_pairs + t * W + t] = qk
+        else:
+            for vec in cutlass.range_constexpr(self.column_vectors):
+                if warp == (vec % 3) + 1:
+                    c0 = 4 * vec
+                    ncols = min(4, active_cols - c0)
+                    max_j = max(
+                        ((c0 + i) if (c0 + i) < W else (c0 + i - W)) - 1
+                        for i in range(ncols)
+                    )
+                    if const_expr(max_j >= 0):
+                        m_rows = [
+                            _lds_f32x4(
+                                shared.columns_addr
+                                + self._column_offset(chunk, within, split, c0) * 4
+                            )
+                            for within in range(4)
+                        ]
+                        accs = []
+                        dsts = []
+                        for j in cutlass.range_constexpr(max_j + 1):
+                            kg = _lds_f32x4(
+                                shared.tile_addr + ((self.kg_row + j) * K + key0) * 4
+                            )
+                            for idx_c in cutlass.range_constexpr(ncols):
+                                c = c0 + idx_c
+                                t = c if c < W else c - W
+                                if const_expr(j < t):
+                                    accs.append(
+                                        kg[0] * m_rows[0][idx_c]
+                                        + kg[1] * m_rows[1][idx_c]
+                                        + kg[2] * m_rows[2][idx_c]
+                                        + kg[3] * m_rows[3][idx_c]
+                                    )
+                                    dsts.append(
+                                        (table.key_pairs + t * W + j)
+                                        if c < W
+                                        else (table.query_key_pairs + t * W + j)
+                                    )
+                        n_items = len(accs)
+                        for b0 in cutlass.range_constexpr(0, n_items, 4):
+                            b1 = min(b0 + 4, n_items)
+                            vals = [accs[i] for i in range(b0, b1)]
+                            for off in (16, 8, 4, 2, 1):
+                                vals = [
+                                    v
+                                    + cute.arch.shuffle_sync_bfly(
+                                        v, offset=off, mask=-1, mask_and_clamp=31
+                                    )
+                                    for v in vals
+                                ]
+                            if lane == 0:
+                                for bi in cutlass.range_constexpr(b1 - b0):
+                                    shared.sums[dsts[b0 + bi]] = vals[bi]
+
+    @cute.jit
+    def _tma_mma_project_and_history(
+        self,
+        shared: _Shared,
+        s0_tmap,
+        page: Int64,
+        retained: tuple,
+        record_slot: Int64,
+        record_head: Int32,
+        record_start: Int32,
+        records_keys: Int32,
+        valid_tokens: Int32,
+        value_start: Int32,
+        tidx: Int32,
+        warp: Int32,
+        lane: Int32,
+        tmem_warp: Int32,
+        projections,
+        has_history: cutlass.Constexpr[bool],
+        early_us=None,
+        us_loaded: cutlass.Constexpr[bool] = False,
+    ):
+        """Compute P = S_0 @ (diag(d_c) M) + U_hist @ D via 3-term BF16 tcgen05.mma (SS).
+
+        Factored sums were already computed in registers during Phase 1 (no extra_rows
+        in SMEM, enabling 6 CTAs/SM). Uses 1x 16 KiB SWIZZLE_128B S_0 buffer (K=0..63
+        in prologue, K=64..127 overlapped with u @ D).
+        """
+        W = self.window
+        active_cols = 2 * W
+        mma_n = self.mma_n
+        columns = self.padded_columns
+        max_hist = max(self.capacity - W, 0)
+        preload_u = has_history and max_hist <= 16
+
+        # 1. Start parallel burst of all history u[p] loads before _history_times_columns.
+        us = early_us
+        if const_expr(not us_loaded):
+            us = cute.make_rmem_tensor((max(max_hist, 1) if preload_u else 1,), Float32)
+        if const_expr(has_history):
+            if record_start > 0:
+                if const_expr(preload_u and not us_loaded):
+                    correction = retained[1]
+                    u_row = correction.iterator + (
+                        record_slot * correction.stride[0]
+                        + Int64(record_head) * correction.stride[1]
+                        + Int64(value_start + tidx)
+                    )
+                    last = record_start - 1
+                    for p in cutlass.range_constexpr(max_hist):
+                        at = Int64(cutlass.min(Int32(p), last))
+                        us[p] = _ldg_f32_if(
+                            Int32(p < record_start),
+                            (u_row + at * correction.stride[2]).toint(),
+                        )
+                self._history_times_columns(shared, record_start, warp, lane)
+                cute.arch.barrier()
+
+        # 2. Pack conflict-free 32-bit bf16x2 SWIZZLE_128B B = [M_0 | M_1 | M_2]
+        # at shared.tile_addr (1024B aligned, reusing history_rows slot).
+        chunk = tidx // 32
+        split = (tidx % 32) // 4
+        within = tidx % 4
+        m_vals = []
+        for vec in cutlass.range_constexpr(self.column_vectors):
+            offset = self._column_offset(chunk, within, split, 4 * vec)
+            m_vals += _lds_f32x4(shared.columns_addr + offset * 4)
+        dc = Float32(1.0)
+        if const_expr(has_history):
+            if record_start > 0:
+                dc = shared.history[self.history_decay + tidx]
+        b_base_addr = shared.tile_addr
+        b_block_bytes = mma_n * 128
+        kb = tidx // 64
+        k_in = tidx % 64
+        b_block_base = b_base_addr + kb * b_block_bytes
+        is_even = Int32((k_in & 1) == 0)
+        c_chunk = k_in // 8
+        elem2 = (k_in % 8) * 2
+        sw_offs = [((c_chunk ^ s) * 16 + elem2) for s in range(8)]
+        for col in cutlass.range_constexpr(active_cols):
+            val = m_vals[col] * dc if const_expr(has_history) else m_vals[col]
+            r0 = col
+            r1 = active_cols + col
+            r2 = 2 * active_cols + col
+            a0 = b_block_base + r0 * 128 + sw_offs[r0 & 7]
+            a1 = b_block_base + r1 * 128 + sw_offs[r1 & 7]
+            a2 = b_block_base + r2 * 128 + sw_offs[r2 & 7]
+            _store_shared_bf16x2_3term_pair(is_even, a0, a1, a2, val)
+        for pad_r in cutlass.range_constexpr(3 * active_cols, mma_n):
+            ap = b_block_base + pad_r * 128 + sw_offs[pad_r & 7]
+            _store_shared_b32_zero_if(is_even, ap)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier()
+
+        # 3. Warp 0 runs K=0..63 MMA (already landed in prologue) and launches
+        # the single 16 KiB 128B-swizzled TMA for K=64..127.
+        s0_full = shared.s0_barriers
+        mma_empty = shared.s0_barriers + 1
+        mma_done = shared.s0_barriers + 2
+        idesc = Int32(
+            (1 << 4) | (1 << 7) | (1 << 10) | ((mma_n >> 3) << 17) | ((128 >> 4) << 24)
+        )
+        if warp == 0:
+            tmem_base = shared.tmem[0]
+            desc_ptr = s0_tmap.get_ptr().toint()
+            cute.arch.mbarrier_wait(s0_full, 0)
+            _tmem_fence_after_sync()
+            _tcgen05_mma_k64_bf16(
+                tmem_base,
+                _smem_desc_s128b(shared.s0_addr),
+                _smem_desc_s128b(b_base_addr),
+                idesc,
+                Int32(0),
+                Int32(mma_empty.toint()),
+                Int32(1),
+            )
+            cute.arch.mbarrier_wait(mma_empty, 0)
+            if lane == 0:
+                cute.arch.mbarrier_arrive_and_expect_tx(s0_full, 16384)
+                _tma_load_4d_evict_first(
+                    shared.s0_addr,
+                    desc_ptr,
+                    Int32(s0_full.toint()),
+                    Int32(64),
+                    Int32(0),
+                    Int32(record_head),
+                    Int32(page),
+                )
+
+        # 4. Overlap _finalize_coefficients, _store_key_records, and history u @ D
+        # with S_0 K=64..127 TMA on all 4 warps (hides HBM latency even at L0!).
+        if const_expr(self.tma_in_reg_factored):
+            self._finalize_coefficients(shared.sums, tidx)
+            cute.arch.barrier()
+        self._store_key_records(
+            shared,
+            retained,
+            record_slot,
+            record_head,
+            record_start,
+            records_keys,
+            valid_tokens,
+            tidx,
+        )
+        hist_sum = cute.make_rmem_tensor((active_cols,), Float32)
+        if const_expr(has_history):
+            hist_sum.fill(0.0)
+            if record_start > 0:
+                if const_expr(preload_u):
+                    for p in cutlass.range_constexpr(max_hist):
+                        if p < record_start:
+                            u = us[p]
+                            d_row = []
+                            for vec in cutlass.range_constexpr(self.column_vectors):
+                                d_addr = (
+                                    shared.history_addr + (p * columns + 4 * vec) * 4
+                                )
+                                d_row += _lds_f32x4(d_addr)
+                            for n in cutlass.range_constexpr(0, active_cols, 2):
+                                hist_sum[n], hist_sum[n + 1] = (
+                                    cute.arch.fma_packed_f32x2(
+                                        (u, u),
+                                        (d_row[n], d_row[n + 1]),
+                                        (hist_sum[n], hist_sum[n + 1]),
+                                    )
+                                )
+                else:
+                    correction = retained[1]
+                    u_row = correction.iterator + (
+                        record_slot * correction.stride[0]
+                        + Int64(record_head) * correction.stride[1]
+                        + Int64(value_start + tidx)
+                    )
+                    for p in cutlass.range(record_start, unroll=1):
+                        u = _load(u_row, Int64(p) * correction.stride[2])
+                        d_row = []
+                        for vec in cutlass.range_constexpr(self.column_vectors):
+                            d_addr = shared.history_addr + (p * columns + 4 * vec) * 4
+                            d_row += _lds_f32x4(d_addr)
+                        for n in cutlass.range_constexpr(0, active_cols, 2):
+                            hist_sum[n], hist_sum[n + 1] = cute.arch.fma_packed_f32x2(
+                                (u, u),
+                                (d_row[n], d_row[n + 1]),
+                                (hist_sum[n], hist_sum[n + 1]),
+                            )
+
+        # 5. Warp 0 issues K=64..127 tcgen05.mma + commit(mma_done), then load TMEM.
+        if warp == 0:
+            tmem_base = shared.tmem[0]
+            cute.arch.mbarrier_wait(s0_full, 1)
+            _tcgen05_mma_k64_bf16(
+                tmem_base,
+                _smem_desc_s128b(shared.s0_addr),
+                _smem_desc_s128b(b_base_addr + b_block_bytes),
+                idesc,
+                Int32(1),
+                Int32(mma_done.toint()),
+                Int32(1),
+            )
+        cute.arch.mbarrier_wait(mma_done, 0)
+        _tmem_fence_after_sync()
+        d_vals = []
+        col_off = 0
+        if const_expr(mma_n >= 32):
+            d_vals += _tmem_ld_x32_f32(tmem_warp)
+            col_off += 32
+        if const_expr(mma_n - col_off >= 16):
+            d_vals += _tmem_ld_x16_f32(tmem_warp + col_off)
+            col_off += 16
+        if const_expr(mma_n - col_off >= 8):
+            d_vals += _tmem_ld_x8_f32(tmem_warp + col_off)
+            col_off += 8
+        _tmem_wait_ld()
+        for c in cutlass.range_constexpr(active_cols):
+            val = (d_vals[c] + d_vals[active_cols + c]) + d_vals[2 * active_cols + c]
+            if const_expr(has_history):
+                val = val + hist_sum[c]
+            projections[c] = val
+
+    @cute.jit
     def _prefetch_records(
         self,
         retained: tuple,
@@ -1776,12 +2687,15 @@ class RecoverSsmVerify:
         gate_bias: Float32,
         gate_scale: Float32,
         lower_bound: Float32,
+        early_gates=None,
     ):
         """Phase 1 for one key channel: its gates, M row and factored rows.
 
         Returns the window tokens' gate steps of the channel.
         """
-        raw_gates, raw_keys, raw_queries = self._load_key_channel(shared, key)
+        raw_gates, raw_keys, raw_queries = self._load_key_channel(
+            shared, key, early_gates
+        )
         steps, prefix_hi, prefix_lo = self._gate_prefix(
             raw_gates, gate_bias, gate_scale, lower_bound
         )
@@ -2097,14 +3011,19 @@ class RecoverSsmVerify:
                     shared.tile[offset] = shared.tile[offset] + sums[column]
 
     @cute.jit
-    def _load_key_channel(self, shared: _Shared, key: Int32):
+    def _load_key_channel(self, shared: _Shared, key: Int32, early_gates=None):
         """Raw gates, keys and queries of one key channel for every window token."""
         K = self.key_dim
         raw_gates = []
         raw_keys = []
         raw_queries = []
         for t in cutlass.range_constexpr(self.window):
-            raw_gates.append(shared.tokens[self.token_gate + t * K + key].to(Float32))
+            if const_expr(early_gates is not None):
+                raw_gates.append(early_gates[t])
+            else:
+                raw_gates.append(
+                    shared.tokens[self.token_gate + t * K + key].to(Float32)
+                )
             raw_keys.append(shared.tokens[self.token_k + t * K + key].to(Float32))
             raw_queries.append(shared.tokens[self.token_q + t * K + key].to(Float32))
         return raw_gates, raw_keys, raw_queries
@@ -2170,13 +3089,16 @@ class RecoverSsmVerify:
             # e^(hi + lo) to first order in lo.
             decay = _exp(prefix_hi[t])
             decay = decay + decay * prefix_lo[t]
-            shared.columns[self._column_offset(chunk, within, split, t)] = (
-                raw_keys[t] * decay
-            )
-            shared.columns[self._column_offset(chunk, within, split, W + t)] = (
-                raw_queries[t] * decay
-            )
-            if const_expr(self.factored):
+            kd = raw_keys[t] * decay
+            qd = raw_queries[t] * decay
+            shared.columns[self._column_offset(chunk, within, split, t)] = kd
+            shared.columns[self._column_offset(chunk, within, split, W + t)] = qd
+            if const_expr(self.tma_in_reg_factored):
+                if const_expr(t < W - 1):
+                    growth = _exp(-prefix_hi[t])
+                    growth = growth - growth * prefix_lo[t]
+                    shared.tile[(self.kg_row + t) * K + key] = raw_keys[t] * growth
+            elif const_expr(self.factored):
                 growth = _exp(-prefix_hi[t])
                 growth = growth - growth * prefix_lo[t]
                 tile_row = extra_row_base + t
@@ -2184,7 +3106,7 @@ class RecoverSsmVerify:
                 shared.tile[(tile_row + W) * K + key] = raw_queries[t] * growth
             else:
                 shared.gate_steps[t * K + key] = steps[t]
-        if const_expr(self.factored):
+        if const_expr(self.factored and not self.tma_in_reg_factored):
             for row in cutlass.range_constexpr(2 * W, self.extra_rows):
                 shared.tile[(extra_row_base + row) * K + key] = Float32(0.0)
 
@@ -2696,6 +3618,7 @@ def _compile(
     bias_dtype: torch.dtype,
     start_dtype: torch.dtype,
     index_dtype: torch.dtype,
+    state_aligned_16b: bool,
 ):
     tokens = cute.sym_int()
     slots = cute.sym_int()
@@ -2716,7 +3639,7 @@ def _compile(
     state = make_fake_tensor(
         _DTYPES[state_dtype],
         (cute.sym_int(), heads, value_dim, key_dim),
-        divisibility=4,
+        divisibility=8 if state_aligned_16b else 4,
     )
     correction = make_fake_tensor(Float32, (slots, heads, capacity, value_dim))
     normalized_key = make_fake_tensor(
@@ -2741,6 +3664,7 @@ def _compile(
         bounded_gate,
         factored,
         state_is_f32=(state_dtype == torch.float32),
+        state_aligned_16b=state_aligned_16b,
     )
     return cute.compile(
         kernel,
@@ -2885,12 +3809,15 @@ def recoverssm_verify(
     ):
         raise ValueError("CuTe DSL KDA verify cannot address these inputs")
     bounded = lower_bound is not None
+    value_tile_rows = _value_tile_rows(
+        state_indices.shape[0], heads, spec_query_len, value_dim
+    )
     kernel = _compile(
         key_dim,
         value_dim,
         heads,
         spec_query_len,
-        _value_tile_rows(state_indices.shape[0], heads, spec_query_len, value_dim),
+        value_tile_rows,
         correction_cache.shape[2],
         checkpoint_state.dtype,
         retained_history.live_state_indices.dtype,
@@ -2902,6 +3829,9 @@ def recoverssm_verify(
         dt_bias.dtype,
         query_start_loc.dtype,
         state_indices.dtype,
+        value_tile_rows == value_dim
+        and spec_query_len >= 4
+        and _tma_s0_supported(checkpoint_state),
     )
     kernel(
         q[0],
