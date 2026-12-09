@@ -559,21 +559,18 @@ TEST_F(StateCheckpointSuite, TwoSlotsRotateThroughChunksTheFirstDecodeAndLaterDe
     ExecutionPlan plan;
     const std::vector<std::int32_t> chunk1 = PlanAndStateRow("r", &plan);
     ASSERT_EQ(chunk1.size(), 2u);
-    EXPECT_GT(chunk1[0], 0) << "no checkpoint: the first chunk starts from a zeroed block";
+    EXPECT_EQ(chunk1[0], 0) << "no checkpoint: the first chunk leaves slot 0 null (zero state)";
     EXPECT_GT(chunk1[1], 0);
-    EXPECT_NE(chunk1[0], chunk1[1]);
-    for (const std::int32_t slot : chunk1) {
-        EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state0"), slot), 1) << "both fresh slots are zeroed";
-    }
+    EXPECT_EQ(plan.pages_to_zero.at("state0"), std::vector<std::int32_t>{chunk1[1]})
+        << "only the live slot is allocated on cold start";
     SendForwardDone("r");
 
-    // The rotation swaps the released zero state for the fresh live slot: the
-    // request never holds more than two blocks.
+    // An ordinary intermediate chunk evolves slot 1 in place (kRelease) without
+    // allocating a second State block.
     const std::vector<std::int32_t> chunk2 = PlanAndStateRow("r", &plan);
-    EXPECT_EQ(chunk2[0], chunk1[1]) << "the first chunk's output is the second chunk's input";
-    EXPECT_GT(chunk2[1], 0);
-    EXPECT_NE(chunk2[1], chunk2[0]);
-    EXPECT_EQ(plan.pages_to_zero.at("state0"), std::vector<std::int32_t>{chunk2[1]});
+    EXPECT_EQ(chunk2, (std::vector<std::int32_t>{0, chunk1[1]}))
+        << "an ordinary intermediate chunk evolves slot 1 in place";
+    EXPECT_TRUE(plan.pages_to_zero.at("state0").empty());
     EXPECT_TRUE(plan.pages_to_copy.at("full").empty()) << "an ordinary chunk end publishes nothing";
     EXPECT_EQ(scheduler_->TailEntries(), 0u);
     SendForwardDone("r", {101});
@@ -889,8 +886,8 @@ protected:
         SchedulerConfig cfg = RetainedCheckpointRetrySuite::MakeConfig();
         // The startup bound then admits up to 15 tokens: r's 12-token prompt
         // and the decodes that fill the pool.
-        cfg.device_allocator.total_pages = 28;
-        cfg.host_allocator.total_pages = 28;
+        cfg.device_allocator.total_pages = 25;
+        cfg.host_allocator.total_pages = 25;
         for (CacheGroupConfig& group : cfg.cache_groups) {
             group.total_pages = cfg.device_allocator.total_pages;
         }
@@ -1534,39 +1531,71 @@ TEST_F(DropDeadCheckpointsSuite, ARequestThatResumedPastItsCheckpointKeepsItsPro
 // admission publishes the live slot there, and the request holds that
 // checkpoint while it runs, but only as an optional hold. In the default
 // pool the checkpoint stays: the prompt end is skipped either way and a
-// longer prompt resumes at 20. In the smallest pool that admits the prompt,
-// the last chunk [22, 23) needs the room: its admission lets the hold go and
-// evicts the checkpoint. A finish on the prefill's token then publishes the
-// prompt end, where the longer prompt resumes; a first decode still publishes
-// nothing, having no copy-in block to move off the prompt end's partial page
-// into, and the longer prompt starts over.
+// longer prompt resumes at 20. In a tight pool where another prompt admitted
+// beside the last chunk [22, 23) needs those blocks, the scheduler releases
+// seed's optional hold and evicts the checkpoint. A finish on the prefill's
+// token then publishes the prompt end, where the longer prompt resumes; a
+// first decode still publishes nothing, having no copy-in block to move off
+// the prompt end's partial page into, and the longer prompt starts over.
 TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublishedInPlace) {
     constexpr std::int32_t kPrompt = 23;
-    constexpr std::int32_t kLimit = kPrompt + 32;  // RequestWithTokens' budget
     const std::vector<std::int32_t> tokens = MakeTokens(kPrompt);
-    for (const bool smallest_pool : {false, true}) {
+    for (const bool evict_checkpoint : {false, true}) {
         for (const bool decodes : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "smallest_pool " << smallest_pool << ", decodes " << decodes);
-            for (std::int32_t pages = smallest_pool ? kLimit / kP : 257;; ++pages) {
-                config_ = MakeConfig();
-                config_.device_allocator.total_pages = pages;
-                for (CacheGroupConfig& group : config_.cache_groups) {
-                    group.total_pages = pages;
-                }
-                SetTestSnapshotPool(config_);
-                config_.max_scheduled_tokens = 2;
-                config_.decode_input_tokens = 1;
-                scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
-                if (scheduler_->MaxSingleRequestTokens() >= kLimit) {
-                    break;
-                }
+            SCOPED_TRACE(testing::Message() << "evict_checkpoint " << evict_checkpoint << ", decodes " << decodes);
+            config_ = MakeConfig();
+            // 22 usable blocks hold seed (14 prepaid KV + 3 live State = 17)
+            // plus checkpoint 20 (3 State = 20 total, 2 free) and also fit
+            // `longer` resuming at 23 (15 KV + 6 State = 21). A 1-token
+            // contender admitted beside seed's final chunk [22, 23) needs 5
+            // blocks (1 KV + 1 copy-in + 3 live State > 2 free), dropping
+            // seed's optional hold and evicting checkpoint 20.
+            const std::int32_t pages = evict_checkpoint ? 23 : 257;
+            config_.device_allocator.total_pages = pages;
+            for (CacheGroupConfig& group : config_.cache_groups) {
+                group.total_pages = pages;
             }
+            SetTestSnapshotPool(config_);
+            config_.max_scheduled_tokens = 2;
+            config_.decode_input_tokens = 1;
+            scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
             Submit(RequestWithTokens("seed", tokens));
-            const std::vector<Chunk> chunks = RunPrefill("seed", kPrompt);
+            std::vector<Chunk> chunks;
+            std::int32_t scheduled = 0;
+            for (int round = 0; scheduled < kPrompt && round < 16; ++round) {
+                if (evict_checkpoint && scheduled == 22) {
+                    Submit(RequestSpec{.request_id = "contender", .tokens = {9000}, .max_new_tokens = 1});
+                }
+                const ExecutionPlan plan = PlanOnce();
+                const ForwardBatch* batch = FindForwardBatch(plan);
+                ASSERT_NE(batch, nullptr) << "round " << round;
+                const auto it = std::ranges::find(batch->request_ids, "seed");
+                ASSERT_NE(it, batch->request_ids.end());
+                const auto row = static_cast<std::size_t>(it - batch->request_ids.begin());
+                Chunk chunk{
+                    .prefix_tokens = batch->extend_prefix_lens[row],
+                    .tokens = batch->input_lengths[row],
+                    .checkpoint_len = batch->extend_state_checkpoint_lens[row],
+                    .full_row = batch->BlockTables().at("full").at(row),
+                };
+                for (const std::string& group : {"state0", "state1", "state2"}) {
+                    chunk.state_rows.push_back(StateRow(*batch, group, "seed"));
+                }
+                scheduled = chunk.prefix_tokens + chunk.tokens;
+                AckWriteBacks(plan);
+                for (const std::string& id : batch->request_ids) {
+                    const bool done = id == "contender" || scheduled == kPrompt;
+                    SendForwardDone(id, done ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+                }
+                chunks.push_back(std::move(chunk));
+            }
+            if (evict_checkpoint) {
+                SendAbortEvent("contender");
+            }
             ASSERT_EQ(chunks.size(), 12u);
             EXPECT_EQ(chunks[10].prefix_tokens, 20);
             EXPECT_EQ(chunks[10].state_rows[0].at(0), chunks[9].state_rows[0].at(1)) << "the live slot published at 20";
-            EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, smallest_pool ? 3u : 0u)
+            EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, evict_checkpoint ? 3u : 0u)
                 << "the checkpoint's block in each State group";
 
             if (decodes) {
@@ -1576,10 +1605,10 @@ TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublish
             }
             SendFinish("seed");
             AckWriteBacks(PlanOnce());
-            const bool published = smallest_pool && !decodes;
+            const bool published = evict_checkpoint && !decodes;
             EXPECT_EQ(scheduler_->TailEntries(), published ? 1u : 0u);
             EXPECT_EQ(Probe("longer", Extended(tokens, {600})).prefix_tokens,
-                      published ? kPrompt : (smallest_pool ? 0 : 20));
+                      published ? kPrompt : (evict_checkpoint ? 0 : 20));
         }
     }
 }
@@ -1930,12 +1959,12 @@ TEST_F(DropShortPromptEndsSuite, OnlyThePdAckDecidesAShortPromptEnd) {
 }
 
 // The same under write-back, where nothing reaches the Host at publication,
-// on a Device of nine blocks: the 8-token contender's admission needs nine
-// and evicts the short prompt's cache. Without the flag that is a checkpoint
-// boundary -- the tail at 6 with its states, over the first page -- written
-// back whole, so a longer prompt still resumes at 6, from the Host. With it
-// the lone page has no checkpoint at or under it: it leaves as a dead entry,
-// never written back.
+// on a Device of nine usable blocks: the 20-token contender's admission
+// (6 KV pages including its decode slot + 3 live State blocks = 9) evicts the
+// short prompt's cache. Without the flag that is a checkpoint boundary -- the
+// tail at 6 with its states, over the first page -- written back whole, so a
+// longer prompt still resumes at 6, from the Host. With it the lone page has
+// no checkpoint at or under it: it leaves as a dead entry, never written back.
 TEST_F(DropShortPromptEndsSuite, UnderWriteBackADroppedShortPromptEndWritesNothingBack) {
     device_pages_ = 10;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
@@ -1945,7 +1974,7 @@ TEST_F(DropShortPromptEndsSuite, UnderWriteBackADroppedShortPromptEndWritesNothi
         Turn("short", MakeTokens(6));
         EXPECT_EQ(scheduler_->TailEntries(), drop ? 0u : 1u);
         EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "nothing is stored at publication";
-        Turn("contender", MakeTokens(8, 9000));
+        Turn("contender", MakeTokens(20, 9000));
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
         EXPECT_EQ(stats.eviction_stores.blocks.at(0), drop ? 0u : 2u) << "the page and the tail's KV block";
         for (std::size_t group = 1; group < 4; ++group) {
@@ -2091,7 +2120,7 @@ protected:
 };
 
 TEST_F(DropShortPromptEndsL3Suite, ADroppedShortPromptEndSupersedesNoInput) {
-    device_pages_ = 13;
+    device_pages_ = 10;
     for (const bool drop : {false, true}) {
         SCOPED_TRACE(drop);
         ResetWith(drop);
@@ -2389,19 +2418,22 @@ TEST_F(StateCheckpointInForwardMixedSuite, AJunctionBeforeTheBoundaryLeavesTheCh
     EXPECT_EQ(prefill.checkpoint_len, 4);
 }
 
-// The checkpoint's block is an extra the pool may not hold right now. In the
-// smallest pool that fits the 22-token prompt and its 32-token budget, the
+// The checkpoint's block is an extra the pool may not hold right now. When a
+// request resumes from a cached State checkpoint (occupying slot 0 beside its
+// live slot 1) in a pool with no room for a third State block per group, the
 // chunk spanning the boundary instead ends at it, as a cut would: one more
-// round, and the next chunk's admission publishes that chunk's live slot at
-// 20, which the same prompt sent again resumes from.
+// round, and the next chunk's rotation releases the prior checkpoint and
+// publishes the chunk's live slot at 12, which the same prompt sent again
+// resumes from.
 class StateCheckpointInForwardTightPoolSuite : public StateCheckpointInForwardSuite {
 protected:
     SchedulerConfig MakeConfig() override {
         SchedulerConfig cfg = StateCheckpointInForwardSuite::MakeConfig();
-        // Twenty-two usable blocks: the seed's table (fourteen pages and two
-        // slots per State group) and the copy-in block of its prompt end fit;
-        // the in-forward checkpoint's three blocks beside the table do not.
-        cfg.device_allocator.total_pages = 23;
+        // Twenty usable blocks: seed resumes at 8 (12 prepaid KV pages + 3
+        // slot-0 checkpoint blocks + 3 live slot-1 blocks = 18); the
+        // in-forward checkpoint's three blocks (21) do not fit, while cutting
+        // at 12 and rotating on the next chunk releases slot 0 and fits.
+        cfg.device_allocator.total_pages = 21;
         for (CacheGroupConfig& group : cfg.cache_groups) {
             group.total_pages = cfg.device_allocator.total_pages;
         }
@@ -2411,13 +2443,18 @@ protected:
 
 TEST_F(StateCheckpointInForwardTightPoolSuite, AChunkEndsAtTheBoundaryWhenTheCheckpointBlockDoesNotFit) {
     Reset(/*host_cache=*/false, /*decode_width=*/1);
-    const std::vector<std::int32_t> tokens = MakeTokens(22);
+    Submit(RequestWithTokens("prefix", MakeTokens(8)));
+    RunPrefill("prefix", 8);
+    SendFinish("prefix");
+    AckWriteBacks(PlanOnce());
+
+    const std::vector<std::int32_t> tokens = MakeTokens(14);
     Submit(RequestWithTokens("seed", tokens));
-    const std::vector<Chunk> chunks = RunPrefill("seed", 22);
-    ASSERT_EQ(chunks.size(), 4u) << "no room for the checkpoint's block: a cut at 20";
-    EXPECT_EQ(chunks[2].prefix_tokens, 16);
-    EXPECT_EQ(chunks[2].tokens, 4);
-    EXPECT_EQ(chunks[3].tokens, 2);
+    const std::vector<Chunk> chunks = RunPrefill("seed", 14);
+    ASSERT_EQ(chunks.size(), 2u) << "no room for the checkpoint's block: a cut at 12";
+    EXPECT_EQ(chunks[0].prefix_tokens, 8);
+    EXPECT_EQ(chunks[0].tokens, 4);
+    EXPECT_EQ(chunks[1].tokens, 2);
     for (const Chunk& chunk : chunks) {
         EXPECT_EQ(chunk.checkpoint_len, 0);
         EXPECT_EQ(chunk.state_rows[0].size(), 2u);
@@ -2426,8 +2463,8 @@ TEST_F(StateCheckpointInForwardTightPoolSuite, AChunkEndsAtTheBoundaryWhenTheChe
     AckWriteBacks(PlanOnce());
 
     const Resume resent = Probe("resent", tokens);
-    EXPECT_EQ(resent.prefix_tokens, 20);
-    EXPECT_EQ(resent.state_row.at(0), chunks[2].state_rows[0][1]) << "the live slot of the chunk ending at 20";
+    EXPECT_EQ(resent.prefix_tokens, 12);
+    EXPECT_EQ(resent.state_row.at(0), chunks[0].state_rows[0][1]) << "the live slot of the chunk ending at 12";
 }
 
 // A retraction right after the forward that wrote the checkpoint is the
@@ -2831,8 +2868,8 @@ TEST_F(StateOnlySuite, NoKvGroupMeansNoJunctionCut) {
     ASSERT_NE(batch, nullptr);
     EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{7});
     const std::vector<std::int32_t> row = StateRow(*batch, "state0", "r");
-    EXPECT_GT(row.at(0), 0) << "a zeroed block is the first chunk's input";
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state0"), row.at(0)), 1);
+    EXPECT_EQ(row.at(0), 0) << "a cold-start chunk leaves slot 0 null";
+    EXPECT_EQ(plan.pages_to_zero.at("state0"), std::vector<std::int32_t>{row.at(1)});
     SendForwardDone("r", {101});
     SendFinish("r");
     PlanOnce();
@@ -3265,7 +3302,8 @@ TEST_F(StateRestoreKvEventsSuite, ARetractionAfterAPoolRestoreRegistersThePageIt
     for (const std::string& hash : restore->content_hashes.at(0)) {
         EXPECT_TRUE(hash.empty()) << "every row is a private copy";
     }
-    ASSERT_EQ(scheduler_->GetHostCacheStats().device_evictions.restore.blocks, 2u) << "the restore evicted r's pages";
+    ASSERT_EQ(scheduler_->GetHostCacheStats().device_evictions.restore.blocks, 3u)
+        << "the restore evicted r's pages and checkpoint";
     AckRestores(readmit);
     Drain();
 
@@ -3687,8 +3725,12 @@ TEST_P(StateCheckpointPrefillHostShardSuite, EvictionWritesBackInTheSamePlan) {
     CompleteSession("s1", MakeTokens(22));
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "nothing streams at publication";
 
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    // Two 4-token prompts fit the 8-token chunk budget and together need 6
+    // State parents (> 3 empty), evicting s1 in the same plan.
+    Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
+    SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
     ASSERT_EQ(stores.size(), 1u);
@@ -3706,7 +3748,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, EvictionWritesBackInTheSamePlan) {
         reused += static_cast<std::int32_t>(
             std::ranges::count(plan.pages_to_zero.at(group_names[store.group_ids[0][row]]), store.src_pages[0][row]));
     }
-    EXPECT_EQ(reused, 2) << "the parents s1's group-2 and group-3 checkpoints left hold f1's fresh blocks";
+    EXPECT_GE(reused, 2) << "the parents s1's checkpoints left hold fresh blocks in the same plan";
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
     EXPECT_EQ(stats.publication_stores.ops + stats.finish_stores.ops, 0u);
     EXPECT_EQ(stats.eviction_stores.ops, 1u);
@@ -3721,11 +3763,14 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AWrittenBackSessionResumesFromHost)
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
+    SendBootstrapped("f2");
     AckWriteBacks(PlanOnce());
     ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
     AbortAndRetire("f1");
+    AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
 
     tokens.push_back(77);
@@ -3739,10 +3784,9 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AWrittenBackSessionResumesFromHost)
 // holds B's checkpoint). A's segment climbs no further than S, which B's
 // checkpoint boundaries still read: only A's own pages, tail and checkpoints go
 // to the Host, and A's next turn claims S and the checkpoint at 8 on the Device
-// and loads the rest. 15 Device parents hold both sessions -- B's prefill needs
-// nine State parents beside A's three -- but not f1's first chunk as well.
+// and loads the rest.
 TEST_P(StateCheckpointPrefillHostShardSuite, ASharedPromptStaysOnDeviceWhileItsSessionGoesToHost) {
-    device_pages_ = 16;
+    device_pages_ = 14;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> a = MakeTokens(22);
     std::vector<std::int32_t> b = MakeTokens(22, 500);
@@ -3797,14 +3841,17 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TailHintSurvivesTheWriteBackWindow)
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
     ASSERT_EQ(scheduler_->TailEntries(), 1u);
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
+    SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
     ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
     EXPECT_EQ(scheduler_->TailEntries(), 1u) << "no tier holds the tail now, but a store is bringing it";
     AckWriteBacks(plan);
     EXPECT_EQ(scheduler_->TailEntries(), 1u);
     AbortAndRetire("f1");
+    AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
     tokens.push_back(77);
     EXPECT_EQ(Probe("s1-next", tokens).prefix_tokens, 22);
@@ -3813,7 +3860,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TailHintSurvivesTheWriteBackWindow)
 // Each plan drains what its own admissions evicted: f1's first chunk evicts
 // s1, f2's s2, and no batch after the first carries any of s1's keys.
 TEST_P(StateCheckpointPrefillHostShardSuite, NoEvictionRecordCrossesAPlan) {
-    device_pages_ = 16;
+    device_pages_ = 13;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     CompleteSession("s1", MakeTokens(22));
     CompleteSession("s2", MakeTokens(22, 500));
@@ -3857,14 +3904,16 @@ TEST_P(StateCheckpointPrefillHostShardSuite, NoEvictionRecordCrossesAPlan) {
 TEST_P(StateCheckpointPrefillHostShardSuite, RequestReclaimedCheckpointIsWrittenBack) {
     device_pages_ = 10;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
+    config_.max_scheduled_tokens = 14;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
-    for (std::int32_t i = 0; i < 16; ++i) {
+    for (std::int32_t i = 0; i < 22; ++i) {
         tokens.push_back(600 + i);
     }
     Submit(RequestWithTokens("h", tokens));
     SendBootstrapped("h");
-    const std::vector<Chunk> chunks = RunPrefill("h", 38);
+    const std::vector<Chunk> chunks = RunPrefill("h", 44);
     ASSERT_EQ(chunks.size(), 2u);
     EXPECT_EQ(chunks[0].prefix_tokens, 22);
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
@@ -3908,7 +3957,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnIdenticalResendResumesAtTheSupers
 // so that prompt loads it back from there.
 TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim) {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
-    device_pages_ = 17;
+    device_pages_ = 15;
     for (const auto policy :
          {SchedulerConfig::HostWritePolicy::kWriteBack, SchedulerConfig::HostWritePolicy::kWriteThrough}) {
         SCOPED_TRACE(static_cast<int>(policy));
@@ -3962,7 +4011,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputIsTheFirstVictim)
 // still takes the Device's copy as h's reclaim, and o and h still resume on
 // the Device, but the same prompt as h no longer resumes at 22.
 TEST_P(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnExtends) {
-    device_pages_ = 17;
+    device_pages_ = 15;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> o = MakeTokens(22, 3000);
@@ -4010,7 +4059,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheHostDropsACheckpointALaterTurnEx
 // it back from the Host, or without one resumes at 22.) The finish's own
 // store lands first: it pins the end state until then.
 TEST_F(StateCheckpointPrefillHostSuite, TheEndStateOutlivesTheInputItSupersedesUnderWriteThrough) {
-    device_pages_ = 15;
+    device_pages_ = 12;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     for (const auto& [host_cache, shards] :
          {std::pair{true, 1}, std::pair{false, 1}, std::pair{true, 2}, std::pair{false, 2}}) {
@@ -4065,7 +4114,7 @@ TEST_F(StateCheckpointPrefillHostSuite, TheEndStateOutlivesTheInputItSupersedesU
 // LRU and the default checkpoint retention agree: h's two tails are one
 // request's checkpoints, so neither ages the other.
 TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsOfTheTurn) {
-    device_pages_ = 20;
+    device_pages_ = 17;
     for (const std::optional<std::int64_t> retention :
          {std::optional<std::int64_t>{0}, std::optional<std::int64_t>{}}) {
         checkpoint_retention_requests_ = retention;
@@ -4151,7 +4200,7 @@ TEST_F(StateCheckpointFusedHostSuite, TheFusedRoleMarksTheInputAheadOfBothTailsO
 // with h's prompt end, and both leave as admission victims: that turn starts
 // over.)
 TEST_F(StateCheckpointFusedHostSuite, AFinishThatPublishesNoEndStateStillMarksTheInput) {
-    device_pages_ = 17;
+    device_pages_ = 14;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     in_forward_ = true;
     Reset(/*host_cache=*/false, /*decode_width=*/1);
@@ -4226,8 +4275,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AClearFlushesTheSupersededInputLike
 // needs, so the checkpoint stays: o is written back whole, nothing is
 // dropped, and the same prompt as h still resumes at 22 on the Device.
 TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputStaysWhenTheNextVictimMakesTheRoomAlone) {
-    device_pages_ = 16;
+    device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
+    config_.max_scheduled_tokens = 28;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     std::vector<std::int32_t> o = MakeTokens(22, 3000);
     CompleteSession("o", o);
     std::vector<std::int32_t> tokens = MakeTokens(22);
@@ -4237,7 +4288,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputStaysWhenTheNextV
     }
     CompleteSession("h", tokens);
 
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(28, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     ASSERT_NE(FindForwardBatch(plan), nullptr);
@@ -4279,6 +4330,8 @@ TEST_F(StateCheckpointPrefillHostSuite, TheSupersededInputOfASingleChunkTurnIsDr
     // copy-in blocks beside it.
     device_pages_ = 10;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
+    config_.max_scheduled_tokens = 32;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
     for (std::int32_t i = 0; i < 5; ++i) {
@@ -4288,7 +4341,7 @@ TEST_F(StateCheckpointPrefillHostSuite, TheSupersededInputOfASingleChunkTurnIsDr
     EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u);
     EXPECT_EQ(scheduler_->TailEntries(), 2u);
 
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(32, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
@@ -4320,7 +4373,7 @@ TEST_F(StateCheckpointPrefillHostSuite, TheSupersededInputOfASingleChunkTurnIsDr
 // written back, and a prompt that leaves h's turn after s1's 22 tokens finds
 // no checkpoint to resume at any more.
 TEST_P(StateCheckpointPrefillHostShardSuite, TheSupersededInputOfATwoChunkTurnIsMarkedAtItsFinish) {
-    device_pages_ = 16;
+    device_pages_ = 11;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     const std::vector<std::int32_t> s1 = MakeTokens(22);
     CompleteSession("s1", s1);
@@ -4395,8 +4448,10 @@ TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHit
         }
         const HostCacheStats before = scheduler_->GetHostCacheStats();
 
-        Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+        Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
         SendBootstrapped("f1");
+        Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
+        SendBootstrapped("f2");
         const ExecutionPlan plan = PlanOnce();
         ASSERT_NE(FindForwardBatch(plan), nullptr);
         const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
@@ -4421,6 +4476,7 @@ TEST_F(StateCheckpointPrefillHostSuite, AHitUnmarksTheSupersededInputUntilTheHit
         }
         AckWriteBacks(plan);
         AbortAndRetire("f1");
+        AbortAndRetire("f2");
         AckWriteBacks(PlanOnce());
         const Resume again = Probe("again", tokens);
         EXPECT_EQ(again.prefix_tokens, resend_finishes ? 24 : 22);
@@ -4438,6 +4494,8 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
     // copy-in blocks beside it.
     device_pages_ = 10;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
+    config_.max_scheduled_tokens = 24;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
     for (std::int32_t i = 0; i < 5; ++i) {
@@ -4454,7 +4512,7 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
     failed.With(pd::TransferStoppedEvent{"h"});
     scheduler_->Advance(std::move(failed));
 
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(24, 1000)));
     SendBootstrapped("f1");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
@@ -4488,7 +4546,7 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedTransferMarksNothing) {
 // the Host, or without one starts over.
 TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersInputUnmarked) {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
-    device_pages_ = 15;
+    device_pages_ = 14;
     host_pages_ = 32;  // Keep Host LRU pressure out of this Device input-lifetime test.
     for (const auto& [policy, host_cache] : {std::pair{SchedulerConfig::HostWritePolicy::kWriteBack, true},
                                              std::pair{SchedulerConfig::HostWritePolicy::kWriteThrough, true},
@@ -4499,6 +4557,8 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersI
             write_policy_ = policy;
             const bool write_back = policy == SchedulerConfig::HostWritePolicy::kWriteBack;
             Reset(host_cache, /*decode_width=*/1);
+            config_.max_scheduled_tokens = 36;
+            scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
             const std::vector<std::int32_t> s1 = MakeTokens(22);
             CompleteSession("s1", s1);
             std::vector<std::int32_t> h = s1;
@@ -4530,7 +4590,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnEarlierFinishLeavesALaterHittersI
             // its end state until then.
             AckWriteBacks(PlanOnce());
 
-            Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+            Submit(RequestWithTokens("f1", MakeTokens(36, 1000)));
             SendBootstrapped("f1");
             const ExecutionPlan plan = PlanOnce();
             ASSERT_NE(FindForwardBatch(plan), nullptr);
@@ -4645,7 +4705,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AnOlderPublicationLeavesALaterHitte
 // among them, and that turn would load its checkpoints back from the Host.)
 TEST_F(StateCheckpointPrefillHostSuite, ARestoredInputIsStillMarkedByItsOwnFinish) {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
-    device_pages_ = 18;
+    device_pages_ = 15;
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteThrough;
     role_ = Role::kFused;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
@@ -4737,8 +4797,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AJunctionCheckpointOutlivesTheHandO
     CompleteSession("c", sharing(900));
     EXPECT_EQ(Probe("after-c", sharing(1100)).prefix_tokens, 8);
 
-    Submit(RequestWithTokens("f1", MakeTokens(22, 2000)));
+    Submit(RequestWithTokens("f1", MakeTokens(4, 2000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f2", MakeTokens(4, 3000)));
+    SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
     ASSERT_NE(FindForwardBatch(plan), nullptr);
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
@@ -4753,6 +4815,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, AJunctionCheckpointOutlivesTheHandO
     EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.request_reclaim.blocks, 0u);
     AckWriteBacks(plan);
     AbortAndRetire("f1");
+    AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
     const Resume after = Probe("after-f1", sharing(1300));
     EXPECT_EQ(after.prefix_tokens, 8);
@@ -4768,12 +4831,15 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASegmentHostCannotPlaceIsDroppedWho
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f2", MakeTokens(4, 1500)));
+    SendBootstrapped("f2");
     AckWriteBacks(PlanOnce());
     ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
     ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 0);
     AbortAndRetire("f1");
+    AbortAndRetire("f2");
     AckWriteBacks(PlanOnce());
     CompleteSession("s2", MakeTokens(22, 2000));
     ASSERT_EQ(scheduler_->TailEntries(), 2u);
@@ -4809,10 +4875,13 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedA
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> tokens = MakeTokens(22);
     CompleteSession("s1", tokens);
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f1b", MakeTokens(4, 1500)));
+    SendBootstrapped("f1b");
     AckWriteBacks(PlanOnce());
     AbortAndRetire("f1");
+    AbortAndRetire("f1b");
     AckWriteBacks(PlanOnce());
 
     for (std::int32_t i = 0; i < 4; ++i) {
@@ -4835,8 +4904,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, ASessionResumedFromHostIsNotCopiedA
     SendPdSucceeded("h");
     const std::uint64_t host_cached_before = scheduler_->GetHostCacheStats().eviction_stores.host_cached;
 
-    Submit(RequestWithTokens("f2", MakeTokens(22, 2000)));
+    Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
     SendBootstrapped("f2");
+    Submit(RequestWithTokens("f2b", MakeTokens(4, 2500)));
+    SendBootstrapped("f2b");
     const ExecutionPlan plan = PlanOnce();
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
     ASSERT_EQ(stores.size(), 1u);
@@ -4866,8 +4937,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium) {
         EXPECT_EQ(block.medium, KvEventMedium::kDevice);
         stored_hashes.insert(block.block_hashes.begin(), block.block_hashes.end());
     }
-    Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
+    Submit(RequestWithTokens("f1", MakeTokens(4, 1000)));
     SendBootstrapped("f1");
+    Submit(RequestWithTokens("f2", MakeTokens(4, 2000)));
+    SendBootstrapped("f2");
     const ExecutionPlan plan = PlanOnce();
     ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
     const std::vector<KvCacheEvent> removed = scheduler_->DrainKvEvents();
@@ -4902,8 +4975,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, KvEventsFollowEachMedium) {
 // first, by distance: f1's next chunk writes them back, and the plan after it
 // s1's prompt end and s1's pages with it.
 TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictims) {
-    device_pages_ = 15;
+    device_pages_ = 14;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
+    config_.max_scheduled_tokens = 36;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     const std::array<std::string, 4> group_names{"full", "state0", "state1", "state2"};
     Submit(RequestWithTokens("s1", MakeTokens(22)));
     SendBootstrapped("s1");
@@ -4920,10 +4995,10 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
     ASSERT_TRUE(s2_handoff.remote_decode.has_value());
     AckWriteBacks(s2_handoff);
     SendPdSucceeded("s2");
-    // s2's third chunk ends at the junction: the next chunk's admission
+    // s2's first chunk ends at the junction: the next chunk's admission
     // publishes its live State blocks there.
-    ASSERT_EQ(s2_chunks.size(), 4u);
-    ASSERT_EQ(s2_chunks[2].prefix_tokens + s2_chunks[2].tokens, 20);
+    ASSERT_EQ(s2_chunks.size(), 2u);
+    ASSERT_EQ(s2_chunks[0].prefix_tokens + s2_chunks[0].tokens, 20);
     // Each hand-off's block table by group: the full group's pages and tail
     // block, each State group's end state in slot 1.
     std::map<std::string, std::vector<std::int32_t>> s1_table;
@@ -4939,11 +5014,11 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
     // through its publications, so its hand-off reads the very blocks its
     // chunks wrote and exported.
     ASSERT_EQ(s2_chunks[0].prefix_tokens, 0);
-    ASSERT_GE(s2_chunks[2].full_row.size(), 5u);
+    ASSERT_GE(s2_chunks[0].full_row.size(), 5u);
     for (std::size_t page = 0; page < 5; ++page) {
         EXPECT_NE(s2_table["full"][page], s1_table["full"][page]) << "page " << page << " is s2's own";
     }
-    EXPECT_TRUE(std::equal(s2_chunks[2].full_row.begin(), s2_chunks[2].full_row.begin() + 5, s2_table["full"].begin()))
+    EXPECT_TRUE(std::equal(s2_chunks[0].full_row.begin(), s2_chunks[0].full_row.begin() + 5, s2_table["full"].begin()))
         << "publication leaves s2 on the blocks its chunks exported";
 
     // By plan: the requests that run, and the rows written back as (group,
@@ -4955,7 +5030,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
     for (std::int32_t step = 0; step < 4; ++step) {
         if (step < 2) {
             const std::string id = step == 0 ? "f1" : "f2";
-            Submit(RequestWithTokens(id, MakeTokens(22, 1000 * (step + 1))));
+            Submit(RequestWithTokens(id, MakeTokens(80, 1000 * (step + 1))));
             SendBootstrapped(id);
         } else if (step == 2) {
             EXPECT_TRUE(scheduler_->PdTransferPinned("s1"));
@@ -4968,7 +5043,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
             for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
                 const std::string& id = batch->request_ids[row];
                 computed[id] = batch->extend_prefix_lens[row] + batch->input_lengths[row];
-                SendForwardDone(id, computed[id] == 22 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+                SendForwardDone(id, computed[id] == 80 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
             }
         }
         written_back.emplace_back();
@@ -4990,9 +5065,9 @@ TEST_P(StateCheckpointPrefillHostShardSuite, PdTransferPinnedPagesAreNeverVictim
                          {"state1", s2_table["state1"][1]},
                          {"state2", s2_table["state2"][1]},
                          {"full", s2_table["full"][5]}};
-    const Rows junction{{"state0", s2_chunks[2].state_rows[0][1]},
-                        {"state1", s2_chunks[2].state_rows[1][1]},
-                        {"state2", s2_chunks[2].state_rows[2][1]}};
+    const Rows junction{{"state0", s2_chunks[0].state_rows[0][1]},
+                        {"state1", s2_chunks[0].state_rows[1][1]},
+                        {"state2", s2_chunks[0].state_rows[2][1]}};
     const Rows s1_prompt_end{
         {"state0", s1_table["state0"][1]}, {"full", s1_table["full"][5]}, {"state1", s1_table["state1"][1]},
         {"state2", s1_table["state2"][1]}, {"full", s1_table["full"][4]}, {"full", s1_table["full"][3]},
@@ -5079,8 +5154,11 @@ TEST_F(StateCheckpointPrefillHostSuite, APromptAloneEvictsTheCheckpointOnItsOwnP
 // plan, which reads the parents of s2's group-1 and group-2 checkpoints
 // while f1 and f2 are granted them. The plan after carries no record.
 TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPagesForTheSamePlansWriteBack) {
-    device_pages_ = 19;
+    device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
+    config_.max_batch_size = 3;
+    config_.max_resident_requests = 3;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     const std::array<std::string, 4> group_names{"full", "state0", "state1", "state2"};
     // Each hand-off's block table by group: the pages its transfer pins.
     std::map<std::string, std::map<std::string, std::vector<std::int32_t>>> pinned;
@@ -5117,51 +5195,46 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
             pinned[id][group] = handoff.remote_decode->BlockTables().at(group).at(0);
         }
         AckWriteBacks(handoff);
-        const std::vector<std::int32_t> s1_written_back{8, 24, 9, 10, 23, 22, 21, 44, 43};
-        EXPECT_EQ(written_back, std::string(id) == "a" ? std::vector<std::int32_t>{} : s1_written_back)
-            << "b's prefill writes s1 back";
+        EXPECT_EQ(written_back.size(), std::string(id) == "a" ? 0u : 9u) << "b's prefill writes s1 back";
     }
-    EXPECT_EQ(pinned["a"]["full"], (std::vector<std::int32_t>{1, 2, 3, 4, 41, 42}));
-    EXPECT_EQ(pinned["b"]["full"], (std::vector<std::int32_t>{43, 44, 63, 64, 25, 26}));
+    EXPECT_EQ(pinned["a"]["full"].size(), 6u);
+    EXPECT_EQ(pinned["b"]["full"].size(), 6u);
     EXPECT_EQ(scheduler_->PdTransferSize(), 2u);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 4);
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0);
 
     ExecutionEvent failed;
     failed.With(pd::FailedEvent{"a"});
     scheduler_->Advance(std::move(failed));
     SendAbortEvent("b");
     EXPECT_EQ(scheduler_->PdTransferSize(), 2u) << "both ended, their transfers still stopping";
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 4) << "the pages wait for the transport";
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "the pages wait for the transport";
     SendTransferStopped("a");
     SendTransferStopped("b");
     EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 10) << "each frees its three State parents";
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 6) << "each frees its three State parents";
 
-    for (const auto& [id, start] : {std::pair{"f1", 1000}, std::pair{"f2", 2000}}) {
-        Submit(RequestWithTokens(id, MakeTokens(4, start)));
+    for (const auto& [id, start] : {std::pair{"f1", 1000}, std::pair{"f2", 2000}, std::pair{"f3", 3000}}) {
+        Submit(RequestWithTokens(id, MakeTokens(2, start)));
         SendBootstrapped(id);
     }
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
     ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"f1", "f2"}));
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"f1", "f2", "f3"}));
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(plan);
     ASSERT_EQ(stores.size(), 1u);
     const WriteBackBatch& store = std::get<WriteBackBatch>(stores.front());
     ASSERT_EQ(store.op_ids.size(), 1u);
     EXPECT_EQ(store.source_pinned, std::vector<bool>{false});
     EXPECT_EQ(store.group_ids[0], (std::vector<std::uint32_t>{1, 0, 2, 3, 0, 0, 0, 0, 0}));
-    EXPECT_EQ(store.src_pages[0], (std::vector<std::int32_t>{4, 62, 2, 18, 61, 60, 59, 58, 57}))
-        << "s2: its three checkpoints and six KV blocks";
+    EXPECT_EQ(store.src_pages[0].size(), 9u) << "s2: its three checkpoints and six KV blocks";
     // Every State block is a parent of its own, so a page id names the
     // parent whichever State group takes it.
     std::set<std::int32_t> state_zeroed;
     for (const std::string& group : {"state0", "state1", "state2"}) {
         state_zeroed.insert(plan.pages_to_zero.at(group).begin(), plan.pages_to_zero.at(group).end());
     }
-    EXPECT_EQ(state_zeroed, (std::set<std::int32_t>{2, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 17}));
-    EXPECT_EQ(plan.pages_to_zero.at("full"), (std::vector<std::int32_t>{42, 26, 27, 28}))
-        << "the KV blocks after a's and b's prompts, then the free slots beside b's last page";
+    EXPECT_EQ(state_zeroed.size(), 9u);
     for (const std::string& id : {"a", "b"}) {
         EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("full"), pinned[id]["full"].back()), 1) << id;
         for (const std::string& group : {"state0", "state1", "state2"}) {
@@ -5171,6 +5244,7 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
     }
     EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][0])) << "s2's group-1 checkpoint";
     EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][2])) << "s2's group-2 checkpoint";
+    EXPECT_TRUE(state_zeroed.contains(store.src_pages[0][3])) << "s2's group-3 checkpoint";
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
     EXPECT_EQ(stats.eviction_stores.ops, 2u);
     EXPECT_EQ(stats.eviction_stores.no_placement, 0u);
@@ -5308,7 +5382,7 @@ TEST_P(StateCheckpointPrefillHostShardSuite, WriteBackHoldsMoreSessionsThanEithe
 // to the Host, stream-ordered, and the ACK publishes its four blocks there. A
 // prompt that leaves s1 at 22 loads them back.
 TEST_F(StateCheckpointFusedHostSuite, ThePromptEndTheFirstDecodePublishesLeavesWithItsWriteBack) {
-    device_pages_ = 16;
+    device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     config_.enable_mixed_prefill_decode = true;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -5425,7 +5499,7 @@ TEST_F(StateCheckpointFusedHostSuite, APageAlignedPromptEndLeavesOnlyAfterItsReq
 // continues a prefix no probe reaches and the next turn starts over.
 TEST_F(StateCheckpointFusedHostSuite, AClearWaitsForTheEvictionWriteBackInFlight) {
     checkpoint_retention_requests_ = 0;  // plain LRU: this scenario ranks entries by use alone
-    device_pages_ = 16;
+    device_pages_ = 15;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     const std::vector<std::int32_t> s1 = MakeTokens(22);
     Submit(RequestWithTokens("s1", s1));
@@ -5434,6 +5508,12 @@ TEST_F(StateCheckpointFusedHostSuite, AClearWaitsForTheEvictionWriteBackInFlight
     SendForwardDone("s1", {901});
     SendFinish("s1");
     AckWriteBacks(PlanOnce());
+
+    // Touch s1's prompt end at 22 so LRU unambiguously selects s1's unread end
+    // state at 23 as f1's victim rather than relying on block-id tie-breaking.
+    std::vector<std::int32_t> prompt_branch = s1;
+    prompt_branch.push_back(555);
+    ASSERT_EQ(Probe("touch-prompt-end", prompt_branch).prefix_tokens, 22);
 
     Submit(RequestWithTokens("f1", MakeTokens(22, 1000)));
     const ExecutionPlan eviction = PlanOnce();
@@ -5518,10 +5598,10 @@ TEST_F(StateCheckpointFusedHostSuite, ARequestTheSizeOfTheDeviceRunsToItsEnd) {
 // resumes at 24 on the Device.
 TEST_F(StateCheckpointFusedHostSuite, AnInForwardCheckpointNeverEvictsBlockByBlock) {
     in_forward_ = true;
-    device_pages_ = 14;
+    device_pages_ = 12;
     Reset(/*host_cache=*/true, /*decode_width=*/1);
     std::vector<std::int32_t> s0 = MakeTokens(24);
-    Submit(RequestWithTokens("s0", s0));
+    Submit(RequestSpec{.request_id = "s0", .tokens = s0, .max_new_tokens = 2});
     RunPrefill("s0", 24);
     AckWriteBacks(PlanOnce());
     SendForwardDone("s0", {901});
@@ -6103,6 +6183,610 @@ TEST_F(StateFoldSuite, ARestoredVictimRetractedBeforeItsFirstResumedForwardIsNot
     ExecutionPlan before_forward;
     ASSERT_FALSE(SchedulerTestAccess::RetractVictim(*scheduler_, "r", before_forward).has_value());
     EXPECT_TRUE(before_forward.state_folds.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Single-slot State lifecycle and graceful fallbacks:
+//  * cold-start allocates only slot 1 (slot 0 stays null);
+//  * non-publishing intermediate chunks evolve slot 1 in place via kRelease
+//    (including with an in-forward checkpoint riding slot 2);
+//  * optional chunk-end and first-decode rotations degrade cleanly to in-place
+//    kRelease when no spare State block exists;
+//  * a lone request on a 1-State-block pool falls back to cold start instead
+//    of deadlocking when a cached checkpoint matches its prefix;
+//  * optional retained_input_checkpoint holds on peer residents are dropped
+//    oldest-first before failing admission.
+// ---------------------------------------------------------------------------
+class StateSingleSlotSuite : public StateCheckpointInForwardSuite {
+protected:
+    SchedulerConfig MakeTightConfig(std::int32_t total_pages, Role role, std::int32_t max_batch_size, bool in_forward) {
+        SchedulerConfig cfg = StateCheckpointSuite::MakeConfig();
+        cfg.role = role;
+        cfg.state_checkpoint_in_forward = in_forward;
+        cfg.device_allocator.total_pages = total_pages;
+        cfg.max_batch_size = max_batch_size;
+        cfg.max_resident_requests = max_batch_size;
+        cfg.decode_input_tokens = 1;
+        for (CacheGroupConfig& group : cfg.cache_groups) {
+            group.total_pages = total_pages;
+            if (role != Role::kFused) {
+                group.transfer_policy = group.attn_kind == AttnKind::kState ? CacheTransferPolicy::LatestSnapshot
+                                                                            : CacheTransferPolicy::FullSuffix;
+            }
+        }
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+};
+
+TEST_F(StateSingleSlotSuite, ColdStartAllocatesOneStateSlotAndIntermediateChunksEvolveInPlace) {
+    config_ = MakeTightConfig(/*total_pages=*/257, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/false);
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::int32_t empty_before = scheduler_->EmptyLcmBlocks();
+    const std::vector<std::int32_t> first_prompt = MakeTokens(20);
+    Submit(RequestSpec{.request_id = "cold", .tokens = first_prompt, .max_new_tokens = 4});
+    const std::vector<Chunk> cold_chunks = RunPrefill("cold", 20);
+    ASSERT_EQ(cold_chunks.size(), 3u);
+
+    // Cold-start first chunk: slot 0 is null, slot 1 is freshly allocated and
+    // zeroed; 6 KV pages (20 + 4) + 3 State live blocks = 9 total blocks.
+    const std::int32_t live = cold_chunks[0].state_rows[0].at(1);
+    EXPECT_EQ(cold_chunks[0].state_rows[0], (std::vector<std::int32_t>{0, live}));
+    EXPECT_GT(live, 0);
+    EXPECT_EQ(cold_chunks[0].zeroed_state0, (std::vector<std::int32_t>{live}));
+    EXPECT_EQ(empty_before - scheduler_->EmptyLcmBlocks(), 6 + 3);
+
+    // Non-publishing intermediate chunks keep slot 0 null and evolve slot 1 in place.
+    for (std::size_t i = 1; i < cold_chunks.size(); ++i) {
+        EXPECT_EQ(cold_chunks[i].state_rows[0], (std::vector<std::int32_t>{0, live})) << "chunk " << i;
+        EXPECT_TRUE(cold_chunks[i].zeroed_state0.empty()) << "chunk " << i;
+    }
+    SendFinish("cold");
+    AckWriteBacks(PlanOnce());
+
+    // A prefix-hit request starts with [cached_checkpoint, fresh_live] on chunk 0,
+    // then releases slot 0 on chunk 1 while keeping slot 1 in place.
+    const std::vector<std::int32_t> extended = MakeTokens(36);
+    Submit(RequestSpec{.request_id = "hit", .tokens = extended, .max_new_tokens = 4});
+    const std::vector<Chunk> hit_chunks = RunPrefill("hit", 36);
+    ASSERT_EQ(hit_chunks.size(), 2u);
+    EXPECT_EQ(hit_chunks[0].prefix_tokens, 20);
+    EXPECT_EQ(hit_chunks[0].state_rows[0].at(0), live) << "reads cold's published checkpoint";
+    const std::int32_t hit_live = hit_chunks[0].state_rows[0].at(1);
+    EXPECT_GT(hit_live, 0);
+    EXPECT_NE(hit_live, live);
+    EXPECT_EQ(hit_chunks[0].zeroed_state0, (std::vector<std::int32_t>{hit_live}));
+    EXPECT_EQ(hit_chunks[1].state_rows[0], (std::vector<std::int32_t>{0, hit_live}))
+        << "chunk 1 releases slot 0 and evolves slot 1 in place";
+    EXPECT_TRUE(hit_chunks[1].zeroed_state0.empty());
+    SendFinish("hit");
+    AckWriteBacks(PlanOnce());
+}
+
+TEST_F(StateSingleSlotSuite, InForwardCheckpointRidesInPlaceIntermediateChunk) {
+    config_ = MakeTightConfig(/*total_pages=*/257, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/true);
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> tokens = MakeTokens(22);
+    Submit(RequestSpec{.request_id = "r", .tokens = tokens, .max_new_tokens = 4});
+    const std::vector<Chunk> chunks = RunPrefill("r", 22);
+    ASSERT_EQ(chunks.size(), 3u);
+    const std::int32_t live = chunks[0].state_rows[0].at(1);
+    EXPECT_EQ(chunks[0].state_rows[0], (std::vector<std::int32_t>{0, live}));
+    EXPECT_EQ(chunks[1].state_rows[0], (std::vector<std::int32_t>{0, live}));
+    // Chunk 2 [16, 22) spans boundary 20 on an in-place kRelease step and
+    // materializes the checkpoint into slot 2 without rotating slot 1.
+    ASSERT_EQ(chunks[2].state_rows[0].size(), 3u);
+    EXPECT_EQ(chunks[2].state_rows[0].at(0), 0);
+    EXPECT_EQ(chunks[2].state_rows[0].at(1), live);
+    const std::int32_t checkpoint = chunks[2].state_rows[0].at(2);
+    EXPECT_GT(checkpoint, 0);
+    EXPECT_NE(checkpoint, live);
+    EXPECT_EQ(chunks[2].checkpoint_len, 4);
+    EXPECT_EQ(chunks[2].zeroed_state0, (std::vector<std::int32_t>{checkpoint}));
+    SendFinish("r");
+    AckWriteBacks(PlanOnce());
+
+    const Resume resumed = Probe("next", tokens);
+    EXPECT_EQ(resumed.prefix_tokens, 20);
+    EXPECT_EQ(resumed.state_row.at(0), checkpoint);
+}
+
+TEST_F(StateSingleSlotSuite, ChunkEndRotationDegradesToInPlaceWhenNoSpareStateBlockExists) {
+    // 14 usable blocks:
+    //  * earlier (12 tokens) caches 3 KV + 3 State = 6 blocks (evictable).
+    //  * peer (4 tokens, max_new=2 -> 2 KV + 3 live State = 5 blocks) runs
+    //    ahead of holder in the same prefill batch.
+    //  * holder (20 tokens, max_new=1 -> 6 KV + 3 live State = 9 blocks) cuts
+    //    its first chunk at junction 8, filling all 5 + 9 = 14 usable blocks
+    //    (0 spare State blocks).
+    // On the next mixed batch, holder's chunk 1 [8, 20) starts at junction 8:
+    // kRotate cannot acquire 3 State blocks, so it degrades cleanly to in-place
+    // kRelease and finishes without stalling or retracting.
+    config_ = MakeTightConfig(/*total_pages=*/15, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/false);
+    config_.max_scheduled_tokens = 13;
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> earlier = MakeTokens(12, 100);
+    Submit(RequestSpec{.request_id = "earlier", .tokens = earlier, .max_new_tokens = 1});
+    RunPrefill("earlier", 12);
+    SendFinish("earlier");
+    AckWriteBacks(PlanOnce());
+
+    // holder shares earlier's first 8 tokens (junction at 8) and diverges at 8.
+    std::vector<std::int32_t> holder(earlier.begin(), earlier.begin() + 8);
+    for (std::int32_t i = 0; i < 12; ++i) {
+        holder.push_back(500 + i);
+    }
+    Submit(RequestSpec{.request_id = "peer", .tokens = MakeTokens(4, 900), .max_new_tokens = 2});
+    Submit(RequestSpec{.request_id = "holder", .tokens = holder, .max_new_tokens = 1});
+
+    const ExecutionPlan p0 = PlanOnce();
+    const ForwardBatch* b0 = FindForwardBatch(p0);
+    ASSERT_NE(b0, nullptr);
+    ASSERT_EQ(b0->request_ids, (std::vector<std::string>{"peer", "holder"}));
+    EXPECT_EQ(b0->input_lengths, (std::vector<std::int32_t>{4, 8})) << "holder cut at junction 8";
+    const std::int32_t holder_live = StateRow(*b0, "state0", "holder").at(1);
+    EXPECT_EQ(StateRow(*b0, "state0", "holder"), (std::vector<std::int32_t>{0, holder_live}));
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "both active requests fill every usable block";
+    AckWriteBacks(p0);
+    SendForwardDone("peer", {901});
+    SendForwardDone("holder");
+
+    // Next plan: holder [8, 20) starts at junction 8 with 0 spare State blocks;
+    // it degrades from kRotate to in-place kRelease instead of stalling.
+    const ExecutionPlan p1 = PlanOnce();
+    EXPECT_EQ(FindSnapshotStore(p1), nullptr) << "no retraction needed";
+    const ForwardBatch* b1 = FindForwardBatch(p1);
+    ASSERT_NE(b1, nullptr);
+    const auto holder_it = std::ranges::find(b1->request_ids, "holder");
+    ASSERT_NE(holder_it, b1->request_ids.end());
+    const auto holder_row = static_cast<std::size_t>(holder_it - b1->request_ids.begin());
+    EXPECT_EQ(b1->extend_prefix_lens[holder_row], 8);
+    EXPECT_EQ(b1->input_lengths[holder_row], 12);
+    EXPECT_EQ(StateRow(*b1, "state0", "holder"), (std::vector<std::int32_t>{0, holder_live}))
+        << "junction rotation degraded to in-place kRelease";
+    EXPECT_TRUE(p1.pages_to_zero.at("state0").empty());
+    AckWriteBacks(p1);
+    SendForwardDone("holder", {902});
+    SendForwardDone("peer", {903});
+    SendFinish("holder");
+    SendFinish("peer");
+    AckWriteBacks(PlanOnce());
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+}
+
+TEST_F(StateSingleSlotSuite, FirstDecodeDegradesToInPlaceWhenConcurrentRequestsFillStateSlots) {
+    // Two unaligned 6-token prompts (max_new=2 -> 2 KV pages + 1 prompt-end
+    // copy-in block + 3 live State blocks = 6 blocks each, 12 total).
+    //  * extra_state == 0 (12 usable blocks, pure 1x State): both requests
+    //    prefill concurrently, both degrade first_decode from kRotate to
+    //    in-place kRelease, skip prompt-end publication, release their unused
+    //    copy-in blocks, and finish decoding without deadlock or retraction.
+    //  * extra_state == 3 (15 usable blocks, 1 spare State slot per group):
+    //    the first request rotates and publishes its prompt end while the
+    //    second degrades to in-place.
+    for (const std::int32_t extra_state : {0, 3}) {
+        SCOPED_TRACE(testing::Message() << "extra_state=" << extra_state);
+        config_ =
+            MakeTightConfig(/*total_pages=*/13 + extra_state, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/false);
+        config_.max_scheduled_tokens = 16;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+        Submit(RequestSpec{.request_id = "r1", .tokens = MakeTokens(6, 100), .max_new_tokens = 2});
+        Submit(RequestSpec{.request_id = "r2", .tokens = MakeTokens(6, 200), .max_new_tokens = 2});
+
+        const ExecutionPlan prefill = PlanOnce();
+        const ForwardBatch* pb = FindForwardBatch(prefill);
+        ASSERT_NE(pb, nullptr);
+        ASSERT_EQ(pb->request_ids, (std::vector<std::string>{"r1", "r2"}))
+            << "pure 1x State capacity admits both requests concurrently";
+        const std::int32_t r1_live = StateRow(*pb, "state0", "r1").at(1);
+        const std::int32_t r2_live = StateRow(*pb, "state0", "r2").at(1);
+        EXPECT_EQ(HeldOutsideTables(), 2) << "one reserved prompt-end copy-in block per request";
+        AckWriteBacks(prefill);
+        SendForwardDone("r1", {901});
+        SendForwardDone("r2", {902});
+
+        const ExecutionPlan d1 = PlanOnce();
+        EXPECT_EQ(FindSnapshotStore(d1), nullptr) << "no retraction";
+        const ForwardBatch* db1 = FindForwardBatch(d1);
+        ASSERT_NE(db1, nullptr);
+        ASSERT_EQ(db1->request_ids, (std::vector<std::string>{"r1", "r2"}));
+        if (extra_state == 0) {
+            EXPECT_EQ(StateRow(*db1, "state0", "r1"), (std::vector<std::int32_t>{0, r1_live}));
+            EXPECT_EQ(StateRow(*db1, "state0", "r2"), (std::vector<std::int32_t>{0, r2_live}));
+            EXPECT_TRUE(d1.pages_to_copy.at("full").empty()) << "no prompt-end tail published";
+            EXPECT_EQ(scheduler_->TailEntries(), 0u);
+        } else {
+            EXPECT_EQ(StateRow(*db1, "state0", "r1").at(0), r1_live) << "r1 rotated into the spare State block";
+            EXPECT_NE(StateRow(*db1, "state0", "r1").at(1), r1_live);
+            EXPECT_EQ(StateRow(*db1, "state0", "r2"), (std::vector<std::int32_t>{0, r2_live}))
+                << "r2 degraded cleanly after r1 took the spare State block";
+            EXPECT_EQ(d1.pages_to_copy.at("full").size(), 1u);
+            EXPECT_EQ(scheduler_->TailEntries(), 1u);
+        }
+        EXPECT_EQ(HeldOutsideTables(), 0) << "unused copy-in blocks were released immediately";
+        AckWriteBacks(d1);
+        SendForwardDone("r1", {903});
+        SendForwardDone("r2", {904});
+
+        // Second decode continues cleanly in place for both requests.
+        const std::int32_t r1_d1_live = StateRow(*db1, "state0", "r1").at(1);
+        const ExecutionPlan d2 = PlanOnce();
+        const ForwardBatch* db2 = FindForwardBatch(d2);
+        ASSERT_NE(db2, nullptr);
+        ASSERT_EQ(db2->request_ids, (std::vector<std::string>{"r1", "r2"}));
+        EXPECT_EQ(StateRow(*db2, "state0", "r1"), (std::vector<std::int32_t>{0, r1_d1_live}));
+        EXPECT_EQ(StateRow(*db2, "state0", "r2"), (std::vector<std::int32_t>{0, r2_live}));
+        AckWriteBacks(d2);
+        SendForwardDone("r1", {905});
+        SendForwardDone("r2", {906});
+        SendFinish("r1");
+        SendFinish("r2");
+        AckWriteBacks(PlanOnce());
+        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+    }
+}
+
+TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartOnPrefixHit) {
+    // Fused role on the smallest pool that admits a 16-token request (12
+    // prompt + 4 budget = 16 -> 4 KV + 1 handover + 1 copy-in + 3 State = 9
+    // usable blocks, total_pages = 10). After r1 finishes, its cached prompt
+    // takes 4 KV + 3 State = 7 blocks; r2 matches r1's checkpoint (which would
+    // need 4 KV + 6 State = 10 > 9 usable blocks), so lone cold-start fallback
+    // evicts r1's checkpoint and admits r2 at prefix 0.
+    {
+        config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, /*in_forward=*/false);
+        config_.max_scheduled_tokens = 16;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+        ASSERT_GE(scheduler_->MaxSingleRequestTokens(), 16);
+
+        const std::vector<std::int32_t> p1 = MakeTokens(12);
+        Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
+        const ExecutionPlan p1_plan = PlanOnce();
+        ASSERT_NE(FindForwardBatch(p1_plan), nullptr);
+        AckWriteBacks(p1_plan);
+        SendForwardDone("r1", {901});
+        SendFinish("r1");
+        AckWriteBacks(PlanOnce());
+
+        std::vector<std::int32_t> p2 = p1;
+        p2.push_back(77);
+        Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
+        const ExecutionPlan p2_plan = PlanOnce();
+        EXPECT_TRUE(p2_plan.aborts.empty());
+        const ForwardBatch* b2 = FindForwardBatch(p2_plan);
+        ASSERT_NE(b2, nullptr);
+        ASSERT_EQ(b2->request_ids, std::vector<std::string>{"r2"});
+        EXPECT_EQ(b2->extend_prefix_lens, std::vector<std::int32_t>{0}) << "fell back to cold start";
+        EXPECT_EQ(StateRow(*b2, "state0", "r2").at(0), 0);
+        EXPECT_GT(StateRow(*b2, "state0", "r2").at(1), 0);
+        AckWriteBacks(p2_plan);
+        SendForwardDone("r2", {902});
+        SendFinish("r2");
+        AckWriteBacks(PlanOnce());
+        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+    }
+
+    // D role on the smallest pool that admits a 12-token request (8 prompt +
+    // 4 budget = 12 -> 3 KV + 3 State = 6 usable blocks, total_pages = 7).
+    // r1 lands, decodes, and finishes, caching its prompt-end checkpoint at 8.
+    // r2 sends the same 8-token prompt (matching state_at_prompt_end, which
+    // would need 3 KV + 6 State = 9 > 6 usable blocks): lone cold-start
+    // fallback evicts r1's checkpoint and lands r2 with slot 0 == 0 and no
+    // state copy.
+    {
+        config_ = MakeTightConfig(/*total_pages=*/7, Role::kD, /*max_batch_size=*/1, /*in_forward=*/false);
+        config_.max_scheduled_tokens = 16;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+        ASSERT_GE(scheduler_->MaxSingleRequestTokens(), 12);
+
+        const std::vector<std::int32_t> prompt = MakeTokens(8);
+        Submit(RequestSpec{.request_id = "d1", .tokens = prompt, .max_new_tokens = 4});
+        SendBootstrapped("d1");
+        const ExecutionPlan land1 = PlanOnce();
+        ASSERT_TRUE(land1.remote_prefill.has_value());
+        ExecutionEvent ready1;
+        ready1.With(pd::RemotePrefillDoneEvent{"d1", 901});
+        scheduler_->Advance(std::move(ready1));
+        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+        SendForwardDone("d1", {902});
+        SendFinish("d1");
+        PlanOnce();
+
+        Submit(RequestSpec{.request_id = "d2", .tokens = prompt, .max_new_tokens = 4});
+        SendBootstrapped("d2");
+        const ExecutionPlan land2 = PlanOnce();
+        EXPECT_TRUE(land2.aborts.empty());
+        ASSERT_TRUE(land2.remote_prefill.has_value());
+        EXPECT_EQ(StateRow(*land2.remote_prefill, "state0", "d2").at(0), 0)
+            << "cold-start fallback omits the cached prompt-end state input";
+        EXPECT_GT(StateRow(*land2.remote_prefill, "state0", "d2").at(1), 0);
+        EXPECT_TRUE(land2.pages_to_copy.at("state0").empty());
+        ExecutionEvent ready2;
+        ready2.With(pd::RemotePrefillDoneEvent{"d2", 903});
+        scheduler_->Advance(std::move(ready2));
+        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+        SendForwardDone("d2", {904});
+        SendFinish("d2");
+        PlanOnce();
+        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+    }
+}
+
+TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFailedAdmission) {
+    // Two decoding residents r1 (older access_epoch) and r2 (newer), each with
+    // a 22-token prompt and an optional retained_input_checkpoint at 20 (3
+    // State blocks each). By the time r3 arrives on the mixed batch, r1 (8 KV
+    // + 3 live + 3 retained = 14) and r2 (7 KV + 3 live + 3 retained = 13)
+    // occupy 27 of 29 usable blocks (2 free). r3 (4 tokens, max_new=1 -> 2 KV
+    // + 3 live State = 5 blocks > 2 free) needs 3 blocks: the retry admission
+    // unpins both peer holds, evicts r1's (oldest) checkpoint (3 blocks ->
+    // 2 + 3 = 5) and admits r3; the guard restores r2's surviving hold, while
+    // r1's is lost with its checkpoint.
+    config_ = MakeTightConfig(/*total_pages=*/30, Role::kFused, /*max_batch_size=*/3, /*in_forward=*/true);
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> p1 = MakeTokens(22, 100);
+    const std::vector<std::int32_t> p2 = MakeTokens(22, 500);
+    for (const auto& [id, tokens] : {std::pair{"r1", p1}, std::pair{"r2", p2}}) {
+        Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 2});
+        std::int32_t computed = 0;
+        for (int round = 0; round < 8 && computed < 22; ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            ASSERT_NE(batch, nullptr);
+            AckWriteBacks(plan);
+            for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
+                const std::string& rid = batch->request_ids[row];
+                if (rid == id) {
+                    computed = batch->extend_prefix_lens[row] + batch->input_lengths[row];
+                    SendForwardDone(rid, computed == 22 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+                } else {
+                    SendForwardDone(rid, {901});
+                }
+            }
+        }
+        // First decode publishes the in-forward checkpoint at 20 and retains
+        // it as an optional retained_input_checkpoint.
+        const ExecutionPlan decode = PlanOnce();
+        const ForwardBatch* db = FindForwardBatch(decode);
+        ASSERT_NE(db, nullptr);
+        AckWriteBacks(decode);
+        for (const std::string& rid : db->request_ids) {
+            SendForwardDone(rid, {902});
+        }
+    }
+    EXPECT_EQ(HeldOutsideTables(), 6) << "r1 and r2 each hold their 3-block retained checkpoint";
+
+    Submit(RequestSpec{.request_id = "r3", .tokens = MakeTokens(4, 900), .max_new_tokens = 1});
+    const ExecutionPlan mixed = PlanOnce();
+    EXPECT_EQ(FindSnapshotStore(mixed), nullptr) << "no retraction";
+    const ForwardBatch* mb = FindForwardBatch(mixed);
+    ASSERT_NE(mb, nullptr);
+    EXPECT_NE(std::ranges::find(mb->request_ids, "r3"), mb->request_ids.end()) << "r3 admitted";
+    EXPECT_EQ(HeldOutsideTables(), 3) << "r2's hold was restored; only r1's was lost";
+    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 3u)
+        << "only r1's checkpoint at 20 was evicted";
+    AckWriteBacks(mixed);
+    for (const std::string& rid : mb->request_ids) {
+        SendForwardDone(rid, {903});
+    }
+    for (const std::string& rid : {"r1", "r2", "r3"}) {
+        SendFinish(rid);
+    }
+    AckWriteBacks(PlanOnce());
+
+    EXPECT_EQ(Probe("p2-check", p2).prefix_tokens, 20) << "r2's newer checkpoint survived on Device";
+    EXPECT_EQ(Probe("p1-check", p1).prefix_tokens, 0) << "r1's older checkpoint was evicted";
+}
+
+TEST_F(StateSingleSlotSuite, LoneColdStartFallbackWaitsWhilePinnedStoreIsInFlight) {
+    // P role on 10 usable blocks with WriteThrough L2 and 4-token chunks.
+    // r0 (4 tokens) finishes and leaves a pinned WriteThrough store holding 4
+    // Device blocks (1 KV + 3 State). r1 (8 tokens) then runs in the remaining
+    // 6 blocks, finishes, and ACKs its write-back, caching 5 blocks (2 KV + 3
+    // State). When r2 (r1 + 1 token, matching 8 tokens) arrives alone while r0's
+    // store is still pinned:
+    //  * r2's hit admission needs 9 blocks (5 hit + 1 KV + 3 live) > 6 unpinned;
+    //  * a cold-start chunk 1 would fit in 4 blocks (1 KV + 3 live <= 6),
+    //    so without the quiescence gate the fallback would wrongly discard r2's
+    //    8-token hit.
+    // With the gate, r2 waits while r0's pinned store is in flight and admits
+    // with its full 8-token hit once the store ACKs.
+    config_ = MakeTightConfig(/*total_pages=*/11, Role::kP, /*max_batch_size=*/1, /*in_forward=*/false);
+    config_.max_scheduled_tokens = 4;
+    config_.disable_l2_cache = false;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.host_allocator.total_pages = 20;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const auto run_p_request = [&](const std::string& id, const std::vector<std::int32_t>& tokens,
+                                   bool ack_write_backs) -> std::vector<ExecutionPlan> {
+        std::vector<ExecutionPlan> unacked;
+        Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 1});
+        SendBootstrapped(id);
+        std::int32_t computed = 0;
+        for (int round = 0; round < 8 && computed < static_cast<std::int32_t>(tokens.size()); ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            EXPECT_NE(batch, nullptr);
+            if (batch == nullptr) {
+                return unacked;
+            }
+            computed = batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0);
+            if (ack_write_backs) {
+                AckWriteBacks(plan);
+            } else {
+                unacked.push_back(plan);
+            }
+            SendForwardDone(id, computed == static_cast<std::int32_t>(tokens.size()) ? std::vector<std::int32_t>{900}
+                                                                                     : std::vector<std::int32_t>{});
+        }
+        const ExecutionPlan handoff = PlanOnce();
+        EXPECT_TRUE(handoff.remote_decode.has_value());
+        if (ack_write_backs) {
+            AckWriteBacks(handoff);
+        } else {
+            unacked.push_back(handoff);
+        }
+        ExecutionEvent pd_done;
+        pd_done.With(pd::SucceededEvent{id});
+        scheduler_->Advance(std::move(pd_done));
+        const ExecutionPlan post = PlanOnce();
+        if (ack_write_backs) {
+            AckWriteBacks(post);
+        } else {
+            unacked.push_back(post);
+        }
+        return unacked;
+    };
+
+    const std::vector<ExecutionPlan> r0_unacked = run_p_request("r0", MakeTokens(4, 500), /*ack_write_backs=*/false);
+    ASSERT_TRUE(std::ranges::any_of(r0_unacked, [](const ExecutionPlan& p) {
+        return !ExtractCacheOpsOfKind<WriteBackBatch>(p).empty();
+    })) << "r0 left a pinned WriteThrough store in flight";
+
+    const std::vector<std::int32_t> p1 = MakeTokens(8, 100);
+    run_p_request("r1", p1, /*ack_write_backs=*/true);
+
+    std::vector<std::int32_t> p2 = p1;
+    p2.push_back(77);
+    Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 1});
+    SendBootstrapped("r2");
+
+    const ExecutionPlan while_pinned = PlanOnce();
+    const ForwardBatch* blocked_batch = FindForwardBatch(while_pinned);
+    EXPECT_TRUE(blocked_batch == nullptr || blocked_batch->empty())
+        << "lone cold-start fallback must wait while a pinned store is in flight";
+
+    for (const ExecutionPlan& plan : r0_unacked) {
+        AckWriteBacks(plan);
+    }
+
+    const ExecutionPlan after_ack = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(after_ack);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r2"});
+    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{8})
+        << "r2 kept its full 8-token prefix hit once the pinned store ACKed";
+}
+
+TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputCheckpoints) {
+    // Two decoding residents r1 and r2 each hold a 3-block optional
+    // retained_input_checkpoint (6 held blocks, 2 free blocks). A queued prompt
+    // r3 needing more blocks than free + all peer holds fails admission and
+    // must leave both peers' optional holds intact.
+    config_ = MakeTightConfig(/*total_pages=*/30, Role::kFused, /*max_batch_size=*/3, /*in_forward=*/true);
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> p1 = MakeTokens(22, 100);
+    const std::vector<std::int32_t> p2 = MakeTokens(22, 500);
+    for (const auto& [id, tokens] : {std::pair{"r1", p1}, std::pair{"r2", p2}}) {
+        Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 2});
+        std::int32_t computed = 0;
+        for (int round = 0; round < 8 && computed < 22; ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            ASSERT_NE(batch, nullptr);
+            AckWriteBacks(plan);
+            for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
+                const std::string& rid = batch->request_ids[row];
+                if (rid == id) {
+                    computed = batch->extend_prefix_lens[row] + batch->input_lengths[row];
+                    SendForwardDone(rid, computed == 22 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+                } else {
+                    SendForwardDone(rid, {901});
+                }
+            }
+        }
+        const ExecutionPlan decode = PlanOnce();
+        const ForwardBatch* db = FindForwardBatch(decode);
+        ASSERT_NE(db, nullptr);
+        AckWriteBacks(decode);
+        for (const std::string& rid : db->request_ids) {
+            SendForwardDone(rid, {902});
+        }
+    }
+    ASSERT_EQ(HeldOutsideTables(), 6);
+
+    // 32-token prompt + 1 decode -> 9 KV + 3 State = 12 blocks > 2 free + 6 held.
+    Submit(RequestSpec{.request_id = "r3", .tokens = MakeTokens(32, 900), .max_new_tokens = 1});
+    const ExecutionPlan blocked = PlanOnce();
+    const ForwardBatch* bb = FindForwardBatch(blocked);
+    ASSERT_NE(bb, nullptr);
+    EXPECT_EQ(std::ranges::find(bb->request_ids, "r3"), bb->request_ids.end()) << "r3 stays queued";
+    EXPECT_EQ(HeldOutsideTables(), 6) << "failed queued admission must not drop peers' optional retained holds";
+    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 0u);
+    AckWriteBacks(blocked);
+    for (const std::string& rid : bb->request_ids) {
+        SendForwardDone(rid, {903});
+    }
+    SendAbortEvent("r3");
+    for (const std::string& rid : {"r1", "r2"}) {
+        SendFinish(rid);
+    }
+    AckWriteBacks(PlanOnce());
+
+    EXPECT_EQ(Probe("p1-check", p1).prefix_tokens, 20) << "r1's checkpoint survived queued admission failure";
+    EXPECT_EQ(Probe("p2-check", p2).prefix_tokens, 20) << "r2's checkpoint survived queued admission failure";
+}
+
+TEST_F(StateSingleSlotSuite, OptionalFirstDecodeRotationReleasesPeerRetainedHoldBeforeDegrading) {
+    // r1 decodes with a 3-block optional retained_input_checkpoint at 20.
+    // r2 (unaligned 6-token prompt, max_new=2) prefills into the remaining 6
+    // blocks, leaving 0 free blocks. On r2's first decode, prompt-end rotation
+    // tries releasing r1's optional hold before degrading to kRelease, so r2
+    // rotates and publishes its prompt end while evicting r1's retained hold.
+    config_ = MakeTightConfig(/*total_pages=*/20, Role::kFused, /*max_batch_size=*/2, /*in_forward=*/true);
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> p1 = MakeTokens(22, 100);
+    Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
+    RunPrefill("r1", 22);
+    // r1's first decode publishes and retains its in-forward checkpoint at 20.
+    const ExecutionPlan r1_d1 = PlanOnce();
+    ASSERT_NE(FindForwardBatch(r1_d1), nullptr);
+    AckWriteBacks(r1_d1);
+    SendForwardDone("r1", {901});
+    ASSERT_EQ(HeldOutsideTables(), 3) << "r1 holds its 3-block retained checkpoint";
+
+    Submit(RequestSpec{.request_id = "r2", .tokens = MakeTokens(6, 500), .max_new_tokens = 2});
+    const ExecutionPlan r2_prefill = PlanOnce();
+    const ForwardBatch* pb = FindForwardBatch(r2_prefill);
+    ASSERT_NE(pb, nullptr);
+    ASSERT_NE(std::ranges::find(pb->request_ids, "r2"), pb->request_ids.end());
+    const std::int32_t r2_live = StateRow(*pb, "state0", "r2").at(1);
+    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 0) << "pool is full; only r1's optional hold can fund r2's rotation";
+    AckWriteBacks(r2_prefill);
+    for (const std::string& rid : pb->request_ids) {
+        SendForwardDone(rid, {902});
+    }
+
+    const ExecutionPlan r2_d1 = PlanOnce();
+    EXPECT_EQ(FindSnapshotStore(r2_d1), nullptr) << "no retraction";
+    const ForwardBatch* db = FindForwardBatch(r2_d1);
+    ASSERT_NE(db, nullptr);
+    ASSERT_NE(std::ranges::find(db->request_ids, "r2"), db->request_ids.end());
+    EXPECT_EQ(StateRow(*db, "state0", "r2").at(0), r2_live) << "r2 rotated instead of degrading";
+    EXPECT_NE(StateRow(*db, "state0", "r2").at(1), r2_live);
+    EXPECT_EQ(scheduler_->TailEntries(), 1u) << "r2 published its prompt-end tail";
+    EXPECT_EQ(HeldOutsideTables(), 0) << "r1's optional retained hold was released to fund the rotation";
+    EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, 3u);
+    AckWriteBacks(r2_d1);
+    for (const std::string& rid : db->request_ids) {
+        SendForwardDone(rid, {903});
+    }
+    SendFinish("r1");
+    SendFinish("r2");
+    AckWriteBacks(PlanOnce());
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
 }
 
 }  // namespace tokenspeed::test

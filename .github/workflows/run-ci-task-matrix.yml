@@ -74,6 +74,7 @@ jobs:
           NPU_RUNNER_LABEL: ${{ matrix.runner }}
           NPU_REPOSITORY: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
           TASK_NAME: ${{ matrix.name }}
+          TASK_TYPE: ${{ matrix.type }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_SERVER_URL" = https://github.com ]] || { echo 'Unsupported GitHub server' >&2; exit 1; }
@@ -99,6 +100,31 @@ jobs:
           echo "WORK_DIR=$work/checkout" >> "$GITHUB_ENV"
           echo 'PYTHONDONTWRITEBYTECODE=1' >> "$GITHUB_ENV"
           echo 'PYTHONUNBUFFERED=1' >> "$GITHUB_ENV"
+          echo "NPU_CI_PREINSTALLED=${NPU_CI_PREINSTALLED:-0}" >> "$GITHUB_ENV"
+          if [ "${NPU_CI_PREINSTALLED:-0}" = 1 ] && [ "$TASK_TYPE" = eval ]; then
+            echo "CI_WHEEL_CACHE_DIR=$RUNNER_TEMP/npu-engine-wheels" >> "$GITHUB_ENV"
+            echo "CCACHE_DIR=$RUNNER_TEMP/npu-engine-compiler-cache/ccache" >> "$GITHUB_ENV"
+            echo "CCACHE_BASEDIR=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
+            echo 'CCACHE_MAXSIZE=256M' >> "$GITHUB_ENV"
+            echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/npu-engine-ccache-stats.log" >> "$GITHUB_ENV"
+            echo 'CMAKE_C_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
+            echo 'CMAKE_CXX_COMPILER_LAUNCHER=ccache' >> "$GITHUB_ENV"
+            # Older prepared images have only ccache; keep them usable.
+            if command -v sccache >/dev/null 2>&1; then
+              test "$(sccache --version)" = 'sccache 0.21.0'
+              echo "RUSTC_WRAPPER=$(realpath "$(command -v sccache)")" >> "$GITHUB_ENV"
+              echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+              echo "SCCACHE_DIR=$RUNNER_TEMP/npu-engine-compiler-cache/sccache" >> "$GITHUB_ENV"
+              echo 'SCCACHE_CACHE_SIZE=512M' >> "$GITHUB_ENV"
+              echo "SCCACHE_BASEDIRS=$(realpath -m "$work/checkout")" >> "$GITHUB_ENV"
+              echo 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH' >> "$GITHUB_ENV"
+              echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/npu-engine-sccache.sock" >> "$GITHUB_ENV"
+              echo 'SCCACHE_IDLE_TIMEOUT=0' >> "$GITHUB_ENV"
+            else
+              echo 'This runner image has no sccache; Rust compilation remains uncached.'
+            fi
+          fi
 
       - name: Checkout code
         uses: actions/checkout@v4
@@ -117,11 +143,11 @@ jobs:
           echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
           # Correctness jobs must be able to compile on full shared volumes.
           # Performance jobs retain their established warm kernel cache.
-          # AMD unit tests keep the shared warm cache too to speed up CI.
+          # AMD kernel unit tests keep the shared warm cache to speed up CI.
           use_job_triton_cache=false
-          case "${{ matrix.type }}:${{ matrix.runner }}" in
+          case "${{ matrix.type }}:${{ matrix.runner }}:${{ matrix.name }}" in
             eval:*) use_job_triton_cache=true ;;
-            ut:amd-*) ;;
+            ut:amd-*:*tokenspeed-kernel*) ;;
             ut:*) use_job_triton_cache=true ;;
           esac
           if [ "$use_job_triton_cache" = true ]; then
@@ -169,6 +195,58 @@ jobs:
           done
           exit 1
 
+      - name: Identify NPU engine cache
+        id: npu-engine-key
+        if: env.IS_NPU_RUNNER == 'true' && matrix.type == 'eval' && env.NPU_CI_PREINSTALLED == '1'
+        env:
+          TASK_CONFIG: ${{ matrix.config }}
+          TASK_RUNNER: ${{ matrix.runner }}
+        run: |
+          cd "$WORK_DIR"
+          python3 - <<'PYTHON'
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "test/ci_system")
+          from engine_cache import build_requirements, cache_key, install_build_requirements
+          from pipeline import get_default_runner_env, get_runner_specific_env, merge_env, normalize_task
+          workspace = Path.cwd()
+          task = normalize_task(workspace / os.environ["TASK_CONFIG"], workspace)
+          runner = os.environ["TASK_RUNNER"]
+          env = merge_env(task.get("env", {}))
+          env.update(get_default_runner_env(runner))
+          env.update(get_runner_specific_env(task, runner))
+          os.environ.update(env)
+          requirements = build_requirements(workspace)
+          install_build_requirements(workspace, requirements)
+          key = cache_key(workspace, requirements)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"key={key}\n")
+              output.write(f"environment={key.split('-', 1)[0]}\n")
+          PYTHON
+
+      - name: Restore NPU engine wheel
+        id: npu-engine-cache
+        if: steps.npu-engine-key.outputs.key != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
+          key: npu-engine-v1-${{ steps.npu-engine-key.outputs.key }}
+
+      - name: Restore NPU compiler cache
+        id: npu-compiler-cache
+        if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/npu-engine-compiler-cache
+          key: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.key }}
+          restore-keys: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.environment }}-
+
+      - name: Start NPU Rust compiler cache
+        id: npu-sccache-start
+        if: steps.npu-compiler-cache.outcome == 'success' && env.SCCACHE_DIR != ''
+        run: sccache --start-server
+
       - name: Install CI task
         if: env.IS_NPU_RUNNER != 'true' || matrix.type == 'eval'
         run: |
@@ -182,6 +260,45 @@ jobs:
             --only-stage install \
             --keep-runner-state \
             --result-json .ci-artifacts/result.json
+
+      - name: Report NPU compiler cache
+        if: always() && steps.npu-compiler-cache.outcome == 'success'
+        run: |
+          if [ -f "$CCACHE_STATSLOG" ]; then
+            ccache --show-log-stats
+          else
+            echo 'No C/C++ compilation was needed.'
+          fi
+
+      - name: Report and stop NPU Rust compiler cache
+        id: npu-sccache-stop
+        if: always() && steps.npu-sccache-start.outcome == 'success'
+        run: sccache --stop-server
+
+      - name: Check NPU engine cache publication
+        id: npu-engine-publish
+        if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        env:
+          ENGINE_KEY: ${{ steps.npu-engine-key.outputs.key }}
+        run: |
+          # A changed dependency/environment must not publish under an old key.
+          if compgen -G "$CI_WHEEL_CACHE_DIR/tokenspeed-engine/$ENGINE_KEY/*.whl" >/dev/null; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save NPU engine wheel
+        if: steps.npu-engine-publish.outputs.ready == 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
+          key: ${{ steps.npu-engine-cache.outputs.cache-primary-key }}
+
+      - name: Save NPU compiler cache
+        if: steps.npu-engine-publish.outputs.ready == 'true' && steps.npu-compiler-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true' && (env.SCCACHE_DIR == '' || steps.npu-sccache-stop.outcome == 'success')
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/npu-engine-compiler-cache
+          key: ${{ steps.npu-compiler-cache.outputs.cache-primary-key }}
 
       - name: Save MI450 simulator cache
         # Keep disabled while the simulator toolchain is baked into the

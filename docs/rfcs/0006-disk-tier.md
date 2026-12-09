@@ -1,13 +1,14 @@
 # RFC 0006: A local SSD tier below the Host cache
 
-Status: In progress. Builds on RFC 0004 (peer prefix sharing) and RFC 0005
-(runtime P/D roles).
+Status: In progress. Builds on
+[RFC 0004 (peer prefix sharing)](0004-peer-prefix-sharing.md) and
+[RFC 0005 (runtime P/D roles)](0005-runtime-pd-roles.md).
 
 ## Summary
 
 Add the node's local NVMe as a third prefix-cache tier, `kDisk`, below the
 Device and Host tiers. The tier lives in the same coordinator, the same
-`BoundaryTree` and the same prefix indexes as the other two, so a page still
+`BoundaryTree`, and the same prefix indexes as the other two, so a page still
 has exactly one owner and hybrid models (sliding windows, State checkpoints)
 need no special case. The Host tier writes back to the Disk tier in the
 background; a request whose prefix sits on Disk has it read into Host before
@@ -31,9 +32,10 @@ from one drive takes about two.
 Two properties make an external store a poor fit:
 
 - **Dependencies.** A hybrid model resumes at a boundary only with the KV
-  pages, the sliding window behind the boundary and every State checkpoint
+  pages, the sliding window behind the boundary, and every State checkpoint
   at it. Only the owner's `BoundaryTree` knows these dependencies; a flat
-  key-value store evicts them independently (`cache-concepts.md`).
+  key-value store evicts them independently (see
+  [Cache concepts](../design/cache-concepts.md)).
 - **Write-back.** The Host tier already runs write-back; the coordinator's
   write-back and peer sharing are both incompatible with L3 storage
   (`SchedulerConfig::Validate`).
@@ -67,7 +69,7 @@ Two properties make an external store a poor fit:
 
 1. **One owner, one tree.** Disk entries are registered in the owner's prefix
    indexes and hold `BoundaryTree` nodes like Device and Host entries. Gaps,
-   dead entries and checkpoint dependencies are judged across all three
+   dead entries, and checkpoint dependencies are judged across all three
    tiers.
 2. **The forward never waits for the SSD.** Disk feeds only Host. A request
    waits for its prefetch before admission, holding no Device pages and no
@@ -84,7 +86,9 @@ Two properties make an external store a poor fit:
 
 ### Tier model
 
-```
+The following diagram shows how data moves among the three tiers.
+
+```text
  Device ──stream-ordered write-back──▶ Host ──cleaning (io_uring writes)──▶ Disk
    ▲                                     │  ▲                                │
    └──────layerwise H2D (Host hit)───────┘  └───prefetch (io_uring reads)────┘
@@ -190,10 +194,10 @@ slot is overwritten later.
 
 ### Peer sharing
 
-**Holder.** A lookup probes Device, Host and Disk, and lists each page from
+**Holder.** A lookup probes Device, Host, and Disk, and lists each page from
 the fastest tier that holds it; `PeerPage::tier` may now be `kDisk`. A hard pin
 holds Disk entries like the others. RFC 0004's argument that answers hold
-until the next head applies unchanged: Disk entries are placed, evicted and
+until the next head applies unchanged: Disk entries are placed, evicted, and
 published only in plans.
 
 Every rank runs a push endpoint (`peer::push`), named in its layout beside its
@@ -210,22 +214,13 @@ applies backpressure. The member reports its part of the landing once its
 reads and the push both ended. Neither the holder's scheduler nor its forward
 thread takes part.
 
-**Reader and landing tier.** `--peer-prefix-landing-tier` selects where a peer
-prefix lands, with no default:
-
-- `device`: RFC 0004's landing. Pages from the holder's Device or Host are
-  read with one-sided reads; Disk pages are pushed into the same Device
-  pages. The PUSH leaves at the point the reads start (after the plan's
-  device work). The Device pages wait an SSD read longer.
-- `host`: the whole peer span lands in Host blocks the plan allocates, as an
-  L3 GET's destinations: Device and Host pages by one-sided reads, Disk pages
-  by push. After the release vouches for them, they are published as Host
-  entries under a Ready hold and the request admits as an ordinary Host hit.
-  No Device pages wait for the transfer; the cost is Host capacity and one
-  H2D copy.
-
-Both share RFC 0004's lookup, pin and release, the whole-or-nothing landing
-and the holder's vouching at release.
+**Reader and landing tier.** Readers select `--peer-prefix-landing-tier host`.
+The reader reserves Host blocks for the missing prefix. It fetches Device and
+Host pages by one-sided reads and accepts a push for Disk pages. Once release
+confirms the entire transfer, the reader publishes the Host entries under a
+Ready hold. Ordinary prefill admission can then load the prefix onto Device.
+A decode-only holder can export with or without Host L2 and can omit the
+landing tier.
 
 **Write fence.** A push makes the holder a remote writer into the reader's
 memory, so a landing the reader gave up must not take late writes into pages
@@ -234,8 +229,9 @@ stops waiting at the budget sends CANCEL on the PUSH's channel, and the holder
 acknowledges once every write of the job retired, or at once when none runs;
 only then, or after a bounded wait for that, does the member report its part
 failed, and the landing's pages are then held for the read quarantine, which
-outlasts the transfer engine's own timeout, as for a failed read (RFC 0004,
-Faults). The transfer engine's registration is not revoked: late writes are
+outlasts the transfer engine's own timeout, as for a failed read (see
+[RFC 0004 fault handling](0004-peer-prefix-sharing.md#faults)). The transfer
+engine's registration is not revoked: late writes are
 bounded by the holder's budget and the engine's timeout, as late reads
 already are.
 
@@ -270,7 +266,7 @@ the Device-plus-Host contract.
 - `--disk-tier-size-gb`: Disk capacity per rank.
 - `--disk-tier-io io_uring|psync`: the backend; required.
 - `--disk-tier-write-mbps`: the write budget per rank; required.
-- `--peer-prefix-landing-tier device|host`: required with peer sharing.
+- `--peer-prefix-landing-tier host` selects Host landing for readers. Decode-only exporters can omit this flag with or without L2.
 
 ### Observability
 
@@ -300,7 +296,7 @@ counts.
   bounds checks, write pacing, cancellation, close with queued and running
   work; push pipelining, backpressure, deadlines and CANCEL acknowledgments.
 - GPU: outputs identical to recomputation with Disk hits, and with peer reads
-  from Disk in both landing tiers; holder or reader killed mid-push.
+  from Disk into Host; holder or reader killed mid-push.
 
 ## Open questions
 

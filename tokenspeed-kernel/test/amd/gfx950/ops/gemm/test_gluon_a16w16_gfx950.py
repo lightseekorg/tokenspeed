@@ -998,6 +998,17 @@ def test_value_projection_bmm_row_count_does_not_recompile() -> None:
             run(rows)
 
 
+@pytest.mark.parametrize("rows", [2, 4, 37, 128, 256])
+def test_glm_indexer_key_projection_matches_reference(rows: int) -> None:
+    # GLM-5.3's fused indexer wk + weights_proj: 160 rows over hidden 6144.
+    torch.manual_seed(0)
+    a = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((160, 6144), device="cuda", dtype=torch.bfloat16) * 0.02
+    assert supports_gluon_mm_a16w16_decode_gfx950(rows, 160, 6144)
+    out = _decode(a, b, torch.bfloat16)
+    torch.testing.assert_close(out, torch.mm(a, b.T), atol=1e-3, rtol=_RTOL)
+
+
 def test_grouped_bmm_without_a_config_matches_reference() -> None:
     torch.manual_seed(0)
     a = torch.randn((12, 4, 512), device="cuda", dtype=torch.bfloat16)

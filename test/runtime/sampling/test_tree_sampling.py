@@ -61,6 +61,7 @@ def _config(logprobs: bool) -> SamplingBackendConfig:
         enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
+        enable_packed_verify=False,
     )
 
 

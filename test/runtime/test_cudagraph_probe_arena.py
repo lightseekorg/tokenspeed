@@ -162,8 +162,10 @@ def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
         return recipe.setup().spec.memory_plan.arena_bytes
 
     assert arena_bytes(8) == arena_bytes(512)
-    # A cap, not a floor: a server smaller than the probe's batch stays smaller.
-    assert arena_bytes(1) < arena_bytes(512)
+    # The arena is floored by the rows the probe fabricates, not by
+    # max_num_seqs: a one-request server still has to admit the probe's two
+    # rows, so it cannot come out smaller.
+    assert arena_bytes(1) == arena_bytes(512)
 
 
 @pytest.mark.skipif(
@@ -548,6 +550,8 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         disaggregation_mode="null",
         mapping=Mapping(rank=0, world_size=1),
         enable_external_encoder=False,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,

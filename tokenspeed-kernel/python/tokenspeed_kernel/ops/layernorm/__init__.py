@@ -48,6 +48,9 @@ from tokenspeed_kernel.ops.layernorm.triton import (
 )
 from tokenspeed_kernel.ops.layernorm.triton import grouped_rmsnorm as _grouped_rmsnorm
 from tokenspeed_kernel.ops.layernorm.triton import (
+    nextn_input_rmsnorm as _nextn_input_rmsnorm,
+)
+from tokenspeed_kernel.ops.layernorm.triton import (
     nvfp4_copy_supported,
     reference_rmsnorm,
 )
@@ -209,6 +212,55 @@ def grouped_rmsnorm(
     return _grouped_rmsnorm(x, int(group_size), eps, out=out)
 
 
+def nextn_input_rmsnorm(
+    embed_weight: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor | None,
+    hidden_states: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    column_start: int,
+    width: int,
+) -> torch.Tensor:
+    """A column window of a NextN (MTP) layer's ``eh_proj`` input.
+
+    Row ``t`` of the whole input is ``[enorm(e_t) | hnorm(hidden_t)]``, where
+    ``e_t`` is ``embed_weight[input_ids[t]]``, zero where ``positions[t] ==
+    0`` when ``positions`` is given; this returns its columns
+    ``[column_start, column_start + width)`` in one launch, bit-identical to
+    the gather, the two ``rmsnorm`` calls and their concatenation.
+
+    Args:
+        embed_weight: The whole ``[vocab, hidden]`` embedding table.
+        input_ids: ``[rows]`` token ids.
+        positions: ``[rows]`` positions, or None for no mask.
+        hidden_states: ``[rows, hidden]`` target hidden states.
+        enorm_weight: ``[hidden]`` embedding norm weight.
+        hnorm_weight: ``[hidden]`` hidden-state norm weight.
+        eps: Epsilon of both norms.
+        column_start: First column of the window.
+        width: Window width.
+
+    Returns:
+        ``[rows, width]`` contiguous tensor in ``hidden_states``' dtype.
+    """
+    if not hidden_states.is_cuda:
+        raise ValueError("nextn_input_rmsnorm requires GPU tensors")
+    return _nextn_input_rmsnorm(
+        embed_weight,
+        input_ids,
+        positions,
+        hidden_states,
+        enorm_weight,
+        hnorm_weight,
+        eps,
+        column_start=column_start,
+        width=width,
+    )
+
+
 def gated_residual_combine_norm(
     block_output: torch.Tensor,
     residual: torch.Tensor,
@@ -325,6 +377,7 @@ __all__ = [
     "gemma_rmsnorm",
     "grouped_gemma_rmsnorm",
     "grouped_rmsnorm",
+    "nextn_input_rmsnorm",
     "nvfp4_copy_supported",
     "qk_rmsnorm",
     "reference_rmsnorm",

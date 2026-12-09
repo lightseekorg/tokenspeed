@@ -49,10 +49,8 @@ import tokenspeed_kernel.ops.attention.dsa.cuda as _attention_cuda_dsa
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm as _attention_deep_gemm_dsa
 import tokenspeed_kernel.ops.attention.dsa.flashinfer as _attention_flashinfer_dsa
 import tokenspeed_kernel.ops.attention.dsa.gluon as _attention_gluon_dsa
-import tokenspeed_kernel.ops.attention.dsv4 as _attention_dsv4_pkg
-import tokenspeed_kernel.ops.attention.dsv4.cuda as _attention_cuda_dsv4
-import tokenspeed_kernel.ops.attention.dsv4.gluon as _attention_gluon_dsv4
 import tokenspeed_kernel.ops.attention.dsv41 as _attention_dsv41_pkg
+import tokenspeed_kernel.ops.attention.dsv41.flash_mla as _attention_flash_mla_dsv41
 import tokenspeed_kernel.ops.attention.dsv41.gluon as _attention_gluon_dsv41
 import tokenspeed_kernel.ops.attention.dsv41.triton as _attention_triton_dsv41
 import tokenspeed_kernel.ops.attention.gdn as _attention_gdn_pkg
@@ -100,6 +98,7 @@ import tokenspeed_kernel.ops.quantization.flashinfer as _quantization_flashinfer
 import tokenspeed_kernel.ops.quantization.triton as _quantization_triton
 import tokenspeed_kernel.ops.quantization.trtllm as _quantization_trtllm
 import tokenspeed_kernel.ops.residual as _residual_pkg
+import tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill as _residual_gated_prefill
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
@@ -109,12 +108,15 @@ import tokenspeed_kernel.ops.residual.triton as _residual_triton
 import tokenspeed_kernel.ops.sampling as _sampling_pkg
 import tokenspeed_kernel.ops.sampling.cute_dsl as _sampling_cute_dsl
 import tokenspeed_kernel.ops.sampling.gluon as _sampling_gluon
+import tokenspeed_kernel.ops.sampling.triton.dspark_markov as _sampling_triton_dspark_markov
 import tokenspeed_kernel.ops.transform as _transform_pkg
 import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
 import torch
 from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
-from tokenspeed_kernel.ops.attention.dsv4 import triton as _attention_triton_dsv4
+from tokenspeed_kernel.ops.attention.dsv41._triton import (
+    dense_prefill as _attention_triton_dsv41_dense,
+)
 from tokenspeed_kernel.ops.attention.gdn import GdnChunkPrefillResult
 from tokenspeed_kernel.ops.attention.gdn import triton as _attention_triton_gdn
 from tokenspeed_kernel.ops.attention.kda import KdaPrefillResult
@@ -155,7 +157,6 @@ from utils import is_amd
 
 _ATTENTION_GLUON_MODULES = [
     _attention_gluon_dsa,
-    _attention_gluon_dsv4,
     _attention_gluon_dsv41,
     _attention_gluon_kda,
     _attention_gluon_mha,
@@ -170,7 +171,7 @@ if _attention_gluon_kpool is not None:
 _RELOAD_MODULES = [
     # Attention registration modules.
     _attention_cuda_dsa,
-    _attention_cuda_dsv4,
+    _attention_flash_mla_dsv41,
     _attention_flashinfer_dsa,
     _attention_deep_gemm_dsa,
     _attention_deep_gemm_kpool,
@@ -187,7 +188,7 @@ _RELOAD_MODULES = [
     _attention_triton_kpool,
     _attention_triton_rel_mha,
     _attention_triton_merge_state,
-    _attention_triton_dsv4,
+    _attention_triton_dsv41_dense,
     _attention_triton_dsv41,
     _attention_triton_dsa,
     _attention_triton_gdn,
@@ -204,6 +205,7 @@ _RELOAD_MODULES = [
     _gemm_trtllm,
     _gemm_pkg,
     # Residual registration modules.
+    _residual_gated_prefill,
     _residual_cuda,
     _residual_cute_fused,
     _residual_deep_gemm,
@@ -230,6 +232,7 @@ _RELOAD_MODULES = [
     # Sampling registration modules.
     _sampling_cute_dsl,
     _sampling_gluon,
+    _sampling_triton_dspark_markov,
     _sampling_pkg,
     # Transform registration modules.
     _transform_gluon,
@@ -314,6 +317,7 @@ def test_residual_family_exports_and_modes():
         "boundary_gathers_mailbox",
         "gated_residual_combine",
         "gated_residual_mix",
+        "gated_residual_prefill_packed_rows",
         "mhc_apply_pre",
         "mhc_apply_pre_quantize_fp8",
         "mhc_fused_hc",
@@ -328,6 +332,7 @@ def test_residual_family_exports_and_modes():
         "prepare_mhc_decode_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
+        "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
@@ -340,6 +345,7 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "gated_residual_prefill",
         "hyperconnection_combine",
         "hyperconnection_mix",
         "mhc_apply_pre",
@@ -1789,6 +1795,29 @@ def _attention_mla_decode_fp8q_unsupported_heads() -> object:
     )
 
 
+def _attention_mla_decode_windowed_k3(
+    q_dtype: torch.dtype, kv_dtype: torch.dtype
+) -> object:
+    # A DFlash2 draft block, flattened to one row per block position.
+    q = torch.empty((5, 1, 12, 576), dtype=q_dtype)
+    kv_cache = torch.empty((2, 64, 1, 576), dtype=kv_dtype)
+    page_table = torch.tensor([[0, 1]] * 5, dtype=torch.int32)
+    cache_seqlens = torch.full((5,), 128, dtype=torch.int32)
+    return _attention_mla_pkg.mla_decode_with_kvcache(
+        q=q,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=300_000,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=192**-0.5,
+        window_left=1023,
+        noncausal_block_size=5,
+    )
+
+
 def _attention_mla_decode_projected_value_amd(
     heads: int = 12,
     *,
@@ -2062,40 +2091,48 @@ def _attention_dsa_decode() -> object:
     )
 
 
-def _attention_dsv4_selected(width: int, heads: int) -> object:
+def _attention_dsv41_dense_prefill(width: int, heads: int) -> object:
     q = torch.empty((1, heads, 512), dtype=torch.bfloat16)
     kv = torch.empty((width, 512), dtype=torch.bfloat16)
     indices = torch.arange(width, dtype=torch.int32).unsqueeze(0)
     lens = torch.tensor([width], dtype=torch.int32)
     attn_sink = torch.empty((heads,), dtype=torch.float32)
-    return _attention_dsv4_pkg.dsv4_prefill(
+    return _attention_dsv41_pkg.dense_prefill(
         q,
         kv,
         indices,
         lens,
         attn_sink,
         512**-0.5,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
 
 
-def _attention_dsv4_selected_short() -> object:
-    return _attention_dsv4_selected(128, 16)
+def _attention_dsv41_dense_prefill_short() -> object:
+    return _attention_dsv41_dense_prefill(128, 16)
 
 
-def _attention_dsv4_selected_h64() -> object:
-    return _attention_dsv4_selected(640, 64)
+def _attention_dsv41_dense_prefill_h64() -> object:
+    return _attention_dsv41_dense_prefill(640, 64)
 
 
-def _attention_dsv4_selected_i64() -> object:
+def _attention_dsv41_dense_prefill_i64() -> object:
     q = torch.empty((1, 16, 512), dtype=torch.bfloat16)
     kv = torch.empty((640, 512), dtype=torch.bfloat16)
-    return _attention_dsv4_pkg.dsv4_prefill(
+    return _attention_dsv41_pkg.dense_prefill(
         q,
         kv,
         torch.arange(640, dtype=torch.int32).unsqueeze(0),
         torch.tensor([640], dtype=torch.int64),
         torch.empty((16,), dtype=torch.float32),
         512**-0.5,
+        out=None,
+        lse=None,
+        override=None,
+        solution=None,
     )
 
 
@@ -3951,6 +3988,17 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
         a4w4 = plan()
         with_bias = plan(with_bias=True)
         bf16_activations = plan(internal_activation_dtype="input")
+        # GLM-5.3 at TP4: 512 intermediate values a rank, which the
+        # deferred-finalize EP kernel also serves, but only for callers that
+        # defer the finalize (Muse Spark at TP8).
+        glm_tp4 = plan(ispp=512, hidden=6144, a2a_backend="none", ep_size=1)
+        glm_tp4_deferred = plan(
+            ispp=512,
+            hidden=6144,
+            a2a_backend="none",
+            ep_size=1,
+            requires_deferred_finalize=True,
+        )
     finally:
         Platform.override(real_platform)
         registry.clear_cache()
@@ -3959,6 +4007,11 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
         a4w4,
         apply="gluon_mxfp4_a4w4_moe_apply_gfx950",
         preprocessor="gluon_mxfp4_a4w4_moe_weights_gfx950",
+    )
+    assert glm_tp4["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    assert (
+        glm_tp4_deferred["apply_kernel_name"]
+        == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
     )
     assert with_bias["apply_kernel_name"] == "triton_mxfp4_precomputed_moe_apply"
     assert bf16_activations["apply_kernel_name"] == "gluon_mxfp4_precomputed_moe_apply"
@@ -6070,9 +6123,9 @@ _CASES = [
             _is_hopper_plus_with_flashmla_prefill,
             "hopper-plus",
             "attention",
-            "dsv4_prefill",
-            f"{solution}_dsv4_prefill",
-            partial(_attention_dsv4_selected, width=640, heads=heads),
+            "dsv41_dense_prefill",
+            f"{solution}_dsv41_dense_prefill",
+            partial(_attention_dsv41_dense_prefill, width=640, heads=heads),
             id_suffix=f"heads{heads}",
         )
         for heads, solution in (
@@ -6253,54 +6306,54 @@ _CASES = [
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx950",
-        partial(_attention_dsv4_selected, width=640, heads=16),
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx950",
+        partial(_attention_dsv41_dense_prefill, width=640, heads=16),
         id_suffix="width640",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx950",
-        _attention_dsv4_selected_h64,
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx950",
+        _attention_dsv41_dense_prefill_h64,
         id_suffix="width640-h64",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "triton_dsv4_prefill",
-        _attention_dsv4_selected_i64,
+        "dsv41_dense_prefill",
+        "triton_dsv41_dense_prefill",
+        _attention_dsv41_dense_prefill_i64,
         id_suffix="width640-int64-metadata",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx950",
-        _attention_dsv4_selected_short,
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx950",
+        _attention_dsv41_dense_prefill_short,
         id_suffix="width128",
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx1250",
-        partial(_attention_dsv4_selected, width=640, heads=16),
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx1250",
+        partial(_attention_dsv41_dense_prefill, width=640, heads=16),
         id_suffix="width640",
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv4_prefill",
-        "gluon_dsv4_prefill_gfx1250",
-        _attention_dsv4_selected_short,
+        "dsv41_dense_prefill",
+        "gluon_dsv41_dense_prefill_gfx1250",
+        _attention_dsv41_dense_prefill_short,
         id_suffix="width128",
     ),
     _case(
@@ -6373,6 +6426,28 @@ _CASES = [
         "mla_decode_with_kvcache",
         "triton_mla_decode_with_kvcache",
         _attention_mla_decode_fp8q_unsupported_heads,
+    ),
+    # Gluon MLA decode takes no window, so a windowed draft block stays on
+    # Triton: the window kernel on CDNA4, the portable kernel on CDNA5.
+    *(
+        _case(
+            matches,
+            arch,
+            "attention",
+            "mla_decode_with_kvcache",
+            kernel,
+            partial(_attention_mla_decode_windowed_k3, q_dtype, kv_dtype),
+            id_suffix=f"windowed-{name}",
+        )
+        for matches, arch, kernel in (
+            (_is_cdna4, "cdna4", "triton_mla_window_decode_with_kvcache"),
+            (_is_cdna5, "cdna5", "triton_mla_decode_with_kvcache"),
+        )
+        for name, q_dtype, kv_dtype in (
+            ("fp8xfp8", torch.float8_e4m3fn, torch.float8_e4m3fn),
+            ("bf16xfp8", torch.bfloat16, torch.float8_e4m3fn),
+            ("bf16xbf16", torch.bfloat16, torch.bfloat16),
+        )
     ),
     _case(
         _is_cdna4,
@@ -6727,9 +6802,13 @@ _CASES = [
             "cdna4",
             "attention",
             operation,
-            # FP8 queries take the multi-row scorers; BF16 queries the standard ones.
-            f"gluon_{operation}_{'fp8_rows' if dtype == torch.float8_e4m3fn else 'standard'}"
-            "_gfx950",
+            # Decode queries take the standard scorer; FP8 prefill queries the
+            # multi-row one, BF16 prefill queries the standard one.
+            (
+                "gluon_dsa_prefill_topk_fp8_rows_gfx950"
+                if operation == "dsa_prefill_topk" and dtype == torch.float8_e4m3fn
+                else f"gluon_{operation}_standard_gfx950"
+            ),
             lambda heads=heads, dtype=dtype, layout=layout, invoke=invoke: invoke(
                 heads, dtype, layout
             ),
@@ -7599,6 +7678,8 @@ def selected_kernel_spy(monkeypatch):
                 )
             if case.mode == "dsa_plan":
                 return torch.empty((1, 4), dtype=torch.int32)
+            if case.mode == "dsv41_select_verify_budget":
+                return None
             if case.mode == "dsv41_index_topk":
                 index_q = args[0]
                 topk = args[6]
@@ -8427,6 +8508,47 @@ def test_dsv41_index_topk_fp8_rows_select_triton(
         registry.clear_cache()
         case.invoke()
         assert calls == [case.expected]
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
+def test_dsv41_select_verify_budget_selects_triton(
+    b300_platform, mi350_platform, selected_kernel_spy
+):
+    """Verify dsv41.select_verify_budget resolves to the Triton kernel."""
+    case = _case(
+        lambda _platform: True,
+        "portable",
+        "attention",
+        "dsv41_select_verify_budget",
+        "triton_dsv41_select_verify_budget",
+        lambda: _attention_dsv41_pkg.select_verify_budget(
+            torch.zeros((8, 5), dtype=torch.float32),
+            request_slots=torch.arange(4, dtype=torch.int32),
+            seq_lens=torch.full((4,), 128, dtype=torch.int32),
+            profile_ranges=torch.tensor([[1, 8192]], dtype=torch.int32),
+            profile_native_ms=torch.tensor([10.0], dtype=torch.float32),
+            profile_capacities=torch.tensor([12], dtype=torch.int32),
+            profile_step_ms=torch.tensor([[2.0]], dtype=torch.float32),
+            selected_out=torch.empty((3,), dtype=torch.int32),
+            padded_bs=4,
+            context_advance=12,
+            min_batch_size=1,
+            min_gain=0.02,
+        ),
+    )
+    active_case, calls = selected_kernel_spy
+    host_platform = Platform.get()
+    registry = KernelRegistry.get()
+    try:
+        for platform in (b300_platform, mi350_platform):
+            calls.clear()
+            active_case["case"] = case
+            Platform.override(platform)
+            registry.clear_cache()
+            case.invoke()
+            assert calls == [case.expected]
     finally:
         Platform.override(host_platform)
         registry.clear_cache()

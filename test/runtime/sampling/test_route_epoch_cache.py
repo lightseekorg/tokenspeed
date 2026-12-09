@@ -71,6 +71,7 @@ def _backend(backend_cls: type[TritonSamplingBackend]) -> TritonSamplingBackend:
         max_req_pool_size=4,
         vocab_size=512,
         device=torch.device("cuda"),
+        enable_packed_verify=False,
     )
     return backend_cls(config)
 

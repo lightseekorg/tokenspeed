@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -2408,6 +2408,63 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         )
         self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
         return True
+
+    def write_decode_swa_with_query(
+        self,
+        layer_id: int,
+        swa_kv: torch.Tensor,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        swa_rope_cache: torch.Tensor,
+        swa_norm_weight: torch.Tensor,
+        swa_norm_eps: float,
+        heads_out: int | None,
+    ) -> torch.Tensor | None:
+        """:meth:`write_decode_swa` (with the deferred norm) and the decode
+        query's ``rope_pad_query`` (to ``heads_out`` heads, see
+        ``dsv41.rope_pad_query_swa_scatter``) in one launch. Returns the query, or
+        None when the rows are not the refreshed decode window: then it wrote
+        nothing, and the caller pads the query and forward_v41 writes the
+        rows as before."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if not forward_mode.is_decode():
+            raise ValueError("write_decode_swa_with_query takes decode rows only")
+        n = positions.numel()
+        if (
+            not 0 <= layer_id < len(self.spec.kv_owners)
+            or request_indices.shape != positions.shape
+            or swa_kv.ndim != 2
+            or swa_kv.shape[0] != n
+            or q.shape[0] != n
+        ):
+            raise ValueError("V4.1 SWA rows disagree with the decode window")
+        window = self._window(positions, request_indices, forward_mode)
+        if window is None or n == 0:
+            return None
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        if key in self._prepared_swa_writes:
+            raise RuntimeError(f"V4.1 layer {layer_id} already wrote its SWA rows")
+        padded = dsv41.rope_pad_query_swa_scatter(
+            q,
+            positions,
+            swa_rope_cache,
+            swa_kv,
+            positions,
+            swa_rope_cache,
+            self.cache_pool.swa(layer_id),
+            window[0].swa_write_slots,
+            self.swa_format,
+            swa_norm_weight,
+            swa_norm_eps,
+            heads_out,
+            None,
+        )
+        self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
+        return padded
 
     def _scatter_decode_swa(
         self,

@@ -327,8 +327,9 @@ def test_mm_routes_qwen4_decode_rows_through_the_gemv(m, n, k):
 
 
 def test_gemv_caps_the_tile_of_a_wide_weight():
-    """A weight wider than 64 rows a CU (the 248320-wide LM head) runs 64-row
-    programs, several a CU, and one binary serves its 2-4 row bucket."""
+    """A weight wider than 32 rows a CU (the unmeasured 248320-wide LM
+    head) runs narrow 16-row programs at 2-4 rows, several a CU, and one
+    binary serves that whole bucket."""
     n, k = 248320, 2048
     torch.manual_seed(0)
     w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5

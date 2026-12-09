@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _PAGED_FORMATS,
     _copy_attention_heads,
 )
+from tokenspeed_kernel.ops.attention.mla.cuda import flash_mla_sparse_fwd
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -576,3 +577,76 @@ def selected_attention(
         return result
     out.copy_(result)
     return out
+
+
+if (
+    current_platform().is_nvidia
+    and current_platform().is_hopper_plus
+    and has_optional_package("flash_mla")
+):
+
+    @register_kernel(
+        "attention",
+        "dsv41_dense_prefill",
+        name="flashmla_dsv41_dense_prefill",
+        solution="flashmla",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 0),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    kv=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            "num_q_heads": frozenset({64, 128}),
+            "head_dim": frozenset({512}),
+            "cache_layout": frozenset({"dense_workspace"}),
+            "metadata_dtypes": frozenset({torch.int32}),
+            "sinks": frozenset({True}),
+        },
+        priority=Priority.PERFORMANT,
+    )
+    def flashmla_dsv41_dense_prefill(
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        lens: torch.Tensor,
+        attn_sink: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run FlashMLA sparse attention over a dense BF16 K/V workspace.
+
+        Args:
+            q: BF16 queries shaped [tokens, heads, 512], with 64 or 128 heads.
+            kv: BF16 workspace that reshapes to [rows, 512]. Each row is both
+                the key and the value.
+            indices: Int32 [tokens, width] row numbers into kv. Token t reads
+                rows indices[t, :lens[t]]; negative entries are skipped.
+            lens: Int32 [tokens] number of valid entries in each indices row.
+            attn_sink: FP32 [heads] sink logits. They join the softmax
+                denominator only.
+            softmax_scale: Scale applied to query-key dot products.
+            out: Optional BF16 output shaped like q.
+
+        Returns:
+            The BF16 attention output shaped like q. If out is given, the result
+            is copied into out and out is returned.
+        """
+        result, _, _ = flash_mla_sparse_fwd(
+            q=q,
+            kv=kv.reshape(-1, 1, q.shape[-1]),
+            indices=indices.unsqueeze(1),
+            sm_scale=float(softmax_scale),
+            attn_sink=attn_sink,
+            topk_length=lens,
+        )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result

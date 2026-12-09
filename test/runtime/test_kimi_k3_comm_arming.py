@@ -107,6 +107,8 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
     )
     monkeypatch.setattr(K3AttnComm, "iris_states", {})
+    # Server args resolve max_num_seqs before the model prepares communication.
+    monkeypatch.setitem(kimi_k3.global_server_args_dict, "max_num_seqs", 128)
     mapping = Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8)
     config = SimpleNamespace(
         hidden_size=7168, routed_expert_hidden_size=3584, num_experts=None
@@ -130,6 +132,8 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
         layer.is_moe_layer = True
         layer.block_sparse_moe = moe()
         layer.k3_comm = K3AttnComm.__new__(K3AttnComm)
+        layer.k3_comm.mapping = mapping
+        layer.k3_comm.hidden_size = config.hidden_size
         layer.k3_comm.iris_state = None
         layers.append(layer)
     prepare_tail = Mock(return_value=True)
@@ -854,6 +858,7 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
         (K3AttnComm, "dummy_norm"): object(),
         (K3AttnComm, "cute_ar"): object(),
         (K3AttnComm, "staged_projection"): ("group", 8192),
+        (K3AttnComm, "row_junction"): object(),
         (K3AttnComm, "iris_states"): {(0, 1): object()},
         (K3MoeTailComm, "_routed_workspace"): object(),
         (K3MoeTailComm, "_latent_tail"): object(),
@@ -872,6 +877,201 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
     assert kimi_k3_comm.K3MoeTailComm is K3MoeTailComm
     for (owner, name), value in prepared.items():
         assert vars(owner)[name] is value, f"{owner.__name__}.{name}"
+
+
+def _recording_junction():
+    """An AttnResJunction with the real ``serves`` that records its launches."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
+    from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+        PLAIN_ALL_REDUCE_MIN_BYTES,
+    )
+
+    class RecordingJunction(AttnResJunction):
+        def __init__(self):
+            self.hidden_size, self.max_rows = 7168, 512
+            self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * 7168))
+            self.calls = []
+
+        def __call__(self, *args):
+            self.calls.append(args)
+            return "hidden"
+
+    return RecordingJunction()
+
+
+def _junction_mix(monkeypatch, rows, num_valid_blocks):
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    junction = _recording_junction()
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    prefix = torch.empty_like(partial)
+    blocks = torch.empty((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
+    weights = (Mock(), Mock(), Mock())
+    mixed = K3AttnComm.junction_mix(
+        partial,
+        0,
+        prefix,
+        blocks,
+        num_valid_blocks,
+        weights,
+        eps=1e-6,
+        out_norm_eps=1e-6,
+    )
+    return junction, prefix, mixed
+
+
+@pytest.mark.parametrize(
+    "rows, served", [(73, False), (74, True), (512, True), (513, False)]
+)
+def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served):
+    """One launch replaces BT and the mix from BT's payload threshold to the mailboxes' rows."""
+    junction, prefix, mixed = _junction_mix(monkeypatch, rows, 2)
+    assert (mixed is not None) == served
+    assert len(junction.calls) == int(served)
+    if served:
+        assert mixed == (prefix, "hidden")
+        args = junction.calls[0]
+        assert args[2] is prefix and args[3] is True and args[5] == 2
+        assert args[4].shape == (2, rows, 7168)
+
+
+@pytest.mark.parametrize("sources, served", [(12, True), (13, False)])
+def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, served):
+    """Past the kernel's source count the separate reduce and mix serve instead."""
+    junction, _, mixed = _junction_mix(monkeypatch, 128, sources - 1)
+    assert (mixed is not None) == served
+    assert len(junction.calls) == int(served)
+
+
+def _recording_row_junction(rank):
+    """An AttnResRowJunction with the real ``serves`` and split that records its launches."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
+
+    class RecordingRowJunction(AttnResRowJunction):
+        def __init__(self):
+            self.hidden_size, self.max_rows, self.rank = 7168, 8192, rank
+            self.calls = []
+
+        def __call__(self, *args, scatter_columns):
+            self.calls.append((args, scatter_columns))
+            return "hidden"
+
+    return RecordingRowJunction()
+
+
+@pytest.mark.parametrize("case", ["full", "sharded", "no_prefix", "block_write", "eps"])
+def test_the_row_junction_keeps_this_rank_rows(monkeypatch, case):
+    """The residual the row junction updates is this rank's rows of the right tensor."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    rows, rank = 2047, 7
+    junction = _recording_row_junction(rank)
+    monkeypatch.setattr(K3AttnComm, "row_junction", junction)
+    monkeypatch.setattr(K3AttnComm, "staged_projection", ("tp", 8192))
+    address = Mock(return_value=1234)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.kimi_k3_comm.multimem_multicast_address", address
+    )
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((5, rows, 7168), dtype=torch.bfloat16)
+    full = torch.empty_like(partial)
+    prefix = {
+        "full": full,
+        "sharded": full[1792:].clone(),
+        "no_prefix": None,
+        "block_write": None,
+        "eps": full,
+    }[case]
+    weights = (Mock(), Mock(), Mock())
+    mixed = K3AttnComm.mix_rows(
+        partial,
+        prefix,
+        blocks,
+        3,
+        weights,
+        eps=1e-6,
+        out_norm_eps=1e-5 if case == "eps" else 1e-6,
+        block_write_idx=4 if case == "block_write" else -1,
+        residual_is_sharded=case == "sharded",
+        scatter_columns=case == "full",
+    )
+    if case == "eps":
+        assert mixed is None and not junction.calls
+        return
+    args, scatter = junction.calls[0]
+    residual = args[2]
+    assert mixed == (residual, "hidden")
+    assert residual.shape == (255, 7168)
+    assert args[0] is partial and args[1] == 1234 and args[3] is (prefix is not None)
+    assert args[4] is blocks and args[5] == 3
+    assert args[6:9] == weights and args[9] == 1e-6
+    assert scatter is (case == "full")
+    address.assert_called_once_with(partial, "tp")
+    if case == "full":
+        assert residual.data_ptr() == full[1792].data_ptr()
+    elif case == "sharded":
+        assert residual is prefix
+    elif case == "block_write":
+        assert residual.data_ptr() == blocks[4, 1792].data_ptr()
+
+
+def test_the_row_junction_mixes_at_most_its_sources(monkeypatch):
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(K3AttnComm, "row_junction", _recording_row_junction(0))
+    partial = torch.empty((2048, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((12, 2048, 7168), dtype=torch.bfloat16)
+    mixed = K3AttnComm.mix_rows(
+        partial,
+        None,
+        blocks,
+        12,
+        (Mock(), Mock(), Mock()),
+        eps=1e-6,
+        out_norm_eps=1e-6,
+        block_write_idx=-1,
+        residual_is_sharded=False,
+        scatter_columns=False,
+    )
+    assert mixed is None and not K3AttnComm.row_junction.calls
+
+
+@pytest.mark.parametrize(
+    "staged, tp_size, moe_group, prepared",
+    [
+        (("tp", 8192), 8, (0, 1), True),
+        (None, 8, (0, 1), False),
+        (("tp", 8192), 4, (0, 1), False),
+        (("tp", 8192), 8, (2, 3), False),
+    ],
+)
+def test_prepare_row_junction(monkeypatch, staged, tp_size, moe_group, prepared):
+    module, comm = _staged_projection_comm(monkeypatch, staged)
+    comm.mapping.attn.tp_size = tp_size
+    comm.mapping.moe = SimpleNamespace(tp_ep_group=moe_group)
+    monkeypatch.setattr(module.K3AttnComm, "row_junction", None)
+    monkeypatch.setattr(
+        module, "_get_process_group", lambda ranks: SimpleNamespace(group_name="tp")
+    )
+    built = []
+
+    class BuiltJunction(module.AttnResRowJunction):
+        def __init__(self, group, max_rows, hidden_size):
+            built.append((group.group_name, max_rows, hidden_size))
+            self.max_rows = max_rows
+
+    monkeypatch.setattr(module, "AttnResRowJunction", BuiltJunction)
+    assert comm.prepare_row_junction() == prepared
+    if not prepared:
+        assert not built and module.K3AttnComm.row_junction is None
+        return
+    assert built == [("tp", 8192, 7168)]
+    # Later layers share the buffers; a wider staging buffer cannot grow them.
+    assert comm.prepare_row_junction() and len(built) == 1
+    monkeypatch.setattr(module.K3AttnComm, "staged_projection", ("tp", 16384))
+    with pytest.raises(RuntimeError, match="Cannot grow"):
+        comm.prepare_row_junction()
 
 
 if __name__ == "__main__":

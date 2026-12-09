@@ -87,6 +87,11 @@ _ROWS_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
     (5120, 5120): {2: (4, 4)},  # attention o_proj
     (15360, 10240): {2: (2, 4)},  # attention QKV
     (32768, 5120): {2: (4, 4)},  # MLP gate-up
+    # GLM-5.3 LM head, vocab-sharded over TP8 / TP4: the verify rows at C1
+    # and the draft rows at C2-C4 (faster than hipBLASLt at 2 and 4 rows;
+    # hipBLASLt wins from 8 rows).
+    (19360, 6144): {2: (4, 4), 4: (4, 4)},
+    (38720, 6144): {2: (4, 4), 4: (4, 4)},
 }
 
 
@@ -785,11 +790,13 @@ _PREFERRED_SHAPES: frozenset[tuple[int, int]] = frozenset(
         (14336, 5120),
         (15360, 10240),
         (16480, 5120),
+        (19360, 6144),  # GLM-5.3 LM head over TP8
         (20480, 7168),
         (32320, 5120),
         (32768, 5120),
         (34816, 5120),
         (38720, 4096),
+        (38720, 6144),  # GLM-5.3 LM head over TP4
         (124160, 2560),
         (248320, 2048),
     }
