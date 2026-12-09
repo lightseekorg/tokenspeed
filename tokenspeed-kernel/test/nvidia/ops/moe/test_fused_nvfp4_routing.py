@@ -21,6 +21,8 @@
 
 """Validate the graph-replayable NVFP4 quantizer and expert routing frontend."""
 
+from functools import cache
+
 import pytest
 import torch
 from utils import assert_no_cute_compile
@@ -43,7 +45,7 @@ def _inputs(rows, seed, active_experts):
     # Tie at the cutoff, with equal winners on both sides of a warp boundary.
     logits[0] = -16
     logits[0, 26:40] = 3
-    # Force multiple CTAs for a popular expert, alongside many short tiles.
+    # At 512 rows this expert occurs in both mask words of every 8-CTA cluster rank.
     logits[:, 15] = 8
     # One lane owns all ten winners and must return them in slot order.
     logits[1].fill_(-16)
@@ -102,8 +104,7 @@ def _check_quant(x, scale, packed, scales, enable_pdl):
         assert ((actual == expected) | (((actual | expected) & 7) == 0)).all()
 
 
-@pytest.mark.parametrize("rows,tile,enable_pdl", [(128, 32, False), (320, 64, True)])
-def test_fused_nvfp4_routing_updates_quant_and_routes_on_replay(rows, tile, enable_pdl):
+def _check_quant_and_routes_on_replay(rows, tile, enable_pdl):
     from tokenspeed_kernel.thirdparty.cute_dsl.fused_nvfp4_routing import (
         fused_nvfp4_routing,
     )
@@ -153,3 +154,23 @@ def test_fused_nvfp4_routing_updates_quant_and_routes_on_replay(rows, tile, enab
             graph.replay()
             _check_routing(logits, ids, weights, routing)
             _check_quant(x, scale, packed, scales, enable_pdl)
+
+
+@pytest.mark.parametrize(
+    "rows,tile,enable_pdl", [(128, 32, False), (320, 64, True), (512, 64, True)]
+)
+def test_fused_nvfp4_routing_updates_quant_and_routes_on_replay(rows, tile, enable_pdl):
+    _check_quant_and_routes_on_replay(rows, tile, enable_pdl)
+
+
+def test_fused_nvfp4_routing_two_mask_words(monkeypatch):
+    from tokenspeed_kernel.thirdparty.cute_dsl import fused_nvfp4_routing as router
+
+    if router._cluster_size(torch.cuda.current_device()) == 8:
+        pytest.skip("The native 512-row replay already exercises both mask words")
+
+    # The normal compile cache assumes a fixed cluster size per device. Give
+    # this launch its own cache so the forced geometry stays local to the test.
+    monkeypatch.setattr(router, "_cluster_size", lambda device: 8)
+    monkeypatch.setattr(router, "_compiled", cache(router._compiled.__wrapped__))
+    _check_quant_and_routes_on_replay(512, 64, enable_pdl=True)

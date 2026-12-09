@@ -32,6 +32,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.fused_nvfp4_routing import (
     MAX_ROUTING_ROWS,
     fused_nvfp4_routing,
 )
+from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
     allocate_routing_slot,
     private_fp4_moe_module,
@@ -73,6 +74,7 @@ def supports_fused_routing(
         and getattr(w, "_routed_scaling_factor", 1.0) == 1.0
         and w.w13_input_scale_quant.dtype == torch.float32
         and w.w13_input_scale_quant.numel() == 1
+        and uses_default_nvfp4_recipe()
     )
 
 
@@ -128,6 +130,7 @@ def try_fused_routing(x, w, logits, body_kwargs, *, tune_max_num_tokens):
     tile, config = map(int, tactic)
     if not 1 <= tile <= 256 or config < 0:
         return None
+    # supports_fused_routing fixes the remaining model dimensions and dtypes.
     key = (device, rows, tile, config, body_kwargs["enable_pdl"])
     layout = _workspace_layouts.get(key)
     if layout is None and torch.cuda.is_current_stream_capturing():

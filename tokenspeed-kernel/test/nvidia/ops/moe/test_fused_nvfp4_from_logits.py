@@ -81,12 +81,11 @@ class _PackedExperts(torch.nn.Module):
         self.w13_input_scale_quant = torch.ones(1, device="cuda")
 
 
-def _sample(generator, separation):
-    # An exactly representable FP4 block with unit scale keeps row comparisons
-    # sensitive to route and expert indexing rather than quantization rounding.
-    values = torch.tensor(
-        [-6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6], device="cuda", dtype=torch.bfloat16
-    )
+def _sample(generator, separation, *, use_4over6):
+    # With amax 6, 4over6 uses scale 1.5 to represent every +/-4.5 exactly.
+    # The standard-recipe sample is exactly representable at unit scale.
+    levels = [-4.5, 4.5] if use_4over6 else [-6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6]
+    values = torch.tensor(levels, device="cuda", dtype=torch.bfloat16)
     x = values[
         torch.randint(len(values), (128, 2560), device="cuda", generator=generator)
     ]
@@ -98,9 +97,12 @@ def _sample(generator, separation):
     return x, logits
 
 
-def _test_with_opt_in():
+def _test_replay(*, use_4over6):
     from flashinfer import fp4_quantize
+    from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+    from tokenspeed_kernel.ops.moe import flashinfer as moe_backend
     from tokenspeed_kernel.ops.moe import moe_apply, moe_plan
+    from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
     from tokenspeed_kernel.ops.tuning import autotune, set_autotune_max_num_tokens
 
     set_autotune_max_num_tokens(128)
@@ -124,8 +126,9 @@ def _test_with_opt_in():
     )
     generator = torch.Generator(device="cuda").manual_seed(181)
     weights = _PackedExperts(generator)
-    samples = [_sample(generator, step) for step in (0.25, 0.5)]
+    samples = [_sample(generator, step, use_4over6=use_4over6) for step in (0.25, 0.5)]
     x, logits = (tensor.clone() for tensor in samples[0])
+    recipe = NVFP44Over6Config() if use_4over6 else None
 
     def native():
         # Supplying FI's linear quantization explicitly exercises the native
@@ -135,13 +138,21 @@ def _test_with_opt_in():
             weights.w13_input_scale_quant,
             is_sf_swizzled_layout=False,
             enable_pdl=True,
+            nvfp4_4over6=recipe,
         )
-        return moe_apply(
+        result = moe_apply(
             plan, x, weights, logits, do_finalize=False, x_quantized=(q, sf)
         )
+        return result, q, sf
 
     def candidate():
         return moe_apply(plan, x, weights, logits, do_finalize=False)
+
+    def finalize(result):
+        fc2, scores, row_map = result
+        return moe_finalize_fuse_shared(
+            fc2, row_map, scores, None, top_k=weights._spec.top_k, hidden_dim=x.shape[1]
+        )
 
     with autotune(tune_mode=True, tuning_buckets=(128,), round_up=False):
         native()
@@ -153,8 +164,24 @@ def _test_with_opt_in():
         candidate()
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            actual = candidate()
+        # Keep the FC1 inputs alive so their bytes can be checked after replay.
+        fc1_inputs = None
+        native_moe = moe_backend.tokenspeed_trtllm_fp4_block_scale_moe
+
+        def record_fc1_inputs(**kwargs):
+            nonlocal fc1_inputs
+            fc1_inputs = kwargs["hidden_states"], kwargs["hidden_states_scale"]
+            return native_moe(**kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            if use_4over6:
+                patch.setattr(
+                    moe_backend,
+                    "tokenspeed_trtllm_fp4_block_scale_moe",
+                    record_fc1_inputs,
+                )
+            with torch.cuda.graph(graph, stream=stream):
+                actual = candidate()
 
         # A cache miss intentionally takes native apply, so numerics alone
         # cannot establish that the fused graph actually ran.
@@ -164,13 +191,24 @@ def _test_with_opt_in():
             graph.replay()
             stream.synchronize()
         names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-        assert sum("fused_nvfp4_routing_cluster_kernel" in n for n in names) == 1, names
+        assert names
+        fused_launches = sum("fused_nvfp4_routing_cluster_kernel" in n for n in names)
+        assert fused_launches == (0 if use_4over6 else 1), names
 
         for new_x, new_logits in samples:
             x.copy_(new_x)
             logits.copy_(new_logits)
             graph.replay()
-            expected = native()
+            expected, ref_q, ref_sf = native()
+            if use_4over6:
+                assert fc1_inputs is not None
+                packed, scales = fc1_inputs
+                assert (ref_sf.view(torch.float8_e4m3fn).float() == 1.5).all()
+                assert torch.equal(packed, ref_q)
+                assert torch.equal(scales.view(torch.uint8), ref_sf.view(torch.uint8))
+                torch.testing.assert_close(
+                    finalize(actual), finalize(expected), atol=0, rtol=0
+                )
             actual_fc2, actual_scores, actual_map = actual
             ref_fc2, ref_scores, ref_map = expected
             torch.testing.assert_close(
@@ -188,15 +226,29 @@ def _test_with_opt_in():
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires SM107 NVFP4 experts",
 )
-def test_fused_from_logits_replay():
+@pytest.mark.parametrize(
+    ("routing", "recipe"),
+    [("1", "0"), ("0", "1"), ("1", "1")],
+    ids=["fused", "native-4over6", "opt-in-4over6"],
+)
+def test_fused_from_logits_replay(routing, recipe):
     # The product reads the opt-in before kernel registration. The subprocess
     # also isolates the one-bucket autotune cache from the rest of the suite.
     subprocess.run(
         [sys.executable, __file__],
         check=True,
-        env={**os.environ, "TOKENSPEED_FUSED_NVFP4_ROUTING": "1"},
+        env={
+            **os.environ,
+            "TOKENSPEED_FUSED_NVFP4_ROUTING": routing,
+            "FLASHINFER_NVFP4_4OVER6": recipe,
+            "FLASHINFER_NVFP4_4OVER6_E4M3_USE_256": "0",
+            "FLASHINFER_NVFP4_4OVER6_ERR_MODE": "MAE",
+            "FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH": "0",
+            "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH": "0",
+            "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH": "0",
+        },
     )
 
 
 if __name__ == "__main__":
-    _test_with_opt_in()
+    _test_replay(use_4over6=os.environ["FLASHINFER_NVFP4_4OVER6"] == "1")
