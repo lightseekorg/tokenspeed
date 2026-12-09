@@ -244,8 +244,9 @@ impl Engine {
 struct Pending {
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
-    // A successful wire abort belongs to this admission, not just its rid.
-    abort_sent: bool,
+    // Explicit sends and stream drop share this admission's send ownership,
+    // even after its request-map entry has been removed.
+    abort_sent: Arc<tokio::sync::Mutex<bool>>,
     // Counts from the latest output, used when the client ends the stream.
     prompt_tokens: i64,
     completion_tokens: i64,
@@ -439,18 +440,34 @@ impl Shared {
 
     /// Send the abort and return the original sender for matching the request.
     async fn send_abort(&self, rid: &str) -> Result<Option<mpsc::UnboundedSender<StreamItem>>> {
-        let (engine, tx) = match lock(&self.requests).get(rid) {
-            Some(pending) => (pending.engine, pending.tx.clone()),
+        let (engine, tx, abort_sent) = match lock(&self.requests).get(rid) {
+            Some(pending) => (
+                pending.engine,
+                pending.tx.clone(),
+                pending.abort_sent.clone(),
+            ),
             None => return Ok(None),
         };
-        let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
-        self.send(engine, frames).await?;
-        if let Some(pending) = lock(&self.requests).get_mut(rid) {
-            if pending.tx.same_channel(&tx) {
-                pending.abort_sent = true;
-            }
-        }
+        self.send_abort_once(engine, rid, &abort_sent).await?;
         Ok(Some(tx))
+    }
+
+    async fn send_abort_once(
+        &self,
+        engine: usize,
+        rid: &str,
+        abort_sent: &tokio::sync::Mutex<bool>,
+    ) -> Result<()> {
+        // The guard owns the send across socket backpressure. Failure or
+        // cancellation releases it without marking success, allowing stream
+        // drop to retry; success lets the waiting cleanup skip its send.
+        let mut sent = abort_sent.lock().await;
+        if !*sent {
+            let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
+            self.send(engine, frames).await?;
+            *sent = true;
+        }
+        Ok(())
     }
 
     fn dispatch(&self, batch: BatchTokenIDOutSlim) {
@@ -791,7 +808,7 @@ impl EngineClient {
         let pending = Pending {
             engine,
             tx,
-            abort_sent: false,
+            abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
             prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
             completion_tokens: 0,
             cached_tokens: 0,
@@ -925,7 +942,9 @@ impl EngineClient {
     /// arrive. The caller must enforce a drain deadline and drop the stream
     /// at that deadline to release this client's in-flight count. A terminal
     /// frame already in transit or a connection failure can end it earlier.
-    /// Dropping the stream does not resend a successfully sent abort.
+    /// Stream drop releases admission immediately; its asynchronous cleanup
+    /// waits for any pending abort send and retries only if that send fails
+    /// or is interrupted.
     ///
     /// Returns `true` if the abort was sent and `false` if no request was in
     /// flight. A failed or interrupted send leaves the stream attached for
@@ -1013,14 +1032,13 @@ impl Drop for RequestStream {
         let Some(pending) = self.shared.forget(&self.rid, &tx) else {
             return;
         };
-        if pending.abort_sent {
-            return;
-        }
         let shared = self.shared.clone();
-        let frames = EngineRequest::Abort(vec![self.rid.clone()]).to_frames();
         let rid = self.rid.clone();
         self.shared.runtime.spawn(async move {
-            if let Err(error) = shared.send(pending.engine, frames).await {
+            if let Err(error) = shared
+                .send_abort_once(pending.engine, &rid, &pending.abort_sent)
+                .await
+            {
                 warn!(rid, %error, "failed to abort a dropped request");
             }
         });
@@ -1142,7 +1160,7 @@ mod tests {
             Pending {
                 engine: 0,
                 tx,
-                abort_sent: false,
+                abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
                 prompt_tokens: 3,
                 completion_tokens: 0,
                 cached_tokens: 0,

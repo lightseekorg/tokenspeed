@@ -477,13 +477,71 @@ async fn abort_engine_silent_retirement_releases_admission_when_the_drain_expire
 }
 
 #[tokio::test]
+async fn dropping_the_stream_during_abort_send_sends_only_one_abort() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    next(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    engines[0].pause_input(true).await;
+    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+        input_ids: Some(vec![i32::MAX; 1_000_000]),
+        ..request("blocker", None)
+    }));
+    assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+        .await
+        .is_pending());
+    let mut abort = Box::pin(client.abort_engine("r"));
+    assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+        .await
+        .is_pending());
+
+    // Drop while the original abort still owns a blocked socket send.
+    drop(stream);
+    assert_eq!(client.in_flight(), [1]);
+    tokio::task::yield_now().await;
+    drop(blocker);
+    assert_eq!(client.in_flight(), [0]);
+    engines[0].pause_input(false).await;
+    assert!(abort.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if engines[0].next_received().await == EngineRequest::Abort(vec!["r".into()]) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the original send must still abort the dropped request");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while let Some(message) = engines[0].received.recv().await {
+                if message == EngineRequest::Abort(vec!["r".into()]) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "stream drop must not race the pending send with a second wire abort"
+    );
+}
+
+#[tokio::test]
 async fn abort_engine_unsent_abort_is_retried_when_the_stream_drops() {
     use std::{
         future::{poll_fn, Future},
         task::Poll,
     };
 
-    for interrupted in [false, true] {
+    for (interrupted, drop_first) in [(false, false), (true, false), (false, true), (true, true)] {
         let (client, mut engines) = connect_silent(1).await;
         let mut stream = client.generate(request("r", None)).await.unwrap();
         next(&mut stream).await.unwrap().unwrap();
@@ -504,12 +562,18 @@ async fn abort_engine_unsent_abort_is_retried_when_the_stream_drops() {
         assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
             .await
             .is_pending());
+        let mut stream = Some(stream);
+        if drop_first {
+            drop(stream.take());
+            assert_eq!(client.in_flight(), [1]);
+            tokio::task::yield_now().await;
+        }
         if interrupted {
             drop(abort);
         } else {
             assert!(matches!(abort.await, Err(Error::SendTimeout { .. })));
         }
-        assert_eq!(client.in_flight(), [2]);
+        assert_eq!(client.in_flight(), [if drop_first { 1 } else { 2 }]);
         drop(stream);
         assert_eq!(client.in_flight(), [1]);
         drop(blocker);

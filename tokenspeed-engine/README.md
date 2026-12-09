@@ -59,8 +59,9 @@ and its in-flight count to drain output already in transit. The native engine
 normally retires a client abort silently, so a terminal frame and final usage
 may never arrive. The caller must enforce a drain deadline and drop the stream
 at that deadline; an arriving terminal or connection failure can end it earlier.
-Stream drop releases admission without resending an already successful abort;
-failed or interrupted sends retain the drop-time abort.
+Stream drop releases admission immediately. Its cleanup waits for an
+in-progress abort and skips an already successful send; failed or interrupted
+sends retain the drop-time abort.
 See the
 [request lifecycle contract](../docs/design/event-loop.md#request-identity-and-submission-failures).
 

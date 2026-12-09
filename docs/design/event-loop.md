@@ -203,9 +203,13 @@ retires a client abort without publishing a terminal frame. Output already in
 transit remains deliverable, but final usage is not guaranteed. The caller
 must bound this drain and drop the stream at its deadline to release local
 admission. An arriving terminal frame or connection failure can end it earlier.
-The admission records a successful abort send so dropping its stream does not
-send a second abort for a request the engine may already have retired. Failed
-or interrupted sends leave the stream's drop-time abort in place.
+Explicit abort calls and stream-drop cleanup share send ownership for the
+original admission, even after it leaves the request map. Stream drop releases
+admission immediately; its asynchronous cleanup waits for any in-progress
+abort instead of sending a second one. A successful send suppresses later
+sends for that admission. Failure or cancellation releases send ownership
+without recording success, so the cleanup can retry. This state never belongs
+to a later admission that happens to reuse the request id.
 
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
