@@ -898,7 +898,9 @@ def test_kda_layers_drop_the_attention_prefetch_where_the_free_sms_hold_it(
         mla = decoder.in_proj.shape[0] in (MLA_ROWS, DSA_ROWS)
         for batch in prefetch.attention_moe_batches(mla, BATCHES, {}):
             requests = -(-batch // width)
-            window = fused_verify_window_ctas(requests, K_ATTN // 128, width)
-            fits = window + producer_ctas(HIDDEN) + prefetch.ATTENTION_MOE_GRID <= sms
+            window_ctas = fused_verify_window_ctas(requests, K_ATTN // 128, width)
+            fits = (
+                window_ctas + producer_ctas(HIDDEN) + prefetch.ATTENTION_MOE_GRID <= sms
+            )
             launched = ("attention_moe", decoder.layer_idx, batch) in launches
             assert launched == (mla or width == 1 or not fits), (batch, mla)
