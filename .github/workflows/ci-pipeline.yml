@@ -1,0 +1,95 @@
+name: CI Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      runner_group:
+        description: "Runner group whose tasks this pipeline runs"
+        required: true
+        type: string
+      stages:
+        description: "Space-separated workflow stages to plan"
+        required: true
+        type: string
+      b200_runner_label:
+        description: "Runner family used to resolve b200 task labels"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      import_check_matrix: ${{ steps.plan.outputs.import_check_matrix }}
+      import_check_has_tasks: ${{ steps.plan.outputs.import_check_has_tasks }}
+      unit_test_matrix: ${{ steps.plan.outputs.unit_test_matrix }}
+      unit_test_has_tasks: ${{ steps.plan.outputs.unit_test_has_tasks }}
+      model_test_matrix: ${{ steps.plan.outputs.model_test_matrix }}
+      model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Plan tasks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          RUNNER_GROUP: ${{ inputs.runner_group }}
+          STAGES: ${{ inputs.stages }}
+        run: |
+          # shellcheck disable=SC2086
+          python3 test/ci_system/plan.py --runner-group "$RUNNER_GROUP" --stages $STAGES
+
+  import-check:
+    needs: plan
+    if: needs.plan.outputs.import_check_has_tasks == 'true'
+    uses: ./.github/workflows/run-ci-task-matrix.yml
+    with:
+      matrix: ${{ needs.plan.outputs.import_check_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+      b200_runner_label: ${{ inputs.b200_runner_label }}
+    secrets: inherit
+
+  unit-test:
+    needs: plan
+    if: needs.plan.outputs.unit_test_has_tasks == 'true'
+    uses: ./.github/workflows/run-ci-task-matrix.yml
+    with:
+      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+      b200_runner_label: ${{ inputs.b200_runner_label }}
+    secrets: inherit
+
+  model-test:
+    needs: [plan, unit-test]
+    if: |
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.model_test_has_tasks == 'true' &&
+      (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true')
+    uses: ./.github/workflows/run-ci-task-matrix.yml
+    with:
+      matrix: ${{ needs.plan.outputs.model_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+      b200_runner_label: ${{ inputs.b200_runner_label }}
+    secrets: inherit

@@ -1,0 +1,178 @@
+"""Plan the CI tasks that one test workflow runs for its GitHub event."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from ci_path_filter import (
+    RUNNER_GROUPS,
+    should_run,
+    should_run_import_check,
+    touches_directory,
+)
+from pr_test_scope import FULL_TESTS_LABEL, extra_changes
+
+PIPELINE = Path(__file__).resolve().with_name("pipeline.py")
+STAGES = ("import-check", "unit-test", "model-test", "kernel-benchmark")
+
+
+def gh_lines(*args: str) -> list[str]:
+    output = subprocess.check_output(["gh", "api", *args], text=True)
+    return [line for line in output.splitlines() if line]
+
+
+def changed_paths(event_name: str, event: dict, repository: str) -> list[str]:
+    files = ".filename, (.previous_filename // empty)"
+    if event_name == "pull_request":
+        number = event["pull_request"]["number"]
+        return gh_lines(
+            f"/repos/{repository}/pulls/{number}/files",
+            "--paginate",
+            "-q",
+            f".[] | {files}",
+        )
+    if event_name == "push":
+        compare = f"{event['before']}...{event['after']}"
+        return gh_lines(
+            f"/repos/{repository}/compare/{compare}", "-q", f".files[] | {files}"
+        )
+    return []
+
+
+def pull_request_scope(event: dict, repository: str) -> tuple[bool, list[str]]:
+    number = event["pull_request"]["number"]
+    pull_request = json.loads(
+        subprocess.check_output(
+            ["gh", "api", f"/repos/{repository}/pulls/{number}"], text=True
+        )
+    )
+    labels = {label["name"] for label in pull_request["labels"]}
+    return FULL_TESTS_LABEL in labels, extra_changes(pull_request["body"] or "")
+
+
+def trigger(event_name: str, event: dict) -> str:
+    if event_name == "workflow_dispatch":
+        return (event.get("inputs") or {}).get("trigger") or "manual"
+    if event_name == "push":
+        return "post-submit"
+    return "per-commit"
+
+
+def scan(
+    stage: str,
+    runner_group: str,
+    event_trigger: str,
+    paths: list[str],
+    full_tests: bool,
+    repo_root: Path,
+) -> dict:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as changed:
+        changed.write("".join(f"{path}\n" for path in paths))
+        changed.flush()
+        command = [
+            sys.executable,
+            str(PIPELINE),
+            "scan",
+            "--root",
+            "test/ci",
+            "--repo-root",
+            str(repo_root),
+            "--changed-files",
+            changed.name,
+            "--trigger",
+            event_trigger,
+            "--runner-group",
+            runner_group,
+            "--workflow-stage",
+            stage,
+        ]
+        if full_tests:
+            command.append("--full-tests")
+        return json.loads(subprocess.check_output(command, cwd=repo_root, text=True))
+
+
+def plan(
+    runner_group: str,
+    stages: list[str],
+    event_name: str,
+    event: dict,
+    paths: list[str],
+    full_tests: bool,
+    repo_root: Path,
+) -> dict[str, str]:
+    changed = set(paths)
+    run_tests = full_tests or should_run(changed, runner_group, event_name, repo_root)
+    run_import_check = should_run_import_check(
+        changed, runner_group, event_name, repo_root
+    )
+    draft = event_name == "pull_request" and event["pull_request"].get("draft", False)
+    print(
+        f"{runner_group}: tests={run_tests} import_check={run_import_check} "
+        f"draft={draft} full_tests={full_tests} changed_paths={len(changed)}",
+        file=sys.stderr,
+    )
+    outputs = {
+        "install_tokenspeed_mla_from_source": str(
+            int(
+                runner_group.startswith("nvidia")
+                and touches_directory(changed, "tokenspeed-mla")
+            )
+        )
+    }
+    for stage in stages:
+        enabled = run_import_check if stage == "import-check" else run_tests
+        matrix = {"include": []}
+        if enabled and not draft:
+            matrix = scan(
+                stage,
+                runner_group,
+                trigger(event_name, event),
+                paths,
+                full_tests,
+                repo_root,
+            )
+        key = stage.replace("-", "_")
+        outputs[f"{key}_matrix"] = json.dumps(matrix, separators=(",", ":"))
+        outputs[f"{key}_has_tasks"] = str(bool(matrix["include"])).lower()
+        print(f"  {stage}: {len(matrix['include'])} tasks", file=sys.stderr)
+    return outputs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--runner-group", choices=RUNNER_GROUPS, required=True)
+    parser.add_argument("--stages", nargs="+", choices=STAGES, required=True)
+    args = parser.parse_args()
+
+    event_name = os.environ["GITHUB_EVENT_NAME"]
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    repository = os.environ["GITHUB_REPOSITORY"]
+    repo_root = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+
+    paths = changed_paths(event_name, event, repository)
+    full_tests = False
+    if event_name == "pull_request":
+        full_tests, extra = pull_request_scope(event, repository)
+        paths += extra
+
+    outputs = plan(
+        args.runner_group,
+        args.stages,
+        event_name,
+        event,
+        paths,
+        full_tests,
+        repo_root,
+    )
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write("".join(f"{key}={value}\n" for key, value in outputs.items()))
+
+
+if __name__ == "__main__":
+    main()
