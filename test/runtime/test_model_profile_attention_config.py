@@ -153,6 +153,7 @@ def test_history_capacity_reaches_the_target_linear_attention(
     args = [base.model, option, "8"]
     if backend == "gdn":
         args += [
+            "--enable-deferred-gdn-state",
             "--speculative-algorithm",
             "MTP",
             "--speculative-num-steps",
@@ -166,19 +167,33 @@ def test_history_capacity_reaches_the_target_linear_attention(
     draft = _create_attn_config(server_args, model, is_draft=True).component(
         LinearAttnConfig
     )
-    assert target.history_capacity == 8
-    assert draft.history_capacity is None
-    assert (
-        _create_attn_config(base, model).component(LinearAttnConfig).history_capacity
-        is None
+    assert (target.gdn_history_capacity, target.kda_history_capacity) == (
+        (8, None) if backend == "gdn" else (None, 8)
     )
+    assert (draft.gdn_history_capacity, draft.kda_history_capacity) == (None, None)
+    default = _create_attn_config(base, model).component(LinearAttnConfig)
+    assert (default.gdn_history_capacity, default.kda_history_capacity) == (None, None)
 
 
 @pytest.mark.parametrize(
     ("backend", "options", "error"),
     [
         ("kda", ["--kda-history-capacity", "4"], "conflicts with"),
-        ("kda", ["--gdn-history-capacity", "8"], "requires a GDN target"),
+        (
+            "kda",
+            [
+                "--gdn-history-capacity",
+                "8",
+                "--enable-deferred-gdn-state",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ],
+            "requires a GDN target",
+        ),
         ("gdn", [], "requires speculative verification"),
         (
             "gdn",

@@ -390,7 +390,7 @@ def test_token_limit_retains_kda_working_set(limit, kvp_size):
 
 @pytest.mark.parametrize("capacity", [4, 8, 24])
 def test_kda_history_capacity_sizes_each_execution_slot(capacity):
-    """--linear-attn-history-capacity sets the records an execution slot keeps per
+    """--kda-history-capacity sets the records an execution slot keeps per
     layer; resident requests beyond max_bs keep none."""
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
         kda_execution_slot_bytes,
@@ -399,12 +399,12 @@ def test_kda_history_capacity_sizes_each_execution_slot(capacity):
     recipe = kimi_recipe(
         speculative_num_draft_tokens=4,
         max_resident_requests=7,
-        history_capacity=capacity,
+        kda_history_capacity=capacity,
     )
     smaller = kimi_recipe(
         speculative_num_draft_tokens=4,
         max_resident_requests=6,
-        history_capacity=capacity,
+        kda_history_capacity=capacity,
     )
     # Records and rings live in execution slots, so residency adds none; each
     # execution slot holds its records, its seven-row (4 + 3) ring, its count
@@ -416,7 +416,7 @@ def test_kda_history_capacity_sizes_each_execution_slot(capacity):
 
 
 def test_kda_history_capacity_below_the_verify_window_is_refused():
-    recipe = kimi_recipe(speculative_num_draft_tokens=8, history_capacity=4)
+    recipe = kimi_recipe(speculative_num_draft_tokens=8, kda_history_capacity=4)
     with pytest.raises(ValueError, match="at least the verify window"):
         recipe.workspace_bytes()
 
@@ -442,7 +442,7 @@ def test_kimi_checkpoint_is_independent_of_request_history(
     recipe = kimi_recipe(
         speculative_num_draft_tokens=width,
         max_resident_requests=7,
-        history_capacity=history_capacity,
+        kda_history_capacity=history_capacity,
     )
     schema = recipe.groups()
     assert schema == kimi_recipe().groups()
@@ -463,7 +463,7 @@ def test_kimi_checkpoint_is_independent_of_request_history(
     smaller = kimi_recipe(
         speculative_num_draft_tokens=width,
         max_resident_requests=6,
-        history_capacity=history_capacity,
+        kda_history_capacity=history_capacity,
     )
     assert recipe.workspace_bytes() == smaller.workspace_bytes()
     assert kda_execution_slot_bytes(

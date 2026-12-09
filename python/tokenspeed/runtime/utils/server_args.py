@@ -801,8 +801,7 @@ class ServerArgs:
     kda_backend: str = "auto"
     # Records kept per history slot and layer, including the verify window.
     linear_attn_history_capacity: int | None = None
-    # Compatibility inputs. Resolve them against the target's linear backend.
-    gdn_history_capacity: int | None = None
+    # Compatibility input for KDA targets.
     kda_history_capacity: int | None = None
     drafter_attention_backend: str | None = None
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950). 0.0
@@ -925,6 +924,7 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
+    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -3939,6 +3939,20 @@ class ServerArgs:
                 "all-reduce does not produce"
             )
 
+    def _validate_gdn_history_capacity(self, capacity: int) -> int:
+        width = self.speculative_num_draft_tokens or 1
+        if self.speculative_algorithm is None or width < 2:
+            raise ValueError("GDN history requires speculative verification")
+        if (
+            self.speculative_draft_tree
+            or self.decode_monokernel
+            or self.pipeline_parallel_size != 1
+        ):
+            raise ValueError(
+                "GDN history requires chain verify with one pipeline stage and no monokernel"
+            )
+        return validate_linear_attn_history_capacity(capacity, verify_width=width)
+
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
@@ -3967,24 +3981,15 @@ class ServerArgs:
             validate_linear_attn_history_capacity(capacity, verify_width=1)
             return None
 
+        if backend == "gdn":
+            if not self.enable_replay_ssm:
+                raise ValueError("GDN history requires ReplaySSM")
+            return self._validate_gdn_history_capacity(capacity)
         width = (
             (self.speculative_num_draft_tokens or 1)
             if self.speculative_algorithm
             else 1
         )
-        if backend == "gdn":
-            if not self.enable_replay_ssm:
-                raise ValueError("GDN history requires ReplaySSM")
-            if width < 2:
-                raise ValueError("GDN history requires speculative verification")
-            if (
-                self.speculative_draft_tree
-                or self.decode_monokernel
-                or self.pipeline_parallel_size != 1
-            ):
-                raise ValueError(
-                    "GDN history requires chain verify with one pipeline stage and no monokernel"
-                )
         return validate_linear_attn_history_capacity(capacity, verify_width=width)
 
     def validate(self):
@@ -3995,6 +4000,12 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if self.gdn_history_capacity is not None:
+            if not self.enable_deferred_gdn_state or not self.enable_replay_ssm:
+                raise ValueError(
+                    "--gdn-history-capacity requires --enable-deferred-gdn-state and ReplaySSM"
+                )
+            self._validate_gdn_history_capacity(self.gdn_history_capacity)
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -5441,20 +5452,13 @@ class ServerArgs:
             type=int,
             default=ServerArgs.linear_attn_history_capacity,
             help="FP32 decode records per history slot and GDN or KDA layer, "
-            "including the full verify window. KDA defaults to 16. Setting this "
-            "on a GDN target enables retained history with ReplaySSM chain verify.",
+            "including the full verify window. KDA defaults to 16.",
         )
         parser.add_argument(
             "--kda-history-capacity",
             type=int,
             default=ServerArgs.kda_history_capacity,
             help="Compatibility alias for --linear-attn-history-capacity on KDA targets.",
-        )
-        parser.add_argument(
-            "--gdn-history-capacity",
-            type=int,
-            default=ServerArgs.gdn_history_capacity,
-            help="Compatibility alias for --linear-attn-history-capacity on GDN targets.",
         )
         parser.add_argument(
             "--drafter-attention-backend",
@@ -6040,8 +6044,14 @@ class ServerArgs:
             "--enable-deferred-gdn-state",
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
-            help="Defer accepted GDN recurrent replay by one round (BF16 T4 chains). "
-            "Set --linear-attn-history-capacity for cross-round history.",
+            help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
+        )
+        parser.add_argument(
+            "--gdn-history-capacity",
+            type=int,
+            default=ServerArgs.gdn_history_capacity,
+            help="Keep this many GDN recurrent records per request and layer, "
+            "including the verify window. Requires --enable-deferred-gdn-state.",
         )
         parser.add_argument(
             "--disable-replay-ssm",
