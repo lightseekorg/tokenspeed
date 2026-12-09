@@ -306,6 +306,9 @@ class ErgoModel(nn.Module):
                 is_neox_style=False,
                 dtype=torch.float32,
             )
+        self.rope_positions: int | None = (
+            rotary.position_capacity if rotary is not None else None
+        )
         self.layers = nn.ModuleList(
             ErgoDecoderLayer(
                 config,
@@ -367,6 +370,10 @@ class ErgoForCausalLM(BaseCausalLM):
     model_cls = ErgoModel
     logits_processor_cls = ErgoLogitsProcessor
     supports_aux_capture = True
+
+    @property
+    def rope_positions(self) -> int | None:
+        return self.model.rope_positions
 
     def resolve_lm_head(self, config, quant_config, prefix):
         # Both published precisions store an ordinary BF16 output matrix.

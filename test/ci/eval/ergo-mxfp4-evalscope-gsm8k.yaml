@@ -44,3 +44,6 @@ eval:
     --work-dir .ci-artifacts/published/evalscope-results
 report:
   github_step_summary: true
+# Same-checkpoint SGLang scored 1,267/1,319. Allow 13 fewer correct.
+# EvalScope displays 1,253 correct as 95.0% and 1,254 as 95.1%.
+score_threshold: 0.9505

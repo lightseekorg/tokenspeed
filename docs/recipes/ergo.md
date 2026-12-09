@@ -46,3 +46,15 @@ embedding and vocabulary head. It projects the residual after target layers
 previous token. Fixed-width verification uses all eight proposals.
 When serving the full 1,048,576-token context, both target and draft rotary
 tables also cover the positions visited by speculative lookahead at the limit.
+
+## GSM8K validation
+
+On eight B200 GPUs, the MXFP4 target answered 1,263 of 1,319 GSM8K test
+questions correctly (95.75%). Attaching DSpark gave 1,272 correct (96.44%).
+SGLang served the same MXFP4 checkpoint and scored 1,267 (96.06%).
+All three runs used identical prompt token IDs, four examples per prompt,
+greedy decoding, thinking disabled, and a 1,024-token output cap.
+
+The Ergo EvalScope jobs in `test/ci/eval/` pin the checkpoints, dataset
+revision, evaluation package and generation settings. The BF16 Slurm jobs
+request sixteen GPUs across four nodes.

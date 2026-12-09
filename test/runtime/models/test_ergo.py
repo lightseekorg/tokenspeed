@@ -443,6 +443,44 @@ def test_ergo_cached_logits_taps_and_release_resume():
         )
 
 
+@pytest.mark.parametrize("global_interval", [1, 2])
+def test_target_rope_warning_uses_addressable_positions(
+    tmp_path, monkeypatch, caplog, global_interval
+):
+    from test.runtime.models.conftest import model_config, server_args
+
+    import tokenspeed.runtime.execution.model_executor as executor
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.ergo import ErgoForCausalLM
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    config = _config()
+    config.global_attention_every_n_layers = global_interval
+    config.to_json_file(tmp_path / "config.json")
+    args = server_args(tmp_path, max_model_len=config.max_position_embeddings)
+    cfg = model_config(args)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", cfg.context_len)
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 9)
+    with set_default_torch_dtype(torch.bfloat16):
+        model = ErgoForCausalLM(config, Mapping(rank=0), quant_config=None)
+    monkeypatch.setattr(executor.logger, "propagate", True)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        # A final speculative verify reads beyond the request's admitted context.
+        executor.warn_past_rope_table(model, cfg, cfg.context_len, cfg.context_len + 27)
+        assert caplog.text == ""
+        executor.warn_past_rope_table(model, cfg, cfg.context_len, cfg.context_len + 37)
+    if global_interval == 1:
+        # Every layer uses NoPE, so there is no table bound to warn about.
+        assert caplog.text == ""
+    else:
+        assert (
+            f"{cfg.context_len + 36} positions of the target model's rope tables"
+            in caplog.text
+        )
+
+
 def test_incomplete_startup_checkpoint_and_partial_live_update():
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
