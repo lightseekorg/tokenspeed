@@ -106,6 +106,7 @@ if current_platform().is_amd:
             "dense",
             {torch.float16, torch.bfloat16},
         ),
+        traits={"prefill_capacity": frozenset({True})},
         priority=Priority.SPECIALIZED,
     )
     def gluon_kda_paged_prefill_gfx1250(**kwargs) -> KdaPrefillResult:

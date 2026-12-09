@@ -257,5 +257,55 @@ def test_kda_admits_only_the_enabled_capacity_extend_path(backend_name) -> None:
         setattr(backend, attr, restore)
 
 
+@pytest.mark.parametrize("supports_capacity", [True, False])
+def test_kda_on_amd_admits_capacity_prefill_where_its_kernel_takes_one(
+    monkeypatch, supports_capacity
+) -> None:
+    # AMD resolves every KDA prefill backend name to "auto" and selects the
+    # kernel by registry priority, so the selected kernel's prefill_capacity
+    # trait decides; NVIDIA keeps its backend names.
+    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_module
+
+    backend = KdaAttnBackend.__new__(KdaAttnBackend)
+    backend._prefill_graph_enabled = True
+    backend.kda_backend = "auto"
+    backend.step_counter = None
+    backend._prefill_supports_capacity = supports_capacity
+    for is_amd in (True, False):
+        monkeypatch.setattr(
+            kda_module,
+            "current_platform",
+            lambda is_amd=is_amd: SimpleNamespace(is_amd=is_amd),
+        )
+        admitted = backend.admits_prefill_graph(8, 1, ForwardMode.EXTEND)
+        assert admitted is (is_amd and supports_capacity)
+        # Only AMD's capacity launch reads a device count of the live requests.
+        assert backend._capacity_counts_live_requests is admitted
+
+
+def test_kda_on_amd_keeps_live_metadata_for_uncaptured_forwards(monkeypatch) -> None:
+    # Only captured shapes take AMD's capacity layout: an eager forward, or an
+    # ordinary-graph break, of any other shape keeps its live metadata.
+    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_module
+
+    monkeypatch.setattr(
+        kda_module, "current_platform", lambda: SimpleNamespace(is_amd=True)
+    )
+    backend = KdaAttnBackend.__new__(KdaAttnBackend)
+    backend._prefill_graph_enabled = True
+    backend.kda_backend = "auto"
+    backend.step_counter = None
+    backend._prefill_supports_capacity = True
+    backend._prefill_metadata = {}
+    backend._prefill_metadata_pool = None
+    live = SimpleNamespace(state_checkpoints=None)
+    backend.forward_metadata = live
+    assert backend.prepare_prefill_metadata(8, 1, ForwardMode.EXTEND, capture=False)
+    assert backend.forward_metadata is live
+    for name in ("cutedsl_kda", "cudnn"):
+        backend.kda_backend = name
+        assert backend._capacity_layout_when_uncaptured
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
