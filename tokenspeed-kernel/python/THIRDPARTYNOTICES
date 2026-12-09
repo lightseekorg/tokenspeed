@@ -121,6 +121,13 @@ Apache License, Version 2.0
 
 Copyright 2023-2024 SGLang Team
 
+The TRT-LLM W13 SwiGLU epilogue in tokenspeed_kernel/thirdparty/flashinfer/cute_dsl_trtllm_fc1.py
+adapts nvfp4_cute_prefill_trtllm.py at c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd.
+TokenSpeed uses the operand pairing with its own FC1 launcher and native FC2 binding.
+The vectorized SwiGLU arithmetic in the FlashInfer Rubin gather-GEMM derives from
+NVIDIA code, Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+That portion is licensed under the BSD 3-Clause License reproduced below.
+
 Licensed under the Apache License, Version 2.0, whose full license text is available below.
 
 ================================================================================

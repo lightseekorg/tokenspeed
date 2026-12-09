@@ -49,6 +49,7 @@ import operator
 import struct
 import threading
 from collections.abc import Sequence
+from functools import cache
 
 import torch
 
@@ -5348,6 +5349,7 @@ __all__ = [
     "prefill_ready",
     "varlen_ready",
     "warmup_varlen",
+    "warmup_fixed_prefill",
     "warmup_prefill",
     "workspace_bytes",
     "WS_BYTES",
@@ -5359,8 +5361,7 @@ __all__ = [
 
 # --------------------------------------------------------------------------
 # warmup: pre-compile the varlen engine for an engine envelope so no live
-# request pays the first-touch DSL JIT (mirrors warmup_heuristic_topk_decode
-# and warmup_cute_dsl_radix_topk). Idempotent per (device, geometry) key.
+# request pays the first-touch DSL JIT. Idempotent per (device, geometry) key.
 # CUDA-graph capture warmup naturally compiles the captured batch sizes;
 # this covers the eager/first-touch path (num_rows defaults to (1,)).
 _VARLEN_WARMUP_DONE: set = set()
@@ -5605,6 +5606,27 @@ def warmup_varlen(
 
 _PREFILL_WARMUP_DONE: set = set()
 _PREFILL_WARMUP_LOCK = threading.Lock()
+
+
+@cache
+def warmup_fixed_prefill(device: int, columns: int, top_k: int, *, pdl: bool) -> None:
+    """Compile every row tier for fixed-width FP32 prefill in the selected PDL mode."""
+
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("run fixed-width prefill eagerly before CUDA graph capture")
+    with torch.cuda.device(device):
+        num_sms, sm = _unpack_device_profile(_device_profile_key(device))
+        wave = _prefill_wave_sms(num_sms, sm)
+        for rows in _prefill_tier_rows(wave):
+            tier = _prefill_tier(rows, columns, top_k, wave)
+            _prefill_launcher(
+                tier,
+                top_k,
+                _prefill_bucket(columns, top_k),
+                num_sms=num_sms,
+                sm_version=sm,
+                pdl=pdl,
+            )
 
 
 def warmup_prefill(

@@ -65,7 +65,8 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
 Parts ii–v run their test files in four pytest-xdist workers that share the
-GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
+GPU (`-n 4`). The `--dist loadfile` option keeps each file's tests in one
+worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
@@ -87,7 +88,14 @@ once on the task's GPUs. A file that reads device-wide free memory, starts an
 engine (which sizes its cache from that memory and binds default ports), or
 asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
 the shared files. A pre-commit check requires it for runtime tests that call
-`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`. Files
+registering the same `exclusive_group` run one at a time, each next to other
+files; tests that start multi-process groups use `"process-groups"`, since two
+of them sharing the GPUs can cross rendezvous ports or time out a collective,
+and a pre-commit check requires it of them. Such files run their cases on
+ranks kept for the whole file (`RankWorkers` in
+`test/runtime/rank_workers_test_utils.py`): a new rank process spends seconds
+on imports and on compiling every kernel a case launches.
 `--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
 `CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
 that host packed tasks, whose CPUs and host memory carry them, and
@@ -297,7 +305,7 @@ A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
 and `changed_paths`), and each `CI-Extra-Changes: <path>` line in the description
 counts as a changed path, such as a kernel family directory whose tests should
-also run. The scan job reads both from the pull request
+also run. The scan or plan job reads both from the pull request
 (`test/ci_system/pr_test_scope.py`), so re-run the workflows after adding the
 label or editing the description.
 
@@ -445,10 +453,14 @@ not enter default CI matrices.
 
 ### Vendor path filtering
 
-Each vendor PR workflow starts with a `scan` job that classifies the changed
-files with `test/ci_system/ci_path_filter.py --runner-group <group>` and skips
-its GPU matrix jobs when nothing requires that runner group. The first
-matching rule decides (`ci_path_filter.py` holds the full lists):
+Each vendor PR workflow starts with a job that classifies the changed files
+with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
+matrix jobs when nothing requires that runner group. `AMD MI350 Tests`,
+`AMD MI450 Tests`, `AMD Kernel Benchmark` and `NVIDIA B200 Tests` call the
+shared `.github/workflows/ci-pipeline.yml`, whose `plan` job runs
+`test/ci_system/plan.py --runner-group <group>`; the other workflows have
+their own `scan` job. The first matching rule decides (`ci_path_filter.py`
+holds the full lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
@@ -535,7 +547,7 @@ discovers it as a dedicated `kernel-benchmark` stage and runs it without
 waiting for `AMD Tests`, so the benchmark starts alongside unit tests. A
 benchmark failure fails `AMD Kernel Benchmark`, not `AMD Tests`. Like the other
 PR test workflows, its `finish` job reports the `finish` check that the default
-branch requires. A failed benchmark, or a failed scan that keeps the benchmark
+branch requires. A failed benchmark, or a failed plan that keeps the benchmark
 from running, therefore blocks merging.
 
 Pull request runs compare the pull request's merge base with its head commit.

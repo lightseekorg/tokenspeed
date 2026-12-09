@@ -42,6 +42,7 @@ from tokenspeed.runtime.layers.hyperconnection import (
 )
 from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel, _Qwen4ExpDecoderMixin
 from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpDraftAttentionDecoderLayer
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def test_runtime_uses_tokenspeed_kernel_boundary() -> None:
@@ -812,8 +813,8 @@ def test_prefill_weight_reload_preserves_graph(dtype):
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 @pytest.mark.parametrize(("world_size", "dense_tp"), [(1, 1), (2, 2), (2, 1)])
 @torch.inference_mode()
@@ -900,8 +901,9 @@ def test_target_prefill_weight_admission(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 @torch.inference_mode()
 def test_fused_prefill_graph_replay() -> None:
@@ -941,7 +943,9 @@ def test_fused_prefill_graph_replay() -> None:
         "residual", "gated_residual_prefill", "cute_dsl_gated_residual_prefill"
     ):
         prepare_gated_residual_prefill_weights([mixer])
-        graph = BreakableCapture()
+        graph = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         graph.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(graph.stream):
             mixer.combine_mix(block, state, ctx)

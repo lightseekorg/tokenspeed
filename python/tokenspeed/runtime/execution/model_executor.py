@@ -28,13 +28,17 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_autotune_enabled,
     hipblaslt_online_tuning,
     load_hipblaslt_tuned_solutions,
 )
-from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata import (
+    advance_accepted_frontier,
+    expand_block_table_rows,
+)
 from tokenspeed_kernel.ops.metadata.ngram import commit_ngram_inputs
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.tuning import (
@@ -480,9 +484,8 @@ class ModelExecutorConfig:
     # ``[rows, vocab]`` logits; log-softmax is row-local so the value never
     # changes a result.
     input_logprob_chunk_tokens: int
-    # --full-vocab-top-k width and the explicitly selected normalizer solution.
+    # --full-vocab-top-k width; the registry selects the normalizer.
     full_vocab_top_k: int
-    full_vocab_top_k_solution: str | None
     # Draft-prob rejection sampling: the drafter records its per-step
     # proposal distributions in RuntimeStates.draft_probs and verify accepts
     # with coin * q(x) < p(x) (see --enable-speculative-sampling). Selects
@@ -545,6 +548,9 @@ class ModelExecutorConfig:
     # Explicit bucket list overriding the ladder (see get_prefill_token_buckets).
     prefill_graph_capture_sizes: list[int] | None = None
     prefill_graph_decoder_capture_token_sizes: list[int] | None = None
+    # Opt-in: eager pure extends pad to the inner model's row tile
+    # (PrefillGraph.eager_padded_rows).
+    enable_eager_prefill_padding: bool = False
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
@@ -618,11 +624,11 @@ class ModelExecutorConfig:
             prefill_graph_capture_sizes=server_args.prefill_graph_capture_sizes,
             prefill_graph_decoder_capture_token_sizes=decoder_sizes,
             prefill_graph_capture_batch_sizes=server_args.prefill_graph_capture_batch_sizes,
+            enable_eager_prefill_padding=server_args.enable_eager_prefill_padding,
             state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
             full_vocab_top_k=server_args.full_vocab_top_k,
-            full_vocab_top_k_solution=server_args.full_vocab_top_k_solution,
             input_logprob_chunk_tokens=server_args.input_logprob_chunk_tokens,
             decode_only_attention=server_args.disaggregation_mode == "decode",
             query_shard_size=server_args.mapping.attn.qcp_size,
@@ -645,7 +651,10 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
-            enable_speculative_sampling=server_args.enable_speculative_sampling,
+            enable_speculative_sampling=(
+                server_args.enable_speculative_sampling
+                and server_args.disaggregation_mode != "prefill"
+            ),
             spec_reject_draft_prob_threshold=server_args.spec_reject_draft_prob_threshold,
             spec_topk=(
                 server_args.speculative_eagle_topk
@@ -706,7 +715,7 @@ class ModelExecutor:
                 k=config.full_vocab_top_k,
                 vocab_block=vocab_block,
                 form=form,
-                solution=config.full_vocab_top_k_solution,
+                solution=None,
             )
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
@@ -935,9 +944,14 @@ class ModelExecutor:
         self._graph_support = graph_support
         self.device_module = torch.get_device_module(self.device)
         if self._pp_is_last_stage:
-            prepare_logits_communication(self.model_runner.model)
+            prepare_logits_communication(
+                self.model_runner.model, max_tokens=max_bs * config.output_length
+            )
             if self._draft_model_runner is not None:
-                prepare_logits_communication(self._draft_model_runner.model)
+                prepare_logits_communication(
+                    self._draft_model_runner.model,
+                    max_tokens=max_bs * config.output_length,
+                )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
         self._build_graph_owners()
@@ -1242,6 +1256,7 @@ class ModelExecutor:
                             plan=plan,
                             ladders=self.drafter_extend_ladders(entries),
                             stream=self.forward_step.stream,
+                            memory_saver_adapter=self.memory_saver_adapter,
                             num_warmup=self.prefill_graph.num_warmup,
                             target_hidden_width=width,
                             target_hidden_dtype=dtype,
@@ -1482,6 +1497,7 @@ class ModelExecutor:
                             batch_sizes=tuple(self.forward_step.capture_bs),
                             graph_phase=False,
                         )
+                self._warmup_runtime_and_scheduler_kernels()
                 if self._samples_from_vocab_shard:
                     self._warmup_vocab_shard_sampling()
         finally:
@@ -1511,14 +1527,117 @@ class ModelExecutor:
             else ib.positions_buf[rows]
         )
         with active_forward(ctx):
-            self.model_runner.forward(
+            logits_output = self.model_runner.forward(
                 ctx=ctx,
                 input_ids=ib.input_ids_buf[rows],
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
+            # Extend warmup never samples, including on prefill-only workers.
+            if self.full_vocab_topk is not None:
+                self.full_vocab_topk.prepare(logits_output.next_token_logits)
+            del logits_output
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
+
+    def _warmup_runtime_and_scheduler_kernels(self) -> None:
+        """Warm the kernels the dummy forwards never reach.
+
+        They call the model directly, so input preparation, cache-block
+        copies, stop conditions, sampling offsets and n-gram commits first
+        run on a served batch; so do the prefill cache reads and selections
+        the backend's dummy extends skip. Every launch addresses padding rows,
+        the null page or scratch, leaving request and cache state as they are.
+        """
+        if torch.device(self.device).type == "cpu":
+            return
+        if not self.config.decode_only_attention:
+            # A decode-only role never runs an extend.
+            self.attn_backend.warmup_prefill_kernels()
+            if self.draft_attn_backend not in (None, self.attn_backend):
+                self.draft_attn_backend.warmup_prefill_kernels()
+
+        seen_arenas: set[int] = set()
+        for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
+            if pool is None:
+                continue
+            arena = pool.arena
+            if id(arena) in seen_arenas:
+                continue
+            seen_arenas.add(id(arena))
+            page_counts = _cache_arena_attr(pool, "cache_group_page_counts", None)
+            if not page_counts:
+                continue
+            # Local page 0 is every group's null page and never holds a live
+            # block: copy page 1 onto it, then zero it again.
+            copy_pairs = {
+                spec.group_id: np.array([[1, 0]], dtype=np.int32)
+                for spec in arena.cache_group_specs
+                if page_counts.get(spec.group_id, 0) >= 2
+            }
+            if copy_pairs:
+                arena.copy_blocks(copy_pairs)
+            zero_pages = {
+                spec.group_id: np.array([0], dtype=np.int32)
+                for spec in arena.cache_group_specs
+                if page_counts.get(spec.group_id, 0) >= 1
+            }
+            if zero_pages:
+                arena.zero_blocks(zero_pages)
+
+        ib = self.input_buffers
+        device = torch.device(self.device)
+        ib.warmup_kernels(self.runtime_states.valid_cache_lengths)
+        expand_block_table_rows(
+            torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+        )
+
+        padding_index = ib.state_write_padding_pool_index
+        padding_slots = torch.full(
+            (1,), padding_index, dtype=torch.int64, device=device
+        )
+        decode_widths = {1}
+        if self.drafter is not None:
+            decode_widths.add(self.drafter.spec_num_tokens)
+        ones_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+        ends_scratch = torch.zeros((1,), dtype=torch.int32, device=device)
+        for decode_width in sorted(decode_widths):
+            # A padding row leaves every slot's stop state and frontier alone.
+            self.runtime_states.apply_stop_conditions(
+                padding_slots,
+                torch.zeros((decode_width,), dtype=torch.int32, device=device),
+                ones_i32.clone(),
+                ones_i32,
+                ones_i32,
+                ends_scratch,
+                num_extends=0,
+                num_prefill_outputs=0,
+                decode_width=decode_width,
+                padding_index=padding_index,
+            )
+
+        self.sampling_backend.warmup_sampling_offsets(
+            self.runtime_states.valid_cache_lengths
+        )
+
+        tail = self.runtime_states.ngram_accepted_tokens
+        if tail is not None:
+            commit_ngram_inputs(
+                padding_slots,
+                ones_i32,
+                ones_i32,
+                ib.input_ids_buf,
+                ib.ngram_previous_tokens_buf,
+                ib.ngram_token_mask_buf,
+                ib.ngram_prefix_buf[:1],
+                tail,
+                self.runtime_states.ngram_needs_seed,
+                self.runtime_states.valid_cache_lengths,
+                0,
+                padding_index,
+            )
 
     def _warmup_vocab_shard_sampling(self) -> None:
         """Compile the sampler's selection from vocabulary shards before serving.
@@ -1603,6 +1722,7 @@ class ModelExecutor:
                     topk_weights=topk_weights,
                     topk_ids=topk_ids.to(torch.int32),
                     num_tokens_global=num_tokens,
+                    routing_staged=False,
                 )
             else:
                 kernel_moe_apply(
@@ -1611,6 +1731,7 @@ class ModelExecutor:
                     layer,
                     scores.to(torch.float32),
                     num_tokens_global=num_tokens,
+                    routing_staged=False,
                 )
             logger.info(
                 f"Kernel warmup covered draft experts {layer.prefix!s} "
@@ -1776,6 +1897,13 @@ class ModelExecutor:
             and mode.is_extend()
             and self.config.data_parallel_size == 1
         ):
+            padded_rows = self.prefill_graph.eager_padded_rows(
+                ctx, self._active_multimodal_context, model_kwargs
+            )
+            if padded_rows is not None:
+                return self.prefill_graph.run_eager_padded(
+                    ctx, input_ids, positions, padded_rows
+                )
             # The same execution metadata as replay, sized to eager's physical
             # input extent. This neither pads requests nor captures new graphs.
             self.attn_backend.prepare_prefill_metadata(
@@ -2219,7 +2347,7 @@ class ModelExecutor:
             allow_defer=(
                 ctx.forward_mode.is_decode()
                 and ctx.num_extends == 0
-                and ctx.output_layout.decode_width == 4
+                and ctx.output_layout.decode_width == self.config.spec_num_tokens
             ),
         )
 
@@ -2758,12 +2886,13 @@ class ModelExecutor:
                 rank=self._cache_kvp_rank,
             )
 
-        def sanitize(pool, pool_pages) -> bool:
+        def sanitize(pool, pool_pages) -> str | None:
+            """Zero ``pool_pages`` and return the pool method that did it."""
             zero_new_blocks = getattr(pool, "zero_new_blocks", None)
             zero_pages = getattr(pool, "zero_pages", None)
             if isinstance(pool_pages, Mapping) and callable(zero_new_blocks):
                 zero_new_blocks(pool_pages)
-                return True
+                return "zero_new_blocks"
             if callable(zero_pages):
                 page_ids = (
                     sorted(
@@ -2777,21 +2906,31 @@ class ModelExecutor:
                     else pool_pages
                 )
                 zero_pages(page_ids)
-                return True
+                return "zero_pages"
             if getattr(pool, "requires_page_zeroing", False):
                 raise RuntimeError(
                     "scheduler emitted pages to zero but an active KV "
                     "pool does not implement physical-page sanitization"
                 )
-            return False
+            return None
 
         with nvtx_range("zero_cache_pages", color="purple"):
-            sanitized = sanitize(self.token_to_kv_pool, pages)
+            target_pool = self.token_to_kv_pool
+            target_method = sanitize(target_pool, pages)
+            sanitized = target_method is not None
             draft_pool = self.draft_token_to_kv_pool
-            if draft_pool is not None and getattr(
-                draft_pool,
-                "requires_page_zeroing",
-                False,
+            # zero_new_blocks clears every field of the given pages in the
+            # pool's arena, so a draft view over the target's arena has
+            # nothing left to clear.
+            draft_shares_cleared_arena = (
+                target_method == "zero_new_blocks"
+                and draft_pool is not None
+                and draft_pool.arena is target_pool.arena
+            )
+            if (
+                draft_pool is not None
+                and not draft_shares_cleared_arena
+                and getattr(draft_pool, "requires_page_zeroing", False)
             ):
                 draft_pages = pages
                 if isinstance(pages, Mapping):
@@ -2806,8 +2945,8 @@ class ModelExecutor:
                         for group_id, page_ids in pages.items()
                         if group_id in draft_group_ids
                     }
-                if draft_pages:
-                    sanitized = sanitize(draft_pool, draft_pages) or sanitized
+                if draft_pages and sanitize(draft_pool, draft_pages) is not None:
+                    sanitized = True
         if not sanitized:
             return None
         if torch.device(self.device).type not in {"cuda", "npu"}:

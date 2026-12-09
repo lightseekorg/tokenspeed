@@ -1580,8 +1580,11 @@ if platform.is_amd:
     )
 
     def _prefers_mxfp8_large_tiles(m: int, n: int, k: int) -> bool:
-        # Large weights favor the matrix path from 64 rows onward.
-        return m > 256 or (m >= 64 and n * k >= 1 << 26)
+        # Large weights favor the matrix path from 64 rows onward; past 256
+        # rows only the shapes the decode kernel was tuned for stay on it.
+        return (m > 256 and not _supports_mxfp8_decode_problem(m, n, k)) or (
+            m >= 64 and n * k >= 1 << 26
+        )
 
     def _is_mxfp8_prefill_problem(m: int, n: int, k: int) -> bool:
         return _supports_mxfp8_gemm_shape(m, n, k) and _prefers_mxfp8_large_tiles(

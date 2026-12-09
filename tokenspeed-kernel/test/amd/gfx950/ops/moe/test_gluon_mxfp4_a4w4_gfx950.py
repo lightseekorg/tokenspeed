@@ -223,7 +223,13 @@ def test_matches_reference(m: int) -> None:
     x, topk_weights, topk_ids = _routes(m)
 
     actual = moe_apply(
-        plan, x, w, None, topk_weights=topk_weights, topk_ids=topk_ids
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
     ).float()
     expected = _torch_reference(x, reference_w, topk_weights, topk_ids)
     # FP32 accumulation order may flip a BF16 rounding before requantization.
@@ -234,7 +240,13 @@ def test_matches_reference(m: int) -> None:
     triton_plan = _plan("triton")
     moe_process_weights(triton_plan, triton_w)
     portable = moe_apply(
-        triton_plan, x, triton_w, None, topk_weights=topk_weights, topk_ids=topk_ids
+        triton_plan,
+        x,
+        triton_w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
     ).float()
     torch.testing.assert_close(actual, portable, atol=3e-2, rtol=2e-2)
     assert (actual == portable).float().mean().item() > 0.99
@@ -282,7 +294,13 @@ def test_clamped_swiglu_matches_reference(m: int, limit: float) -> None:
     x, topk_weights, topk_ids = _routes(m)
 
     actual = moe_apply(
-        plan, x, w, None, topk_weights=topk_weights, topk_ids=topk_ids
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
     ).float()
     expected = _torch_reference(x, reference_w, topk_weights, topk_ids, limit)
     torch.testing.assert_close(actual, expected, atol=3e-2, rtol=2e-2)
@@ -494,9 +512,23 @@ def test_row_strided_activations_match_contiguous() -> None:
     wide = torch.zeros((5, HIDDEN + 512), device="cuda", dtype=torch.bfloat16)
     wide[:, :HIDDEN] = x
     strided = moe_apply(
-        plan, wide[:, :HIDDEN], w, None, topk_weights=topk_weights, topk_ids=topk_ids
+        plan,
+        wide[:, :HIDDEN],
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
     )
-    dense = moe_apply(plan, x, w, None, topk_weights=topk_weights, topk_ids=topk_ids)
+    dense = moe_apply(
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
+    )
     torch.testing.assert_close(strided, dense, atol=0, rtol=0)
 
 
@@ -634,7 +666,15 @@ def test_fuse_shared_expert_hook_lays_out_the_expert() -> None:
     expected = _launch(w, x, topk_weights, topk_ids, shared=bank)
 
     assert plan["fuse_shared_expert"](plan, w, *checkpoint)
-    actual = moe_apply(plan, x, w, None, topk_weights=topk_weights, topk_ids=topk_ids)
+    actual = moe_apply(
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
+    )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     with pytest.raises(RuntimeError, match="already runs a shared expert"):
         plan["fuse_shared_expert"](plan, w, *checkpoint)

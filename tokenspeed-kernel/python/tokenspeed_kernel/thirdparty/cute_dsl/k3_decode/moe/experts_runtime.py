@@ -4,7 +4,8 @@
 expert; B>64: the wide grouped engine, always pregrouped, over its own wide
 workspace) over one shared core and model-owned workspace. The entry wait completes
 the predecessor (incl. workspace rearm/counters) before shared state is read; output
-rows keep the caller's top16 order."""
+rows keep the caller's top16 order. Only the first ``live`` rows (a device count) are
+routed: the rest of a padded batch takes no expert."""
 
 import functools
 
@@ -117,11 +118,12 @@ def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
         box = (fake((3 * tp, 64, 3584 // tp)), fake((tp,), None, c.Int64), c.Int32(0))
     x, ids = fake((batch, 3584), (3584, 1)), flat(batch * 16, c.Int32)
     ids = flat(LIST_WORDS, c.Int32) if moe.listed else ids  # the routing lists
+    live = fake((1,), (1,), c.Int32, 4)
     x = flat(plan_bytes(moe.plan_rows)) if moe.grouped else x  # grouped: MXFP8 plan
     scales = (flat(experts * n) for n in (moe.w13_scale_bytes, moe.w2_scale_bytes))
     out = flat(batch * 16 * (1 if publish else 3584), c.BFloat16)
     maps = flat(768 if moe.paired else 256, align=64)
-    tensors = (x, ids, maps, *scales, flat(moe.workspace_bytes), out)
+    tensors = (x, ids, live, maps, *scales, flat(moe.workspace_bytes), out)
     scalars = (c.Int32(batch), *map(c.Float32, (100, 0.25, 0.04)), *box)
     if ahead:  # the next weights' (address, bytes) table
         scalars += (fake((PREFETCH_ROWS, 2), (2, 1), c.Int64),)
@@ -131,13 +133,14 @@ def compile_experts(tp, experts, batch, grid, device, publish=False, *knobs):
 
 @functools.cache
 def compile_group(tp, experts, batch, grid, device, early=False):
-    """The pregrouped experts' unit-table kernel: (ids, workspace, batch); ``early``:
-    it releases the experts at entry."""
+    """The pregrouped experts' unit-table kernel: (ids, live rows, workspace);
+    ``early``: it releases the experts at entry."""
     capacity = 1 << (batch - 1).bit_length()
     sms = sm_count(device)
     kernel = ExpertsGroupKernel(tp, capacity, experts, grid, sms, early=early)
     flat = lambda n, dtype=c.Uint8: fake((n,), (1,), dtype, 16)
-    args = (flat(batch * 16, c.Int32), flat(kernel.workspace_bytes), c.Int32(batch))
+    live = fake((1,), (1,), c.Int32, 4)
+    args = (flat(batch * 16, c.Int32), live, flat(kernel.workspace_bytes))
     with torch.accelerator.device_index(device):
         return cute.compile(kernel, *args, make_fake_stream())
 
@@ -242,23 +245,25 @@ class PersistentExperts:
         self.prepared[batch] = (out, tensor(out), ws, code, publish, plan, maps, group)
         self.ahead[batch] = ahead
 
-    def group(self, ids):
+    def group(self, ids, live):
         """Pregrouped batches prepared ``early``: the unit-table kernel (run it on the
         stream after routing; ``run`` then skips it)."""
         group = self.prepared[ids.shape[0]][7]
         if group is not None and group[2]:
-            self.launch_group(ids, group)
+            self.launch_group(ids, live, group)
 
-    def launch_group(self, ids, group):
+    def launch_group(self, ids, live, group):
         code, ws, _ = group
-        code(tensor(ids), ws, c.Int32(ids.shape[0]), stream(self.device))
+        code(tensor(ids), to_cute(live, 4), ws, stream(self.device))
 
     def grid_for(self, batch):
         return self.grids.get(batch, self.grid)
 
-    def run(self, x, ids, weights=None, ahead=None):
-        """``ahead``: the next weights' [PREFETCH_ROWS, 2] (address, bytes) table, given
-        exactly for batches prepared ``ahead`` (``self.ahead[batch]``)."""
+    def run(self, x, ids, live, weights=None, ahead=None):
+        """``live``: [1] INT32 count of the leading rows that take experts (the batch
+        unless it is padded); ``ahead``: the next weights' [PREFETCH_ROWS, 2] (address,
+        bytes) table, given exactly for batches prepared ``ahead``
+        (``self.ahead[batch]``)."""
         batch = x.shape[0]
         if (ahead is not None) != self.ahead[batch]:
             raise ValueError(f"B{batch} was prepared ahead={self.ahead[batch]}")
@@ -270,8 +275,9 @@ class PersistentExperts:
                 plan[1](source, plan[0], stream(self.device))
             source = plan[0]
         if group is not None and not group[2]:
-            self.launch_group(ids, group)
-        args = (source, tensor(ids), maps, *self.views[1:], workspace, output)
+            self.launch_group(ids, live, group)
+        args = (source, tensor(ids), to_cute(live, 4), maps, *self.views[1:])
+        args += (workspace, output)
         tail = () if ahead is None else (to_cute(ahead, 16),)
         code(*args, c.Int32(batch), *self.scalars, *box, *tail, stream(self.device))
         return out
