@@ -430,15 +430,11 @@ def _on_device(monkeypatch, sms, version):
     [
         # 32-row tiles up to two CTAs per SM, then whole heads.
         (212, ArchVersion(10, 7), {32: range(1, 9), DIM: range(9, 65)}),
-        # 64-row tiles where they fit one CTA per SM or whole heads do not.
+        # Other architectures keep the batch-head table.
         (
             152,
             ArchVersion(10, 3),
-            {
-                32: range(1, 4),
-                64: [*range(4, 7), *range(13, 17)],
-                DIM: [*range(7, 13), *range(17, 65)],
-            },
+            {32: range(1, 4), 64: range(4, 17), DIM: range(17, 65)},
         ),
     ],
 )

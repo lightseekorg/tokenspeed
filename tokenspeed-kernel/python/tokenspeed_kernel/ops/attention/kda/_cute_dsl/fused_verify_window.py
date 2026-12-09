@@ -1460,20 +1460,20 @@ def _window_value_tile_rows(
     ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
     tiles; 8 requests: 8.7 us, 9.5 us).
 
-    Whole-head tiles replace 64-row tiles where they fit one CTA per SM and
-    64-row tiles do not: those put two CTAs on some SMs and split the head's
-    token work and gate projection between them (212 SMs, W = 8, 9 to 16
-    requests: 1.5 to 2.3 us faster; 16 requests: 12.0 us, 14.3 us on 64-row
-    tiles).
+    Also on SM107, whole-head tiles replace 64-row tiles where they fit one
+    CTA per SM and 64-row tiles do not: those put two CTAs on some SMs and
+    split the head's token work and gate projection between them (212 SMs,
+    W = 8, 9 to 16 requests: 1.5 to 2.3 us faster; 16 requests: 12.0 us,
+    14.3 us on 64-row tiles). On SM100 and SM103 the 64-row tiles stay faster
+    in that regime (152 SMs, 8 requests: 8.5 us, 9.7 us on whole-head tiles),
+    so they keep the table.
     """
-    sms, _ = _two_per_sm(device.index)
-    if (
-        window <= 8
-        and current_platform().arch_version == ArchVersion(10, 7)
-        and batch * heads * (DIM // 32) <= 2 * sms
-    ):
-        return 32
     rows = _value_tile_rows(batch, heads, window, DIM)
+    if window > 8 or current_platform().arch_version != ArchVersion(10, 7):
+        return rows
+    sms, _ = _two_per_sm(device.index)
+    if batch * heads * (DIM // 32) <= 2 * sms:
+        return 32
     if rows == 64 and batch * heads <= sms < 2 * batch * heads:
         return DIM
     return rows
