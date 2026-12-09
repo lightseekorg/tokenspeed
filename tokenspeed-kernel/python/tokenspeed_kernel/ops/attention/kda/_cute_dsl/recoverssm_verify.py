@@ -732,12 +732,16 @@ class RecoverSsmVerify:
         """Element offset of M[32 * chunk + 4 * split + within, column].
 
         A lane of key split ``split`` loads columns 4c..4c+3 of one key with a
-        single 16-byte load, and the eight splits of a chunk sit side by side,
-        so a warp's load is one contiguous 128-byte wavefront.
+        single 16-byte load, and the eight splits of a chunk share one
+        128-byte group, so a warp's load is one wavefront. The splits are
+        rotated within that group by ``within``, which a load holds constant:
+        the producer instead writes M with one key channel per thread, so each
+        phase of a 128-bit store holds the four ``within`` of two splits, and
+        unrotated those four share a bank (4x the store wavefronts on GB300).
         """
         return (
             ((chunk * 4 + within) * self.column_vectors + column // 4) * 32
-            + split * 4
+            + ((split + 2 * within) % KEY_SPLITS) * 4
             + column % 4
         )
 
