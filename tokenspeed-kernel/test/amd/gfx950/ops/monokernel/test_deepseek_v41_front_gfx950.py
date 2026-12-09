@@ -161,6 +161,7 @@ def test_front_matches_regular_path(rows, dims):
         q_norm,
         EPS,
         scale_layout="canonical",
+        return_normalized=False,
         override=None,
         solution="triton",
     )
