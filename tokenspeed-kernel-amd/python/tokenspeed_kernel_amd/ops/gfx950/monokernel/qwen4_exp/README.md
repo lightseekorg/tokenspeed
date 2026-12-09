@@ -171,8 +171,8 @@ timeline:
 - `a2` takes the grid's last CTAs (176 to 255; 192 to 255). The first
   projection fills the grid from the low CTAs, so as few of its tasks as
   the geometry allows wait for A2 before they start their loads: none of
-  Qwen4-35B-A3B's. (176 is not where its `a2` runs: it is the other
-  placement that was timed against this one, and with `a2` there the 16
+  Qwen4-35B-A3B's. (Its `a2` does not run at 176. That placement is the
+  alternative that we timed against this one. With `a2` at 176, the 16
   `b1` tasks on those CTAs ended 3 us after the others at 4 rows.)
 - Where `b1` leaves CTAs free (Qwen4-35B-A3B: 192 to 255), `b3` starts
   there and `c1` on the CTAs before them (64). Past 2 rows `b3` does not
@@ -209,9 +209,11 @@ timeline:
   Qwen4-35B-A3B). A task's time grows with its rows, and the routed `m4`
   tasks and `m5`'s each take half the grid: with 8 rows on 128 CTAs, `m5`
   ran two 4-row passes one after the other (22 us) while the other CTAs
-  were idle. In parts, task `t` of each stage serves rows
-  `(t // tasks) * rows / 2 ..` through a mailbox of those rows, so the
-  stages' code is that of a launch of half the rows. The shared expert then
+  were idle. In parts, task `t` of each stage serves `rows / 2` rows. The
+  first row is `first = (t // tasks) * rows / 2` and the last row is
+  `first + rows / 2 - 1`. `tasks` is the task count of one part. The task
+  reads a mailbox of those rows. Thus the stages' code is that of a launch
+  of half the rows. The shared expert then
   has its own stage (`m4s`, a block per task): it needs no routing, loads
   its weights before its input poll, and ends before the routing does, so
   its CTAs start their routed task on time. A Gated DeltaNet verify: 85.9
