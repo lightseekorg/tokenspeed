@@ -1174,57 +1174,16 @@ def _v41_all_reduce_capacities(
     }
 
 
-def _v41_token_exchange(
-    mapping: Mapping, hidden_size: int, max_num_tokens: int
-) -> tuple[Group, int] | None:
-    """The MoE group's gfx950 Iris token exchange and its element capacity.
-
-    Under attention DP the MoE gathers every rank's rows before the experts
-    and reduce-scatters them after (the routing mask rides along in eight
-    extra columns). None when the MoE all-reduces instead, owns its
-    communication, or the backend keeps the group off Iris.
-    """
-    moe = mapping.moe
-    if (
-        not current_platform().is_cdna4
-        or moe.tp_ep_size <= 1
-        or mapping.attn.tp_size == moe.tp_ep_size
-        or get_moe_backend().is_gluon_petit()
-        or get_moe_backend().is_mega_moe()
-    ):
-        return None
-    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
-    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
-
-    backend = get_global_backend()
-    if not isinstance(backend, AutoBackend) or not backend.can_prepare_token_exchange(
-        moe.tp_ep_group
-    ):
-        return None
-    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
-        IrisTokenExchange,
-    )
-
-    # Larger exchanges, past the kernels' 32-bit offsets, keep RCCL.
-    return moe.tp_ep_group, min(
-        max_num_tokens * moe.tp_ep_size * (hidden_size + 8),
-        IrisTokenExchange.MAX_ELEMENTS,
-    )
-
-
 def reserve_v41_all_reduce_heap(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> None:
-    """Reserve the Iris heap for V4.1's all-reduce and token-exchange states.
+    """Reserve the Iris heap for V4.1's all-reduce states.
 
     These are the states that prepare_v41_all_reduce_buffers creates with the
-    same arguments. Under attention DP the MoE token exchange also reserves
-    its scratch: the most rows one forward gathers over the MoE group times
-    the hidden width plus 8, capped at IrisTokenExchange.MAX_ELEMENTS. The
-    heap does not grow once created, and its creator sizes it for one state
-    only, so every group's staged buffers are reserved up front, before
-    anything (the decode monokernel) creates it. Groups with a state already,
-    as at the DSpark draft's call, reserve nothing.
+    same arguments. The heap does not grow once created, and its creator
+    sizes it for one state only, so every group's staged buffers are reserved
+    up front, before anything (the decode monokernel) creates it. Groups with
+    a state already, as at the DSpark draft's call, reserve nothing.
 
     Args:
         mapping: The model's parallel mapping.
@@ -1257,29 +1216,14 @@ def reserve_v41_all_reduce_heap(
     )
     if nbytes:
         reserve_iris_heap("deepseek-v41-all-reduce", nbytes)
-    exchange = _v41_token_exchange(mapping, hidden_size, max_num_tokens)
-    if exchange is not None and iris_backend.token_exchange(exchange[0]) is None:
-        from tokenspeed_kernel.ops.communication.iris import (
-            iris_token_exchange_heap_bytes,
-        )
-
-        group, max_elements = exchange
-        reserve_iris_heap(
-            "deepseek-v41-token-exchange",
-            iris_token_exchange_heap_bytes(max_elements, len(group)),
-        )
 
 
 def prepare_v41_all_reduce_buffers(
     mapping: Mapping, hidden_size: int, engram_width: int, max_num_tokens: int
 ) -> bool:
-    """Size the gfx950 Iris all-reduces and token exchange for V4.1's largest
-    forward.
+    """Size the gfx950 Iris all-reduces for V4.1's largest forward.
 
-    The all-reduce capacities come from _v41_all_reduce_capacities, the token
-    exchange capacity from _v41_token_exchange (attention DP only); the
-    prepared token exchange then serves the MoE all-gather and
-    reduce-scatter. Call
+    The capacities come from _v41_all_reduce_capacities. Call
     reserve_v41_all_reduce_heap first. Collective: every rank decides alike,
     before cache sizing and graph capture. The target and the DSpark draft
     share the groups; the second call finds the states large enough.
@@ -1292,7 +1236,7 @@ def prepare_v41_all_reduce_buffers(
         max_num_tokens: Most rows (tokens) one forward carries.
 
     Returns:
-        Whether a group's all-reduce or token exchange was prepared.
+        Whether a group was prepared.
     """
     capacities = _v41_all_reduce_capacities(
         mapping, hidden_size, engram_width, max_num_tokens
@@ -1303,22 +1247,13 @@ def prepare_v41_all_reduce_buffers(
 
     backend = get_global_backend()
     dtype = torch.bfloat16
-    exchange = _v41_token_exchange(mapping, hidden_size, max_num_tokens)
-    if exchange is not None or any(
-        backend.iris.state(group, dtype) is None for group in capacities
-    ):
+    if any(backend.iris.state(group, dtype) is None for group in capacities):
         from tokenspeed_kernel.ops.communication.iris import create_iris_heap
 
         # At the minimum size plus the reservations, rather than sized for
         # the first state alone.
         create_iris_heap()
     prepared = False
-    if exchange is not None:
-        prepared = backend.prepare_token_exchange(*exchange)
-        logger.info(
-            f"V4.1 Iris token exchange prepared: {exchange[1]} elements over "
-            f"{len(exchange[0])} ranks"
-        )
     for group, (staged_numel, producer_direct_numel) in capacities.items():
         # A state created earlier below these capacities raises: it cannot grow.
         prepared = (

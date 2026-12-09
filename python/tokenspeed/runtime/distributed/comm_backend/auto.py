@@ -354,27 +354,6 @@ class AutoBackend(CommBackend):
 
     # ---- Token-aware ops ----
 
-    def _token_exchange(self, tensor: torch.Tensor, group: Group, rows: int):
-        """The group's prepared Iris token exchange when it serves ``rows``
-        gathered rows of ``tensor``'s width, else None. Prepared only where
-        the performance route permits Iris (``can_prepare_token_exchange``)."""
-        exchange = self._iris.token_exchange(group)
-        if exchange is not None and exchange.can_run(tensor, rows):
-            return exchange
-        return None
-
-    def can_prepare_token_exchange(self, group: Group) -> bool:
-        """Whether the group's token-aware BF16 exchanges may run on Iris."""
-        return self.can_prepare_all_reduce_buffers(group, torch.bfloat16)
-
-    def prepare_token_exchange(self, group: Group, max_elements: int) -> bool:
-        """Serve the group's token-aware BF16 all-gathers and reduce-scatters
-        of up to ``max_elements`` gathered elements with Iris. The Iris heap
-        must exist with ``iris_token_exchange_heap_bytes`` reserved."""
-        if not self.can_prepare_token_exchange(group):
-            return False
-        return self._iris.prepare_token_exchange(group, max_elements)
-
     def token_all_gather(
         self,
         tensor: torch.Tensor,
@@ -383,9 +362,6 @@ class AutoBackend(CommBackend):
         *,
         safe: bool = True,
     ) -> torch.Tensor:
-        exchange = self._token_exchange(tensor, group, sum(scattered_num_tokens))
-        if exchange is not None:
-            return exchange.all_gather(tensor.contiguous(), scattered_num_tokens)
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
             return self._rsag.token_all_gather(
                 tensor, group, scattered_num_tokens, safe=safe
@@ -405,9 +381,6 @@ class AutoBackend(CommBackend):
             return self._ordered_fold_token_reduce_scatter(
                 tensor, group, scattered_num_tokens
             )
-        exchange = self._token_exchange(tensor, group, sum(scattered_num_tokens))
-        if exchange is not None:
-            return exchange.reduce_scatter(tensor.contiguous(), scattered_num_tokens)
         if route is Route.MULTIMEM:
             return self._rsag.token_reduce_scatter(tensor, group, scattered_num_tokens)
         return self._nccl.token_reduce_scatter(tensor, group, scattered_num_tokens)

@@ -42,9 +42,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         LamportResidualRMSNorm,
     )
-    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
-        IrisTokenExchange,
-    )
     from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
 
 logger = logging.getLogger(__file__)
@@ -155,52 +152,6 @@ def iris_symmetric_heap(group: dist.ProcessGroup, rank: int, device: torch.devic
 
     context = existing_context()
     return context, IrisGroup(context, group, rank, device)
-
-
-def iris_token_exchange_heap_bytes(max_elements: int, world_size: int) -> int:
-    """Heap bytes of a token exchange holding ``max_elements`` BF16 elements.
-
-    Args:
-        max_elements: BF16 element capacity of the exchange: the most
-            gathered rows times their width.
-        world_size: Number of ranks in the token-exchange group; it must match
-            the group passed to ``create_iris_token_exchange``.
-    """
-    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
-        IrisTokenExchange,
-    )
-
-    return IrisTokenExchange.heap_bytes(max_elements, world_size)
-
-
-def create_iris_token_exchange(
-    group: dist.ProcessGroup, rank: int, device: torch.device, max_elements: int
-) -> "IrisTokenExchange":
-    """Prepare a group's token-aware BF16 all-gather and reduce-scatter.
-
-    The heap must exist, with ``iris_token_exchange_heap_bytes`` reserved.
-    Every rank of the group calls it.
-
-    Args:
-        group: Process group of the ranks that exchange rows.
-        rank: The calling process's rank within ``group``.
-        device: The calling rank's GPU.
-        max_elements: BF16 element capacity, the same value passed to
-            ``iris_token_exchange_heap_bytes`` for the reservation.
-
-    Returns:
-        The ``IrisTokenExchange``: ``all_gather(tensor, counts)`` and
-        ``reduce_scatter(tensor, counts)`` over rows that rank r owns
-        ``counts[r]`` of, in rank order.
-    """
-    from tokenspeed_kernel.ops.communication._iris.token_exchange import (
-        IrisTokenExchange,
-    )
-
-    _, peers = iris_symmetric_heap(group, rank, device)
-    exchange = IrisTokenExchange(peers, max_elements)
-    peers.finish_prepare()
-    return exchange
 
 
 def create_iris_row_shards(
