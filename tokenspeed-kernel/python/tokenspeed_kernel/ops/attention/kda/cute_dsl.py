@@ -61,6 +61,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
 )
 from tokenspeed_kernel.thirdparty.flashinfer.kda_segments import (
     cutedsl_kda_segment_prefill,
+    kda_segment_scan_splits,
 )
 
 _SUPPORTED_ARCHES = frozenset(
@@ -144,14 +145,23 @@ def cutedsl_kda_nvidia_segment_paged_prefill(
 ) -> KdaPrefillResult:
     """Split long sequences into segments scanned side by side, then combined.
 
-    Batches the plan cannot split take the serial chain, so this kernel serves
-    every shape the serial chain does with the same plan and traits.
+    Batches that would not split run exactly the serial chain, so this kernel
+    serves every shape the serial chain does with the same plan and traits.
+    Exact-length calls decide from their host lengths; a capacity shape, which
+    replays other lengths, decides from its shape.
     """
+    q = kwargs["q"]
+    splits = kda_segment_scan_splits(
+        kwargs["cu_seqlens_cpu"],
+        heads=q.shape[2],
+        total_tokens=q.shape[1],
+        live=capacity is None,
+    )
     return _nvidia_kda_prefill(
         cutedsl_kda_chunk_prefill,
         plan=plan,
         plan_layer=plan_layer,
-        scan=cutedsl_kda_segment_prefill,
+        scan=cutedsl_kda_segment_prefill if splits else cutedsl_kda_prefill,
         **kwargs,
     )
 

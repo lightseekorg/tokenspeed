@@ -37,8 +37,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
 )
 from tokenspeed_kernel.thirdparty.flashinfer.kda_segments import (
     _segment_chain_inputs,
-    _segment_combine,
-    _segment_fixup,
+    _segment_finish,
 )
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
@@ -183,12 +182,7 @@ def test_segment_scan_capacity_replay(native_cuda, capacity, partitions):
         captured = run()
     # Short exact scans take the serial chain; compile it before the guard.
     _scan(inputs, state, bounds, cpu, capacity=None, plan=None, override=SERIAL_CHAIN)
-    kernels = (
-        _kda_segment_plan,
-        _segment_chain_inputs,
-        _segment_combine,
-        _segment_fixup,
-    )
+    kernels = (_kda_segment_plan, _segment_chain_inputs, _segment_finish)
     for lengths in partitions:
         live = sum(lengths)
         new_cpu = torch.tensor([0, *lengths], dtype=torch.int64).cumsum(0)
@@ -223,3 +217,17 @@ def test_segment_scan_capacity_replay(native_cuda, capacity, partitions):
         torch.testing.assert_close(
             captured.final_state, serial.final_state, rtol=0.05, atol=5e-3
         )
+
+
+@pytest.mark.parametrize("lengths", [[2048] * 4, [1024] * 5, [3000] * 3])
+def test_unsplittable_batch_runs_the_serial_chain(native_cuda, lengths):
+    """A batch whose longest sequence no split shortens scans exactly as the serial chain."""
+    inputs, state, bounds, cpu = _inputs(lengths, sum(lengths))
+    plan = build_kda_prefill_plan(bounds, heads=HEADS, layers=1)
+    assert _identity_scans(plan, len(lengths)) == 0
+    actual = _scan(inputs, state, bounds, cpu, capacity=None, plan=plan, override=None)
+    serial = _scan(
+        inputs, state, bounds, cpu, capacity=None, plan=plan, override=SERIAL_CHAIN
+    )
+    torch.testing.assert_close(actual.out, serial.out, rtol=0, atol=0)
+    torch.testing.assert_close(actual.final_state, serial.final_state, rtol=0, atol=0)

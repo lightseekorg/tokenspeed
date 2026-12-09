@@ -30,10 +30,11 @@ sequence splits into segments that scan in one chain launch side by side:
   past the value tensor's extent read zeros), giving the segment transition
   ``Phi`` and outputs ``O_i`` that are linear in the start state.
 
-A combine then chains ``S_{j+1} = S_j @ Phi_j + Psi_j`` from the first
-segment's final state, and a fixup adds ``O_i @ S_j^T`` to each later
-segment's ``O_z``. Summation order differs from the serial chain, so results
-are not bitwise identical to it.
+One finish launch then chains ``S_{j+1} = S_j @ Phi_j + Psi_j`` from the
+first segment's final state and adds ``O_i @ S_j^T`` to each later segment's
+``O_z``; each fixup tile waits only for its own segment's ``S_j``. Summation
+order differs from the serial chain, so results are not bitwise identical to
+it.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ from functools import lru_cache
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.thirdparty.flashinfer.kda import cutedsl_kda_prefill
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     _SEGMENT_TOKENS,
     MIN_SEGMENT_UNITS,
@@ -58,13 +59,60 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     SLOT_UNUSED,
     KdaPrefillPlan,
     _segment_block,
+    _sm_count,
+    kda_segment_slots,
 )
 
 _DIM = tl.constexpr(128)
 # State rows per combine program.
 _COMBINE_ROWS = 16
+
+
+@lru_cache(maxsize=None)
+def _side_stream(device: int) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
 # Shorter extents cannot hold a sequence that splits four ways.
 _MIN_SPLIT_TOKENS = 4 * MIN_SEGMENT_UNITS * SEGMENT_TOKENS
+
+
+def kda_segment_scan_splits(
+    cu_seqlens_cpu: torch.Tensor, *, heads: int, total_tokens: int, live: bool
+) -> bool:
+    """Whether the segment scan, rather than the serial chain, scans a batch.
+
+    Args:
+        cu_seqlens_cpu: Host packed boundaries [sequences + 1].
+        heads: Local KDA heads.
+        total_tokens: Packed token extent.
+        live: Whether ``cu_seqlens_cpu`` holds this call's live lengths. A
+            captured capacity shape replays other lengths, so it decides from
+            the shape alone.
+
+    Returns:
+        True when the plan has segment slots, the extent can split four ways
+        and, with live lengths, the plan's greedy shortens the longest segment.
+    """
+    sequences = cu_seqlens_cpu.numel() - 1
+    device = torch.device("cuda", torch.cuda.current_device())
+    slots = kda_segment_slots(sequences, heads, _sm_count(device))
+    if slots == 0 or total_tokens < _MIN_SPLIT_TOKENS:
+        return False
+    if not live:
+        return True
+    # Host mirror of _kda_segment_plan's greedy.
+    units = (cu_seqlens_cpu.diff() + SEGMENT_TOKENS - 1) // SEGMENT_TOKENS
+    parts = torch.ones_like(units)
+    for _ in range(sequences + 1, slots - 1, 2):
+        size = (units + parts - 1) // parts
+        worth = ((units + parts) // (parts + 1) < size) & (
+            units >= (parts + 1) * MIN_SEGMENT_UNITS
+        )
+        if not worth.any():
+            break
+        parts[torch.where(worth, size, 0).argmax()] += 1
+    return bool(((units + parts - 1) // parts).max() < units.max())
 
 
 def _qkv_fake(tokens, heads, dim: int):
@@ -224,11 +272,13 @@ def _segment_chain_inputs(
     table,
     slot_states,
     boundaries,
+    counters,
     num_sequences,
     total_tokens,
     HEADS: tl.constexpr,
     SLOTS: tl.constexpr,
     BLOCK: tl.constexpr,
+    COUNTERS: tl.constexpr,
 ):
     # Per (slot, head): its initial state; program (0, 0) shifts identity rows past E.
     slot = tl.program_id(0)
@@ -251,23 +301,25 @@ def _segment_chain_inputs(
         row = tl.load(rows + entries, live, 0)
         shift = tl.where(entries <= identity_slots, total_tokens, 0).to(tl.int64)
         tl.store(boundaries + entries, row + shift, live)
+        # The finish kernel's per-(segment, head) ready counts.
+        counts = tl.arange(0, COUNTERS)
+        tl.store(counters + counts, 0, counts < SLOTS * HEADS)
 
 
-@triton.jit(do_not_specialize=["num_sequences"])
-def _segment_combine(
+@triton.jit
+def _combine_rows(
     slot_states,
     segment_states,
     final_state,
     table,
-    num_sequences,
+    ready,
+    sequence,
+    head,
+    rows,
     HEADS: tl.constexpr,
     SLOTS: tl.constexpr,
-    ROWS: tl.constexpr,
 ):
     # S_{j+1} = S_j @ Phi_j + Psi_j per value-row block; S_j^T to the fixup in BF16.
-    sequence = tl.program_id(0)
-    head = tl.program_id(1)
-    rows = tl.program_id(2) * ROWS + tl.arange(0, ROWS)
     lanes = tl.arange(0, _DIM)
     stride = SLOTS + 1
     tile = rows[:, None] * _DIM + lanes[None, :]
@@ -283,6 +335,8 @@ def _segment_combine(
             segment_states + segment_base + lanes[None, :] * _DIM + rows[:, None],
             state.to(tl.bfloat16),
         )
+        tl.debug_barrier()
+        tl.atomic_add(ready + segment * HEADS + head, 1, sem="release")
         zero_slot = tl.load(table + SEGMENT_ZERO_SLOT * stride + segment).to(tl.int64)
         transition = tl.load(slot_states + segment_base + square)
         offset = tl.load(
@@ -295,53 +349,114 @@ def _segment_combine(
     )
 
 
-@triton.jit(do_not_specialize=["num_sequences", "total_tokens"])
-def _segment_fixup(
+@triton.jit
+def _fixup_tile(
     out,
     segment_states,
     table,
+    ready,
+    num_sequences,
+    total_tokens,
+    tile_index,
+    head,
+    HEADS: tl.constexpr,
+    SLOTS: tl.constexpr,
+    BLOCKS: tl.constexpr,
+):
+    # O[t] = O_z[t] + O_i[t] @ S_j^T over one 128-token tile of a later segment.
+    stride = SLOTS + 1
+    segments = tl.load(table + SEQUENCE_SEGMENTS * stride + num_sequences)
+    if tile_index < tl.load(table + SEGMENT_TILES * stride + segments):
+        segment = 0
+        for candidate in range(1, segments):
+            if tl.load(table + SEGMENT_TILES * stride + candidate) <= tile_index:
+                segment = candidate
+        within = (
+            tile_index - tl.load(table + SEGMENT_TILES * stride + segment)
+        ) * _SEGMENT_TOKENS
+        identity_row = tl.load(table + SEGMENT_IDENTITY_ROW * stride + segment)
+        count = (
+            tl.load(table + SEGMENT_IDENTITY_ROW * stride + segment + 1) - identity_row
+        )
+        token = tl.load(table + SEGMENT_TOKEN * stride + segment) + within
+        identity_row = total_tokens + identity_row + within
+        offsets = tl.arange(0, _SEGMENT_TOKENS)
+        lanes = tl.arange(0, _DIM)
+        live = (offsets < count - within)[:, None]
+        row_stride = HEADS * _DIM
+        columns = head * _DIM + lanes[None, :]
+        identity_out = tl.load(
+            out + (identity_row.to(tl.int64) + offsets)[:, None] * row_stride + columns,
+            live,
+            0.0,
+        )
+        zero_out = out + (token.to(tl.int64) + offsets)[:, None] * row_stride + columns
+        partial = tl.load(zero_out, live, 0.0).to(tl.float32)
+        # Spin until every row block of this segment's S_j^T is stored.
+        flag = ready + segment * HEADS + head
+        done = tl.atomic_add(flag, 0, sem="acquire")
+        while done < BLOCKS:
+            done = tl.atomic_add(flag, 0, sem="acquire")
+        tl.debug_barrier()
+        state_t = tl.load(
+            segment_states
+            + (segment.to(tl.int64) * HEADS + head) * _DIM * _DIM
+            + lanes[:, None] * _DIM
+            + lanes[None, :],
+            cache_modifier=".cg",
+        )
+        result = partial + tl.dot(identity_out, state_t)
+        tl.store(zero_out, result.to(out.dtype.element_ty), live)
+
+
+@triton.jit(do_not_specialize=["num_sequences", "total_tokens"])
+def _segment_finish(
+    slot_states,
+    segment_states,
+    final_state,
+    out,
+    table,
+    counters,
     num_sequences,
     total_tokens,
     HEADS: tl.constexpr,
     SLOTS: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
-    # Per (128-token tile of a later segment, head): O[t] = O_z[t] + O_i[t] @ S_j^T.
-    tile_index = tl.program_id(0)
-    head = tl.program_id(1)
-    stride = SLOTS + 1
-    segments = tl.load(table + SEQUENCE_SEGMENTS * stride + num_sequences)
-    if tile_index >= tl.load(table + SEGMENT_TILES * stride + segments):
-        return
-    segment = 0
-    for candidate in range(1, segments):
-        if tl.load(table + SEGMENT_TILES * stride + candidate) <= tile_index:
-            segment = candidate
-    within = (
-        tile_index - tl.load(table + SEGMENT_TILES * stride + segment)
-    ) * _SEGMENT_TOKENS
-    identity_row = tl.load(table + SEGMENT_IDENTITY_ROW * stride + segment)
-    count = tl.load(table + SEGMENT_IDENTITY_ROW * stride + segment + 1) - identity_row
-    token = tl.load(table + SEGMENT_TOKEN * stride + segment) + within
-    identity_row = total_tokens + identity_row + within
-    offsets = tl.arange(0, _SEGMENT_TOKENS)
-    lanes = tl.arange(0, _DIM)
-    live = (offsets < count - within)[:, None]
-    row_stride = HEADS * _DIM
-    columns = head * _DIM + lanes[None, :]
-    identity_out = tl.load(
-        out + (identity_row.to(tl.int64) + offsets)[:, None] * row_stride + columns,
-        live,
-        0.0,
-    )
-    zero_out = out + (token.to(tl.int64) + offsets)[:, None] * row_stride + columns
-    state_t = tl.load(
-        segment_states
-        + (segment.to(tl.int64) * HEADS + head) * _DIM * _DIM
-        + lanes[:, None] * _DIM
-        + lanes[None, :]
-    )
-    result = tl.load(zero_out, live, 0.0).to(tl.float32) + tl.dot(identity_out, state_t)
-    tl.store(zero_out, result.to(out.dtype.element_ty), live)
+    # Low program ids combine; fixups, dispatched after them, wait on their states.
+    tl.extra.cuda.gdc_wait()
+    program = tl.program_id(0)
+    blocks: tl.constexpr = _DIM // ROWS
+    combines = num_sequences * HEADS * blocks
+    ready = counters
+    if program < combines:
+        rows = (program % blocks) * ROWS + tl.arange(0, ROWS)
+        _combine_rows(
+            slot_states,
+            segment_states,
+            final_state,
+            table,
+            ready,
+            program // (HEADS * blocks),
+            (program // blocks) % HEADS,
+            rows,
+            HEADS,
+            SLOTS,
+        )
+    else:
+        _fixup_tile(
+            out,
+            segment_states,
+            table,
+            ready,
+            num_sequences,
+            total_tokens,
+            (program - combines) // HEADS,
+            (program - combines) % HEADS,
+            HEADS,
+            SLOTS,
+            blocks,
+        )
 
 
 def cutedsl_kda_segment_prefill(
@@ -361,14 +476,13 @@ def cutedsl_kda_segment_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scan packed sequences split into segments that run side by side.
 
-    Same contract as ``cutedsl_kda_prefill``, which scans the batches whose
-    plan has no segment slots (``kda_segment_slots``) and extents too short to
-    split. Live lengths may change on replay; the plan, refreshed from them,
-    places the segments.
+    Same contract as ``cutedsl_kda_prefill``, for batches that
+    ``kda_segment_scan_splits`` admits. Live lengths may change on replay;
+    the plan, refreshed from them, places the segments.
 
     Returns:
-        Packed BF16 output (a view of a buffer twice the token extent when
-        split) and a separate FP32 final state per sequence.
+        Packed BF16 output (a view of a buffer twice the token extent) and a
+        separate FP32 final state per sequence.
     """
     from cuda.bindings.driver import CUstream
     from flashinfer.kda_kernels import kda_chunked_bt16 as kda
@@ -376,23 +490,8 @@ def cutedsl_kda_segment_prefill(
     heads, total_tokens = q.shape[2], q.shape[1]
     sequences = cu_seqlens.numel() - 1
     slots = plan.segment_slots
-    if slots == 0 or total_tokens < _MIN_SPLIT_TOKENS:
-        return cutedsl_kda_prefill(
-            q,
-            k,
-            v,
-            g_raw,
-            beta_logits,
-            A_log,
-            dt_bias,
-            initial_state=initial_state,
-            cu_seqlens=cu_seqlens,
-            lower_bound=lower_bound,
-            plan=plan,
-            plan_layer=plan_layer,
-        )
-    if plan.heads != heads:
-        raise ValueError("KDA prefill plan was built for another batch shape")
+    if slots == 0 or plan.heads != heads:
+        raise ValueError("KDA prefill plan has no segment schedule for this batch")
     if initial_state.shape[2:] != (128, 128) or not initial_state.is_contiguous():
         raise ValueError("KDA segment scan requires contiguous 128x128 states")
     device = q.device
@@ -409,6 +508,31 @@ def cutedsl_kda_segment_prefill(
         scratch["qk"],
         scratch["diag"],
     )
+    slot_states = torch.empty(
+        slots, heads, 128, 128, dtype=torch.float32, device=device
+    )
+    boundaries = torch.empty(slots + 1, dtype=torch.int64, device=device)
+    counters = torch.empty(slots * heads, dtype=torch.int32, device=device)
+    # The chain's inputs need only the plan and states: build them beside prep.
+    current = torch.cuda.current_stream(device)
+    side = _side_stream(device.index)
+    side.wait_stream(current)
+    with torch.cuda.stream(side):
+        _segment_chain_inputs[(slots, heads)](
+            initial_state,
+            plan.segment_rows,
+            plan.segment_table,
+            slot_states,
+            boundaries,
+            counters,
+            sequences,
+            total_tokens,
+            HEADS=heads,
+            SLOTS=slots,
+            BLOCK=_segment_block(slots),
+            COUNTERS=triton.next_power_of_2(slots * heads),
+            num_warps=8,
+        )
     num_ctas, chunks_per_cta = kda._k1_grid(chunks, heads)
     _compile_prep(device.index, g_raw.dtype, lower_bound)(
         q,
@@ -426,23 +550,7 @@ def cutedsl_kda_segment_prefill(
         0,
         heads,
     )
-    slot_states = torch.empty(
-        slots, heads, 128, 128, dtype=torch.float32, device=device
-    )
-    boundaries = torch.empty(slots + 1, dtype=torch.int64, device=device)
-    _segment_chain_inputs[(slots, heads)](
-        initial_state,
-        plan.segment_rows,
-        plan.segment_table,
-        slot_states,
-        boundaries,
-        sequences,
-        total_tokens,
-        HEADS=heads,
-        SLOTS=slots,
-        BLOCK=_segment_block(slots),
-        num_warps=8,
-    )
+    current.wait_stream(side)
     # Identity-state scans write their outputs past the token extent.
     out = torch.empty(1, 2 * total_tokens, heads, 128, dtype=q.dtype, device=device)
     slot_final = torch.empty_like(slot_states)
@@ -468,26 +576,21 @@ def cutedsl_kda_segment_prefill(
         slots, heads, 128, 128, dtype=torch.bfloat16, device=device
     )
     final_state = torch.empty_like(initial_state)
-    _segment_combine[(sequences, heads, 128 // _COMBINE_ROWS)](
+    tiles = triton.cdiv(total_tokens, SEGMENT_TOKENS) + slots
+    _segment_finish[(sequences * heads * (128 // _COMBINE_ROWS) + tiles * heads,)](
         slot_final,
         segment_states,
         final_state,
+        out,
         plan.segment_table,
+        counters,
         sequences,
+        total_tokens,
         HEADS=heads,
         SLOTS=slots,
         ROWS=_COMBINE_ROWS,
         num_warps=4,
         num_stages=1,
-    )
-    _segment_fixup[(triton.cdiv(total_tokens, SEGMENT_TOKENS) + slots, heads)](
-        out,
-        segment_states,
-        plan.segment_table,
-        sequences,
-        total_tokens,
-        HEADS=heads,
-        SLOTS=slots,
-        num_warps=4,
+        launch_pdl=pdl_enabled(),
     )
     return out[:, :total_tokens], final_state
