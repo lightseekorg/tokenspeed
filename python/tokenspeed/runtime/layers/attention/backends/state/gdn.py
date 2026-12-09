@@ -109,8 +109,10 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
 
-        self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.gdn_history_capacity
+        self._defer_recurrent_state = (
+            defer_recurrent_state or self._history_capacity is not None
+        )
         self._pending_state: GdnPendingState | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -329,6 +331,9 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 f"execution slots must be an INT64 vector of at least {max_bs} rows"
             )
         self._execution_slots = execution_slots
+
+    def replay_retirement_enabled(self) -> bool:
+        return self._pending_state is not None
 
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool

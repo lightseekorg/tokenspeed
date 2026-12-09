@@ -3937,9 +3937,9 @@ class ServerArgs:
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if self.gdn_history_capacity is not None:
-            if not self.enable_deferred_gdn_state or not self.enable_replay_ssm:
+            if not self.enable_replay_ssm:
                 raise ValueError(
-                    "--gdn-history-capacity requires --enable-deferred-gdn-state and ReplaySSM"
+                    "--gdn-history-capacity requires ReplaySSM for speculative verification"
                 )
             width = self.speculative_num_draft_tokens or 1
             if self.speculative_algorithm is None or width < 2:
@@ -5997,14 +5997,15 @@ class ServerArgs:
             "--enable-deferred-gdn-state",
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
-            help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
+            help="Defer accepted GDN recurrent replay by one round (BF16 T4 chains) "
+            "when the history capacity is omitted.",
         )
         parser.add_argument(
             "--gdn-history-capacity",
             type=int,
             default=ServerArgs.gdn_history_capacity,
-            help="Keep this many GDN recurrent records per request and layer, "
-            "including the verify window. Requires --enable-deferred-gdn-state.",
+            help="Enable cross-round GDN replay with this many records per "
+            "execution slot and layer, including the verify window.",
         )
         parser.add_argument(
             "--disable-replay-ssm",

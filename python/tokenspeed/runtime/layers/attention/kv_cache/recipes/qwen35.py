@@ -74,6 +74,14 @@ class QwenGDNRecipe(CacheRecipe):
         # rather than as a side effect of sizing the workspace.
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
+        if (
+            linear_attn.gdn_history_capacity is not None
+            and not self.replay_ssm
+            and self.server_args.disaggregation_mode != "prefill"
+        ):
+            raise ValueError(
+                "retained GDN history requires supported ReplaySSM verification"
+            )
 
     # ---- layer vocabulary ----
 
@@ -410,11 +418,13 @@ class QwenGDNRecipe(CacheRecipe):
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
         verify_width = int(self.server_args.speculative_num_draft_tokens)
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        history_capacity = linear_attn.gdn_history_capacity
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
         if (
-            self.server_args.enable_deferred_gdn_state
+            (self.server_args.enable_deferred_gdn_state or history_capacity is not None)
             and not self.server_args.decode_monokernel
             and self.server_args.pipeline_parallel_size == 1
             and not self.draft_tree
@@ -440,7 +450,6 @@ class QwenGDNRecipe(CacheRecipe):
                 capacity=self.attn_config.max_bs,
                 request_slot_count=request_slot_count,
             )
-            history_capacity = self.server_args.gdn_history_capacity
             if history_capacity is not None:
                 if not gdn_retained_replay_supported(
                     self.attn_config.dtype, state_dtype=dtype, verify_width=verify_width
@@ -462,4 +471,8 @@ class QwenGDNRecipe(CacheRecipe):
                 self.attn_config.dtype, geometry=geometry, state_dtype=dtype
             ):
                 return 2 * payload + parameters + metadata
+        if history_capacity is not None:
+            raise ValueError(
+                "GDN history requires a supported deferred replay configuration"
+            )
         return payload + parameters
