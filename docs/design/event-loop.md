@@ -110,6 +110,11 @@ masks in its runtime-state region. Captured readers keep the same address
 and contents across weights release/resume; no ordinary CUDA allocator
 segment may remain pinned by the mask.
 
+Failed Ready peer retirement controls wait at least 100 ms before retrying
+that peer, using the replica leader's shared monotonic elapsed time. A failed
+socket cannot cause a send on every idle round. Other peers keep progressing;
+the delay never constitutes a peer acknowledgement or resource retirement.
+
 The node's shutdown handler records child failure with a plain flag and guards
 signal forwarding against reentry. A second failure signal can interrupt the
 first handler on the same Python thread: a threading event or logging lock there

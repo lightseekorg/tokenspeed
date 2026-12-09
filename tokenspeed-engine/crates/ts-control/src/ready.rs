@@ -657,10 +657,11 @@ impl Coordinator {
         round: &mut Round<D, F>,
         net: &Messenger,
         action: peer_retirement::Action,
+        elapsed_ms: u64,
     ) -> Result<(), LoopError> {
         let sent = net.send_peer(round, &action);
         if !round.votes(sent.is_ok())? {
-            self.peer_lifecycle.enqueue_failed(&action);
+            self.peer_lifecycle.enqueue_failed(elapsed_ms, &action);
         } else if let Ok(Some(ticket)) = sent {
             self.peer_sends.push(PeerSend { action, ticket });
         }
@@ -683,6 +684,7 @@ impl Coordinator {
         round: &mut Round<D, F>,
         net: &Messenger,
         pending: BTreeSet<Address>,
+        elapsed_ms: u64,
     ) -> Result<(), LoopError> {
         if !self.peer_lifecycle.needs_progress() {
             if !round.votes(!net.queued_any.get())? {
@@ -702,10 +704,10 @@ impl Coordinator {
         let own_idle = round.votes(self.resources_idle())?;
         let actions = self
             .peer_lifecycle
-            .poll(own_idle, &idle, pending)
+            .poll(elapsed_ms, own_idle, &idle, pending)
             .map_err(protocol)?;
         for action in actions {
-            self.send_peer_control(round, net, action)?;
+            self.send_peer_control(round, net, action, elapsed_ms)?;
         }
         if !round.votes(!net.queued_any.get())? {
             self.peer_lifecycle.note_outgoing();
@@ -1659,6 +1661,7 @@ impl Coordinator {
         }
         let now = reports[0].now_ms;
         let pending_control = reports[0].pending_control.iter().cloned().collect();
+        let elapsed = reports[0].elapsed_ms;
         for (action, result) in &reports[0].peer_send_results {
             if round.leader() {
                 if let Err(error) = result {
@@ -1666,9 +1669,9 @@ impl Coordinator {
                         "Decode Ready peer retirement socket write failed");
                 }
             }
-            self.peer_lifecycle.io_result(action, result.clone());
+            self.peer_lifecycle
+                .io_result(elapsed, action, result.clone());
         }
-        let elapsed = reports[0].elapsed_ms;
         self.last_clock = self.last_clock.max(now);
         let now = self.last_clock;
         round
@@ -1994,7 +1997,7 @@ impl Coordinator {
                 .observe(&env.sender, remote_intent)
                 .map_err(protocol)?;
             if let Some(discovery) = discovery {
-                self.send_peer_control(round, &messenger, discovery)?;
+                self.send_peer_control(round, &messenger, discovery, elapsed)?;
             }
             if !known {
                 // Both endpoints may be discovering a new incarnation at the
@@ -2007,7 +2010,7 @@ impl Coordinator {
                         .receive(&env.sender, control, idle)
                         .map_err(protocol)?
                     {
-                        self.send_peer_control(round, &messenger, response)?;
+                        self.send_peer_control(round, &messenger, response, elapsed)?;
                     }
                 }
                 continue;
@@ -2027,7 +2030,7 @@ impl Coordinator {
                     self.query = None;
                 }
                 if let Some(response) = response {
-                    self.send_peer_control(round, &messenger, response)?;
+                    self.send_peer_control(round, &messenger, response, elapsed)?;
                 }
                 continue;
             }
@@ -2165,7 +2168,7 @@ impl Coordinator {
             });
         }
         self.publish_preparations(round, &messenger);
-        self.progress_peer_retirement(round, &messenger, pending_control)?;
+        self.progress_peer_retirement(round, &messenger, pending_control, elapsed)?;
         Ok(())
     }
 

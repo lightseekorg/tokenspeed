@@ -83,6 +83,7 @@ struct Peer {
     ack_written: bool,
     candidate: Option<Candidate>,
     retry_reply: Option<Action>,
+    retry_not_before_ms: u64,
 }
 
 impl Peer {
@@ -104,6 +105,7 @@ impl Peer {
             ack_written: false,
             candidate: None,
             retry_reply: None,
+            retry_not_before_ms: 0,
         }
     }
 
@@ -379,6 +381,7 @@ impl Peers {
     /// rank before this deterministic book plans any outgoing control.
     pub(super) fn poll(
         &mut self,
+        elapsed_ms: u64,
         own_idle: bool,
         idle: &BTreeSet<Address>,
         pending: BTreeSet<Address>,
@@ -400,6 +403,12 @@ impl Peers {
                 && idle.contains(address)
             {
                 Self::commit_candidate(peer);
+            }
+            // Failed control I/O is retried from the leader's shared monotonic
+            // clock, not on every idle scheduler round. Waiting never seals a
+            // peer or releases its outstanding resource owners.
+            if elapsed_ms < peer.retry_not_before_ms {
+                continue;
             }
             // Discovery for a new incarnation is independent of the old
             // incarnation's terminal ACK. Only new-recipient retries may cross
@@ -490,13 +499,22 @@ impl Peers {
             })
     }
 
-    pub(super) fn enqueue_failed(&mut self, action: &Action) {
-        self.io_result(action, Err("peer control enqueue failed".to_owned()));
+    pub(super) fn enqueue_failed(&mut self, elapsed_ms: u64, action: &Action) {
+        self.io_result(
+            elapsed_ms,
+            action,
+            Err("peer control enqueue failed".to_owned()),
+        );
     }
 
     /// Only the real socket task may report success. Dropping a queued job or
     /// reaching a zero in-flight count is not evidence that Closed was written.
-    pub(super) fn io_result(&mut self, action: &Action, result: std::result::Result<(), String>) {
+    pub(super) fn io_result(
+        &mut self,
+        elapsed_ms: u64,
+        action: &Action,
+        result: std::result::Result<(), String>,
+    ) {
         let Some(peer) = self.peers.get_mut(&action.address) else {
             return;
         };
@@ -507,6 +525,7 @@ impl Peers {
                     && result.is_err()
                 {
                     candidate.challenge_sent = false;
+                    peer.retry_not_before_ms = elapsed_ms.saturating_add(100);
                 }
             }
             return;
@@ -524,6 +543,7 @@ impl Peers {
             }
             return;
         }
+        peer.retry_not_before_ms = elapsed_ms.saturating_add(100);
         match &action.control {
             Control::Draining if !peer.remote_quiescent => peer.intent_sent = false,
             Control::Quiescent if !peer.remote_closing => peer.quiescence_sent = false,
@@ -580,14 +600,18 @@ mod tests {
         peers.observe(peer, false).unwrap();
         peers.receive(peer, Control::Draining, true).unwrap();
         let quiescent = one(
-            peers.poll(true, &idle(peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(peer), BTreeSet::new())
+                .unwrap(),
             Control::Quiescent,
         );
-        peers.io_result(&quiescent, Ok(()));
+        peers.io_result(0, &quiescent, Ok(()));
         peers.receive(peer, Control::Closing, true).unwrap();
         peers.begin_drain();
         one(
-            peers.poll(true, &idle(peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(peer), BTreeSet::new())
+                .unwrap(),
             Control::Closed,
         )
     }
@@ -599,15 +623,19 @@ mod tests {
         peers.begin_drain();
         assert!(!peers.is_idle());
         let intent = one(
-            peers.poll(true, &BTreeSet::new(), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
             Control::Draining,
         );
         assert!(
             intent.recipient.is_none(),
             "first drain intent discovers the configured incarnation"
         );
-        peers.io_result(&intent, Ok(()));
-        peers.poll(true, &BTreeSet::new(), BTreeSet::new()).unwrap();
+        peers.io_result(0, &intent, Ok(()));
+        peers
+            .poll(1000, true, &BTreeSet::new(), BTreeSet::new())
+            .unwrap();
         assert!(
             !peers.is_idle(),
             "a written discovery request is not a remote acknowledgement"
@@ -615,14 +643,18 @@ mod tests {
         peers.observe(&peer, false).unwrap();
         peers.receive(&peer, Control::Quiescent, true).unwrap();
         let close = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
         assert_eq!(close.recipient.as_deref(), Some("peer"));
-        peers.io_result(&close, Ok(()));
+        peers.io_result(0, &close, Ok(()));
         assert!(!peers.is_idle());
         peers.receive(&peer, Control::Closed, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
     }
 
@@ -631,35 +663,41 @@ mod tests {
         let peer = node("peer");
         let mut peers = peers(&peer);
         let ack = passive_ack(&mut peers, &peer);
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(
             !peers.is_idle(),
             "queue lifetime ending without a successful write is not an ACK"
         );
-        peers.io_result(&ack, Err("injected socket failure".into()));
+        peers.io_result(0, &ack, Err("injected socket failure".into()));
         assert!(!peers.is_idle());
         let retry = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closed,
         );
-        peers.io_result(&retry, Ok(()));
+        peers.io_result(0, &retry, Ok(()));
         assert!(
             !peers.is_idle(),
             "a successfully written ACK still needs the next round"
         );
-        peers.poll(true, &idle(&peer), idle(&peer)).unwrap();
+        peers.poll(1000, true, &idle(&peer), idle(&peer)).unwrap();
         assert!(
             !peers.is_idle(),
             "another actual queued message still holds the endpoint"
         );
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
         assert!(peers
             .receive(&peer, Control::Closing, true)
             .unwrap()
             .is_none());
         assert!(peers
-            .poll(true, &idle(&peer), BTreeSet::new())
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
             .unwrap()
             .is_empty());
     }
@@ -670,7 +708,9 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, true).unwrap();
         peers.begin_drain();
-        let actions = peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        let actions = peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert_eq!(
             actions
                 .iter()
@@ -679,27 +719,35 @@ mod tests {
             vec![Control::Draining, Control::Quiescent]
         );
         for action in actions {
-            peers.io_result(&action, Ok(()));
+            peers.io_result(0, &action, Ok(()));
         }
         peers.receive(&peer, Control::Quiescent, true).unwrap();
         let closing = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
-        peers.io_result(&closing, Ok(()));
+        peers.io_result(0, &closing, Ok(()));
         peers.receive(&peer, Control::Closing, true).unwrap();
         let ack = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closed,
         );
         peers.receive(&peer, Control::Closed, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(
             !peers.is_idle(),
             "the remote ACK cannot stand in for this side's write"
         );
-        peers.io_result(&ack, Ok(()));
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers.io_result(0, &ack, Ok(()));
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
     }
 
@@ -718,13 +766,15 @@ mod tests {
         assert!(!peers.confirm(&new, value + 1, true));
         assert!(!peers.confirm(&new, value, false));
         assert_eq!(peers.current(&old.address), Some(&old));
-        peers.poll(true, &idle(&old), idle(&old)).unwrap();
+        peers.poll(1000, true, &idle(&old), idle(&old)).unwrap();
         assert_eq!(
             peers.current(&old.address),
             Some(&old),
             "old socket owners still pin membership"
         );
-        let actions = peers.poll(true, &idle(&old), BTreeSet::new()).unwrap();
+        let actions = peers
+            .poll(1000, true, &idle(&old), BTreeSet::new())
+            .unwrap();
         assert_eq!(peers.current(&old.address), Some(&new));
         assert!(
             !peers.available(&new.address),
@@ -742,7 +792,9 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, false).unwrap();
         peers.receive(&peer, Control::Draining, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(!peers.ordinary_messages_allowed(&peer, false));
         assert!(peers.ordinary_messages_allowed(&peer, true));
         let nack = peers
@@ -752,14 +804,16 @@ mod tests {
         assert_eq!(nack.control, Control::NeedsCleanup);
         assert!(peers.ordinary_messages_allowed(&peer, true));
         assert!(peers
-            .poll(false, &BTreeSet::new(), BTreeSet::new())
+            .poll(1000, false, &BTreeSet::new(), BTreeSet::new())
             .unwrap()
             .is_empty());
         let quiescent = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Quiescent,
         );
-        peers.io_result(&quiescent, Ok(()));
+        peers.io_result(0, &quiescent, Ok(()));
         assert!(peers
             .receive(&peer, Control::Closing, true)
             .unwrap()
@@ -773,20 +827,26 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, false).unwrap();
         peers.begin_drain();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         peers.receive(&peer, Control::Quiescent, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(!peers.ordinary_messages_allowed(&peer, true));
         peers.receive(&peer, Control::NeedsCleanup, true).unwrap();
         assert!(peers.ordinary_messages_allowed(&peer, true));
         assert!(peers
-            .poll(false, &BTreeSet::new(), BTreeSet::new())
+            .poll(1000, false, &BTreeSet::new(), BTreeSet::new())
             .unwrap()
             .is_empty());
         assert!(!peers.is_idle());
         peers.receive(&peer, Control::Quiescent, true).unwrap();
         one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
     }
@@ -797,7 +857,9 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, true).unwrap();
         peers.begin_drain();
-        peers.poll(false, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, false, &idle(&peer), BTreeSet::new())
+            .unwrap();
         peers.receive(&peer, Control::Quiescent, true).unwrap();
         assert!(!peers.ordinary_messages_allowed(&peer, false));
         assert!(
@@ -805,7 +867,7 @@ mod tests {
             "Revoke, Released and Confirmed must cross both Quiescent notices"
         );
         assert!(peers
-            .poll(false, &BTreeSet::new(), BTreeSet::new())
+            .poll(1000, false, &BTreeSet::new(), BTreeSet::new())
             .unwrap()
             .is_empty());
         assert!(
@@ -813,7 +875,9 @@ mod tests {
             "unretired source preparation still prevents closing"
         );
         one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
         assert!(!peers.ordinary_messages_allowed(&peer, true));
@@ -834,9 +898,9 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(peers.receive(&peer, Control::NeedsCleanup, true).is_err());
-        peers.io_result(&ack, Ok(()));
+        peers.io_result(0, &ack, Ok(()));
         assert!(peers
-            .poll(true, &idle(&peer), BTreeSet::new())
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
             .unwrap()
             .is_empty());
         assert!(peers.is_idle());
@@ -847,12 +911,16 @@ mod tests {
         let peer = node("peer");
         let mut peers = peers(&peer);
         let ack = passive_ack(&mut peers, &peer);
-        peers.io_result(&ack, Ok(()));
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers.io_result(0, &ack, Ok(()));
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
         peers.note_outgoing();
         assert!(!peers.is_idle());
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
     }
 
@@ -862,29 +930,39 @@ mod tests {
         let mut peers = peers(&peer);
         peers.begin_drain();
         let intent = one(
-            peers.poll(true, &BTreeSet::new(), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
             Control::Draining,
         );
-        peers.enqueue_failed(&intent);
+        peers.enqueue_failed(0, &intent);
         let intent = one(
-            peers.poll(true, &BTreeSet::new(), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
             Control::Draining,
         );
-        peers.io_result(&intent, Err("connect refused".into()));
+        peers.io_result(0, &intent, Err("connect refused".into()));
         one(
-            peers.poll(true, &BTreeSet::new(), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
             Control::Draining,
         );
         peers.observe(&peer, false).unwrap();
         peers.receive(&peer, Control::Quiescent, true).unwrap();
         let close = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
-        peers.io_result(&close, Err("socket reset".into()));
+        peers.io_result(0, &close, Err("socket reset".into()));
         assert!(!peers.is_idle());
         one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
     }
@@ -895,8 +973,10 @@ mod tests {
         let new = node("new");
         let mut peers = peers(&old);
         let ack = passive_ack(&mut peers, &old);
-        peers.io_result(&ack, Ok(()));
-        peers.poll(true, &idle(&old), BTreeSet::new()).unwrap();
+        peers.io_result(0, &ack, Ok(()));
+        peers
+            .poll(1000, true, &idle(&old), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
         let (_, Some(challenge)) = peers.observe(&new, false).unwrap() else {
             panic!("no challenge")
@@ -911,13 +991,15 @@ mod tests {
         assert!(peers.receive(&new, Control::Closed, true).is_err());
         assert!(!peers.confirm(&new, value + 1, true));
         assert!(peers.confirm(&new, value, true));
-        peers.io_result(&ack, Ok(()));
+        peers.io_result(0, &ack, Ok(()));
         assert!(
             !peers.is_idle(),
             "the previous incarnation's real write is not this incarnation's ACK"
         );
         let intent = one(
-            peers.poll(true, &idle(&new), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&new), BTreeSet::new())
+                .unwrap(),
             Control::Draining,
         );
         assert_eq!(intent.recipient.as_deref(), Some("new"));
@@ -947,8 +1029,10 @@ mod tests {
         let (_, Some(challenge)) = peers.observe(&new, false).unwrap() else {
             panic!("no challenge")
         };
-        peers.io_result(&challenge, Err("injected challenge send failure".into()));
-        let retry = peers.poll(true, &idle(&old), BTreeSet::new()).unwrap();
+        peers.io_result(0, &challenge, Err("injected challenge send failure".into()));
+        let retry = peers
+            .poll(1000, true, &idle(&old), BTreeSet::new())
+            .unwrap();
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].control, challenge.control);
         assert_eq!(retry[0].recipient, challenge.recipient);
@@ -971,16 +1055,18 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, false).unwrap();
         peers.receive(&peer, Control::Draining, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         let nack = peers
             .receive(&peer, Control::Closing, false)
             .unwrap()
             .unwrap();
-        peers.io_result(&nack, Err("injected NACK write failure".into()));
+        peers.io_result(0, &nack, Err("injected NACK write failure".into()));
         assert!(peers.needs_progress());
         let retry = one(
             peers
-                .poll(false, &BTreeSet::new(), BTreeSet::new())
+                .poll(1000, false, &BTreeSet::new(), BTreeSet::new())
                 .unwrap(),
             Control::NeedsCleanup,
         );
@@ -993,16 +1079,21 @@ mod tests {
         let new = node("new");
         let mut peers = peers(&old);
         let ack = passive_ack(&mut peers, &old);
-        peers.io_result(&ack, Ok(()));
-        peers.poll(true, &idle(&old), BTreeSet::new()).unwrap();
+        peers.io_result(0, &ack, Ok(()));
+        peers
+            .poll(1000, true, &idle(&old), BTreeSet::new())
+            .unwrap();
         let (_, Some(challenge)) = peers.observe(&new, false).unwrap() else {
             panic!("no challenge")
         };
         peers.io_result(
+            0,
             &challenge,
             Err("injected new incarnation send failure".into()),
         );
-        let retry = peers.poll(true, &idle(&old), BTreeSet::new()).unwrap();
+        let retry = peers
+            .poll(1000, true, &idle(&old), BTreeSet::new())
+            .unwrap();
         assert_eq!(
             retry.len(),
             1,
@@ -1020,16 +1111,24 @@ mod tests {
         peers.observe(&peer, false).unwrap();
         peers.begin_drain();
         let intent = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Draining,
         );
-        peers.io_result(&intent, Err("write failed after remote consumption".into()));
+        peers.io_result(
+            0,
+            &intent,
+            Err("write failed after remote consumption".into()),
+        );
         assert!(
             peers.receive(&peer, Control::Quiescent, true).is_ok(),
             "the exact remote response proves its drain intent was consumed"
         );
         one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
     }
@@ -1040,19 +1139,27 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, false).unwrap();
         peers.begin_drain();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         peers.receive(&peer, Control::Quiescent, true).unwrap();
         let close = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closing,
         );
-        peers.io_result(&close, Err("write failed after remote consumption".into()));
+        peers.io_result(
+            0,
+            &close,
+            Err("write failed after remote consumption".into()),
+        );
         assert!(
             peers.receive(&peer, Control::Closed, true).is_ok(),
             "the exact remote ACK proves its Closing was consumed"
         );
         assert!(peers
-            .poll(true, &idle(&peer), BTreeSet::new())
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
             .unwrap()
             .is_empty());
         assert!(peers.is_idle());
@@ -1065,10 +1172,13 @@ mod tests {
         peers.observe(&peer, false).unwrap();
         peers.receive(&peer, Control::Draining, true).unwrap();
         let quiescent = one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Quiescent,
         );
         peers.io_result(
+            0,
             &quiescent,
             Err("write failed after remote consumption".into()),
         );
@@ -1080,7 +1190,9 @@ mod tests {
             "a matching Closing after attempted Q plus actual idle needs no cleanup NACK"
         );
         one(
-            peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap(),
+            peers
+                .poll(1000, true, &idle(&peer), BTreeSet::new())
+                .unwrap(),
             Control::Closed,
         );
     }
@@ -1091,11 +1203,17 @@ mod tests {
         let mut peers = peers(&peer);
         peers.observe(&peer, false).unwrap();
         peers.begin_drain();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         peers.receive(&peer, Control::Quiescent, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         peers.receive(&peer, Control::Closed, true).unwrap();
-        peers.poll(true, &idle(&peer), BTreeSet::new()).unwrap();
+        peers
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
+            .unwrap();
         assert!(peers.is_idle());
         assert!(
             peers
@@ -1107,9 +1225,83 @@ mod tests {
         peers.observe(&peer, true).unwrap();
         peers.receive(&peer, Control::Draining, true).unwrap();
         assert!(peers
-            .poll(true, &idle(&peer), BTreeSet::new())
+            .poll(1000, true, &idle(&peer), BTreeSet::new())
             .unwrap()
             .is_empty());
         assert!(peers.is_idle());
+    }
+    #[test]
+    fn failed_peer_control_does_not_retry_on_every_scheduler_round() {
+        let peer = node("unreachable");
+        let mut peers = peers(&peer);
+        peers.observe(&peer, false).unwrap();
+        peers.begin_drain();
+        let intent = one(
+            peers
+                .poll(0, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
+            Control::Draining,
+        );
+        peers.io_result(0, &intent, Err("connection refused".into()));
+        for elapsed_ms in (0..100).chain(std::iter::repeat_n(99, 900)) {
+            assert!(
+                peers
+                    .poll(elapsed_ms, true, &BTreeSet::new(), BTreeSet::new())
+                    .unwrap()
+                    .is_empty(),
+                "failed socket writes must wait for a bounded retry interval, never spin per round"
+            );
+            assert!(
+                !peers.is_idle(),
+                "retry delay cannot replace a real peer retirement proof"
+            );
+        }
+        let retry = one(
+            peers
+                .poll(100, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
+            Control::Draining,
+        );
+        peers.io_result(100, &retry, Err("connection refused".into()));
+        assert!(peers
+            .poll(199, true, &BTreeSet::new(), BTreeSet::new())
+            .unwrap()
+            .is_empty());
+        one(
+            peers
+                .poll(200, true, &BTreeSet::new(), BTreeSet::new())
+                .unwrap(),
+            Control::Draining,
+        );
+        assert!(!peers.is_idle());
+    }
+
+    #[test]
+    fn failed_peer_retry_does_not_delay_another_healthy_peer() {
+        let failed = node("failed");
+        let mut healthy = node("healthy");
+        healthy.address.1 += 1;
+        let mut peers = Peers::new(vec![failed.address.clone(), healthy.address.clone()]);
+        peers.observe(&failed, false).unwrap();
+        peers.observe(&healthy, false).unwrap();
+        peers.begin_drain();
+        let actions = peers
+            .poll(0, false, &BTreeSet::new(), BTreeSet::new())
+            .unwrap();
+        assert_eq!(actions.len(), 2);
+        let action = actions
+            .iter()
+            .find(|action| action.address == failed.address)
+            .unwrap();
+        peers.io_result(0, action, Err("connection refused".into()));
+        peers.receive(&healthy, Control::Quiescent, true).unwrap();
+        let closing = one(
+            peers
+                .poll(1, true, &idle(&healthy), BTreeSet::new())
+                .unwrap(),
+            Control::Closing,
+        );
+        assert_eq!(closing.recipient.as_deref(), Some("healthy"));
+        assert!(!peers.is_idle());
     }
 }
