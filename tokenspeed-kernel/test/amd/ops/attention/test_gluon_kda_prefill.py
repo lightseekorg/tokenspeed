@@ -281,6 +281,8 @@ def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> Non
         actual.final_state, expected.final_state, atol=4e-3, rtol=2e-2
     )
     torch.testing.assert_close(states, expected_states, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 reads strided betas in place")
 def test_kda_prefill_reads_betas_from_a_projection_column_slice() -> None:
     """The model's betas are a column slice of its input projection; reading
@@ -318,8 +320,6 @@ def test_kda_prefill_reads_betas_from_a_projection_column_slice() -> None:
     packed = launch_kda_prefill(*args, beta.contiguous(), *params, **options)
     assert torch.equal(strided[0], packed[0])
     assert torch.equal(strided[1], packed[1])
-
-
 
 
 _KERNELS = [
@@ -362,6 +362,94 @@ def test_kda_prefill_new_batches_reuse_compiled_kernels() -> None:
     with assert_no_triton_compile(*_KERNELS):
         for lengths in ([5, 70, 200], [2100, 2000], [4200, 4100]):
             _run_prefill(lengths)
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 plans capacity launches on device")
+@pytest.mark.parametrize(
+    ("tokens", "slots", "lengths", "capture_lengths"),
+    [
+        (256, 4, [70, 1, 64], [60, 60, 60, 60]),
+        (1024, 4, [1000], [100, 200, 300, 400]),
+        (3072, 2, [3000], [1500, 1500]),
+        (3072, 4, [1600, 1400], [3000, 20, 20, 20]),
+    ],
+    ids=["short", "one_live", "time_split", "two_live"],
+)
+def test_kda_prefill_capacity_matches_the_eager_launch(
+    tokens: int, slots: int, lengths: list[int], capture_lengths: list[int]
+) -> None:
+    # A capacity launch over a bucket of request slots plans on the device
+    # what the eager launch plans on the host, over the live requests only;
+    # the slots after them are one-token request padding. The live outputs
+    # and final states are the eager launch's bit for bit, eagerly and from
+    # a graph captured on another batch of the bucket.
+    from types import SimpleNamespace
+
+    torch.manual_seed(47)
+    heads, dim = 2, 128
+    rows = [torch.randn(1, tokens, heads, dim, device="cuda") for _ in range(4)]
+    rows = [x.to(torch.bfloat16) for x in rows]
+    beta = torch.randn(1, tokens, heads + 6, device="cuda").to(torch.bfloat16)
+    a_log = torch.full((heads,), 0.5, device="cuda")
+    dt_bias = torch.randn(heads, dim, device="cuda") * 2.0 - 7.0
+    states = torch.randn(slots, heads, dim, dim, device="cuda")
+    inputs = [torch.zeros_like(x) for x in rows]
+    beta_input = torch.zeros_like(beta)
+    bounds = torch.zeros(slots + 1, dtype=torch.int64, device="cuda")
+    live = torch.zeros(1, dtype=torch.int32, device="cuda")
+    capacity = SimpleNamespace(
+        token_capacity=tokens, num_sequences=slots, live_sequences=live
+    )
+
+    def load(batch: list[int]) -> int:
+        total = sum(batch)
+        padded = [0, *accumulate(batch)]
+        padded += [total + i for i in range(1, slots - len(batch) + 1)]
+        for dst, src in (*zip(inputs, rows), (beta_input, beta)):
+            dst.zero_()
+            dst[:, :total].copy_(src[:, :total])
+        bounds.copy_(torch.tensor(padded))
+        live.fill_(len(batch))
+        return total
+
+    def capacity_launch():
+        return launch_kda_prefill(
+            *inputs,
+            beta_input[..., 3 : 3 + heads],
+            a_log,
+            dt_bias,
+            initial_state=states,
+            cu_seqlens=bounds,
+            lower_bound=-5.0,
+            capacity=capacity,
+        )
+
+    total = sum(lengths)
+    eager_bounds = torch.tensor([0, *accumulate(lengths)], dtype=torch.int64)
+    expected_output, expected_state = launch_kda_prefill(
+        *[x[:, :total].contiguous() for x in rows],
+        beta[:, :total, 3 : 3 + heads],
+        a_log,
+        dt_bias,
+        initial_state=states[: len(lengths)].contiguous(),
+        cu_seqlens=eager_bounds.cuda(),
+        lower_bound=-5.0,
+        cu_seqlens_cpu=eager_bounds,
+    )
+    load(lengths)
+    output, state = capacity_launch()
+    assert torch.equal(output[0, :total], expected_output[0])
+    assert torch.equal(state[: len(lengths)], expected_state)
+
+    load(capture_lengths)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output, state = capacity_launch()
+    load(lengths)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(output[0, :total], expected_output[0])
+    assert torch.equal(state[: len(lengths)], expected_state)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 warms its walk configurations")

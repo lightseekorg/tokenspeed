@@ -61,7 +61,7 @@ from __future__ import annotations
 import functools
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -158,6 +158,7 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     NW: gl.constexpr,
     HAS_LOWER_BOUND: gl.constexpr,
     LOWER_BOUND: gl.constexpr,
+    PLANNED: gl.constexpr = False,
 ):
     """Everything the walk reads for one (chunk, head), in one program.
 
@@ -167,12 +168,18 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     WMMA per column band J, each band's diagonal block is inverted by repeated
     squaring, and the off-diagonal inverse blocks are built a diagonal at a
     time from band-shifted copies read back from LDS.
+
+    ``PLANNED``: a capacity launch, whose chunk table ends in rows of -1
+    past the live chunks.
     """
     NB: gl.constexpr = BT // BC
     LOG2E: gl.constexpr = 1.4426950408889634
     chunk = gl.program_id(0)
     head = gl.program_id(1)
     sequence = gl.load(chunk_indices + chunk * 2).to(gl.int32)
+    if PLANNED:
+        if sequence < 0:
+            return
     local_chunk = gl.load(chunk_indices + chunk * 2 + 1).to(gl.int32)
     begin = gl.load(cu_seqlens + sequence).to(gl.int32)
     token0 = local_chunk * BT
@@ -327,9 +334,7 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     key_rhs = q_smem.reinterpret(gl.bfloat16)
     key_rhs.store(
         gl.reshape(
-            (k_rows * to_pivot.load(gl.SliceLayout(1, mf))[:, None, :]).to(
-                gl.bfloat16
-            ),
+            (k_rows * to_pivot.load(gl.SliceLayout(1, mf))[:, None, :]).to(gl.bfloat16),
             [BT, D],
         )
     )
@@ -731,6 +736,7 @@ def gluon_kda_paged_prefill_state_walk_gfx1250(
     group_entry,
     cu_seqlens,
     num_groups,
+    plan,
     H: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
@@ -739,16 +745,28 @@ def gluon_kda_paged_prefill_state_walk_gfx1250(
     NW: gl.constexpr,
     FROM_GROUP_ENTRY: gl.constexpr,
     RING: gl.constexpr,
+    PLANNED: gl.constexpr = False,
+    VARIANT: gl.constexpr = 0,
 ):
     """Walk one (row block, sequence, head, time group) and write its output.
 
     Unsplit, the single group walks from the initial state. Split, each group
     starts from its ``group_entry`` state, which the summary and chain kernels
     produce. The last group writes the final state.
+
+    ``PLANNED``: a capacity launch reads the time groups from ``plan`` and
+    walks only if ``plan`` selects its ``VARIANT`` and the program's
+    sequence is live (``plan[2]`` live planes).
     """
     value0 = gl.program_id(0) * BV
     sequence_head = gl.program_id(1)
     group = gl.program_id(2)
+    if PLANNED:
+        if gl.load(plan + 1) != VARIANT or sequence_head >= gl.load(plan + 2):
+            return
+        num_groups = gl.load(plan)
+        if group >= num_groups:
+            return
     sequence = sequence_head // H
     head = sequence_head % H
     begin = gl.load(cu_seqlens + sequence).to(gl.int32)
@@ -804,6 +822,7 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
     group_m,
     cu_seqlens,
     num_groups,
+    plan,
     H: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
@@ -811,6 +830,8 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
     BV: gl.constexpr,
     NW: gl.constexpr,
     RING: gl.constexpr,
+    PLANNED: gl.constexpr = False,
+    VARIANT: gl.constexpr = 0,
 ):
     """Summarize one time group of a split walk as ``S_out = S_in M + B``.
 
@@ -820,10 +841,18 @@ def gluon_kda_paged_prefill_group_summary_gfx1250(
     give M. Group 0 knows its entry, the initial state: it copies it to
     ``group_entry[0]`` and walks it, value rows only, into ``group_entry[1]``.
     The last group needs no summary and is not launched.
+
+    ``PLANNED``: as the walk's.
     """
     value0 = gl.program_id(0) * BV
     sequence_head = gl.program_id(1)
     group = gl.program_id(2)
+    if PLANNED:
+        if gl.load(plan + 1) != VARIANT or sequence_head >= gl.load(plan + 2):
+            return
+        num_groups = gl.load(plan)
+        if group >= num_groups - 1:
+            return
     if group == 0 and value0 >= V:
         return
     sequence = sequence_head // H
@@ -885,16 +914,27 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
     group_b,
     group_m,
     num_groups,
+    plan,
     K: gl.constexpr,
     V: gl.constexpr,
     BV: gl.constexpr,
+    PLANNED: gl.constexpr = False,
+    VARIANT: gl.constexpr = 0,
 ):
     """Chain group summaries into entry states: ``entry[g + 1] = entry[g] M_g + B_g``.
 
     M and B arrive by TDM through an LDS ring a few groups ahead, since a
     step is short next to a load. M's B-operand reads run down columns,
     which global loads would split into 2-byte accesses.
+
+    ``PLANNED``: as the walk's; two groups need no chain.
     """
+    if PLANNED:
+        if gl.load(plan + 1) != VARIANT or gl.program_id(1) >= gl.load(plan + 2):
+            return
+        num_groups = gl.load(plan)
+        if num_groups <= 2:
+            return
     NW: gl.constexpr = 4
     RING: gl.constexpr = 4
     layout: gl.constexpr = _wmma_layout(NW, 1, 2)
@@ -960,6 +1000,7 @@ def launch_gluon_kda_paged_prefill_gfx1250(
     cu_seqlens: torch.Tensor,
     lower_bound: float | None,
     cu_seqlens_cpu: torch.Tensor | None = None,
+    capacity=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run chunk-parallel KDA prefill on packed GFX1250 inputs.
 
@@ -978,6 +1019,14 @@ def launch_gluon_kda_paged_prefill_gfx1250(
         cu_seqlens_cpu: Host copy of ``cu_seqlens``, from which the chunk
             schedule is planned once per forward. Without it, ``cu_seqlens``
             is read back on every call.
+        capacity: A ``KdaPrefillCapacity``, the graph planning bounds: ``T``
+            is its token capacity and ``N`` its sequence count. The schedule
+            is then planned on the device from ``cu_seqlens`` as the host
+            plans it, over the first ``capacity.live_sequences[0]``
+            sequences when that device count is given (the rest are request
+            padding, which this launch neither walks nor stores), so the
+            launch can be captured; its launches are sized for the bucket's
+            largest schedule and programs past the live one exit.
 
     Returns:
         The packed output ``[1,T,H,V]`` and final state ``[N,H,V,K]``.
@@ -1014,16 +1063,33 @@ def launch_gluon_kda_paged_prefill_gfx1250(
     cu_seqlens = cu_seqlens.to(device=q.device).contiguous()
     if cu_seqlens.numel() - 1 != initial_state.shape[0]:
         raise ValueError("cu_seqlens and initial_state must describe the same batch")
-    if cu_seqlens_cpu is None:
-        cu_seqlens_cpu = cu_seqlens.cpu()
-    elif cu_seqlens_cpu.shape != cu_seqlens.shape:
-        raise ValueError("cu_seqlens_cpu must mirror cu_seqlens")
 
     chunk_size = _CHUNK_SIZE
     total_tokens = q.shape[0]
-    chunk_indices = _chunk_indices(cu_seqlens_cpu, chunk_size, q.device)
-    num_chunks = chunk_indices.shape[0]
     num_sequences = cu_seqlens.numel() - 1
+    plan = None
+    if capacity is not None:
+        if (capacity.token_capacity, capacity.num_sequences) != (
+            total_tokens,
+            num_sequences,
+        ):
+            raise ValueError("the capacity must describe the packed rows and sequences")
+        plan, chunk_indices = _plan_capacity_launch(
+            cu_seqlens,
+            getattr(capacity, "live_sequences", None),
+            num_sequences,
+            total_tokens,
+            heads,
+            key_dim,
+            value_dim,
+        )
+    else:
+        if cu_seqlens_cpu is None:
+            cu_seqlens_cpu = cu_seqlens.cpu()
+        elif cu_seqlens_cpu.shape != cu_seqlens.shape:
+            raise ValueError("cu_seqlens_cpu must mirror cu_seqlens")
+        chunk_indices = _chunk_indices(cu_seqlens_cpu, chunk_size, q.device)
+    num_chunks = chunk_indices.shape[0]
 
     qg = torch.empty_like(q, dtype=torch.bfloat16)
     w = torch.empty_like(k, dtype=torch.bfloat16)
@@ -1065,6 +1131,7 @@ def launch_gluon_kda_paged_prefill_gfx1250(
         NW=_PREPARE_WARPS,
         HAS_LOWER_BOUND=lower_bound is not None,
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
+        PLANNED=plan is not None,
         num_warps=_PREPARE_WARPS,
     )
     output = torch.empty_like(v)
@@ -1086,6 +1153,7 @@ def launch_gluon_kda_paged_prefill_gfx1250(
         key_dim=key_dim,
         value_dim=value_dim,
         chunk_size=chunk_size,
+        plan=plan,
     )
     return output.unsqueeze(0), final_state
 
@@ -1170,6 +1238,188 @@ def _walk_ring(
     return max(2, min(_WALK_RING_MAX, _WALK_RING_BYTES // slot))
 
 
+def _walk_plan(
+    num_sequences: int,
+    heads: int,
+    num_chunks: int,
+    key_dim: int,
+    value_dim: int,
+    cus: int,
+) -> tuple[int, int, int, int]:
+    """A batch's walk: its time groups, the walk's row block and warps, and
+    the group summary's row block (0 when unsplit)."""
+    planes = num_sequences * heads
+    # When the split runs out of chunks before CUs, its walk takes half-width
+    # row blocks, which walk a chunk faster.
+    chunk_limited = num_chunks // max(num_sequences, 1) // 4 < cus // planes
+    split_block = value_dim // 2 if chunk_limited else value_dim
+    groups = _scan_groups(num_sequences, heads, num_chunks, split_block, value_dim)
+    if groups == 1:
+        # The narrowest row block that still keeps every program on its own
+        # CU, with a warp per 16 rows.
+        block = value_dim
+        for width in (32, 64):
+            if planes * (value_dim // width) <= cus:
+                block = width
+                break
+        return 1, block, max(block // 16, 2), 0
+    # A summary walks value rows and transfer rows; it halves its row block,
+    # down to 16 rows per warp, while that still fits on the CUs.
+    summary_block = value_dim + key_dim
+    while (
+        summary_block > 64
+        and 2 * planes * (groups - 1) * (value_dim + key_dim) // summary_block <= cus
+    ):
+        summary_block //= 2
+    return groups, split_block, 8 if split_block == value_dim else 4, summary_block
+
+
+@functools.cache
+def _capacity_variants(
+    num_sequences: int,
+    heads: int,
+    max_chunks: int,
+    key_dim: int,
+    value_dim: int,
+    cus: int,
+) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int, int, int], ...]]:
+    """The walks a capacity launch of ``num_sequences`` slots takes.
+
+    Only the time groups, and so whether the walk splits, move the walk's
+    bits; its row blocks and warps do not. So one unsplit walk serves every
+    unsplit plan, with the row block the host picks when every slot is
+    live, and one split walk every split plan, with the row blocks of the
+    plan with the most time groups.
+
+    Returns, per live sequence count and live chunk count up to
+    ``max_chunks`` (row ``(live - 1) * (max_chunks + 1) + chunks``), its time
+    groups and walk (0 unsplit, 1 split), and per walk its row block, warps,
+    summary row block (0 unsplit) and most time groups.
+    """
+    unsplit = _walk_plan(num_sequences, heads, num_sequences, key_dim, value_dim, cus)
+    if unsplit[0] != 1:
+        unsplit = (1, value_dim, value_dim // 16, 0)
+    table, split = [], None
+    for live in range(1, num_sequences + 1):
+        # Live sequences hold a chunk each at least and fit the token rows.
+        most_chunks = max_chunks - num_sequences + live
+        for num_chunks in range(max_chunks + 1):
+            plan = _walk_plan(
+                live,
+                heads,
+                min(max(num_chunks, live), most_chunks),
+                key_dim,
+                value_dim,
+                cus,
+            )
+            if plan[0] > 1 and (split is None or plan[0] > split[0]):
+                split = plan
+            table.append((plan[0], int(plan[0] > 1)))
+    walks = [(*unsplit[1:], 1)]
+    if split is not None:
+        walks.append((*split[1:], split[0]))
+    return tuple(table), tuple(walks)
+
+
+# Device copies of the _capacity_variants tables, by their arguments and device.
+_capacity_tables: dict = {}
+
+
+@triton.jit
+def _kda_capacity_plan_kernel(
+    cu_seqlens,
+    live_sequences,
+    table,
+    chunk_indices,
+    plan,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    MAX_CHUNKS: tl.constexpr,
+    BT: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    HAS_LIVE: tl.constexpr,
+):
+    """A capacity launch's plan from its live sequences (the first
+    ``live_sequences[0]``, else all N): the chunk table _chunk_indices builds
+    on the host, rows of -1 past the live chunks, and in ``plan`` the walk's
+    time groups and variant from ``table`` and its live planes."""
+    if HAS_LIVE:
+        live = tl.load(live_sequences).to(tl.int32)
+    else:
+        live = N
+    seqs = tl.arange(0, BLOCK_N)
+    live_seq = seqs < live
+    begin = tl.load(cu_seqlens + seqs, mask=live_seq, other=0).to(tl.int32)
+    end = tl.load(cu_seqlens + seqs + 1, mask=live_seq, other=0).to(tl.int32)
+    chunks = tl.where(live_seq, (end - begin + BT - 1) // BT, 0)
+    last = tl.cumsum(chunks, 0)
+    total = tl.sum(chunks, 0)
+    c = tl.arange(0, BLOCK_C)
+    sequence = tl.sum((last[None, :] <= c[:, None]).to(tl.int32), 1)
+    first = tl.sum(
+        tl.where(seqs[None, :] == sequence[:, None], (last - chunks)[None, :], 0), 1
+    )
+    live_chunk = c < total
+    tl.store(
+        chunk_indices + c * 2, tl.where(live_chunk, sequence, -1), mask=c < MAX_CHUNKS
+    )
+    tl.store(
+        chunk_indices + c * 2 + 1,
+        tl.where(live_chunk, c - first, -1),
+        mask=c < MAX_CHUNKS,
+    )
+    row = (live - 1) * (MAX_CHUNKS + 1) + total
+    tl.store(plan, tl.load(table + row * 2))
+    tl.store(plan + 1, tl.load(table + row * 2 + 1))
+    tl.store(plan + 2, live * H)
+
+
+def _plan_capacity_launch(
+    cu_seqlens: torch.Tensor,
+    live_sequences: torch.Tensor | None,
+    num_sequences: int,
+    total_tokens: int,
+    heads: int,
+    key_dim: int,
+    value_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A capacity launch's device plan (time groups, walk variant, live
+    planes) and its chunk table, ``ceil(T / BT) + N - 1`` rows."""
+    device = cu_seqlens.device
+    max_chunks = -(-total_tokens // _CHUNK_SIZE) + num_sequences - 1
+    cus = _num_cus(
+        torch.cuda.current_device() if device.index is None else device.index
+    )
+    key = (num_sequences, heads, max_chunks, key_dim, value_dim, cus)
+    table = _capacity_tables.get((key, device))
+    if table is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "a KDA prefill capacity runs once before its graph is captured"
+            )
+        rows, _ = _capacity_variants(*key)
+        table = torch.tensor(rows, dtype=torch.int32).to(device)
+        _capacity_tables[key, device] = table
+    chunk_indices = torch.empty((max_chunks, 2), dtype=torch.int32, device=device)
+    plan = torch.empty(3, dtype=torch.int32, device=device)
+    _kda_capacity_plan_kernel[(1,)](
+        cu_seqlens,
+        live_sequences,
+        table,
+        chunk_indices,
+        plan,
+        N=num_sequences,
+        H=heads,
+        MAX_CHUNKS=max_chunks,
+        BT=_CHUNK_SIZE,
+        BLOCK_N=triton.next_power_of_2(num_sequences),
+        BLOCK_C=triton.next_power_of_2(max_chunks),
+        HAS_LIVE=live_sequences is not None,
+    )
+    return plan, chunk_indices
+
+
 def _launch_state_walk(
     *,
     w: torch.Tensor,
@@ -1188,26 +1438,26 @@ def _launch_state_walk(
     key_dim: int,
     value_dim: int,
     chunk_size: int,
+    plan: torch.Tensor | None = None,
 ) -> None:
     """Walk the chunk recurrence into ``output`` and ``final_state``.
 
     When too few sequences would idle the GPU, each sequence is split into
     time groups: every group is summarized at once, the summaries are chained
     into each group's entry state, and every group is then walked at once.
+
+    With a capacity ``plan``, ``num_chunks`` is the bucket's chunk bound and
+    every walk that bound admits is launched for its largest time groups;
+    the one the plan selects runs.
     """
     planes = num_sequences * heads
     cus = _num_cus(torch.cuda.current_device())
-    # When the split runs out of chunks before CUs, its walk takes half-width
-    # row blocks, which walk a chunk faster.
-    chunk_limited = num_chunks // max(num_sequences, 1) // 4 < cus // planes
-    split_block = value_dim // 2 if chunk_limited else value_dim
-    groups = _scan_groups(num_sequences, heads, num_chunks, split_block, value_dim)
     common = dict(
         H=heads, K=key_dim, V=value_dim, BT=chunk_size, num_stages=1, waves_per_eu=1
     )
     walk_args = (w, u, kg, qg, aqk, decay, initial_state, output, final_state)
 
-    def walk(block: int, warps: int, group_entry: torch.Tensor) -> None:
+    def walk(block, warps, group_entry, groups, **planned) -> None:
         gluon_kda_paged_prefill_state_walk_gfx1250[
             (value_dim // block, planes, groups)
         ](
@@ -1215,6 +1465,7 @@ def _launch_state_walk(
             group_entry,
             cu_seqlens,
             groups,
+            plan,
             BV=block,
             NW=warps,
             FROM_GROUP_ENTRY=groups > 1,
@@ -1223,68 +1474,81 @@ def _launch_state_walk(
             # The backend defaults to coexec only up to four warps.
             llvm_fn_attrs="amdgpu-sched-strategy=coexec",
             **common,
+            **planned,
         )
 
-    if groups == 1:
-        # The narrowest row block that still keeps every program on its own
-        # CU, with a warp per 16 rows.
-        block = value_dim
-        for width in (32, 64):
-            if planes * (value_dim // width) <= cus:
-                block = width
-                break
-        walk(block, max(block // 16, 2), initial_state)
-        return
-    group_entry = torch.empty(
-        (groups, planes, value_dim, key_dim),
-        dtype=torch.float32,
-        device=initial_state.device,
-    )
-    group_b = torch.empty_like(group_entry)
-    group_m = torch.empty(
-        (groups, planes, key_dim, key_dim),
-        dtype=torch.bfloat16,
-        device=initial_state.device,
-    )
-    # A summary walks value rows and transfer rows; it halves its row block,
-    # down to 16 rows per warp, while that still fits on the CUs.
-    summary_block = value_dim + key_dim
-    while (
-        summary_block > 64
-        and 2 * planes * (groups - 1) * (value_dim + key_dim) // summary_block <= cus
-    ):
-        summary_block //= 2
-    gluon_kda_paged_prefill_group_summary_gfx1250[
-        ((value_dim + key_dim) // summary_block, planes, groups - 1)
-    ](
-        w,
-        u,
-        kg,
-        decay,
-        initial_state,
-        group_entry,
-        group_b,
-        group_m,
-        cu_seqlens,
-        groups,
-        BV=summary_block,
-        NW=4,
-        RING=_walk_ring(chunk_size, key_dim, summary_block, False),
-        num_warps=4,
-        **common,
-    )
-    if groups > 2:
-        gluon_kda_paged_prefill_chain_groups_gfx1250[(value_dim // 16, planes)](
+    def summarize(block, group_entry, group_b, group_m, groups, **planned) -> None:
+        gluon_kda_paged_prefill_group_summary_gfx1250[
+            ((value_dim + key_dim) // block, planes, groups - 1)
+        ](
+            w,
+            u,
+            kg,
+            decay,
+            initial_state,
             group_entry,
             group_b,
             group_m,
+            cu_seqlens,
             groups,
-            K=key_dim,
-            V=value_dim,
-            BV=16,
+            plan,
+            BV=block,
+            NW=4,
+            RING=_walk_ring(chunk_size, key_dim, block, False),
             num_warps=4,
+            **common,
+            **planned,
         )
-    walk(split_block, 8 if split_block == value_dim else 4, group_entry)
+        if groups > 2:
+            gluon_kda_paged_prefill_chain_groups_gfx1250[(value_dim // 16, planes)](
+                group_entry,
+                group_b,
+                group_m,
+                groups,
+                plan,
+                K=key_dim,
+                V=value_dim,
+                BV=16,
+                num_warps=4,
+                **planned,
+            )
+
+    def group_buffers(groups) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        group_entry = torch.empty(
+            (groups, planes, value_dim, key_dim),
+            dtype=torch.float32,
+            device=initial_state.device,
+        )
+        group_m = torch.empty(
+            (groups, planes, key_dim, key_dim),
+            dtype=torch.bfloat16,
+            device=initial_state.device,
+        )
+        return group_entry, torch.empty_like(group_entry), group_m
+
+    if plan is None:
+        groups, block, warps, summary_block = _walk_plan(
+            num_sequences, heads, num_chunks, key_dim, value_dim, cus
+        )
+        if groups == 1:
+            walk(block, warps, initial_state, 1)
+            return
+        buffers = group_buffers(groups)
+        summarize(summary_block, *buffers, groups)
+        walk(block, warps, buffers[0], groups)
+        return
+    _, variants = _capacity_variants(
+        num_sequences, heads, num_chunks, key_dim, value_dim, cus
+    )
+    most = max((v[3] for v in variants if v[2]), default=1)
+    buffers = group_buffers(most) if most > 1 else None
+    for variant, (block, warps, summary_block, groups) in enumerate(variants):
+        planned = dict(PLANNED=True, VARIANT=variant)
+        if not summary_block:
+            walk(block, warps, initial_state, 1, **planned)
+            continue
+        summarize(summary_block, *buffers, groups, **planned)
+        walk(block, warps, buffers[0], groups, **planned)
 
 
 __all__ = ["launch_gluon_kda_paged_prefill_gfx1250"]
