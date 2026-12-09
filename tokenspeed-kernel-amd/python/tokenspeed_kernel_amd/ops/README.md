@@ -789,22 +789,25 @@ epilogue loads the 256 row and 256 column scales of its tile once.
 ### gfx950 MXFP8 decode projection
 
 The gfx950 package provides the weight-bandwidth-bound MXFP8 projection used
-for DeepSeek V4.1 decode (up to 256 rows); larger row counts, and 64 or more
-rows on weights of at least 2**26 elements, use the prefill kernel above.
+for DeepSeek V4.1 decode (up to 256 rows, or 512 for shapes with a measured
+512-row configuration); larger row counts, and 64 or more rows on weights of
+at least 2**26 elements, use the prefill kernel above.
 
 #### Contract
 
 - The operation computes `A @ B.T` from E4M3 matrices shaped `[M, K]` and
-  `[N, K]` with `1 <= M <= 256`, `N >= 16`, `K >= 128` divisible by 32, and
+  `[N, K]` with `1 <= M <= 256` (up to 512 for shapes with a 512-row
+  configuration), `N >= 16`, `K >= 128` divisible by 32, and
   `N * K < 2**31`. Inner strides must be one and row strides 16-byte aligned.
 - Scales are uint8 UE8M0 matrices shaped `[M, K/32]` and `[N, K/32]` with
   unit inner stride and an explicit `[1, 32]` scale block.
 - Output is BF16 or FP16. A caller-owned output may have a padded row stride,
   but its inner stride must be one.
-- Products are exact and accumulate in FP32. Scale codes 1..254 are exact;
-  code 255 gives infinity (as `exp2`) and code 0 gives 0 rather than 2^-127.
+- The scaled FP8 MFMA forms the products and applies the scales; results
+  accumulate in FP32, with the MFMA's internal summation precision (the
+  prefill kernel above uses the same instruction).
 - `M` is a runtime argument and is not specialized. The tile configuration
-  comes from the smallest M bucket (16, 32, 64, 128, 256) covering `M`:
+  comes from the smallest M bucket (16, 32, 64, 128, 256, 512) covering `M`:
   measured per bucket for the V4.1 TP4 projection shapes, a heuristic
   otherwise. `K` is a compile-time model constant.
 
@@ -812,7 +815,7 @@ The same decode machinery also accepts the canonical FP32 block-scale
 contract described above, including partial final K128 groups. This form
 requires BF16 output and applies each activation scale before its weight
 scale to an unscaled FP8 K128 matrix partial; it does not convert coefficients
-to E8M0 or inherit the native path's exact-upcast arithmetic. Scale strides
+to E8M0 or apply them inside the MFMA as the native path does. Scale strides
 are unrestricted. Values require unit inner stride; unaligned rows use
 ordinary loads into the same shared-memory ring instead of direct-to-LDS
 copies. Neither form rearranges weights or creates a persistent weight copy.
@@ -833,20 +836,17 @@ so code size and compile time do not grow with `K`. Each stage advances the
 scalar base pointers, leaving the per-lane copy offsets loop invariant. The
 copies' distributed layout follows the conflict-free padded LDS layout so
 each warp writes one contiguous KiB. Each K tile's scales are loaded into
-registers just before its values, so the in-order wait for the values also
-covers the scales; dword-aligned scale rows load four groups per dword.
-With a K tail, groups past `K` re-read the last real group's scale against
-zero-filled values instead of masking the scale loads.
+registers just before its values, as one `[rows, BLOCK_K / 32]` tile per
+operand in the scaled MFMA's scale layout, so the in-order wait for the
+values also covers the scales. With a K tail, scale loads past `K` are
+masked to code 127 (1.0) against the zero-filled values, so bytes past a
+scale row are never read.
 
-The math runs in BF16, one 32-value scale group per `16 x 16 x 32` BF16
-MFMA. Each group's E4M3 values are read from LDS in the BF16 operand layout
-and upcast to BF16 (`v_cvt_scalef32_pk_bf16_fp8`), which every E4M3 value
-fits exactly, so the MFMA's products are exact and only its FP32 sum rounds.
-A tile issues all of its group MFMAs first so their latency overlaps, then
-multiplies each group's partial by the outer product of its row and column
-scales and adds it to the FP32 accumulator. The scales are powers of two,
-formed by placing the UE8M0 code in the FP32 exponent field, so the multiply
-is exact.
+The math runs one `16 x 16 x 128` scaled FP8 MFMA
+(`v_mfma_scale_f32_16x16x128_f8f6f4`) per 128 values of K, reading the E4M3
+operands from LDS and applying the four row and column E8M0 scales of the
+128 values in hardware. The operand layout uses `k_width` 16, so each lane's
+K values stay inside the 32-value groups its scale bytes cover.
 
 Activation rows past `M` are masked (no traffic), weight rows past `N` are
 clamped, a K tail is zero-filled, and stores are masked. Split-K uses the

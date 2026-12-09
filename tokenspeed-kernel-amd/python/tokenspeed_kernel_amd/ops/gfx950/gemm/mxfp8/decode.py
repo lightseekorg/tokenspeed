@@ -27,14 +27,11 @@ stream the weight once while the activation stays in L2,
 so the kernel is organized around weight bandwidth: small N tiles, optional
 split-K to occupy every CU, and a multi-buffered async global-to-LDS pipeline.
 
-For native UE8M0, gfx950 FP8 MFMAs sum their products at reduced internal
-precision, so small
-results of large cancelling terms miss the FP8 GEMM contract. Instead, each
-32-value scale group runs one BF16 MFMA on the exactly upcast E4M3 values
-(products exact, sums in FP32), and the group's power-of-two row and column
-scales multiply its partial exactly before it joins the FP32 accumulator.
-The FP32-scale specialization instead retains the existing FP8 K128 matrix
-arithmetic, applying activation then weight scales to each unscaled partial.
+For native UE8M0, each K tile runs the scaled FP8 MFMA, which applies the
+row and column E8M0 scales of every 32-value group in hardware, as the
+large-tile MXFP8 GEMM does. The FP32-scale specialization runs the same FP8
+K128 MFMAs unscaled and applies activation then weight scales to each
+partial.
 """
 
 from __future__ import annotations
@@ -142,21 +139,6 @@ def _remap_xcd(pid, num_programs, NUM_XCDS: gl.constexpr):
 
 
 @gluon.jit
-def _scale_value(scales, g, PACKED: gl.constexpr):
-    """FP32 scale 2^(code - 127) of group ``g`` from a byte or four-byte load.
-
-    The code becomes the FP32 exponent field directly: exact for codes 1..254,
-    infinity for 255 (as ``exp2``), and 0 for code 0, which the activation
-    quantizer never emits.
-    """
-    if PACKED:
-        code = (scales[g // 4] >> (8 * (g % 4))) & 0xFF
-    else:
-        code = scales[g].to(gl.int32)
-    return (code << 23).to(gl.float32, bitcast=True)
-
-
-@gluon.jit
 def _issue_stage(
     smem_a,
     smem_b,
@@ -171,12 +153,13 @@ def _issue_stage(
     a_k_offs,
     b_k_offs,
     a_row_mask,
+    as_cols,
+    bs_cols,
     k0,
     k_begin,
     K: gl.constexpr,
     K_TAIL: gl.constexpr,
     GROUPS_PER_TILE: gl.constexpr,
-    PACKED: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
     stride_ask,
@@ -184,18 +167,19 @@ def _issue_stage(
 ):
     """Start loading one K tile: scales into registers, values into LDS.
 
-    Each 32-value scale group gets a row-scale vector for A and a column-scale
-    vector for B, laid out like the accumulator's rows and columns. Scales go
-    first: loads retire in issue order, so the wait for this tile's values
-    also covers its scales.
+    UE8M0 scales load as one [rows, BLOCK_K / 32] tile per operand in the
+    scaled MFMA's scale layout. FP32 scales load one row-scale vector for A
+    and one column-scale vector for B per 128-value group, laid out like the
+    accumulator's rows and columns. Scales go first: loads retire in issue
+    order, so the wait for this tile's values also covers its scales.
     """
     # Advance the scalar base pointers rather than the per-lane offsets, so a
     # runtime K loop adds nothing per lane and keeps no extra offset vectors.
     GROUP_SIZE: gl.constexpr = 128 if FP32_SCALES else SCALE_GROUP
     kg = k0 // GROUP_SIZE
-    a_s = ()
-    b_s = ()
     if FP32_SCALES:
+        a_s = ()
+        b_s = ()
         for g in gl.static_range(GROUPS_PER_TILE):
             group = kg + g
             if K_TAIL:
@@ -206,19 +190,25 @@ def _issue_stage(
             b_s = b_s + (
                 cdna4.buffer_load(b_scales_ptr, bs_offsets + group * stride_bsk),
             )
-    elif PACKED:
-        # Four consecutive groups are one dword of a scale row.
-        for w in gl.static_range(GROUPS_PER_TILE // 4):
-            a_s = a_s + (cdna4.buffer_load(a_scales_ptr + kg // 4 + w, as_offsets),)
-            b_s = b_s + (cdna4.buffer_load(b_scales_ptr + kg // 4 + w, bs_offsets),)
-    for g in gl.static_range(0 if PACKED or FP32_SCALES else GROUPS_PER_TILE):
-        group = kg + g
-        if K_TAIL:
-            # A group past K re-reads the last real group: its finite scale
-            # meets zero-filled values, so it adds exactly 0 without a mask.
-            group = gl.minimum(group, K // SCALE_GROUP - 1 - k_begin // SCALE_GROUP)
-        a_s = a_s + (cdna4.buffer_load(a_scales_ptr + group, as_offsets),)
-        b_s = b_s + (cdna4.buffer_load(b_scales_ptr + group, bs_offsets),)
+    elif K_TAIL:
+        # Groups past K load scale 1.0 (code 127) for their zero-filled
+        # values: a byte read past the row could be NaN (0xFF) or past the
+        # allocation.
+        a_s = cdna4.buffer_load(
+            a_scales_ptr + kg,
+            as_offsets,
+            mask=as_cols + kg < K // SCALE_GROUP,
+            other=127,
+        )
+        b_s = cdna4.buffer_load(
+            b_scales_ptr + kg,
+            bs_offsets,
+            mask=bs_cols + kg < K // SCALE_GROUP,
+            other=127,
+        )
+    else:
+        a_s = cdna4.buffer_load(a_scales_ptr + kg, as_offsets)
+        b_s = cdna4.buffer_load(b_scales_ptr + kg, bs_offsets)
     if not ALIGNED_VALUES:
         smem_a.store(
             cdna4.buffer_load(
@@ -268,12 +258,9 @@ def _mma_tile(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     GROUPS_PER_TILE: gl.constexpr,
-    PACKED: gl.constexpr,
     FP32_SCALES: gl.constexpr,
 ):
     """Accumulate one K tile with the arithmetic of its scale contract."""
-    # Issue every group's MFMA before scaling any partial, so MFMA latency
-    # overlaps instead of stalling each group's scaling.
     if FP32_SCALES:
         for g in gl.static_range(GROUPS_PER_TILE):
             a = buf_a.slice(g * 128, 128, dim=1).load(dot_a)
@@ -288,28 +275,10 @@ def _mma_tile(
                 gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma),
             )
             acc = gl.fma(partial * a_s[g][:, None], b_s[g][None, :], acc)
-        return acc
-    parts = ()
-    for g in gl.static_range(GROUPS_PER_TILE):
-        # E4M3 values are exact in BF16, so the MFMA's products are exact and
-        # only its FP32 sum rounds.
-        a = buf_a.slice(g * SCALE_GROUP, SCALE_GROUP, dim=1).load(dot_a)
-        b = buf_b.slice(g * SCALE_GROUP, SCALE_GROUP, dim=0).load(dot_b)
-        parts = parts + (
-            cdna4.mfma(
-                a.to(gl.bfloat16),
-                b.to(gl.bfloat16),
-                gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma),
-            ),
+    else:
+        acc = cdna4.mfma_scaled(
+            buf_a.load(dot_a), a_s, "e4m3", buf_b.load(dot_b), b_s, "e4m3", acc
         )
-    for g in gl.static_range(GROUPS_PER_TILE):
-        # Power-of-two scales multiply exactly while the product stays a
-        # normal FP32 number, so only the accumulation rounds.
-        scale = (
-            _scale_value(a_s, g, PACKED)[:, None]
-            * _scale_value(b_s, g, PACKED)[None, :]
-        )
-        acc += parts[g] * scale
     return acc
 
 
@@ -342,7 +311,6 @@ def gluon_mm_mxfp8_decode_gfx950(
     NUM_BUFFERS: gl.constexpr,
     SPLIT_K: gl.constexpr,
     NUM_XCDS: gl.constexpr,
-    PACKED_SCALES: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
 ):
@@ -382,16 +350,17 @@ def gluon_mm_mxfp8_decode_gfx950(
     pid_n = tile // num_pid_m
     k_begin = split * (TILES_PER_SPLIT * BLOCK_K)
 
-    # One 16x16x32 BF16 MFMA consumes exactly one 32-value scale group.
     GROUPS_PER_TILE: gl.constexpr = BLOCK_K // (128 if FP32_SCALES else SCALE_GROUP)
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
-        instr_shape=[16, 16, 128] if FP32_SCALES else [16, 16, 32],
+        instr_shape=[16, 16, 128],
         transposed=True,
         warps_per_cta=[WARPS_M, WARPS_N],
     )
-    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 32 if FP32_SCALES else 8)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 32 if FP32_SCALES else 8)
+    # With per-group scales, k_width 16 keeps each lane's K values inside the
+    # 32-value groups its scale bytes cover; 32 would straddle two groups.
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 32 if FP32_SCALES else 16)
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 32 if FP32_SCALES else 16)
     row_layout: gl.constexpr = gl.SliceLayout(1, mfma)
     col_layout: gl.constexpr = gl.SliceLayout(0, mfma)
 
@@ -432,16 +401,37 @@ def gluon_mm_mxfp8_decode_gfx950(
 
     as_rows = gl.minimum(pid_m * BLOCK_M + gl.arange(0, BLOCK_M, row_layout), M - 1)
     bs_rows = gl.minimum(pid_n * BLOCK_N + gl.arange(0, BLOCK_N, col_layout), N - 1)
+    # Scale-group columns; only the UE8M0 K-tail mask reads them.
+    as_cols = 0
+    bs_cols = 0
     if FP32_SCALES:
         as_offsets = as_rows * stride_asm + (k_begin // 128) * stride_ask
         bs_offsets = (bs_rows // 128) * stride_bsn + (k_begin // 128) * stride_bsk
-    elif PACKED_SCALES:
-        # Scale pointers are int32 views and strides count dwords.
-        as_offsets = as_rows * stride_asm + k_begin // (4 * SCALE_GROUP)
-        bs_offsets = bs_rows * stride_bsn + k_begin // (4 * SCALE_GROUP)
     else:
-        as_offsets = as_rows * stride_asm + k_begin // SCALE_GROUP
-        bs_offsets = bs_rows * stride_bsn + k_begin // SCALE_GROUP
+        scale_a: gl.constexpr = cdna4.get_mfma_scale_layout(
+            dot_a, [BLOCK_M, BLOCK_K // SCALE_GROUP]
+        )
+        scale_b: gl.constexpr = cdna4.get_mfma_scale_layout(
+            dot_b, [BLOCK_N, BLOCK_K // SCALE_GROUP]
+        )
+        sa_rows = gl.minimum(
+            pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, scale_a)), M - 1
+        )
+        sb_rows = gl.minimum(
+            pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, scale_b)), N - 1
+        )
+        as_cols = (
+            k_begin // SCALE_GROUP
+            + gl.arange(0, BLOCK_K // SCALE_GROUP, gl.SliceLayout(0, scale_a))[None, :]
+            + 0 * sa_rows[:, None]
+        )
+        bs_cols = (
+            k_begin // SCALE_GROUP
+            + gl.arange(0, BLOCK_K // SCALE_GROUP, gl.SliceLayout(0, scale_b))[None, :]
+            + 0 * sb_rows[:, None]
+        )
+        as_offsets = sa_rows[:, None] * stride_asm + as_cols
+        bs_offsets = sb_rows[:, None] * stride_bsn + bs_cols
 
     # Software pipeline over the K tiles: fill NUM_BUFFERS - 1 stages, run a
     # runtime loop that consumes one stage and issues the next, then drain.
@@ -464,12 +454,13 @@ def gluon_mm_mxfp8_decode_gfx950(
                 a_k_offs,
                 b_k_offs,
                 a_row_mask,
+                as_cols,
+                bs_cols,
                 t * BLOCK_K,
                 k_begin,
                 K,
                 K_TAIL,
                 GROUPS_PER_TILE,
-                PACKED_SCALES,
                 FP32_SCALES,
                 ALIGNED_VALUES,
                 stride_ask,
@@ -497,12 +488,13 @@ def gluon_mm_mxfp8_decode_gfx950(
             a_k_offs,
             b_k_offs,
             a_row_mask,
+            as_cols,
+            bs_cols,
             issue * BLOCK_K,
             k_begin,
             K,
             K_TAIL,
             GROUPS_PER_TILE,
-            PACKED_SCALES,
             FP32_SCALES,
             ALIGNED_VALUES,
             stride_ask,
@@ -520,7 +512,6 @@ def gluon_mm_mxfp8_decode_gfx950(
             BLOCK_M,
             BLOCK_N,
             GROUPS_PER_TILE,
-            PACKED_SCALES,
             FP32_SCALES,
         )
         scales = scales[1:] + (next_scales,)
@@ -540,7 +531,6 @@ def gluon_mm_mxfp8_decode_gfx950(
             BLOCK_M,
             BLOCK_N,
             GROUPS_PER_TILE,
-            PACKED_SCALES,
             FP32_SCALES,
         )
 
@@ -611,22 +601,11 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
         )
     else:
         partial = counters = C
-    # Four-group scale words need 4-byte aligned rows and whole words per tile.
-    # A K tail would read the next row's scale bytes into the padded groups.
     fp32_scales = A_scales.dtype == torch.float32
-    # K128 FP8 operands need more per-wave state than the native BF16 K32
-    # arithmetic; distribute a full 64-square tile over four waves.
-    if fp32_scales and block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
+    # K128 FP8 operands need more per-wave state than one or two waves hold;
+    # distribute a full 64-square tile over four waves.
+    if block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
         warps_m, warps_n = 2, 2
-    packed = (
-        not fp32_scales and K % block_k == 0 and block_k % (4 * MXFP8_SCALE_GROUP) == 0
-    ) and all(
-        scale.stride(0) % 4 == 0 and scale.data_ptr() % 4 == 0
-        for scale in (A_scales, B_scales)
-    )
-    if packed:
-        A_scales = A_scales.view(torch.int32)
-        B_scales = B_scales.view(torch.int32)
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](
         A,
         B,
@@ -653,7 +632,6 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
         NUM_BUFFERS=num_buffers,
         SPLIT_K=split_k,
         NUM_XCDS=num_xcds,
-        PACKED_SCALES=packed,
         FP32_SCALES=fp32_scales,
         ALIGNED_VALUES=all(
             value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
@@ -680,67 +658,70 @@ _Config = tuple[int, int, int, int, int, int, int, int]
 # Other shapes use _heuristic_config.
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     (8192, 1280): {
-        16: (16, 16, 256, 1, 1, 6, 1, 8),
-        32: (32, 32, 256, 2, 2, 2, 1, 8),
-        64: (32, 64, 256, 2, 4, 4, 1, 8),
-        128: (32, 32, 256, 2, 2, 3, 1, 8),
-        256: (64, 64, 128, 1, 4, 3, 2, 8),
+        16: (16, 32, 256, 1, 2, 6, 1, 8),
+        32: (32, 32, 256, 1, 2, 6, 1, 8),
+        64: (64, 32, 256, 2, 1, 4, 1, 8),
+        128: (64, 64, 256, 2, 2, 3, 1, 8),
+        256: (128, 64, 128, 2, 1, 4, 1, 8),
+        512: (128, 128, 128, 2, 2, 3, 1, 8),
     },
     (5120, 2048): {
-        16: (16, 32, 256, 1, 2, 2, 1, 8),
-        32: (32, 32, 256, 2, 2, 6, 1, 8),
-        64: (16, 64, 256, 1, 4, 2, 2, 8),
-        128: (32, 64, 256, 2, 2, 2, 2, 8),
-        256: (64, 64, 128, 2, 2, 3, 2, 8),
+        16: (16, 32, 256, 1, 2, 6, 1, 8),
+        32: (32, 32, 256, 2, 1, 4, 1, 8),
+        64: (16, 64, 256, 1, 2, 3, 1, 8),
+        128: (32, 64, 256, 1, 1, 3, 1, 8),
+        256: (32, 128, 128, 1, 2, 3, 1, 8),
+        512: (128, 64, 128, 2, 1, 3, 1, 8),
     },
     (1152, 5120): {
-        16: (16, 32, 256, 1, 2, 3, 5, 8),
-        32: (16, 64, 256, 1, 4, 2, 5, 8),
-        64: (16, 64, 256, 1, 4, 3, 4, 8),
-        128: (32, 32, 256, 2, 2, 2, 4, 8),
-        256: (64, 64, 128, 2, 4, 2, 4, 8),
-        512: (64, 64, 128, 2, 2, 3, 4, 8),
+        16: (16, 32, 256, 1, 2, 4, 5, 8),
+        32: (32, 32, 256, 1, 1, 4, 5, 8),
+        64: (32, 16, 128, 1, 1, 4, 5, 8),
+        128: (32, 64, 256, 1, 1, 3, 4, 8),
+        256: (32, 64, 256, 1, 1, 4, 2, 8),
+        512: (32, 64, 256, 1, 1, 3, 1, 8),
     },
     (5120, 576): {
-        16: (16, 32, 256, 1, 2, 2, 1, 8),
-        32: (32, 32, 128, 2, 2, 2, 1, 8),
-        64: (16, 16, 128, 1, 1, 6, 1, 8),
-        128: (32, 16, 128, 1, 1, 3, 1, 8),
-        256: (64, 16, 128, 2, 1, 2, 1, 8),
+        16: (16, 32, 128, 1, 2, 6, 1, 8),
+        32: (32, 32, 128, 2, 2, 6, 1, 8),
+        64: (16, 64, 128, 1, 2, 6, 1, 8),
+        128: (32, 64, 128, 1, 4, 6, 1, 8),
+        256: (64, 64, 128, 2, 1, 3, 1, 8),
+        512: (128, 64, 128, 4, 2, 4, 1, 8),
     },
     (1792, 5120): {
-        16: (16, 16, 256, 1, 1, 2, 5, 8),
-        32: (32, 32, 256, 2, 2, 2, 5, 8),
-        64: (16, 64, 256, 1, 4, 2, 5, 8),
-        128: (32, 64, 256, 2, 2, 2, 5, 8),
-        256: (64, 64, 128, 2, 2, 2, 5, 8),
-        512: (32, 64, 128, 1, 2, 3, 2, 8),
+        16: (16, 16, 256, 1, 1, 4, 4, 8),
+        32: (32, 16, 256, 1, 1, 4, 4, 8),
+        64: (32, 32, 256, 2, 1, 4, 2, 8),
+        128: (64, 32, 256, 2, 1, 6, 2, 8),
+        256: (128, 32, 128, 2, 1, 4, 2, 8),
+        512: (128, 64, 256, 2, 1, 2, 2, 8),
     },
     (4096, 1280): {
-        16: (16, 16, 128, 1, 1, 6, 1, 8),
-        32: (32, 32, 256, 2, 2, 4, 1, 8),
-        64: (16, 64, 256, 1, 4, 3, 1, 8),
-        128: (64, 32, 256, 4, 1, 4, 1, 8),
-        256: (32, 32, 256, 2, 2, 3, 1, 8),
-        512: (64, 64, 128, 1, 4, 3, 2, 8),
+        16: (16, 16, 256, 1, 1, 6, 1, 8),
+        32: (16, 32, 256, 1, 2, 4, 1, 8),
+        64: (32, 32, 256, 2, 1, 4, 1, 8),
+        128: (64, 32, 256, 2, 1, 4, 1, 8),
+        256: (64, 64, 256, 1, 2, 4, 1, 8),
+        512: (128, 64, 256, 4, 1, 3, 1, 8),
     },
     (1536, 5120): {
-        16: (16, 16, 256, 1, 1, 3, 4, 8),
-        32: (16, 64, 256, 1, 4, 2, 5, 8),
-        64: (32, 32, 256, 2, 2, 2, 5, 8),
-        128: (32, 32, 256, 2, 2, 2, 5, 8),
-        256: (64, 32, 128, 2, 2, 2, 5, 8),
-        512: (64, 64, 128, 2, 2, 2, 5, 8),
+        16: (16, 32, 256, 1, 1, 6, 4, 8),
+        32: (32, 32, 256, 1, 1, 4, 5, 8),
+        64: (32, 32, 256, 1, 2, 3, 5, 8),
+        128: (64, 32, 256, 2, 1, 3, 5, 8),
+        256: (32, 64, 128, 1, 1, 4, 2, 8),
+        512: (32, 64, 128, 1, 1, 3, 2, 8),
     },
     (25600, 6144): {
-        16: (16, 64, 256, 1, 4, 2, 1, 8),
-        32: (32, 64, 256, 1, 4, 2, 4, 8),
-        64: (64, 128, 128, 2, 2, 2, 2, 8),
+        16: (16, 64, 256, 1, 2, 2, 1, 8),
+        32: (32, 128, 256, 1, 1, 3, 1, 8),
+        64: (64, 128, 256, 1, 2, 3, 1, 8),
     },
     (5120, 15360): {
-        16: (16, 64, 128, 1, 2, 3, 8, 8),
-        32: (32, 32, 128, 1, 1, 3, 4, 8),
-        64: (64, 32, 128, 2, 2, 3, 5, 8),
+        16: (16, 32, 256, 1, 2, 2, 4, 8),
+        32: (32, 32, 256, 1, 1, 3, 4, 8),
+        64: (64, 128, 256, 1, 2, 3, 5, 8),
     },
 }
 
