@@ -37,11 +37,17 @@ regular all-reduce's fold) the stages compute:
 Stages:
 
 * aput, 160 tasks (32 columns each, every row): this rank's partial of its
-  columns as plain words to every rank's copy of ``apart``, one flag a task.
-* seam, 160 tasks (32 columns, every row): polls the four ranks' flags of
-  its columns, folds them, applies the post, stores ``res'`` (an output of
-  the launch), publishes ``y`` as words under one flag, and puts its
-  partial sums of ``y^2``, the 24 mixes and ``res'^2`` (``sp``).
+  columns to every rank's copy of ``apart``: up to ``PAIR_ROWS`` (8) rows as
+  tagged pairs (no flag round trip), past them as plain words under one
+  flag a task (half the bytes).
+* seam, 160 tasks (32 columns, every row): takes the ranks' partials of its
+  columns (up to 8 rows by polling the tagged pairs themselves, past them
+  by polling the ranks' flags and then loading the words), folds them,
+  applies the post, stores ``res'`` (an output of the launch), publishes
+  ``y`` as words under one flag (up to ``YP_ROWS`` rows also as tagged
+  pairs, the router's), and puts its partial sums of ``y^2``, the 24 mixes
+  and ``res'^2`` (``sp``). A launch from the attention output takes the
+  partials of ``wob`` (``head.py``) in place of aput's.
 * mix, a task a row: sums the 160 partials in task order and writes the
   FFN sublayer's pre / post / comb mixes (outputs of the launch, read by the
   next layer only).

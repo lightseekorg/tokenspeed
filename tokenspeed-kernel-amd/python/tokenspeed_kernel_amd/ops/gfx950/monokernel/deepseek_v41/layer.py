@@ -311,6 +311,19 @@ def gluon_deepseek_v41_ffn_gfx950(
             writes the seam outputs (the streams after the attention post
             and the FFN mixes) and the experts' output (the MoE output,
             all-reduced).
+        tail_ops: seam.TailOps's fields in order: the next layer's boundary
+            the launch ends with when the plan has it (``tail``); placeholders
+            (unread) otherwise.
+        head_ops: head.HeadOps's fields in order: the attention output and
+            the output projections when the plan starts from it (``proj``);
+            placeholders (unread) otherwise.
+        core_ops: core.CoreOps's tensor and stride fields in order (its
+            constants are CORE_DIMS) when the plan starts from the rotated
+            query (``core_widths``: the att and atc stages); a placeholder
+            otherwise.
+        engram_ops: engram.EngramOps's fields in order but the epsilon
+            (ENGRAM_EPS) when the plan ends with the next layer's Engram
+            write (``engram_tail``); a placeholder otherwise.
         trace_buf: None, or int64 [grid, trace.EVENTS, num_warps] stage
             timestamps.
         PLAN: The plan key (ffn_plan(...).key): the stages, their tasks
@@ -318,6 +331,14 @@ def gluon_deepseek_v41_ffn_gfx950(
         RANK: This rank in the group.
         RMS_EPS_C: The RMSNorm epsilon.
         HC_EPS_C: The mHC epsilon.
+        CORE_DIMS: With the attention core, (SWA window width, top-k global
+            width, softmax scale): the window's slots a row (128), the
+            global rows a row (512, or 0 for a layer that attends only its
+            window) and the scale of the query-key products; unread
+            otherwise.
+        ENGRAM_EPS: With the Engram write, the epsilon of its gate's RMS
+            norms of the stream and the key (added to their mean squares);
+            unread otherwise.
     """
     D: gl.constexpr = schedule.dims(PLAN)
     H: gl.constexpr = D.hidden

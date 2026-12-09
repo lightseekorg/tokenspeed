@@ -194,6 +194,16 @@ def run_dsv41_csa2_index_topk(
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
+    ``index_q`` is the BF16 index query ``[tokens, heads, 128]`` with
+    ``weights`` its head weights ``[tokens, heads]`` (the projection's,
+    gathered across ``process_group`` and packed here), or a
+    PreparedIndexQuery: queries packed ahead as the scorer reads them (E2M1
+    values ``[tokens, 32, 64]`` and UE8M0 exponent words ``[tokens, 32]``,
+    as the decode monokernel's front writes them). A PreparedIndexQuery
+    skips the gather and the pack, and its ``weights`` must be the FP32
+    head weights ``[tokens, 32]`` already scaled and folded as the pack
+    would produce them for those queries.
+
     ``launch_logits`` scores a tile of packed queries into FP32 logits and
     writes every column the selections read (-inf where nothing is scored);
     ``select_rows`` has the ``select_rows_torch`` contract and

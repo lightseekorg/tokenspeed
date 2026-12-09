@@ -1309,6 +1309,43 @@ def select_program(
     (columns ``s chunk_width ..``) of row ``q`` and writes its row ``q row_chunks
     + s`` of ``row_out`` and ``row_lens`` with chunk-local columns. With
     ``HAS_IDS``, a picked column ``c`` is written as ``ids[q, c]``.
+
+    Args:
+        pid: The program: query row ``pid // row_chunks`` (and its chunk
+            ``pid % row_chunks`` with ``SPLIT``); it writes row ``pid`` of
+            ``row_out`` and ``row_lens``.
+        logits: FP32 ``[Q, width]`` scores, -inf for unscored columns.
+        candidates: With ``HAS_CANDIDATES``, int32 or int64 ``[Q, blocks]``
+            candidate block ids (column ``c`` is logical row ``8
+            candidates[q, c // 8] + c % 8``); else unused.
+        row_limits: With ``HAS_LIMITS``, a row's live width (columns at or
+            past it are -inf); else unused.
+        row_out: Written: int32 ``[programs, out_stride]``; row ``pid`` gets
+            the picks' ids (logical rows with candidates or ``ids``, else
+            columns) in ascending order, then -1 up to ``topk``.
+        row_lens: Written: int32 ``[programs]``, the picks of row ``pid``
+            (``min(take, finite count)``).
+        logits_stride, cand_stride, out_stride, row_limits_stride,
+            ids_stride: Row strides of the operands, in elements.
+        width: Columns of a logits row.
+        topk: Columns of ``row_out`` the program fills (its picks, then -1).
+        take: Picks at most, ``min(topk, width)`` for a whole row.
+        ids: With ``HAS_IDS``, int32 ``[Q, width]`` the id each column
+            writes; else unused.
+        chunk_width: With ``SPLIT``, the columns of a chunk.
+        row_chunks: With ``SPLIT``, the programs (chunks) a query row, else 1.
+        TOPK: A power-of-two capacity, at least ``topk`` and 512.
+        HAS_CANDIDATES, HAS_LIMITS, HAS_IDS, SPLIT: The operands above that
+            are live.
+        RADIX_BITS: Bits of a radix digit.
+        NUM_WARPS: Warps of the program.
+        REGION: LDS entries a warp holds, a power of two above ``SEGMENT``.
+        SEGMENT: Columns a warp scans a step.
+        VEC: The row capacity is a multiple of four columns (vector loads).
+        CACHE: The cache modifier of the loads of ``logits`` and ``ids``
+            ("" or ".cv": past the caches, for scores written in the same
+            launch).
+        floor: Logits below it count as -inf.
     """
     BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
     BINS: gl.constexpr = 1 << RADIX_BITS

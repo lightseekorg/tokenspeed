@@ -21,11 +21,16 @@
 """The router and the expert selection of a DeepSeek V4.1 layer, bit for bit
 TokenSpeed's ``gluon_router_sqrt_softplus_topk_gfx950`` at decode.
 
-* router, ``24 x 10`` tasks: experts ``16 b ..`` over K slice ``s`` of 512
-  (task ``s * 24 + b``) for every row: one BF16 MFMA chain from zero in K
-  order (``gluon_router_sqrt_softplus_topk_gemv_gfx950``'s partial) of the
-  seam's ``y`` times the norm weight, without the row's norm scale (the
-  router does not wait on the norm), published as FP32 (``lg``).
+* router, the seam's ``y`` times the norm weight against the gate for
+  every row, without the row's norm scale (the router does not wait on the
+  norm), published as FP32 partials (``lg``):
+
+  * past 16 rows, ``24 x 10`` tasks: experts ``16 b ..`` over K slice ``s``
+    of 512 (task ``s * 24 + b``), one BF16 MFMA chain from zero in K order
+    (``gluon_router_sqrt_softplus_topk_gemv_gfx950``'s partial);
+  * up to 16 rows, ``12 x 5`` tasks: experts ``32 b ..`` over K slice ``s``
+    of 1024 (task ``s * 12 + b``), the slice split over the waves (each a
+    16-row MFMA chain of its K part), the waves' chains added at the end.
 * topk, a task a row: the logits are the slices' partials added in slice
   order, times the row's norm scale; ``score = sqrt(softplus(logit))`` (the
   regular kernel's softplus);

@@ -1002,6 +1002,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             proj: Whether the launch starts from the attention output.
             core_widths: The attention core's (window, top-k) widths, for a
                 launch that starts from the rotated query; else None.
+            engram_tail: Whether the launch writes the next layer's Engram
+                before its boundary (needs ``tail``, a layer packed with
+                ``engram`` and at most 32 rows); False for every other launch.
         """
         H = weights.dims.hidden
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
@@ -1133,8 +1136,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             device: The device to compile for.
             select: None, or the selection kind the front runs.
             select_shapes: With select, the index table's pages, the
-                candidate blocks a Reindex row, the candidate capacity and
-                the global cache's ratio.
+                candidate blocks a Reindex row, the candidate capacity, the
+                global cache's ratio and the group: the rows of a request
+                (1 for decode, k + 1 for a verify of k; the selection's
+                IndexSelection.group). The plan chains the rows by the group
+                when it divides rows, else row by row (chain 1).
             entered: Whether the front starts from the residual streams.
             mixes: Whether the front computes the layer's attention mixes
                 from the previous launch's join partials first.

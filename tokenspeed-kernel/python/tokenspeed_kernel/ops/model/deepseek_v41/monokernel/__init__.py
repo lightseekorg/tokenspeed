@@ -228,7 +228,12 @@ def prepare_deepseek_v41_ffn(
     Returns:
         The packed layer: the selected decode and compile-only kernels, the
         packed weights, the int64 mailbox pairs (``scratch_pairs``) its
-        widest launch needs and ``max_rows``, the most rows a launch serves.
+        widest launch needs and ``max_rows``, the most rows a launch serves;
+        for a layer packed with ``front``, ``front`` and ``front_compile``,
+        the selected attention front launch and its compile-only kernel
+        (:func:`deepseek_v41_front_decode`, :func:`deepseek_v41_front_compile`),
+        else None, and ``front_pairs``, the int64 mailbox pairs the widest
+        front launch needs (0 without ``front``).
 
     Raises:
         NoKernelFoundError: No registered kernel serves this platform or

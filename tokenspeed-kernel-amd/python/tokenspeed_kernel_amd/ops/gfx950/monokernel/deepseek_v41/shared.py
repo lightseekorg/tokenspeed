@@ -34,16 +34,22 @@ bit.
   SwiGLU limit, rounded to BF16, and quantized to group-32 E4M3 as
   ``silu_and_mul_quantize_fp8_group32`` does. Stores the codes and
   exponents as words under one flag a task (``hsw``).
-* shd, ``H / 32`` tasks: the down projection of 32 output columns for every
-  row, the K groups in order, rounded to BF16. Publishes it as BF16 pairs
-  (``sd``).
+* shd, ``H / 64`` tasks: the down projection of 64 output columns for every
+  row, the K groups in order, rounded to BF16. Stores this rank's partial
+  as BF16 words to every rank's ``spart`` and raises the task's flag there
+  (``sflag``, a flag a rank's task); the experts' red adds it to the routed
+  partial (``experts.py``).
 """
 
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims, moe_input
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    dims,
+    moe_input,
+    seam,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 cdna4 = gl.amd.cdna4
@@ -70,8 +76,9 @@ def regions(hidden: int, inter: int) -> tuple[tuple[str, int], ...]:
         ("hsw", -(-hsw_words(inter) // 2)),  # words
         ("hflag_s", inter // int(ACT_COLUMNS)),  # row 0: a flag a sha task
         # [source rank][H / 2 words]: the ranks' shared expert outputs (words)
-        ("spart", 4 * hidden // 4),
-        ("sflag", 4 * (hidden // int(DOWN_COLUMNS))),  # row 0: [rank][shd task]
+        ("spart", int(seam.MAX_WORLD) * hidden // 4),
+        # row 0: [rank][shd task]
+        ("sflag", int(seam.MAX_WORLD) * (hidden // int(DOWN_COLUMNS))),
     )
 
 

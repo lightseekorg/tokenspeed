@@ -38,7 +38,7 @@ CDNA4-swizzled scales in place, through the regular kernels' tile loaders.
   the route weight rounded to BF16, added in route order
   (``decode_stage2``'s slot-parallel finalize), rounded to BF16: this
   rank's routed partial of the MoE output, to every rank's ``mpart`` with
-  one flag a task.
+  one flag a 64 columns (a 128-column task raises two).
 * red, ``H / 64`` tasks: each rank's routed partial plus its shared expert
   output (``shared.py``'s ``spart``, ``torch.add``'s rounding), folded in
   rank order (FP32, rounded once) for every row: the launch's output.
