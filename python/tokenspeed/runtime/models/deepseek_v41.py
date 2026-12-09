@@ -1316,6 +1316,10 @@ class DeepseekV41Compressor(nn.Module):
             dtype=torch.bfloat16
         )
 
+    def norm_ratio1(self, projected: torch.Tensor) -> torch.Tensor:
+        """Normalize ratio-1 compressor projections once rows are local."""
+        return _attention_norm(projected, self.norm)
+
     def forward(
         self,
         x,
@@ -1387,7 +1391,7 @@ class DeepseekV41Compressor(nn.Module):
                 pair_plan,
             )
             return content, positions, requests
-        return _attention_norm(projected, self.norm), positions, requests
+        return self.norm_ratio1(projected), positions, requests
 
 
 class DeepseekV41Indexer(nn.Module):
@@ -1436,14 +1440,39 @@ class DeepseekV41Indexer(nn.Module):
         qr_scale: torch.Tensor | None,
         positions: torch.Tensor,
         rotary: DeepseekV41RotaryEmbedding,
+        *,
+        precomputed_weights: torch.Tensor | None,
     ) -> tuple[torch.Tensor | IndexQueryInput, torch.Tensor]:
-        """qr is BF16, or E4M3 codes with their group-32 qr_scale."""
+        """Project indexer queries and head weights.
+
+        Args:
+            x: Token hidden states used by ``weights_proj`` when
+                ``precomputed_weights`` is ``None`` and to determine output
+                dtype when ``qr_scale`` is provided.
+            qr: Query representation tensor, either BF16 or E4M3 codes
+                paired with their group-32 ``qr_scale``.
+            qr_scale: Optional group-32 block scales for E4M3 ``qr``, or
+                ``None`` when ``qr`` is BF16.
+            positions: Per-token rotary position indices.
+            rotary: Rotary embedding applied to projected indexer queries.
+            precomputed_weights: Optional tensor of precomputed indexer head
+                weights; ``None`` computes the weights with ``weights_proj``.
+
+        Returns:
+            Tuple of ``(query, weights)`` produced by
+            ``query_from_projections``, where ``query`` is the projected
+            indexer query tensor or a deferred ``IndexQueryInput`` and
+            ``weights`` holds the indexer head weights.
+        """
         q, _ = self.wq_b(
             qr,
             block_scale=qr_scale,
             output_dtype=x.dtype if qr_scale is not None else None,
         )
-        weights, _ = self.weights_proj(x, block_scale=None, output_dtype=None)
+        if precomputed_weights is None:
+            weights, _ = self.weights_proj(x, block_scale=None, output_dtype=None)
+        else:
+            weights = precomputed_weights
         return self.query_from_projections(q, weights, positions, rotary)
 
     def query_from_projections(self, q, weights, positions, rotary):
@@ -1652,6 +1681,7 @@ class DeepseekV41Attention(nn.Module):
         self.register_buffer("fused_q_projection_scales", None, persistent=False)
         self.register_buffer("fused_wo_a_weight", None, persistent=False)
         self.register_buffer("fused_wo_a_scales", None, persistent=False)
+        self.register_buffer("fused_wkv_weights_proj", None, persistent=False)
         self.wo_b = RowParallelLinear(
             input_size=config.o_groups * config.o_lora_rank,
             output_size=config.hidden_size,
@@ -1853,6 +1883,71 @@ class DeepseekV41Attention(nn.Module):
         )
 
     @torch.no_grad()
+    def prepare_wkv_weights_proj(self) -> None:
+        """Prepare or refresh fused BF16 weights for ratio-1 KV + indexer.
+
+        Ratio-1 compressor.wkv and indexer.weights_proj read the same BF16
+        hidden_states without quantization scales; fusing them removes one
+        hidden_states read and one tiny BF16 GEMM launch. Derived weights stay
+        persistent=False and refresh in place across sharded-state loads.
+        """
+        if (
+            self.compressor is None
+            or self.compressor.ratio != 1
+            or self.indexer is None
+            or not isinstance(self.compressor.wkv.quant_method, UnquantizedLinearMethod)
+            or not isinstance(
+                self.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+            )
+            or self.compressor.wkv.bias is not None
+            or self.indexer.weights_proj.bias is not None
+        ):
+            return
+        wkv_w = self.compressor.wkv.weight
+        wp_w = self.indexer.weights_proj.weight
+        if (
+            wkv_w.device != wp_w.device
+            or wkv_w.dtype != wp_w.dtype
+            or wkv_w.shape[1] != wp_w.shape[1]
+        ):
+            raise ValueError(
+                "V4.1 ratio-1 compressor.wkv and indexer.weights_proj weights "
+                "must share device, dtype, and input dimension"
+            )
+        total_rows = wkv_w.shape[0] + wp_w.shape[0]
+        # FlashInfer CuTe RMSNorm requires 8-element row-stride alignment.
+        padded_rows = ((total_rows + 7) // 8) * 8
+        fused = wkv_w.new_zeros((padded_rows, wkv_w.shape[1]))
+        fused[: wkv_w.shape[0]].copy_(wkv_w.detach())
+        fused[wkv_w.shape[0] : total_rows].copy_(wp_w.detach())
+        if self.fused_wkv_weights_proj is None:
+            self.fused_wkv_weights_proj = fused
+        elif (
+            self.fused_wkv_weights_proj.shape != fused.shape
+            or self.fused_wkv_weights_proj.dtype != fused.dtype
+            or self.fused_wkv_weights_proj.device != fused.device
+        ):
+            raise ValueError("V4.1 fused wkv/weights_proj weight changed layout")
+        else:
+            self.fused_wkv_weights_proj.copy_(fused)
+
+    def _project_ratio1_wkv_and_weights(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project ratio-1 KV latent and indexer weights in one GEMM."""
+        if hidden_states.shape[0] == 0:
+            return (
+                hidden_states.new_empty((0, self.compressor.norm.weight.numel())),
+                hidden_states.new_empty((0, self.indexer.n_local_heads)),
+            )
+        wkv_dim = self.compressor.norm.weight.numel()
+        heads = self.indexer.n_local_heads
+        fused = F.linear(hidden_states, self.fused_wkv_weights_proj)
+        projected = fused[:, :wkv_dim]
+        weights = fused[:, wkv_dim : wkv_dim + heads]
+        return self.compressor.norm_ratio1(projected), weights
+
+    @torch.no_grad()
     def prepare_fused_decode(self) -> None:
         """Prepare, or refresh in place, the fused attention weight copies.
 
@@ -1860,8 +1955,11 @@ class DeepseekV41Attention(nn.Module):
         weights remain available for distributed attention and the indexer.
 
         Refresh existing buffers in place after weight updates: captured graphs
-        retain them. Q's latent norm and the indexer's projections stay canonical.
+        retain them. On ratio-1 layers this also refreshes the fused copy of
+        compressor.wkv and indexer.weights_proj; Q's latent norm and the
+        indexer's other projections stay canonical.
         """
+        self.prepare_wkv_weights_proj()
         if (
             self.wo_a_fp8 is not True
             or not isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
@@ -1946,22 +2044,39 @@ class DeepseekV41Attention(nn.Module):
         mode,
         *,
         key_rows: QueryShardGather | None,
+        precomputed_latent: torch.Tensor | None,
         stage=None,
         projected=None,
     ):
         if self.compressor is None:
             return
-        latent, row_positions, row_requests = self.compressor(
-            hidden_states,
-            self.layer_id,
-            positions,
-            requests,
-            backend,
-            mode,
-            key_rows=key_rows,
-            pair_plan=stage.pairs if stage is not None else None,
-            projected=projected,
-        )
+        if precomputed_latent is not None:
+            if key_rows is not None:
+                raise ValueError(
+                    "V4.1 precomputed latent does not support query shards"
+                )
+            if projected is not None:
+                raise ValueError(
+                    "V4.1 _write_global_kv cannot take both precomputed_latent "
+                    "and projected"
+                )
+            latent, row_positions, row_requests = (
+                precomputed_latent,
+                positions,
+                requests,
+            )
+        else:
+            latent, row_positions, row_requests = self.compressor(
+                hidden_states,
+                self.layer_id,
+                positions,
+                requests,
+                backend,
+                mode,
+                key_rows=key_rows,
+                pair_plan=stage.pairs if stage is not None else None,
+                projected=projected,
+            )
         index_k = self.indexer.key(latent, row_positions, self.rotary_emb)
         main_rope_cache = None
         if (
@@ -2154,16 +2269,21 @@ class DeepseekV41Attention(nn.Module):
 
     def _prefill_queries(self, qkv, indexer: DeepseekV41Indexer | None):
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        need_normalized = indexer is not None and not isinstance(
+            indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+        )
         qr, codes, scales = rmsnorm_quantize_fp8_group32(
             qr,
             self.q_norm.weight,
             self.q_norm.variance_epsilon,
             scale_layout=self._q_scale_layout(None, True),
+            return_normalized=need_normalized,
             override=None,
             solution="triton",
             plan=self._q_norm_quant_plan,
         )
-        q = self._project_fused_q(codes, scales, qr.dtype).unflatten(
+        out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
+        q = self._project_fused_q(codes, scales, out_dtype).unflatten(
             -1, (self.n_local_heads, self.head_dim)
         )
         index_q = None
@@ -2172,7 +2292,7 @@ class DeepseekV41Attention(nn.Module):
             index_q, _ = indexer.wq_b(
                 codes if quantized else qr,
                 block_scale=scales if quantized else None,
-                output_dtype=qr.dtype if quantized else None,
+                output_dtype=out_dtype if quantized else None,
             )
         return q, index_q, swa
 
@@ -2268,6 +2388,7 @@ class DeepseekV41Attention(nn.Module):
             ctx.attn_backend,
             ctx.forward_mode,
             key_rows=None,
+            precomputed_latent=None,
             stage=stage,
         )
 
@@ -2362,6 +2483,7 @@ class DeepseekV41Attention(nn.Module):
                     backend,
                     mode,
                     key_rows=source_gather,
+                    precomputed_latent=None,
                 )
             if handoff_codes is not None:
                 scrub_padding_tail(0, handoff_codes, handoff_scales)
@@ -2369,6 +2491,39 @@ class DeepseekV41Attention(nn.Module):
             return hidden_states[:0]
         qkv = self._project_qkv(hidden_states, hidden_codes, hidden_scales)
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        index_q, index_weights, index_group, prepared = None, None, None, None
+        needs_scores = False
+        partition = None
+        if rows.keep_rows is None and self.indexer is not None:
+            needs_scores = backend.indexer_needs_scores(
+                self.layer_id,
+                positions,
+                requests,
+                mode,
+            )
+            if (
+                needs_scores
+                and rows.query_shard is None
+                and hidden_states.is_cuda
+                and mode.is_extend()
+                and not mode.is_mixed()
+            ):
+                partition = backend.plan_indexer_queries(
+                    self.layer_id, positions, requests, mode, index_group
+                )
+        scale_layout = self._q_scale_layout(rows.keep_rows, fused_decode)
+        need_normalized = (
+            (rows.keep_rows is not None)
+            or (partition is not None and scale_layout != "canonical")
+            or (self.joint_q_weight is not None and needs_scores and partition is None)
+            or (
+                self.indexer is not None
+                and needs_scores
+                and not isinstance(
+                    self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+                )
+            )
+        )
         if (
             qr.shape[0] > 0
             and qr.is_cuda
@@ -2386,7 +2541,8 @@ class DeepseekV41Attention(nn.Module):
                 qr,
                 self.q_norm.weight,
                 self.q_norm.variance_epsilon,
-                scale_layout=self._q_scale_layout(rows.keep_rows, fused_decode),
+                scale_layout=scale_layout,
+                return_normalized=need_normalized,
                 override=None,
                 solution="triton",
                 plan=self._q_norm_quant_plan,
@@ -2407,8 +2563,18 @@ class DeepseekV41Attention(nn.Module):
             # Lazy shared constants are produced before the fork event, so both
             # branches observe them even on the first eager decode after loading.
             self.rotary_emb._prepare_cache(hidden_states.device)
+        prefill_overlap = (
+            mode.is_extend()
+            and not mode.is_mixed()
+            and not is_breakable_capture_active()
+            and self.mapping.attn.kvp_size == 1
+            and rows.source_shard is None
+            and rows.query_shard is None
+            and rows.keep_rows is None
+            and partition is None
+        )
         overlap = (
-            mode.is_decode()
+            (mode.is_decode() or prefill_overlap)
             and self.is_index_source
             and hidden_states.is_cuda
             and hidden_states.numel() > 0
@@ -2418,31 +2584,41 @@ class DeepseekV41Attention(nn.Module):
         consumer = torch.cuda.current_stream() if overlap else None
         if overlap:
             for tensor in (hidden_states, qr, positions, requests):
-                tensor.record_stream(self.stream_fork.aux_stream)
+                if tensor is not None:
+                    tensor.record_stream(self.stream_fork.aux_stream)
             if index_q_scale is not None:
                 for tensor in (index_q_input, index_q_scale):
                     tensor.record_stream(self.stream_fork.aux_stream)
-        index_q, index_weights, index_group, prepared = None, None, None, None
         joint_main_q = None
         with self.stream_fork.scope(enable=overlap, overlap=True) as fork:
             # Submit the longer compressor/index branch first. Serial eager and
             # captured decode execute these identical operations and dependency joins.
             with fork.branch():
                 compressor_projection = joint_index_weights = None
-                needs_scores = None
                 if (
                     self.joint_compressor_weight is not None
+                    and needs_scores
                     and rows.keep_rows is None
                     and rows.query_shard is None
                     and source_gather is None
                 ):
-                    needs_scores = backend.indexer_needs_scores(
-                        self.layer_id, positions, requests, mode
-                    )
-                if needs_scores:
                     compressor_projection, joint_index_weights = (
                         self._project_joint_compressor(hidden_states)
                     )
+                fuse_wkv = (
+                    self.fused_wkv_weights_proj is not None
+                    and compressor_projection is None
+                    and needs_scores
+                    and partition is None
+                    and rows.keep_rows is None
+                    and rows.source_shard is None
+                    and hidden_states.shape[0] > 0
+                )
+                precomputed_latent, precomputed_weights = (
+                    self._project_ratio1_wkv_and_weights(hidden_states)
+                    if fuse_wkv
+                    else (None, None)
+                )
                 self._write_global_kv(
                     hidden_states,
                     source_positions,
@@ -2450,6 +2626,7 @@ class DeepseekV41Attention(nn.Module):
                     backend,
                     mode,
                     key_rows=source_gather,
+                    precomputed_latent=precomputed_latent,
                     projected=compressor_projection,
                 )
                 if rows.keep_rows is not None:
@@ -2485,22 +2662,25 @@ class DeepseekV41Attention(nn.Module):
                         else (rows.query.positions, rows.query.request_indices)
                     )
                 if self.indexer is not None:
-                    partition = None
-                    if needs_scores is None:
+                    if rows.keep_rows is not None:
                         needs_scores = backend.indexer_needs_scores(
-                            self.layer_id, positions, requests, mode
+                            self.layer_id,
+                            positions,
+                            requests,
+                            mode,
                         )
-                    if needs_scores:
                         partition = (
                             backend.plan_indexer_queries(
                                 self.layer_id, positions, requests, mode, index_group
                             )
-                            if rows.query_shard is None
+                            if needs_scores
+                            and rows.query_shard is None
                             and hidden_states.is_cuda
                             and mode.is_extend()
                             and not mode.is_mixed()
                             else None
                         )
+                    if needs_scores:
                         index_x, index_input, index_scale, index_positions = (
                             hidden_states,
                             index_q_input,
@@ -2556,6 +2736,7 @@ class DeepseekV41Attention(nn.Module):
                                 index_scale,
                                 index_positions,
                                 self.rotary_emb,
+                                precomputed_weights=precomputed_weights,
                             )
                         else:
                             index_q = index_x.new_empty(
@@ -2576,19 +2757,22 @@ class DeepseekV41Attention(nn.Module):
                             projected_partition=partition,
                         )
                         index_q = index_weights = None
+            out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
             if joint_main_q is not None:
                 q = joint_main_q
             elif q_input.shape[0]:
                 if fused_decode:
-                    q = self._project_fused_q(q_input, q_scale, qr.dtype)
+                    q = self._project_fused_q(q_input, q_scale, out_dtype)
                 else:
                     q, _ = self.wq_b(
                         q_input,
                         block_scale=q_scale,
-                        output_dtype=qr.dtype if q_scale is not None else None,
+                        output_dtype=out_dtype if q_scale is not None else None,
                     )
             else:
-                q = qr.new_empty((0, self.n_local_heads * self.head_dim))
+                q = q_input.new_empty(
+                    (0, self.n_local_heads * self.head_dim), dtype=out_dtype
+                )
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
             swa_rope_cache = None
             swa_norm_weight = None
@@ -2674,15 +2858,33 @@ class DeepseekV41Attention(nn.Module):
         if overlap:
             # Aux-owned scratch can outlive this layer through source/reuse
             # records. Main consumers and allocator reuse both follow the join.
-            for tensor in prepared:
-                if tensor is not None:
-                    tensor.record_stream(consumer)
-            record = backend.sparse_topk.decode
-            for tensor in (record.logical_rows, record.lengths):
-                tensor.record_stream(consumer)
-            if record.candidates is not None:
-                for tensor in (record.candidates.block_ids, record.candidates.lengths):
-                    tensor.record_stream(consumer)
+            if prepared is not None:
+                for tensor in prepared:
+                    if tensor is not None:
+                        tensor.record_stream(consumer)
+            if index_q is not None:
+                if isinstance(index_q, IndexQueryInput):
+                    for tensor in (
+                        index_q.values,
+                        index_q.positions,
+                        index_q.cos_sin_cache,
+                    ):
+                        tensor.record_stream(consumer)
+                else:
+                    index_q.record_stream(consumer)
+            if index_weights is not None:
+                index_weights.record_stream(consumer)
+            if mode.is_decode():
+                record = backend.sparse_topk.decode
+                if record is not None:
+                    for tensor in (record.logical_rows, record.lengths):
+                        tensor.record_stream(consumer)
+                    if record.candidates is not None:
+                        for tensor in (
+                            record.candidates.block_ids,
+                            record.candidates.lengths,
+                        ):
+                            tensor.record_stream(consumer)
         # CDNA4/5 rotate the attention output back inside the attention kernel.
         out_rope_cache = (
             self.rotary_emb.inverse_cos_sin_cache

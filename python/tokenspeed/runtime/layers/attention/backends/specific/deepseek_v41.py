@@ -415,6 +415,8 @@ class V41PrefillBatch:
     swa_indices: torch.Tensor
     # [queries] first workspace row of each query's owner history.
     history_base: torch.Tensor
+    # (slots, dst_start, dst_stop) per active request with prefix slots.
+    prefix_spans: tuple[tuple[torch.Tensor, int, int], ...]
 
 
 @dataclass
@@ -2870,6 +2872,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         prefix_source, prefix_target = [], []
         current_source, current_target = [], []
         history_start, swa_start = 0, history_rows
+        prefix_spans = []
         for request_plan, prefix_offset, current, history in entries:
             histories.append((request_plan, history_start, history))
             prefix_count = request_plan.prefix_slots.numel()
@@ -2878,6 +2881,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             queries = self._row_count(request_plan.rows)
             if queries:
                 # Requests without local queries only join history gathers.
+                if prefix_count:
+                    prefix_spans.append(
+                        (
+                            request_plan.prefix_slots,
+                            swa_start,
+                            swa_start + prefix_count,
+                        )
+                    )
                 prefix_source.append(slice(prefix_offset, prefix_offset + prefix_count))
                 prefix_target.append(slice(swa_start, swa_start + prefix_count))
                 current_source.append(current)
@@ -2929,6 +2940,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._joined_prefill_rows(current_target),
             swa_indices,
             history_base,
+            tuple(prefix_spans),
         )
 
     @staticmethod
@@ -3493,11 +3505,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 raise ValueError("SWA snapshot disagrees with the live prefill prefix")
             prefixes, current = swa_prefix_snapshot, swa_kv
         else:
-            prefixes = (
-                dsv41.cache_gather(cache, plan.prefix_slots, self.swa_format, None)
-                if plan.prefix_slots.numel()
-                else None
-            )
+            # Read old prefixes directly into workspace before swa_rope_scatter
+            # when one batch holds the step and few requests carry prefixes.
+            if plan.prefix_slots.numel() == 0:
+                prefixes = None
+            elif only is not None and len(only.prefix_spans) <= 4:
+                for prefix_slots, dst_start, dst_stop in only.prefix_spans:
+                    dsv41.cache_gather(
+                        cache,
+                        prefix_slots,
+                        self.swa_format,
+                        self._prefill_kv[dst_start:dst_stop],
+                    )
+                prefixes = None
+            else:
+                prefixes = dsv41.cache_gather(
+                    cache, plan.prefix_slots, self.swa_format, None
+                )
             if swa_rope_cache is None:
                 current = dsv41.cache_unpack(
                     dsv41.cache_pack(swa_kv, self.swa_format, None),
@@ -3575,7 +3599,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # Mark the workspace as holding this batch only once its histories
             # are complete.
             self._prefill_kv_batch = None
-            _copy_rows(workspace, batch.prefix_target, prefixes, batch.prefix_source)
+            if prefixes is not None:
+                _copy_rows(
+                    workspace, batch.prefix_target, prefixes, batch.prefix_source
+                )
             if direct is None:
                 _copy_rows(
                     workspace, batch.current_target, current, batch.current_source
