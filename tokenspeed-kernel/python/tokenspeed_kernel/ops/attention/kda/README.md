@@ -61,9 +61,13 @@ identity scans sit at rows past the value tensor's extent, which TMA reads as
 zeros, and write their outputs past it in a twice-as-tall output buffer. Their
 initial states are built on a side stream beside the prep kernel. One finish
 launch chains `S_{j+1} = S_j Phi_j + Psi_j` in TF32 and adds `O_i S_j^T` (BF16
-`S_j`, as the chain rounds S for its outputs) to `O_z`; each fixup tile waits
-only for its own segment's state. Summation order differs from the serial
-chain, so outputs and states are close to it but not bitwise.
+`S_j`, as the chain rounds S for its outputs) to `O_z`. Its CTAs take work by
+arrival ticket, so combine items are claimed before the fixup tiles that wait
+on them whatever order CTAs start in; a fixup waits only for its own segment's
+state, and a wait past two seconds traps. The ticket and ready counts live in
+per-call scratch that the chain-input kernel zeroes, so replays need no host
+reset. Summation order differs from the serial chain, so outputs and states
+are close to it but not bitwise.
 
 ## Verify and publication
 

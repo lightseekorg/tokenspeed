@@ -66,6 +66,8 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
 _DIM = tl.constexpr(128)
 # State rows per combine program.
 _COMBINE_ROWS = 16
+# A fixup's wait for its segment's state; far longer than any launch.
+_WAIT_NS = tl.constexpr(2_000_000_000)
 
 
 @lru_cache(maxsize=None)
@@ -314,9 +316,9 @@ def _segment_chain_inputs(
         row = tl.load(rows + entries, live, 0)
         shift = tl.where(entries <= identity_slots, total_tokens, 0).to(tl.int64)
         tl.store(boundaries + entries, row + shift, live)
-        # The finish kernel's per-(segment, head) ready counts.
+        # The finish kernel's per-(segment, head) ready counts and its ticket.
         counts = tl.arange(0, COUNTERS)
-        tl.store(counters + counts, 0, counts < SLOTS * HEADS)
+        tl.store(counters + counts, 0, counts < SLOTS * HEADS + 1)
 
 
 @triton.jit
@@ -363,6 +365,33 @@ def _combine_rows(
 
 
 @triton.jit
+def _global_ns(anchor):
+    # %globaltimer in ns; ``anchor`` only gives the asm a scalar operand.
+    return tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;",
+        "=l,l",
+        [anchor.to(tl.int64)],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _trap_after(deadline, anchor):
+    # A wait past its deadline stops the kernel with an error instead of hanging.
+    if _global_ns(anchor) > deadline:
+        tl.inline_asm_elementwise(
+            "trap;",
+            "=r,l",
+            [anchor.to(tl.int64)],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
+@triton.jit
 def _fixup_tile(
     out,
     segment_states,
@@ -405,10 +434,12 @@ def _fixup_tile(
         )
         zero_out = out + (token.to(tl.int64) + offsets)[:, None] * row_stride + columns
         partial = tl.load(zero_out, live, 0.0).to(tl.float32)
-        # Spin until every row block of this segment's S_j^T is stored.
+        # Wait until every row block of this segment's S_j^T is stored.
         flag = ready + segment * HEADS + head
+        deadline = _global_ns(head) + _WAIT_NS
         done = tl.atomic_add(flag, 0, sem="acquire")
         while done < BLOCKS:
+            _trap_after(deadline, done)
             done = tl.atomic_add(flag, 0, sem="acquire")
         tl.debug_barrier()
         state_t = tl.load(
@@ -436,12 +467,12 @@ def _segment_finish(
     SLOTS: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    # Low program ids combine; fixups, dispatched after them, wait on their states.
+    # Arrival tickets, not program ids: combines are claimed before fixups wait on them.
     tl.extra.cuda.gdc_wait()
-    program = tl.program_id(0)
     blocks: tl.constexpr = _DIM // ROWS
-    combines = num_sequences * HEADS * blocks
     ready = counters
+    program = tl.atomic_add(counters + SLOTS * HEADS, 1, sem="relaxed")
+    combines = num_sequences * HEADS * blocks
     if program < combines:
         rows = (program % blocks) * ROWS + tl.arange(0, ROWS)
         _combine_rows(
@@ -525,7 +556,7 @@ def cutedsl_kda_segment_prefill(
         slots, heads, 128, 128, dtype=torch.float32, device=device
     )
     boundaries = torch.empty(slots + 1, dtype=torch.int64, device=device)
-    counters = torch.empty(slots * heads, dtype=torch.int32, device=device)
+    counters = torch.empty(slots * heads + 1, dtype=torch.int32, device=device)
     # The chain's inputs need only the plan and states: build them beside prep.
     current = torch.cuda.current_stream(device)
     side = _side_stream(device.index)
@@ -543,7 +574,7 @@ def cutedsl_kda_segment_prefill(
             HEADS=heads,
             SLOTS=slots,
             BLOCK=_segment_block(slots),
-            COUNTERS=triton.next_power_of_2(slots * heads),
+            COUNTERS=triton.next_power_of_2(slots * heads + 1),
             num_warps=8,
         )
     num_ctas, chunks_per_cta = kda._k1_grid(chunks, heads)

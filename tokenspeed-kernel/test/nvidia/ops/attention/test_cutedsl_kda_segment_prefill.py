@@ -231,3 +231,60 @@ def test_unsplittable_batch_runs_the_serial_chain(native_cuda, lengths):
     )
     torch.testing.assert_close(actual.out, serial.out, rtol=0, atol=0)
     torch.testing.assert_close(actual.final_state, serial.final_state, rtol=0, atol=0)
+
+
+def test_segment_finish_is_order_free_under_contention(native_cuda):
+    """Graph replays beside a busy stream stay exact and never stall.
+
+    Fixup CTAs wait for their segment's combine; work goes by arrival ticket,
+    so a waiting CTA's combine is always claimed by a running one. A stalled
+    wait traps (bounded by %globaltimer) instead of hanging the test.
+    """
+    capacity = 8192
+    partitions = [[8192], [6001], [2049], [4096]]
+    inputs, state, bounds, cpu = _inputs(partitions[0], capacity)
+    plan = build_kda_prefill_plan(bounds, heads=HEADS, layers=1)
+
+    def run():
+        return _scan(
+            inputs,
+            state,
+            bounds,
+            cpu,
+            capacity=KdaPrefillCapacity(capacity, 1),
+            plan=plan,
+            override=None,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+    expected = []
+    for lengths in partitions:
+        cpu.copy_(torch.tensor([0, *lengths], dtype=torch.int64).cumsum(0))
+        bounds.copy_(cpu)
+        refresh_kda_prefill_plan(bounds, plan)
+        graph.replay()
+        live = sum(lengths)
+        expected.append((captured.out[:, :live].clone(), captured.final_state.clone()))
+    busy = torch.cuda.Stream()
+    left = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
+    for replay in range(200):
+        lengths = partitions[replay % len(partitions)]
+        if replay % 3 == 0:
+            with torch.cuda.stream(busy):
+                for _ in range(4):
+                    left = left @ left.T * 1e-3
+        cpu.copy_(torch.tensor([0, *lengths], dtype=torch.int64).cumsum(0))
+        bounds.copy_(cpu)
+        refresh_kda_prefill_plan(bounds, plan)
+        graph.replay()
+        out, final = expected[replay % len(partitions)]
+        assert torch.equal(captured.out[:, : sum(lengths)], out)
+        assert torch.equal(captured.final_state, final)
+    torch.cuda.synchronize()
