@@ -323,7 +323,7 @@ def _segment_chain_inputs(
 
 @triton.jit
 def _combine_rows(
-    slot_states,
+    slot_final,
     segment_states,
     final_state,
     table,
@@ -341,7 +341,7 @@ def _combine_rows(
     square = lanes[:, None] * _DIM + lanes[None, :]
     head_offset = head * _DIM * _DIM
     own_slot = tl.load(table + SEQUENCE_SLOT * stride + sequence).to(tl.int64)
-    state = tl.load(slot_states + own_slot * HEADS * _DIM * _DIM + head_offset + tile)
+    state = tl.load(slot_final + own_slot * HEADS * _DIM * _DIM + head_offset + tile)
     first = tl.load(table + SEQUENCE_SEGMENTS * stride + sequence)
     last = tl.load(table + SEQUENCE_SEGMENTS * stride + sequence + 1)
     for segment in range(first, last):
@@ -353,9 +353,9 @@ def _combine_rows(
         tl.debug_barrier()
         tl.atomic_add(ready + segment * HEADS + head, 1, sem="release")
         zero_slot = tl.load(table + SEGMENT_ZERO_SLOT * stride + segment).to(tl.int64)
-        transition = tl.load(slot_states + segment_base + square)
+        transition = tl.load(slot_final + segment_base + square)
         offset = tl.load(
-            slot_states + zero_slot * HEADS * _DIM * _DIM + head_offset + tile
+            slot_final + zero_slot * HEADS * _DIM * _DIM + head_offset + tile
         )
         state = tl.dot(state, transition, input_precision="tf32") + offset
     tl.store(
@@ -455,7 +455,7 @@ def _fixup_tile(
 
 @triton.jit(do_not_specialize=["num_sequences", "total_tokens"])
 def _segment_finish(
-    slot_states,
+    slot_final,
     segment_states,
     final_state,
     out,
@@ -476,7 +476,7 @@ def _segment_finish(
     if program < combines:
         rows = (program % blocks) * ROWS + tl.arange(0, ROWS)
         _combine_rows(
-            slot_states,
+            slot_final,
             segment_states,
             final_state,
             table,
@@ -534,7 +534,11 @@ def cutedsl_kda_segment_prefill(
     heads, total_tokens = q.shape[2], q.shape[1]
     sequences = cu_seqlens.numel() - 1
     slots = plan.segment_slots
-    if slots == 0 or plan.heads != heads:
+    if (
+        slots == 0
+        or plan.heads != heads
+        or plan.cu_chunks.numel() != cu_seqlens.numel()
+    ):
         raise ValueError("KDA prefill plan has no segment schedule for this batch")
     if initial_state.shape[2:] != (128, 128) or not initial_state.is_contiguous():
         raise ValueError("KDA segment scan requires contiguous 128x128 states")
