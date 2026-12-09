@@ -1407,7 +1407,14 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
         assert "MIOPEN_FIND_MODE" not in job_env
         assert "MIOPEN_FIND_ENFORCE" not in job_env
         if workflow_stage != "model-test":
-            assert all(variable not in job_env for variable in cache_variables)
+            job_local = {"TRITON_CACHE_DIR"} if task_type == "ut" else set()
+            for variable in job_local:
+                assert Path(job_env[variable]).is_relative_to(Path(job_env["WORK_DIR"]))
+            assert all(
+                variable not in job_env
+                for variable in cache_variables
+                if variable not in job_local
+            )
             assert "EVALSCOPE_UV_CACHE_DIR" not in job_env
             continue
         assert job_env["EVALSCOPE_UV_CACHE_DIR"] == str(
