@@ -356,6 +356,28 @@ Prepare and warm the callable before graph capture. Fusion and prefetch variants
 have distinct content-keyed kernel caches, and route metadata is refreshed on
 replay. Performance depends on routing; benchmark the intended workload.
 
+### Fused NVFP4 quantization and routing
+
+On SM107, `TOKENSPEED_FUSED_NVFP4_ROUTING=1` lets the FlashInfer TRT-LLM
+NVFP4 backend combine three operations in one CUDA launch. It selects the
+top 10 experts from BF16 logits and normalizes their weights with softmax,
+quantizes the 2,560-wide BF16 activation to NVFP4, and builds the expert
+tile maps for the first GEMM. The expert GEMMs use the tile and tactic
+selected for the original logits path. The caller can still combine the
+routed output with the shared expert in its usual finalize step.
+
+The frontend supports 512 local experts and a 640-wide intermediate. It runs
+from 128 token rows up to the 512 rows its single routing cluster can
+represent. Larger batches use the native FlashInfer path. FlashInfer also
+handles quantization and routing when 4over6 is enabled or FP4 quantization
+fast math is disabled, so FC1 receives activations packed with the requested recipe.
+
+The setting defaults to off. Enable it before starting the process. It takes
+effect with deferred finalize and PDL after FlashInfer has tuned the logits
+path and the shape has warmed up. CuTe DSL reuses the compiled frontend for
+row counts with the same launch geometry. The host caches workspace shapes
+and dtypes. Eager calls and CUDA graphs own their device buffers.
+
 ### NVFP4 routing-map padding
 
 The pinned FlashInfer version (0.7.6) initializes unused rows inside active

@@ -186,6 +186,7 @@ def test_pipeline_requires_the_selected_unit_branch(tmp_path):
         "GB200_UNIT_TEST": "true:success",
         "MODEL_TEST": "false:skipped",
         "KERNEL_BENCHMARK": ":skipped",
+        "SLURM": ":skipped",
     }
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
