@@ -1112,6 +1112,8 @@ another execution path or change the draining order.
 The layerwise PD producer counter uses the CPU-backed transfer region and
 updates in place. Graph capture pauses publication through eager warmups,
 recording and smoke replay; serving forwards advance transfer readiness.
+The DFlash model's cached residual and lazily allocated context-projection BLAS
+workspaces use the same CPU-backed runtime regions, including eager forwards.
 For optional lifecycle diagnostics, `TOKENSPEED_MEMORY_SAVER_TRACE=1` emits
 `TOKENSPEED_MEMORY_SAVER` JSON before/after pause and resume. Each record reports
 allocator segment, allocated and active bytes by primary/persistent-buffer

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -73,6 +74,7 @@ from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
 from tokenspeed.runtime.utils.spec_block_geometry import read_checkpoint_block_size
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
@@ -234,7 +236,18 @@ class DFlashAttention(nn.Module):
             if self.kv_proj_plan is not None:
                 kv = kernel_mm(hidden_states, weight, bias=bias, plan=self.kv_proj_plan)
             else:
-                kv = F.linear(hidden_states, weight, bias)
+                # Direct projections can lazily create per-thread/stream BLAS workspaces.
+                saver = TorchMemorySaverAdapter.create(
+                    enable=global_server_args_dict["enable_memory_saver"],
+                    device=hidden_states.device.type,
+                )
+                # Captured results stay in the graph pool; warmup owns BLAS state.
+                with (
+                    nullcontext()
+                    if is_current_stream_capturing(hidden_states.device)
+                    else saver.named_region("workspace")
+                ):
+                    kv = F.linear(hidden_states, weight, bias)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
             return k, v
         qkv, _ = qkv_proj(hidden_states)
@@ -654,7 +667,12 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         ):
             if is_current_stream_capturing(template.device):
                 return torch.zeros_like(template)
-            self._residual_buffer = torch.zeros_like(template)
+            saver = TorchMemorySaverAdapter.create(
+                enable=global_server_args_dict["enable_memory_saver"],
+                device=template.device.type,
+            )
+            with saver.named_region("runtime_states"):
+                self._residual_buffer = torch.zeros_like(template)
             return self._residual_buffer
         residual = buffer[:rows]
         residual.zero_()
