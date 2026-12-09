@@ -294,7 +294,7 @@ def plan(
                 model_multi_node if stage == "model-test" else "exclude",
             )
         if selected_elsewhere and enabled and not draft and not matrix["include"]:
-            raise ValueError(f"{runner_group} {stage} was selected but has no task")
+            raise ValueError(f"Selected stage has no task: {runner_group=}, {stage=}")
         if slurm_prefix:
             slurm["include"] += [
                 entry
