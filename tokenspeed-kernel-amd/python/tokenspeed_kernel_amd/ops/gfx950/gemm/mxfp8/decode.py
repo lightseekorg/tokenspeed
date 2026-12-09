@@ -667,37 +667,39 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
 # Tile configuration: (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
 # NUM_BUFFERS, SPLIT_K, NUM_XCDS). A call uses the config of the smallest M
 # bucket covering its M, so M stays a runtime argument within a bucket.
-DECODE_M_BUCKETS = (16, 32, 64, 128, 256)
+DECODE_M_BUCKETS = (16, 32, 64, 128, 256, 512)
 MAX_M = DECODE_M_BUCKETS[-1]
 _Config = tuple[int, int, int, int, int, int, int, int]
 
 # Sweeps on gfx950 at the DeepSeek V4.1 TP4 decode shapes (graph-replayed,
 # rotating buffers), keyed by (N, K) and then by M bucket (measured at
-# M = 6, 24, 48, 96, 192). The 2**26-element weights (25600x6144, 5120x15360)
-# keep no 128/256 buckets: mm() routes them to the large-tile kernel from 64
-# rows on.
+# M = 6, 24, 48, 96, 192, 384). The 2**26-element weights (25600x6144,
+# 5120x15360) keep no 128/256 buckets: mm() routes them to the large-tile
+# kernel from 64 rows on. Only shapes with a 512 bucket, where this kernel beat
+# the large-tile one at 384 rows, take it above 256 rows.
 # Other shapes use _heuristic_config.
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     (8192, 1280): {
         16: (16, 16, 256, 1, 1, 6, 1, 8),
         32: (32, 32, 256, 2, 2, 2, 1, 8),
         64: (32, 64, 256, 2, 4, 4, 1, 8),
-        128: (16, 64, 256, 1, 4, 3, 1, 8),
-        256: (64, 64, 128, 1, 4, 2, 2, 8),
+        128: (32, 32, 256, 2, 2, 3, 1, 8),
+        256: (64, 64, 128, 1, 4, 3, 2, 8),
     },
     (5120, 2048): {
         16: (16, 32, 256, 1, 2, 2, 1, 8),
         32: (32, 32, 256, 2, 2, 6, 1, 8),
-        64: (16, 128, 128, 1, 4, 3, 2, 8),
-        128: (16, 64, 256, 1, 4, 3, 1, 8),
-        256: (64, 32, 256, 2, 2, 3, 1, 8),
+        64: (16, 64, 256, 1, 4, 2, 2, 8),
+        128: (32, 64, 256, 2, 2, 2, 2, 8),
+        256: (64, 64, 128, 2, 2, 3, 2, 8),
     },
     (1152, 5120): {
         16: (16, 32, 256, 1, 2, 3, 5, 8),
         32: (16, 64, 256, 1, 4, 2, 5, 8),
-        64: (16, 16, 128, 1, 1, 3, 5, 8),
-        128: (32, 16, 256, 2, 1, 3, 4, 8),
+        64: (16, 64, 256, 1, 4, 3, 4, 8),
+        128: (32, 32, 256, 2, 2, 2, 4, 8),
         256: (64, 64, 128, 2, 4, 2, 4, 8),
+        512: (64, 64, 128, 2, 2, 3, 4, 8),
     },
     (5120, 576): {
         16: (16, 32, 256, 1, 2, 2, 1, 8),
@@ -709,23 +711,26 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     (1792, 5120): {
         16: (16, 16, 256, 1, 1, 2, 5, 8),
         32: (32, 32, 256, 2, 2, 2, 5, 8),
-        64: (16, 128, 256, 1, 4, 3, 4, 8),
-        128: (32, 32, 256, 2, 2, 3, 5, 8),
-        256: (64, 32, 256, 4, 2, 2, 4, 8),
+        64: (16, 64, 256, 1, 4, 2, 5, 8),
+        128: (32, 64, 256, 2, 2, 2, 5, 8),
+        256: (64, 64, 128, 2, 2, 2, 5, 8),
+        512: (32, 64, 128, 1, 2, 3, 2, 8),
     },
     (4096, 1280): {
         16: (16, 16, 128, 1, 1, 6, 1, 8),
         32: (32, 32, 256, 2, 2, 4, 1, 8),
-        64: (16, 16, 128, 1, 1, 4, 1, 8),
+        64: (16, 64, 256, 1, 4, 3, 1, 8),
         128: (64, 32, 256, 4, 1, 4, 1, 8),
-        256: (64, 64, 128, 2, 4, 2, 1, 8),
+        256: (32, 32, 256, 2, 2, 3, 1, 8),
+        512: (64, 64, 128, 1, 4, 3, 2, 8),
     },
     (1536, 5120): {
         16: (16, 16, 256, 1, 1, 3, 4, 8),
         32: (16, 64, 256, 1, 4, 2, 5, 8),
-        64: (64, 32, 256, 2, 2, 6, 4, 8),
-        128: (64, 32, 128, 4, 1, 2, 5, 8),
-        256: (32, 32, 128, 1, 1, 2, 5, 8),
+        64: (32, 32, 256, 2, 2, 2, 5, 8),
+        128: (32, 32, 256, 2, 2, 2, 5, 8),
+        256: (64, 32, 128, 2, 2, 2, 5, 8),
+        512: (64, 64, 128, 2, 2, 2, 5, 8),
     },
     (25600, 6144): {
         16: (16, 64, 256, 1, 4, 2, 1, 8),
@@ -814,6 +819,7 @@ def supports_gluon_mm_mxfp8_decode_gfx950(m: int, n: int, k: int) -> bool:
     """Whether the decode MXFP8 GEMM covers an ``[m, k] x [n, k]`` problem."""
     return (
         1 <= m <= MAX_M
+        and (m <= 256 or MAX_M in _DECODE_CONFIGS.get((n, k), {}))
         and n >= 16
         and k >= 128
         and k % MXFP8_SCALE_GROUP == 0
@@ -848,7 +854,7 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     """Compute a decode-sized MXFP8 ``A @ B.T`` on gfx950.
 
     Args:
-        A: E4M3 activation ``[M, K]`` with ``1 <= M <= 256`` and unit inner
+        A: E4M3 activation ``[M, K]`` with M within the decode support and unit inner
             stride. Native UE8M0 additionally requires 16-byte-aligned rows.
         B: E4M3 weight ``[N, K]`` with the same value-stride contract;
             ``K`` must be a multiple of 32.
