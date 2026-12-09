@@ -671,6 +671,9 @@ class MoELayer(torch.nn.Module):
                 num_local_experts=partition.count,
             )
 
+        # Declared for every layer; the bias-capable weight formats replace them.
+        self.register_parameter("w13_weight_bias", None)
+        self.register_parameter("w2_weight_bias", None)
         create_layer_weights(
             self._storage_spec,
             self,

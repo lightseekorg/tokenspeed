@@ -2123,7 +2123,12 @@ if platform.is_nvidia:
         w2_weight_scale = w.w2_weight_scale.data
         w13_weight = w.w13_weight.data
         w2_weight = w.w2_weight.data
-        has_bias = hasattr(w, "w13_weight_bias") and hasattr(w, "w2_weight_bias")
+        # MoELayer declares both biases (None when bias-free); kernel-test
+        # stand-ins may omit them, as the manifest below also allows.
+        has_bias = (
+            getattr(w, "w13_weight_bias", None) is not None
+            and getattr(w, "w2_weight_bias", None) is not None
+        )
         w13_bias = w.w13_weight_bias.data.to(torch.float32) if has_bias else None
         w2_bias = w.w2_weight_bias.data.to(torch.float32) if has_bias else None
 

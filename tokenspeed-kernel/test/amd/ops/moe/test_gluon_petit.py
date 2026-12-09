@@ -227,7 +227,6 @@ def _dsv41_layer(profile: _Profile, ep_size: int = 8) -> SimpleNamespace:
 
 
 def _kimi_k3_layer(ep_size: int = 8) -> SimpleNamespace:
-    # Like a bias-free MoELayer, which never defines the bias attributes.
     return SimpleNamespace(
         num_experts=896,
         top_k=16,
@@ -242,6 +241,8 @@ def _kimi_k3_layer(ep_size: int = 8) -> SimpleNamespace:
         swiglu_beta=None,
         swiglu_arg=None,
         w13_input_layout="concatenated",
+        w13_weight_bias=None,
+        w2_weight_bias=None,
     )
 
 
