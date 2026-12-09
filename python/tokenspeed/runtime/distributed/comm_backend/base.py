@@ -572,6 +572,8 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor: ...
 
     @abstractmethod
