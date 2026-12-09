@@ -88,6 +88,7 @@ def _inputs(
     second_gate=None,
     zero_token=None,
     separate_rows=False,
+    state_dtype=torch.float32,
     empty=False,
 ):
     """Serving-shaped verify inputs: conv-chunk q/k/v, packed beta, scattered pages.
@@ -152,7 +153,7 @@ def _inputs(
         raw_beta=packed_beta[:, 8 : 8 + heads].to(beta_dtype).view(1, tokens, heads),
         A_log=torch.randn(heads, device=device).mul_(0.1),
         dt_bias=torch.randn(heads, key_dim, device=device).mul_(0.1),
-        checkpoint_state=state.mul_(state_scale),
+        checkpoint_state=state.mul_(state_scale).to(state_dtype),
         query_start_loc=query_start_loc.to(device, index_dtype),
         state_indices=state_indices.to(device, index_dtype),
         spec_query_len=width,
@@ -439,6 +440,24 @@ FACTORED_BOUNDARY_CASES = [
     _case("w12_softplus", batch=16, width=12, lower_bound=None),
     _case("w5_bound5", batch=16, width=5, lower_bound=-5.0),
 ]
+# A BF16 checkpoint state is its own compiled kernel, and on a 128-row tile it
+# stages the base through TMEM, so it rides the widths that pick each tile.
+STATE_DTYPE_CASES = [
+    _case(
+        f"bf16_state_w{width}_b{batch}_{gate}",
+        batch=batch,
+        width=width,
+        lower_bound=bound,
+        state_dtype=torch.bfloat16,
+    )
+    for width, batch, gate, bound in (
+        (2, 32, *_GATES[0]),
+        (5, 32, *_GATES[1]),
+        (8, 32, *_GATES[0]),
+        (8, 16, *_GATES[1]),
+        (16, 32, *_GATES[0]),
+    )
+]
 LAYOUT_CASES = [
     _case(
         f"serving_records_b{batch}_start{start}",
@@ -527,21 +546,41 @@ VALUE_CASES = [
 
 @pytest.mark.parametrize(
     "case",
-    SHAPE_CASES + DIM_CASES + FACTORED_BOUNDARY_CASES + LAYOUT_CASES + VALUE_CASES,
+    SHAPE_CASES
+    + DIM_CASES
+    + FACTORED_BOUNDARY_CASES
+    + STATE_DTYPE_CASES
+    + LAYOUT_CASES
+    + VALUE_CASES,
 )
 def test_cute_dsl_recoverssm_verify_matches_reference(case: dict) -> None:
     _compare(_inputs(seed=case["batch"] * 7 + case["width"], **case))
 
 
-def test_cute_dsl_recoverssm_verify_does_not_recompile_across_batches() -> None:
-    # At twelve heads, batches 4 to 16 share the 64-row tile: warm once, then vary
-    # the batch, contents, boundaries, pages and record starts without a trace.
-    _compare(_inputs(batch=8, width=8, lower_bound=-5.0, seed=31))
+# At twelve heads, batches 4 to 16 share the 64-row tile and batches past 16
+# share the whole-head 128-row tile, which a BF16 state stages through TMEM.
+@pytest.mark.parametrize(
+    ("warm", "batches", "state_dtype"),
+    [(8, (4, 13, 16), torch.float32), (17, (20, 32, 40), torch.bfloat16)],
+)
+def test_cute_dsl_recoverssm_verify_does_not_recompile_across_batches(
+    warm: int, batches: tuple[int, ...], state_dtype: torch.dtype
+) -> None:
+    # Warm one compile, then vary the batch, contents, boundaries, pages and
+    # record starts within the tile without leaving a trace.
+    _compare(
+        _inputs(batch=warm, width=8, lower_bound=-5.0, seed=31, state_dtype=state_dtype)
+    )
     with assert_no_cute_compile():
-        for batch, seed in ((4, 32), (13, 33), (16, 34)):
+        for batch in batches:
             _compare(
                 _inputs(
-                    batch=batch, width=8, lower_bound=-5.0, seed=seed, start=seed * 997
+                    batch=batch,
+                    width=8,
+                    lower_bound=-5.0,
+                    seed=31 + batch,
+                    start=batch * 997,
+                    state_dtype=state_dtype,
                 )
             )
 
@@ -556,13 +595,21 @@ def test_all_empty_windows_write_nothing() -> None:
         assert bool((result["kg_cache"] == KEY_GATE_FILL).all())
 
 
+# Sixteen requests take the 64-row tile; thirty-two take the whole-head 128-row
+# tile, where a BF16 state stages the base through TMEM and compiles its own
+# kernel, so capture must not fall back or recompile on either.
+@pytest.mark.parametrize(
+    ("batch", "state_dtype"), [(16, torch.float32), (32, torch.bfloat16)]
+)
 def test_cute_dsl_recoverssm_verify_replays_in_cuda_graph(
-    monkeypatch: pytest.MonkeyPatch,
+    batch: int, state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
     )
-    inputs = _inputs(batch=16, width=8, lower_bound=-5.0, seed=3)
+    inputs = _inputs(
+        batch=batch, width=8, lower_bound=-5.0, seed=3 + batch, state_dtype=state_dtype
+    )
     snapshot = inputs["checkpoint_state"].clone()
     triton = _run(vllm_triton_kda_recoverssm_verify, inputs)
     # Compile eagerly, then capture into fresh sentinel destinations.
@@ -791,85 +838,6 @@ def test_a_page_past_the_pool_verifies_as_padding(verify) -> None:
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_cute_dsl_recoverssm_verify_whole_head_state_dtypes(
-    state_dtype: torch.dtype,
-) -> None:
-    """Whole-head (VT=128) RecoverSsmVerify matches Triton & FP64 for BF16/FP32 states."""
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
-        _value_tile_rows,
-    )
-
-    batch, width = 20, 5
-    assert _value_tile_rows(batch, HEADS, width, 128) == 128
-    inputs = _inputs(
-        batch=batch,
-        width=width,
-        lower_bound=-5.0,
-        seed=800 + width + int(state_dtype == torch.float32),
-    )
-    inputs["checkpoint_state"] = inputs["checkpoint_state"].to(state_dtype)
-    _compare(inputs)
-
-
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_cute_dsl_recoverssm_verify_whole_head_cuda_graph_and_no_recompile(
-    state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """VT=128 RecoverSsmVerify replays in CUDA Graph and reuses one compile across batches."""
-    from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
-        _value_tile_rows,
-    )
-
-    monkeypatch.setattr(
-        cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
-    )
-    batch, width = 20, 5
-    assert _value_tile_rows(batch, HEADS, width, 128) == 128
-    inputs = _inputs(
-        batch=batch,
-        width=width,
-        lower_bound=-5.0,
-        seed=850 + int(state_dtype == torch.float32),
-    )
-    inputs["checkpoint_state"] = inputs["checkpoint_state"].to(state_dtype)
-    snapshot = inputs["checkpoint_state"].clone()
-    triton = _run(vllm_triton_kda_recoverssm_verify, inputs)
-
-    _run(cute_dsl_kda_recoverssm_verify, inputs)
-    with assert_no_cute_compile():
-        cute = _destinations(inputs)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            _run(cute_dsl_kda_recoverssm_verify, inputs, dest=cute)
-        graph.replay()
-        _check(inputs, cute, triton, snapshot)
-
-        inputs["v"].mul_(-1.25)
-        inputs["raw_g"].add_(0.2)
-        triton = _run(vllm_triton_kda_recoverssm_verify, inputs)
-        for name, fill in (
-            ("out", OUT_FILL),
-            ("correction_cache", CORRECTION_FILL),
-            ("kg_cache", KEY_GATE_FILL),
-            ("decay_cache", KEY_GATE_FILL),
-        ):
-            cute[name].fill_(fill)
-        graph.replay()
-        _check(inputs, cute, triton, snapshot)
-
-        for other_batch in (17, 24):
-            assert _value_tile_rows(other_batch, HEADS, width, 128) == 128
-            other = _inputs(
-                batch=other_batch,
-                width=width,
-                lower_bound=-5.0,
-                seed=860 + other_batch,
-            )
-            other["checkpoint_state"] = other["checkpoint_state"].to(state_dtype)
-            _run(cute_dsl_kda_recoverssm_verify, other)
-
-
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_cute_dsl_recoverssm_verify_whole_head_accepted_history_and_past_pool(
     state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -890,8 +858,8 @@ def test_cute_dsl_recoverssm_verify_whole_head_accepted_history_and_past_pool(
         width=width,
         lower_bound=-5.0,
         seed=880 + int(state_dtype == torch.float32),
+        state_dtype=state_dtype,
     )
-    inputs["checkpoint_state"] = inputs["checkpoint_state"].to(state_dtype)
     inputs["capacity"] = capacity
     pages = inputs["checkpoint_state"].shape[0]
     inputs["state_indices"][2] = pages  # out-of-range page >= pool
@@ -925,52 +893,8 @@ def test_cute_dsl_recoverssm_verify_whole_head_accepted_history_and_past_pool(
     got_dest = seeded_dest()
     length_snapshot = got_dest["length"].clone()
 
-    vllm_triton_kda_recoverssm_verify(
-        inputs["q"],
-        inputs["k"],
-        inputs["v"],
-        inputs["raw_g"],
-        inputs["raw_beta"],
-        inputs["A_log"],
-        inputs["dt_bias"],
-        checkpoint_state=inputs["checkpoint_state"],
-        retained_history=KdaRetainedHistory(
-            ref_dest["correction_cache"],
-            ref_dest["kg_cache"],
-            ref_dest["decay_cache"],
-            ref_dest["length"],
-            inputs["state_indices"],
-            inputs["record_slots"],
-        ),
-        query_start_loc=inputs["query_start_loc"],
-        state_indices=inputs["state_indices"],
-        spec_query_len=inputs["spec_query_len"],
-        lower_bound=inputs["lower_bound"],
-        out=ref_dest["out"],
-    )
-    cute_dsl_kda_recoverssm_verify(
-        inputs["q"],
-        inputs["k"],
-        inputs["v"],
-        inputs["raw_g"],
-        inputs["raw_beta"],
-        inputs["A_log"],
-        inputs["dt_bias"],
-        checkpoint_state=inputs["checkpoint_state"],
-        retained_history=KdaRetainedHistory(
-            got_dest["correction_cache"],
-            got_dest["kg_cache"],
-            got_dest["decay_cache"],
-            got_dest["length"],
-            inputs["state_indices"],
-            inputs["record_slots"],
-        ),
-        query_start_loc=inputs["query_start_loc"],
-        state_indices=inputs["state_indices"],
-        spec_query_len=inputs["spec_query_len"],
-        lower_bound=inputs["lower_bound"],
-        out=got_dest["out"],
-    )
+    _run(vllm_triton_kda_recoverssm_verify, inputs, dest=ref_dest)
+    _run(cute_dsl_kda_recoverssm_verify, inputs, dest=got_dest)
     torch.cuda.synchronize()
 
     ref_out = ref_dest["out"].float()

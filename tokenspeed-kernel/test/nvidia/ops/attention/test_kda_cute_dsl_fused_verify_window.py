@@ -301,13 +301,57 @@ def _assert_matches(x, expected, actual, capacity):
     assert ((out - out_ref).abs() <= 1e-3 * scale + out_ref.abs() * 2.0**-7).all()
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 5, 9, 16, 17, 40])
-@pytest.mark.parametrize("window", [2, 3, 8, 16])
-@pytest.mark.parametrize("lower_bound", [-5.0, None])
-def test_fused_window_matches_split_producers(batch, window, lower_bound):
+# Batch reaches the kernel through the value tile its pair count selects (32
+# rows up to 36 pairs, 64 up to 192, 128 beyond), through the padding and
+# zero-history pages that _inputs adds past two requests, and through the
+# sixteen-request bound on fusing a partial head. Window sets the padded
+# column count, which only 3 leaves short of a multiple of four, and above 8
+# forces the 32-row tile whatever the batch. The gate kind, the state dtype
+# and the retained history specialize the kernel independently of the shape,
+# so each rides on the shapes that select a tile rather than crossing them
+# all: a BF16 state on a 128-row tile stages the base through TMEM.
+_SPLIT_PRODUCER_CASES = [
+    (1, 2, -5.0, torch.float32, 0),
+    (1, 16, None, torch.float32, 0),
+    (2, 3, -5.0, torch.float32, 0),
+    (2, 8, None, torch.float32, 0),
+    (3, 2, -5.0, torch.float32, 0),
+    (3, 3, -5.0, torch.bfloat16, 0),
+    (3, 16, -5.0, torch.float32, 0),
+    (5, 2, -5.0, torch.float32, 0),
+    (5, 8, None, torch.float32, 0),
+    (9, 3, -5.0, torch.bfloat16, 5),
+    (9, 16, -5.0, torch.float32, 0),
+    (16, 3, None, torch.float32, 0),
+    (16, 8, -5.0, torch.float32, 10),
+    (16, 16, None, torch.bfloat16, 0),
+    (17, 2, -5.0, torch.bfloat16, 0),
+    (17, 3, None, torch.bfloat16, 10),
+    (17, 8, -5.0, torch.float32, 0),
+    (17, 16, -5.0, torch.bfloat16, 0),
+    (40, 3, -5.0, torch.float32, 0),
+    (40, 8, -5.0, torch.bfloat16, 10),
+    (40, 16, None, torch.float32, 0),
+]
+
+
+@pytest.mark.parametrize(
+    ("batch", "window", "lower_bound", "state_dtype", "history_length"),
+    _SPLIT_PRODUCER_CASES,
+)
+def test_fused_window_matches_split_producers(
+    batch, window, lower_bound, state_dtype, history_length
+):
     x = _inputs(batch, window, seed=batch * 31 + window, lower_bound=lower_bound)
+    x["state_pool"] = x["state_pool"].to(state_dtype)
+    capacity = window + history_length
     state, history = x["state_pool"].clone(), x["conv_states"].clone()
-    _assert_matches(x, _split(x, window), _fused(x, window), window)
+    _assert_matches(
+        x,
+        _split(x, capacity, history_length=history_length),
+        _fused(x, capacity, history_length=history_length),
+        capacity,
+    )
     assert torch.equal(x["state_pool"], state)
     assert torch.equal(x["conv_states"], history)
 
@@ -477,15 +521,28 @@ def _output_norm(x, weight_dtype):
     return KdaOutputNorm(x["out_gate"], weight, 1e-5)
 
 
-@pytest.mark.parametrize("batch", [1, 3, 8, 16, 24])
+# Batch 24 takes whole-head tiles, so a BF16 state applies the norm on the
+# TMEM path and an FP32 one on the shared-memory path.
+@pytest.mark.parametrize(
+    ("batch", "state_dtype"),
+    [
+        (1, torch.float32),
+        (3, torch.float32),
+        (8, torch.bfloat16),
+        (16, torch.float32),
+        (24, torch.bfloat16),
+        (24, torch.float32),
+    ],
+)
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
-def test_fused_output_norm_matches_the_norm_kernel(batch, weight_dtype):
+def test_fused_output_norm_matches_the_norm_kernel(batch, state_dtype, weight_dtype):
     """The epilogue stores the norm kernel's result on the BF16 output.
 
     Only the order of the sum of squares differs, so an element may move by one
     BF16 step; the records do not change at all.
     """
     x = _inputs(batch, 8, seed=80 + batch)
+    x["state_pool"] = x["state_pool"].to(state_dtype)
     norm = _output_norm(x, weight_dtype)
     plain, plain_records = _fused(x, 8)
     normed, normed_records = _fused(x, 8, norm)
@@ -953,37 +1010,6 @@ def _set_staggered_history(records: KdaRetainedRecords, max_length: int) -> None
     records.history.length.copy_(lengths)
 
 
-def _split_staggered(x, capacity: int):
-    max_hist = capacity - x["window"]
-    records, buffers = _records(x, capacity=capacity, history_length=max_hist)
-    _set_staggered_history(records, max_hist)
-    _prepare(x, records)
-    conv_qkv = fused_kda_verify_conv_update(
-        x["mixed_qkv"],
-        x["conv_weights"],
-        x["state_indices"],
-        live_indices=records.history.live_state_indices,
-        qkv_ring=records.qkv_ring,
-        record_slots=records.history.record_slots,
-        page_count=x["state_pool"].shape[0],
-        num_heads=HEADS,
-        head_dim=DIM,
-        draft_token_num=x["window"],
-        query_start_loc=x["query_start_loc"],
-    )
-    g_raw = F.linear(x["f_a_out"], x["f_b_weight"])
-    records = dataclasses.replace(records, qkv_ring=None)
-    out = _verify(x, records, None, prepare=False, g_raw=g_raw, conv_qkv=conv_qkv)
-    return out, buffers
-
-
-def _fused_staggered(x, capacity: int, output_norm: KdaOutputNorm | None = None):
-    max_hist = capacity - x["window"]
-    records, buffers = _records(x, capacity=capacity, history_length=max_hist)
-    _set_staggered_history(records, max_hist)
-    return _verify(x, records, output_norm), buffers
-
-
 def _spy_whole_head_fused_launches(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Assert every fused launch specializes to VT=128 at _compile and forbid fallback."""
     import tokenspeed_kernel.ops.attention.kda.cute_dsl as kda_cute_dsl
@@ -1008,48 +1034,6 @@ def _spy_whole_head_fused_launches(monkeypatch: pytest.MonkeyPatch) -> list[int]
     monkeypatch.setattr(kda_cute_dsl, "kda_verify_conv_update", forbid_fallback)
     monkeypatch.setattr(recoverssm_kernel, "recoverssm_verify", forbid_fallback)
     return launched_tiles
-
-
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_whole_head_tile_state_dtypes_history_and_norm(
-    state_dtype, monkeypatch: pytest.MonkeyPatch
-):
-    """Whole-head (VT=128) fused verify matches split producers for BF16/FP32 states
-    with a staggered accepted history, padding pages and the output norm."""
-    batch, window, capacity = 20, 5, 15
-    x = _inputs(batch, window, seed=600 + window + capacity)
-    x["state_pool"] = x["state_pool"].to(state_dtype)
-    state_snapshot = x["state_pool"].clone()
-    conv_snapshot = x["conv_states"].clone()
-
-    expected = _split_staggered(x, capacity)
-    fused_calls = _spy_whole_head_fused_launches(monkeypatch)
-    actual_plain = _fused_staggered(x, capacity, None)
-    assert fused_calls == [DIM]
-    _assert_matches(x, expected, actual_plain, capacity)
-    assert torch.equal(x["state_pool"], state_snapshot)
-    assert torch.equal(x["conv_states"], conv_snapshot)
-
-    norm = _output_norm(x, torch.bfloat16)
-    actual_norm, norm_buffers = _fused_staggered(x, capacity, norm)
-    assert fused_calls == [DIM, DIM]
-    for got, want in zip(norm_buffers, actual_plain[1], strict=True):
-        assert torch.equal(got, want)
-    rows = x["mixed_qkv"].shape[0]
-    ref_norm = rmsnorm_gated_sigmoid(
-        actual_plain[0].view(rows, WIDTH),
-        norm.gate,
-        norm.weight,
-        norm.eps,
-        HEADS,
-        DIM,
-        enable_pdl=False,
-    ).float()
-    got_norm = actual_norm.float()
-    step = ref_norm.abs() * 2.0**-7
-    assert ((got_norm - ref_norm).abs() <= step).all()
-    assert (got_norm != ref_norm).float().mean() < 0.01
-    assert not got_norm[window : 3 * window].any()
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
