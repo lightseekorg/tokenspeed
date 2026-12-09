@@ -143,6 +143,7 @@ class _Rank(closed_loop._Loop):
         cfg = rank_cfg[0]
         self.capacity_model = ts.CapacityModel(cfg)
         self.cache_groups = list(cfg.cache_groups)
+        # Mirrors DeviceAllocator::NumUsableBlocks(): excludes the null block.
         self.usable_device_lcm_blocks = cfg.num_device_pages - 1
         self.shared, self.pool, self.client = shared, shared.pool, client
         self.real = self.scheduler

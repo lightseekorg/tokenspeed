@@ -1051,5 +1051,66 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
 
 INSTANTIATE_TEST_SUITE_P(HostShards, HostParentFitEvictionTest, ::testing::Values(1, 2));
 
+TEST(ParentFitEvictionSingleGroupTest, SkipsParentTrackingAndMatchesWalk) {
+    SchedulerConfig config{};
+    config.prefix_granularity = kPage;
+    config.device_allocator.total_pages = 9;
+    config.host_allocator.total_pages = 1;
+    config.snapshot_allocator.total_pages = 1;
+    config.max_retracted_requests = 0;
+    config.max_scheduled_tokens = 64;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.decode_input_tokens = 1;
+    config.overlap_schedule_depth = 0;
+    config.disable_l2_cache = true;
+    config.enable_l3_storage = false;
+    config.enable_kv_cache_events = false;
+    config.role = Role::kFused;
+    config.disable_prefix_cache = false;
+    config.prefix_replay_tokens = kPage;
+    config.checkpoint_retention_requests = 0;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = kPage,
+        .total_pages = config.device_allocator.total_pages,
+        .attn_kind = AttnKind::kFull,
+    });
+
+    Scheduler scheduler{config};
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
+    EXPECT_TRUE(coordinator.GroupPrefixIndex(0).EntriesByParent(pool).empty());
+
+    for (int i = 0; i < 8; ++i) {
+        CacheBlockRef block = pool.AcquireBlock(0);
+        ASSERT_TRUE(block);
+        const CacheKey key{
+            .group_id = 0,
+            .content_hash = ContentHash{"single_group_" + std::to_string(i)},
+            .page_offset = 0,
+        };
+        coordinator.GroupPrefixIndex(0).Register(pool, block, key, static_cast<std::uint64_t>(i + 1), i,
+                                                 CacheBoundaryKind::kChunk, nullptr, nullptr);
+    }
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+
+    std::vector<BlockTable> tables(1);
+    const std::vector<GroupDemand> demands{
+        {.table = &tables[0], .extent = DenseGrowth{3 * kPage}, .reserve_tokens = 0},
+    };
+    CountingPlanner::shortcuts = 0;
+    const auto shortcut = planAdmissionWith<CountingPlanner>(
+        coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
+        coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    const auto walk = planAdmissionWith<WalkPlanner>(
+        coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
+        coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    ASSERT_TRUE(shortcut.has_value());
+    ASSERT_TRUE(walk.has_value());
+    EXPECT_EQ(CountingPlanner::shortcuts, 0u);
+    EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
