@@ -534,3 +534,63 @@ def test_bf16_logits_cannot_override_an_fp32_only_scorer(mode):
                     solution=None,
                     **common,
                 )
+
+
+def test_gather_index_k_workspace():
+    """Fused workspace gather matches fancy indexing, including mid-arena planes
+    and page offsets past 2**31 bytes, without recompiling across slot counts."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        _gather_index_k_workspace_kernel,
+    )
+    from tokenspeed_kernel.ops.attention.dsa.triton import gather_index_k_workspace
+    from utils import assert_no_triton_compile, move_pages_past_int32
+
+    torch.manual_seed(31)
+    pages_count = 12
+    for code_bytes in (64, 128):
+        row_bytes = code_bytes + 4
+        backing = torch.randint(
+            0,
+            256,
+            ((pages_count + 2) * _PAGE * row_bytes,),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        # Plane starts one page into a larger arena buffer.
+        plane = backing[_PAGE * row_bytes : (pages_count + 1) * _PAGE * row_bytes].view(
+            pages_count, _PAGE * row_bytes
+        )
+        slots = torch.randperm(pages_count * _PAGE, device="cuda")[:333].to(torch.int32)
+        got_codes, got_scales = gather_index_k_workspace(
+            plane, slots, page_size=_PAGE, code_bytes=code_bytes
+        )
+        p, r = slots.long() // _PAGE, slots.long() % _PAGE
+        want_codes = torch.as_strided(
+            plane, (pages_count, _PAGE, code_bytes), (plane.stride(0), code_bytes, 1)
+        )[p, r]
+        want_scales = (
+            torch.as_strided(
+                plane,
+                (pages_count, _PAGE, 4),
+                (plane.stride(0), 4, 1),
+                plane.storage_offset() + _PAGE * code_bytes,
+            )[p, r]
+            .view(torch.int32)
+            .squeeze(-1)
+        )
+        assert torch.equal(got_codes, want_codes)
+        assert torch.equal(got_scales, want_scales)
+
+        # Varying slot counts and far pages past 2**31 bytes must not recompile or overflow.
+        (far_pool,), first = move_pages_past_int32(
+            (plane,), torch.zeros(1, dtype=torch.int64)
+        )
+        first = int(first)
+        assert first * _PAGE * row_bytes > 2**31
+        far_slots = slots[:117].to(torch.int64) + first * _PAGE
+        with assert_no_triton_compile(_gather_index_k_workspace_kernel):
+            far_codes, far_scales = gather_index_k_workspace(
+                far_pool, far_slots, page_size=_PAGE, code_bytes=code_bytes
+            )
+        assert torch.equal(far_codes, want_codes[:117])
+        assert torch.equal(far_scales, want_scales[:117])

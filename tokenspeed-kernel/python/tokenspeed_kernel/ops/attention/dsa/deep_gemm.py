@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     combine_topk_weights,
+    gather_index_k_workspace,
     local_topk_to_global_slots,
     mark_forced_initial_local_logits,
     quantize_index_query_weights,
@@ -956,32 +957,22 @@ if _HAS_DEEP_GEMM:
         )
         if index_k_fp8 is None or index_k_scale is None:
             hd = q.shape[-1]
-            num_groups = hd // 128
-            row_bytes = hd + num_groups * 4
-            flat = index_k_cache.reshape(-1)
-            fp8_view = torch.as_strided(
-                flat.view(q_fp8.dtype),
-                (
-                    index_k_cache.shape[0] // int(page_size),
-                    int(page_size),
-                    hd,
-                ),
-                (int(page_size) * row_bytes, hd, 1),
+            if hd != 128:
+                raise ValueError(
+                    f"deep_gemm_dsa_prefill_topk requires head_dim == 128, got {hd}"
+                )
+            row_bytes = hd + 4
+            pages = index_k_cache.view(-1, int(page_size) * row_bytes)
+            codes, scale_words = gather_index_k_workspace(
+                pages,
+                kv_workspace_slots,
+                page_size=int(page_size),
+                code_bytes=hd,
             )
-            scale_view = torch.as_strided(
-                flat.view(torch.int32 if _MX_SCORING else torch.float32),
-                (
-                    index_k_cache.shape[0] // int(page_size),
-                    int(page_size),
-                    num_groups,
-                ),
-                ((int(page_size) * row_bytes) // 4, num_groups, 1),
-                # as_strided offsets are storage-absolute; planes can start mid-arena.
-                (flat.storage_offset() + int(page_size) * hd) // 4,
+            index_k_fp8 = codes.view(q_fp8.dtype)
+            index_k_scale = (
+                scale_words if _MX_SCORING else scale_words.view(torch.float32)
             )
-            slots = kv_workspace_slots.to(device=q.device, dtype=torch.long)
-            index_k_fp8 = fp8_view[slots // int(page_size), slots % int(page_size)]
-            index_k_scale = scale_view[slots // int(page_size), slots % int(page_size)]
         k_fp8 = (
             index_k_fp8.view(q_fp8.dtype)
             if index_k_fp8.dtype == torch.uint8
@@ -1063,20 +1054,12 @@ if _HAS_DEEP_GEMM:
         ``"mxfp4"`` by selection.
         """
         pages = _mxfp4_index_pages(index_k_cache, page_size)
-        slots = kv_workspace_slots.to(device=q.device, dtype=torch.long)
-        page, row = slots // page_size, slots % page_size
-        codes = torch.as_strided(
+        codes, scales = gather_index_k_workspace(
             pages,
-            (pages.shape[0], page_size, _MXFP4_CODE_BYTES),
-            (pages.stride(0), _MXFP4_CODE_BYTES, 1),
-        )[page, row]
-        scales = torch.as_strided(
-            pages,
-            (pages.shape[0], page_size, _MXFP4_SCALE_BYTES),
-            (pages.stride(0), _MXFP4_SCALE_BYTES, 1),
-            # as_strided offsets are storage-absolute; planes can start mid-arena.
-            pages.storage_offset() + page_size * _MXFP4_CODE_BYTES,
-        )[page, row]
+            kv_workspace_slots,
+            page_size=page_size,
+            code_bytes=_MXFP4_CODE_BYTES,
+        )
         return _deep_gemm_dsa_prefill_topk_impl(
             (q.contiguous().view(torch.int8), q_scales.contiguous()),
             combine_topk_weights(
@@ -1085,7 +1068,7 @@ if _HAS_DEEP_GEMM:
                 softmax_scale,
                 out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
             ),
-            (codes.view(torch.int8), scales.view(torch.int32).squeeze(-1)),
+            (codes.view(torch.int8), scales),
             row_starts,
             row_ends,
             topk=topk,
