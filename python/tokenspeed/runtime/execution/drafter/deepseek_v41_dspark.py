@@ -35,6 +35,7 @@ proposals after its first target draw.
 from __future__ import annotations
 
 import os
+import weakref
 from collections import deque
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -219,7 +220,8 @@ class DSparkVerifyProvider:
     """Keep device allocation and graph storage with the DSpark drafter."""
 
     def __init__(self, drafter: DeepseekV41DSpark):
-        self.drafter = drafter
+        # A reference cycle can defer graph destruction until another capture.
+        self.drafter = weakref.proxy(drafter)
 
     def allocate(self, packet, *, graph_bs, query_capacity):
         d = self.drafter
