@@ -1800,7 +1800,9 @@ class GlmDsaSparseAttentionMixin:
         projected_q: torch.Tensor | None = None,
         index_query: torch.Tensor | None = None,
         index_key_weights: torch.Tensor | None = None,
-        written_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        written_index_query: (
+            tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None
+        ) = None,
         q_norm_fp8: GroupFp8Rows | None = None,
         output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
@@ -1830,16 +1832,17 @@ class GlmDsaSparseAttentionMixin:
                 ahead from the attention input, unit inner stride; the
                 indexer then skips its own projection of ``hidden_states``.
                 None projects them in the indexer.
-            written_index_query: Optional decode-round E4M3 index queries
-                ``[T, index_heads, index_head_dim]`` and FP32 head weights
-                ``[T, index_heads]`` (``quantize_index_query_weights``' outputs)
-                from a launch that also wrote the round's index keys
-                (``index_k_layernorm_fp8_scatter``'s bytes); the core then skips
-                its index-K write. Every row must decode, under
-                ``index_k_write_quantizes_query``, and the keys must be the
-                caller's ``index_key_weights``. Under KV placement the launch
-                wrote only this rank's keys and the KV-parallel top-k
-                quantizes its own index queries. None writes the keys here.
+            written_index_query: Optional decode-round quantized index query
+                triple ``(q_quant, q_scales, folded_weights)`` from a launch
+                that also wrote the round's index keys: E4M3 queries, ``None``
+                scales, and FP32 folded weights under
+                ``index_k_write_quantizes_query``, or MXFP4 codes, int32 UE8M0
+                scale words, and folded weights under ``index_query_mxfp4``.
+                The core then skips its index-K write. Every row must decode,
+                and the keys must be the caller's ``index_key_weights``. Under
+                KV placement the launch wrote only this rank's keys and, for
+                FP8, the KV-parallel top-k quantizes its own index queries.
+                None writes the keys here.
             q_norm_fp8: ``q_norm`` as its producer quantized it
                 (``takes_group_fp8_rows`` of ``q_b_proj``), or None; ``q_b_proj``
                 and the indexer's ``wq_b`` then skip their quantization.
@@ -1855,13 +1858,14 @@ class GlmDsaSparseAttentionMixin:
         """
         if written_index_query is not None and (
             ctx.num_extends > 0
-            or not self.index_k_write_quantizes_query
+            or not (self.index_k_write_quantizes_query or self.index_query_mxfp4)
             or index_key_weights is None
         ):
             raise ValueError(
                 "a written index query serves decode rounds whose index-K write "
-                "quantizes the query (index_k_write_quantizes_query) over the "
-                "keys the caller projected (index_key_weights)"
+                "quantizes the query (index_k_write_quantizes_query or "
+                "index_query_mxfp4) over the keys the caller projected "
+                "(index_key_weights)"
             )
         decode_metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         num_attn_tokens = int(q_norm.shape[0])
@@ -2035,10 +2039,17 @@ class GlmDsaSparseAttentionMixin:
             if written_index_query is not None:
                 if num_prefill_tokens > 0:
                     raise RuntimeError("a written index query needs a decode round")
-                # The KV-parallel top-k quantizes its own index queries.
-                if placement is None:
+                q_quant, q_scales, folded_weights = written_index_query
+                if self.index_query_mxfp4:
                     indexer_output = replace(
-                        indexer_output, quantized_query=written_index_query
+                        indexer_output,
+                        scaled_query=(q_quant, q_scales),
+                        folded_weights=folded_weights,
+                    )
+                elif placement is None:
+                    # The KV-parallel FP8 top-k quantizes its own index queries.
+                    indexer_output = replace(
+                        indexer_output, quantized_query=(q_quant, folded_weights)
                     )
             # Decode rounds only (every row decodes); the KV-parallel top-k
             # quantizes its own index queries.
