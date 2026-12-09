@@ -439,14 +439,14 @@ def gluon_deepseek_v41_ffn_gfx950(
     if schedule.has_stage(PLAN, "up"):
         task, rounds = schedule.stage_rounds(PLAN, "up")
         if schedule.rows(PLAN) > 1:
-            rounds = gl.minimum(
-                rounds,
-                experts.live_rounds(
-                    mb, task, 2 * INTER // experts.up_n(schedule.rows(PLAN))
-                ),
+            picks = experts.pick_table(mb)
+            rounds = experts.live_rounds(
+                picks, task, rounds, 2 * INTER // experts.up_n(schedule.rows(PLAN)), G
             )
+        else:
+            picks = None
         for i in range(rounds):
-            experts.up_stage(mb, task + i * G, eops, H, INTER, "up")
+            experts.up_stage(mb, task + i * G, eops, H, INTER, picks, "up")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shd"):
         task, active = schedule.stage_task(PLAN, "shd")
