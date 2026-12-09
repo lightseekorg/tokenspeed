@@ -1551,7 +1551,9 @@ def fused_verify_window_serves(
 def fused_verify_window_ctas(
     batch_size: int, num_heads: int, spec_query_len: int
 ) -> int:
-    """CTAs of the fused window's launch: one per value tile of each request's heads.
+    """CTAs of the fused window's launch.
+
+    One CTA runs per value tile of each request's heads.
 
     Args:
         batch_size: Requests in the batch (padding included).

@@ -549,7 +549,7 @@ def _projection_tactics(
 
 
 def _free_sms(decoder, mla: bool, owner: KimiK3DecodeAttention) -> dict[int, int]:
-    """Per row count, the SMs a KDA verify window and the o-projection producer leave.
+    """Per row count, the SMs the KDA window and o-projection producer leave.
 
     The window launches the producer as its PDL dependent, and the single-pass
     producer runs one CTA per SM. MLA layers launch theirs after the value tail,

@@ -117,7 +117,7 @@ def test_attention_prefetches_keep_the_served_row_counts_they_turn_on(monkeypatc
 
 
 def test_an_attention_prefetch_whose_free_sms_hold_it_is_dropped(monkeypatch):
-    """Beside a core and producer that leave room for the whole prefetch, none runs.
+    """No prefetch runs where the core and producer leave room for all of it.
 
     The producer then loads its weights beside the core while the prefetch would
     run, so the prefetch only takes HBM bandwidth from those loads. Where the free
