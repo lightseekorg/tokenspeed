@@ -80,9 +80,25 @@ _Q_PACKED_BYTES = _KV_LORA_RANK + _GROUPS + 2 * _ROPE_DIM
 
 
 @gluon.jit
-def _issue_tile(
+def _tile_slots(
     topk_indices,
     idx_row,
+    tile,
+    TOPK: gl.constexpr,
+    TILE_K: gl.constexpr,
+    blk_scales: gl.constexpr,
+):
+    """``tile``'s selected slots (one load; ``_issue_tile`` masks them)."""
+    LAST_TILE: gl.constexpr = (TOPK + TILE_K - 1) // TILE_K - 1
+    local_s = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_scales))
+    return _load_selected(
+        topk_indices, idx_row, gl.minimum(tile, LAST_TILE) * TILE_K + local_s, TOPK
+    )
+
+
+@gluon.jit
+def _issue_tile(
+    idx,
     tile,
     tile_end,
     valid_len,
@@ -110,14 +126,8 @@ def _issue_tile(
     CODE_BYTES: gl.constexpr = D_V // 2
     GROUPS: gl.constexpr = D_V // 32
     ROPE_START: gl.constexpr = (CODE_BYTES + GROUPS) // 2
-    LAST_TILE: gl.constexpr = (TOPK + TILE_K - 1) // TILE_K - 1
-
     live = tile < tile_end
-    idx_base = gl.minimum(tile, LAST_TILE) * TILE_K
     local_s = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_scales))
-    # One load of the tile's slots; the three copies and the softmax mask
-    # share its row offsets (-1 marks a masked key).
-    idx = _load_selected(topk_indices, idx_row, idx_base + local_s, TOPK)
     valid = live & ((tile * TILE_K + local_s) < valid_len) & (idx >= 0)
     row = gl.where(
         valid,
@@ -411,31 +421,7 @@ def _mxfp4_sparse_decode_kernel(
     smem_krope = gl.allocate_shared_memory(
         gl.bfloat16, [D_ROPE, TILE_K], layout=sh_krope
     )
-    # The first tile's rows are in flight while the query is loaded.
-    row_tile = _issue_tile(
-        topk_indices,
-        idx_row,
-        tile_start,
-        tile_end,
-        valid_len,
-        kv,
-        kv_rope,
-        page_size,
-        page_stride,
-        smem_codes,
-        smem_scales,
-        smem_krope,
-        TOPK,
-        TILE_K,
-        ROW_BYTES,
-        blk_codes,
-        blk_scales,
-        blk_krope,
-    )
-
-    # The latent query as MXFP8, in registers for the whole row: per 32
-    # channels the smallest power of two that brings the amax within E4M3's
-    # 448 (floored so the scale stays normal), as the Triton kernel does.
+    # The query loads first so its latency overlaps the slots' and rows'.
     q_row = gl.arange(0, BLOCK_H * GROUPS, layout=gl.SliceLayout(1, blk_q))
     offs_e_q = gl.arange(0, 32, layout=gl.SliceLayout(0, blk_q))
     offs_h_q = hg_offset + q_row // GROUPS
@@ -464,17 +450,6 @@ def _mxfp4_sparse_decode_kernel(
             mask=(offs_h_q < num_heads)[:, None],
             other=0.0,
         ).to(gl.float32)
-        amax = gl.max(gl.abs(q_groups), axis=1)
-        scaled_max = gl.div_rn(gl.maximum(amax, 448.0 * 1.1754943508222875e-38), 448.0)
-        bits = scaled_max.to(gl.int32, bitcast=True)
-        q_exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
-        q_exponent = gl.minimum(q_exponent, 254)
-        q_group_scale = (q_exponent << 23).to(gl.float32, bitcast=True)
-        q_codes = gl.div_rn(q_groups, q_group_scale[:, None]).to(gl.float8e4nv)
-    q_lat = gl.convert_layout(gl.reshape(q_codes, [BLOCK_H, D_V]), dot_q_a)
-    q_exp = gl.convert_layout(
-        gl.reshape(q_exponent.to(gl.uint8), [BLOCK_H, GROUPS]), q_scale_layout
-    )
 
     offs_h_qr = hg_offset + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, blk_qrope))
     offs_r_qr = gl.arange(0, D_ROPE, layout=gl.SliceLayout(0, blk_qrope))
@@ -490,6 +465,44 @@ def _mxfp4_sparse_decode_kernel(
         ).to(tl.int32),
         mask=(offs_h_qr < num_heads)[:, None],
         other=0.0,
+    )
+    # The first tile's slots and rows load behind the query.
+    idx_next = _tile_slots(topk_indices, idx_row, tile_start, TOPK, TILE_K, blk_scales)
+    row_tile = _issue_tile(
+        idx_next,
+        tile_start,
+        tile_end,
+        valid_len,
+        kv,
+        kv_rope,
+        page_size,
+        page_stride,
+        smem_codes,
+        smem_scales,
+        smem_krope,
+        TOPK,
+        TILE_K,
+        ROW_BYTES,
+        blk_codes,
+        blk_scales,
+        blk_krope,
+    )
+
+    if not Q_PACKED:
+        # The latent query as MXFP8, in registers for the whole row: per 32
+        # channels the smallest power of two that brings the amax within
+        # E4M3's 448 (floored so the scale stays normal), as the Triton
+        # kernel does.
+        amax = gl.max(gl.abs(q_groups), axis=1)
+        scaled_max = gl.div_rn(gl.maximum(amax, 448.0 * 1.1754943508222875e-38), 448.0)
+        bits = scaled_max.to(gl.int32, bitcast=True)
+        q_exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        q_exponent = gl.minimum(q_exponent, 254)
+        q_group_scale = (q_exponent << 23).to(gl.float32, bitcast=True)
+        q_codes = gl.div_rn(q_groups, q_group_scale[:, None]).to(gl.float8e4nv)
+    q_lat = gl.convert_layout(gl.reshape(q_codes, [BLOCK_H, D_V]), dot_q_a)
+    q_exp = gl.convert_layout(
+        gl.reshape(q_exponent.to(gl.uint8), [BLOCK_H, GROUPS]), q_scale_layout
     )
     q_rope_dot = gl.convert_layout(q_rope.to(gl.bfloat16), dot_qrope_a)
 
@@ -507,8 +520,7 @@ def _mxfp4_sparse_decode_kernel(
         tile = tile_start + i
         if i > 0:
             row_tile = _issue_tile(
-                topk_indices,
-                idx_row,
+                idx_next,
                 tile,
                 tile_end,
                 valid_len,
@@ -527,6 +539,10 @@ def _mxfp4_sparse_decode_kernel(
                 blk_krope,
             )
         valid_mma = gl.convert_layout(row_tile, gl.SliceLayout(0, softmax_layout)) >= 0
+        # The next tile's slots load while this tile's rows land.
+        idx_next = _tile_slots(
+            topk_indices, idx_row, tile + 1, TOPK, TILE_K, blk_scales
+        )
         gl.amd.cdna4.async_copy.wait_group(0)
         m_i, l_i, acc0, acc1, acc2, acc3 = _attend_tile(
             q_lat,
