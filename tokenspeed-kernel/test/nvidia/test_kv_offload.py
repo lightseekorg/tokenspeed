@@ -413,3 +413,146 @@ def test_seed_locations_keep_int64_history_and_hot_rows():
     )
     assert history.tolist() == [[page * 8 + i for i in range(3)] + [-1] * 5]
     assert hot.tolist() == [[3 * stride + i for i in range(3)] + [-1] * 5]
+
+
+def test_ring_short_circuit_geometry_and_w16_smem(monkeypatch):
+    # Level 1 (single table) wins on SM90 W8; Level 2 (ring pre-filter) rescues
+    # W16 on SM90 and smaller-SMEM GPUs (e.g. 99 KiB with hot=4096) from global.
+    sm90_limit = 227 * 1024
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(shared_memory_per_block_optin=sm90_limit),
+    )
+    assert offload._hash_plan(8, 2048, hot=8192, reserved=1032) == (24576, True, 0)
+    assert offload._hash_plan(16, 2048, hot=8192, reserved=1040) == (16384, True, 2048)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(shared_memory_per_block_optin=99 * 1024),
+    )
+    assert offload._hash_plan(8, 2048, hot=4096, reserved=1032) == (6144, True, 2048)
+    assert offload._hash_plan(8, 2048, hot=8192, reserved=1032) == (32768, False, 0)
+    monkeypatch.undo()
+
+    # Exercise the live ring pre-filter kernel path (W16 on SM90, or skipped if
+    # the real GPU has <213,248 B opt-in SMEM).
+    queries, topk, hot, reserved, dim = 16, 2048, 8192, 1040, 576
+    stride = hot + reserved
+    width = queries * topk
+    slots, shared, ring_slots = offload._hash_plan(
+        queries, topk, hot=hot, reserved=reserved
+    )
+    if not (shared and ring_slots > 0):
+        pytest.skip("GPU opt-in SMEM does not select W16 ring-filtered SMEM path")
+
+    # 1024 ring hits + 768 hot hits + 256 unique misses per query -> 4096 misses
+    ring_ids = torch.arange(50001, 50001 + reserved, dtype=torch.int64)
+    hot_ids = torch.arange(1, 769, dtype=torch.int64)
+    miss_ids_all = torch.arange(10001, 10001 + queries * 256, dtype=torch.int64)
+    sel_q = torch.cat(
+        (
+            ring_ids[:1024].expand(queries, -1),
+            hot_ids.expand(queries, -1),
+            miss_ids_all.view(queries, 256),
+        ),
+        dim=1,
+    )
+    topk_rows = sel_q.cuda()
+    max_id = int(ring_ids[-1].item()) + 1
+    host = (
+        torch.arange(max_id * dim, dtype=torch.int32)
+        .remainder(127)
+        .to(torch.bfloat16)
+        .view(max_id, dim)
+        .pin_memory()
+    )
+    device = torch.zeros((2 * stride, dim), dtype=torch.bfloat16, device="cuda")
+    device[stride : stride + 768].copy_(host[hot_ids], non_blocking=True)
+    device[stride + hot : stride + stride].copy_(host[ring_ids], non_blocking=True)
+
+    initial_keys = torch.full((2 * stride,), -1, dtype=torch.int64, device="cuda")
+    initial_keys[stride : stride + 768] = hot_ids.cuda()
+    initial_keys[stride + hot : stride + stride] = ring_ids.cuda()
+    # Duplicate tag in reserved must resolve to the smaller physical slot.
+    initial_keys[stride + hot + reserved - 1] = ring_ids[0].item()
+    keys = initial_keys.clone()
+    rids = torch.ones(1, dtype=torch.int32, device="cuda")
+    current = torch.zeros(queries, dtype=torch.int64, device="cuda")
+    miss, dst, dest = [
+        torch.empty(width, dtype=torch.int64, device="cuda") for _ in range(3)
+    ]
+    output = torch.empty(width, dtype=torch.int32, device="cuda")
+    lru = torch.arange(hot, dtype=torch.int32, device="cuda").repeat(2)
+    order = torch.empty(hot, dtype=torch.int32, device="cuda")
+    free, count = torch.empty_like(rids), torch.empty_like(rids)
+    empty_k = torch.empty(0, dtype=torch.int64, device="cuda")
+    empty_o = torch.empty(0, dtype=torch.int32, device="cuda")
+
+    def step():
+        offload.materialize(
+            topk_rows,
+            rids,
+            keys,
+            current,
+            miss,
+            dst,
+            output,
+            host,
+            device,
+            lru,
+            order,
+            free,
+            count,
+            dest,
+            empty_k,
+            empty_o,
+            hot=hot,
+            stride=stride,
+            queries=queries,
+        )
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    keys.copy_(initial_keys)
+    offload.reset_lru(lru, None, hot=hot)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert count.item() == miss_ids_all.numel()
+    assert torch.equal(miss[: miss_ids_all.numel()].cpu(), miss_ids_all)
+    # First entry in each query hits ring slot 0 (smaller duplicate slot).
+    out_2d = output.view(queries, topk)
+    assert out_2d[:, 0].eq(stride + hot).all()
+    assert torch.equal(
+        device[output.long()].cpu(),
+        host[sel_q.flatten()],
+    )
+    mapped = output.clone()
+    # Second replay is 100% hit.
+    graph.replay()
+    torch.cuda.synchronize()
+    assert count.item() == 0
+    assert torch.equal(output, mapped)
+
+
+def test_copy_rows_16b_h2d_and_writeback_parity():
+    # Verify 16B-aligned PTX .cv/.cg/.wt paths for both H2D and D2H writeback.
+    rows, dim = 64, 576
+    host = torch.randn((rows, dim), dtype=torch.bfloat16).pin_memory()
+    device = torch.zeros((rows, dim), dtype=torch.bfloat16, device="cuda")
+    full_ids = torch.tensor([1, 7, 15, 63], dtype=torch.int64, device="cuda")
+    hot_ids = torch.tensor([4, 2, 10, 3], dtype=torch.int64, device="cuda")
+
+    offload.copy_rows(host, device, full_ids, hot_ids, writeback=False)
+    torch.cuda.synchronize()
+    assert torch.equal(device[hot_ids].cpu(), host[full_ids.cpu()])
+
+    # Mutate device rows and write back through st.global.wt.v2.b64.
+    updated = torch.randn((4, dim), dtype=torch.bfloat16, device="cuda")
+    device[hot_ids] = updated
+    offload.copy_rows(host, device, full_ids, hot_ids, writeback=True)
+    torch.cuda.synchronize()
+    assert torch.equal(host[full_ids.cpu()], updated.cpu())

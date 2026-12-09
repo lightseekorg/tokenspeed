@@ -370,15 +370,15 @@ def test_large_query_hash_scratch_is_prepaid():
     config = replace(
         config,
         hot_tokens=4096,
-        reserved_tokens=16,
+        reserved_tokens=32,
         topk=2048,
-        queries=16,
-        device_rows=8 * (4096 + 16),
+        queries=32,
+        device_rows=8 * (4096 + 32),
     )
     plan = plan_cache_storage(layout.bind(1), groups, offload=config)
     metadata = dict(plan.workspaces[0].metadata)
-    assert metadata["entry_dest"] == 8 * 16 * 2048
-    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 65536
+    assert metadata["entry_dest"] == 8 * 32 * 2048
+    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 131072
     # The allocator consumes exactly this list, so the global-table mode cannot
     # allocate a separate unbudgeted per-request hash after admission.
     assert metadata == config.metadata_counts()
@@ -386,12 +386,18 @@ def test_large_query_hash_scratch_is_prepaid():
 
 @pytest.mark.parametrize(
     "limit,entries",
-    [(229568, 0), (229567, 8 * 32768), (99 * 1024, 8 * 32768)],
+    [
+        (229568, 0),
+        (229567, 0),
+        (147648, 0),
+        (147647, 8 * 32768),
+        (99 * 1024, 8 * 32768),
+    ],
 )
 def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
-    # Simulate devices with enough room for the entire CTA, one byte too
-    # little, or a lower capacity that cannot even hold the packed table.
-    # The current device can always fit the table.
+    # Simulate devices with room for the single-table SMEM plan (229,568 B),
+    # the two-tier ring-filtered SMEM plan (147,648 B), one byte short of it,
+    # or a smaller-SMEM GPU that must fall back to the global table.
     device = torch.device("cuda:1")
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -433,6 +439,53 @@ def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
         == config.field_ids
     )
     assert narrowed.storage_plan.workspaces == plan.workspaces
+
+
+def test_host_region_binds_to_gpu_numa_node(monkeypatch):
+    from contextlib import contextmanager
+
+    from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for pinned host NUMA binding test")
+
+    seen_nodes: list[int | None] = []
+    queried_devices: list[int] = []
+
+    @contextmanager
+    def record_pages_on_node(node):
+        seen_nodes.append(node)
+        yield
+
+    monkeypatch.setattr(arena_mod, "pages_on_node", record_pages_on_node)
+    monkeypatch.setattr(
+        arena_mod.host_memory,
+        "host_numa_node",
+        lambda idx: (queried_devices.append(idx), 1)[1],
+    )
+
+    layout, groups, config = geometry()
+    memory_plan = layout.bind(2)
+    storage = plan_cache_storage(memory_plan, groups, offload=config, device="cuda:0")
+    CacheArena(
+        memory_plan,
+        device="cuda:0",
+        cache_group_specs=groups,
+        storage_plan=storage,
+    )
+    assert queried_devices == [0]
+    host_regions = sum(1 for r in storage.regions if r.placement == "host")
+    device_regions = sum(1 for r in storage.regions if r.placement == "device")
+    assert seen_nodes.count(1) == host_regions > 0
+    assert seen_nodes.count(None) == device_regions
+
+    seen_nodes.clear()
+    queried_devices.clear()
+    # Device-only arenas must not query GPU NUMA topology or bind Host pages.
+    CacheArena(memory_plan, device="cuda:0", cache_group_specs=groups)
+    assert queried_devices == []
+    assert all(node is None for node in seen_nodes)
 
 
 def test_history_rows_can_exceed_int32_without_expanding_hot_reads():

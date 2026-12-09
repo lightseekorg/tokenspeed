@@ -45,6 +45,43 @@ def fail(*, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _copy_h2d_16b(src_addr: Int64, dst_addr: Int64, *, loc=None, ip=None):
+    # Bypass L1 on pinned-Host loads (.cv) and device stores (.cg) so concurrent
+    # projections keep L1 residency while incoming hot KV still warms L2.
+    llvm.inline_asm(
+        None,
+        [src_addr.ir_value(loc=loc, ip=ip), dst_addr.ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 lo, hi; "
+        "ld.global.cv.v2.b64 {lo, hi}, [$0]; "
+        "st.global.cg.v2.b64 [$1], {lo, hi}; }",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _copy_d2h_16b(src_addr: Int64, dst_addr: Int64, *, loc=None, ip=None):
+    # Read device KV through L2 (.cg) and write through (.wt) back to Host.
+    llvm.inline_asm(
+        None,
+        [src_addr.ir_value(loc=loc, ip=ip), dst_addr.ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 lo, hi; "
+        "ld.global.cg.v2.b64 {lo, hi}, [$0]; "
+        "st.global.wt.v2.b64 [$1], {lo, hi}; }",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def bucket(key: Int64, size: cutlass.Constexpr):
     x = Uint32(key) ^ Uint32(key >> 32)
@@ -137,9 +174,9 @@ def block_prefix(value: Int32, scratch: cute.Tensor):
 
 
 class HashResolve:
-    def __init__(self, hot, stride, queries, width, table_size, shared):
+    def __init__(self, hot, stride, queries, width, table_size, shared, ring_size):
         self.h, self.s, self.q, self.n = hot, stride, queries, width
-        self.t, self.shared = table_size, shared
+        self.t, self.shared, self.ring_t = table_size, shared, ring_size
 
     @cute.jit
     def __call__(self, ptrs: tuple, batch: Int32, stream: cuda.CUstream):
@@ -175,6 +212,10 @@ class HashResolve:
             cur_smem = smem.allocate_tensor(
                 Int64, cute.make_layout(self.q), byte_alignment=16
             )
+            if cutlass.const_expr(self.ring_t > 0):
+                ring_table = smem.allocate_tensor(
+                    Int64, cute.make_layout(self.ring_t), byte_alignment=16
+                )
             table = smem.allocate_tensor(
                 Int64, cute.make_layout(self.t), byte_alignment=16
             )
@@ -200,6 +241,9 @@ class HashResolve:
             if cutlass.const_expr(self.shared):
                 for qi in range(tid, self.q, 1024):
                     cur_smem[qi] = current[b * self.q + qi]
+                if cutlass.const_expr(self.ring_t > 0):
+                    for i in range(tid, self.ring_t, 1024):
+                        ring_table[i] = 0
                 for i in range(tid, self.t, 1024):
                     table[i] = 0
             else:
@@ -207,56 +251,97 @@ class HashResolve:
                     table[i] = -1
                     owners[i] = 2147483647
             cute.arch.sync_threads()
+            if cutlass.const_expr(self.shared and (self.ring_t > 0)):
+                for slot in range(self.h + tid, self.s, 1024):
+                    tag = Int64(keys[r * self.s + slot])
+                    if tag > 0:
+                        if tag >= (1 << 47):
+                            fail()
+                        packed_ring = (tag << 16) | Int64(slot - self.h)
+                        rpos = bucket(tag, self.ring_t)
+                        rprobes = Int32(0)
+                        ractive = True
+                        while ractive and rprobes < self.ring_t:
+                            old = cute.arch.atomic_cas(
+                                ring_table.iterator + rpos,
+                                cmp=Int64(0),
+                                val=packed_ring,
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                            if (old >> 16) == tag:
+                                if packed_ring < old:
+                                    cute.arch.atomic_min(
+                                        ring_table.iterator + rpos,
+                                        packed_ring,
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                            ractive = (old != 0) and ((old >> 16) != tag)
+                            if ractive:
+                                rpos = next_pos(rpos, self.ring_t)
+                            rprobes += 1
+                        if ractive:
+                            fail()
+                cute.arch.sync_threads()
             for i in range(tid, self.n, 1024):
                 g = Int64(selected[b * self.n + i])
                 pos = Int32(65535)
                 if g > 0:
-                    pos = bucket(g, self.t)
-                    probes = Int32(0)
-                    active = True
-                    if cutlass.const_expr(self.shared):
-                        if g >= (1 << 47):
-                            fail()
-                        packed = (g << 16) | Int64(i)
-                    while active and probes < self.t:
+                    ring_rel = Int32(-1)
+                    if cutlass.const_expr(self.shared and (self.ring_t > 0)):
+                        ring_rel = lookup_packed(ring_table, g, self.ring_t)
+                    if ring_rel >= 0:
+                        output[b * self.n + i] = output.element_type(
+                            r * self.s + self.h + ring_rel
+                        )
+                    else:
+                        pos = bucket(g, self.t)
+                        probes = Int32(0)
+                        active = True
                         if cutlass.const_expr(self.shared):
-                            old = cute.arch.atomic_cas(
-                                table.iterator + pos,
-                                cmp=Int64(0),
-                                val=packed,
-                                sem="relaxed",
-                                scope="cta",
-                            )
-                            if (old >> 16) == g:
-                                if packed < old:
-                                    cute.arch.atomic_min(
-                                        table.iterator + pos,
-                                        packed,
-                                        sem="relaxed",
-                                        scope="cta",
-                                    )
-                            active = (old != 0) and ((old >> 16) != g)
-                        else:
-                            old = cute.arch.atomic_cas(
-                                table.iterator + pos,
-                                cmp=Int64(-1),
-                                val=g,
-                                sem="relaxed",
-                                scope="cta",
-                            )
-                            if (old == -1) or (old == g):
-                                cute.arch.atomic_min(
-                                    owners.iterator + pos,
-                                    Int32(i),
+                            if g >= (1 << 47):
+                                fail()
+                            packed = (g << 16) | Int64(i)
+                        while active and probes < self.t:
+                            if cutlass.const_expr(self.shared):
+                                old = cute.arch.atomic_cas(
+                                    table.iterator + pos,
+                                    cmp=Int64(0),
+                                    val=packed,
                                     sem="relaxed",
                                     scope="cta",
                                 )
-                                active = False
+                                if (old >> 16) == g:
+                                    if packed < old:
+                                        cute.arch.atomic_min(
+                                            table.iterator + pos,
+                                            packed,
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                active = (old != 0) and ((old >> 16) != g)
+                            else:
+                                old = cute.arch.atomic_cas(
+                                    table.iterator + pos,
+                                    cmp=Int64(-1),
+                                    val=g,
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
+                                if (old == -1) or (old == g):
+                                    cute.arch.atomic_min(
+                                        owners.iterator + pos,
+                                        Int32(i),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                    active = False
+                            if active:
+                                pos = next_pos(pos, self.t)
+                            probes += 1
                         if active:
-                            pos = next_pos(pos, self.t)
-                        probes += 1
-                    if active:
-                        fail()
+                            fail()
                 if cutlass.const_expr(self.shared):
                     pos_cache[i] = Uint16(pos)
             cute.arch.sync_threads()
@@ -299,22 +384,23 @@ class HashResolve:
                     else:
                         order[b * self.h + self.h - 1 - free - (rank - 1)] = slot
                 free += total
-            for slot in range(self.h + tid, self.s, 1024):
-                tag = keys[r * self.s + slot]
-                owner = Int32(-1)
-                if cutlass.const_expr(self.shared):
-                    owner = lookup_packed(table, tag, self.t)
-                else:
-                    pos = lookup(table, tag, self.t)
-                    if pos >= 0:
-                        owner = owners[pos]
-                if owner >= 0:
-                    cute.arch.atomic_min(
-                        dest.iterator + b * self.n + owner,
-                        r * self.s + slot,
-                        sem="relaxed",
-                        scope="cta",
-                    )
+            if cutlass.const_expr(not (self.shared and (self.ring_t > 0))):
+                for slot in range(self.h + tid, self.s, 1024):
+                    tag = keys[r * self.s + slot]
+                    owner = Int32(-1)
+                    if cutlass.const_expr(self.shared):
+                        owner = lookup_packed(table, tag, self.t)
+                    else:
+                        pos = lookup(table, tag, self.t)
+                        if pos >= 0:
+                            owner = owners[pos]
+                    if owner >= 0:
+                        cute.arch.atomic_min(
+                            dest.iterator + b * self.n + owner,
+                            r * self.s + slot,
+                            sem="relaxed",
+                            scope="cta",
+                        )
             cute.arch.sync_threads()
             misses = Int32(0)
             for start in range(0, self.n, 1024):
@@ -386,24 +472,53 @@ class HashResolve:
 
 
 class CopyRows:
-    def __init__(self, row_units, writeback):
-        self.row, self.writeback = row_units, writeback
+    def __init__(self, row_units, writeback, bypass_16b):
+        self.row, self.writeback, self.bypass_16b = row_units, writeback, bypass_16b
 
     @cute.jit
     def __call__(
         self,
-        host: cute.Pointer,
-        device: cute.Pointer,
+        host_arg,
+        dev_arg,
         src: cute.Pointer,
         dst: cute.Pointer,
         n: Int32,
         stream: cuda.CUstream,
     ):
-        args = tuple(
-            cute.make_tensor(p, cute.make_layout(_MAX_I64))
-            for p in (host, device, src, dst)
-        )
-        self.copy_rows(args).launch(grid=(n, 1, 1), block=(128, 1, 1), stream=stream)
+        src_t = cute.make_tensor(src, cute.make_layout(_MAX_I64))
+        dst_t = cute.make_tensor(dst, cute.make_layout(_MAX_I64))
+        if cutlass.const_expr(self.bypass_16b):
+            self.copy_rows_16b(host_arg, dev_arg, src_t, dst_t).launch(
+                grid=(n, 1, 1), block=(128, 1, 1), stream=stream
+            )
+        else:
+            host_t = cute.make_tensor(host_arg, cute.make_layout(_MAX_I64))
+            dev_t = cute.make_tensor(dev_arg, cute.make_layout(_MAX_I64))
+            self.copy_rows((host_t, dev_t, src_t, dst_t)).launch(
+                grid=(n, 1, 1), block=(128, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def copy_rows_16b(
+        self,
+        host_base: Int64,
+        dev_base: Int64,
+        src: cute.Tensor,
+        dst: cute.Tensor,
+    ):
+        row = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        g, d = Int64(src[row]), Int64(dst[row])
+        if (g > 0) and (d >= 0):
+            row_bytes = Int64(self.row) * 16
+            h_row = host_base + g * row_bytes
+            d_row = dev_base + d * row_bytes
+            for col in range(tid, self.row, 128):
+                off = Int64(col) * 16
+                if cutlass.const_expr(self.writeback):
+                    _copy_d2h_16b(d_row + off, h_row + off)
+                else:
+                    _copy_h2d_16b(h_row + off, d_row + off)
 
     @cute.kernel
     def copy_rows(self, args: tuple):
@@ -429,29 +544,58 @@ _PERSISTENT_WARPS_PER_REQ = _PERSISTENT_CTAS_PER_REQ * _WARPS_PER_CTA
 class CopyRowsCompacted:
     """Persistent-grid Host->GPU copy over compacted per-request miss lists."""
 
-    def __init__(self, row_units, width):
-        self.row, self.width = row_units, width
+    def __init__(self, row_units, width, bypass_16b):
+        self.row, self.width, self.bypass_16b = row_units, width, bypass_16b
 
     @cute.jit
     def __call__(
         self,
-        host: cute.Pointer,
-        device: cute.Pointer,
+        host_arg,
+        dev_arg,
         src: cute.Pointer,
         dst: cute.Pointer,
         counts: cute.Pointer,
         batch: Int32,
         stream: cuda.CUstream,
     ):
-        args = tuple(
-            cute.make_tensor(p, cute.make_layout(_MAX_I64))
-            for p in (host, device, src, dst, counts)
+        meta = tuple(
+            cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in (src, dst, counts)
         )
-        self.copy_rows_compacted(args).launch(
-            grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
-            block=(_WARPS_PER_CTA * 32, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(self.bypass_16b):
+            self.copy_rows_compacted_16b(host_arg, dev_arg, meta).launch(
+                grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
+                block=(_WARPS_PER_CTA * 32, 1, 1),
+                stream=stream,
+            )
+        else:
+            host_t = cute.make_tensor(host_arg, cute.make_layout(_MAX_I64))
+            dev_t = cute.make_tensor(dev_arg, cute.make_layout(_MAX_I64))
+            self.copy_rows_compacted((host_t, dev_t, *meta)).launch(
+                grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
+                block=(_WARPS_PER_CTA * 32, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def copy_rows_compacted_16b(self, host_base: Int64, dev_base: Int64, meta: tuple):
+        src, dst, counts = meta
+        b = Int64(cute.arch.block_idx()[0])
+        cnt = Int32(counts[b])
+        if cnt > 0:
+            cta = cute.arch.block_idx()[1]
+            tid = cute.arch.thread_idx()[0]
+            warp = tid // 32
+            lane = tid % 32
+            base = b * self.width
+            row_bytes = Int64(self.row) * 16
+            for k in range(cta * _WARPS_PER_CTA + warp, cnt, _PERSISTENT_WARPS_PER_REQ):
+                g, d = Int64(src[base + k]), Int64(dst[base + k])
+                if (g > 0) and (d >= 0):
+                    h_row = host_base + g * row_bytes
+                    d_row = dev_base + d * row_bytes
+                    for col in range(lane, self.row, 32):
+                        off = Int64(col) * 16
+                        _copy_h2d_16b(h_row + off, d_row + off)
 
     @cute.kernel
     def copy_rows_compacted(self, args: tuple):
@@ -555,17 +699,61 @@ class RowMetadata:
 class SeedRows:
     """Persistent-grid seed copy with immediate early exit for seeded requests."""
 
-    def __init__(self, row_units):
-        self.row = row_units
+    def __init__(self, row_units, bypass_16b):
+        self.row, self.bypass_16b = row_units, bypass_16b
 
     @cute.jit
-    def __call__(self, ptrs: tuple, batch: Int32, width: Int32, stream: cuda.CUstream):
-        arrays = tuple(cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in ptrs)
-        self.seed_rows(arrays, width).launch(
-            grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
-            block=(_WARPS_PER_CTA * 32, 1, 1),
-            stream=stream,
-        )
+    def __call__(
+        self,
+        host_arg,
+        dev_arg,
+        meta_ptrs: tuple,
+        batch: Int32,
+        width: Int32,
+        stream: cuda.CUstream,
+    ):
+        meta = tuple(cute.make_tensor(p, cute.make_layout(_MAX_I64)) for p in meta_ptrs)
+        if cutlass.const_expr(self.bypass_16b):
+            self.seed_rows_16b(host_arg, dev_arg, meta, width).launch(
+                grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
+                block=(_WARPS_PER_CTA * 32, 1, 1),
+                stream=stream,
+            )
+        else:
+            host_t = cute.make_tensor(host_arg, cute.make_layout(_MAX_I64))
+            dev_t = cute.make_tensor(dev_arg, cute.make_layout(_MAX_I64))
+            self.seed_rows((host_t, dev_t, *meta), width).launch(
+                grid=(batch, _PERSISTENT_CTAS_PER_REQ, 1),
+                block=(_WARPS_PER_CTA * 32, 1, 1),
+                stream=stream,
+            )
+
+    @cute.kernel
+    def seed_rows_16b(
+        self, host_base: Int64, dev_base: Int64, meta: tuple, width: Int32
+    ):
+        keys, seeded, rids, full, hot = meta
+        b = Int64(cute.arch.block_idx()[0])
+        r = Int64(rids[b])
+        if (r > 0) and (seeded[r] == 0):
+            cta = cute.arch.block_idx()[1]
+            tid = cute.arch.thread_idx()[0]
+            warp = tid // 32
+            lane = tid % 32
+            base = b * Int64(width)
+            row_bytes = Int64(self.row) * 16
+            for s in range(
+                cta * _WARPS_PER_CTA + warp, width, _PERSISTENT_WARPS_PER_REQ
+            ):
+                g, d = Int64(full[base + s]), Int64(hot[base + s])
+                if (g > 0) and (d >= 0):
+                    h_row = host_base + g * row_bytes
+                    d_row = dev_base + d * row_bytes
+                    for col in range(lane, self.row, 32):
+                        off = Int64(col) * 16
+                        _copy_h2d_16b(h_row + off, d_row + off)
+                    if lane == 0:
+                        keys[d] = g
 
     @cute.kernel
     def seed_rows(self, arrays: tuple, width: Int32):

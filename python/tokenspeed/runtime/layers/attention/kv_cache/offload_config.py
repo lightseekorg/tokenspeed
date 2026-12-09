@@ -144,7 +144,13 @@ class KVOffloadConfig(KVOffloadPolicy):
         currents = self.request_slots * self.queries
         from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
 
-        table_slots, shared = hash_geometry(self.queries, self.topk, device=device)
+        table_slots, shared = hash_geometry(
+            self.queries,
+            self.topk,
+            hot=self.hot_tokens,
+            reserved=self.reserved_tokens,
+            device=device,
+        )
         hash_entries = 0 if shared else self.request_slots * table_slots
         selected = self.request_slots * self.queries * self.topk
         return {

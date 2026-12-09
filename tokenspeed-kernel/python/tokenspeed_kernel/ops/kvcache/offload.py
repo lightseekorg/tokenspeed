@@ -38,37 +38,90 @@ from tokenspeed_kernel.ops.kvcache.cute_dsl import (
 )
 
 _MAX_PACKED_SLOTS = 24 * 1024
+_MAX_RING_SLOTS = 4096
+_MAX_SHARED_ENTRIES = 65534
+
+
+def ring_table_slots(reserved: int) -> int:
+    """Power-of-two shared hash size (load <= 0.67) for reserved/ring tags."""
+    if reserved <= 0:
+        return 0
+    min_slots = max(2, (reserved * 3 + 1) // 2)
+    slots = 1 << (min_slots - 1).bit_length()
+    return slots if slots <= _MAX_RING_SLOTS else 0
+
+
+def _hash_plan(
+    queries: int,
+    topk: int,
+    *,
+    hot: int | None = None,
+    reserved: int = 0,
+    device: torch.device | str | None = None,
+) -> tuple[int, bool, int]:
+    """Return ``(table_slots, shared, ring_slots)`` for HashResolve."""
+    entries = queries * topk
+    if entries <= 0:
+        raise ValueError("offload selection width must be positive")
+    global_pow2 = 1 << (2 * entries - 1).bit_length()
+    if entries > _MAX_SHARED_ENTRIES or torch.version.hip is not None:
+        return global_pow2, False, 0
+    if device is None:
+        if not torch.cuda.is_available():
+            return global_pow2, False, 0
+    elif torch.device(device).type != "cuda":
+        return global_pow2, False, 0
+
+    limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    # HashResolve allocates 32 int32 scan counters, int64 current slots, an
+    # optional int64 ring table, the packed main table, and uint16 positions.
+    # Each allocation starts on a 16-byte boundary.
+    base_scratch = 32 * 4 + ((queries * 8 + 15) // 16) * 16 + entries * 2
+
+    # Prefer a single shared table when it fits: avoids a second hash pass.
+    three_half = ((entries * 3 + 1) // 2 + 1023) & ~1023
+    for slots in (global_pow2, three_half):
+        if slots <= _MAX_PACKED_SLOTS and slots * 8 + base_scratch <= limit:
+            return slots, True, 0
+
+    # When a single table overflows SMEM (e.g. W16 on SM90 or smaller-SMEM
+    # GPUs), pre-filter reserved/ring tags in a small power-of-two SMEM table
+    # so the main table only needs to hold min(entries, hot) ordinary keys.
+    ring_slots = ring_table_slots(reserved) if hot is not None else 0
+    if ring_slots > 0 and hot is not None and hot < entries:
+        ring_pow2 = 1 << (2 * hot - 1).bit_length()
+        ring_three_half = ((hot * 3 + 1) // 2 + 1023) & ~1023
+        ring_scratch = base_scratch + ring_slots * 8
+        for slots in (ring_pow2, ring_three_half):
+            if slots <= _MAX_PACKED_SLOTS and slots * 8 + ring_scratch <= limit:
+                return slots, True, ring_slots
+
+    return global_pow2, False, 0
 
 
 def hash_geometry(
-    queries: int, topk: int, *, device: torch.device | str | None = None
+    queries: int,
+    topk: int,
+    *,
+    hot: int | None = None,
+    reserved: int = 0,
+    device: torch.device | str | None = None,
 ) -> tuple[int, bool]:
     """Return table slots and shared placement on the cache device.
+
+    Prefers a single packed SMEM table when it fits. When a single table would
+    overflow SMEM and ``hot`` plus a bounded ``reserved`` region are supplied,
+    falls back to a two-tier SMEM plan that short-circuits reserved/ring tags
+    before main-table insertion so the main table only needs to size for
+    ``hot`` ordinary keys. Otherwise budgets a global table.
 
     With no explicit device, use the current CUDA device. CPU planning
     conservatively budgets a global table.
     """
-    entries = queries * topk
-    if entries <= 0:
-        raise ValueError("offload selection width must be positive")
-    pow2 = 1 << (2 * entries - 1).bit_length()
-    three_half = ((entries * 3 + 1) // 2 + 1023) & ~1023
-    if min(pow2, three_half) > _MAX_PACKED_SLOTS or torch.version.hip is not None:
-        return pow2, False
-    if device is None:
-        if not torch.cuda.is_available():
-            return pow2, False
-    elif torch.device(device).type != "cuda":
-        return pow2, False
-
-    limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
-    # HashResolve allocates 32 int32 scan counters, int64 current slots, the
-    # packed table, and uint16 positions. The table starts at a 16-byte boundary.
-    scratch = 32 * 4 + ((queries * 8 + 15) // 16) * 16 + entries * 2
-    for slots in (pow2, three_half):
-        if slots <= _MAX_PACKED_SLOTS and slots * 8 + scratch <= limit:
-            return slots, True
-    return pow2, False
+    slots, shared, _ = _hash_plan(
+        queries, topk, hot=hot, reserved=reserved, device=device
+    )
+    return slots, shared
 
 
 __all__ = [
@@ -78,6 +131,7 @@ __all__ = [
     "hash_geometry",
     "materialize",
     "reset_lru",
+    "ring_table_slots",
     "seed_locations",
     "seed_rows",
 ]

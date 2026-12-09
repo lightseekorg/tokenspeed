@@ -183,9 +183,12 @@ def cute_dsl_offload_materialize(
 
     topk = topk.contiguous()
     width = topk.shape[-1] * queries
-    from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
+    from tokenspeed_kernel.ops.kvcache.offload import _hash_plan
 
-    size, shared = hash_geometry(queries, topk.shape[-1], device=device.device)
+    reserved = stride - hot
+    size, shared, ring_size = _hash_plan(
+        queries, topk.shape[-1], hot=hot, reserved=reserved, device=device.device
+    )
     arrays = (
         topk,
         rids,
@@ -209,7 +212,7 @@ def cute_dsl_offload_materialize(
         ),
         cutlass.Int32(rids.numel()),
     )
-    geometry = (hot, stride, queries, width, size, shared)
+    geometry = (hot, stride, queries, width, size, shared, ring_size)
     _launch(
         ("hash", *geometry, *(t.dtype for t in arrays)),
         lambda: HashResolve(*geometry),
@@ -234,9 +237,10 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
 
     row_bytes = device.shape[1:].numel() * device.element_size()
     word, dtype = _copy_word(host, device)
+    bypass_16b = word == 16
     args = (
-        _ptr(host, dtype),
-        _ptr(device, dtype),
+        cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
+        cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
         _ptr(
             full_ids, cutlass.Int64 if full_ids.dtype == torch.int64 else cutlass.Int32
         ),
@@ -246,7 +250,7 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
     if full_ids.numel():
         _launch(
             ("copy", row_bytes, word, writeback, full_ids.dtype, hot_ids.dtype),
-            lambda: CopyRows(row_bytes // word, writeback),
+            lambda: CopyRows(row_bytes // word, writeback, bypass_16b),
             args,
             device.device,
         )
@@ -264,10 +268,11 @@ def cute_dsl_offload_copy_rows_compacted(
 
     row_bytes = device.shape[1:].numel() * device.element_size()
     word, dtype = _copy_word(host, device)
+    bypass_16b = word == 16
     miss_arrays = (miss_ids, miss_dst, miss_counts)
     args = (
-        _ptr(host, dtype),
-        _ptr(device, dtype),
+        cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
+        cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
         *(
             _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
             for t in miss_arrays
@@ -276,7 +281,7 @@ def cute_dsl_offload_copy_rows_compacted(
     )
     _launch(
         ("copy_compacted", row_bytes, word, width, *(t.dtype for t in miss_arrays)),
-        lambda: CopyRowsCompacted(row_bytes // word, width),
+        lambda: CopyRowsCompacted(row_bytes // word, width, bypass_16b),
         args,
         device.device,
     )
@@ -342,15 +347,18 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
     hot_rows = hot_rows.contiguous()
     row_bytes = device.shape[1:].numel() * device.element_size()
     word, dtype = _copy_word(host, device)
-    ptrs = (
-        _ptr(host, dtype),
-        _ptr(device, dtype),
-        *(
-            _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
-            for t in (keys, seeded, rids, history_rows, hot_rows)
-        ),
+    bypass_16b = word == 16
+    meta_ptrs = tuple(
+        _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
+        for t in (keys, seeded, rids, history_rows, hot_rows)
     )
-    args = (ptrs, cutlass.Int32(rids.numel()), cutlass.Int32(history_rows.shape[1]))
+    args = (
+        cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
+        cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
+        meta_ptrs,
+        cutlass.Int32(rids.numel()),
+        cutlass.Int32(history_rows.shape[1]),
+    )
     if rids.numel() and history_rows.shape[1]:
         _launch(
             (
@@ -359,7 +367,7 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
                 word,
                 *(t.dtype for t in (keys, seeded, rids, history_rows, hot_rows)),
             ),
-            lambda: SeedRows(row_bytes // word),
+            lambda: SeedRows(row_bytes // word, bypass_16b),
             args,
             device.device,
         )

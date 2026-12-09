@@ -94,20 +94,25 @@ The allocator and budget planner share per-entry widths, including int64
 
 Shared tables pack a positive 47-bit history ID and a 16-bit owner into a
 64-bit slot. A per-selection cache records the hash slot for miss detection and
-output mapping. `hash_geometry` prefers a power-of-two table and caps packed
-tables at 24,576 slots. Shared placement charges the packed table, the
-per-selection slot cache, the cached current slots (with alignment), and
-the 128-byte scan scratch against the device's per-CTA opt-in limit. W8 with
-Top-K 2048 uses 229,568 bytes per CTA. If the full allocation does not fit,
-the storage planner budgets a global table with int64 keys and int32 owners.
+output mapping. `hash_geometry` prefers a single power-of-two or 1.5x table
+(capped at 24,576 slots) when the full CTA scratch fits the device's opt-in
+SMEM limit (229,568 bytes for W8 with Top-K 2048). When a single table would
+overflow SMEM (for example W16 on SM90 or smaller-SMEM GPUs) and a bounded
+reserved/ring region is present, `HashResolve` switches to a two-tier SMEM plan
+that first indexes reserved/ring tags in a small power-of-two SMEM table so
+ring hits short-circuit before main-table insertion and the main table only
+needs to size for `hot` ordinary keys. If neither SMEM plan fits, the storage
+planner budgets a global table with int64 keys and int32 owners.
 Global `entry_dest` separates canonical destinations from the final output.
 Each request's first `miss_counts` pairs hold the compact miss list in
 first-occurrence order. A persistent copy grid reads those counts on the GPU
 and exits early for requests with no misses.
 
-CuTe row copies and seeding use 16-byte transfers when both base addresses and
-row sizes allow it, with 4-byte and byte transfers for smaller alignments.
-Current/seed/accepted/reset helpers also use CuTe. With prefetch enabled, the
+CuTe row copies and seeding use 16-byte L1-bypassing PTX transfers
+(`ld.global.cv.v2.b64` + `st.global.cg.v2.b64` for Host-to-device and
+`ld.global.cg.v2.b64` + `st.global.wt.v2.b64` for writeback) when both base
+addresses and row sizes are 16-byte aligned, falling back to 4-byte and byte
+transfers for smaller alignments. Current/seed/accepted/reset helpers also use CuTe. With prefetch enabled, the
 prefetch stream seeds the consumer, prepares its current-token write slots, and
 resolves and copies misses before recording readiness. The execution stream
 can run the intervening projections before joining that event. The caller joins
