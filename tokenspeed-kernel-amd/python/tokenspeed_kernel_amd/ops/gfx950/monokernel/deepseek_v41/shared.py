@@ -157,7 +157,6 @@ def _stage_groups(
     GP: gl.constexpr = triton.next_power_of_2(GROUPS)
     NW: gl.constexpr = gl.num_warps()
     l2: gl.constexpr = gl.BlockedLayout([1, 16], [4, 16], [NW, 1], [1, 0])
-    r = gl.arange(0, 16, gl.SliceLayout(1, l2))
     k = gl.arange(0, 32 * GP, gl.SliceLayout(0, l2))[None, :]
     rb = gl.convert_layout(row_byte, gl.SliceLayout(1, l2))[:, None]
     lv = gl.convert_layout(live, gl.SliceLayout(1, l2))[:, None]
