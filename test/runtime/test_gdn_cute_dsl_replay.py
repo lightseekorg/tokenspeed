@@ -80,6 +80,7 @@ class VerifyCase:
     value_head_dim: int
     vheads: int
     parents: list[list[int]] | None
+    execution_slots: torch.Tensor | None
 
     @property
     def state(self):
@@ -191,6 +192,11 @@ def make_case(
             A_log=rand((vheads,), torch.float32) * 0.1,
             dt_bias=rand((vheads,), torch.float32) * 0.1,
         )
+        execution_slots = (
+            torch.full((_BATCH,), _BATCH + 1, dtype=torch.int64, device="cuda")
+            if history_capacity is not None
+            else None
+        )
     config, spec = _mamba_config_pair(
         torch,
         heads=_HEADS,
@@ -214,6 +220,8 @@ def make_case(
         defer_recurrent_state=defer_recurrent_state,
     )
     backend.set_kv_pool(pool)
+    if execution_slots is not None:
+        backend.bind_execution_slots(execution_slots)
     with arena.memory_saver_adapter.named_region("attention_state"):
         backend.init_cuda_graph_state(_BATCH)
         if preallocate_workspace:
@@ -226,7 +234,15 @@ def make_case(
         ]
         backend.bind_tree_verify(_tree_verify_inputs(parents))
     return VerifyCase(
-        backend, pool, inputs, tokens, head_dim, value_head_dim, vheads, parents
+        backend,
+        pool,
+        inputs,
+        tokens,
+        head_dim,
+        value_head_dim,
+        vheads,
+        parents,
+        execution_slots,
     )
 
 
@@ -390,7 +406,8 @@ def test_verify_falls_back_for_unsupported_or_state_writing_calls(
         tree=tree,
         defer_recurrent_state=False,
     )
-    case.refresh(actual_bs=1, read_pages=(1, 2), for_graph_replay=False)
+    actual_bs = 1
+    case.refresh(actual_bs=actual_bs, read_pages=(1, 2), for_graph_replay=False)
     before = case.state.clone()
     output, selected = recorded_forward(case, tmp_path / "verify.json")
     expected = "triton_gdn_decode_mtp"
@@ -417,7 +434,8 @@ def test_verify_falls_back_for_unsupported_or_state_writing_calls(
     assert case.backend._verify_reads_committed_recurrent_state == (
         not replay and selected == "triton_gdn_decode_mtp"
     )
-    assert output.isfinite().all()
+    # Verify kernels may leave padded outputs undefined.
+    assert output[:, : actual_bs * tokens].isfinite().all()
     if replay:
         assert torch.equal(case.state, before)
 

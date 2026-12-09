@@ -1045,7 +1045,8 @@ def _gdn_pending():
     return GdnPendingState(
         torch.empty(2, MAX_BS * 4, 128 + 2 * 128 + 4, dtype=torch.bfloat16),
         torch.zeros(2, 2, 2),
-        slot_count=POOL_ROWS,
+        request_slot_count=POOL_ROWS,
+        execution_slot_count=MAX_BS + 2,
         verify_width=4,
         history_capacity=16,
         geometry=(1, 2, 128, 128),
@@ -1059,7 +1060,9 @@ def _gdn_pending():
 
 def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization():
     owner = _gdn_pending()
-    _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+    _assert_slot_state_complete(
+        owner, exporter=owner, slot_domains={POOL_ROWS, MAX_BS + 2}
+    )
     owner.records[3] = torch.tensor([7, -1, 100, -1])
     layout = SlotStateLayout([owner])
     image = torch.empty(layout.nbytes, dtype=torch.uint8)

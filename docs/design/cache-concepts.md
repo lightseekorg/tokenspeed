@@ -3900,12 +3900,13 @@ request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
-With retained GDN history, the two banks track ownership and accepted
-counts while the records themselves follow resident request slots. Each
-record holds FP32 normalized keys, corrections, and one log decay per
-value head. The cache recipe reserves that storage for all resident slots
-before sizing the arena. Retirement folds the records into the same dense
-State pages used for snapshots and transfers.
+With retained GDN history, the two banks track ownership, accepted counts
+and each pending row's execution slot. The FP32 records hold normalized
+keys, corrections and one log decay per value head. The cache recipe
+reserves them for `RequestSlotLayout(max_bs).capacity` rows, the same
+execution-slot layout used by KDA. Retirement looks up the old owner by
+request slot and folds its records into the dense State pages before the
+execution slot is reused or those pages are snapshotted or transferred.
 
 ## Hybrid recovery eviction
 

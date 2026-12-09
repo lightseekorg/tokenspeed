@@ -427,18 +427,18 @@ class QwenGDNRecipe(CacheRecipe):
             from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
             from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
                 deferred_gdn_metadata_bytes,
-                gdn_retained_record_bytes,
+                gdn_retained_workspace_bytes,
             )
 
             geometry = (key_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
             dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[state_dtype]
-            slot_count = RequestSlotLayout(
+            request_slot_count = RequestSlotLayout(
                 self.attn_config.max_resident_requests
             ).capacity
             metadata = deferred_gdn_metadata_bytes(
                 layers=num_layers,
                 capacity=self.attn_config.max_bs,
-                slot_count=slot_count,
+                request_slot_count=request_slot_count,
             )
             history_capacity = self.server_args.gdn_history_capacity
             if history_capacity is not None:
@@ -448,9 +448,12 @@ class QwenGDNRecipe(CacheRecipe):
                     raise ValueError(
                         "this platform does not support the configured GDN retained verify"
                     )
-                retained = gdn_retained_record_bytes(
+                retained = gdn_retained_workspace_bytes(
                     layers=num_layers,
-                    slot_count=slot_count,
+                    batch_capacity=self.attn_config.max_bs,
+                    execution_slot_count=RequestSlotLayout(
+                        self.attn_config.max_bs
+                    ).capacity,
                     history_capacity=history_capacity,
                     geometry=geometry,
                 )

@@ -51,8 +51,8 @@ not cross a state transition or outlive the request.
 
 Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
 `Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
-workspace outside KV pages (e.g. KDA retained decode records) so it does not
-grow with `max_resident_requests`:
+workspace outside KV pages, including GDN and KDA retained decode records.
+Its capacity follows `max_batch_size`.
 
 - **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
   acquisition).

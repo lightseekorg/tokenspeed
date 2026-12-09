@@ -3190,9 +3190,14 @@ of the dense checkpoint and appends its candidates in FP32. Acceptance
 commits the convolution and advances the shared record count by the
 accepted prefix length. The next verify overwrites rejected candidates.
 
+Retained records use the request's execution slot. The metadata banks keep
+the execution-slot ID so reuse requires a matching owner and writeback can
+find the old records before a new request takes the slot.
+
 Preparation folds a row's accepted records into its dense page when the
 next full window would exceed capacity. Stopped rows and page moves commit
 immediately. Dropouts, prefill, mixed forwards, and request retirement use
 the existing materialization boundaries. Eager and captured verification
-use the same history and metadata buffers. The arena is reserved with the
-verify workspace and uses the CPU-backed `attention_state` region.
+use the same history and metadata buffers, including execution-slot IDs
+refreshed in place. The arena is reserved with the verify workspace and uses
+the CPU-backed `attention_state` region.

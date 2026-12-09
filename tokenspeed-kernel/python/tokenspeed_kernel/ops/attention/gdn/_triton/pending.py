@@ -41,8 +41,8 @@ def _owned_replay(records, row_slots, generations, valid, slot, C, S):
 
 
 @triton.jit(
-    do_not_specialize=["C", "B", "S", "N", "T", "MAX_HISTORY"],
-    do_not_specialize_on_alignment=["input_slots"],
+    do_not_specialize=["C", "B", "S", "execution_slot_count", "N", "T", "MAX_HISTORY"],
+    do_not_specialize_on_alignment=["input_slots", "input_execution_slots"],
 )
 def pending_metadata(
     records,
@@ -54,6 +54,8 @@ def pending_metadata(
     bank,
     rows,
     slots,
+    current_execution_slots,
+    bank_execution_slots,
     immediate,
     current_steps,
     current_stopped,
@@ -63,6 +65,7 @@ def pending_metadata(
     group_indices,
     request_workspaces,
     input_slots,
+    input_execution_slots,
     input_frontier,
     input_stopped,
     input_accepted,
@@ -71,6 +74,7 @@ def pending_metadata(
     C,
     B,
     S,
+    execution_slot_count,
     N,
     T,
     MAX_HISTORY,
@@ -105,7 +109,20 @@ def pending_metadata(
         usable &= tl.load(generations + tl.maximum(code, 0)) == tl.load(record)
         usable &= tl.load(record + 2) == tl.load(input_frontier + slot)
         if RETAIN_HISTORY:
+            execution_slot = tl.load(input_execution_slots + row, row < B, 0)
+            has_execution_slot = (execution_slot > 0) & (
+                execution_slot < execution_slot_count - 1
+            )
+            usable &= has_execution_slot
+            usable &= (
+                tl.load(bank_execution_slots + tl.maximum(code, 0), usable, 0)
+                == execution_slot
+            )
             usable &= tl.load(steps + tl.maximum(code, 0)) <= MAX_HISTORY
+            tl.store(
+                current_execution_slots + row,
+                tl.where(live & has_execution_slot, execution_slot, 0),
+            )
         else:
             # At verify time each layer can use the same matched prefix.
             length = tl.load(steps + tl.maximum(code, 0), usable, 0)
@@ -162,6 +179,9 @@ def pending_metadata(
         old_code = tl.load(rows + row).to(tl.int64)
         length = count
         if RETAIN_HISTORY:
+            execution_slot = tl.load(current_execution_slots + row)
+            live &= execution_slot > 0
+            tl.store(bank_execution_slots + new_code, execution_slot)
             length += tl.load(steps + old_code, old_code >= 0, 0)
         defer = live & (length > 0) & ~tl.load(current_stopped + row) & same_pages
         if old_code >= 0:

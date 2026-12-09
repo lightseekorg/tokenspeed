@@ -1539,6 +1539,7 @@ def gdn_pending_metadata(
     operation: str,
     buffers: dict[str, torch.Tensor],
     input_slots: torch.Tensor,
+    input_execution_slots: torch.Tensor,
     input_frontier: torch.Tensor,
     input_stopped: torch.Tensor,
     input_accepted: torch.Tensor,
@@ -1563,6 +1564,8 @@ def gdn_pending_metadata(
             current row mappings and group indices; payload determines dtype.
         input_slots: Current padded request slots for snapshot, or requested
             unique slots for select_slots and discard_slots.
+        input_execution_slots: Execution slots of the snapshot rows, read
+            when retained history is enabled.
         input_frontier: Slot-indexed logical cache lengths for snapshot/facts.
         input_stopped: Slot-indexed stop flags for accept_facts.
         input_accepted: Current batch's stop-truncated accepted lengths.
@@ -1585,6 +1588,7 @@ def gdn_pending_metadata(
         operation=operation,
         buffers=buffers,
         input_slots=input_slots,
+        input_execution_slots=input_execution_slots,
         input_frontier=input_frontier,
         input_stopped=input_stopped,
         input_accepted=input_accepted,
