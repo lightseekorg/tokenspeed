@@ -2809,10 +2809,11 @@ def test_dsa_dense_prefill_unsplit_fp8_tiles_match_the_decode_kernel(
     num_heads,
 ) -> None:
     # An unsplit FP8 prefill (1024 tokens) runs the prefill kernel whose
-    # softmax stays in the score product's layout: within the order of its
-    # row sums of the decode kernel's unsplit launch, and as close to the
-    # fp32 reference, over rows with no, one, a tile and a bit, or a share
-    # of invalid keys, in one and two 16-head blocks.
+    # softmax stays in the score product's layout and whose probabilities
+    # round to FP8 at 2^8 their value: within the order of its row sums and
+    # that rounding of the decode kernel's unsplit launch, and as close to
+    # the fp32 reference, over rows with no, one, a tile and a bit, or a
+    # share of invalid keys, in one and two 16-head blocks.
     device = "cuda"
     tokens, num_slots, topk = 1024, 4160, 2048
     softmax_scale = 576**-0.5

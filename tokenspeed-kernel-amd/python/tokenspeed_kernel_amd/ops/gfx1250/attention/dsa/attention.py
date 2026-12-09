@@ -54,6 +54,11 @@ _GFX1250_COMPUTE_UNITS = 256
 # (12 heads over 217k-token rows: 160 tokens 34.0 -> 27.6 us on 4 splits,
 # 288 tokens 53.8 -> 42.7 on 2, 448 tokens 56.4 -> 53.7 on 2; MI455X).
 _PREFILL_SPLIT_WAVES = 4
+# The unsplit prefill kernel rounds each tile's probabilities to FP8 at 2^8
+# times their value and divides the output by it: probabilities under FP8
+# e4m3's normal range (2^-6), which a sharp softmax leaves, keep 8 binades
+# more, and those in it round as before.
+_PREFILL_P_SCALE = tl.constexpr(256.0)
 # Value columns and warps of one projected-reduction program.
 _PROJECT_BLOCK_N = 64
 _PROJECT_NUM_WARPS = 8
@@ -664,7 +669,9 @@ def _dsa_prefill_wmma_tile(
     ] + gl.convert_layout(wave_sums, l_part.type.layout)
     if gl.max((m_new > m_i).to(gl.int32), axis=0) > 0:
         acc = acc * gl.convert_layout(alpha[:, None], pv_layout)
-    probs = probs.to(lora_buffer.dtype, fp_downcast_rounding="rtne")
+    probs = (probs * _PREFILL_P_SCALE).to(
+        lora_buffer.dtype, fp_downcast_rounding="rtne"
+    )
     v_lora = lora_buffer.load(v_dot_layout)
     p_dot = gl.convert_layout(probs, p_dot_layout)
     acc = gl.amd.cdna5.wmma(p_dot, v_lora, acc)
@@ -888,7 +895,7 @@ def _dsa_prefill_wmma_kernel(
     )
     d_out = gl.arange(0, KV_LORA_RANK, layout=gl.SliceLayout(0, q_lora_load_layout))
     denom = gl.convert_layout(gl.sum(l_part, axis=1), gl.SliceLayout(1, pv_layout))
-    denom = gl.where(denom > 0.0, denom, 1.0)
+    denom = gl.where(denom > 0.0, denom, 1.0) * _PREFILL_P_SCALE
     result = gl.convert_layout(
         (acc / denom[:, None]).to(out.dtype.element_ty), q_lora_load_layout
     )
