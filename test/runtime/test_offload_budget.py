@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 import tokenspeed_engine.scheduler as ts
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
@@ -444,12 +445,9 @@ def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
 def test_host_region_binds_to_gpu_numa_node(monkeypatch):
     from contextlib import contextmanager
 
-    from tokenspeed_kernel.platform import current_platform
-
     from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 
-    # The arena's offload workspace resets its LRU with the CuTe kernels.
     if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
         pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
 
