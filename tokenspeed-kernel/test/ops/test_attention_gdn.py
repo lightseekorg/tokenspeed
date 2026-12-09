@@ -26,6 +26,7 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     gdn_l2norm_clamped,
     torch_gdn_recurrence,
 )
+from tokenspeed_kernel.ops.attention import gdn as gdn_module
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
     GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
@@ -1749,12 +1750,18 @@ def _branch_points(parents: list[int]) -> set[int]:
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
-    device: str, state_dtype: torch.dtype, require
+    device: str, state_dtype: torch.dtype, require, monkeypatch
 ):
     """ReplaySSM tree verify: branch-point states go to the intermediate buffer,
     children reload from it, the pool is untouched, and outputs match the
     pool-row tree."""
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
+    # gfx950 verifies a 6-node tree chunked; this covers the step-by-step one.
+    monkeypatch.setattr(
+        gdn_module,
+        "gdn_tree_verify_chunked_min_nodes",
+        lambda state_dtype: GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1,
+    )
 
     T = 6
     q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
@@ -1915,7 +1922,7 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
             out_idx,
         )
     buffer = None
-    if gdn_tree_verify_needs_node_states(T):
+    if gdn_tree_verify_needs_node_states(T, state_dtype=pool.dtype):
         buffer = torch.empty(B, T, *pool.shape[1:], device=q.device, dtype=pool.dtype)
     return (
         gdn_decode_mtp(
@@ -1932,7 +1939,7 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
     )
 
 
-@pytest.mark.parametrize("T", [7, 8, 14, 16, 17, 33, 64])
+@pytest.mark.parametrize("T", [3, 5, 7, 8, 14, 16, 17, 33, 64])
 @pytest.mark.parametrize(
     ("dtype", "state_dtype"),
     [
@@ -1944,7 +1951,8 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
 def test_gdn_decode_mtp_random_trees_match_float64_reference(
     device: str, T: int, dtype: torch.dtype, state_dtype: torch.dtype, require
 ):
-    """Random multi-root trees and a chain on both sides of the chunked sizes, both state modes."""
+    """Random multi-root trees and a chain on both sides of the chunked sizes
+    (from 3 nodes over a bf16 state on gfx950), both state modes."""
     require("attention", "gdn_decode_mtp", "triton", dtype, "q")
     q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
         device=device,
