@@ -538,8 +538,9 @@ def _cache_backend_name(
 ) -> str:
     """Identify the cache producer, including MSA's dense sub-backend.
 
-    This is startup compatibility metadata only. MSA still constructs its
-    dense/sparse routers from the original config, on the common path.
+    This is startup compatibility metadata only. MSA builds its dense router
+    from an MHA compute view of the config (see ``MSAHybridAttnBackend``) and
+    its sparse router from the original config. Both share the same cache pool.
     """
     name = full_attn_backend_name or _get_default_backend_name(arch)
     if isinstance(softmax_attn, MSAConfig):

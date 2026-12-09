@@ -164,6 +164,10 @@ def test_minimax_m3_attention_family_selects_msa() -> None:
     assert model_config.attention_arch is AttentionArch.MSA
 
 
+# These fixtures isolate attention-config generation and CPU router/cache binding.
+# ModelConfig performs checkpoint discovery; ServerArgs also resolves launch
+# topology and hardware-dependent defaults. Keep those startup paths out of this
+# check. The attention specs, routers and cache pool constructed below are real.
 def _msa_model_config() -> SimpleNamespace:
     config = _tiny_config()
     return SimpleNamespace(
