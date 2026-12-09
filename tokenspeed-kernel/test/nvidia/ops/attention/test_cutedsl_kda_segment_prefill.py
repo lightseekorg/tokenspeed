@@ -97,6 +97,9 @@ def _selected():
 
 
 def _identity_scans(plan, sequences):
+    # A plan with no segment slots has a one-column table and splits nothing.
+    if plan.segment_slots == 0:
+        return 0
     return plan.segment_table[SEQUENCE_SEGMENTS.value, sequences].item()
 
 
