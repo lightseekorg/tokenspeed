@@ -80,6 +80,7 @@ def _sharded_layer(rank: int, *, kv_cache_dtype, spec_width: int, index_topk: in
         index_topk=index_topk,
         kvp_size=2,
         kvp_rank=rank,
+        index_k_format="fp8_scaled",
     )
     _rank_heads(stack[0], rank)
     return stack
@@ -187,6 +188,7 @@ def _selection_case(
         index_topk=512,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
     )
     with torch.no_grad():
         for source, target in zip(

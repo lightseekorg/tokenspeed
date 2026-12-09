@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -98,6 +99,31 @@ def split_index_k_rows(
     if index_k_format == "mxfp4":
         raise NotImplementedError("no top-k leaf takes mxfp4 workspace rows")
     return packed.view(index_k_plane_dtype(index_k_format)), None
+
+
+@dataclass(frozen=True)
+class IndexKPack:
+    """The rows of :meth:`DSATokenToKVPool.set_index_k_buffer_and_pack_query`.
+
+    Attributes:
+        loc: ``[rows]`` cache slots of the keys.
+        index_k: ``[rows, index_head_dim]`` pre-norm keys in the model dtype.
+        write_mask: Optional bool ``[rows]`` ownership mask of the keys.
+        key_norm: The LayerNorm the keys still need.
+        query: ``[rows, heads, index_head_dim]`` BF16 index queries.
+        codes: Contiguous uint8 ``[rows, heads, index_head_dim / 2]`` that
+            receives the queries' E2M1 codes.
+        scales: Contiguous int32 ``[rows, heads]`` that receives their UE8M0
+            scale words.
+    """
+
+    loc: torch.Tensor
+    index_k: torch.Tensor
+    write_mask: torch.Tensor | None
+    key_norm: LayerNorm
+    query: torch.Tensor
+    codes: torch.Tensor
+    scales: torch.Tensor
 
 
 class DSATokenToKVPool(MLATokenToKVPool):
@@ -464,58 +490,48 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def set_index_k_buffer_and_pack_query(
         self,
         layer_id: int,
-        loc: torch.Tensor,
-        index_k: torch.Tensor,
+        pack: IndexKPack,
         *,
-        write_mask: torch.Tensor | None,
-        key_norm: LayerNorm,
-        query: torch.Tensor,
         mla_rope: MLARopeSetKVBufferLaunch | None = None,
         mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Write pre-norm index keys into an mxfp4 plane and pack the same rows'
-        queries to mxfp4 in one launch.
+    ) -> None:
+        """Write ``pack``'s pre-norm index keys into an mxfp4 plane and pack
+        the same rows' queries into its ``codes`` and ``scales`` in one launch.
 
         The plane receives exactly the bytes ``set_index_k_buffer(...,
-        key_norm=key_norm)`` writes, and the query comes back exactly as
-        ``dsa_quantize_index_query_mxfp4`` returns it.
+        key_norm=pack.key_norm)`` writes, and the outputs hold exactly what
+        ``dsa_quantize_index_query_mxfp4`` returns.
 
         Args:
             layer_id: The indexer layer whose plane to write.
-            loc: ``[rows]`` cache slots of the keys.
-            index_k: ``[rows, index_head_dim]`` pre-norm keys in the model dtype.
-            write_mask: Optional bool ``[rows]`` ownership mask of the keys.
-            key_norm: The LayerNorm the keys still need.
-            query: ``[rows, heads, index_head_dim]`` BF16 index queries.
+            pack: The keys, the queries, and the outputs.
             mla_rope: Optional NoPE MLA query assembly and latent write of the
                 same rows for the launch to make too
-                (``mla_rope_set_kv_buffer_args``).
+                (``mla_prologue_write_args``), where ``mla_write_folds`` holds.
             mla_absorb: Optional ``(q_nope, w_kc, out)`` MLA query absorption
-                for the launch to make too, with ``mla_rope``.
-
-        Returns:
-            uint8 ``[rows, heads, index_head_dim / 2]`` E2M1 codes and int32
-            ``[rows, heads]`` UE8M0 scale words.
+                for the launch to make too, with ``mla_rope``, where
+                ``mla_query_absorb_folds`` holds.
         """
         if self.index_k_format != "mxfp4":
             raise ValueError(
                 "the fused index-K write and query pack takes an mxfp4 plane"
             )
-        if index_k.dtype != self.model_dtype:
+        if pack.index_k.dtype != self.model_dtype:
             raise ValueError(
                 f"the fused index-K write takes {self.model_dtype} keys, got "
-                f"{index_k.dtype}"
+                f"{pack.index_k.dtype}"
             )
-        return index_k_layernorm_scatter_and_pack_query(
+        index_k_layernorm_scatter_and_pack_query(
             self.get_index_k_buffer(layer_id),
-            index_k.view(-1, self.index_head_dim),
-            key_norm.weight,
-            key_norm.bias,
-            loc,
-            query,
-            eps=key_norm.variance_epsilon,
+            pack.index_k.view(-1, self.index_head_dim),
+            pack.key_norm.weight,
+            pack.key_norm.bias,
+            pack.loc,
+            pack.query,
+            eps=pack.key_norm.variance_epsilon,
             page_size=self.index_k_page_size,
-            write_mask=write_mask,
+            write_mask=pack.write_mask,
+            out=(pack.codes, pack.scales),
             mla_rope=mla_rope,
             mla_absorb=mla_absorb,
         )

@@ -479,6 +479,21 @@ otherwise hands the rows to the ordinary absorption and prologue. A prefill
 chunk that writes fewer latent rows than it runs (`cache_num_tokens`) keeps
 the ordinary path.
 
+A DSA decode round of NoPE rows with an mxfp4 index-K plane hands its
+index-K write and query-packing launch, with buffers for the packed index
+queries, to the absorbed prologue's entry
+(`DeepseekV3AttentionMLA.forward_absorb_qkv_proj`), which returns only the
+attention query. That launch's dispatch decides what else it makes: the
+prologue's write where `mla_write_folds` holds (the `triton` MLA prologue
+solution writes the rows, and `mla_prologue_write_args` builds its write),
+and the query absorption too where `mla_query_absorb_folds` holds (gfx950)
+and neither bitwise numerics nor the direct FP8 projection takes it. A
+separate absorption keeps its place: ahead of the launch where the launch
+reads the absorbed query, otherwise after it. Where the write does not fold,
+the launch runs alone and the ordinary absorption and prologue follow. The
+launch records the fork point of the round's top-k, which therefore still
+runs on its stream fork beside whatever follows the launch.
+
 <a id="adding-a-fused-kernel"></a>
 ## Add a fused kernel
 

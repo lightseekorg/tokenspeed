@@ -2380,6 +2380,7 @@ def _k31_attention_stack(
     index_topk: int,
     kvp_size: int,
     kvp_rank: int,
+    index_k_format: str,
     full_blocks: int = 0,
     context_len: int = 4096,
     q_lora_rank: int = 128,
@@ -2387,7 +2388,8 @@ def _k31_attention_stack(
 ):
     """A real K3.1 sparse MLA layer (id 3) over the K3.1 pool and the DSA
     router, at TP8's 12 local heads and K3's latent geometry (a narrow q
-    latent unless ``q_lora_rank`` asks for the checkpoint's 1536).
+    latent unless ``q_lora_rank`` asks for the checkpoint's 1536), with
+    index keys stored in ``index_k_format``.
 
     With ``kvp_size > 1`` the layer is one rank of a KVP group that is also
     its attention-TP group: the pool holds the rank's share of the
@@ -2419,7 +2421,9 @@ def _k31_attention_stack(
     from tokenspeed.runtime.models.deepseek_v3 import _prepare_mla_kv_b_proj_weights
     from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
 
-    recipe = kimi_recipe(dsa_index_k_format="fp8_scaled", kv_cache_dtype=kv_cache_dtype)
+    recipe = kimi_recipe(
+        dsa_index_k_format=index_k_format, kv_cache_dtype=kv_cache_dtype
+    )
     kvp_group = tuple(range(kvp_size))
     dsa = dataclasses.replace(
         recipe.attn_config.component(DSAConfig),
@@ -2561,7 +2565,9 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-    from tokenspeed.runtime.layers.attention.configs.dsa import index_k_row_bytes
+    from tokenspeed.runtime.layers.attention.kv_cache.dsa import IndexKPack
+    from tokenspeed.runtime.layers.layernorm import LayerNorm
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 8192)
@@ -2573,6 +2579,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="mxfp4",
     )
     packed = torch.zeros(
         (tokens, heads * 192 + 4096), device="cuda", dtype=torch.bfloat16
@@ -2587,6 +2594,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         attention.w_kc[:, 0, :] = 1.0625
         attention.w_kc[:, 1, :] = 1
     latent = torch.randn(tokens, 576, device="cuda", dtype=torch.bfloat16)
+    positions = torch.zeros(tokens, device="cuda", dtype=torch.int64)
     slots = torch.arange(128, 128 + tokens, device="cuda", dtype=torch.int64)
     ctx = ForwardContext(
         attn_backend=router,
@@ -2597,39 +2605,42 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         forward_mode=ForwardMode.DECODE,
         output_layout=ForwardOutputLayout(0, 0, tokens // 5, 5),
     )
-    index_cache = torch.zeros(
-        (512, index_k_row_bytes(128, "mxfp4")), device="cuda", dtype=torch.uint8
-    )
     keys = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
     index_query = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
-    norm_weight = torch.ones(128, device="cuda")
-    norm_bias = torch.zeros(128, device="cuda")
-
-    def write_index(cache, **kwargs):
-        return index_k_layernorm_scatter_and_pack_query(
-            cache,
-            keys,
-            norm_weight,
-            norm_bias,
-            slots,
-            index_query,
-            eps=1e-6,
-            page_size=64,
-            write_mask=None,
-            **kwargs,
-        )
-
+    key_norm = LayerNorm(128, eps=1e-6).cuda()
+    index_cache = pool.get_index_k_buffer(3)
+    index_cache.zero_()
     reference_cache = torch.zeros_like(index_cache)
-    expected_index = write_index(reference_cache)
+    expected_index = index_k_layernorm_scatter_and_pack_query(
+        reference_cache,
+        keys,
+        key_norm.weight,
+        key_norm.bias,
+        slots,
+        index_query,
+        eps=key_norm.variance_epsilon,
+        page_size=pool.index_k_page_size,
+        write_mask=None,
+    )
+    pack = IndexKPack(
+        loc=slots,
+        index_k=keys,
+        write_mask=None,
+        key_norm=key_norm,
+        query=index_query,
+        codes=torch.empty(tokens, 32, 64, device="cuda", dtype=torch.uint8),
+        scales=torch.empty(tokens, 32, device="cuda", dtype=torch.int32),
+    )
 
     def run():
-        query, write, _ = attention._index_launch_prologue(q, latent, ctx, slots)
-        return query, write_index(index_cache, **write)
+        return attention.forward_absorb_qkv_proj(
+            q, latent, positions, ctx, slots, index_pack=pack, fork=StreamFork(None)
+        )
 
     run()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        query, actual_index = run()
+        query = run()
     graph.replay()
 
     # 1.0625 + 2^-10 rounds directly to FP8 1.125; a BF16 intermediate gives 1.0.
@@ -2643,7 +2654,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         latent.to(torch.float8_e4m3fn).view(torch.uint8),
     )
     assert torch.equal(index_cache, reference_cache)
-    for actual, expected in zip(actual_index, expected_index):
+    for actual, expected in zip((pack.codes, pack.scales), expected_index):
         assert torch.equal(actual, expected)
 
 
@@ -2852,6 +2863,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
     )
     if fused_query:
         attention.fuse_query_projections()
@@ -2914,6 +2926,7 @@ def test_the_decode_chain_entry_attends_like_forward(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
     )
     indexer = attention.indexer
     prompt = 40
@@ -3042,6 +3055,7 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
         full_blocks=num_blocks,
         context_len=max(4096, 2 * total),
     )
@@ -3253,6 +3267,7 @@ def test_a_decode_chain_round_runs_the_fused_front(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
         full_blocks=num_blocks,
         context_len=max(4096, 2 * total),
         q_lora_rank=1536,
@@ -3422,6 +3437,7 @@ def test_decode_rounds_fork_the_top_k_only_on_nvidia(monkeypatch, nvidia) -> Non
         index_topk=64,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
         alt_stream=aux,
     )
     assert attention.decode_topk_fork.aux_stream is (aux if nvidia else None)
@@ -3461,6 +3477,7 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
         full_blocks=num_blocks,
         context_len=max(4096, 2 * total),
         q_lora_rank=1536,
@@ -3622,6 +3639,7 @@ def test_k31_extend_over_a_cached_prefix_matches_one_prefill(
                 index_topk=index_topk,
                 kvp_size=1,
                 kvp_rank=0,
+                index_k_format="fp8_scaled",
                 full_blocks=num_blocks,
                 context_len=max(4096, 2 * history),
             )
@@ -4120,6 +4138,7 @@ def test_k31_attention_replays_a_padded_breakable_prefill_capture(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
     )
     requests, prefix_lens, new_lens, blocks = _PADDED_CASES[case]
     # Each request's prompt plus the token its decode step feeds.
@@ -4219,6 +4238,7 @@ def test_k31_decode_graph_replays_after_a_padded_prefill_capture_and_replay(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
     )
 
     def forward(positions, states, ctx):
@@ -4326,6 +4346,7 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        index_k_format="fp8_scaled",
     )
     requests, prefix_lens, new_lens, blocks = _PADDED_CASES["prefix_and_fresh"]
     hidden = [
