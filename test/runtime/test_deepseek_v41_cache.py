@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import os
+import random
 import sys
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -307,7 +308,9 @@ def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
     )
     attended = []
 
-    def fused_attention(q, cache, *args, out=None):
+    def fused_attention(q, cache, *args, positions_nonnegative, out=None):
+        # Decode positions carry negative graph padding the kernel clamps.
+        assert positions_nonnegative is False
         # Read the SWA field the way attention would: after the write.
         attended.append((cache.clone(), args[0], args[1]))
         return (q, q) if out is None else out
@@ -5828,3 +5831,659 @@ def test_v41_read_range_ignores_global_groups_outside_the_layer_view():
     backend.validate_cache_pool(view)
     with pytest.raises(ValueError, match="V4.1 v41.global_r2 attention read slot"):
         backend.validate_cache_pool(pool)
+
+
+def _reference_swa_plan_sort(backend, positions, spans, forward_mode):
+    """Per-request sort/searchsorted reference for canonical SWA query plans."""
+    plans = []
+    for span in spans:
+        if not span.count:
+            continue
+        rows = slice(span.offset, span.offset + span.count)
+        current_positions = positions[rows]
+        prefix_positions = torch.arange(
+            span.swa_prefix_begin, span.prefix, device=backend.device
+        )
+        prefix_slots = backend.cache_slots(
+            SWA,
+            prefix_positions,
+            torch.full_like(prefix_positions, span.request),
+            forward_mode,
+        )
+        keys, order = torch.cat((prefix_positions, current_positions)).sort()
+        wanted = current_positions[:, None] - torch.arange(
+            127, -1, -1, device=backend.device
+        )
+        lookup = torch.searchsorted(keys, wanted.contiguous()).clamp_max(
+            keys.numel() - 1
+        )
+        indices = (
+            order[lookup]
+            .masked_fill((wanted < 0) | (keys[lookup] != wanted), -1)
+            .to(torch.int32)
+        )
+        plans.append(
+            (span.request, rows, span.prefix + span.count - 1, prefix_slots, indices)
+        )
+    return plans
+
+
+class _ReferenceBatch(NamedTuple):
+    """Per-request arange reference of one V41PrefillBatch."""
+
+    kv_rows: int
+    history_rows: int
+    query_rows: torch.Tensor
+    prefix_source: torch.Tensor
+    prefix_target: torch.Tensor
+    current_source: torch.Tensor
+    current_target: torch.Tensor
+    swa_indices: torch.Tensor
+    history_base: torch.Tensor
+    history_slots: torch.Tensor | None
+
+
+def _reference_prefill_batches(backend, ref_plans, owner, forward_mode):
+    """Per-request arange reference for _prefill_layout's batches."""
+    ratio = backend.spec.compress_ratios[owner] if owner >= 0 else 0
+    groups, pending, used_rows, prefix_offset = [], [], 0, 0
+    for request, rows, last, prefix_slots, local_swa in ref_plans:
+        history = (last + 1) // ratio if owner >= 0 else 0
+        need = history + prefix_slots.numel() + rows.stop - rows.start
+        if pending and used_rows + need > backend._prefill_kv_rows:
+            groups.append(pending)
+            pending, used_rows = [], 0
+        pending.append((request, rows, last, prefix_slots, local_swa, prefix_offset))
+        used_rows += need
+        prefix_offset += prefix_slots.numel()
+    if pending:
+        groups.append(pending)
+
+    batches = []
+    empty = torch.empty(0, dtype=torch.int64)
+    for entries in groups:
+        histories = [
+            (last + 1) // ratio if owner >= 0 else 0 for _, _, last, _, _, _ in entries
+        ]
+        history_start, swa_start = 0, sum(histories)
+        parts = {name: [] for name in _ReferenceBatch._fields[2:]}
+        for (request, rows, last, prefix_slots, local_swa, offset), history in zip(
+            entries, histories, strict=True
+        ):
+            if owner >= 0:
+                history_positions = torch.arange(history) * ratio
+                parts["history_slots"].append(
+                    backend.cache_slots(
+                        backend._owner_group(owner),
+                        history_positions,
+                        torch.full_like(history_positions, request),
+                        forward_mode,
+                    )
+                )
+            prefix_count = prefix_slots.numel()
+            current = torch.arange(rows.start, rows.stop)
+            swa_count = prefix_count + current.numel()
+            parts["query_rows"].append(current)
+            parts["prefix_source"].append(torch.arange(offset, offset + prefix_count))
+            parts["prefix_target"].append(
+                torch.arange(swa_start, swa_start + prefix_count)
+            )
+            parts["current_source"].append(current)
+            parts["current_target"].append(
+                torch.arange(swa_start + prefix_count, swa_start + swa_count)
+            )
+            parts["swa_indices"].append(
+                torch.where(local_swa >= 0, local_swa + swa_start, local_swa)
+            )
+            parts["history_base"].append(
+                torch.full((current.numel(),), history_start, dtype=torch.int32)
+            )
+            swa_start += swa_count
+            history_start += history
+        batches.append(
+            _ReferenceBatch(
+                swa_start,
+                sum(histories),
+                *(
+                    torch.cat(parts[name]) if parts[name] else empty
+                    for name in _ReferenceBatch._fields[2:-1]
+                ),
+                torch.cat(parts["history_slots"]) if owner >= 0 else None,
+            )
+        )
+    return batches
+
+
+def _workspace_rows(kv_rows, prefix_rows, current_rows, batch):
+    """Apply a batch's prefix and step-row copy maps to distinct row values."""
+    workspace = torch.full((kv_rows,), -1, dtype=torch.int64)
+    prefixes = torch.arange(10_000, 10_000 + prefix_rows, dtype=torch.int64)
+    current = torch.arange(20_000, 20_000 + current_rows, dtype=torch.int64)
+    if batch.prefix_target is not None:
+        workspace[batch.prefix_target] = prefixes[batch.prefix_source]
+    if batch.current_target is not None:
+        workspace[batch.current_target] = current[batch.current_source]
+    return workspace
+
+
+def _multi_request_tables(device, num_reqs):
+    """Page tables with unique positive IDs per group, request and column."""
+    tables = {}
+    for index, (gid, width) in enumerate(v41_table_widths(512, 0).items()):
+        base = 1 + index * 1000
+        tables[gid] = torch.arange(
+            base, base + num_reqs * width, dtype=torch.int32, device=device
+        ).view(num_reqs, width)
+    return tables
+
+
+def _random_prefill_spans(rng, seed, num_extends, budget):
+    """Random extend spans mixing fresh, replay, partial and full prefixes."""
+    lengths, prefixes, replays, prompt_lens = [], [], [], []
+    for index in range(num_extends):
+        max_len = min(140, budget - (num_extends - index - 1))
+        kind = (seed + index) % 5
+        if kind == 0:  # Fresh prompt: no old SWA prefix.
+            prefix, replay = 0, 0
+            count = rng.randint(1, max_len)
+        elif kind == 1:  # Replay: the window starts at the prefix.
+            prefix = rng.choice([1, 37, 64, 127, 128, 192])
+            count = rng.randint(1, min(max_len, 512 - prefix))
+            replay = rng.randint(1, count)
+        elif kind == 2:  # Partial old prefix, fewer than 127 keys.
+            prefix, replay = rng.randint(1, 126), 0
+            count = rng.randint(1, min(max_len, 512 - prefix))
+        elif kind == 3:  # Full 127-key old prefix.
+            prefix, replay = rng.randint(127, 360), 0
+            count = rng.randint(1, min(max_len, 512 - prefix))
+        else:  # Boundary prefixes, with or without replay.
+            prefix = rng.choice([0, 1, 63, 64, 126, 127, 128, 129, 255])
+            count = rng.randint(1, min(max_len, 512 - prefix))
+            replay = rng.choice([0, min(count, 64)])
+        budget -= count
+        complete = rng.random() < 0.6
+        lengths.append(count)
+        prefixes.append(prefix)
+        replays.append(replay)
+        prompt_lens.append(
+            prefix + count
+            if complete
+            else min(512, prefix + count + rng.randint(1, 64))
+        )
+    return lengths, prefixes, replays, prompt_lens
+
+
+def _assert_layouts_match_reference(backend, plan, ref_plans, positions, mode):
+    """Every owner kind and workspace budget packs like the reference."""
+    budget = backend._prefill_kv_rows
+    for owner in (-1, 2, 20):
+        ratio = backend.spec.compress_ratios[owner] if owner >= 0 else 0
+        budgets = [budget]
+        if len(ref_plans) > 1:
+            # The largest single request: forces one batch per request.
+            budgets.append(
+                max(
+                    ((last + 1) // ratio if owner >= 0 else 0)
+                    + prefix_slots.numel()
+                    + rows.stop
+                    - rows.start
+                    for _, rows, last, prefix_slots, _ in ref_plans
+                )
+            )
+        for kv_rows in budgets:
+            backend._prefill_kv_rows = kv_rows
+            backend._prefill_layouts.clear()
+            layout = backend._prefill_layout(plan, owner, mode)
+            reference = _reference_prefill_batches(backend, ref_plans, owner, mode)
+            assert len(layout.batches) == len(reference)
+            for batch, history_slots, expected in zip(
+                layout.batches, layout.history_slots, reference, strict=True
+            ):
+                assert batch.kv_rows == expected.kv_rows, (owner, kv_rows)
+                assert batch.history_rows == expected.history_rows
+                assert torch.equal(batch.swa_indices, expected.swa_indices)
+                assert torch.equal(batch.history_base, expected.history_base)
+                assert torch.equal(
+                    backend._prefill_rows(batch.query_rows), expected.query_rows
+                )
+                if expected.history_slots is None:
+                    assert history_slots is None
+                else:
+                    assert torch.equal(history_slots, expected.history_slots)
+                prefix_rows = plan.prefix_slots.numel()
+                assert torch.equal(
+                    _workspace_rows(
+                        batch.kv_rows, prefix_rows, positions.numel(), batch
+                    ),
+                    _workspace_rows(
+                        expected.kv_rows, prefix_rows, positions.numel(), expected
+                    ),
+                )
+    backend._prefill_kv_rows = budget
+    backend._prefill_layouts.clear()
+
+
+def test_canonical_swa_plan_and_prefill_batch_match_sort_reference():
+    """Vectorized SWA plans and prefill batches match per-request references.
+
+    Random batches mix fresh, replayed, partial-prefix and full-prefix spans in
+    EXTEND and MIXED windows and the CED decoder view. Plans must match a
+    sort/searchsorted reference, including the batched old-prefix slots, and
+    layouts must pack like per-request aranges for SWA-only, ratio-2 and
+    ratio-1 owners under the full workspace and one request per batch.
+    """
+    backend = _verify_backend("cpu", 6, 1)
+    tables = _multi_request_tables("cpu", 6)
+    for seed in range(24):
+        rng = random.Random(2026 + seed)
+        num_extends = rng.randint(1, 4)
+        num_decodes = rng.randint(1, 2) if seed % 3 == 0 else 0
+        bs = num_extends + num_decodes
+        mode = ForwardMode.MIXED if num_decodes else ForwardMode.EXTEND
+        lengths, prefixes, replays, prompt_lens = _random_prefill_spans(
+            rng, seed, num_extends, 512 - num_decodes
+        )
+        decode_seq_lens = [rng.randint(2, 200) for _ in range(num_decodes)]
+        request_rows = list(range(bs))
+        rng.shuffle(request_rows)
+        counts = torch.tensor(lengths, dtype=torch.int32)
+        prefix_lens = torch.tensor(prefixes, dtype=torch.int32)
+        backend.init_forward_metadata(
+            bs,
+            num_extends,
+            torch.tensor(request_rows, dtype=torch.int64),
+            torch.tensor(
+                [p + c for p, c in zip(prefixes, lengths, strict=True)]
+                + decode_seq_lens,
+                dtype=torch.int32,
+            ),
+            mode,
+            block_tables=tables,
+            block_tables_cpu=tables,
+            extend_seq_lens=counts,
+            extend_seq_lens_cpu=counts,
+            extend_prefix_lens=prefix_lens,
+            extend_prefix_lens_cpu=prefix_lens,
+            extend_replay_lens_cpu=torch.tensor(replays, dtype=torch.int32),
+            extend_prompt_lens_cpu=torch.tensor(prompt_lens, dtype=torch.int32),
+            extend_with_prefix=any(prefixes),
+            query_shard=None,
+        )
+        meta = backend.query_metadata(mode)
+        views = [(meta.positions, meta.request_indices, mode, backend._prefill_spans)]
+        decoder = backend.decoder_view()
+        if decoder.prefill is not None and decoder.prefill.positions.numel():
+            views.append(
+                (
+                    decoder.prefill.positions,
+                    decoder.prefill.request_indices,
+                    ForwardMode.EXTEND,
+                    decoder.spans,
+                )
+            )
+        for positions, requests, view_mode, spans in views:
+            plan = backend._swa_query_plan(
+                positions, requests, view_mode, query_shard=None
+            )
+            reference = _reference_swa_plan_sort(backend, positions, spans, view_mode)
+            assert len(plan.requests) == len(reference)
+            for actual, (request, rows, last, prefix_slots, indices) in zip(
+                plan.requests, reference, strict=True
+            ):
+                assert (actual.request, actual.rows) == (request, rows)
+                assert actual.last_position == last
+                assert torch.equal(actual.prefix_slots, prefix_slots)
+                assert torch.equal(actual.swa_indices, indices)
+            assert torch.equal(
+                plan.prefix_slots,
+                (
+                    torch.cat([p[3] for p in reference])
+                    if reference
+                    else torch.empty(0, dtype=torch.int64)
+                ),
+            )
+            assert torch.equal(
+                plan.clamped_positions_i32, positions.clamp_min(0).to(torch.int32)
+            )
+            _assert_layouts_match_reference(
+                backend, plan, reference, positions, view_mode
+            )
+
+
+def test_canonical_swa_plan_batches_prefix_cache_slots(monkeypatch):
+    """Skip empty SWA prefix lookups and batch mixed prefixes in one call."""
+    backend = _backend("cpu", 4)
+    tables = _multi_request_tables("cpu", 4)
+    cache_slots = backend.cache_slots
+    calls = []
+
+    def tracked_cache_slots(group_id, positions, request_indices, forward_mode):
+        calls.append((group_id, positions.numel()))
+        return cache_slots(group_id, positions, request_indices, forward_mode)
+
+    monkeypatch.setattr(backend, "cache_slots", tracked_cache_slots)
+
+    # Replay-only spans have no old SWA prefix, so planning skips cache_slots.
+    replay_meta = _extend(backend, tables, [16, 12], [128, 64], [16, 8], [144, 76])
+    calls.clear()
+    replay_plan = backend._swa_query_plan(
+        replay_meta.positions,
+        replay_meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+    assert calls == []
+    assert replay_plan.prefix_slots.numel() == 0
+
+    # Fresh, replay, partial and full prefixes resolve in one batched lookup.
+    mixed_meta = _extend(
+        backend,
+        tables,
+        [8, 16, 10, 12],
+        [0, 128, 40, 200],
+        [0, 16, 0, 0],
+        [8, 144, 50, 212],
+    )
+    calls.clear()
+    mixed_plan = backend._swa_query_plan(
+        mixed_meta.positions,
+        mixed_meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+    assert calls == [(SWA, 40 + 127)]
+    assert [req.prefix_slots.numel() for req in mixed_plan.requests] == [0, 0, 40, 127]
+    expected = torch.cat(
+        [
+            entry[3]
+            for entry in _reference_swa_plan_sort(
+                backend,
+                mixed_meta.positions,
+                backend._prefill_spans,
+                ForwardMode.EXTEND,
+            )
+        ]
+    )
+    assert torch.equal(mixed_plan.prefix_slots, expected)
+
+
+def _install_cpu_v41_prefill_kernels(monkeypatch):
+    """Deterministic CPU stand-ins for the GPU-only V4.1 prefill kernels."""
+
+    def pack(rows, fmt, out):
+        dst = (
+            torch.empty((rows.shape[0], 1024), dtype=torch.uint8)
+            if out is None
+            else out
+        )
+        dst.copy_(rows.contiguous().view(torch.uint8))
+        return dst
+
+    def unpack(packed, fmt, out):
+        values = packed.contiguous().view(torch.bfloat16)
+        if out is None:
+            return values.clone()
+        return out.copy_(values)
+
+    def scatter(rows, cache, slots, fmt):
+        live = slots >= 0
+        index = slots[live].long()
+        # The first 16 BF16 values fit every field's row bytes.
+        cache[index // 64, index % 64, :32] = (
+            rows[live, :16].contiguous().view(torch.uint8)
+        )
+
+    def gather(cache, slots, fmt, out):
+        dst = (
+            torch.zeros((*slots.shape, 512), dtype=torch.bfloat16)
+            if out is None
+            else out
+        )
+        dst.zero_()
+        live = slots >= 0
+        if live.any():
+            index = slots[live].long()
+            dst[live, :16] = (
+                cache[index // 64, index % 64, :32].contiguous().view(torch.bfloat16)
+            )
+        return dst
+
+    def prefill_indices(swa_indices, logical_rows, global_slots, rows, history_base):
+        selected = logical_rows[rows]
+        valid = (selected >= 0) & (global_slots[rows] >= 0)
+        shifted = torch.where(valid, selected + history_base[:, None], -1)
+        return torch.cat((swa_indices, shifted.to(torch.int32)), dim=1)
+
+    def attention(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        out,
+        query_chunk,
+        schedule,
+        prefill_kv,
+        prefill_indices,
+        *,
+        lse,
+    ):
+        # Each query's output is the mean of the workspace rows it selects.
+        kv = prefill_kv[:, 0, :]
+        result = torch.zeros_like(q) if out is None else out
+        for row in range(q.shape[0]):
+            index = prefill_indices[row]
+            index = index[index >= 0].long()
+            result[row] = (
+                kv[index].float().mean(dim=0).to(q.dtype) if index.numel() else 0
+            )
+        return result
+
+    monkeypatch.setattr(dsv41, "cache_pack", pack)
+    monkeypatch.setattr(dsv41, "cache_unpack", unpack)
+    monkeypatch.setattr(dsv41, "cache_scatter", scatter)
+    monkeypatch.setattr(dsv41, "cache_gather", gather)
+    monkeypatch.setattr(dsv41, "prefill_indices", prefill_indices)
+    monkeypatch.setattr(dsv41, "selected_attention", attention)
+    return gather, prefill_indices
+
+
+def _prefill_layer(backend, meta, layer_id, q, swa, **overrides):
+    """Run one BF16 prefill layer through forward_v41 on CPU."""
+    kwargs = dict(
+        layer_id=layer_id,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.EXTEND,
+        index_q=None,
+        index_weights=None,
+        attn_sink=torch.zeros(q.shape[1], dtype=torch.float32),
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=None,
+        key_rows=None,
+    )
+    kwargs.update(overrides)
+    return backend.forward_v41(q, swa, **kwargs)
+
+
+def test_prefill_layout_shares_ratio_isolates_owner_workspace_and_reuses_indices(
+    monkeypatch,
+):
+    """Owners of one ratio share a layout but never reuse workspace histories.
+
+    Owners 2 and 8 (both ratio 2) hold different global KV. Their layers use
+    one prefill layout; owner 8 still gathers its own histories, and each
+    owner's Reuse layer reuses the workspace histories and attention indices
+    of its source until the forward's index scratch is released.
+    """
+    gather, prefill_indices = _install_cpu_v41_prefill_kernels(monkeypatch)
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [72, 70], [64, 64], [64, 64], [136, 134])
+    n = meta.positions.numel()
+    for owner, value in ((2, 1.5), (8, -2.5)):
+        for request in range(2):
+            positions = torch.arange(0, 140, 2, dtype=torch.int64)
+            dsv41.cache_scatter(
+                torch.full((70, 512), value, dtype=torch.bfloat16),
+                backend.cache_pool.global_kv(owner),
+                backend.cache_slots(
+                    R2,
+                    positions,
+                    torch.full_like(positions, request),
+                    ForwardMode.EXTEND,
+                ),
+                backend.global_format,
+            )
+    gathered, built = [], []
+
+    def tracked_gather(cache, slots, fmt, out):
+        gathered.append(cache.data_ptr())
+        return gather(cache, slots, fmt, out)
+
+    def tracked_indices(*args):
+        built.append(args)
+        return prefill_indices(*args)
+
+    def select_first_two_rows(*args):
+        rows, lengths, blocks, block_lengths = args[12]
+        rows.fill_(-1)
+        rows[:, :2] = torch.tensor([0, 1], dtype=rows.dtype)
+        lengths.fill_(2)
+        blocks.fill_(-1)
+        block_lengths.zero_()
+
+    monkeypatch.setattr(dsv41, "cache_gather", tracked_gather)
+    monkeypatch.setattr(dsv41, "prefill_indices", tracked_indices)
+    monkeypatch.setattr(dsv41, "index_topk", select_first_two_rows)
+    q = torch.ones((n, 2, 512), dtype=torch.bfloat16)
+    swa = torch.zeros((n, 512), dtype=torch.bfloat16)
+    index = dict(
+        index_q=torch.ones((n, 2, 128), dtype=torch.bfloat16),
+        index_weights=torch.ones((n, 2), dtype=torch.bfloat16),
+    )
+
+    backend.begin_indexer_forward()
+    # Replayed prefixes have no old SWA keys: only owner 2's histories gather.
+    out_2 = _prefill_layer(backend, meta, 2, q, swa, **index)
+    assert gathered == [backend.cache_pool.global_kv(2).data_ptr()]
+    assert len(built) == 1
+    out_3 = _prefill_layer(backend, meta, 3, q, swa)
+    assert len(gathered) == 1 and len(built) == 1
+    torch.testing.assert_close(out_3, out_2, rtol=0, atol=0)
+
+    plan = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+    )
+    layout = backend._prefill_layouts[(id(plan), 2)]
+    out_8 = _prefill_layer(backend, meta, 8, q, swa, **index)
+    assert len(backend._prefill_layouts) == 1
+    assert backend._prefill_layouts[(id(plan), 2)] is layout
+    assert gathered[1:] == [backend.cache_pool.global_kv(8).data_ptr()]
+    assert len(built) == 2
+    assert out_2[..., :16].mean() > 0 > out_8[..., :16].mean()
+    out_9 = _prefill_layer(backend, meta, 9, q, swa)
+    assert len(gathered) == 2 and len(built) == 2
+    torch.testing.assert_close(out_9, out_8, rtol=0, atol=0)
+
+    assert backend._prefill_indices
+    backend.end_indexer_forward()
+    assert not backend._prefill_indices
+
+
+def test_direct_swa_prefill_matches_copied_workspace(monkeypatch):
+    """Step rows written straight into the workspace match copied ones."""
+    _install_cpu_v41_prefill_kernels(monkeypatch)
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [6, 5], [0, 0], [0, 0], [6, 5])
+    n = meta.positions.numel()
+    torch.manual_seed(17)
+    q = torch.randn((n, 2, 512), dtype=torch.bfloat16)
+    swa = torch.randn((n, 512), dtype=torch.bfloat16)
+    direct = _prefill_layer(backend, meta, 0, q, swa)
+    # A 7-row workspace splits the requests, so step rows are copied.
+    budget = backend._prefill_kv_rows
+    backend._prefill_kv_rows = 7
+    backend._prefill_layouts.clear()
+    try:
+        copied = _prefill_layer(backend, meta, 0, q, swa)
+    finally:
+        backend._prefill_kv_rows = budget
+        backend._prefill_layouts.clear()
+    torch.testing.assert_close(direct, copied, rtol=0, atol=0)
+
+
+def test_selection_geometry_multi_member_matches_per_member():
+    """A merged index window repeats each member's page row for its rows."""
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [5, 7], [128, 64], [0, 0], [133, 71])
+    source_table = meta.block_tables[R2]
+    table = source_table[:, :4]
+    spans = backend._prefill_spans
+    geometry = backend._selection_geometry(
+        meta.positions,
+        meta.request_indices,
+        source_table,
+        table,
+        2,
+        0,
+        12,
+        ((spans[0], 5), (spans[0], 0), (spans[1], 7)),
+        ForwardMode.EXTEND,
+    )
+    assert geometry.kernel_metadata.history_rows == (5, 7)
+    width = max(1, max((s.prefix + s.count) // 2 + 63 for s in spans) // 64)
+    rows = table[:, :width].masked_fill(table[:, :width] <= 0, -1)
+    expected = torch.cat((rows[0:1].expand(5, -1), rows[1:2].expand(7, -1)))
+    assert torch.equal(geometry.table, expected)
+
+
+def test_fused_prefill_reads_plan_clamped_positions(monkeypatch):
+    """Fused prefill layers read the plan's contiguous int32 positions."""
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [4, 3], [0, 0], [0, 0], [4, 3])
+    n = meta.positions.numel()
+    seen = []
+
+    def swa_rope_scatter(values, positions, rope, cache, slots, fmt, out, *norm):
+        out.copy_(values)
+
+    def fused(q, *args, positions_nonnegative):
+        positions, num_groups = args[8], args[10]
+        seen.append((positions, positions_nonnegative))
+        width = q.shape[1] * q.shape[2] // num_groups
+        return (
+            torch.zeros((q.shape[0], num_groups, width), dtype=torch.float8_e4m3fn),
+            torch.zeros((q.shape[0], num_groups, width // 128), dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(dsv41, "swa_rope_scatter", swa_rope_scatter)
+    monkeypatch.setattr(dsv41, "selected_attention_fp8", fused)
+    q = torch.zeros((n, 64, 512), dtype=torch.bfloat16)
+    swa = torch.zeros((n, 512), dtype=torch.bfloat16)
+    for layer_id in (0, 1):
+        _prefill_layer(
+            backend,
+            meta,
+            layer_id,
+            q,
+            swa,
+            swa_rope_cache=torch.zeros((256, 64), dtype=torch.float32),
+            fused_decode_groups=8,
+        )
+    assert [nonnegative for _, nonnegative in seen] == [True, True]
+    first, second = (positions for positions, _ in seen)
+    assert first.dtype == torch.int32 and first.is_contiguous()
+    assert first.data_ptr() == second.data_ptr()
+    assert torch.equal(first, meta.positions.clamp_min(0).to(torch.int32))

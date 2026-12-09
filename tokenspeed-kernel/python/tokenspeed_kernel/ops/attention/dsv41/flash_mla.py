@@ -300,23 +300,42 @@ def flashmla_selected_attention_fp8(
     num_groups: int,
     prefill_kv: torch.Tensor | None,
     prefill_indices: torch.Tensor | None,
+    *,
+    positions_nonnegative: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rotate permuted BF16 Q [T,H,512], attend selected cache rows, and inverse-RoPE O.
+    """Rotate BF16 Q, attend selected cache rows, and inverse-RoPE FP8 output.
 
     SWA and optional global cache inputs are page-planar fields with physical
-    slots [T,capacity] and lengths [T]. Alternatively, pass a BF16 workspace
-    [rows,1,512] and its indices [T,capacity] with all paged inputs set to None.
-    The optional FP32 sink has shape [H]. Positions [T] index the FP32
-    [max_positions,64] cosine/sine table, with negative padding positions using
-    row zero. Empty selections produce zero.
+    slots [T, capacity] and lengths [T]; a BF16 workspace [rows, 1, 512] and
+    its indices [T, capacity] may replace them. Empty selections produce zero.
 
     The caller supplies bounded metadata: nonnegative slots address their
     cache field, lengths are within the selection capacity, and nonnegative
     positions are within the RoPE table. Paged fields include a readable null
-    page. These are the runtime producers' invariants, not device-side scans.
+    page.
 
-    Return E4M3 output [T,groups,H/groups*512] in the permuted O layout and
-    int32 packed per-32 scales [T,groups,H/groups*4] for the grouped projection.
+    Args:
+        q: Permuted BF16 [T, H, 512] query tensor.
+        swa_cache: Page-planar SWA cache, or None with ``prefill_kv``.
+        swa_slots: Physical SWA slots [T, capacity], or None with workspace.
+        swa_lens: SWA selection lengths [T], or None with workspace.
+        global_cache: Optional page-planar global cache, or None.
+        global_slots: Optional physical global slots [T, capacity], or None.
+        global_lens: Optional global selection lengths [T], or None.
+        attn_sink: Optional FP32 [H] attention sink logits.
+        softmax_scale: Attention softmax scale factor.
+        positions: Integer [T] positions into ``cos_sin_cache``.
+        cos_sin_cache: FP32 [max_positions, 64] cosine/sine table.
+        num_groups: Output head group count (8 heads per group).
+        prefill_kv: Optional BF16 [rows, 1, 512] workspace replacing cache.
+        prefill_indices: Integer [T, capacity] workspace indices.
+        positions_nonnegative: True when ``positions`` is already contiguous
+            int32 with nonnegative entries; otherwise clamped to zero first.
+
+    Returns:
+        Tuple of E4M3 output ``[T, groups, H / groups * 512]`` in the
+        permuted layout and int32 packed UE8M0 per-32 scales
+        ``[T, groups, H / groups * 4]`` for the grouped projection.
     """
     if _FUSED_FLASH_MLA_API is None:
         raise ImportError("Fused decode requires the native FlashMLA fused API")
@@ -353,6 +372,10 @@ def flashmla_selected_attention_fp8(
         torch.int64,
     ):
         raise ValueError("Fused decode positions must be integer [tokens]")
+    if positions_nonnegative and (
+        positions.dtype != torch.int32 or not positions.is_contiguous()
+    ):
+        raise ValueError("positions_nonnegative requires contiguous int32 positions")
     if (
         cos_sin_cache.ndim != 2
         or cos_sin_cache.shape[0] == 0
@@ -402,7 +425,11 @@ def flashmla_selected_attention_fp8(
     common = dict(
         enable_q_norm=False,
         rms_norm_eps=0.0,
-        token_positions=positions.clamp_min(0).to(torch.int32).contiguous(),
+        token_positions=(
+            positions
+            if positions_nonnegative
+            else positions.clamp_min(0).to(torch.int32).contiguous()
+        ),
         is_rope_neox_style=False,
         rope_dim=64,
         cos_sin_cache=cos_sin_cache.contiguous(),
