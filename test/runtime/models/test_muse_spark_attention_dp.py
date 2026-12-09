@@ -47,7 +47,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.configs.muse_spark_config import (
     FULL_ATTENTION,

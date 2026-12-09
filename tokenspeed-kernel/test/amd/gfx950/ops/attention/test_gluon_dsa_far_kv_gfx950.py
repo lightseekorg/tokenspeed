@@ -22,10 +22,11 @@
 the far end of a pool read exactly as the same rows of a small pool do.
 
 A TP8 GLM-5.3 rank holds 4.1M FP8 latent rows of 576 bytes per layer
-(2.36 GB), which the 32-key and 64-key cores and the union prefill core
-address with unsigned 32-bit buffer offsets; a pool past 2**32 bytes takes
-64-bit copies there. Each pool here is just past its bound and only its last
-pages are written, so the test stays cheap."""
+(2.36 GB), which the 32-key core, the 64-key prefill core, the 128-key
+decode core and the union prefill core address with unsigned 32-bit buffer
+offsets; a pool past 2**32 bytes takes 64-bit copies there. Each pool here is
+just past its bound and only its last pages are written, so the test stays
+cheap."""
 
 from __future__ import annotations
 

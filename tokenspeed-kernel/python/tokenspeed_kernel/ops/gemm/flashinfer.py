@@ -28,7 +28,12 @@ from dataclasses import dataclass
 from typing import NamedTuple, get_args
 
 import torch
-from tokenspeed_kernel.ops.tuning import is_autotuning, is_warming_up
+from tokenspeed_kernel.ops.tuning import (
+    autotune,
+    get_autotune_max_num_tokens,
+    is_autotuning,
+    is_warming_up,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -219,9 +224,13 @@ if gemm_fp8_nt_groupwise is not error_fn:
 
 
 mm_mxfp8 = error_fn
+mxfp8_warmup_buckets = error_fn
 
 if platform.is_nvidia and platform.is_blackwell:
-    from tokenspeed_kernel.thirdparty.flashinfer.mxfp8 import mm_mxfp8
+    from tokenspeed_kernel.thirdparty.flashinfer.mxfp8 import (
+        mm_mxfp8,
+        mxfp8_warmup_buckets,
+    )
 
 _MXFP8_UE8M0_1X32_SCALE = ScaleFormat(
     storage_dtype=torch.uint8,
@@ -258,6 +267,72 @@ def swizzle_mxfp8_scale(sf: torch.Tensor, m: int, k: int) -> torch.Tensor:
     padded = torch.zeros((m_tiles * 128, k_tiles * 4), dtype=sf.dtype, device=sf.device)
     padded[:m, : k // 32] = sf
     return padded.view(m_tiles, 4, 32, k_tiles, 4).transpose(1, 3).contiguous().view(-1)
+
+
+# (device index, N, K, A dtype, output dtype) whose buckets are compiled. The
+# compiled CuTe DSL tactics are process-wide, so is this record of them.
+_warmed_mxfp8_shapes: set[tuple[int | None, int, int, torch.dtype, torch.dtype]] = set()
+
+
+def _warm_mxfp8_buckets(
+    A: torch.Tensor,
+    b: torch.Tensor,
+    A_scales: torch.Tensor,
+    B_scales: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> None:
+    """Compile the cached or default MXFP8 tactic of every M bucket at startup.
+
+    With a persisted FlashInfer autotune cache, or without autotuning, startup
+    runs only the warmup batch's row count, so other M buckets would compile
+    their tactics (and CuTe DSL cluster probes) on live traffic. Running each
+    of FlashInfer's hybrid buckets up to the token ceiling under lookup-only
+    autotuning compiles exactly the serving tactics without profiling. A no-op
+    outside kernel warmup, during graph capture, or for a warmed shape.
+
+    Args:
+        A: [M, K] FP8 activations of the encountered GEMM.
+        b: [K, N] column-major FP8 weight.
+        A_scales: A's swizzled 1D UE8M0 scales.
+        B_scales: b's swizzled 1D UE8M0 scales.
+        out_dtype: Output dtype of the encountered GEMM.
+    """
+    if not is_warming_up() or (A.is_cuda and torch.cuda.is_current_stream_capturing()):
+        return
+    k, n = b.shape
+    key = (A.device.index, n, k, A.dtype, out_dtype)
+    if key in _warmed_mxfp8_shapes:
+        return
+    buckets = [
+        m
+        for m in mxfp8_warmup_buckets(max(A.shape[0], get_autotune_max_num_tokens()))
+        if m != A.shape[0]
+    ]
+    k_tiles = (k + 127) // 128
+    largest = max(buckets, default=0)
+    with torch.no_grad(), autotune(tune_mode=False, tuning_buckets=None, round_up=None):
+        # Rows beyond A come from zero-filled scratch with unit scales; it
+        # lives only for this call.
+        rows, scales = A, A_scales
+        if largest > A.shape[0]:
+            rows = torch.zeros((largest, k), dtype=A.dtype, device=A.device)
+            scales = torch.full(
+                ((largest + 127) // 128 * 128 * k_tiles * 4,),
+                127,
+                dtype=torch.uint8,
+                device=A.device,
+            )
+        for m in buckets:
+            source, source_scales = (A, A_scales) if m <= A.shape[0] else (rows, scales)
+            mm_mxfp8(
+                source[:m],
+                b,
+                source_scales[: (m + 127) // 128 * 128 * k_tiles * 4],
+                B_scales,
+                out_dtype=out_dtype,
+                backend="cute-dsl",
+            )
+    _warmed_mxfp8_shapes.add(key)
 
 
 if mm_mxfp8 is not error_fn:
@@ -347,6 +422,7 @@ if mm_mxfp8 is not error_fn:
             out_dtype=out_dtype,
             backend="cute-dsl",
         )
+        _warm_mxfp8_buckets(A, b, A_scales, B_scales, out_dtype)
         if out is not None:
             out.copy_(output)
             return out

@@ -25,7 +25,6 @@ from dataclasses import replace
 import pytest
 import tokenspeed_kernel.ops.attention.mha.triton as triton_mha
 import torch
-from tokenspeed_kernel import platform as kernel_platform
 from tokenspeed_kernel.ops.attention import mha
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -44,8 +43,6 @@ def dispatch_platform(monkeypatch):
     monkeypatch.setattr(mha, "_SCHEDULE_KERNELS", {})
     monkeypatch.setattr(mha, "_SCHEDULE_PREFERS", dict(mha._SCHEDULE_PREFERS))
     original = Platform.get()
-    # Do not leave a synthetic platform's launch policy in the process cache.
-    monkeypatch.setattr(kernel_platform, "_pdl_enabled", False)
     platform = PlatformInfo(
         vendor="nvidia",
         arch_version=ArchVersion(9, 0),

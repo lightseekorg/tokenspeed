@@ -15,7 +15,7 @@ env:
   GPU_MAX_HW_QUEUES: "2"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-# The server flags are the Kimi-K3.1 AMD recipe in docs/recipes/kimi-k3-1-pro.md
+# The server flags are the Kimi-K3.1 AMD recipe in docs/.vitepress/theme/recipes.ts
 # plus the CI-only flags listed in test_eval_configs.py; that test checks the match.
 server:
   command: >-
@@ -94,4 +94,4 @@ perf_threshold: 0.95
 # Values are [Latency (tps/user), Throughput (tps/gpu)]; gate fails any conc whose actual falls below ref * perf_threshold.
 # Synthetic acceptance 3.81, 64 SWE-Smith conversations at concurrency 32.
 perf_reference:
-  32: [32.0, 11750]
+  32: [38.0, 13900]

@@ -85,8 +85,9 @@ SchedulerConfig validated(SchedulerConfig config) {
 std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig& config) {
     config.Validate();
     return MakePrefillPolicy(config.prefill_scheduling_policy.value_or(
-        config.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
-                                          : PrefillSchedulingPolicyKind::kFifo));
+                                 config.enable_short_prefill_first ? PrefillSchedulingPolicyKind::kShortPrefillFirst
+                                                                   : PrefillSchedulingPolicyKind::kFifo),
+                             config.short_prefill_aging);
 }
 
 CacheKey eventKey(const CacheKey& key) {
@@ -205,20 +206,24 @@ std::vector<KvCacheEvent> Scheduler::DrainKvEvents() {
 
 KvEventBatch Scheduler::DrainKvEventBatch() {
     ProfileSpan profile_span{"Scheduler::DrainKvEventBatch"};
+    if (!config_.enable_kv_cache_events) return {};
+    for (const auto& hash : coordinator_.RefreshBoundaryRoutes(!disk_transfers_ || !disk_transfers_->Disabled())) {
+        const CacheKey boundary{.content_hash = hash};
+        if (kv_event_boundaries_.contains(boundary)) markKvEventBoundaryForReconcile(boundary);
+    }
+    // Sample final residency once per boundary after the round's mutations.
     std::vector<KvEventMutation> mutations;
     mutations.reserve(kv_event_boundaries_to_reconcile_.size());
-    // Residency is sampled once after the round's last mutation. Projection
-    // owns the only sort; its input need not put parents before children.
-    for (const CacheKey& boundary : kv_event_boundaries_to_reconcile_) {
+    for (const auto& boundary : kv_event_boundaries_to_reconcile_) {
         const auto it = kv_event_boundaries_.find(boundary);
         FatalCheck(it != kv_event_boundaries_.end(), "KV event boundary lost its token descriptor");
-        KvEventBoundary& event_boundary = it->second;
-        event_boundary.needs_reconcile = false;
-        const auto descriptor_tokens = event_boundary.stored->token_ids.size();
+        const auto descriptor_tokens = it->second.stored->token_ids.size();
         const auto tail_tokens = descriptor_tokens < static_cast<std::size_t>(config_.prefix_granularity)
                                      ? static_cast<std::int32_t>(descriptor_tokens)
                                      : 0;
-        const auto status = coordinator_.GetBoundaryEventStatus(boundary, tail_tokens);
+        const auto status = coordinator_.BoundaryEventStatusFor(boundary, tail_tokens);
+        KvEventBoundary& event_boundary = it->second;
+        event_boundary.needs_reconcile = false;
         const std::array<bool, kNumKvEventMedia> publishable{status.device_publishable, status.host_publishable,
                                                              status.disk_publishable};
         if (publishable != event_boundary.published) {
@@ -275,27 +280,38 @@ bool Scheduler::CanClearCache() const {
 }
 
 bool Scheduler::CanPrepareStorageClear() const {
+    return canPrepareStorageClear(/*allow_quarantined_disk=*/false);
+}
+
+bool Scheduler::StorageNonStorageClearable() const {
+    return canPrepareStorageClear(/*allow_quarantined_disk=*/true);
+}
+
+bool Scheduler::canPrepareStorageClear(bool allow_quarantined_disk) const {
+    if (!allow_quarantined_disk && DiskHasQuarantined()) return false;
     const bool has_pd_transfers = std::ranges::any_of(
         requests_, [this](const std::unique_ptr<Request>& request) { return pdTransferInFlight(*request); });
     if (has_pd_transfers || tier_transfers_.HasAnyInFlight() || RetractedSize() > 0) return false;
     auto storage_refs = storage_transfers_ ? storage_transfers_->HeldBlockRefs() : std::vector<const CacheBlockRef*>{};
     if (disk_transfers_) {
-        const std::vector<const CacheBlockRef*> disk_refs = disk_transfers_->HeldHostBlockRefs();
-        storage_refs.insert(storage_refs.end(), disk_refs.begin(), disk_refs.end());
+        const auto disk_host_refs = disk_transfers_->HeldHostBlockRefs();
+        storage_refs.insert(storage_refs.end(), disk_host_refs.begin(), disk_host_refs.end());
     }
     if (peer_host_landings_) {
         const std::vector<const CacheBlockRef*> peer_refs = peer_host_landings_->HeldHostBlockRefs();
         storage_refs.insert(storage_refs.end(), peer_refs.begin(), peer_refs.end());
     }
-    return coordinator_.CacheIsClearableAfterStorageDrain(storage_refs);
+    const auto disk_storage_refs =
+        disk_transfers_ ? disk_transfers_->HeldDiskBlockRefs() : std::vector<const CacheBlockRef*>{};
+    return coordinator_.CacheIsClearableAfterStorageDrain(storage_refs, disk_storage_refs);
 }
 
 bool Scheduler::CanClearCacheRetainingStorage() const {
     const bool has_pd_transfers = std::ranges::any_of(
         requests_, [this](const std::unique_ptr<Request>& request) { return pdTransferInFlight(*request); });
     if (has_pd_transfers || tier_transfers_.HasAnyInFlight() || RetractedSize() > 0) return false;
-    // A Disk operation or a peer landing into Host is never retained across a
-    // clear: one finishing after it would publish the old contents.
+    // Disk operations and peer landings must release their references before
+    // clearing. A quarantined Disk ticket can never release its references.
     if ((disk_transfers_ && disk_transfers_->HasPending()) || peerHostLandingsPending()) return false;
     std::vector<const CacheBlockRef*> retained;
     if (storage_transfers_) {
@@ -568,6 +584,24 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     if (!config_.disable_prefix_cache) {
         for (const std::unique_ptr<Request>& request : pending_requests) {
             request->PromptPrefixHashes();
+            if (!shared_l2_proxy_ && config_.role != Role::kD) {
+                const std::int32_t max_tokens = cacheablePrefixTokens(*request);
+                if (max_tokens > 0) {
+                    auto* admission = request->AdmissionResourcesPtr();
+                    const std::int32_t candidate_prefix_pages =
+                        std::max((request->PrefillSize() - 1) / config_.prefix_granularity, 0);
+                    admission->prefix_keys =
+                        coordinator_.Prober().PreparePrefixKeys(request->PromptPrefixHashes(candidate_prefix_pages));
+                    const PromptPrefix prompt{
+                        .prefix_hashes = request->PromptPrefixHashes(max_tokens / config_.prefix_granularity),
+                        .tokens = request->TokenSlice(0, max_tokens),
+                        .max_tokens = max_tokens,
+                        .prepared_keys = admission->prefix_keys};
+                    const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
+                    admission->cached_prefix_tokens =
+                        std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+                }
+            }
         }
     }
 

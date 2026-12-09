@@ -55,17 +55,13 @@ from cutlass._mlir.dialects import cute_nvgpu as nv_ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
-from tokenspeed_kernel.thirdparty.cute_dsl.topk.utils import (
-    griddepcontrol_launch_dependents,
-    griddepcontrol_wait,
-)
 
 
 # Ported from NVIDIA/TensorRT-LLM at 2f2250fb9d72695aeec990aac62b4eda24514309:
 # tensorrt_llm/_torch/moe/kernels/blackwell/blockscaled_contiguous_grouped_gemm.py
 # Retains its persistent scheduler, TMA pipeline and FP32 epilogue. Local changes:
 # mixed MXFP8/MXFP4 MMA, TMA FP4-to-byte unpacking, runtime int64 row counts,
-# static model dimensions, removal of unit alpha and in-repo PDL helpers.
+# static model dimensions, removal of unit alpha and CuTe PDL intrinsics.
 # FC2 supports swapped operands with 64/192-row groups and one/two-CTA MMA. FC1 adds
 # CP-async row/scale gather and fused SiTU/MXFP8
 # output quantization, adapted from the same upstream revision's
@@ -1668,7 +1664,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         else:
             self.cta_sync_barrier.arrive_and_wait()
 
-        griddepcontrol_wait()
+        cute.arch.griddepcontrol_wait()
 
         #
         # Specialized Schedule warp
@@ -2757,7 +2753,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             if cutlass.const_expr(not self.fuse_situ):
                 c_pipeline.producer_tail()
 
-        griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _store_situ(

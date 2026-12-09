@@ -51,6 +51,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     index_sources: tuple[int, ...]
     candidate_source: int
     index_topk: int
+    index_n_heads: int
     candidate_topk: int
     candidate_block_size: int
     max_query_tokens: int
@@ -195,6 +196,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             index_sources=sources,
             candidate_source=int(hf.candidate_source_layer),
             index_topk=int(hf.index_topk),
+            index_n_heads=int(hf.index_n_heads),
             candidate_topk=int(hf.candidate_topk_blocks),
             candidate_block_size=int(hf.candidate_block_size),
             # Mixed batches share the scheduler's total token budget; decode

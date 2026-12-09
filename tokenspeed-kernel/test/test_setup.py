@@ -332,6 +332,14 @@ def test_sdist_includes_requirements_and_python_sources(
             "tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py",
         }
     )
+    expected_files.update(
+        f"tokenspeed_kernel/thirdparty/cuda/csrc/{name}"
+        for name in (
+            "full_vocab_scoring.cu",
+            "full_vocab_scoring_topk.cuh",
+            "full_vocab_scoring_LICENSE",
+        )
+    )
     assert expected_files <= archived_files
 
 
@@ -363,6 +371,14 @@ def test_wheel_includes_python_sources(tmp_path, monkeypatch, backend) -> None:
         path.relative_to(source).as_posix()
         for path in (source / "tokenspeed_kernel").rglob("*.py")
     }
+    expected_files.update(
+        f"tokenspeed_kernel/thirdparty/cuda/csrc/{name}"
+        for name in (
+            "full_vocab_scoring.cu",
+            "full_vocab_scoring_topk.cuh",
+            "full_vocab_scoring_LICENSE",
+        )
+    )
     assert expected_files <= archived_files
 
 

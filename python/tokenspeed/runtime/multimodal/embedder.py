@@ -661,8 +661,8 @@ class MultimodalEmbedder:
             dtype=local_output.dtype,
             device=local_output.device,
         )
-        process_group = process_group_manager.get_process_group(
-            "nccl", self._encoder_dp_group
+        process_group = process_group_manager.get_device_process_group(
+            self._encoder_dp_group
         )
         nonempty_owner_ranks = [
             rank for rank, rows in enumerate(token_counts_by_rank) if rows > 0

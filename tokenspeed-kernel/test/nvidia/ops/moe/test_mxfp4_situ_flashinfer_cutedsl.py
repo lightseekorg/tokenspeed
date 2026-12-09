@@ -126,7 +126,9 @@ def strided_int64_ids(ids, experts):
 
 
 def run(plan, bank, x, ids, weights):
-    return moe_apply(plan, x, bank, None, topk_ids=ids, topk_weights=weights)
+    return moe_apply(
+        plan, x, bank, None, topk_ids=ids, topk_weights=weights, routing_staged=False
+    )
 
 
 def cubin(bank, x, ids, weights):
@@ -654,6 +656,7 @@ def test_deferred_finalize_is_rejected(small_case):
             topk_ids=ids,
             topk_weights=weights,
             do_finalize=False,
+            routing_staged=False,
         )
 
 
