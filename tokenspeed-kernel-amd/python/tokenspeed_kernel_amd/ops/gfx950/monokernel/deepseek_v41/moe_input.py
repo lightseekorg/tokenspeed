@@ -152,10 +152,10 @@ def xa_stage(
     H: gl.constexpr,
     EPS: gl.constexpr,
     STAGE: gl.constexpr,
-    YW: gl.constexpr = "yw2",
-    YFLAG: gl.constexpr = "yflag2",
-    SPR: gl.constexpr = "sp2",
-    FLAG: gl.constexpr = None,
+    YW: gl.constexpr,
+    YFLAG: gl.constexpr,
+    SPR: gl.constexpr,
+    FLAG: gl.constexpr,
 ):
     """Task ``task`` of xa: columns ``128 task ..`` of every row's next
     attention input, ``bf16(y2 rs2 w)``, to ``tops.x_out`` and its E4M3

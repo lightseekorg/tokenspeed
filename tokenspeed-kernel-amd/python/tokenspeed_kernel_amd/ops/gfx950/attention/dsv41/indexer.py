@@ -1074,8 +1074,8 @@ def _select_radix_pass(
     BINS: gl.constexpr,
     L: gl.constexpr,
     LBIN: gl.constexpr,
-    CACHE: gl.constexpr = "",
-    floor=-float("inf"),
+    CACHE: gl.constexpr,
+    floor,
 ):
     """Histogram one key digit of the live keys matching ``prefix``."""
     # Earlier readers of the histogram finish before it is cleared, and the
@@ -1122,8 +1122,8 @@ def _select_top_digit_pass(
     L: gl.constexpr,
     LBIN: gl.constexpr,
     VEC: gl.constexpr,
-    CACHE: gl.constexpr = "",
-    floor=-float("inf"),
+    CACHE: gl.constexpr,
+    floor,
 ):
     """Histogram the top key digit of the live columns; return the pivot digit."""
     hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
@@ -1259,6 +1259,7 @@ def gluon_dsv41_index_topk_select_gfx950(
         SEGMENT,
         VEC,
         "",
+        -float("inf"),
     )
 
 
@@ -1292,7 +1293,7 @@ def select_program(
     SEGMENT: gl.constexpr,
     VEC: gl.constexpr,
     CACHE: gl.constexpr,  # the loads' cache modifier of the logits and ids
-    floor=-float("inf"),  # logits below it count as -inf
+    floor,  # logits below it count as -inf
 ):
     """Top-``take`` finite logits of one query row as position-sorted ids.
 

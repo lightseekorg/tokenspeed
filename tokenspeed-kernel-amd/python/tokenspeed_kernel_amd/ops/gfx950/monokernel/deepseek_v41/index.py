@@ -91,7 +91,7 @@ def stages(
     produce: bool,
     fresh: bool,
     group: int,
-    reindex: bool = False,
+    reindex: bool,
 ) -> tuple[Stage, ...]:
     """The selection's stages; isc scores ``group`` rows (a request's,
     sharing their keys) a task. A Reindex source's imr selects from the
@@ -244,10 +244,13 @@ def _weights_layout(weights, mfma: gl.constexpr):
 
 
 @gluon.jit
-def _tile_rows(ops, row, start, end, vis, kl):
+def _tile_rows(ops, row, start, end, vis, kl, CACHE: gl.constexpr):
     """Keys ``start ..`` (512) of row ``row``'s scored keys: the byte
     offsets of their values and exponents in the cache and which are live,
-    in the keys' layout of the MFMA operand (one table lookup a key)."""
+    in the keys' layout of the MFMA operand (one table lookup a key). With
+    ``CACHE`` ``.cv`` the keys load with int32 byte offsets
+    (:func:`load_cv`): a live key past 2 GiB of the cache traps instead of
+    reading another page."""
     cols = start + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, kl))
     pages, page_rows, valid = indexer._csa2_page_rows(
         cols,
@@ -264,11 +267,13 @@ def _tile_rows(ops, row, start, end, vis, kl):
         ops.CAND,
     )
     base = pages * ops.page_stride
-    return (
-        base + page_rows.to(gl.int64) * PACKED,
-        base + PAGE * PACKED + page_rows.to(gl.int64) * SCALES,
-        valid,
-    )
+    scale_at = base + PAGE * PACKED + page_rows.to(gl.int64) * SCALES
+    if CACHE != "":
+        # A page's exponents follow its values: the last byte a key reads.
+        last = gl.max(gl.where(valid, scale_at, 0), axis=0)
+        if last + SCALES > 2**31 - 1:
+            mailbox._trap()
+    return (base + page_rows.to(gl.int64) * PACKED, scale_at, valid)
 
 
 @gluon.jit
@@ -300,7 +305,7 @@ def _tile_keys(ops, row, start, end, vis, mfma, kl, ksl, CACHE: gl.constexpr):
     """Keys ``start ..`` (512) of row ``row``'s scored keys: their MXFP4
     values and exponents, and which are live (in the score layout)."""
     return _tile_load(
-        ops, _tile_rows(ops, row, start, end, vis, kl), mfma, kl, ksl, CACHE
+        ops, _tile_rows(ops, row, start, end, vis, kl, CACHE), mfma, kl, ksl, CACHE
     )
 
 
@@ -448,7 +453,7 @@ def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
         _load_pages(ops, lead, first, S, 0, pages_smem, FRESH)
         rows = _tile_rows_lds(ops, pages_smem, 0, first, lead_end, lead_vis, layouts[2])
     else:
-        rows = _tile_rows(ops, lead, first, lead_end, lead_vis, layouts[2])
+        rows = _tile_rows(ops, lead, first, lead_end, lead_vis, layouts[2], CACHE)
     if not FRESH:
         key, key_scales, live = _tile_load(
             ops, rows, mfma, layouts[2], layouts[4], CACHE
@@ -510,7 +515,9 @@ def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
                     ops, pages_smem, step, next_tile, next_end, lead_vis, layouts[2]
                 )
             else:
-                nrows = _tile_rows(ops, lead, next_tile, next_end, lead_vis, layouts[2])
+                nrows = _tile_rows(
+                    ops, lead, next_tile, next_end, lead_vis, layouts[2], CACHE
+                )
             nkey, nkey_scales, nlive = _tile_load(
                 ops, nrows, mfma, layouts[2], layouts[4], CACHE
             )
@@ -619,6 +626,7 @@ def isl_stage(mb, task, ops, STAGE: gl.constexpr):
         256,
         True,
         ".cv",
+        -float("inf"),
     )
     gl.barrier()
     # Gather the picks: their logits and logical rows.
@@ -747,6 +755,7 @@ def _cand_select(mb, row, ops, STAGE: gl.constexpr):
         256,
         True,
         ".cv",
+        -float("inf"),
     )
 
 
@@ -869,5 +878,6 @@ def ibs_stage(mb, row, ops, STAGE: gl.constexpr):
         256,
         True,
         ".cv",
+        -float("inf"),
     )
     mb.stamp(STAGE, trace.END)

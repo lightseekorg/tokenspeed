@@ -386,7 +386,7 @@ def gluon_deepseek_v41_ffn_gfx950(
     if schedule.has_stage(PLAN, "seam"):
         task, active = schedule.stage_task(PLAN, "seam")
         if active:
-            seam.seam_stage(mb, task, ops, H, "seam")
+            seam.seam_stage(mb, task, ops, H, "seam", False, "")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "nrm"):
         task, active = schedule.stage_task(PLAN, "nrm")
@@ -419,7 +419,16 @@ def gluon_deepseek_v41_ffn_gfx950(
             task, active = schedule.stage_task(PLAN, "mix")
             if active:
                 seam.mix_stage(
-                    mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix", "sp", True
+                    mb.row(task),
+                    task,
+                    ops,
+                    H,
+                    RMS_EPS_C,
+                    HC_EPS_C,
+                    "mix",
+                    "sp",
+                    True,
+                    False,
                 )
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "sha"):
@@ -501,20 +510,42 @@ def gluon_deepseek_v41_ffn_gfx950(
         task, active = schedule.stage_task(PLAN, "emx")
         if active:
             seam.mix_stage(
-                mb.row(task), task, nops, H, RMS_EPS_C, HC_EPS_C, "emx", "esp"
+                mb.row(task),
+                task,
+                nops,
+                H,
+                RMS_EPS_C,
+                HC_EPS_C,
+                "emx",
+                "esp",
+                False,
+                False,
             )
     elif schedule.has_stage(PLAN, "join"):
         task, active = schedule.stage_task(PLAN, "join")
         if active:
-            seam.seam_stage(mb, task, tops, H, "join", True)
+            seam.seam_stage(mb, task, tops, H, "join", True, "")
         gl.amd.hint.sched_barrier()
         task, active = schedule.stage_task(PLAN, "xa")
         if active:
-            moe_input.xa_stage(mb, task, tops, H, RMS_EPS_C, "xa")
+            moe_input.xa_stage(
+                mb, task, tops, H, RMS_EPS_C, "xa", "yw2", "yflag2", "sp2", None
+            )
     elif schedule.has_stage(PLAN, "mix"):
         task, active = schedule.stage_task(PLAN, "mix")
         if active:
-            seam.mix_stage(mb.row(task), task, ops, H, RMS_EPS_C, HC_EPS_C, "mix")
+            seam.mix_stage(
+                mb.row(task),
+                task,
+                ops,
+                H,
+                RMS_EPS_C,
+                HC_EPS_C,
+                "mix",
+                "sp",
+                False,
+                False,
+            )
     trace.flush(table, trace_buf)
 
 
@@ -780,7 +811,18 @@ def gluon_deepseek_v41_front_gfx950(
         gl.amd.hint.sched_barrier()
         task, active = schedule.stage_task(PLAN, "emx")
         if active:
-            seam.mix_stage(mb.row(task), task, eops, H, _RMS_EPS, _HC_EPS, "emx", "esp")
+            seam.mix_stage(
+                mb.row(task),
+                task,
+                eops,
+                H,
+                _RMS_EPS,
+                _HC_EPS,
+                "emx",
+                "esp",
+                False,
+                False,
+            )
         gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "qkv"):
         task, rounds = schedule.stage_rounds(PLAN, "qkv")

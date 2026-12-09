@@ -194,6 +194,7 @@ def _stage_rows(
         live,
         1,
         GROUPS,
+        ".cv",
     )
 
 
@@ -455,6 +456,7 @@ def wqb_stage(mb, task, ops, wts, STAGE: gl.constexpr):
             rows < R,
             1,
             Q_RANK // 32,
+            ".cv",
         )
         acc = shared._group_chain(
             a_smem, s_smem, wts, gl.zeros([16, COLUMNS], gl.float32, mfma)
@@ -544,6 +546,7 @@ def iqb_stage(mb, task, ops, iops, wts, STAGE: gl.constexpr):
             rows < R,
             1,
             Q_RANK // 32,
+            ".cv",
         )
         acc = shared._group_chain(
             a_smem, s_smem, wts, gl.zeros([16, COLUMNS], gl.float32, mfma)

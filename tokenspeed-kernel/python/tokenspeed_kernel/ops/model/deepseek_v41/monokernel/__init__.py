@@ -325,8 +325,11 @@ def deepseek_v41_ffn_decode(
             ``[rows, 4]``, ``[rows, 4, 4]`` the next layer's attention pre,
             post and comb mixes, BF16 ``[rows, H]`` its attention input
             (normed), that input's group-32 E4M3 codes ``[rows, H]``
-            and uint8 UE8M0 scales ``[rows, H / 32]``, and BF16 ``[rows,
-            H]`` the streams' mean (the next layer's DSpark input tap).
+            and uint8 UE8M0 scales ``[rows, H / 32]``, BF16 ``[rows, H]``
+            the streams' mean (the next layer's DSpark input tap), and last
+            FP32 ``[rows, H / 32, 26]`` (contiguous, may be flat) the join's
+            partial sums of the next layer's attention mixes, which the
+            launch stores for that layer's front (its ``mixes``).
         engram: With ``tail_outputs``, for a layer packed with ``engram``
             (the next layer's Engram): its int64 hash ids ``[rows, 24]``
             and bool row mask ``[rows]``; the launch writes the Engram into

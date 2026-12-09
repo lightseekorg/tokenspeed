@@ -282,6 +282,7 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
         rows < R,
         4,
         K // 32,
+        ".cv",
     )
     acc = shared._group_chain(a_smem, s_smem, wts, gl.zeros([16, N], gl.float32, mfma))
     mb.stamp(STAGE, trace.COMPUTED)

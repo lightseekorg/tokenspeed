@@ -153,7 +153,7 @@ def stage_steps(
     live,
     SCALE_STRIDE: gl.constexpr,
     GROUPS: gl.constexpr,
-    CACHE: gl.constexpr = ".cv",
+    CACHE: gl.constexpr,
 ):
     """Copy 16 rows' ``GROUPS`` E4M3 groups into LDS, past the caches, in
     one round trip, as K steps of 128 bytes (4 groups): row ``m``'s codes
@@ -209,7 +209,7 @@ def _stage_groups(
     live,
     SCALE_STRIDE: gl.constexpr,
     GROUPS: gl.constexpr,
-    CACHE: gl.constexpr = ".cv",
+    CACHE: gl.constexpr,
 ):
     """:func:`stage_steps` of one buffer: row ``m``'s codes from byte
     ``row_byte[m] + col_byte``, its exponents from ``scale_byte[m]``
@@ -364,6 +364,7 @@ def shu_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
             t * 16 + sam < R,
             1,
             KS // 32,
+            ".cv",
         )
         acc = _group_chain(
             a_smem, s_smem, wts, gl.zeros([16, UP_COLUMNS], gl.float32, mfma)
@@ -483,6 +484,7 @@ def shd_stage(
             t * 16 + sam < R,
             4,
             INTER // 32,
+            ".cv",
         )
         acc = _group_chain(
             a_smem, s_smem, wts, gl.zeros([16, DOWN_COLUMNS], gl.float32, mfma)

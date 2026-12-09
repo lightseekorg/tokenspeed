@@ -291,8 +291,8 @@ def seam_stage(
     ops,
     H: gl.constexpr,
     STAGE: gl.constexpr,
-    JOIN: gl.constexpr = False,
-    RES_CACHE: gl.constexpr = "",
+    JOIN: gl.constexpr,
+    RES_CACHE: gl.constexpr,
 ):
     """Task ``task`` of seam: columns ``32 task ..`` of every row. With
     ``JOIN`` (``ops`` a :class:`TailOps`), the task of join: the MoE
@@ -542,9 +542,9 @@ def mix_stage(
     RMS_EPS: gl.constexpr,
     HC_EPS: gl.constexpr,
     STAGE: gl.constexpr,
-    SPR: gl.constexpr = "sp",
-    PUBLISH: gl.constexpr = False,
-    GLOBAL: gl.constexpr = False,
+    SPR: gl.constexpr,
+    PUBLISH: gl.constexpr,
+    GLOBAL: gl.constexpr,
 ):
     """The mix task of row ``row`` (``mb`` is the row's view): the FFN
     sublayer's pre / post / comb mixes of ``res'`` (with ``PUBLISH`` also in
