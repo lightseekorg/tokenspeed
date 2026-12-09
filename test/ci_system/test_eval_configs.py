@@ -10,7 +10,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "eval"
 PERF_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "perf"
-STAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-run-arc.yml"
+RUN_ARC_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "run-arc" / "action.yml"
 HF_HOME_ASSIGNMENT = "HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache"
 FORK_PR_EXPRESSION = (
     "${{ github.event_name == 'pull_request' && "
@@ -110,10 +110,12 @@ def test_model_configs_reuse_shared_downloads(path):
 
 
 def test_fork_pr_context_is_exposed_to_ci_tasks():
-    workflow = yaml.safe_load(STAGE_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    assert (
-        workflow["jobs"]["test"]["env"]["TOKENSPEED_CI_FORK_PR"] == FORK_PR_EXPRESSION
+    action = yaml.safe_load(RUN_ARC_ACTION_PATH.read_text(encoding="utf-8"))
+    setup = next(
+        step for step in action["runs"]["steps"] if step["name"] == "Set work directory"
     )
+    assert setup["env"]["FORK_PR"] == FORK_PR_EXPRESSION
+    assert 'echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"' in setup["run"]
 
 
 def test_evalscope_configs_use_expected_dataset_sources():

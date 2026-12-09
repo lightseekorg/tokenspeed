@@ -16,7 +16,7 @@ on:
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/amd-mi450-tests.yml"
-      - ".github/workflows/ci-run-arc.yml"
+      - ".github/actions/run-arc/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -84,34 +84,94 @@ jobs:
           --selector path-filter --model-multi-node exclude
 
   import-check:
+    name: import-check / ${{ matrix.name }} (${{ matrix.runner }})
     needs: plan
     if: needs.plan.outputs.import_check_has_tasks == 'true'
-    uses: ./.github/workflows/ci-run-arc.yml
-    with:
-      matrix: ${{ needs.plan.outputs.import_check_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-    secrets: inherit
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.import_check_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
 
   unit-test:
+    name: unit-test / ${{ matrix.name }} (${{ matrix.runner }})
     needs: plan
     if: needs.plan.outputs.unit_test_has_tasks == 'true'
-    uses: ./.github/workflows/ci-run-arc.yml
-    with:
-      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-    secrets: inherit
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
 
   model-test:
+    name: model-test / ${{ matrix.name }} (${{ matrix.runner }})
     needs: [plan, unit-test]
     if: |
       !cancelled() &&
       needs.plan.outputs.model_test_has_tasks == 'true' &&
       (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true')
-    uses: ./.github/workflows/ci-run-arc.yml
-    with:
-      matrix: ${{ needs.plan.outputs.model_test_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-    secrets: inherit
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
 
   # The default-branch ruleset requires a check named `finish`. A stage that
   # has tasks must succeed; a stage without tasks may only be skipped.

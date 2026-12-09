@@ -82,26 +82,67 @@ jobs:
           --selector npu --model-multi-node exclude
 
   unit-test:
+    name: unit-test / ${{ matrix.name }} (${{ matrix.runner }})
     needs: plan
     if: needs.plan.outputs.unit_test_has_tasks == 'true'
-    uses: ./.github/workflows/ci-run-npu.yml
-    with:
-      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-      checkout_ref: ${{ github.sha }}
-      timeout_minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-npu
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          checkout-ref: ${{ github.sha }}
+          npu-repository: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
 
   model-test:
+    name: model-test / ${{ matrix.name }} (${{ matrix.runner }})
     needs: [plan, unit-test]
     if: |
       !cancelled() &&
       needs.plan.outputs.model_test_has_tasks == 'true' &&
       (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true')
-    uses: ./.github/workflows/ci-run-npu.yml
-    with:
-      matrix: ${{ needs.plan.outputs.model_test_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-      checkout_ref: ${{ github.sha }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-npu
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          checkout-ref: ${{ github.sha }}
+          npu-repository: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
 
   # The default-branch ruleset requires a check named `finish`. A stage that
   # has tasks must succeed; a stage without tasks may only be skipped.

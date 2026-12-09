@@ -461,12 +461,15 @@ workflow, except the disabled `NVIDIA ARM Tests` and the scheduled
 own jobs: a `plan` job that runs
 `test/ci_system/plan.py --runner-group <group>`, one job per stage (such as
 `unit-test` and `model-test`), and a `finish` job. A `model-test` job waits for
-the workflow's unit tests. The stage jobs run the tasks on ARC runner pods
-(`ci-run-arc.yml`), Ascend NPU runners (`ci-run-npu.yml`), or the GB200 and
-GB300 Slurm clusters (`ci-run-slurm.yml`). `Ascend NPU Tests` selects its
-operator tests with the NPU manifest and its model tests with plan.py's NPU
-model paths instead of the rules below. The first matching rule decides (`ci_path_filter.py` holds the full
-lists):
+the workflow's unit tests. Each stage job runs one task per matrix entry with
+an action from `.github/actions/`: `run-arc` on ARC runner pods, `run-npu` on
+Ascend NPU runners, or `run-slurm` on the GB200 and GB300 Slurm clusters.
+`.github/workflows/` holds only workflows that events or people start, except
+`nvidia-b200-tests-pack.yml`, which NVIDIA B200 Tests calls for each pack of
+unit tests. `Ascend NPU Tests` selects its operator tests with the NPU
+manifest and its model tests with plan.py's NPU model paths instead of the
+rules below. The first matching rule decides (`ci_path_filter.py` holds the
+full lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
@@ -796,8 +799,8 @@ never-started job continues through the fallback routes. A started or failed
 test is never rerun on another cluster. Reports retain the exact source SHA
 and effective GPU runner.
 
-B200 overflow expands each Slurm pack into independent tasks through
-`ci-run-arc.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+B200 overflow expands each Slurm pack into independent tasks through the
+`run-arc` action, using the ordinary B200 1-GPU and 2-GPU runner labels.
 Tasks keep their original selection, device count, source checkout and
 artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
 pack-level concurrency queue or separate 16-GPU borrowing limit; the runner

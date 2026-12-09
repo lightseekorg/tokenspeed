@@ -15,7 +15,7 @@ on:
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/nvidia-gb200-tests.yml"
-      - ".github/workflows/ci-run-slurm.yml"
+      - ".github/actions/run-slurm/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -68,29 +68,64 @@ jobs:
           --selector path-filter --model-multi-node exclude
 
   unit-test:
+    name: unit-test / ${{ matrix.name }}
     needs: plan
-    # Fork code must not reach the Slurm dispatchers.
     if: |
       needs.plan.outputs.unit_test_has_tasks == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    uses: ./.github/workflows/ci-run-slurm.yml
-    with:
-      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-      cluster: gb200
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_test_matrix) }}
+    runs-on: slurm-dispatch
+    timeout-minutes: 720
+    steps:
+      - name: Checkout dispatcher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-slurm
+        with:
+          cluster: gb200
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
 
   model-test:
+    name: model-test / ${{ matrix.name }}
     needs: [plan, unit-test]
     if: |
       !cancelled() &&
       needs.plan.outputs.model_test_has_tasks == 'true' &&
       (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    uses: ./.github/workflows/ci-run-slurm.yml
-    with:
-      matrix: ${{ needs.plan.outputs.model_test_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-      cluster: gb200
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
+    runs-on: slurm-dispatch
+    timeout-minutes: 720
+    steps:
+      - name: Checkout dispatcher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-slurm
+        with:
+          cluster: gb200
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
 
   # The default-branch ruleset requires a check named `finish`. A stage that
   # has tasks must succeed; a stage without tasks may only be skipped.

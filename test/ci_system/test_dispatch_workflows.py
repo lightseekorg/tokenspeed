@@ -48,6 +48,23 @@ def load_yaml(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def action_steps(name: str) -> list:
+    return load_yaml(REPO_ROOT / ".github/actions" / name / "action.yml")["runs"][
+        "steps"
+    ]
+
+
+def action_step_script(step: dict, values: dict) -> tuple[str, dict]:
+    """Return a step's script and env with ``${{ <expression> }}`` filled in."""
+    script = step["run"]
+    env = {}
+    for key, expression in (step.get("env") or {}).items():
+        env[key] = values.get(expression.removeprefix("${{ ").removesuffix(" }}"), "")
+    for expression, value in values.items():
+        script = script.replace("${{ " + expression + " }}", value)
+    return script, env
+
+
 def plan_arguments(name: str) -> dict:
     workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
     step = next(
@@ -556,12 +573,11 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     }
     benchmark = jobs["kernel-benchmark"]
     assert benchmark["needs"] == "plan"
+    run = benchmark["steps"][-1]
+    assert run["uses"] == "./.github/actions/run-arc"
+    assert "github.event.pull_request.base.sha" in run["with"]["comparison-base-ref"]
     assert (
-        "github.event.pull_request.base.sha" in benchmark["with"]["comparison_base_ref"]
-    )
-    assert (
-        "github.event.pull_request.head.sha"
-        in benchmark["with"]["comparison_candidate_ref"]
+        "github.event.pull_request.head.sha" in run["with"]["comparison-candidate-ref"]
     )
     assert "always()" in jobs["finish"]["if"]
 
@@ -755,12 +771,12 @@ def test_k8s_dispatch_commit_input_is_optional():
 
 def test_k8s_dispatch_passes_comparison_revisions_to_tasks():
     workflow = load_yaml(REPO_ROOT / ".github/workflows/k8s-dispatch.yml")
-    run_inputs = workflow["jobs"]["run"]["with"]
+    run_inputs = workflow["jobs"]["run"]["steps"][-1]["with"]
 
-    assert run_inputs["comparison_base_ref"] == (
+    assert run_inputs["comparison-base-ref"] == (
         "${{ needs.scan.outputs.comparison_base_ref }}"
     )
-    assert run_inputs["comparison_candidate_ref"] == (
+    assert run_inputs["comparison-candidate-ref"] == (
         "${{ needs.scan.outputs.comparison_candidate_ref }}"
     )
 
@@ -1200,16 +1216,16 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-gb300-tests.yml")
     triggers = workflow.get("on") or workflow.get(True)
     jobs = workflow["jobs"]
-    executor = load_yaml(REPO_ROOT / ".github/workflows/ci-run-slurm.yml")["jobs"][
-        "submit"
-    ]
+    executor = action_steps("run-slurm")
     submit_script = next(
         step["run"]
-        for step in executor["steps"]
+        for step in executor
         if step.get("name") == "Submit and wait for Slurm task"
     )
     checkout = next(
-        step for step in executor["steps"] if step.get("name") == "Checkout dispatcher"
+        step
+        for step in jobs["unit-test"]["steps"]
+        if step.get("name") == "Checkout dispatcher"
     )
 
     assert set(triggers) == {"push", "pull_request"}
@@ -1224,8 +1240,6 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     )
     assert "github.repository == 'lightseekorg/tokenspeed'" in jobs["plan"]["if"]
     assert "github.event_name == 'pull_request'" not in jobs["plan"]["if"]
-    assert executor["name"] == "${{ matrix.name }}"
-    assert "slurm-dispatch-gb300" in executor["runs-on"]
     assert '--runner "$RUNNER"' in submit_script
     assert "--runner-alias" not in submit_script
     assert '--source-pr "$PR_NUMBER"' in submit_script
@@ -1236,13 +1250,16 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     assert checkout["with"]["fetch-depth"] == 0
     assert checkout["with"]["persist-credentials"] is False
     for stage in ("unit-test", "model-test"):
-        assert jobs[stage]["uses"] == "./.github/workflows/ci-run-slurm.yml"
-        assert jobs[stage]["with"]["cluster"] == "gb300"
+        assert jobs[stage]["name"] == f"{stage} / ${{{{ matrix.name }}}}"
+        assert jobs[stage]["runs-on"] == "slurm-dispatch-gb300"
+        run = jobs[stage]["steps"][-1]
+        assert run["uses"] == "./.github/actions/run-slurm"
+        assert run["with"]["cluster"] == "gb300"
         assert (
             "github.event.pull_request.head.repo.full_name == github.repository"
             in jobs[stage]["if"]
         )
-        assert "secrets" not in jobs[stage]
+        assert "secrets." not in str(jobs[stage])
     plan_env = next(step for step in jobs["plan"]["steps"] if step.get("id") == "plan")[
         "env"
     ]
@@ -1324,18 +1341,17 @@ def test_qwen35_agentic_allows_declared_80k_context():
 def test_nvidia_arm_model_tests_allow_runner_wait_time():
     workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-arm-tests.yml")
 
-    assert workflow["jobs"]["model-test"]["with"]["timeout_minutes"] >= 120
+    assert workflow["jobs"]["model-test"]["timeout-minutes"] >= 120
 
 
 def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
-    job = workflow["jobs"]["test"]
+    jobs = load_yaml(REPO_ROOT / ".github/workflows/amd-mi450-tests.yml")["jobs"]
 
-    assert job["runs-on"] == "${{ matrix.runner }}"
-    assert job["timeout-minutes"] == (
-        "${{ matrix.runner == 'amd-mi45x-cpu-test'"
-        " && 30 || inputs.timeout_minutes }}"
-    )
+    for stage in ("import-check", "unit-test", "model-test"):
+        assert jobs[stage]["runs-on"] == "${{ matrix.runner }}"
+        assert jobs[stage]["timeout-minutes"] == (
+            "${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1355,27 +1371,29 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
 def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
     tmp_path, task_type, runner, task_name, job_local_triton_cache
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     setup = next(
-        step
-        for step in workflow["jobs"]["test"]["steps"]
-        if step["name"] == "Set work directory"
+        step for step in action_steps("run-arc") if step["name"] == "Set work directory"
     )
-    script = setup["run"]
-    for expression, value in {
-        "github.workspace": str(tmp_path),
-        "github.run_id": "1234",
-        "github.run_attempt": "1",
-        "matrix.name": task_name,
-        "matrix.runner": runner,
-        "matrix.workflow_stage": "unit-test",
-        "matrix.type": task_type,
-    }.items():
-        script = script.replace("${{ " + expression + " }}", value)
+    script, step_env = action_step_script(
+        setup,
+        {
+            "inputs.name": task_name,
+            "inputs.runner": runner,
+            "inputs.workflow-stage": "unit-test",
+            "inputs.type": task_type,
+        },
+    )
     env_file = tmp_path / "env"
     subprocess.run(
         ["bash", "-c", script],
-        env={**os.environ, "GITHUB_ENV": str(env_file)},
+        env={
+            **os.environ,
+            **step_env,
+            "GITHUB_ENV": str(env_file),
+            "GITHUB_WORKSPACE": str(tmp_path),
+            "GITHUB_RUN_ID": "1234",
+            "GITHUB_RUN_ATTEMPT": "1",
+        },
         check=True,
     )
     job_env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
@@ -1388,21 +1406,20 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
 
 
 @pytest.mark.parametrize(
-    ("workflow_name", "workflow_stage", "task_type"),
+    ("action_name", "workflow_stage", "task_type"),
     [
-        ("ci-run-arc.yml", "unit-test", "ut"),
-        ("ci-run-arc.yml", "kernel-benchmark", "perf"),
-        ("ci-run-arc.yml", "model-test", "eval"),
-        ("ci-run-arc.yml", "model-test", "perf"),
-        ("ci-run-npu.yml", "model-test", "eval"),
-        ("ci-run-npu.yml", "model-test", "perf"),
+        ("run-arc", "unit-test", "ut"),
+        ("run-arc", "kernel-benchmark", "perf"),
+        ("run-arc", "model-test", "eval"),
+        ("run-arc", "model-test", "perf"),
+        ("run-npu", "model-test", "eval"),
+        ("run-npu", "model-test", "perf"),
     ],
 )
 def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
-    tmp_path, workflow_name, workflow_stage, task_type
+    tmp_path, action_name, workflow_stage, task_type
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows" / workflow_name)
-    steps = workflow["jobs"]["test"]["steps"]
+    steps = action_steps(action_name)
     setup = next(step for step in steps if step["name"] == "Set work directory")
     cleanup = next(step for step in steps if step["name"] == "Cleanup work directory")
     assert cleanup["if"] == "always()"
@@ -1413,7 +1430,7 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     sentinel = shared_cache / "another-job"
     sentinel.touch()
     cache_variables = ("UV_CACHE_DIR", "TRITON_CACHE_DIR")
-    if workflow_name == "ci-run-arc.yml":
+    if action_name == "run-arc":
         cache_variables += ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
     isolated_variables = tuple(
         variable
@@ -1423,24 +1440,26 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     job_envs = []
     for attempt in (1, 2):
         env_file = tmp_path / f"env-{attempt}"
-        script = setup["run"]
-        for expression, value in {
-            "github.workspace": str(tmp_path / "workspace with spaces"),
-            "github.run_id": "1234",
-            "github.run_attempt": str(attempt),
-            "matrix.name": "eval-cache-test",
-            "matrix.runner": "model-runner",
-            "matrix.workflow_stage": workflow_stage,
-            "matrix.type": task_type,
-        }.items():
-            script = script.replace("${{ " + expression + " }}", value)
-        # ci-run-npu.yml takes its work directory from the runner check step.
+        script, step_env = action_step_script(
+            setup,
+            {
+                "inputs.name": "eval-cache-test",
+                "inputs.runner": "model-runner",
+                "inputs.workflow-stage": workflow_stage,
+                "inputs.type": task_type,
+            },
+        )
+        # run-npu takes its work directory from the runner check step.
         npu_work = tmp_path / f"npu-run-{attempt}"
         subprocess.run(
             ["bash", "-c", script],
             env={
                 **os.environ,
+                **step_env,
                 "GITHUB_ENV": str(env_file),
+                "GITHUB_WORKSPACE": str(tmp_path / "workspace with spaces"),
+                "GITHUB_RUN_ID": "1234",
+                "GITHUB_RUN_ATTEMPT": str(attempt),
                 "HF_HOME": str(persistent_hf_home),
                 "NPU_CI_WORK": str(npu_work),
                 **{variable: str(shared_cache) for variable in cache_variables},
@@ -1485,7 +1504,12 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     script = script.replace("${{ matrix.runner }}", "model-runner")
     subprocess.run(
         ["bash", "-c", script],
-        env={**os.environ, "NPU_CI_WORK": first["NPU_CI_WORK"]},
+        env={
+            **os.environ,
+            "NPU_CI_WORK": first["NPU_CI_WORK"],
+            "WORK_DIR": first["WORK_DIR"],
+            "TASK_RUNNER": "model-runner",
+        },
         check=True,
     )
     for variable in isolated_variables:
@@ -1496,21 +1520,19 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
 
 def test_gb300_per_commit_forwards_the_tokenspeed_mla_override():
     jobs = load_yaml(REPO_ROOT / ".github/workflows/nvidia-gb300-tests.yml")["jobs"]
-    executor = load_yaml(REPO_ROOT / ".github/workflows/ci-run-slurm.yml")["jobs"][
-        "submit"
-    ]
     step = next(
         step
-        for step in executor["steps"]
+        for step in action_steps("run-slurm")
         if step.get("name") == "Submit and wait for Slurm task"
     )
 
     for stage in ("unit-test", "model-test"):
-        assert jobs[stage]["with"]["install_tokenspeed_mla_from_source"] == (
+        run = jobs[stage]["steps"][-1]
+        assert run["with"]["install-tokenspeed-mla-from-source"] == (
             "${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}"
         )
     assert step["env"]["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"] == (
-        "${{ inputs.install_tokenspeed_mla_from_source }}"
+        "${{ inputs.install-tokenspeed-mla-from-source }}"
     )
 
 

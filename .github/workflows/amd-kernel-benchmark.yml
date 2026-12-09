@@ -16,7 +16,7 @@ on:
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/amd-kernel-benchmark.yml"
-      - ".github/workflows/ci-run-arc.yml"
+      - ".github/actions/run-arc/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -70,15 +70,35 @@ jobs:
           --selector path-filter --model-multi-node exclude
 
   kernel-benchmark:
+    name: kernel-benchmark / ${{ matrix.name }} (${{ matrix.runner }})
     needs: plan
     if: needs.plan.outputs.kernel_benchmark_has_tasks == 'true'
-    uses: ./.github/workflows/ci-run-arc.yml
-    with:
-      matrix: ${{ needs.plan.outputs.kernel_benchmark_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
-      comparison_base_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || github.sha }}
-      comparison_candidate_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.event.after || github.sha }}
-    secrets: inherit
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.kernel_benchmark_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+          comparison-base-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || github.sha }}
+          comparison-candidate-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.event.after || github.sha }}
 
   # The default-branch ruleset requires a check named `finish`. A stage that
   # has tasks must succeed; a stage without tasks may only be skipped.

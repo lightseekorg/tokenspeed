@@ -672,34 +672,31 @@ def test_revision_environment_inherits_and_pins_prepared_rocm(monkeypatch, tmp_p
 
 
 def test_shared_task_runner_preserves_paired_benchmark_outputs():
-    path = REPO_ROOT / ".github/workflows/ci-run-arc.yml"
-    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
-    triggers = workflow.get("on") or workflow.get(True)
-    inputs = triggers["workflow_call"]["inputs"]
-    job = workflow["jobs"]["test"]
+    path = REPO_ROOT / ".github/actions/run-arc/action.yml"
+    action = yaml.safe_load(path.read_text(encoding="utf-8"))
+    inputs = action["inputs"]
+    steps = action["runs"]["steps"]
+    setup = next(step for step in steps if step.get("name") == "Set work directory")
 
     for name, environment_name in (
-        ("comparison_base_ref", "BASE_REF"),
-        ("comparison_candidate_ref", "CANDIDATE_REF"),
+        ("comparison-base-ref", "BASE_REF"),
+        ("comparison-candidate-ref", "CANDIDATE_REF"),
     ):
-        assert inputs[name]["type"] == "string"
-        assert job["env"][environment_name] == f"${{{{ inputs.{name} }}}}"
-    assert "github.event.pull_request.number" in job["env"]["PR_NUMBER"]
-    assert "github.sha" in job["env"]["MERGE_SHA"]
+        assert name in inputs
+        assert setup["env"][environment_name] == f"${{{{ inputs.{name} }}}}"
+        assert f'echo "{environment_name}=${environment_name}"' in setup["run"]
+    assert "github.event.pull_request.number" in setup["env"]["PR_NUMBER"]
+    assert "github.sha" in setup["env"]["MERGE_SHA"]
 
-    checkout = next(
-        step for step in job["steps"] if step.get("name") == "Checkout code"
-    )
+    checkout = next(step for step in steps if step.get("name") == "Checkout code")
     assert checkout["with"]["fetch-depth"] == (
-        "${{ matrix.workflow_stage == 'kernel-benchmark' && '0' || '1' }}"
+        "${{ inputs.workflow-stage == 'kernel-benchmark' && '0' || '1' }}"
     )
     assert checkout["with"]["persist-credentials"] == (
-        "${{ matrix.workflow_stage != 'kernel-benchmark' }}"
+        "${{ inputs.workflow-stage != 'kernel-benchmark' }}"
     )
 
-    upload = next(
-        step for step in job["steps"] if step.get("name") == "Upload task result"
-    )
+    upload = next(step for step in steps if step.get("name") == "Upload task result")
     assert ".ci-artifacts/result.json" in upload["with"]["path"]
     assert ".ci-artifacts/published/" in upload["with"]["path"]
     assert upload["with"]["include-hidden-files"] is True

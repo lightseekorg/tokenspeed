@@ -392,7 +392,7 @@ def main() -> None:
                     "test/ci/eval/*-npu.yaml",
                     "test/ci_system/**",
                     ".github/workflows/ascend-npu-tests.yml",
-                    ".github/workflows/ci-run-npu.yml",
+                    ".github/actions/run-npu/**",
                 ]
             },
         }
