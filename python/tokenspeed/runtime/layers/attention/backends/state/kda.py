@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_materialize_retained_state,
     kda_paged_prefill,
     kda_paged_prefill_fuses_conv,
+    kda_prefill_supports_capacity,
     kda_prefill_takes_plan,
 )
 from tokenspeed_kernel.ops.attention.kda import (
@@ -189,8 +190,8 @@ class KdaAttnBackend(CapacityPrefillBackend):
     _verify_packed_qkv_views = True
     # A second scan stores each requested interior checkpoint.
     _stores_in_forward_state_checkpoints = True
-    # Eager forwards keep the same metadata contract as replay.
-    _capacity_layout_when_uncaptured = True
+    # Whether the prefill kernel takes a capacity layout; set with the cache pool.
+    _prefill_supports_capacity = False
 
     def __init__(
         self,
@@ -287,10 +288,23 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return KdaPrefillConv(conv_weights, conv_states, blocks, has_history)
 
     def _admits_capacity_prefill(self) -> bool:
-        return self._prefill_graph_enabled and self.kda_backend in (
-            "cutedsl_kda",
-            "cudnn",
+        return self._prefill_graph_enabled and (
+            self.kda_backend in ("cutedsl_kda", "cudnn")
+            # AMD selects its kernel by registry priority; the kernel decides.
+            or (current_platform().is_amd and self._prefill_supports_capacity)
         )
+
+    @property
+    def _capacity_layout_when_uncaptured(self) -> bool:
+        # Eager forwards keep the replay metadata contract on the NVIDIA scans.
+        # AMD's capacity launch plans each captured shape once and matches its
+        # eager launch bit for bit, so AMD's uncaptured forwards stay live.
+        return self.kda_backend in ("cutedsl_kda", "cudnn")
+
+    @property
+    def _capacity_counts_live_requests(self) -> bool:
+        # AMD's capacity launch plans over the live requests on the device.
+        return current_platform().is_amd and self._prefill_supports_capacity
 
     def _reset_replay_state(self) -> None:
         self._verify_producer_stream: torch.cuda.Stream | None = None
@@ -410,6 +424,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         }
         self._prefill_plan_heads = shape["num_heads"]
         self._prefill_takes_plan = kda_prefill_takes_plan(
+            self.dtype,
+            solution=None if self.kda_backend == "auto" else self.kda_backend,
+        )
+        self._prefill_supports_capacity = kda_prefill_supports_capacity(
             self.dtype,
             solution=None if self.kda_backend == "auto" else self.kda_backend,
         )
@@ -1207,7 +1225,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
             cu_seqlens=query_start_loc,
             cu_seqlens_cpu=cu_seqlens_cpu,
             capacity=(
-                KdaPrefillCapacity(seq_len, query_start_loc.numel() - 1)
+                KdaPrefillCapacity(
+                    seq_len,
+                    query_start_loc.numel() - 1,
+                    live_sequences=self.forward_metadata.live_sequences,
+                )
                 if isinstance(self.forward_metadata, CapacityPrefillMetadata)
                 else None
             ),
