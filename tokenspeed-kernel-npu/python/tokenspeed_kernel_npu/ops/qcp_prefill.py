@@ -116,7 +116,7 @@ class AscendQCPPrefillTransport:
     def workspace_bytes(self):
         return self.layout.nbytes
 
-    def gather_history(
+    def stage_history_send(
         self,
         kv_cache,
         index_cache,
@@ -126,7 +126,7 @@ class AscendQCPPrefillTransport:
         history_slots,
         history_counts,
     ):
-        """Gather this layer's batch pages and return its KV/Index-K views."""
+        """Copy owner-local history rows into send buffers without running collectives."""
         if (
             len(history_counts) != self.degree
             or min(history_counts) < 0
@@ -148,6 +148,7 @@ class AscendQCPPrefillTransport:
             self.peak_buffer_bytes,
             (rows + history_counts[self.rank]) * self.layout.width * 2,
         )
+        send_kv = send_index = receive_kv = receive_index = None
         if has_history:
             first = self.layout.null_rows
             receive_kv = kv[first:history_rows]
@@ -164,21 +165,66 @@ class AscendQCPPrefillTransport:
                 else None
             )
             gather_history(kv_cache, index_cache, history_slots, send_kv, send_index)
-            if self.degree > 1 and sum(history_counts):
+        return (
+            kv,
+            index,
+            has_history,
+            history_counts,
+            send_kv,
+            send_index,
+            receive_kv,
+            receive_index,
+        )
+
+    def exchange_history(self, staged):
+        """Run the history AllGatherV collective(s) from staged send buffers."""
+        (
+            kv,
+            index,
+            has_history,
+            history_counts,
+            send_kv,
+            send_index,
+            receive_kv,
+            receive_index,
+        ) = staged
+        if has_history and self.degree > 1 and sum(history_counts):
+            torch_npu.distributed.all_gather_into_tensor_uneven(
+                output=receive_kv,
+                input=send_kv,
+                output_split_sizes=list(history_counts),
+                group=self.history_group,
+            )
+            if send_index is not None:
                 torch_npu.distributed.all_gather_into_tensor_uneven(
-                    output=receive_kv,
-                    input=send_kv,
+                    output=receive_index,
+                    input=send_index,
                     output_split_sizes=list(history_counts),
                     group=self.history_group,
                 )
-                if send_index is not None:
-                    torch_npu.distributed.all_gather_into_tensor_uneven(
-                        output=receive_index,
-                        input=send_index,
-                        output_split_sizes=list(history_counts),
-                        group=self.history_group,
-                    )
         return kv, index
+
+    def gather_history(
+        self,
+        kv_cache,
+        index_cache,
+        *,
+        total_rows,
+        has_history,
+        history_slots,
+        history_counts,
+    ):
+        """Gather this layer's batch pages and return its KV/Index-K views."""
+        return self.exchange_history(
+            self.stage_history_send(
+                kv_cache,
+                index_cache,
+                total_rows=total_rows,
+                has_history=has_history,
+                history_slots=history_slots,
+                history_counts=history_counts,
+            )
+        )
 
     def gather_current(self, kv, index, *, row_counts):
         """Pack both projections once and gather their rows in rank order."""
@@ -196,6 +242,32 @@ class AscendQCPPrefillTransport:
             self.peak_buffer_bytes,
             (total_rows + local_rows) * self.layout.width * 2,
         )
+        if index is None:
+            # Split/MLA mode has no index plane; send contiguous BF16 KV directly
+            # instead of launching an identity _pack_current AIV copy.
+            if (
+                kv.dtype != torch.bfloat16
+                or kv.device != self.device
+                or not kv.is_contiguous()
+                or kv.ndim < 2
+                or kv.shape[-1] != 576
+                or kv.numel() != local_rows * 576
+            ):
+                raise ValueError(
+                    "Current Prefill planes must be contiguous BF16 rows on one device"
+                )
+            flat_kv = kv.reshape(local_rows, 576)
+            if self.degree == 1:
+                return flat_kv
+            receive = self._current_receive[:total_rows]
+            if total_rows:
+                torch_npu.distributed.all_gather_into_tensor_uneven(
+                    output=receive,
+                    input=flat_kv,
+                    output_split_sizes=list(row_counts),
+                    group=self.history_group,
+                )
+            return receive
         packet = self._gather_send[:local_rows]
         pack_current(kv, index, packet)
         if self.degree == 1:

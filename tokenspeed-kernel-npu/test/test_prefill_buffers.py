@@ -196,3 +196,49 @@ def test_prefill_refuses_batch_over_capacity_before_writing(
             history_counts=(256,),
         )
     exact(runtime._storage, before)
+
+
+def test_gather_current_without_index_bypasses_pack_current(
+    transport_class, monkeypatch
+):
+    cls, collectives = transport_class
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda group: [0, 1])
+    cache = payload(256, 576, 11)
+    runtime = cls(
+        cache,
+        None,
+        ranks=(0, 1),
+        history_group=object(),
+        layout=AscendQCPPrefillWorkspaceLayout(
+            current_capacity=64,
+            history_capacity=128,
+            null_rows=128,
+            degree=2,
+            has_index=False,
+        ),
+    )
+    import tokenspeed_kernel_npu.ops.qcp_prefill as qcp_mod
+
+    def fail_pack(*_args, **_kwargs):
+        raise AssertionError("pack_current must not run when index is None")
+
+    monkeypatch.setattr(qcp_mod, "pack_current", fail_pack)
+    cur = payload(16, 576, 12)
+    seen = {}
+
+    def fake_gather(*, output, input, output_split_sizes, group):
+        seen["ptr"] = input.data_ptr()
+        seen["splits"] = list(output_split_sizes)
+        output[:16].zero_()
+        output[16:].copy_(input)
+
+    monkeypatch.setattr(
+        collectives, "all_gather_into_tensor_uneven", fake_gather, raising=False
+    )
+    out = runtime.gather_current(cur, None, row_counts=(16, 16))
+    assert seen["ptr"] == cur.data_ptr()
+    assert seen["splits"] == [16, 16]
+    exact(out[16:], cur)
+    with pytest.raises(ValueError, match="contiguous BF16"):
+        runtime.gather_current(cur.float(), None, row_counts=(16, 16))

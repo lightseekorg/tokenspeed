@@ -449,19 +449,27 @@ class AscendQCPPrefill:
             history_counts=self.history_counts,
         )
 
-    def prepare_layer_kv(self, kv_cache, index_cache, current_kv, current_index, slots):
-        """Fill shared QCP attention planes and persist this layer's current KV.
+    def stage_layer_history_send(self, kv_cache, index_cache):
+        """Stage owner-local history rows into send buffers without collectives."""
+        return self.runtime.stage_history_send(
+            kv_cache,
+            index_cache,
+            total_rows=sum(self.row_counts),
+            has_history=self.has_prefix_history,
+            history_slots=self.history_slots,
+            history_counts=self.history_counts,
+        )
 
-        The caller selects kv_cache/index_cache by layer_id. All layers reuse
-        batch metadata and workspace addresses, but supply different cache data.
-        """
-        # 1. Receive owner-local history directly into the attention planes.
-        kv, index = self.gather_layer_history(kv_cache, index_cache)
-        # 2. Reuse the send buffer for current projections; only this exchange
-        # uses the packed current receive buffer.
+    def exchange_layer_kv(self, staged_history, current_kv, current_index):
+        """Run history + current KV collectives, deferring store_current."""
+        kv, index = self.runtime.exchange_history(staged_history)
         packet = self.runtime.gather_current(
             current_kv, current_index, row_counts=self.row_counts
         )
+        return kv, index, packet
+
+    def store_layer_kv(self, packet, kv, index, kv_cache, index_cache, slots):
+        """Unpack gathered current rows into attention planes and owner caches."""
         placement = self.placement
         block_rows = (
             self.page_size if placement is None else placement.block_granularity
@@ -471,8 +479,6 @@ class AscendQCPPrefill:
             if placement is None
             else placement.virtual_block_count
         )
-        # 3. Unpack into current regions, patch partial history pages, and write
-        # each new token to its KVP owner's persistent cache before attention.
         self.runtime.store_current(
             packet,
             kv,
@@ -487,4 +493,17 @@ class AscendQCPPrefill:
             block_rows=block_rows,
             virtual_blocks=virtual_blocks,
         )
+
+    def prepare_layer_kv(self, kv_cache, index_cache, current_kv, current_index, slots):
+        """Fill shared QCP attention planes and persist this layer's current KV.
+
+        The caller selects kv_cache/index_cache by layer_id. All layers reuse
+        batch metadata and workspace addresses, but supply different cache data.
+        """
+        # 1. Stage owner-local history send buffers and exchange history + current.
+        staged = self.stage_layer_history_send(kv_cache, index_cache)
+        kv, index, packet = self.exchange_layer_kv(staged, current_kv, current_index)
+        # 2. Unpack into current regions, patch partial history pages, and write
+        # each new token to its KVP owner's persistent cache before attention.
+        self.store_layer_kv(packet, kv, index, kv_cache, index_cache, slots)
         return kv, index
