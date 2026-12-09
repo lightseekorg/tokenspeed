@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_rdna4
+from utils import assert_no_triton_compile, is_rdna4
 
 if not is_rdna4():
     pytest.skip("AMD RDNA4 is required", allow_module_level=True)
@@ -65,8 +65,10 @@ def _linear(x: torch.Tensor, w: tuple[torch.Tensor, torch.Tensor]) -> torch.Tens
     return launch_gluon_mm_mxfp4_decode_gfx120x(x, w[0], w[1])
 
 
-@pytest.mark.parametrize("rows", [1, 2])
-def test_delta_layer_matches_regular_path(rows: int) -> None:
+def _check_delta_layer(rows: int, page_base: int = 0) -> None:
+    """One launch against the regular path's ops. The rows read state pages
+    ``page_base ..``; the launch writes the next ``rows`` pages and the
+    regular ops the ``rows`` after them."""
     torch.manual_seed(rows)
     w_in, w_post = (
         (torch.randn(H, device="cuda") * 0.1).to(torch.bfloat16) for _ in range(2)
@@ -80,14 +82,15 @@ def test_delta_layer_matches_regular_path(rows: int) -> None:
     conv_w = (torch.randn(10240, 4, device="cuda") * 0.5).to(torch.bfloat16)
     a_log, dt_bias = (torch.randn(HV, device="cuda") * 0.5 for _ in range(2))
     norm_w = (1 + torch.randn(128, device="cuda") * 0.1).to(torch.bfloat16)
-    conv = torch.randn((2 * rows, 10240, 3), device="cuda").to(torch.bfloat16)
-    ssm = torch.randn((2 * rows, HV, 128, 128), device="cuda") * 0.1
+    pages = page_base + 3 * rows
+    conv = torch.empty((pages, 10240, 3), dtype=torch.bfloat16, device="cuda")
+    ssm = torch.empty((pages, HV, 128, 128), device="cuda")
+    conv[page_base:] = torch.randn((3 * rows, 10240, 3), device="cuda")
+    ssm[page_base:] = torch.randn((3 * rows, HV, 128, 128), device="cuda") * 0.1
     x = (torch.randn((rows, H), device="cuda") * 2).to(torch.bfloat16)
     residual = (torch.randn((rows, H), device="cuda") * 4).to(torch.bfloat16)
-    conv_ref, ssm_ref = conv.clone(), ssm.clone()
-    # Request r reads page r and writes page rows + r.
-    i_in = torch.arange(rows, dtype=torch.int32, device="cuda")
-    i_out = i_in + rows
+    i_in = page_base + torch.arange(rows, dtype=torch.int32, device="cuda")
+    i_out, i_ref = i_in + rows, i_in + 2 * rows
 
     out, residual_out = torch.empty_like(x), torch.empty_like(x)
     layer.launch_gluon_qwen3_5_delta_layer_gfx120x(
@@ -121,12 +124,12 @@ def test_delta_layer_matches_regular_path(rows: int) -> None:
     projected = _linear(h, proj)
     qkv = causal_conv1d_update(
         projected[:, :10240].contiguous(),
-        conv_ref,
+        conv,
         conv_w,
         None,
         "silu",
         conv_state_indices=i_in,
-        output_state_indices=i_out.view(-1, 1),
+        output_state_indices=i_ref.view(-1, 1),
         parent_indices=None,
     )
     o = gdn_decode_step(
@@ -137,9 +140,9 @@ def test_delta_layer_matches_regular_path(rows: int) -> None:
         a=projected[:, 16432:].view(rows, 1, HV),
         dt_bias=dt_bias,
         b=projected[:, 16384:16432].view(rows, 1, HV),
-        initial_state=ssm_ref,
+        initial_state=ssm,
         initial_state_indices=i_in,
-        output_state_indices=i_out,
+        output_state_indices=i_ref,
     )
     y = gated_rmsnorm(
         o.reshape(rows, -1),
@@ -158,13 +161,32 @@ def test_delta_layer_matches_regular_path(rows: int) -> None:
     )
     expected = _linear(mlp, down)
 
-    torch.testing.assert_close(conv[rows:], conv_ref[rows:], rtol=0, atol=0)
-    torch.testing.assert_close(ssm[rows:], ssm_ref[rows:], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(conv[i_out], conv[i_ref], rtol=0, atol=0)
+    torch.testing.assert_close(ssm[i_out], ssm[i_ref], rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(residual_out, res, rtol=0, atol=0)
     # The recurrence sums in another order: the output agrees to rounding.
     torch.testing.assert_close(
         out, expected, rtol=2e-2, atol=2e-2 * expected.abs().max().item()
     )
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_delta_layer_matches_regular_path(rows: int) -> None:
+    _check_delta_layer(rows)
+
+
+def test_delta_layer_reaches_state_pages_past_2_31_elements() -> None:
+    """State pages at the far end of a large pool: every SSM page of the
+    launch starts past 2^31 elements, so a page offset computed in int32
+    reads and writes the wrong place. Only the far end is filled."""
+    _check_delta_layer(2, page_base=(1 << 31) // (HV * 128 * 128) + 1)
+
+
+def test_delta_layer_state_pages_do_not_recompile() -> None:
+    _check_delta_layer(1)
+    with assert_no_triton_compile(layer.gluon_qwen3_5_delta_layer_gfx120x):
+        for page_base in (5, 16):
+            _check_delta_layer(1, page_base)
 
 
 @pytest.mark.parametrize("hidden", [H, 4096])

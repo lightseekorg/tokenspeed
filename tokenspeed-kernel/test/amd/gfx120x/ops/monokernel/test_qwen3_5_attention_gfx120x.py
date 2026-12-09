@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_rdna4
+from utils import assert_no_triton_compile, is_rdna4
 
 if not is_rdna4():
     pytest.skip("AMD RDNA4 is required", allow_module_level=True)
@@ -63,8 +63,9 @@ def _norm_rope(x, w, cos, sin):
     return torch.cat(rotated, -1).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("lengths", [[1], [37], [1000], [4100], [37, 1000], [4100, 5]])
-def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
+def _check_attention_layer(lengths: list[int], page_base: int = 0) -> None:
+    """One launch against the regular path's ops, on cache pages from
+    ``page_base`` on."""
     torch.manual_seed(sum(lengths))
     rows = len(lengths)
     w_in, w_post = (
@@ -84,15 +85,19 @@ def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
     cos_sin = torch.cat((freqs.cos(), freqs.sin()), -1)
     # Each request owns its pages of one shared pool, in shuffled order.
     counts = [-(-n // PAGE) for n in lengths]
-    order = (torch.randperm(sum(counts) + 3, device="cuda") + 1).to(torch.int32)
+    order = (torch.randperm(sum(counts) + 3, device="cuda") + 1 + page_base).to(
+        torch.int32
+    )
     page_table = torch.zeros((rows, max(counts) + 2), dtype=torch.int32, device="cuda")
     starts = [sum(counts[:r]) for r in range(rows)]
     for r, c in enumerate(counts):
         page_table[r, :c] = order[starts[r] : starts[r] + c]
+    shape = (page_base + sum(counts) + 5, PAGE, 4, 256)
     k_cache, v_cache = (
-        torch.randn((sum(counts) + 5, PAGE, 4, 256), device="cuda").to(torch.bfloat16)
-        for _ in "kv"
+        torch.empty(shape, dtype=torch.bfloat16, device="cuda") for _ in "kv"
     )
+    for cache in (k_cache, v_cache):
+        cache[page_base:] = torch.randn((sum(counts) + 5, *shape[1:]), device="cuda")
     positions = torch.tensor([n - 1 for n in lengths], device="cuda")
     slots = torch.tensor(
         [
@@ -102,7 +107,6 @@ def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
         device="cuda",
     )
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    k_ref, v_ref = k_cache.clone(), v_cache.clone()
     x = (torch.randn((rows, H), device="cuda") * 2).to(torch.bfloat16)
     residual = (torch.randn((rows, H), device="cuda") * 4).to(torch.bfloat16)
 
@@ -143,12 +147,14 @@ def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
     cos, sin = cos_sin[positions, :32][:, None], cos_sin[positions, 32:][:, None]
     q = _norm_rope(q_gate[:, :, 0], q_w, cos, sin)
     k = _norm_rope(qkv[:, 12288:13312].view(rows, 4, 256), k_w, cos, sin)
-    k_ref.view(-1, 4, 256)[slots] = k
-    v_ref.view(-1, 4, 256)[slots] = qkv[:, 13312:].view(rows, 4, 256)
+    # The launch's cache, then the regular path's: the same but the token.
+    k_got, v_got = k_cache[page_base:].clone(), v_cache[page_base:].clone()
+    k_cache.view(-1, 4, 256)[slots] = k
+    v_cache.view(-1, 4, 256)[slots] = qkv[:, 13312:].view(rows, 4, 256)
     o = triton_mha_decode_with_kvcache(
         q,
-        k_ref,
-        v_ref,
+        k_cache,
+        v_cache,
         page_table,
         seq_lens,
         max_seqlen_k=max(lengths),
@@ -167,8 +173,8 @@ def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
     expected = _linear(mlp, down)
 
     # The norm sums in another order: the key agrees to one rounding.
-    torch.testing.assert_close(k_cache, k_ref, rtol=8e-3, atol=1e-5)
-    torch.testing.assert_close(v_cache, v_ref, rtol=0, atol=0)
+    torch.testing.assert_close(k_got, k_cache[page_base:], rtol=8e-3, atol=1e-5)
+    torch.testing.assert_close(v_got, v_cache[page_base:], rtol=0, atol=0)
     # Splits merge in another order, so MXFP4 groups may round differently.
     for got, want in zip(attn_row, attn_out):
         torch.testing.assert_close(
@@ -176,3 +182,23 @@ def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
         )
     torch.testing.assert_close(residual_out, res, rtol=0, atol=0)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("lengths", [[1], [37], [1000], [4100], [37, 1000], [4100, 5]])
+def test_attention_layer_matches_regular_path(lengths: list[int]) -> None:
+    _check_attention_layer(lengths)
+
+
+@pytest.mark.parametrize("lengths", [[1000], [4100, 37]])
+def test_attention_layer_reaches_pages_past_2_31_cache_elements(lengths) -> None:
+    """Pages and slots at the far end of a large cache: every page of the
+    launch starts past 2^31 elements, so a page or slot offset computed in
+    int32 reads and writes the wrong place. Only the far end is filled."""
+    _check_attention_layer(lengths, page_base=(1 << 31) // (PAGE * 4 * 256) + 1)
+
+
+def test_attention_layer_lengths_do_not_recompile() -> None:
+    _check_attention_layer([37])
+    with assert_no_triton_compile(layer.gluon_qwen3_5_attention_layer_gfx120x):
+        for length in (1000, 4100):
+            _check_attention_layer([length])
