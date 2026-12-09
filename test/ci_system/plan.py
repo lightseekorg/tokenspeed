@@ -53,8 +53,11 @@ def changed_paths(event_name: str, event: dict[str, Any], repository: str) -> li
         repository: The repository as ``owner/name``.
 
     Returns:
-        For ``pull_request`` and ``push`` events, every changed path and the
-        previous path of each renamed file. An empty list for other events.
+        For ``pull_request`` events, every changed path and the previous path
+        of each renamed file. For ``push`` events the same, but the compare
+        endpoint returns at most 300 files; ``ci_path_filter.should_run`` and
+        ``pipeline.py scan`` treat 300 or more paths as a full run. An empty
+        list for other events.
     """
     files = ".filename, (.previous_filename // empty)"
     if event_name == "pull_request":
