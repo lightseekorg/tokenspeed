@@ -406,7 +406,8 @@ def test_graph_and_runtime_rows(small_case, intermediate):
     x, ids, weights = inputs(17)
     run(plans[0], banks[0], x, ids, weights)
     # Warm each FC1/FC2 geometry; further row changes must reuse them.
-    for warm_tokens in (513, 1025, 2048, 3072, 4096):
+    # 3200 tokens select SM100's 128-row gathered FC1, as 3584 does below.
+    for warm_tokens in (513, 1025, 2048, 3072, 3200, 4096):
         run(plans[0], banks[0], *inputs(warm_tokens))
     # With two routes per token and eight experts, these pairs cross the
     # SM103 adaptive range at 224 and 896 routes per expert.
