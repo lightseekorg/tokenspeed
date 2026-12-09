@@ -972,9 +972,16 @@ def gluon_deepseek_v41_front_gfx950(
     if schedule.has_stage(PLAN, "isc"):
         sops = index.SelectOps(*select_ops, SELECT_DIMS[0], SELECT_DIMS[1])
         gl.amd.hint.sched_barrier()
-        task, active = schedule.stage_task(PLAN, "isc")
-        if active:
-            index.isc_stage(mb, task, sops, schedule.has_stage(PLAN, "cwr"), "isc")
+        # Past 32 rows of one-row groups isc takes two rounds (8 tasks a row).
+        task, rounds = schedule.stage_rounds(PLAN, "isc")
+        for i in range(rounds):
+            index.isc_stage(
+                mb,
+                task + i * schedule.grid(PLAN),
+                sops,
+                schedule.has_stage(PLAN, "cwr"),
+                "isc",
+            )
         gl.amd.hint.sched_barrier()
         if schedule.has_stage(PLAN, "isl"):
             task, active = schedule.stage_task(PLAN, "isl")
