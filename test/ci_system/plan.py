@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from ci_path_filter import (
     RUNNER_GROUPS,
@@ -27,7 +28,7 @@ def gh_lines(*args: str) -> list[str]:
     return [line for line in output.splitlines() if line]
 
 
-def changed_paths(event_name: str, event: dict, repository: str) -> list[str]:
+def changed_paths(event_name: str, event: dict[str, Any], repository: str) -> list[str]:
     files = ".filename, (.previous_filename // empty)"
     if event_name == "pull_request":
         number = event["pull_request"]["number"]
@@ -45,7 +46,23 @@ def changed_paths(event_name: str, event: dict, repository: str) -> list[str]:
     return []
 
 
-def pull_request_scope(event: dict, repository: str) -> tuple[bool, list[str]]:
+def pull_request_scope(
+    event: dict[str, Any], repository: str
+) -> tuple[bool, list[str]]:
+    """Read a reviewer's request to widen the pull request's tests.
+
+    Fetches the pull request through ``gh api`` instead of reading the event,
+    so a re-run sees a label or description added after the event.
+
+    Args:
+        event: The ``pull_request`` event payload.
+        repository: The repository as ``owner/name``.
+
+    Returns:
+        A tuple ``(full_tests, extra_paths)``. ``full_tests`` is True when the
+        pull request has the ``ci-full-tests`` label. ``extra_paths`` lists the
+        paths of the description's ``CI-Extra-Changes:`` lines.
+    """
     number = event["pull_request"]["number"]
     pull_request = json.loads(
         subprocess.check_output(
@@ -56,7 +73,7 @@ def pull_request_scope(event: dict, repository: str) -> tuple[bool, list[str]]:
     return FULL_TESTS_LABEL in labels, extra_changes(pull_request["body"] or "")
 
 
-def trigger(event_name: str, event: dict) -> str:
+def trigger(event_name: str, event: dict[str, Any]) -> str:
     if event_name == "workflow_dispatch":
         return (event.get("inputs") or {}).get("trigger") or "manual"
     if event_name == "push":
@@ -71,7 +88,20 @@ def scan(
     paths: list[str],
     full_tests: bool,
     repo_root: Path,
-) -> dict:
+) -> dict[str, Any]:
+    """Run ``pipeline.py scan`` for one stage in a subprocess.
+
+    Args:
+        stage: The workflow stage to scan, such as ``unit-test``.
+        runner_group: The runner group whose tasks to keep.
+        event_trigger: The task trigger, such as ``per-commit``.
+        paths: The changed paths that narrow the matrix.
+        full_tests: True when a reviewer asked for every test.
+        repo_root: The checkout to scan; the subprocess runs there.
+
+    Returns:
+        The task matrix, a dict whose ``include`` list holds one entry per task.
+    """
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as changed:
         changed.write("".join(f"{path}\n" for path in paths))
         changed.flush()
@@ -101,11 +131,32 @@ def plan(
     runner_group: str,
     stages: list[str],
     event_name: str,
-    event: dict,
+    event: dict[str, Any],
     paths: list[str],
     full_tests: bool,
     repo_root: Path,
 ) -> dict[str, str]:
+    """Plan the tasks of each stage for one runner group.
+
+    A stage runs only when the changed paths require the runner group (or the
+    import check for ``import-check``), and no stage runs for a draft pull
+    request. Prints a summary to stderr.
+
+    Args:
+        runner_group: The runner group of the calling workflow.
+        stages: The workflow stages to plan, such as ``unit-test``.
+        event_name: The GitHub event name, such as ``pull_request``.
+        event: The GitHub event payload.
+        paths: The changed paths, including any ``CI-Extra-Changes:`` paths.
+        full_tests: True when a reviewer asked for every test.
+        repo_root: The checkout to classify and scan.
+
+    Returns:
+        The GITHUB_OUTPUT values, all strings: ``<stage>_matrix`` (JSON) and
+        ``<stage>_has_tasks`` (``true`` or ``false``) for each stage, with
+        ``_`` in place of ``-``, and ``install_tokenspeed_mla_from_source``
+        (``0`` or ``1``).
+    """
     changed = set(paths)
     run_tests = full_tests or should_run(changed, runner_group, event_name, repo_root)
     run_import_check = should_run_import_check(
