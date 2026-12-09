@@ -2393,16 +2393,19 @@ def _scale(dtype: torch.dtype, rows: int, width: int = 1):
     [
         # Query, q_pe and latent: shapes, one dtype, dense channels, RoPE width.
         (dict(query=lambda r: r["query"].flatten(1)), "tokens, heads"),
-        (dict(query=lambda r: r["query"].float()), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].double()), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].to(FP8)), "fp16 or bf16"),
-        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16 or bf16"),
+        (dict(query=lambda r: r["query"].float()), "fp16, bf16"),
+        (dict(query=lambda r: r["query"].double()), "fp16, bf16"),
+        (
+            dict(query=lambda r: r["query"].to(FP8)),
+            "absorbed NoPE attention with an FP8 cache",
+        ),
+        (dict(query=lambda r: r["query"].to(torch.int16)), "fp16, bf16"),
         (
             dict(
                 query=lambda r: r["query"].float(),
                 override=lambda r: "triton_mla_prologue",
             ),
-            "fp16 or bf16",
+            "fp16, bf16",
         ),
         (dict(latent_cache=lambda r: r["latent_cache"][:, :64]), "latent_cache"),
         (dict(latent_cache=lambda r: r["latent_cache"].unsqueeze(1)), "latent_cache"),

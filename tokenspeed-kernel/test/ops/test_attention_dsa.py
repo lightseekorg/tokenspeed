@@ -41,7 +41,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     workspace_topk_to_global_slots as dsa_workspace_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     dispatch_dcp_attention_partials,
 )
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (

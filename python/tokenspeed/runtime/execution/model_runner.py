@@ -502,8 +502,8 @@ class ModelRunner:
 
             # The update loads to completion so the model stays consistent,
             # then fails on a scale. A BaseCausalLM session screens the stream
-            # itself and raises at its end; this wrap covers the models that
-            # take no session (multimodal wrappers).
+            # itself and raises at its end; this wrap covers the loaders no
+            # session screens (a wrapper's own, around its causal LMs).
             rejected: list[str] = []
             with weight_update_session(
                 [self.model], require_complete=False, cpu_group=None

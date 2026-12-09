@@ -1,14 +1,18 @@
-# RFC 0005: Switching prefill and decode roles at runtime
+<a id="rfc-0005-switching-prefill-and-decode-roles-at-runtime"></a>
 
-Status: Draft for discussion. Builds on RFC 0004 (peer prefix sharing) and
-lifts its exclusion of the decode role.
+# RFC 0005: Runtime prefill and decode role switches
+
+Status: Draft for discussion. Builds on
+[RFC 0004 (peer prefix sharing)](0004-peer-prefix-sharing.md) and lifts its
+exclusion of the decode role.
 
 ## Summary
 
 Let a disaggregated deployment change how many engines prefill and how many
 decode while it serves, without restarting an engine and without losing its
-caches. The transfer between prefill and decode stays as it is: P pushes the
-KV to D. Three changes make a role switch cheap and useful:
+caches. The transfer between prefill (P) and decode (D) stays as it is: P
+pushes key-value (KV) data to D. Three changes make a role switch cheap and
+useful:
 
 1. **The decode role joins peer prefix sharing.** A D engine's Host becomes
    a prefix tier like any other role's (write-back, probed at remote
@@ -26,7 +30,7 @@ KV to D. Three changes make a role switch cheap and useful:
    sequence, and takes the prefill role. The frontend resumes each request
    with a prefill leg on that same engine: its cache holds the sequence, so
    it computes one row and pushes the KV to a new decode engine over the
-   ordinary PD path.
+   ordinary prefill/decode (PD) path.
 
 RFC 0004's scope section ("Out of scope: ... the decode role") is amended in
 the same change.
@@ -39,7 +43,7 @@ the bottleneck in one phase and idle capacity in the other.
 
 **Changing the split is expensive today.** An engine's role is fixed at
 startup (`--disaggregation-mode`). A change of split means restarting
-engines, which reloads weights, recaptures graphs and drops both caches:
+engines, which reloads weights, recaptures graphs, and drops both caches:
 minutes per switch, then a cold cache.
 
 **The decode role wastes the history it holds.** In a multi-turn session,
@@ -102,12 +106,12 @@ This RFC uses continuations only to resume migrated decodes.
 ### Invariants
 
 1. **The KV transfer between P and D is unchanged.** P pushes to D through
-   ts-pd, layerwise or per chunk, with the same handshake, routes and
+   ts-pd, layerwise or per chunk, with the same handshake, routes, and
    manifests.
 2. **A role is a parameter of the one scheduling path.** A switch changes
    the engine's role-dependent policies at a round boundary. It does not
-   restart, reload or recapture anything, and it does not touch the caches.
-3. **Every role holds; only roles that compute prompts read.** In every
+   restart, reload, or recapture anything, and it does not touch the caches.
+3. **Every role holds, but only roles that compute prompts read.** In every
    role, an engine serves peer reads of its Device and Host prefix caches.
    An engine reads from peers only in the roles that compute prompts (P and
    fused). D receives what it lacks from its P, as today.
@@ -118,7 +122,7 @@ This RFC uses continuations only to resume migrated decodes.
    role finish, or are migrated.
    - A migrated decode resumes with the tokens it already streamed carried
      as output, never re-sampled or re-streamed.
-   - Its grammar, logprob and stop state continue where they stopped.
+   - Its grammar, logprob, and stop state continue where they stopped.
 
 ### The decode role in peer sharing
 
@@ -154,7 +158,7 @@ probes the Device alone. This RFC removes both rules.
   Today the receive waits for the plan's zeroing only, and a plan may zero
   nothing.
 
-**D is a holder.** Lookups, pins, reads and releases work on a D engine as on
+**D is a holder.** Lookups, pins, reads, and releases work on a D engine as on
 any other: the servicer answers from the Device and Host trees, and pins
 hold block references.
 - **Demotion.** A release that asks for demotion moves D's Device copy to
@@ -218,7 +222,7 @@ Phase 2 classifies each read and tests it across a switch.
      requests always end. This takes about one prefill.
    - **From decode:** `decodes` says what happens to the running decodes,
      and has no default.
-     - `migrate` finishes them for migration at the next round (below).
+     - `migrate` finishes them for migration at the next round.
      - `wait` lets them run to their end.
 3. **Applies the new role.** The change is queued at the next head, the
    round's relay carries it to every member, and each applies it before
@@ -290,7 +294,9 @@ holders, that engine reads what the failed engine's peers still hold.
 - **To decode:** the prompts it prefilled stay readable, and a decode it
   receives probes them first.
 
-### Scheduling presets
+<a id="scheduling-presets"></a>
+
+### Role scheduling presets
 
 Each role has a preset prepared at deployment. A switch applies the new
 role's preset; nothing adapts to the load.
@@ -449,7 +455,7 @@ one-row prefill leg on the migrating engine and the ordinary push.
   - Remote admission with a Host hit: the loads fill the hit, the landing
     window starts past it, and the remote stream waits for the plan's
     write-back stores.
-  - A D holder's lookup, pin, read and demotion, on full-history and hybrid
+  - A D holder's lookup, pin, read, and demotion, on full-history and hybrid
     group sets.
   - A switch applied only when no request of the old role remains.
   - Every role-dependent policy before and after a switch in each direction.

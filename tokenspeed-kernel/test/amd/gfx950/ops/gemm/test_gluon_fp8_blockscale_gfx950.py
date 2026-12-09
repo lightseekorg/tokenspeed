@@ -144,7 +144,11 @@ def test_public_fp32_scales_arbitrary_strides_and_canaries(shape, online, unalig
         actual = run(a, b, supplied_sa, sb, out)
     finally:
         capture.enabled = False
-    assert capture._records[-1].kernel_name == "gluon_mm_fp8_blockscale_gfx950"
+    # BF16 activations the decode kernel does not quantize itself are
+    # quantized inside the selected GEMM, after its own record.
+    assert "gluon_mm_fp8_blockscale_gfx950" in [
+        record.kernel_name for record in capture._records
+    ]
     assert actual is out and expected.abs().max().item() > 0.02 / 0.99
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.01)
     assert torch.all(backing[[0, -1], :] == -7)

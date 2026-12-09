@@ -341,8 +341,9 @@ def test_runner_uses_the_global_rank_as_reader_rank_and_wraps_a_session(
     if backend == "npu":
         monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
 
-    class _Model:
+    class _Model(torch.nn.Module):
         def __init__(self):
+            super().__init__()
             self.calls: list = []
 
         def load_weights(self, weights):
@@ -995,7 +996,7 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         model="x",
         device="cuda",
         peer_prefix_port=7100,
-        peer_prefix_landing_tier="device",
+        peer_prefix_landing_tier="host",
     )
     peer_outbox = object() if has_peer_outbox else None
     shared_l2_handle = object()

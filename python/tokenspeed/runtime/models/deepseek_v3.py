@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
     mla_project_value_prefers_contiguous_weight,
+    select_mla_query_fp8_kernel,
 )
 from tokenspeed_kernel.ops.attention.mla.tokenspeed_mla import mla_kv_pack_quantize_fp8
 from tokenspeed_kernel.ops.attention.prologue import MLAExpandedKV, MLAPrologueOutput
@@ -49,6 +50,7 @@ from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
@@ -1408,8 +1410,24 @@ class DeepseekV3AttentionMLA(nn.Module):
         (no head TP, or the replicated decode rows of a query-sharding
         engine) the rows are this rank's own from the start.
         """
-        Q, q_pe = self.absorb_query(q, absorbed_query)
-        if self.head_tp_exchanges(ctx):
+        exchanges = self.head_tp_exchanges(ctx)
+        projected = None
+        if (
+            ctx.query_shard is None
+            and not exchanges
+            and absorbed_query is None
+            and self.absorption_kernel_plan is None
+            and self.rotary_emb is None
+            and self.attn_mqa.uses_fp8_latent_cache(ctx, out_cache_loc)
+        ):
+            weight = self.w_kc.transpose(1, 2)
+            projection = select_mla_query_fp8_kernel(q, weight, self.qk_rope_head_dim)
+            if projection is not None:
+                projected = projection(q, weight, self.qk_rope_head_dim)
+        Q, q_pe = (
+            self.absorb_query(q, absorbed_query) if projected is None else projected
+        )
+        if exchanges:
             # The RoPE part travels inside the query through the exchange;
             # the prologue then rotates the query's own RoPE channels.
             Q[..., self.kv_lora_rank :] = q_pe
@@ -1885,9 +1903,25 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         residual: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden_states, residual = self.comm_manager.input_reduce_norm(
-            hidden_states, residual
+        attn_inputs = {}
+        rows = (
+            hidden_states.num_tokens
+            if isinstance(hidden_states, DeferredMoECombine)
+            else hidden_states.shape[0]
         )
+        if self.attention_takes_group_fp8_rows(rows):
+            # The input norm also hands the first projection its rows quantized.
+            hidden_states, residual, hidden_fp8 = (
+                self.comm_manager.input_reduce_norm_group_fp8(hidden_states, residual)
+            )
+            # A frozen dataclass: the breakable graph rebinds its tensors.
+            attn_inputs["hidden_fp8"] = (
+                None if hidden_fp8 is None else GroupFp8Rows(*hidden_fp8)
+            )
+        else:
+            hidden_states, residual = self.comm_manager.input_reduce_norm(
+                hidden_states, residual
+            )
         capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)
         # The attention runs its own communication.
         hidden_states = self.self_attn(
@@ -1895,12 +1929,20 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             hidden_states=hidden_states,
             ctx=ctx,
             comm_manager=self.comm_manager,
+            **attn_inputs,
         )
         residual = self.narrow_residual(residual, ctx)
         hidden_states, residual = self.comm_manager.post_attn_reduce_norm(
             hidden_states, residual, ctx
         )
         return hidden_states, residual
+
+    def attention_takes_group_fp8_rows(self, rows: int) -> bool:
+        """Whether the attention's first projection takes the input norm's
+        ``rows`` rows quantized per 128 columns (a ``hidden_fp8`` attention
+        argument, ``GroupFp8Rows``). The attention's GEMM quantizes them
+        otherwise; GLM DSA layers override this."""
+        return False
 
     def forward_idle_attn(
         self,
@@ -2250,14 +2292,6 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
-
-    def set_embed_and_head(self, embed, head):
-        del self.model.embed_tokens.weight
-        del self.lm_head.weight
-        self.model.embed_tokens.weight = embed
-        self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

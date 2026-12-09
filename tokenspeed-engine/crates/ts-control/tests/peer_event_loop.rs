@@ -46,7 +46,7 @@ use ts_control::{
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
     peer::{
-        geometry::{DeviceField, RankGeometry},
+        geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
         landing::Timeouts,
         push::{PagePusher, PushItem},
         read::Arena,
@@ -55,7 +55,7 @@ use ts_control::{
     },
 };
 use ts_pd::{BootstrapInfo, LandedItems, PdError, PdEvent, TransferPeer};
-use ts_scheduler::{CacheEvent, ExecutionPlan, Scheduler};
+use ts_scheduler::{CacheEvent, CacheEventKind, CacheOpKind, ExecutionPlan, Scheduler};
 use ts_wire::{
     control::{
         FlushCacheReqInput, IsSchedulerPausedReqInput, ProfileReq, ReleaseMemoryOccupationReqInput,
@@ -106,13 +106,13 @@ fn configured_peer_scheduler(
              cfg.role = ts.SchedulerConfig.Role.{role}\n\
              cfg.prefix_granularity = {PAGE}; cfg.max_scheduled_tokens = 256\n\
              cfg.max_batch_size = 8; cfg.max_resident_requests = 8\n\
-             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = True\n\
+             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = False; cfg.num_host_pages = {PAGES}; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
                total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
              cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
                soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
-               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Device, \
-               max_host_landing_blocks=0, host_ready_timeout_us=0, versioned_shards=True)\n\
+               min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Host, \
+               max_host_landing_bytes=64 * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1, host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
              result = ts.Scheduler(cfg)\n"
         );
         let g = PyDict::new(py);
@@ -146,7 +146,15 @@ fn rank_geometry(base: u64) -> RankGeometry {
             page_stride: PAGE_BYTES,
             bytes: PAGE_BYTES,
         }],
-        host: None,
+        host: Some(HostPool {
+            address: base + PAGES as u64 * PAGE_BYTES,
+            groups: vec![HostGroup {
+                parent_bytes: PAGE_BYTES,
+                packing: 1,
+                block_bytes: PAGE_BYTES,
+                field_offsets: vec![("layer.0.kv".into(), 0)],
+            }],
+        }),
         push: None,
     }
 }
@@ -384,6 +392,7 @@ struct DeviceHooks {
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
+    acks: Vec<CacheEvent>,
     hooks: Arc<DeviceHooks>,
 }
 impl DataPlane for HookedDevice {
@@ -404,6 +413,17 @@ impl DataPlane for HookedDevice {
                 fence.ready();
             }
         }
+        self.acks
+            .extend(plan.cache_ops().into_iter().map(|op| CacheEvent {
+                kind: match op.kind {
+                    CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
+                    CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
+                    CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
+                    CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                    _ => unreachable!(),
+                },
+                op_id: op.op_id,
+            }));
         let Some(b) = d.forward else {
             return Ok(None);
         };
@@ -421,7 +441,7 @@ impl DataPlane for HookedDevice {
         Ok(p)
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
-        Ok(Vec::new())
+        Ok(std::mem::take(&mut self.acks))
     }
     fn replay_retirement_enabled(&self) -> bool {
         false
@@ -589,6 +609,7 @@ fn spawn_rank(
             sched,
             HookedDevice {
                 gen: HashMap::new(),
+                acks: Vec::new(),
                 hooks,
             },
             fe.map(|state| ChannelFrontend { state }),
@@ -638,9 +659,9 @@ fn test_layout(base: u64, session: &str) -> Arc<Replica> {
             session: session.into(),
             ..rank_geometry(base)
         },
-        bounds: vec![1],
+        bounds: vec![PAGES as i64],
         disk_bounds: vec![],
-        regions: vec![(base, PAGES as u64 * PAGE_BYTES)],
+        regions: vec![(base, 2 * PAGES as u64 * PAGE_BYTES)],
     };
     let layout = Replica::register(
         [9; 32],
@@ -894,11 +915,14 @@ fn blocked_peer_read_case(remappable: bool) {
     assert!(
         matches!(&reader_fe.wait_replies(1)[0], ControlOutput::FlushCache(reply) if !reply.success)
     );
-    assert!(reader.lock().active_lcm_blocks() > 0);
+    assert_eq!(reader.lock().active_lcm_blocks(), 0);
+    assert!(reader.lock().peer_stats().landing_requests > 0);
     resume.send(()).unwrap();
 
     let until = Instant::now() + Duration::from_secs(5);
-    while reader.lock().active_lcm_blocks() != 0 || holder.lock().peer_stats().pinned_blocks != 0 {
+    while reader.lock().peer_stats().landing_requests != 0
+        || holder.lock().peer_stats().pinned_blocks != 0
+    {
         assert!(
             Instant::now() < until,
             "reader or holder did not retire the read"

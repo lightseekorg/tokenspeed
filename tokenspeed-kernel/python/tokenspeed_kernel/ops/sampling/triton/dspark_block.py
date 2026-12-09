@@ -79,7 +79,7 @@ def _orderable_key(values):
 @triton.jit
 def _resolve_rows(
     candidates_ptr,
-    rows,
+    rank_stride,
     row_offsets,
     row_mask,
     TP: tl.constexpr,
@@ -87,12 +87,15 @@ def _resolve_rows(
     N_TILES: tl.constexpr,
     N_TILES_PAD: tl.constexpr,
 ):
-    """Reduce ``[TP, rows, N_TILES]`` packed candidates to token ids."""
+    """Reduce ``[TP, rows, N_TILES]`` packed candidates, ranks ``rank_stride``
+    words apart, to token ids."""
     tp_offsets = tl.arange(0, TP_PAD)
     tile_offsets = tl.arange(0, N_TILES_PAD)
     offsets = (
-        tp_offsets[:, None, None].to(tl.int64) * rows + row_offsets[None, :, None]
-    ) * N_TILES + tile_offsets[None, None, :]
+        tp_offsets[:, None, None].to(tl.int64) * rank_stride
+        + row_offsets[None, :, None] * N_TILES
+        + tile_offsets[None, None, :]
+    )
     mask = (
         (tp_offsets < TP)[:, None, None]
         & row_mask[None, :, None]
@@ -110,6 +113,7 @@ def _block_step_kernel(
     anchor_ptr,
     anchor_stride,
     candidates_ptr,
+    candidates_rank_stride,
     previous_out_ptr,
     out_row_stride,
     embedding_ptr,
@@ -136,7 +140,7 @@ def _block_step_kernel(
     if RESOLVE_PREVIOUS:
         previous = _resolve_rows(
             candidates_ptr,
-            rows,
+            candidates_rank_stride,
             row_offsets,
             row_mask,
             TP,
@@ -189,6 +193,7 @@ def _block_step_kernel(
 @triton.jit
 def _block_resolve_kernel(
     candidates_ptr,
+    candidates_rank_stride,
     out_ptr,
     out_row_stride,
     rows,
@@ -202,7 +207,7 @@ def _block_resolve_kernel(
     row_mask = row_offsets < rows
     tokens = _resolve_rows(
         candidates_ptr,
-        rows,
+        candidates_rank_stride,
         row_offsets,
         row_mask,
         TP,
@@ -219,9 +224,22 @@ def _check_candidates(candidates: torch.Tensor, rows: int, n_tiles: int) -> int:
             f"candidates shape {tuple(candidates.shape)} must be "
             f"[tp, {rows}, {n_tiles}]"
         )
-    if candidates.dtype != torch.int64 or not candidates.is_contiguous():
-        raise ValueError("candidates must be a contiguous int64 tensor")
+    # Ranks may lie further apart than ``rows`` rows: a gather padded to an
+    # aligned row count leaves each rank's padding row between them.
+    if (
+        candidates.dtype != torch.int64
+        or candidates.stride(2) != 1
+        or candidates.stride(1) != n_tiles
+        or candidates.stride(0) < rows * n_tiles
+    ):
+        raise ValueError("candidates must be an int64 tensor with contiguous ranks")
     return candidates.shape[0]
+
+
+def _span_bytes(candidates: torch.Tensor) -> int:
+    """Bytes from the first to past the last element of ``candidates``."""
+    tp, rows, n_tiles = candidates.shape
+    return ((tp - 1) * candidates.stride(0) + rows * n_tiles) * 8
 
 
 def _check_output_column(output: torch.Tensor, rows: int, block: int) -> None:
@@ -253,8 +271,8 @@ def dspark_block_greedy_step(
             stride (the drafters pass a column of their token table); read
             only when ``step == 0``.
         candidates: ``[tp, rows, n_tiles]`` int64 candidates gathered after
-            the previous step; read only when ``step > 0``, and then disjoint
-            from ``partials``.
+            the previous step, each rank's rows contiguous; read only when
+            ``step > 0``, and then disjoint from ``partials``.
         embedding: ``[vocab, rank]`` BF16 replicated bigram table.
         projection: ``[padded_local_vocab, rank]`` BF16 projection shard whose
             row ``v`` belongs to token ``vocab_start + v``.
@@ -313,7 +331,7 @@ def dspark_block_greedy_step(
     # tile; the two buffers must not share memory.
     if step > 0 and (
         candidates.data_ptr() < partials.data_ptr() + partials.numel() * 8
-        and partials.data_ptr() < candidates.data_ptr() + candidates.numel() * 8
+        and partials.data_ptr() < candidates.data_ptr() + _span_bytes(candidates)
     ):
         raise ValueError("candidates and partials must not overlap")
     _check_output_column(output, rows, block)
@@ -328,6 +346,7 @@ def dspark_block_greedy_step(
         anchor_ids,
         anchor_ids.stride(0),
         candidates,
+        candidates.stride(0),
         previous_out,
         output.stride(0),
         embedding,
@@ -360,7 +379,7 @@ def dspark_block_greedy_resolve(
 
     Args:
         candidates: ``[tp, rows, n_tiles]`` int64 candidates gathered after
-            step ``step``.
+            step ``step``, each rank's rows contiguous.
         output: ``[rows, block]`` int32 block tokens.
         step: Column of ``output`` to fill, normally the last block step.
 
@@ -382,6 +401,7 @@ def dspark_block_greedy_resolve(
         return
     _block_resolve_kernel[(triton.cdiv(rows, _ROWS),)](
         candidates,
+        candidates.stride(0),
         output[:, step],
         output.stride(0),
         rows,

@@ -32,11 +32,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-# Mostly CPU; the walk test needs a GPU.
+# Mostly CPU; the walk tests need a GPU.
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path  # noqa: E402
@@ -68,6 +69,7 @@ from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
 from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
 )
+from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ  # noqa: E402
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
@@ -104,6 +106,7 @@ def _triton_backend(
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device=device,
+        enable_packed_verify=False,
     )
     if device != "cpu":
         return TritonSamplingBackend(config)
@@ -304,9 +307,150 @@ def test_dflash2_refuses_a_verifier_that_reads_no_sparse_q():
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device="cpu",
+        enable_packed_verify=False,
     )
     with pytest.raises(ValueError, match="records a sparse draft q"):
         _dflash2(_states()).bind_sampling_backend(FlashInferSamplingBackend(config))
+
+
+def _dense_dflash2(monkeypatch, device: str) -> tuple[DFlash2, RuntimeStates]:
+    """A DFlash2 bound to a Triton block verifier, whose dense q the walk
+    then records through the shared proposal sampler."""
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
+    states = RuntimeStates(
+        req_pool_size=POOL,
+        input_vocab_size=VOCAB,
+        vocab_size=VOCAB,
+        output_length=N,
+        device=device,
+    )
+    states.init_draft_probs(spec_num_tokens=N, reject_threshold=2.0)
+    drafter = _dflash2(states)
+    drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, device)
+    drafter.device, drafter.draft_vocab_size = device, VOCAB
+    drafter.draft_sampler, drafter._pick_logits = None, None
+    drafter._shares_dp_head = False
+    drafter.logits_processor = SimpleNamespace(require_full_vocab_logits=lambda: None)
+    return drafter, states
+
+
+def test_the_executor_allocates_dense_rows_for_dflash2_under_block_verification(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.drafter = DFlash2.__new__(DFlash2)
+    executor.runtime_states = RuntimeStates(
+        req_pool_size=POOL,
+        input_vocab_size=VOCAB,
+        vocab_size=VOCAB,
+        output_length=N,
+        device="cpu",
+    )
+    executor._samples_from_vocab_shard = False
+
+    executor._init_draft_probs(_executor_config("DFLASH"), N)
+
+    assert executor.runtime_states.draft_probs.shape == (POOL + 1, N, VOCAB)
+
+
+def _bound_dense_dflash2(monkeypatch) -> tuple[DFlash2, RuntimeStates]:
+    """``_dense_dflash2`` on the GPU, bound for two requests: pool slot 2
+    samples at temperature 0.7 under top-p 0.9 alone, slot 1 is greedy."""
+    drafter, states = _dense_dflash2(monkeypatch, "cuda")
+    slots = torch.tensor([2, 1], device="cuda")
+    drafter.input_buffers.req_pool_indices_buf[:2] = slots
+    drafter.input_buffers.state_write_req_pool_indices_buf[:2] = slots
+    backend = _triton_backend(enable_speculative_sampling=True, device="cuda")
+    params = [SamplingParams(temperature=0.7, top_p=0.9, seed=7)]
+    params.append(SamplingParams(temperature=0))
+    for p in params:
+        p.normalize(None)
+    backend.prepare_step([2, 1], [2, 1], params, N)
+    drafter.bind_sampling_backend(backend)
+    return drafter, states
+
+
+def _lattice(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two requests' candidates (distinct within a step), edge scores and
+    anchors; step 0's predecessor is the anchor, so its rows are equal."""
+    gen = torch.Generator().manual_seed(seed)
+    candidate_ids = torch.stack(
+        [torch.randperm(VOCAB, generator=gen)[:K] for _ in range(2 * STEPS)]
+    ).view(2, STEPS, K)
+    scores = torch.randn(2, STEPS, K, K, generator=gen)
+    scores[:, 0] = scores[:, 0, :1]
+    anchors = torch.tensor([5, 9])
+    return candidate_ids.cuda(), scores.cuda(), anchors.cuda()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_the_dense_walk_draws_each_step_from_the_edges_it_follows(monkeypatch):
+    drafter, states = _bound_dense_dflash2(monkeypatch)
+    candidate_ids, scores, anchors = _lattice()
+    drawn = []
+    propose = drafter.draft_sampler.propose
+
+    def recording(logits, *, step):
+        tokens = propose(logits, step=step)
+        drawn.append((logits.clone(), tokens.clone()))
+        return tokens
+
+    drafter.draft_sampler.propose = recording
+    out = torch.zeros(2, N, dtype=torch.int32, device="cuda")
+    drafter._sample_dense(candidate_ids, scores, anchors, out)
+
+    assert out[:, 0].tolist() == anchors.tolist()
+    assert len(drawn) == STEPS
+    rows = torch.arange(2, device="cuda")
+    lanes = torch.zeros(2, dtype=torch.int64, device="cuda")
+    for step, (logits, tokens) in enumerate(drawn):
+        ids = candidate_ids[:, step]
+        # The edges out of the previous step's lane, at this step's candidates.
+        edges = torch.full_like(logits, float("-inf"))
+        edges.scatter_(1, ids, scores[rows, step, lanes])
+        assert torch.equal(logits, edges)
+        assert torch.equal(out[:, step + 1], tokens.to(torch.int32))
+        q = states.draft_probs[:, step]
+        # Slot 2 samples under top-p alone: q is softmax(edges / T) over all
+        # K candidates, where the sparse walk would take the best one.
+        torch.testing.assert_close(q[2], torch.softmax(edges[0] / 0.7, dim=-1))
+        assert int((q[2] > 0).sum()) == K
+        # Slot 1 is greedy: its best edge, a point mass.
+        assert tokens[1] == edges[1].argmax()
+        assert torch.equal(q[1], F.one_hot(edges[1].argmax(), VOCAB).float())
+        lanes = (ids == tokens.view(-1, 1)).int().argmax(dim=1)
+        assert torch.equal(ids[rows, lanes], tokens.long())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_the_dense_walk_replays_in_a_cuda_graph(monkeypatch):
+    drafter, states = _bound_dense_dflash2(monkeypatch)
+    candidate_ids, scores, anchors = _lattice()
+    out = torch.zeros(2, N, dtype=torch.int32, device="cuda")
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        drafter._sample_dense(candidate_ids, scores, anchors, out)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        drafter._sample_dense(candidate_ids, scores, anchors, out)
+
+    fresh_ids, fresh_scores, _ = _lattice(seed=1)
+    candidate_ids.copy_(fresh_ids)
+    scores.copy_(fresh_scores)
+    graph.replay()
+    replayed = states.draft_probs.clone()
+    expected = torch.zeros_like(out)
+    drafter._sample_dense(candidate_ids.clone(), scores.clone(), anchors, expected)
+    assert torch.equal(out, expected)
+    assert torch.equal(states.draft_probs, replayed)
 
 
 def _dflash2(states: RuntimeStates) -> DFlash2:

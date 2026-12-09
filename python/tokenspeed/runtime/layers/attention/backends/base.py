@@ -984,6 +984,22 @@ class AttentionBackend(CachePoolBinding, ABC):
         """
         return self.write_locations(layer, forward_mode)
 
+    def offloads_sparse_kv(self, layer: PagedAttention) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        del layer
+        return False
+
+    def sparse_kv_read_indices(
+        self, layer: PagedAttention, selection: torch.Tensor
+    ) -> torch.Tensor:
+        """Return prepared hot-buffer read slots for an offloaded layer.
+
+        Non-offloaded layers return ``selection`` unchanged. Offloaded layers
+        require a matching :meth:`prepare_sparse_kv_access` for the current step.
+        """
+        del layer
+        return selection
+
     # ------------------------------------------------------------------
     # PD / speculative side state
     # ------------------------------------------------------------------
