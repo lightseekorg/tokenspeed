@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.moe import (
     moe_sigmoid_bias_topk_routing,
 )
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.selection import NoKernelFoundError
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
@@ -224,7 +225,7 @@ def pdl(request):
     previous = pdl_enabled()
     pdl_enabled(request.param)
     try:
-        yield
+        yield request.param
     finally:
         pdl_enabled(previous)
 
@@ -256,10 +257,18 @@ def test_auto_selects_native_and_explicit_cute_requires_aligned_width(routing_mo
 def test_hybrid_graph_selects_fc1_from_physical_rows(raw_weights, pdl):
     from flashinfer import fp4_quantize
 
-    hybrid = make_case(raw_weights, "flashinfer_hybrid", "kernel_routing", 10)
+    hybrid = make_case(
+        raw_weights, "flashinfer_hybrid", "kernel_routing", 10, ep_rank=0, ep_size=1
+    )
     weights = hybrid[1]
-    native = (plan("flashinfer_trtllm", "kernel_routing", 10, 1), weights)
-    cute = (plan("flashinfer_cutedsl", "kernel_routing", 10, 1), weights)
+    native = (
+        plan("flashinfer_trtllm", "kernel_routing", 10, 1, requires_deferred=True),
+        weights,
+    )
+    cute = (
+        plan("flashinfer_cutedsl", "kernel_routing", 10, 1, requires_deferred=True),
+        weights,
+    )
     for tokens, expected in ((1023, native), (1024, cute)):
         x, logits = inputs(tokens, 442)
         packed = fp4_quantize(
@@ -303,8 +312,28 @@ def test_hybrid_graph_selects_fc1_from_physical_rows(raw_weights, pdl):
 
 
 def test_hybrid_requires_logits():
-    with pytest.raises((LookupError, ValueError, RuntimeError)):
-        plan("flashinfer_hybrid", "precomputed_topk", 10, 1)
+    selected = plan(
+        "flashinfer_hybrid", "kernel_routing", 10, 1, requires_deferred=True
+    )
+    assert selected["solution"] == "flashinfer_hybrid"
+    with pytest.raises(NoKernelFoundError, match="'routing_mode': 'precomputed_topk'"):
+        plan("flashinfer_hybrid", "precomputed_topk", 10, 1, requires_deferred=True)
+
+
+def test_hybrid_preserves_unnormalized_sigmoid_weights(raw_weights):
+    from flashinfer.fused_moe import RoutingMethodType
+
+    case = make_case(
+        raw_weights, "flashinfer_hybrid", "kernel_routing", TOP_K, ep_rank=0, ep_size=1
+    )
+    case[1]._routing_method_type = RoutingMethodType.SigmoidRenorm
+    case[1]._normalize_topk_weights = False
+    x, logits = inputs(1024, 442)
+    logits.zero_()
+    for rows in (1023, 1024):
+        _, scores, _ = apply(case, x[:rows], logits[:rows], finalize=False)
+        # sigmoid(0) = 0.5 for every selected expert. Renormalization gives 1/top_k.
+        torch.testing.assert_close(scores, torch.full_like(scores, 0.5), rtol=0, atol=0)
 
 
 def test_padded_native_hidden_width_requires_backend_quantization():

@@ -593,11 +593,26 @@ if platform.is_nvidia:
         enable_pdl: bool,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply native TRT-LLM or CuTe FC1 to BF16 rows with shared packed weights.
+        """Select native TRT-LLM or CuTe FC1 by the physical input row count.
 
-        The row count is the physical input shape during eager execution or graph
-        capture. Both paths return finalized token rows or deferred expert rows,
-        route weights and the row map, according to do_finalize.
+        Args:
+            plan: Hybrid execution plan returned by `moe_plan`.
+            x: BF16 token rows [tokens, hidden], including any graph padding.
+            w: Expert layer with shuffled NVFP4 weights, scales and router settings.
+            router_logits: Router scores [tokens, num_experts].
+            topk_weights: Must be None because this provider routes from logits.
+            topk_ids: Must be None for the same reason.
+            num_tokens_global: Optional global token count from the dispatcher.
+            max_num_tokens_per_gpu: Optional per-GPU capacity from the dispatcher.
+            do_finalize: Whether to combine the routed expert rows for each token.
+            enable_pdl: Whether to enable programmatic dependent launch.
+            x_quantized: Optional linear NVFP4 codes [tokens, hidden // 2] and
+                block scales [tokens, hidden // 16] for the same rows as x.
+
+        Returns:
+            Finalized BF16 rows [tokens, hidden] when do_finalize is true.
+            Otherwise returns expert rows, BF16 weights [tokens, top_k] and a
+            flat int32 map from each token/expert slot to its permuted row.
         """
         if topk_weights is not None or topk_ids is not None:
             raise ValueError("The logits-based hybrid MoE takes no precomputed routes")

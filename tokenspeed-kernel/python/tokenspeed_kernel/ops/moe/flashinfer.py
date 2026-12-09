@@ -4071,6 +4071,7 @@ if platform.is_nvidia:
                 topk_group=getattr(w, "_topk_group", 0),
                 routed_scaling_factor=getattr(w, "_routed_scaling_factor", 1.0),
                 routing_method_type=getattr(w, "_routing_method_type", 0),
+                norm_topk_prob=getattr(w, "_normalize_topk_weights", True),
                 **common_kwargs,
             )
         if do_finalize:
