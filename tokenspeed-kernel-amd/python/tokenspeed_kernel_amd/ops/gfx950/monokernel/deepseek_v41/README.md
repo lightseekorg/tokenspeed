@@ -2,9 +2,7 @@
 
 These kernels run one DeepSeek V4.1 Flash (`deepseek_v41`) decoder layer as
 persistent launches per rank of a TP group (attention TP = MoE TP, MoE EP
-1), for 1 to 48 token rows of a decode step (an index front to 32 groups
-of rows: a request's, or single rows for a Reindex source): the FFN half
-as one launch,
+1), for 1 to 48 token rows of a decode step: the FFN half as one launch,
 and for most layers the whole layer as two launches, the attention front,
 then the FFN launch from the rotated query (the attention core, the output
 projections, and the FFN half). They use the building blocks in

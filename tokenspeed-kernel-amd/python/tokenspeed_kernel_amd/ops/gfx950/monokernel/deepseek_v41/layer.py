@@ -774,15 +774,6 @@ def front_plan(
             select == "reindex",
         )
         regions += index.regions()
-        # isc runs as one task a CTA: past 32 groups of rows (8 tasks a
-        # group) it exceeds the grid.
-        isc = next(stage for stage in stages if stage.name == "isc")
-        if isc.tasks > GRID:
-            raise ValueError(
-                f"an index front of {rows} rows in groups of "
-                f"{1 if select == 'reindex' else chain} scores {isc.tasks} isc "
-                f"tasks, more than the {GRID} CTAs"
-            )
     return Plan(
         grid=GRID,
         stages=stages,
