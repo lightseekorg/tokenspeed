@@ -22,17 +22,21 @@
 
 import pytest
 import torch
+from tokenspeed_kernel import platform
 
-cu = pytest.importorskip("cuda.bindings.driver")
+# The CUDA driver bindings exist only on NVIDIA builds: skip before importing
+# them, as test_gdn_wy_cute_dsl (whose helpers this test reuses) does.
+if not platform.current_platform().is_hopper_plus:
+    pytest.skip("CuTe GDN WY requires NVIDIA SM90+", allow_module_level=True)
 
-from test_gdn_wy_cute_dsl import make_case, recurrence, reference  # noqa: E402
+from cuda.bindings import driver as cu
+from test_gdn_wy_cute_dsl import make_case, recurrence, reference
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnConvolutionPendingReplay,
     GdnPendingReplay,
     gdn_decode_mtp,
 )
 from tokenspeed_kernel.ops.conv import causal_conv1d_update
-from tokenspeed_kernel.platform import pdl_enabled
 from utils import assert_no_cute_compile, cuda_graph_edges, move_pages_past_int32
 
 
@@ -351,7 +355,7 @@ def _graph_kernel_edges(graph):
 def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(
     batch, heads, vheads
 ):
-    assert pdl_enabled()
+    assert platform.pdl_enabled()
     case = make_case(
         batch=batch,
         tokens=4,

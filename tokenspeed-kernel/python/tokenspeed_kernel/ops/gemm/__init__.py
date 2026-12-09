@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from math import prod
 from types import MappingProxyType
+from typing import Any, Literal
 
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
@@ -102,6 +103,7 @@ __all__ = [
     "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
+    "plan_fp8_projection",
     "fp8_projection",
     "grouped_fp8_projection",
     "grouped_fp8_projection_quantize_fp8",
@@ -360,9 +362,7 @@ def _gemm_format_signature(
             a=tensor_format("mxfp4", A.dtype, scale=a_scale),
             b=tensor_format("mxfp4", B.dtype, scale=b_scale),
         )
-    return format_signature(
-        a=dense_tensor_format(A.dtype), b=dense_tensor_format(B.dtype)
-    )
+    return dense_format_signature(("a", "b"), (A.dtype, B.dtype))
 
 
 def _online_quantize_mxfp8(
@@ -594,7 +594,7 @@ def plan_dense_gemm(
     return KernelPlan.select(
         "gemm",
         mode,
-        format_signature(a=dense_tensor_format(dtype), b=dense_tensor_format(dtype)),
+        dense_format_signature(("a", "b"), (dtype, dtype)),
         features=frozenset({"batch_invariant"}) if batch_invariant else frozenset(),
         static_traits=traits,
         variable_traits=frozenset({"m"}),
@@ -1596,10 +1596,7 @@ def grouped_bf16_projection(
     kernel = select_kernel(
         "gemm",
         "grouped_bf16_projection",
-        format_signature(
-            x=dense_tensor_format(torch.bfloat16),
-            weight=dense_tensor_format(torch.bfloat16),
-        ),
+        dense_format_signature(("x", "weight"), (torch.bfloat16, torch.bfloat16)),
         traits={
             "batch": weight.shape[0],
             "m": x.shape[0],
@@ -1638,10 +1635,7 @@ def grouped_bf16_projection_quantize_fp8(
         kernel = select_kernel(
             "gemm",
             "grouped_bf16_projection_fp8",
-            format_signature(
-                x=dense_tensor_format(torch.bfloat16),
-                weight=dense_tensor_format(torch.bfloat16),
-            ),
+            dense_format_signature(("x", "weight"), (torch.bfloat16, torch.bfloat16)),
             traits={
                 "batch": weight.shape[0],
                 "n": weight.shape[1],
@@ -1665,26 +1659,91 @@ def grouped_bf16_projection_quantize_fp8(
     return kernel(x, weight)
 
 
+def _fp8_projection_signature():
+    return dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype))
+
+
+def plan_fp8_projection(
+    *,
+    mode: Literal[
+        "fp8_projection",
+        "grouped_fp8_projection",
+        "grouped_fp8_projection_fp8",
+    ],
+    output_dim: int,
+    input_dim: int,
+    device: torch.device,
+    scale_dtype: torch.dtype | None = None,
+) -> KernelPlan:
+    """Plan a DeepSeek V4.1 FP8 output projection from static weight geometry.
+
+    Args:
+        mode: Projection mode (``"fp8_projection"``, ``"grouped_fp8_projection"``,
+            or ``"grouped_fp8_projection_fp8"``).
+        output_dim: Output channels per group (N).
+        input_dim: Input channels (K).
+        device: Execution device.
+        scale_dtype: Optional packed activation scale dtype (for example,
+            ``torch.int16`` on Ascend 950 or ``torch.int32`` on Blackwell).
+            When omitted, the selected kernel must be invariant to scale dtype.
+
+    Returns:
+        A :class:`KernelPlan` reused across calls without registry lookup.
+    """
+    static_traits: dict[str, Any] = {
+        "aligned": output_dim % 64 == 0 and input_dim % 128 == 0,
+        "is_cuda": device.type == "cuda",
+        "is_npu": device.type == "npu",
+    }
+    variable_traits: frozenset[str] = frozenset()
+    if scale_dtype is not None:
+        static_traits["scale_dtype"] = scale_dtype
+    else:
+        variable_traits = frozenset({"scale_dtype"})
+    return KernelPlan.select(
+        "gemm",
+        mode,
+        _fp8_projection_signature(),
+        features=frozenset(),
+        static_traits=static_traits,
+        variable_traits=variable_traits,
+        declared_traits=frozenset(),
+        solution=None,
+        ignore_layout=False,
+    )
+
+
 def _fp8_projection_kernel(
     mode: str,
     device: torch.device,
     output_dim: int,
     input_dim: int,
     scale_dtype: torch.dtype | None,
+    plan: KernelPlan | None = None,
 ) -> SelectedKernel:
+    signature = _fp8_projection_signature()
+    traits = {
+        "aligned": output_dim % 64 == 0 and input_dim % 128 == 0,
+        "is_cuda": device.type == "cuda",
+        "is_npu": device.type == "npu",
+        "scale_dtype": scale_dtype,
+    }
+    if plan is not None:
+        plan.validate(
+            "gemm",
+            mode,
+            signature,
+            traits=traits,
+            features=None,
+            solution=None,
+            override=None,
+        )
+        return plan.kernel
     return select_kernel(
         "gemm",
         mode,
-        format_signature(
-            x=dense_tensor_format(_fp8_dtype),
-            weight=dense_tensor_format(_fp8_dtype),
-        ),
-        traits={
-            "aligned": output_dim % 64 == 0 and input_dim % 128 == 0,
-            "is_cuda": device.type == "cuda",
-            "is_npu": device.type == "npu",
-            "scale_dtype": scale_dtype,
-        },
+        signature,
+        traits=traits,
     )
 
 
@@ -1809,8 +1868,12 @@ def grouped_fp8_projection(
     weight: torch.Tensor,
     weight_scales: torch.Tensor,
     out: torch.Tensor | None,
+    *,
+    plan: KernelPlan | None = None,
 ) -> torch.Tensor:
-    """Compute ``einsum('tgk,gnk->tgn')`` of E4M3 operands with 1x32 UE8M0 scales.
+    """Compute grouped E4M3 projection with 1x32 UE8M0 scales.
+
+    Evaluates ``einsum('tgk,gnk->tgn')`` over E4M3 operands.
 
     Args:
         x: E4M3 ``[tokens, groups, input_dim]`` codes with unit inner stride,
@@ -1823,6 +1886,7 @@ def grouped_fp8_projection(
         weight_scales: Scales from ``prepare_grouped_fp8_projection``.
         out: Optional contiguous BF16 ``[tokens, groups, output_dim]`` result.
             None allocates a fresh result.
+        plan: Optional initialization-time kernel plan.
 
     Returns:
         BF16 ``[tokens, groups, output_dim]``; ``out`` when provided.
@@ -1846,6 +1910,7 @@ def grouped_fp8_projection(
         weight.shape[1],
         weight.shape[2],
         x_scales.dtype,
+        plan,
     )
     return kernel(x, x_scales, weight, weight_scales, out)
 
@@ -1855,12 +1920,17 @@ def grouped_fp8_projection_quantize_fp8(
     x_scales: torch.Tensor,
     weight: torch.Tensor,
     weight_scales: torch.Tensor,
+    *,
+    plan: KernelPlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``grouped_fp8_projection`` flattened and cast to E4M3 for ``fp8_projection``.
+    """Run ``grouped_fp8_projection`` and quantize the output to E4M3.
+
+    Flattens and casts the grouped projection for ``fp8_projection``.
 
     Args:
         x, x_scales, weight, weight_scales: As for ``grouped_fp8_projection``;
             output_dim must be a multiple of 128.
+        plan: Optional initialization-time kernel plan.
 
     Returns:
         E4M3 codes ``[tokens, groups * output_dim]`` of the BF16-rounded
@@ -1891,6 +1961,7 @@ def grouped_fp8_projection_quantize_fp8(
             output_dim,
             weight.shape[2],
             x_scales.dtype,
+            plan,
         )
         kernel(x, x_scales, weight, weight_scales, codes, scales)
     return codes.flatten(1), scales
@@ -1927,6 +1998,8 @@ def fp8_projection(
     weight: torch.Tensor,
     weight_scales: torch.Tensor,
     out: torch.Tensor | None,
+    *,
+    plan: KernelPlan | None = None,
 ) -> torch.Tensor:
     """Compute ``x @ weight.T`` of E4M3 operands with 1x32 UE8M0 scales.
 
@@ -1940,6 +2013,7 @@ def fp8_projection(
         out: Optional BF16 ``[tokens, output_dim]`` destination with unit inner
             stride; other row strides or a base not 16-byte aligned are
             written through a temporary. None allocates a fresh result.
+        plan: Optional initialization-time kernel plan.
 
     Returns:
         BF16 ``[tokens, output_dim]``; ``out`` when provided.
@@ -1964,7 +2038,12 @@ def fp8_projection(
     )
     if x.shape[0]:
         kernel = _fp8_projection_kernel(
-            "fp8_projection", x.device, weight.shape[0], weight.shape[1], x_scales.dtype
+            "fp8_projection",
+            x.device,
+            weight.shape[0],
+            weight.shape[1],
+            x_scales.dtype,
+            plan,
         )
         kernel(x, x_scales, weight, weight_scales, result)
     if out is None or direct:
