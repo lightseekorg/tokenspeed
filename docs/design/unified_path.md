@@ -1790,8 +1790,12 @@ geometries, including separate scale planes on SM90.
 Other supported NVIDIA inputs use FA2 or Triton over equivalent physical slots.
 All kernels share the cache writer and sparse-attention call. The indexer
 returns physical slots across graph breaks and keeps logical candidates
-in the existing per-forward share for both stages. Draft steps carrying
-only physical slots use the direct-slot kernels.
+in the existing per-forward share for both stages. A pure eager target
+prefill with the grouped FP8 reader can consume logical blocks directly. The
+indexer passes the layer's selection and row layout to attention, which
+expands physical slots on first use if the reader requires them. Warmup,
+draft reuse, and query-sharded forwards keep the tensor handoff. Draft
+steps carrying only physical slots use the direct-slot kernels.
 
 The QSA leaf owns PrimTS plans and per-device scratch for its current KV pool.
 Calls, including graph replays, are ordered across streams. Rebinding drops

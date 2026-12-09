@@ -59,6 +59,10 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
 )
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    active_forward,
+    eager_padded_forward,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.factory import _check_shared_head_layout
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -810,6 +814,7 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
+        defer_slots=False,
     )
     assert selection.selected_slots is output
     assert selection.selected_blocks.shape == (8, indexer.block_topk)
@@ -818,6 +823,35 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
     assert calls[0]["path"] == path
     assert calls[0]["max_logits_bytes"] == budget_mb << 20
     assert calls[0]["queries_per_request"] == 8
+
+
+def test_qsa_deferred_slots_stay_with_the_eager_target_forward() -> None:
+    # An exact-size graph break has an active forward but no padding.
+    # A padded eager break has real rows without a captured graph.
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=2,
+        output_layout=ForwardOutputLayout(2, 2, 0, 1),
+        input_num_tokens=7,
+        forward_mode=ForwardMode.EXTEND,
+    )
+    query = torch.empty(7, 2, 8)
+
+    def can_defer(*, draft, share):
+        return qsa_indexer_module._can_defer_slots(
+            ctx, query, is_draft=draft, share_topk=share
+        )
+
+    assert can_defer(draft=False, share=False)
+    with active_forward(ctx):
+        assert not can_defer(draft=False, share=False)
+    with eager_padded_forward(7, 8):
+        assert not can_defer(draft=False, share=False)
+    assert not can_defer(draft=True, share=False)
+    assert not can_defer(draft=False, share=True)
+    assert can_defer(draft=False, share=False)
 
 
 def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
@@ -1531,7 +1565,10 @@ def test_qwen4_exp_qsa_does_not_mix_adjacent_requests() -> None:
 
 
 @_requires_cuda
-def test_qwen4_exp_qsa_select_slots_matches_reference() -> None:
+@pytest.mark.parametrize("defer_slots", [False, True])
+def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
+    from tokenspeed.runtime.layers.attention.qsa.slot_expansion import physical_slots
+
     device = "cuda"
     indexer, pool, _, _, _ = _qsa_cache_test_indexer(device)
     # The scoring dot product needs head_dim >= 8, and the streaming block
@@ -1562,8 +1599,9 @@ def test_qwen4_exp_qsa_select_slots_matches_reference() -> None:
         full_page_size=full_page_size,
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
+        defer_slots=defer_slots,
     )
-    selected = selection.selected_slots
+    selected = physical_slots(selection.selected_slots)
     for row in range(2):
         count = int(complete[row])
         assert set(selection.selected_blocks[row, :count].tolist()) == set(range(count))
