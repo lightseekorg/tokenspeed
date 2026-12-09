@@ -1223,7 +1223,10 @@ and the all-reduces leave idle, so the chain prefetches weights into L2
 (`_cute_dsl/k3_decode_prefetch.py` has the row counts and caps). A side stream
 prefetches the MoE front's packed weight after the o-projection exit; the
 o-projection shard and the MoE layer's front, shared-expert and up-projection
-weights after the attention input projection; and, once the routed
+weights after the attention input projection, except where a KDA verify window
+and the o-projection producer it launches leave SMs free for the whole prefetch:
+the producer then loads its own weights beside the window, and the prefetch
+would only take HBM bandwidth from them; and, once the routed
 experts launch, the next layer's attention weights up to a cap. At 4-7 rows the
 routed experts instead prefetch the up-projection shard and the next attention's
 weights themselves, once their last weight load is issued. The forward rejoins

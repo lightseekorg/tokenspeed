@@ -48,7 +48,9 @@ import cutlass.cute as cute
 import torch
 import torch.distributed as dist
 from cutlass.cute.runtime import make_fake_stream
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_prefetch import (
+    ATTENTION_MOE_GRID,
     ahead_table,
     attention_moe_batches,
     experts_ahead_caps,
@@ -546,6 +548,31 @@ def _projection_tactics(
     return {batch: split_tactic(batch, rows, k, sms) for batch in batches}
 
 
+def _free_sms(decoder, mla: bool, owner: KimiK3DecodeAttention) -> dict[int, int]:
+    """Per row count, the SMs a KDA verify window and the o-projection producer leave.
+
+    The window launches the producer as its PDL dependent, and the single-pass
+    producer runs one CTA per SM. MLA layers launch theirs after the value tail,
+    verify width 1 runs a one-token step, and without ``quack`` no window is
+    registered: none of these has an entry.
+    """
+    width = owner.moe.verify_width
+    if mla or width == 1 or not has_optional_package("quack"):
+        return {}
+    # The window's module needs quack, which the chain itself does not.
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
+        fused_verify_window_ctas,
+    )
+
+    heads = decoder.self_attn.local_num_heads
+    sms = torch.cuda.get_device_properties(owner.device).multi_processor_count
+    producer = HIDDEN // 64
+    return {
+        b: sms - producer - fused_verify_window_ctas(-(-b // width), heads, width)
+        for b in owner.batches
+    }
+
+
 class KimiK3DecodeAttention:
     """Model-owned o-projection mailbox and the MoE ring the AttnRes kernels read.
 
@@ -655,10 +682,12 @@ class KimiK3DecodeAttentionLayer:
             rows = oproj_down_batches(owner.batches)
             down = (moe.packed,)
             self.prefetch.add("oproj_down", layer_idx, rows, down, grid=8, **urgent)
-            rows = attention_moe_batches(mla, owner.batches)
+            free = _free_sms(decoder, mla, owner)
+            rows = attention_moe_batches(mla, owner.batches, free)
             weights = (decoder.self_attn.o_proj.weight, *moe.non_expert_weights)
+            grid = ATTENTION_MOE_GRID
             self.prefetch.add(
-                "attention_moe", layer_idx, rows, weights, grid=32, **urgent
+                "attention_moe", layer_idx, rows, weights, grid=grid, **urgent
             )
 
     def project(self, x: torch.Tensor) -> torch.Tensor:

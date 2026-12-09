@@ -101,6 +101,7 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enable
 
 __all__ = [
     "fused_verify_window",
+    "fused_verify_window_ctas",
     "fused_verify_window_serves",
     "fused_verify_window_supported",
 ]
@@ -1545,6 +1546,24 @@ def fused_verify_window_serves(
     device = torch.device("cuda", torch.cuda.current_device())
     tile_rows = _window_value_tile_rows(batch_size, num_heads, spec_query_len, device)
     return batch_size <= CLUSTER_TILE_MAX_BATCH or tile_rows == DIM
+
+
+def fused_verify_window_ctas(
+    batch_size: int, num_heads: int, spec_query_len: int
+) -> int:
+    """CTAs of the fused window's launch: one per value tile of each request's heads.
+
+    Args:
+        batch_size: Requests in the batch (padding included).
+        num_heads: Per-rank head count.
+        spec_query_len: Tokens per request window.
+
+    Returns:
+        The launch's CTA count on the current device.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    tile_rows = _window_value_tile_rows(batch_size, num_heads, spec_query_len, device)
+    return batch_size * num_heads * (DIM // tile_rows)
 
 
 def fused_verify_window_supported(

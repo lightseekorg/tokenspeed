@@ -112,8 +112,25 @@ def test_attention_prefetches_keep_the_served_row_counts_they_turn_on(monkeypatc
     monkeypatch.setitem(prefetch.ATTENTION_MOE, "mla", "8:1")
     served = (1, 3, 5, 6, 8, 16)
     assert prefetch.oproj_down_batches(served) == (3, 5, 8)
-    assert prefetch.attention_moe_batches(False, served) == (5, 6, 8)
-    assert prefetch.attention_moe_batches(True, served) == (8,)
+    assert prefetch.attention_moe_batches(False, served, {}) == (5, 6, 8)
+    assert prefetch.attention_moe_batches(True, served, {}) == (8,)
+
+
+def test_an_attention_prefetch_whose_free_sms_hold_it_is_dropped(monkeypatch):
+    """Beside a core and producer that leave room for the whole prefetch, none runs.
+
+    The producer then loads its weights beside the core while the prefetch would
+    run, so the prefetch only takes HBM bandwidth from those loads. Where the free
+    SMs fall short of the prefetch's grid, or are unknown, the prefetch stays.
+    """
+    monkeypatch.setitem(prefetch.ATTENTION_MOE, "kda", "5-8:1")
+    monkeypatch.setitem(prefetch.ATTENTION_MOE, "mla", "8:1")
+    grid = prefetch.ATTENTION_MOE_GRID
+    free = {5: grid - 1, 6: grid, 8: grid + 20, 16: grid}
+    served = (5, 6, 7, 8, 16)
+    assert prefetch.attention_moe_batches(False, served, free) == (5, 7)
+    assert prefetch.attention_moe_batches(True, served, free) == ()
+    assert prefetch.attention_moe_batches(True, served, {}) == (8,)
 
 
 def test_the_front_weight_is_prefetched_once_per_served_row_count():
@@ -124,7 +141,7 @@ def test_the_front_weight_is_prefetched_once_per_served_row_count():
     the o-projection exit only adds traffic beside the front GEMM.
     """
     served = SERVED
-    kda = set(prefetch.attention_moe_batches(False, served))
-    mla = set(prefetch.attention_moe_batches(True, served))
+    kda = set(prefetch.attention_moe_batches(False, served, {}))
+    mla = set(prefetch.attention_moe_batches(True, served, {}))
     assert kda & mla
     assert not kda & mla & set(prefetch.oproj_down_batches(served))

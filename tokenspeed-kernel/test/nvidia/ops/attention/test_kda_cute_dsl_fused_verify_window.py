@@ -424,6 +424,21 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
     torch.cuda.synchronize()
 
 
+def test_the_window_ctas_count_the_tiles_its_launch_compiles(monkeypatch):
+    # A value-tile cluster per request and head, at the tile rows the launch compiles.
+    compile_kernel, tiles = window_kernel._compile, []
+    monkeypatch.setattr(
+        window_kernel,
+        "_compile",
+        lambda *args: tiles.append(args[2]) or compile_kernel(*args),
+    )
+    for batch in (1, 4, 16, 24):
+        run_fused(_inputs(batch, 8, seed=70 + batch), 8)
+        ctas = window_kernel.fused_verify_window_ctas(batch, HEADS, 8)
+        assert ctas == batch * HEADS * (DIM // tiles.pop())
+    torch.cuda.synchronize()
+
+
 def test_grids_of_one_to_two_ctas_per_sm_spread_over_all_sms():
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     capacity = torch.cuda.get_device_properties(0).shared_memory_per_multiprocessor

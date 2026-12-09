@@ -527,7 +527,8 @@ def _decoder(device, seed, *, layer_idx, prev_valid_blocks, write, rows):
         mlp_res_proj=proj(),
         post_attention_layernorm=norm(),
         self_attn=types.SimpleNamespace(
-            o_proj=types.SimpleNamespace(weight=o_proj[dist.get_rank()])
+            o_proj=types.SimpleNamespace(weight=o_proj[dist.get_rank()]),
+            local_num_heads=K_ATTN // 128,
         ),
         o_proj_shards=o_proj,
         in_proj=randn(rows, HIDDEN, std=0.02).bfloat16(),
@@ -860,3 +861,32 @@ def test_reverted_scheduling_matches_bit_for_bit_in_the_layer_chain(
         expected = _run(reverted_layer_chain, embedding, shards, _live(batch, device))
         torch.cuda.synchronize()
         _assert_same_run(outputs, expected, f"step {step} ({batch} rows)")
+
+
+def test_kda_layers_drop_the_attention_prefetch_where_the_free_sms_hold_it(
+    layer_chain,
+):
+    """A KDA layer prefetches beside its verify window only where it cannot fit.
+
+    Where the window, the o-projection producer and the prefetch all fit on the
+    SMs at once, the producer loads its weights beside the window and the
+    prefetch would only take HBM bandwidth from them. MLA layers launch their
+    producer after the value tail and keep the prefetch, as does verify width 1.
+    """
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
+        fused_verify_window_ctas,
+    )
+    from tokenspeed_kernel.ops.moe._cute_dsl import k3_decode_prefetch as prefetch
+
+    _, moe_layers, device, decoders, _, _ = layer_chain
+    owner = moe_layers[0].owner
+    width, launches = owner.verify_width, owner.prefetch.launches
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    for decoder in decoders:
+        mla = decoder.in_proj.shape[0] in (MLA_ROWS, DSA_ROWS)
+        for batch in prefetch.attention_moe_batches(mla, BATCHES, {}):
+            requests = -(-batch // width)
+            window = fused_verify_window_ctas(requests, K_ATTN // 128, width)
+            fits = window + HIDDEN // 64 + prefetch.ATTENTION_MOE_GRID <= sms
+            launched = ("attention_moe", decoder.layer_idx, batch) in launches
+            assert launched == (mla or width == 1 or not fits), (batch, mla)
