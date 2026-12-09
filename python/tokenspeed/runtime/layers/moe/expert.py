@@ -299,6 +299,12 @@ class MoELayer(torch.nn.Module):
                 ),
                 "the flashinfer_trtllm NVFP4 weight layout accepts it",
             )
+        if self._quant_kind == "mxfp4" and current_platform().is_cdna4:
+            # The gfx950 Gluon MXFP4 gate/up tiles read W13 out of bounds unless
+            # 2 * ispp is a multiple of 128 (DeepSeek V4.1 at MoE TP8: 288).
+            self._apply_trtllm_ispp_padding(
+                64, "the gfx950 Gluon MXFP4 MoE tiles fit it", every_backend=True
+            )
         if self._quant_kind == "mxfp4":
             if self.quant_config.is_w4a8_fp8:
                 internal_activation_dtype = "fp8"
