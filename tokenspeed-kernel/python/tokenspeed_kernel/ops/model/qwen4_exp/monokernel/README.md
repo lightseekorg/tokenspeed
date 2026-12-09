@@ -23,7 +23,7 @@ through `select_kernel("monokernel", ...)` with the trait `rows`:
   serves a layer without its kernel. The kernel takes the layer's
   dimensions from the tensors' shapes, and the ones the shapes do not give
   from `tensors` too (Qwen4-Exp: the router's `top_k`, the QSA indexer's
-  `index_compress` and `index_topk_blocks`); a model's dimensions are
+  `index_compress`, `index_topk_blocks` and `index_max_positions`); a model's dimensions are
   compile-time values of its plans, fixed once the server starts.
 - `<model>_<layer>_decode(layer, h, h_out, *, chain=, ...)` runs one step.
 

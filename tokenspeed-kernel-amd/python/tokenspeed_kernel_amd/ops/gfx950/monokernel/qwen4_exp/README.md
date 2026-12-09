@@ -144,7 +144,7 @@ functions derive them from the dimensions).
 | `q1` | `qsa.py` | 218; 154 | 28 | 64 rows of `qkv_proj` or `index_qk_proj`. |
 | `q2` | `qsa.py` | 31; 23 per row | 200 | Q and K norm and MRoPE, the KV cache write (rounded once to the cache dtype), the index q heads, and the index key with its block compression. |
 | `q3` | `qsa.py` | 256 | 0 | Block scores `sum_h relu(q_h . k_b)` of a run of blocks. The rows come in groups of up to 4 rows of a request: a group's 16 index heads are the rows of one MFMA, which reads each compressed-key tile once for them. The blocks of all groups are one sequence that the tasks share out evenly, so a task's run lies in one group or crosses into the next ones, and every CTA streams the same number of keys whatever the requests' lengths. A task keeps two key tiles in flight. Only the requests with more complete blocks than `TOPK_BLOCKS` have blocks to score. |
-| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of the row's blocks, `SELECT_CHUNK` blocks at the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576) and 4096 or 1024 while the row's chunks then hold its blocks: up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
+| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of the row's blocks, `SELECT_CHUNK` blocks at the longest context (`index_max_positions`: 262144 positions, 65536 blocks in `QsaDims.max_blocks`; the Qwen4-35B-A3B checkpoint's 1048576 positions, 262144 blocks) and 4096 or 1024 while the row's chunks then hold its blocks: up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
 | `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. A CTA's two tasks of one KV head of a row issue both gathers first and attend one poll of q, k and v. |
 | `q6` | `qsa.py` | 48; 32 per row, up to 4 rows | 0; 224 past 3 rows | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. It runs the rows of tasks at once that fit on the CTAs C1 does not use (`qsa.merge_rows`: 4, or 2 with 24 heads); past them, a task also merges the same dims of the further rows. |
 | `w1` | `warm.py` | 28, past 2 rows | 0 | Reads the next layer's late first-projection weights (`layer.late_weights`) into the memory-side cache. |
@@ -180,8 +180,9 @@ timeline:
 - `a2` takes the grid's last CTAs (176 to 255; 192 to 255). The first
   projection fills the grid from the low CTAs, so as few of its tasks as
   the geometry allows wait for A2 before they start their loads: none of
-  Qwen4-35B-A3B's (with `a2` at 176, its 16 `b1` tasks there ended 3 us
-  after the others at 4 rows).
+  Qwen4-35B-A3B's. (176 is not where its `a2` runs: it is the other
+  placement that was timed against this one, and with `a2` there the 16
+  `b1` tasks on those CTAs ended 3 us after the others at 4 rows.)
 - Where `b1` leaves CTAs free (Qwen4-35B-A3B: 192 to 255), `b3` starts
   there and `c1` on the CTAs before them (64). Past 2 rows `b3` does not
   share B1's loads, and after a B1 task its state loads started 4 to 8 us
