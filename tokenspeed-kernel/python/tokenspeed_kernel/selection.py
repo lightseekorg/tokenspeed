@@ -786,6 +786,8 @@ def select_kernel(
     On first call for a given (family, mode, format_signature, platform, traits,
     solution) combination, runs the full selection pipeline. Subsequent calls
     with the same arguments return the cached result — a single dict lookup.
+    A combination no kernel serves is cached too: it raises again without
+    re-ranking until the operator's registrations change.
 
     Args:
         family: Operator family (e.g., "attention")
@@ -857,6 +859,9 @@ def select_kernel(
         cached = registry.cache_get(cache_key)
         if cached is not None:
             return cached
+        missed = registry.missed_selection(cache_key)
+        if missed is not None:
+            raise NoKernelFoundError(missed)
 
     strategy: SelectionStrategy
     scored: list[tuple[KernelSpec, ScoreBreakdown]]

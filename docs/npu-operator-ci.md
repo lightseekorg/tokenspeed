@@ -29,7 +29,7 @@ For a fork or another allowed repository, enable hardware jobs after you complet
    | `TOKENSPEED_NPU_CI_REPOSITORY` | Set the full `owner/repository` value for forks. The official `lightseekorg/tokenspeed` repository is already on the allowlist. |
    | `TOKENSPEED_NPU_ARM_CI_ENABLED` | In other allowed repositories, set to `true` only after deployment requirements are met. Leave unset to disable hardware jobs. Upstream does not require this variable. |
 
-3. Open an **Ascend NPU Tests** run and confirm that the `select` job completes. A matching change must produce `should_run=true` before GitHub schedules the hardware job.
+3. Open an **Ascend NPU Tests** run and confirm that the `pipeline / plan` job completes. A matching change must plan the operator task before GitHub schedules the hardware job.
 
 In other allowed repositories, leaving `TOKENSPEED_NPU_ARM_CI_ENABLED` unset skips the hardware job without entering a runner queue. A positive selection result does not mean the operators have run. Verify execution through the phase reports and uploaded evidence.
 
@@ -49,7 +49,7 @@ The workflow has the following triggers and execution boundaries:
 
 ### Change selection behavior
 
-The GitHub-hosted `select` job checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/npu/changes.py`. Selection uses the same GitHub API change-list checks as the independent NPU workflow:
+The GitHub-hosted `plan` job of the shared `.github/workflows/ci-pipeline.yml` checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/plan.py --selector npu-manifest`, which selects with `test/ci_system/npu/changes.py`. Selection uses the same GitHub API change-list checks as the independent NPU workflow:
 
 - **PRs:** Read every page of `/pulls/<number>/files` with 100 files per page. The current PR head and base must match the event before and after reading. The file count must remain stable and match the complete response. More than 3,000 files, duplicates, malformed paths, or partial responses fail selection.
 - **Pushes:** Read `/compare/<before>...<after>`. Both SHAs must be nonzero. Responses with 300 or more files fail because the compare API can truncate the list. Creating a branch with an all-zero `before` fails selection instead of guessing missing changes.
@@ -60,7 +60,7 @@ The selector uses the event's PR identity and the complete API file list without
 
 Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the NPU caller and the NPU task workflow. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
 
-Any matching path selects every registered operator. Unrelated changes emit `should_run=false` and `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
+Any matching path selects every registered operator. Unrelated changes plan no task, and the plan log shows `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
 
 The caller passes the selected `test/ci/ut/npu-operators.yaml` task to `.github/workflows/ci-run-npu.yml` with the dedicated NPU runner label. This workflow invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
 

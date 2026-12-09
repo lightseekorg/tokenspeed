@@ -713,6 +713,89 @@ def _check_weights_release_and_resume(saver, snapshots):
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
+@torch.inference_mode()
+def _check_fused_nvfp4_routing_on_cuda():
+    from tokenspeed_kernel.thirdparty.cute_dsl.fused_nvfp4_routing import (
+        fused_nvfp4_routing,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import allocate_routing_slot
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    stream = torch.cuda.Stream()
+    with saver.named_region("executor_inputs"):
+        x = torch.randn(320, 2560, device="cuda", dtype=torch.bfloat16)
+        logits = torch.randn(320, 512, device="cuda", dtype=torch.bfloat16)
+        scale = torch.tensor([32.0], device="cuda")
+    inputs = [
+        (tensor, tensor.data_ptr(), tensor.cpu()) for tensor in (x, logits, scale)
+    ]
+
+    def route(rows):
+        # Eager buffers are temporary. Under capture they belong to the graph
+        # allocator, whose discarded pages the first replay must fully refill.
+        packed = x.new_empty((rows, 1280), dtype=torch.uint8)
+        scales = x.new_empty((rows, 160), dtype=torch.uint8)
+        ids = x.new_empty((rows, 10), dtype=torch.int32)
+        weights = logits.new_empty((rows, 10))
+        slot = allocate_routing_slot(ids, weights, num_experts=512, tile_n=32)
+        fused_nvfp4_routing(
+            logits[:rows],
+            x[:rows],
+            scale,
+            packed=packed,
+            scales=scales,
+            ids=ids,
+            weights=weights,
+            routing=slot,
+            enable_pdl=True,
+        )
+        # Compare defined data only. All expanded-map entries are live; the
+        # unused tail of each physical tile or CTA allocation is unspecified.
+        return (
+            packed,
+            scales,
+            ids,
+            weights,
+            slot.expanded_idx_to_permuted_idx,
+            slot.num_tokens_per_expert,
+            slot.total_num_padded_tokens,
+        )
+
+    stream.wait_stream(torch.cuda.current_stream())
+    graphs = []
+    with torch.cuda.stream(stream):
+        for rows in (128, 320):
+            expected = [t.cpu() for t in route(rows)]
+            assert expected[2].min() >= 0 and expected[2].max() < 512
+            assert expected[4].unique().numel() == rows * 10
+            graph = torch.cuda.CUDAGraph()
+            with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+                outputs = route(rows)
+            graphs.append((graph, outputs, [t.data_ptr() for t in outputs], expected))
+            torch.cuda.synchronize()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume()
+            for tensor, pointer, reference in inputs:
+                assert tensor.data_ptr() == pointer
+                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            for replay, actual, pointers, reference in graphs:
+                replay.replay()
+                assert [t.data_ptr() for t in actual] == pointers
+                for tensor, want in zip(actual, reference):
+                    torch.testing.assert_close(tensor.cpu(), want, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="requires SM107 cluster routing and CUDA VMM",
+)
+def test_fused_nvfp4_routing_survives_repeated_memory_release():
+    _run_with_cuda_memory_saver(_check_fused_nvfp4_routing_on_cuda, timeout=300)
+
+
 def _check_v41_prefill_graph_inputs_on_cuda():
     from test.runtime import test_deepseek_v41_cache as cache
     from test.runtime.test_deepseek_v41_model import _ctx
