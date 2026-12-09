@@ -92,7 +92,9 @@ def kernel_supported(name: str) -> bool:
     )
 
 
-def cuda_graph_edges(graph) -> tuple[list[int], list[int], list[int]]:
+def cuda_graph_edges(
+    graph: torch.cuda.CUDAGraph,
+) -> tuple[list[int], list[int], list[int]]:
     """Return each CUDA graph edge's source, target and dependency type.
 
     Source and target are raw node handles, convertible to ``CUgraphNode``.

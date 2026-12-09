@@ -320,21 +320,21 @@ def test_deferred_wy_graph_replays_both_payload_banks(batch, heads, vheads, pack
         torch.testing.assert_close(state, committed, rtol=8e-3, atol=5e-4)
 
 
+def _checked(result):
+    assert result[0] == cu.CUresult.CUDA_SUCCESS, result
+    return result[1:]
+
+
 def _graph_kernel_edges(graph):
     """Return (source name, target name, dependency type) for each graph edge."""
-
-    def checked(result):
-        assert result[0] == cu.CUresult.CUDA_SUCCESS, result
-        return result[1:]
-
     sources, targets, edge_types = cuda_graph_edges(graph)
     names = {}
     for handle in dict.fromkeys(sources + targets):
         node = cu.CUgraphNode(handle)
-        (kind,) = checked(cu.cuGraphNodeGetType(node))
+        (kind,) = _checked(cu.cuGraphNodeGetType(node))
         if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
-            (params,) = checked(cu.cuGraphKernelNodeGetParams(node))
-            (name,) = checked(cu.cuFuncGetName(params.func))
+            (params,) = _checked(cu.cuGraphKernelNodeGetParams(node))
+            (name,) = _checked(cu.cuFuncGetName(params.func))
             names[handle] = name.decode()
     return [
         (names.get(source, ""), names.get(target, ""), edge_type)
