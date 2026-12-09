@@ -55,6 +55,12 @@ prompt resumes from both. The cost: a step that evicts must finish copying
 the evicted pages to the Host before its forward pass can write over them,
 so the copy adds to that step's time.
 
+With local `write_back`, LRU and a cacheable State group, the optional
+`--kvstore-evict-tail-checkpoints-first` ranks dirty Host-only partial-page
+State checkpoints before other dirty Host-only entries during segment
+placement. This favors page-aligned resume points over exact tails. By
+default both use the same Host retention order.
+
 For hybrid models, `--prefix-cache-evict-policy gds` with explicit
 `--prefix-cache-gds-prefill-cost D E` coordinates Device and Host logical
 retention. It requires prefix caching after role resolution; the vision-only
@@ -663,8 +669,8 @@ defaults:
 | `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations, and one operation is reserved for reads when `max_operations > 1`. |
 | `max_blocks_per_operation` | 4096 | Blocks one operation moves. |
 | `host_blocks_fraction` | 0.25 | The share of Host L2 blocks Disk operations may hold at once. |
-| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold. |
-| `max_queued_cleanings` | 65536 | Host entries waiting to be written; past it the oldest are skipped. |
+| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the Host clean-reserve watermark (in whole LCM parents) below which background cleaning runs. |
+| `max_queued_cleanings` | 65536 | Deprecated compatibility field (must remain positive); cleaning discovers dirty Host entries directly from residency under both GDS and LRU. |
 | `min_prefetch_tokens` | 256 | The fewest tokens past the local hit worth a read. |
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |
 | `ready_timeout_ms` | 5000 | How long a finished read is held for its prompt. |
@@ -694,8 +700,8 @@ The following table lists the Disk tier metrics:
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `tokenspeed:disk_scheduler_resources` | `resource` | `disk_blocks`, `free_disk_parents`, `operations`, `held_host_blocks`, `queued_cleanings`, `waiting_requests`, `ready_requests`. |
-| `tokenspeed:disk_blocks_total` | `direction`, `result` | Blocks written or read (`success`), failed (`failure`), or Host entries never written (`write`, `skipped`). |
+| `tokenspeed:disk_scheduler_resources` | `resource` | `disk_blocks`, `free_disk_parents`, `operations`, `held_host_blocks`, `queued_cleanings` (compatibility gauge, always `0` under residency cleaning), `waiting_requests`, `ready_requests`. |
+| `tokenspeed:disk_blocks_total` | `direction`, `result` | Blocks written or read (`success`), failed (`failure`), or cleaning candidates truncated/cancelled before Disk publication (`write`, `skipped`). |
 | `tokenspeed:disk_read_expirations_total` | `phase` | Reads a prompt stopped waiting for (`waiting`), or did not take in time (`ready`). |
 | `tokenspeed:disk_io_bytes_total` | `direction` | Bytes this rank moved to and from its file. |
 | `tokenspeed:disk_io_queued_bytes` | `state` | `queued_read`, `queued_write` (including what waits for the write budget) and `inflight` bytes. |

@@ -73,6 +73,7 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import K3IrisState
 
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.models.kimi_k3 import (
         _AttentionBankPremix,
         _AttnResMixSpec,
@@ -82,7 +83,7 @@ logger = logging.getLogger(__name__)
 
 _MULTIMEM_AR_MIN_TOKENS = 1024
 
-_IRIS_MAX_TOKENS = 8192
+_IRIS_MAX_TOKENS = 16384
 _IRIS_ATTN_PRODUCER_DIRECT_MIN_TOKENS = 16
 # Stays above the Iris K3 fused decode rows: a sharded prefix turns off the
 # replicated mix and gather tail.
@@ -137,6 +138,17 @@ def _kept(owner: str, name: str, initial: Any) -> Any:
     """
     live = globals().get(owner)
     return initial if live is None else vars(live).get(name, initial)
+
+
+def moe_takes_owned_rows(mapping: Mapping) -> bool:
+    """Whether a MoE layer accepts a residual of only this rank's rows."""
+    return (
+        mapping.attn.dp_size == 1
+        and mapping.attn.tp_size == 8
+        and mapping.moe.tp_size == 8
+        and mapping.moe.ep_size == 1
+        and mapping.attn.tp_group == mapping.moe.tp_ep_group
+    )
 
 
 def project_attention_partial(
@@ -273,18 +285,14 @@ class K3AttnComm:
         """Reserve the buffers of the staged all-reduces whose rows their owners mix.
 
         Collective over the attention group, after ``prepare_staged_projection``,
-        whose buffer stages the partials these junctions sum. The MoE output
-        reduces there too, so the attention and MoE groups must be one.
+        whose buffer stages the partials these junctions sum. Only a MoE that
+        takes this rank's rows uses them.
 
         Returns:
             Whether the row junctions serve this group.
         """
         staged = self.staged_projection
-        if (
-            staged is None
-            or self.mapping.attn.tp_size != AttnResRowJunction.RANKS
-            or self.mapping.attn.tp_group != self.mapping.moe.tp_ep_group
-        ):
+        if staged is None or not moe_takes_owned_rows(self.mapping):
             return False
         if self.row_junction is not None:
             if staged[1] > self.row_junction.max_rows:
@@ -458,6 +466,7 @@ class K3AttnComm:
         *,
         eps: float,
         out_norm_eps: float,
+        block_write_idx: int,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Reduce ``partial`` and mix it in one launch where BT would reduce it.
 
@@ -471,6 +480,7 @@ class K3AttnComm:
             weights: Score, score-normalization and output-normalization weights.
             eps: Epsilon of the score RMS normalization.
             out_norm_eps: Epsilon of the output RMS normalization.
+            block_write_idx: Snapshot that keeps the residual, or -1.
 
         Returns:
             ``(residual, hidden)``, bit for bit the BT all-reduce followed by
@@ -483,7 +493,16 @@ class K3AttnComm:
             or not junction.serves(partial, num_valid_blocks + 1)
         ):
             return None
-        residual = torch.empty_like(partial) if prefix is None else prefix
+        if block_write_idx >= 0:
+            if prefix is not None:
+                raise ValueError(
+                    "A block-write junction takes the sum itself as the residual"
+                )
+            residual = block_residual[block_write_idx]
+        elif prefix is None:
+            residual = torch.empty_like(partial)
+        else:
+            residual = prefix
         hidden = junction(
             partial,
             parity,
@@ -635,6 +654,7 @@ class K3AttnComm:
                 weights,
                 eps=eps,
                 out_norm_eps=out_norm_eps,
+                block_write_idx=-1,
             )
         if (
             self.iris_state.attnres is None
@@ -1284,7 +1304,7 @@ class K3MoeTailComm:
         spec = None if attention_mix is None else attention_mix.mix
         mixed = (
             None
-            if spec is None or spec.block_write_idx >= 0
+            if spec is None
             else K3AttnComm.junction_mix(
                 shared_partial,
                 _MOE_JUNCTION,
@@ -1294,6 +1314,7 @@ class K3MoeTailComm:
                 (spec.res_weight, spec.rms_weight, spec.out_norm_weight),
                 eps=spec.eps,
                 out_norm_eps=spec.out_norm_eps,
+                block_write_idx=spec.block_write_idx,
             )
         )
         if mixed is None:

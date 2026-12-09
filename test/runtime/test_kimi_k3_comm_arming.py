@@ -170,7 +170,15 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
 @pytest.mark.parametrize("pp_size", [1, 2])
 @pytest.mark.parametrize(
     "max_rows,tail_rows",
-    [(39, 0), (40, 40), (47, 40), (511, 504), (8192, 8192), (16384, 8192)],
+    [
+        (39, 0),
+        (40, 40),
+        (47, 40),
+        (511, 504),
+        (8192, 8192),
+        (16384, 16384),
+        (32768, 16384),
+    ],
 )
 def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     monkeypatch, pp_size, max_rows, tail_rows
@@ -205,7 +213,7 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     prepare.assert_called_once_with(
         group=group,
         staged_max_numel=min(max_rows * 7168, 512 * 1024 // torch.bfloat16.itemsize),
-        producer_direct_max_numel=min(max_rows, 8192) * (7168 + 3584),
+        producer_direct_max_numel=min(max_rows, 16384) * (7168 + 3584),
         attnres_max_numel=16 * 7168,
         attnres_max_rows=16,
         enable_lamport=True,
@@ -570,8 +578,8 @@ def test_arming_declines_unsupported_collectives(monkeypatch, multicast, shape_o
         (15, False),
         (16, True),
         (37, True),
-        (8192, True),
-        (8193, False),
+        (16384, True),
+        (16385, False),
     ],
 )
 def test_attention_producer_window(monkeypatch, rows, eligible):
@@ -630,8 +638,8 @@ def test_attention_producer_window(monkeypatch, rows, eligible):
         (192, True, False),
         (200, True, True),
         (201, True, False),
-        (8192, True, True),
-        (8200, True, False),
+        (16384, True, True),
+        (16392, True, False),
         (512, False, False),
     ],
 )
@@ -880,7 +888,7 @@ def test_a_forward_reload_keeps_the_prepared_communication_state(monkeypatch, re
 
 
 def _recording_junction():
-    """An AttnResJunction with the real ``serves`` that records its launches."""
+    """A one-rank AttnResJunction with the real ``serves`` that records its launches."""
     from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
     from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
         PLAIN_ALL_REDUCE_MIN_BYTES,
@@ -894,19 +902,26 @@ def _recording_junction():
 
         def __call__(self, *args):
             self.calls.append(args)
+            partial, _, residual, has_prefix = args[:4]
+            # One rank's all-reduce is its own partial.
+            if has_prefix:
+                residual.add_(partial)
+            else:
+                residual.copy_(partial)
             return "hidden"
 
     return RecordingJunction()
 
 
-def _junction_mix(monkeypatch, rows, num_valid_blocks):
+def _junction_mix(monkeypatch, rows, num_valid_blocks, block_write_idx):
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     junction = _recording_junction()
     monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
-    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
-    prefix = torch.empty_like(partial)
-    blocks = torch.empty((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
+    partial = torch.full((rows, 7168), 3, dtype=torch.bfloat16)
+    # Before a block-write layer the sum itself is the residual.
+    prefix = torch.ones_like(partial) if block_write_idx < 0 else None
+    blocks = torch.zeros((num_valid_blocks + 1, rows, 7168), dtype=torch.bfloat16)
     weights = (Mock(), Mock(), Mock())
     mixed = K3AttnComm.junction_mix(
         partial,
@@ -917,8 +932,9 @@ def _junction_mix(monkeypatch, rows, num_valid_blocks):
         weights,
         eps=1e-6,
         out_norm_eps=1e-6,
+        block_write_idx=block_write_idx,
     )
-    return junction, prefix, mixed
+    return junction, prefix, blocks, mixed
 
 
 @pytest.mark.parametrize(
@@ -926,7 +942,7 @@ def _junction_mix(monkeypatch, rows, num_valid_blocks):
 )
 def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served):
     """One launch replaces BT and the mix from BT's payload threshold to the mailboxes' rows."""
-    junction, prefix, mixed = _junction_mix(monkeypatch, rows, 2)
+    junction, prefix, _, mixed = _junction_mix(monkeypatch, rows, 2, block_write_idx=-1)
     assert (mixed is not None) == served
     assert len(junction.calls) == int(served)
     if served:
@@ -939,9 +955,43 @@ def test_the_attnres_junction_serves_where_bt_reduces(monkeypatch, rows, served)
 @pytest.mark.parametrize("sources, served", [(12, True), (13, False)])
 def test_the_attnres_junction_mixes_at_most_its_sources(monkeypatch, sources, served):
     """Past the kernel's source count the separate reduce and mix serve instead."""
-    junction, _, mixed = _junction_mix(monkeypatch, 128, sources - 1)
+    junction, _, _, mixed = _junction_mix(
+        monkeypatch, 128, sources - 1, block_write_idx=-1
+    )
     assert (mixed is not None) == served
     assert len(junction.calls) == int(served)
+
+
+def test_the_attnres_junction_keeps_the_sum_in_the_snapshot_slot(monkeypatch):
+    """Before a block-write layer the junction leaves the sum in the new snapshot."""
+    _, _, blocks, mixed = _junction_mix(monkeypatch, 128, 2, block_write_idx=2)
+    residual, hidden = mixed
+    assert hidden == "hidden"
+    assert residual.data_ptr() == blocks[2].data_ptr()
+    assert torch.all(blocks[2] == 3) and not blocks[:2].any()
+
+
+def test_the_attnres_junction_refuses_a_prefix_before_a_block_write_layer(monkeypatch):
+    """A prefix contradicts a block-write layer, whose residual is the sum itself."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    junction = _recording_junction()
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    partial = torch.empty((128, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((3, 128, 7168), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="sum itself"):
+        K3AttnComm.junction_mix(
+            partial,
+            0,
+            torch.empty_like(partial),
+            blocks,
+            2,
+            (Mock(), Mock(), Mock()),
+            eps=1e-6,
+            out_norm_eps=1e-6,
+            block_write_idx=2,
+        )
+    assert junction.calls == []
 
 
 def _recording_row_junction(rank):
@@ -1038,18 +1088,25 @@ def test_the_row_junction_mixes_at_most_its_sources(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "staged, tp_size, moe_group, prepared",
+    "staged, attn_tp, moe_tp, moe_ep, prepared",
     [
-        (("tp", 8192), 8, (0, 1), True),
-        (None, 8, (0, 1), False),
-        (("tp", 8192), 4, (0, 1), False),
-        (("tp", 8192), 8, (2, 3), False),
+        (("tp", 8192), 8, 8, 1, True),
+        (None, 8, 8, 1, False),
+        (("tp", 8192), 4, 8, 1, False),
+        (("tp", 8192), 8, 4, 2, False),
     ],
 )
-def test_prepare_row_junction(monkeypatch, staged, tp_size, moe_group, prepared):
+def test_prepare_row_junction(monkeypatch, staged, attn_tp, moe_tp, moe_ep, prepared):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
     module, comm = _staged_projection_comm(monkeypatch, staged)
-    comm.mapping.attn.tp_size = tp_size
-    comm.mapping.moe = SimpleNamespace(tp_ep_group=moe_group)
+    comm.mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=attn_tp,
+        moe_tp_size=moe_tp,
+        moe_ep_size=moe_ep,
+    )
     monkeypatch.setattr(module.K3AttnComm, "row_junction", None)
     monkeypatch.setattr(
         module, "_get_process_group", lambda ranks: SimpleNamespace(group_name="tp")

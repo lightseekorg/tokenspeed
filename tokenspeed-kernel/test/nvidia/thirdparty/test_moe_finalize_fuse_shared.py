@@ -192,6 +192,7 @@ def test_routed_deferred_finalize_matches_finalized(
             topk_weights=full_weights[:, :top_k],
             topk_ids=topk_ids,
             do_finalize=do_finalize,
+            routing_staged=False,
         )
 
     finalized = apply(do_finalize=True).clone()

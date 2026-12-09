@@ -523,6 +523,42 @@ def test_amd_prefill_chunks_take_the_one_launch_mla_prologue():
     )
 
 
+@pytest.mark.parametrize("owned", [False, True])
+def test_a_nope_prefill_chunk_is_the_store_conversion(owned):
+    """A GLM-5.3 TP4 prefill chunk (16 heads, ragged 8195 rows, NoPE) through
+    the one-launch MLA prologue: the FP8 query and latent rows are exactly the
+    BF16 inputs converted, every row in its own slot, and a row the write
+    mask does not own keeps the slot's poison."""
+    if not current_platform().is_amd:
+        pytest.skip("the uncapped one-launch MLA prologue is AMD's")
+    tokens, heads, rank, rope = 8195, 16, 512, 64
+    q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=148)
+    g = torch.Generator(device="cuda").manual_seed(149)
+    destination = torch.randperm(2 * tokens, device="cuda", generator=g)[:tokens]
+    mask = torch.rand(tokens, device="cuda", generator=g) < 0.75 if owned else None
+    cache = poisoned_latent(2 * tokens, rank + rope, FP8)
+    poison = cache.clone()
+    out = mla_prologue(
+        mla_query(q_nope, rope),
+        q_pe,
+        latent,
+        expanded=None,
+        rotary=None,
+        cache=latent_target(cache, destination, write_mask=mask),
+        solution=None,
+        override="triton_mla_prologue",
+    )
+    assert out.query.dtype == FP8
+    assert bytes_equal(out.query[..., :rank], q_nope.to(FP8))
+    assert bytes_equal(out.query[..., rank:], q_pe.to(FP8))
+    rows = cache[destination, 0]
+    if mask is None:
+        assert bytes_equal(rows, latent.to(FP8))
+    else:
+        assert bytes_equal(rows[mask], latent[mask].to(FP8))
+        assert bytes_equal(rows[~mask], poison[destination[~mask], 0])
+
+
 @pytest.mark.parametrize("override", ["composite_mla_prologue", "triton_mla_prologue"])
 def test_an_override_must_serve_the_request(override):
     """Another mode's kernel raises."""

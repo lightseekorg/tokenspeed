@@ -57,10 +57,10 @@ from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_prefetch import (
     weight_ranges,
 )
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-    BATCHES,
     EXPERTS,
     HIDDEN,
     LATENT,
+    MAX_ROWS,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.attn_res.prepared import (
     PreparedAttnRes,
@@ -311,7 +311,7 @@ class KimiK3DecodeMoE:
 
         Args:
             group: The MoE TP8 process group the mailboxes span.
-            batches: The token row counts the chain serves (from ``BATCHES``).
+            batches: The token row counts the chain serves, at most ``MAX_ROWS``.
             verify_width: Rows per request of every decode forward (1 without
                 speculative decoding); picks the shared expert's splits.
             moe_layers: The model's MoE layer count; the tail rotates its
@@ -322,7 +322,7 @@ class KimiK3DecodeMoE:
         tp = dist.get_world_size(group)
         if tp != 8:
             raise ValueError(f"the K3 decode MoE chain serves TP8, got TP{tp}")
-        unsupported = set(batches) - set(BATCHES)
+        unsupported = {b for b in batches if not 0 < b <= MAX_ROWS}
         if unsupported:
             raise ValueError(
                 f"no K3 decode MoE chain for batches {sorted(unsupported)}"
@@ -446,6 +446,14 @@ class KimiK3DecodeMoELayer:
             gate=SimpleNamespace(e_score_correction_bias=w["correction_bias"]),
         )
         state, batches = owner.state, owner.batches
+        experts = PersistentExperts(
+            w["w13"].view(torch.uint8),
+            w["w13_scale"].view(torch.uint8),
+            w["w2"].view(torch.uint8),
+            w["w2_scale"].view(torch.uint8),
+            beta=owner.beta,
+            linear_beta=owner.linear_beta,
+        )
         front = SharedFront(
             moe,
             self.packed,
@@ -454,17 +462,10 @@ class KimiK3DecodeMoELayer:
             batches,
             owner.beta,
             owner.linear_beta,
+            experts,
             plan=state.plan,
             counters=state.shared,
             q=owner.verify_width,
-        )
-        experts = PersistentExperts(
-            w["w13"].view(torch.uint8),
-            w["w13_scale"].view(torch.uint8),
-            w["w2"].view(torch.uint8),
-            w["w2_scale"].view(torch.uint8),
-            beta=owner.beta,
-            linear_beta=owner.linear_beta,
         )
         placement = (owner.tail_box, ordinal, owner.moe_layers)
         tail = PreparedTail(
@@ -500,12 +501,17 @@ class KimiK3DecodeMoELayer:
         )
         self.owner = owner
 
-    def run(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    def run(
+        self, x: torch.Tensor, residual: torch.Tensor, live_rows: torch.Tensor
+    ) -> torch.Tensor:
         """Return ``residual`` plus this layer's MoE output for decode rows ``x``.
 
         Args:
             x: [B, 7168] BF16 MoE input, replicated on every rank.
             residual: [B, 7168] BF16 residual the output accumulates onto.
+            live_rows: [1] INT32 device count of ``x``'s leading rows that take
+                experts; the rest (a padded graph's filler) route to none and
+                their output rows are undefined.
         """
         batch = x.shape[0]
         out = torch.empty_like(residual)
@@ -515,13 +521,15 @@ class KimiK3DecodeMoELayer:
             ring(to_cute(row), to_cute(residual), to_cute(out), stream(x.device))
             return row
 
-        self.chain.run(x, self.owner.tail_box.out.buffer, consume=consume)
+        self.chain.run(x, self.owner.tail_box.out.buffer, live_rows, consume=consume)
         return out
 
-    def publish(self, x: torch.Tensor) -> None:
+    def publish(self, x: torch.Tensor, live_rows: torch.Tensor) -> None:
         """Run the chain for ``x``, leaving its output row in the tail's ring for
-        the next :class:`KimiK3DecodeAttentionLayer` or final AttnRes to consume."""
-        self.chain.run(x, self.owner.tail_box.out.buffer, consume=lambda row: row)
+        the next :class:`KimiK3DecodeAttentionLayer` or final AttnRes to consume.
+        ``live_rows`` is :meth:`run`'s."""
+        box = self.owner.tail_box.out.buffer
+        self.chain.run(x, box, live_rows, consume=lambda row: row)
 
 
 def _projection_tactics(

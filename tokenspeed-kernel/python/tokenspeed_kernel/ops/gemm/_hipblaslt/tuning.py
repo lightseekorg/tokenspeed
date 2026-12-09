@@ -28,9 +28,11 @@ file, so a tuned file can list solutions from either library.
 
 Tuned files live next to this module, one per GPU architecture:
 ``configs/gcn_arch=<architecture>.csv`` serves every GPU whose ``gcnArchName``
-equals the file's ``GCN_ARCH_NAME`` stamp. TunableOp checks a file's solutions
-against the architecture and library builds stamped in it, and the file is
-chosen by that stamp alone, never by the GPU model's name
+equals the file's ``GCN_ARCH_NAME`` stamp. A file has one section per software
+stack: a ``Validator`` block, the stamp TunableOp writes (PyTorch, HIP,
+hipBLASLt and rocBLAS builds, and the architecture), followed by the GEMM rows
+tuned on that stack. TunableOp checks solutions against the stamp, and the
+file is chosen by the architecture stamp alone, never by the GPU model's name
 (``torch.cuda.get_device_name()``), which some drivers report as a generic
 ``AMD Radeon Graphics``. So every GPU model of an architecture loads the same
 rows, and they agree with each other. A row may change result bits against
@@ -40,9 +42,10 @@ GPU model of the architecture and not slower than the default on any of them.
 Serving loads the GPU's architecture file, read-only:
 
 * lookups only, so serving never tunes;
-* GEMM shapes the file does not list keep PyTorch's default solution;
-* a file from a different PyTorch, HIP, hipBLASLt or rocBLAS build, or an
-  unreadable one, is skipped with a warning;
+* only the section of the running stack is replayed;
+* GEMM shapes the section does not list keep PyTorch's default solution;
+* a file with no section for the running PyTorch, HIP, hipBLASLt and rocBLAS
+  builds, or an unreadable one, is skipped with a warning;
 * with no file to load, a warning says the GEMMs run untuned, and every GEMM
   keeps the defaults.
 
@@ -50,7 +53,7 @@ Opt-in online tuning, ``hipblaslt_online_tuning``, times the GEMMs no loaded
 file lists while a block runs (serving runs its warmup decode steps there,
 before graph capture) and keeps the picks in the process; it writes no file.
 
-Generate or extend the file with
+Generate or extend the running stack's section with
 ``python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning`` (see ``--help``) on the
 software stack that serves, then check each new row on every GPU model of the
 architecture before committing it.
@@ -64,6 +67,7 @@ import glob
 import logging
 import math
 import os
+import tempfile
 import time
 from typing import Iterator
 
@@ -73,7 +77,7 @@ __all__ = [
     "TUNED_CONFIG_DIR",
     "default_hipblaslt_tuned_file",
     "find_hipblaslt_tuned_file",
-    "hipblaslt_file_validators",
+    "hipblaslt_file_sections",
     "hipblaslt_online_tuning",
     "load_hipblaslt_tuned_solutions",
     "tune_hipblaslt_solutions",
@@ -84,26 +88,65 @@ logger = logging.getLogger(__name__)
 TUNED_CONFIG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
 
 
-def hipblaslt_file_validators(path: str) -> dict[str, str]:
-    """Read the software and hardware stamp of a TunableOp results file.
+def hipblaslt_file_sections(path: str) -> list[tuple[dict[str, str], list[str]]]:
+    """Read the per-stack sections of a tuned file.
+
+    A section starts at a run of ``Validator`` rows and holds the GEMM rows
+    up to the next run.
 
     Args:
-        path: TunableOp results CSV.
+        path: Tuned file, one or more TunableOp results CSVs in a row.
 
     Returns:
+        ``(stamp, rows)`` per section, in file order. ``stamp`` holds the
         ``Validator`` rows as ``{key: value}`` (such as ``PT_VERSION``,
-        ``HIPBLASLT_VERSION``, ``GCN_ARCH_NAME``).
+        ``HIPBLASLT_VERSION``, ``GCN_ARCH_NAME``); ``rows`` holds the GEMM
+        rows as written. Rows before the first ``Validator`` row get an
+        empty stamp.
 
     Raises:
         OSError: The file cannot be read.
     """
-    validators = {}
+    sections = []
     with open(path) as f:
         for line in f:
-            fields = line.rstrip("\n").split(",")
-            if len(fields) == 3 and fields[0] == "Validator":
-                validators[fields[1]] = fields[2]
-    return validators
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            fields = line.split(",")
+            is_validator = len(fields) == 3 and fields[0] == "Validator"
+            if not sections or (is_validator and sections[-1][1]):
+                sections.append(({}, []))
+            if is_validator:
+                sections[-1][0][fields[1]] = fields[2]
+            else:
+                sections[-1][1].append(line)
+    return sections
+
+
+def _format_section(stamp: dict[str, str], rows: list[str]) -> str:
+    validators = "".join(f"Validator,{key},{value}\n" for key, value in stamp.items())
+    return validators + "".join(f"{row}\n" for row in rows)
+
+
+def _stamp_mismatch(
+    stamp: dict[str, str], current: dict[str, str]
+) -> dict[str, tuple[str | None, str | None]]:
+    # {key: (file, running)} for every key on which the two stamps differ.
+    keys = sorted(stamp.keys() | current.keys())
+    return {
+        key: (stamp.get(key), current.get(key))
+        for key in keys
+        if stamp.get(key) != current.get(key)
+    }
+
+
+def _read_section(stamp: dict[str, str], rows: list[str]) -> bool:
+    # TunableOp reads results from a file only, and checks its stamp there.
+    with tempfile.NamedTemporaryFile("w", suffix=".csv") as f:
+        f.write(_format_section(stamp, rows))
+        f.flush()
+        return torch.cuda.tunable.read_file(f.name)
 
 
 def find_hipblaslt_tuned_file(arch_name: str) -> str | None:
@@ -114,8 +157,9 @@ def find_hipblaslt_tuned_file(arch_name: str) -> str | None:
             ``gfx950:sramecc+:xnack-``.
 
     Returns:
-        The ``gcn_arch=`` file stamped with ``arch_name``, or None when none
-        is committed. A file that cannot be read is left out with a warning.
+        The ``gcn_arch=`` file with a section stamped with ``arch_name``, or
+        None when none is committed. A file that cannot be read is left out
+        with a warning.
 
     Raises:
         ValueError: Several committed files are stamped with ``arch_name``.
@@ -123,11 +167,11 @@ def find_hipblaslt_tuned_file(arch_name: str) -> str | None:
     stamped = []
     for path in sorted(glob.glob(os.path.join(TUNED_CONFIG_DIR, "gcn_arch=*.csv"))):
         try:
-            stamp = hipblaslt_file_validators(path)
+            sections = hipblaslt_file_sections(path)
         except OSError as e:
             logger.warning(f"Ignoring tuned BLAS solutions {path}: {e}")
             continue
-        if stamp.get("GCN_ARCH_NAME") == arch_name:
+        if any(stamp.get("GCN_ARCH_NAME") == arch_name for stamp, _ in sections):
             stamped.append(path)
     if len(stamped) > 1:
         raise ValueError(f"several committed tuned files for {arch_name}: {stamped}")
@@ -173,23 +217,23 @@ def _current_validators() -> dict[str, str]:
 
 
 def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
-    """Replay the BLAS solutions (hipBLASLt or rocBLAS) in a TunableOp results file.
+    """Replay the BLAS solutions (hipBLASLt or rocBLAS) of the running stack's section.
 
     Process-wide: every later ``torch.mm``-family GEMM whose shape, layout
-    and dtype the file lists uses the recorded solution; other GEMMs keep
+    and dtype the section lists uses the recorded solution; other GEMMs keep
     PyTorch's default. Call before CUDA graph capture, on every process that
     runs GEMMs. Nothing is tuned or written while serving.
 
     Args:
-        path: TunableOp results CSV made on the same software stack and GPU
+        path: Tuned file (``hipblaslt_file_sections``) for the GPU
             architecture. Defaults to the committed file of the current GPU's
             architecture, ``find_hipblaslt_tuned_file``.
 
     Returns:
-        Whether the file was loaded. It is loaded only when its stamp matches
-        the running stack. False when this is not a ROCm build, the GPU's
-        architecture has no tuned file, the file cannot be read, or it was
-        made for another stack (logged); TunableOp then stays disabled.
+        Whether a section was loaded: the one whose stamp equals the running
+        stack's. False when this is not a ROCm build, the GPU's architecture
+        has no tuned file, the file cannot be read, or no section was made
+        for the running stack (logged); TunableOp then stays disabled.
 
     Raises:
         ValueError: ``path`` is omitted and several committed files carry the
@@ -212,8 +256,8 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     # Lookups only: no tuning on a miss and no untuned-shape log. TunableOp
     # rewrites its file at exit only when it tuned something new; it also
     # reads that file lazily before its first GEMM. Point it at os.devnull, so
-    # it reads nothing on its own (only a file whose stamp matches below is
-    # read) and never picks up a stray default-named file from the working
+    # it reads nothing on its own (only the section whose stamp matches below
+    # is read) and never picks up a stray default-named file from the working
     # directory.
     tunable.tuning_enable(False)
     tunable.record_untuned_enable(False)
@@ -221,26 +265,22 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     tunable.enable(True)
     current = _current_validators()
     try:
-        stamp = hipblaslt_file_validators(path)
+        sections = hipblaslt_file_sections(path)
     except OSError as e:
         logger.warning(f"Ignoring tuned BLAS solutions {path}: {e}")
         tunable.enable(False)
         return False
-    mismatch = {
-        key: (value, current.get(key))
-        for key, value in stamp.items()
-        if current.get(key) != value
-    }
-    missing = sorted(set(current) - set(stamp))
-    if not stamp or mismatch or missing:
+    rows = next((rows for stamp, rows in sections if stamp == current), None)
+    if rows is None:
+        mismatches = [_stamp_mismatch(stamp, current) for stamp, _ in sections]
         logger.warning(
-            f"Ignoring tuned BLAS solutions {path}: made for a different "
-            f"stack (file vs running: {mismatch}, unstamped: {missing}); "
+            f"Ignoring tuned BLAS solutions {path}: no section was made for "
+            f"the running stack (per section, file vs running: {mismatches}); "
             "GEMMs use default solutions"
         )
         tunable.enable(False)
         return False
-    if not tunable.read_file(path):
+    if not _read_section(current, rows):
         logger.warning(
             f"Could not load tuned BLAS solutions {path}; GEMMs use default "
             "solutions"
@@ -321,52 +361,52 @@ def tune_hipblaslt_solutions(
         rows: Activation row counts ``m`` to tune, such as the token counts
             of captured verify or decode graphs.
         dtype: Activation and weight dtype.
-        path: Output TunableOp results CSV. Defaults to
-            ``default_hipblaslt_tuned_file`` of the current GPU. An existing file must carry the running
-            stack's stamp; its GEMMs are kept and not re-timed, and the new
-            ones are added. Deleting it re-tunes all of its GEMMs.
+        path: Output tuned file. Defaults to
+            ``default_hipblaslt_tuned_file`` of the current GPU. In an
+            existing file, the running stack's section keeps its GEMMs, not
+            re-timed, and gets the new ones; without such a section a new
+            one is added. Sections of other stacks are kept as they are.
         cold_bytes: Rotating buffer size in bytes.
 
     Returns:
-        Number of tuned GEMMs written to ``path``: those already in it and
-        the new ones.
+        Number of tuned GEMMs in the running stack's section of ``path``:
+        those already in it and the new ones.
 
     Raises:
-        ValueError: ``path`` exists and was made for another stack or cannot
-            be read, or ``path`` is omitted and no default can be chosen
-            (``default_hipblaslt_tuned_file``).
+        ValueError: ``path`` exists and cannot be read or has a section for
+            another GPU architecture, or ``path`` is omitted and no default
+            can be chosen (``default_hipblaslt_tuned_file``).
     """
     if path is None:
         path = default_hipblaslt_tuned_file(_current_arch_name())
     tunable = torch.cuda.tunable
     tunable.tuning_enable(False)
     tunable.record_untuned_enable(False)
-    # TunableOp reads this file before its first GEMM, so the GEMMs it lists
-    # are not re-timed, and also writes its results here at process exit;
-    # point it here so neither uses a file in the working directory.
-    tunable.set_filename(path, insert_device_ordinal=False)
+    # TunableOp reads its file before its first GEMM and writes its results
+    # there at process exit. Point it at os.devnull, so neither uses a file
+    # in the working directory; the sections are read and written below.
+    tunable.set_filename(os.devnull, insert_device_ordinal=False)
     tunable.set_rotating_buffer_size(math.ceil(cold_bytes / 2**20))
     tunable.enable(True)
+    # Stamp with tuning still off, so its probe GEMM is not tuned.
+    current = _current_validators()
+    sections = []
     if os.path.exists(path):
-        # Stamp check with tuning still off, so its probe GEMM is not tuned.
         try:
-            stamp = hipblaslt_file_validators(path)
+            sections = hipblaslt_file_sections(path)
         except OSError as e:
             tunable.enable(False)
             raise ValueError(f"Could not read tuned BLAS solutions {path}") from e
-        current = _current_validators()
-        if stamp != current:
+    for stamp, section_rows in sections:
+        if stamp.get("GCN_ARCH_NAME") != current["GCN_ARCH_NAME"]:
             tunable.enable(False)
             raise ValueError(
-                f"{path} was tuned on another stack (file {stamp}, running "
-                f"{current}); delete it to re-tune"
+                f"{path} has a section for another architecture (file "
+                f"{stamp}, running {current}); pass another path"
             )
-        if not tunable.read_file(path):
+        if stamp == current and not _read_section(stamp, section_rows):
             tunable.enable(False)
             raise ValueError(f"Could not read tuned BLAS solutions {path}")
-    # Everything to keep is read; from here TunableOp writes nowhere on its
-    # own. The file is written below.
-    tunable.set_filename(os.devnull, insert_device_ordinal=False)
     tunable.tuning_enable(True)
     for n, k in shapes:
         weight = torch.randn(n, k, device="cuda", dtype=dtype)
@@ -375,13 +415,32 @@ def tune_hipblaslt_solutions(
             torch.mm(x, weight.t())
     torch.cuda.synchronize()
     tunable.enable(False)
-    results = tunable.get_results()
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w") as f:
-        for key, value in tunable.get_validators():
-            f.write(f"Validator,{key},{value}\n")
-        for op, params, solution, ms in results:
-            f.write(f"{op},{params},{solution},{ms}\n")
+    results = [
+        f"{op},{params},{solution},{ms}"
+        for op, params, solution, ms in tunable.get_results()
+    ]
+    merged = [
+        (stamp, results if stamp == current else section_rows)
+        for stamp, section_rows in sections
+    ]
+    if all(stamp != current for stamp, _ in sections):
+        merged.append((current, results))
+    # Write a temporary file and replace path with it, so a failed write
+    # cannot lose the sections of other stacks, which only those stacks can
+    # tune again.
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".csv")
+    try:
+        with os.fdopen(fd, "w") as f:
+            for stamp, section_rows in merged:
+                f.write(_format_section(stamp, section_rows))
+        # mkstemp makes the file private; a tuned file is readable by all.
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     return len(results)
 
 

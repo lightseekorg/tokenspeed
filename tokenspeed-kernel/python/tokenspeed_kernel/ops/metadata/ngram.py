@@ -95,6 +95,7 @@ def _engram_hash_values(
     offsets,
     multipliers,
     layer,
+    NATIVE_REMAINDER: tl.constexpr,
     heads: tl.constexpr,
     pad_id: tl.constexpr,
     ROWS: tl.constexpr,
@@ -116,10 +117,13 @@ def _engram_hash_values(
     column = layer * 3 * heads + head
     prime = tl.load(primes + column, head < 3 * heads, other=1).to(tl.uint64)
     offset = tl.load(offsets + column, head < 3 * heads, other=0).to(tl.uint64)
-    reciprocal = tl.load(reciprocals + column, head < 3 * heads, other=0).to(tl.uint64)
-    return (
-        _engram_remainder(value, prime[None, :], reciprocal[None, :]) + offset[None, :]
-    )
+    if NATIVE_REMAINDER:
+        # Triton-Ascend cannot lower the uint64 high multiply used on GPUs.
+        remainder = value % prime[None, :]
+    else:
+        reciprocal = tl.load(reciprocals + column, head < 3 * heads, other=0)
+        remainder = _engram_remainder(value, prime[None, :], reciprocal[None, :])
+    return remainder + offset[None, :]
 
 
 @triton.jit
@@ -137,8 +141,8 @@ def _ngram_prefix(
     vocab: tl.constexpr,
 ):
     slot = tl.load(slots + request, live, other=0)
-    seed = tl.load(reset + request, live, other=0).to(tl.int1) | tl.load(
-        needs_seed + slot, live, other=False
+    seed = (tl.load(reset + request, live, other=0) != 0) | (
+        tl.load(needs_seed + slot, live, other=False) != 0
     )
     delta = tl.load(cache_lengths + slot, live, other=0).to(tl.int64) - tl.load(
         positions + request, live, other=0
@@ -230,6 +234,7 @@ def _prepare_ngram_hash(
     bs,
     uniform_length,
     check_history,
+    NATIVE_REMAINDER: tl.constexpr,
     vocab: tl.constexpr,
     layers: tl.constexpr,
     heads: tl.constexpr,
@@ -294,6 +299,7 @@ def _prepare_ngram_hash(
         offsets,
         multipliers,
         layer,
+        NATIVE_REMAINDER,
         heads,
         pad_id,
         ROWS,
@@ -364,11 +370,12 @@ def prepare_ngram_inputs(
     indexing; zero selects ragged indexing. All modes use this same operation.
     """
     bs = slots.numel()
-    if not ids.is_cuda:
+    if ids.device.type not in ("cuda", "npu"):
         seed = reset.bool() | needs_seed[slots]
         delta = cache_lengths[slots] - positions
+        covered = (~seed | ((delta >= 0) & (delta <= 1))).all()
         torch._assert_async(
-            (~seed | ((delta >= 0) & (delta <= 1))).all(),
+            covered,
             "Engram seed snapshot does not cover the accepted input frontier",
         )
         distances = torch.arange(1, 4, device=ids.device)
@@ -427,6 +434,7 @@ def prepare_ngram_inputs(
         bs,
         uniform_length,
         int(capacity > 2048),
+        ids.device.type == "npu",
         vocab_size,
         layers,
         heads,

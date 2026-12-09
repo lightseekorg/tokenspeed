@@ -36,6 +36,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/admission_history.h"
@@ -157,8 +158,9 @@ public:
     // clean Host-only cache (with a Disk tier: the Disk holds every entry
     // the victim takes; a checkpoint whose victim would take a dirty page
     // ranks as dirty), least recently used first; then the dirty Host-only
-    // cache, least recently used first. A Host-only checkpoint
-    // boundary whose checkpoints are all demoted (SetCheckpointDemotion) goes
+    // cache, least recently used first. With evict_host_tail_checkpoints_first,
+    // dirty Host-only tail checkpoints precede the remaining dirty entries.
+    // A Host-only boundary whose checkpoints are all demoted (SetCheckpointDemotion) goes
     // after the held copies and before the unheld ones. A missing Device window
     // still protects every closed-group Host page in the required suffix.
     // Once a victim took every Host page under the page
@@ -225,6 +227,17 @@ public:
     std::int32_t NumFreeLcmBlocks() const {
         return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumEmptyLcmBlocks();
     }
+    struct CleanReserveReport {
+        // True when Host empty whole parents plus cleanly evictable
+        // Disk-backed whole parents already meet `target_parents`.
+        bool meets_target{false};
+        // True when Disk has no free capacity and every evictable Disk entry
+        // already backs a counted clean-reserve Host parent.
+        bool disk_saturated{false};
+        // Host LCM parent IDs currently counted as whole clean reserve parents.
+        std::unordered_set<std::int32_t> counted_disk_clean_parents;
+    };
+    CleanReserveReport CleanReserveStatus(std::int32_t target_parents) const;
     // Whether no Host entry is pinned, so ClearCache may drop them all.
     bool IsClearable() const;
     // The store candidates ClearDeviceCache dropped before any drain took

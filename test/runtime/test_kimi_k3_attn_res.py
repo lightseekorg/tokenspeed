@@ -44,6 +44,7 @@ import tokenspeed_kernel.ops.residual as residual_ops  # noqa: E402
 from tokenspeed_kernel.ops.residual import attn_res_fwd  # noqa: E402
 from tokenspeed_kernel.ops.residual.torch import torch_attn_res_fwd  # noqa: E402
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.layers.layernorm import RMSNorm  # noqa: E402
 from tokenspeed.runtime.layers.linear import ReplicatedLinear  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3  # noqa: E402
@@ -690,7 +691,7 @@ class TestAttnResTests:
                     self_attention_res_norm=norm,
                     input_layernorm=norm,
                     self_attn=mock.Mock(return_value=partial),
-                    mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1)),
+                    mapping=Mapping(rank=0, world_size=8, attn_tp_size=8),
                     mlp_res_proj=SimpleNamespace(weight=weight),
                     mlp_res_norm=norm,
                     post_attention_layernorm=norm,
@@ -701,7 +702,12 @@ class TestAttnResTests:
                     _prepare_next_fallback_attnres_partial=mock.Mock(),
                     _next_fallback_attnres_partial_args=mock.Mock(return_value=None),
                 )
-                ctx = SimpleNamespace(forward_mode=mode)
+                metadata = SimpleNamespace(query_start_loc=torch.tensor([0, 4096]))
+                linear = SimpleNamespace(forward_metadata=metadata)
+                ctx = SimpleNamespace(
+                    forward_mode=mode,
+                    attn_backend=SimpleNamespace(linear_attn_backend=linear),
+                )
                 with mock.patch.object(
                     kimi_k3, "_apply_attn_res", return_value=hidden
                 ) as pre_mix:
@@ -730,6 +736,7 @@ class TestAttnResTests:
                         prefix_is_sharded=True,
                         next_mix=None,
                         attention_gather=None,
+                        live_rows=kimi_k3._decode_live_rows(ctx),
                     )
                 )
                 # At 4096 rows the MoE projects its own rows while the rest gather.
@@ -1238,7 +1245,10 @@ class TestAttnResTests:
             def branch(self):
                 yield
 
-        positions, hidden_states, ctx = object(), object(), object()
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+        positions, hidden_states = object(), object()
+        ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         block_residual = [object()]
         h = SimpleNamespace(shape=(16, _HIDDEN), is_cuda=True)
         prefix = torch.zeros(16, _HIDDEN, dtype=torch.bfloat16)
@@ -1368,6 +1378,68 @@ class TestAttnResTests:
             eps=_EPS,
         )
         torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+
+    def test_cuda_kernel_writes_the_snapshot_after_its_delta(self):
+        # Where no junction serves, a block-write layer's own mix stores its snapshot.
+        try:
+            from tokenspeed_kernel.ops.residual.cuda import _HAS_CUDA_KERNEL
+        except ImportError:
+            _HAS_CUDA_KERNEL = False
+        if not (_HAS_CUDA_KERNEL and torch.cuda.is_available()):
+            pytest.skip("Blackwell attn_res kernel not available")
+        from tokenspeed_kernel.ops.residual import attn_res_fwd
+
+        H, valid = 7168, 3
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        res_w, rms_w, out_w = (
+            (torch.randn(H, generator=gen, device="cuda") * s + o).bfloat16()
+            for s, o in ((0.05, 0.0), (0.1, 1.0), (0.1, 1.0))
+        )
+        # The token kernel's and online v2's row counts.
+        for T in (128, 2048):
+            prefix, delta = (
+                torch.randn(T, H, generator=gen, device="cuda").bfloat16()
+                for _ in range(2)
+            )
+            storage = torch.randn(
+                valid + 2, T, H, generator=gen, device="cuda"
+            ).bfloat16()
+            assert residual_ops.attn_res_fwd_available(
+                prefix,
+                storage,
+                res_w,
+                rms_w,
+                _EPS,
+                out_norm_weight=out_w,
+                delta=delta,
+                num_valid_blocks=valid,
+                block_write_idx=valid,
+            )
+            expected_prefix, expected_storage = prefix.clone(), storage.clone()
+            expected = attn_res_fwd(
+                expected_prefix,
+                expected_storage[:valid],
+                res_w,
+                rms_w,
+                _EPS,
+                out_norm_weight=out_w,
+                delta=delta,
+            )
+            expected_storage[valid] = expected_prefix
+            got = attn_res_fwd(
+                prefix,
+                storage,
+                res_w,
+                rms_w,
+                _EPS,
+                out_norm_weight=out_w,
+                delta=delta,
+                num_valid_blocks=valid,
+                block_write_idx=valid,
+            )
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+            torch.testing.assert_close(prefix, expected_prefix, rtol=0, atol=0)
+            torch.testing.assert_close(storage, expected_storage, rtol=0, atol=0)
 
     def test_cuda_kernel_single_token_dispatches_match_torch(self):
         """T=1 specialized dispatches.

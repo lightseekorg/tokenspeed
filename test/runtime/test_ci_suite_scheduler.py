@@ -37,7 +37,11 @@ from ci_system.ci_register import (  # noqa: E402
     register_cuda_ci,
     ut_parse_one_file,
 )
-from ci_system.ci_utils import run_unittest_files  # noqa: E402
+from ci_system.ci_utils import (  # noqa: E402
+    TEST_FILE_CPU_THREADS,
+    host_resources,
+    run_unittest_files,
+)
 from ci_system.runtime_suite import (  # noqa: E402
     max_parallel_files,
     parse_suite_arguments,
@@ -61,6 +65,7 @@ def _file(
     fail: bool = False,
     est_time: float = 10,
     exclusive_gpu: str | None = None,
+    exclusive_group: str | None = None,
 ) -> CIRegistry:
     """A test file that logs its run interval to ``runs.log`` after sleeping."""
     path = tmp_path / f"test_{name}.py"
@@ -80,6 +85,7 @@ def _file(
         est_time=est_time,
         suite="runtime-1gpu",
         exclusive_gpu=exclusive_gpu,
+        exclusive_group=exclusive_group,
     )
 
 
@@ -146,6 +152,31 @@ def test_exclusive_file_runs_alone_and_first(tmp_path):
     assert not any(_overlap(runs["x"], runs[f"s{i}"]) for i in range(3))
     assert all(runs["x"][1] <= runs[f"s{i}"][0] for i in range(3))
     assert _max_concurrency(runs) == 3
+
+
+def test_one_group_runs_one_file_at_a_time_next_to_other_files(tmp_path):
+    grouped = [
+        _file(tmp_path, f"g{i}", 1.5, est_time=100, exclusive_group="pg")
+        for i in range(2)
+    ]
+    shared = [_file(tmp_path, f"s{i}", 1.5, est_time=50) for i in range(2)]
+
+    assert _run([*grouped, *shared], max_parallel_files=4) == 0
+    runs = _intervals(tmp_path)
+    assert not _overlap(runs["g0"], runs["g1"])
+    assert any(_overlap(runs["g0"], runs[f"s{i}"]) for i in range(2))
+
+
+def test_a_file_waiting_for_its_group_lets_later_files_start(tmp_path):
+    grouped = [
+        _file(tmp_path, f"g{i}", 2, est_time=100 - i, exclusive_group="pg")
+        for i in range(2)
+    ]
+    later = _file(tmp_path, "s", 0.5, est_time=1)
+
+    assert _run([*grouped, later], max_parallel_files=4) == 0
+    runs = _intervals(tmp_path)
+    assert runs["s"][1] <= runs["g1"][0]
 
 
 def test_a_failure_starts_no_new_file(tmp_path):
@@ -270,6 +301,37 @@ def test_each_file_output_is_printed_as_one_block(tmp_path, caplog):
         assert all(f"marker-s{j}" not in block for j in range(3) if j != i)
 
 
+def _thread_setting_file(tmp_path: Path) -> CIRegistry:
+    """A test file that writes its ``OMP_NUM_THREADS`` to ``threads.log``."""
+    path = tmp_path / "test_threads.py"
+    path.write_text(
+        "import os\n"
+        "def test_it():\n"
+        f"    with open({str(tmp_path / 'threads.log')!r}, 'w') as log:\n"
+        "        log.write(os.environ.get('OMP_NUM_THREADS', 'unset'))\n"
+    )
+    return CIRegistry(
+        backend=DeviceBackend.CUDA,
+        filename=str(path),
+        est_time=1,
+        suite="runtime-1gpu",
+    )
+
+
+def test_files_run_with_a_capped_cpu_thread_pool(tmp_path, monkeypatch):
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+
+    assert _run([_thread_setting_file(tmp_path)], max_parallel_files=1) == 0
+    assert (tmp_path / "threads.log").read_text() == str(TEST_FILE_CPU_THREADS)
+
+
+def test_the_runner_thread_setting_wins(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+
+    assert _run([_thread_setting_file(tmp_path)], max_parallel_files=1) == 0
+    assert (tmp_path / "threads.log").read_text() == "3"
+
+
 def _registration(tmp_path: Path, arguments: str) -> Path:
     path = tmp_path / "test_registered.py"
     path.write_text(
@@ -288,15 +350,27 @@ def test_registration_reads_exclusive_gpu(tmp_path):
     assert shared.exclusive_gpu is None
 
 
+def test_registration_reads_exclusive_group(tmp_path):
+    (grouped,) = ut_parse_one_file(
+        str(_registration(tmp_path, 'exclusive_group="process-groups"'))
+    )
+
+    assert grouped.exclusive_group == "process-groups"
+    assert grouped.exclusive_gpu is None
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
         'exclusive_gpu=""',
         "exclusive_gpu=True",
         "exclusive_gpu=1",
+        'exclusive_group=""',
+        "exclusive_group=1",
+        'exclusive_gpu="reads device memory", exclusive_group="process-groups"',
     ],
 )
-def test_registration_rejects_an_invalid_exclusive_gpu(tmp_path, arguments):
+def test_registration_rejects_invalid_gpu_sharing_fields(tmp_path, arguments):
     with pytest.raises(ValueError):
         ut_parse_one_file(str(_registration(tmp_path, arguments)))
 
@@ -321,3 +395,39 @@ def test_runner_limits_replace_the_file_limit_on_matching_runners():
 def test_runner_limits_reject_malformed_items(limits):
     with pytest.raises(SystemExit):
         _suite_args("--runner-max-parallel-files", limits)
+
+
+def _cgroup_tree(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, text in {
+        "proc/meminfo": "MemTotal:       67108864 kB\nMemFree:  1 kB\n",
+        "proc/self/cgroup": "0::/job/step\n",
+        **files,
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return tmp_path
+
+
+def test_host_resources_apply_the_tightest_cgroup_limits(tmp_path):
+    root = _cgroup_tree(
+        tmp_path,
+        {
+            "sys/fs/cgroup/memory.max": "max\n",
+            "sys/fs/cgroup/job/memory.max": f"{8 << 30}\n",
+            "sys/fs/cgroup/job/step/memory.max": "max\n",
+            "sys/fs/cgroup/job/step/cpu.max": "350000 100000\n",
+        },
+    )
+
+    cpus, memory = host_resources(root)
+    assert cpus == min(len(os.sched_getaffinity(0)), 4)
+    assert memory == 8 << 30
+
+
+def test_host_resources_without_limits_report_the_machine(tmp_path):
+    root = _cgroup_tree(tmp_path, {"sys/fs/cgroup/job/step/cpu.max": "max 100000\n"})
+
+    cpus, memory = host_resources(root)
+    assert cpus == len(os.sched_getaffinity(0))
+    assert memory == 64 << 30

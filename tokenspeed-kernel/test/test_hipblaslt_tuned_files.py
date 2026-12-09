@@ -50,30 +50,27 @@ def _committed_files() -> list[str]:
 def test_committed_file_is_wellformed(path):
     name = os.path.basename(path)
     assert name.startswith("gcn_arch=") and " " not in name
-    assert set(tuning.hipblaslt_file_validators(path)) == _STAMP_KEYS
-    entries = 0
-    with open(path) as f:
-        for line in f:
-            fields = line.rstrip("\n").split(",")
-            assert len(fields) in (3, 4), line
-            if fields[0] == "Validator":
-                continue
-            op, params, solution, ms = fields
-            assert op.startswith("GemmTunableOp_"), line
-            assert solution.startswith(("Gemm_Hipblaslt_", "Gemm_Rocblas_")), line
+    sections = tuning.hipblaslt_file_sections(path)
+    stamps = [stamp for stamp, _ in sections]
+    # One section per stack, all of one architecture.
+    assert all(set(stamp) == _STAMP_KEYS for stamp in stamps)
+    assert len({stamp["GCN_ARCH_NAME"] for stamp in stamps}) == 1
+    assert len({tuple(sorted(stamp.items())) for stamp in stamps}) == len(stamps)
+    for _, rows in sections:
+        assert rows
+        for row in rows:
+            op, params, solution, ms = row.split(",")
+            assert op.startswith("GemmTunableOp_"), row
+            assert solution.startswith(("Gemm_Hipblaslt_", "Gemm_Rocblas_")), row
             assert float(ms) > 0
-            entries += 1
-    assert entries > 0
 
 
 @pytest.mark.parametrize("path", _committed_files(), ids=os.path.basename)
 def test_committed_file_lists_each_gemm_once(path):
     # TunableOp keeps one of two rows for a GEMM, by file order.
-    with open(path) as f:
-        keys = [
-            tuple(line.split(",")[:2]) for line in f if not line.startswith("Validator")
-        ]
-    assert len(keys) == len(set(keys))
+    for _, rows in tuning.hipblaslt_file_sections(path):
+        keys = [tuple(row.split(",")[:2]) for row in rows]
+        assert len(keys) == len(set(keys))
 
 
 _GFX950 = "gfx950:sramecc+:xnack-"

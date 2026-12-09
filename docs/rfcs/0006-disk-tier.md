@@ -14,8 +14,9 @@ need no special case. The Host tier writes back to the Disk tier in the
 background; a request whose prefix sits on Disk has it read into Host before
 admission and then admits as an ordinary Host hit. Peer prefix sharing
 extends to Disk: a holder pushes Disk pages straight into the reader's memory,
-reading them with io_uring into a fixed staging ring and writing each chunk
-over RDMA as soon as it is read.
+reading them with io_uring into a staging ring and writing each chunk over
+RDMA as soon as it is read. Staging and Host pool pieces are probed
+individually for fixed-buffer registration when needed.
 
 The Disk tier never outlives its process: a restart reuses the file and
 ignores its contents.
@@ -95,10 +96,9 @@ The following diagram shows how data moves among the three tiers.
 ```
 
 The Disk tier requires Host write-back (`host_write_policy = kWriteBack`) and
-excludes L3. Its `BlockPool` uses the Host packing, so a Disk block id maps to
-a file offset exactly as a Host block id maps to a Host pool offset
-(`parent * parent_bytes + child * block_bytes`): one block is one I/O and
-nothing is repacked.
+excludes L3. Its `BlockPool` uses the Host packing. Each logical block maps to
+a contiguous file range starting at `parent * parent_bytes + child * block_bytes`,
+the same offset it occupies in the Host pool.
 
 ### Storage and I/O
 
@@ -109,18 +109,36 @@ Host layout rounds every group's block and the parent up to 4 KiB, the
 direct-I/O alignment.
 
 The engine host's Rust executor (`ts-disk`) moves aligned ranges between the
-file and registered memory. It has two backends, chosen explicitly:
+file and registered memory. With either backend, it can split a range at
+memory piece boundaries or at the configured `max_io_bytes` limit. Both
+backends reject an empty piece table, more than 16,384 pieces, or any piece
+with an unmapped address or a hole in its mapping. The backend is chosen
+explicitly.
 
-- **io_uring**: one thread owns a ring with the Host pool (and the push ring)
-  registered as fixed buffers, in pieces of at most 1 GiB; no request crosses
-  a piece. When a platform disallows `O_DIRECT` DMA directly against device-pinned
-  host memory (`EFAULT`), `ts-disk` falls back to registered bounce buffers for
-  those chunks. If the bounce pool itself cannot be registered (for example a
-  low `RLIMIT_MEMLOCK`), it is still used, with non-fixed reads and writes, and
-  a warning names the error. The file is not registered and SQPOLL is not used: the kernels and
-  container policies in use refuse fixed files and unprivileged SQPOLL.
-- **psync**: a pool of threads calling `pread`/`pwrite`, for hosts whose
-  policy refuses io_uring.
+- **io_uring** uses one thread and registers the Host pool and peer push ring
+  as fixed buffers in pieces of at most 1 GiB. Each request stays within one
+  piece. If bulk registration fails with a policy or mapping error (`EFAULT`,
+  `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or `EOPNOTSUPP`), the executor probes
+  the first 4 KiB of each piece, routes `EFAULT` pieces through a shared
+  `memfd`-backed bounce pool (`queue_depth × max_io_bytes`), probes the bounce
+  pool independently (so kernels rejecting `MAP_SHARED` fixed registration keep
+  direct pieces fixed), re-probes partially checked pieces on combined mapping
+  errors, and falls back to the largest size-ordered prefix the kernel accepts
+  (with remaining direct pieces using non-fixed `O_DIRECT`). Transient `EINTR`
+  on register/unregister is retried up to a bounded limit. The ring uses an
+  ordinary file descriptor and a dedicated submission thread without SQPOLL.
+- **psync** uses a pool of threads calling `pread`/`pwrite` for hosts whose
+  policy refuses io_uring, allocating a per-worker `memfd` bounce buffer on
+  demand when needed.
+
+Registered pieces must stay mapped with stable permissions until `close`
+confirms retirement. For non-fixed direct I/O on either backend, if `O_DIRECT`
+returns `EFAULT` on a CPU-accessible range (for example, device-pinned memory
+or a mid-piece VMA boundary), the backend checks VMA coverage and permissions
+via `/proc/self/maps` (with `msync` fallback), switches the piece to bounce
+I/O, and retries from the completed offset. Bounce transfers copy through
+kernel `pread`/`pwrite` on the backing `memfd`, so inaccessible caller ranges
+propagate `IoError::Os(EFAULT)` without `SIGSEGV`.
 
 Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
 priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
@@ -129,7 +147,39 @@ mq-deadline). Writes pass a token bucket set to the configured byte budget,
 which protects the drive's endurance, and take at most a bounded share of the
 requests in flight. A job reports once, after every request it issued retired;
 neither backend can stop a request the kernel already has, so a job's blocks
-stay held until it reports.
+stay held until it reports. Cancellation drops queued chunks, and io_uring
+skips further attempts once an issued request completes.
+
+`Executor::close(timeout)` immediately closes queue admission, cancels queued
+work, delivers cancellation callbacks synchronously on the first close caller,
+and waits up to `timeout` for worker threads and active callbacks to retire
+(worker joins run on a background reaper thread). A close from a worker or active
+cancellation callback returns `CalledFromWorker` / `CalledFromCallback` (unless
+`Unretired` or `ReaperFailed` is already known); an expired deadline returns
+retryable `TimedOut`. Once all workers and callbacks finish and kernel I/O
+retires, any recorded fault returns a drained error (`BackendBreakdown`,
+`WorkerPanic`, or `CallbackPanic`, for which `is_memory_safe_to_unmap()` is true)
+and attached memory leases (`Executor::retain_until_retired`, such as the peer
+staging ring and Host pool reference) are released.
+
+On `io_uring`, teardown retires any armed wake `PollAdd` before
+`IORING_UNREGISTER_BUFFERS` (preventing Linux 5.10 stalls) and retries
+transient `EINTR` (treating `ENXIO` as already unregistered). If a ring breaks
+down or a callback panics while data SQEs remain in flight, or if wake-poll
+retirement, buffer unregistration, or reaper startup fails, the ring, bounce
+pool, file descriptor, and attached memory leases are retained for the life of
+the process and `close` returns `Unretired` or `ReaperFailed`. On retryable
+`Executor::drop` outcomes, attached leases remain held until retirement
+completes (or permanently on `Unretired`). If `Executor::start` fails after
+spawning earlier threads, it joins them directly without spawning a reaper.
+Active psync workers hold their bounce buffers until their transfers return.
+Callers pass buffer addresses as integers and keep the registered regions
+mapped until `close` returns `Ok(())` or an error with
+`is_memory_safe_to_unmap() == true`, or for the life of the process otherwise.
+From submission until the job's completion callback runs or shutdown confirms
+retirement, a disk read requires a writable buffer with exclusive access for
+the executor. A disk write requires readable memory whose contents stay
+unchanged and can be shared with other readers.
 
 ### Cleaning
 
@@ -169,7 +219,8 @@ and the request waits in `Prefetching` (holding no Device pages) until every
 rank read them. The Host entries are then published, held for the request by
 a Ready hold, and the request admits as an ordinary Host hit. A soft deadline
 lets the request admit from its local hit while the read keeps its blocks. A
-failed read removes the Disk entries it named.
+failed read invalidates only the confirmed `failed_rows` that still match
+the read's Disk snapshot. An empty `failed_rows` list evicts no Disk rows.
 
 ### Hybrid attention
 
@@ -248,16 +299,69 @@ the Device-plus-Host contract.
 ### Faults
 
 - **A write fails**: nothing is published; the Host entry stays dirty.
-- **A read fails**: the request admits from its local hit; the Disk entries
-  read are removed.
-- **A request never retires**: its blocks stay held for the process, and the
-  executor stops admitting work once its queue cannot drain.
+- **A read fails**. Host publication is atomic across all rows and owners,
+  including Full, SWA, State, and the tail hint. The request admits from its
+  local hit. The replica invalidates only Disk rows with a confirmed I/O
+  failure from an owner.
+- **A Disk degrades**. Four consecutive hard-fault jobs in either direction,
+  or an executor breakdown, disable Disk across the replica. Each direction
+  tracks its own consecutive hard-fault streak: a successful job in that
+  direction resets its streak, while soft/cancelled failures preserve it;
+  confirmed EOF marks the affected Disk row unreadable without incrementing the
+  breaker streak, and caller memory faults (`EFAULT`) fail the job without
+  implicating the Disk row or breaker. When Disk degrades, reads and
+  cleaning stop, indexed Disk entries emit their normal removal events, and
+  peer offers use Device and Host. Queued I/O is cancelled. In-flight
+  operations still drain after ordinary degradation. Completions release
+  their references without publishing Host or Disk entries. After an executor
+  breakdown, replica agreement quarantines each ticket whose kernel I/O
+  cannot be reaped. Those tickets hold their buffers for the process and
+  do not count as pending progress.
+  The 13 hard device, media, and filesystem errors are `EIO`, `ENXIO`,
+  `ENODEV`, `ESTALE`, `EROFS`, `ENOSPC`, `EDQUOT`, `EUCLEAN`,
+  `EBADMSG`, `ENOTCONN`, `EREMOTEIO`, `ENOMEDIUM`, and `ENODATA`
+  (which can report an unrecovered media read).
+  The Disk tier retains the Host tensor's backing storage and its peer staging
+  ring. If a cancellation callback panics, close still waits for issued I/O
+  within its retirement budget and reports a sticky failure. Each
+  `Executor::close(timeout)` caller has its own wait budget. A timed-out waiter
+  returns while shutdown continues, and another caller can still observe
+  successful retirement. Executor breakdown and unretired I/O remain sticky
+  failures. If the Disk tier cannot confirm retirement, it retains both
+  allocations. The peer holder checks active jobs and unknown
+  retirement fences before rejecting new work on a degraded executor.
+  On holder shutdown or job unwind, a read without confirmed retirement keeps
+  its staging slot quarantined and the ring mapped until the executor callback
+  confirms retirement (reclaiming both on retirement, or retaining the ring
+  permanently if the callback is dropped unretired). For a transport fence
+  within the shutdown budget, the holder waits until it expires and releases the
+  ring. A fence beyond the deadline causes immediate retention of the mapped
+  ring.
+- **A transient io_uring submit error**. The executor reaps completions and
+  retries through `SubmitRetry`. A signal interrupt (`EINTR`) retries
+  immediately, including when no submissions are pending. Resource errors
+  with pending submissions use bounded backoff. Consumed submissions and
+  reaped completions reset the one-second stall limit.
 - **The holder's read fails during a push**: the landing gives up whole; the
   reader admits from its local hit.
 - **A weight update or flush** clears the Disk index after every Disk
-  operation retired; the file is not touched. A Disk operation is never
-  retained across a clear, since a write finishing after it would publish old
-  contents: one still in flight past the drain timeout fails the clear.
+  operation retires. The file stays allocated. The flush preflight discounts
+  the Disk transfers' own indexed read sources and cleaning dependencies,
+  along with their Host references. Healthy issued operations can detach and
+  drain within the clear budget. Other pins, such as a peer export, still
+  prevent a clear. A quarantined ticket makes `CanPrepareStorageClear()`
+  refuse immediately and warm-up reports a terminal failure.
+  `StorageNonStorageClearable()` allows the reload drain to finish with a
+  quarantined Disk ticket so the flush can report that refusal and reopen
+  admission.
+
+Boundary routes cache per-group residency summaries on each page. A newly
+published page extends its parent's summaries in constant work for fixed
+cache geometry. Existing residency changes refresh affected descendants and
+propagate aggregate route changes to parents until the aggregate stabilizes.
+KV events start at mutated boundaries and visit unchanged descendants only
+when parent visibility affects them. A decode that appends one page at a time
+uses constant work per page for these updates.
 
 ### Configuration
 
