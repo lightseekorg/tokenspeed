@@ -10,8 +10,11 @@ mempool address stability -- without touching the model or the hot path.
 import contextlib
 import dataclasses
 import os
+import queue
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1408,6 +1411,77 @@ def test_breakable_graph_storage_growth_survives_memory_release(case):
             # Their process-global BLAS workspace has no graph-buffer owner.
             env={**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":0:0"},
         )
+
+
+@break_point
+def _halve(x: torch.Tensor) -> torch.Tensor:
+    """Returns half of ``x`` across an eager break point."""
+    return x * 0.5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capture_survives_event_queries_on_another_thread():
+    """Keep breakable capture valid while another thread queries CUDA events.
+
+    Mirrors the pinned Host allocator's background thread
+    (``pinned_use_background_threads``) polling CUDA events during capture.
+    """
+    x = torch.randn(64, 32, device="cuda")
+    out = torch.empty_like(x)
+
+    def forward():
+        out.copy_(_halve(x + 1.0) - 2.0)
+
+    forward()
+    event = torch.cuda.Event()
+    event.record()
+    torch.cuda.synchronize()
+    stop = threading.Event()
+    poller_queried = threading.Event()
+    poller_errors: queue.Queue[Exception] = queue.Queue()
+
+    def poll():
+        try:
+            event.query()
+            poller_queried.set()
+            while not stop.is_set():
+                event.query()
+        except Exception as exc:
+            poller_errors.put(exc)
+            poller_queried.set()
+
+    def check_poller_error():
+        try:
+            exc = poller_errors.get_nowait()
+        except queue.Empty:
+            return
+        raise exc
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    try:
+        assert poller_queried.wait(timeout=5.0)
+        check_poller_error()
+        cap = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
+        with cap:
+            for _ in range(8):
+                forward()
+                # Hold each segment open while the poller queries.
+                time.sleep(0.002)
+    finally:
+        stop.set()
+        poller.join(timeout=5.0)
+    assert not poller.is_alive()
+    check_poller_error()
+    assert cap.num_segments > 1
+    x.normal_()
+    expected = (x + 1.0) * 0.5 - 2.0
+    out.zero_()
+    cap.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

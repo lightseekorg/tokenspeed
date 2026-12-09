@@ -49,6 +49,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 _IS_AMD = current_platform().is_amd
 
@@ -61,12 +62,18 @@ if _IS_AMD:
         gluon_dsa_kpool_prefill_logits_gfx950,
         gluon_dsa_kpool_prefill_plan_logits_gfx950,
         gluon_dsa_logical_topk_gfx950,
+        set_topk_workspace_region,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         gluon_dsa_kpool_prefill_logits_gfx1250,
         gluon_dsa_kpool_prefill_plan_logits_gfx1250,
         gluon_dsa_logical_topk_gfx1250,
     )
+
+    # The gfx950 selections keep their top-k workspaces in sparse_mla's
+    # per-stream cache, which follows the zeroed-state region (as registered
+    # by the DSA family too, for processes that import only KPool).
+    add_state_region_setter(set_topk_workspace_region)
 
 _HEAD_DIM = 128
 _POOL_SIZE = 4

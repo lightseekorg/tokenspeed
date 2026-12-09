@@ -266,6 +266,54 @@ def test_graph_rng_storage_survives_sleep_before_graph_replay(
         assert temporary.item() == 41
 
 
+def test_capture_segment_uses_thread_local_mode_and_preserves_rng_storage(
+    memory, buffers, monkeypatch
+):
+    """Managed segment capture passes capture_error_mode and backs up RNG."""
+
+    class CudaGraph:
+        """Replace unavailable CUDA capture, retaining its RNG Tensor owners."""
+
+        def __init__(self):
+            self.seed = None
+            self.offset = None
+
+        def register_generator_state(self, generator):
+            self.seed = buffers.allocate(17)
+            self.offset = buffers.allocate(29)
+
+    observed_modes = []
+
+    @contextmanager
+    def capture(**kwargs):
+        assert not buffers.active
+        observed_modes.append(kwargs["capture_error_mode"])
+        yield
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "default_generators", (object(),))
+    monkeypatch.setattr(memory, "cuda_graph", capture, raising=False)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    graph = CudaGraph()
+    with saver.capture_segment(
+        graph,
+        pool=None,
+        stream=None,
+        tag="cuda_graph",
+        capture_error_mode="thread_local",
+    ):
+        temporary = memory.allocate(41)
+    assert observed_modes == ["thread_local"]
+    tensors = (graph.seed, graph.offset)
+    addresses = [tensor.data_ptr() for tensor in tensors]
+    saver.pause(tag="weights")
+    assert all(tensor.item() == 0 for tensor in tensors)
+    saver.resume(tag="weights")
+    assert [tensor.data_ptr() for tensor in tensors] == addresses
+    assert [tensor.item() for tensor in tensors] == [17, 29]
+    assert temporary.item() == 41
+
+
 @pytest.mark.parametrize(
     "name",
     [

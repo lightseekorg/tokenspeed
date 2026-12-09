@@ -161,10 +161,14 @@ draws stochastically (or takes the canonical one-hot `top_k == 1` argmax) and
 records normalized FP32 probabilities in `RuntimeStates.draft_probs`.
 
 * `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
-  matrix product with `projection.T`, addition to `base_logits[:, step]`,
-  per-row temperature scaling (`exp2`), and normalization into a single
-  preallocated `workspace.probs` buffer (writing `1.0` at the lowest-index
-  argmax for `top_k == 1`), optionally prefetched from pool scalars on step 0.
+  FP32-accumulated bigram projection (`embedding @ projection.T`), addition to
+  `base_logits[:, step]`, per-row temperature scaling (`exp2`), and
+  normalization into a single preallocated `workspace.probs` buffer (writing
+  `1.0` at the lowest-index argmax for `top_k == 1`), optionally prefetched
+  from pool scalars on step 0. The projection uses
+  `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
+  FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
+  inputs.
 * Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
   with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
   `workspace.probs` using static scratch, leaving greedy and uncut rows

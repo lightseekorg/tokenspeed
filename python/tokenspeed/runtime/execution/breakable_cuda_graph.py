@@ -382,8 +382,15 @@ class BreakableCapture:
         graph = torch.cuda.CUDAGraph()
         # No segment is capturing here: the saver's public context may collect
         # garbage or synchronize before entering its tagged graph pool.
+        # Thread-local capture: CUDA calls on other threads, such as the pinned
+        # Host allocator's background event queries
+        # (pinned_use_background_threads), must not invalidate the segment.
         self._graph_context = self.memory_saver_adapter.capture_segment(
-            graph, pool=self.pool, stream=self._stream, tag="cuda_graph"
+            graph,
+            pool=self.pool,
+            stream=self._stream,
+            tag="cuda_graph",
+            capture_error_mode="thread_local",
         )
         self._graph_context.__enter__()
         self._current_graph = graph
