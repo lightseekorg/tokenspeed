@@ -165,7 +165,10 @@ from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41DecoderView,
     V41RowPlan,
 )
-from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.fp8 import (
+    Fp8LinearMethod,
+    fp8_activation_scale_layouts,
+)
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import (
@@ -205,6 +208,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     EngramGroup,
     EngramHashState,
     EngramHostAlloc,
+    EngramPrefetch,
     EngramStorage,
     PeerEngramGroup,
     is_engram_embed_checkpoint_name,
@@ -468,6 +472,16 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
             else result.view(*x.shape[:-1], layer.weight.shape[0])
         )
 
+    def activation_scale_layouts(self) -> frozenset[str]:
+        # DeepGEMM's projection reads its packed int32 words as given.
+        layouts = super().activation_scale_layouts()
+        if (
+            self.projection_weight_scales is None
+            or self.projection_weight_scales.dtype != torch.int32
+        ):
+            return layouts
+        return layouts | {"packed"}
+
     def apply_into(self, layer, x, bias, block_scale, output_dtype, out):
         if self._uses_int16_projection(x, block_scale, bias, output_dtype):
             return self._apply_int16_projection(layer, x, block_scale, out)
@@ -579,27 +593,6 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
         # Other fused activation quantizers do not implement the reference
         # amax floor.
         return self.apply(layer, activation(x), bias)
-
-
-def _scale_layouts(layer: nn.Module) -> frozenset[str]:
-    """The group-32 activation scale layouts this layer's GEMMs read as given.
-
-    Canonical is always among them: every path takes it, and it is the only one
-    a caller can select rows of. A prepared layer adds the layout of whichever
-    GEMM holds its weight scales.
-    """
-    method = layer.quant_method
-    if not isinstance(method, _ReferenceFp8LinearMethod):
-        return frozenset({"canonical"})
-    layouts = {"canonical"}
-    if method.prepared_weight_scales is not None:
-        layouts.add("swizzled")
-    if (
-        method.projection_weight_scales is not None
-        and method.projection_weight_scales.dtype == torch.int32
-    ):
-        layouts.add("packed")
-    return frozenset(layouts)
 
 
 def _replicated(input_size, output_size, dtype, quant_config, prefix):
@@ -2135,9 +2128,9 @@ class DeepseekV41Attention(nn.Module):
                 layouts.add("packed")
             layouts = frozenset(layouts)
         else:
-            layouts = _scale_layouts(self.wq_b)
+            layouts = fp8_activation_scale_layouts(self.wq_b)
         if self.indexer is not None:
-            layouts &= _scale_layouts(self.indexer.wq_b)
+            layouts &= fp8_activation_scale_layouts(self.indexer.wq_b)
         # Packed words cover whole 128-element spans of K.
         if "packed" in layouts and self.q_norm.weight.numel() % 128 == 0:
             return "packed"
@@ -3398,6 +3391,9 @@ class DeepseekV41DecoderLayer(nn.Module):
     with coefficient overlap available only for the FFN.
     Ordinary reduction stays inside the producer's stream fork. Only admitted
     communication fusion crosses its coefficient join, without a late fallback.
+    The layer before an Engram layer gathers that layer's MXFP8 rows beside its
+    FFN and joins them before it returns, so no side-stream work crosses a
+    layer or a graph segment.
     """
 
     def __init__(
@@ -3418,6 +3414,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.norm_eps, self.hc_eps = config.rms_norm_eps, config.hc_eps
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_stream_fork = StreamFork(hc_stream)
+        # The next layer's Engram rows also gather on the HC stream, in a fork
+        # of their own whose scope spans the FFN.
+        self.engram_prefetch_fork = StreamFork(hc_stream)
         dense_quant = v41_mxfp8_config(quant_config)
         self.attn = DeepseekV41Attention(
             config,
@@ -3510,8 +3509,18 @@ class DeepseekV41DecoderLayer(nn.Module):
         pending_post: V41HCPost | None,
         allow_ffn_reduce_fusion: bool,
         capture_input: bool,
+        engram_prefetch: EngramPrefetch | None,
         decoder_view: V41DecoderView | None = None,
     ):
+        """Run one decoder layer and optional next-layer Engram row prefetch.
+
+        Returns:
+            Tuple ``(residual, pre_mix, pending_post, tap, engram_rows)`` with
+            the residual, FFN pre-mix, deferred post the next input completes,
+            input tap, and the next layer's Engram MXFP8 rows when
+            ``engram_prefetch`` requested them and this layer gathered them
+            beside its FFN (otherwise None).
+        """
         if ctx.forward_mode is None:
             raise ValueError("V4.1 attention requires an explicit forward mode")
         if hidden_states.shape[0] == 0:
@@ -3521,7 +3530,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.attn(positions, hidden_states[:, 0, :], ctx, reduce_output=True)
                 if rows.query_shard.total_rows == 0:
                     captured = hidden_states[:, 0, :] if capture_input else None
-                    return hidden_states, pre_mix, None, captured
+                    return hidden_states, pre_mix, None, captured, None
             self._forward_ffn(
                 hidden_states[:, 0, :],
                 image_mask,
@@ -3530,7 +3539,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 staging=None,
             )
             captured = hidden_states[:, 0, :] if capture_input else None
-            return hidden_states, pre_mix, None, captured
+            return hidden_states, pre_mix, None, captured, None
         rows = (
             _row_plan(self.layer_id, self.ced_decoder_start, ctx)
             if decoder_view is None
@@ -3562,21 +3571,26 @@ class DeepseekV41DecoderLayer(nn.Module):
                     defer_reduce=False,
                     staging=None,
                 )
-            return residual[:0], pre_mix[:0], None, captured
+            return residual[:0], pre_mix[:0], None, captured, None
         if self.monokernel is not None and self.monokernel.serves(
             ctx, hidden_states.shape[0], image_mask
         ):
-            return self._forward_monokernel(
-                hidden_states,
-                pre_mix,
-                positions,
-                ctx,
-                rows,
-                pending_post,
-                capture_input,
-                # The next layer consumes its boundary fused (no Engram write
-                # or stage end before it): the launch ends with it.
-                allow_ffn_reduce_fusion,
+            # The launch runs the whole FFN half as one persistent kernel and
+            # nothing gathers beside it; the next Engram gathers its own rows.
+            return (
+                *self._forward_monokernel(
+                    hidden_states,
+                    pre_mix,
+                    positions,
+                    ctx,
+                    rows,
+                    pending_post,
+                    capture_input,
+                    # The next layer consumes its boundary fused (no Engram
+                    # write or stage end before it): the launch ends with it.
+                    allow_ffn_reduce_fusion,
+                ),
+                None,
             )
         decode_hc = ctx.forward_mode.is_decode()
         can_overlap = (
@@ -3663,9 +3677,22 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.comm_manager.mapping.moe.tp_ep_group,
             )
         )
+        # The next layer's Engram rows read only its hash IDs and the table, so
+        # they gather on the HC stream while the FFN runs. Both forks join
+        # inside this layer's graph segment: the FFN holds no graph break.
+        prefetch = engram_prefetch is not None and can_overlap
         if ffn_overlap:
             residual.record_stream(self.hc_stream_fork.aux_stream)
-        with self.hc_stream_fork.scope(enable=ffn_overlap, overlap=True) as fork:
+        if prefetch:
+            engram_prefetch.hash_ids.record_stream(self.engram_prefetch_fork.aux_stream)
+        engram_rows = None
+        with (
+            self.engram_prefetch_fork.scope(enable=prefetch, overlap=True) as side,
+            self.hc_stream_fork.scope(enable=ffn_overlap, overlap=True) as fork,
+        ):
+            if prefetch:
+                with side.branch():
+                    engram_rows = engram_prefetch.gather()
             # Submit independent coefficients before the sublayer, also in eager.
             with fork.branch():
                 if ffn_mixes is None:
@@ -3689,6 +3716,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             if ffn_overlap:
                 for tensor in (ffn_pre, post, comb):
                     tensor.record_stream(consumer)
+            if prefetch:
+                for tensor in engram_rows:
+                    tensor.record_stream(consumer)
         return (
             residual,
             ffn_pre,
@@ -3699,6 +3729,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.comm_manager.mapping.moe.tp_ep_group if defer_moe else None,
             ),
             captured,
+            engram_rows,
         )
 
     def _forward_monokernel(
@@ -4281,7 +4312,7 @@ class DeepseekV41Model(nn.Module):
                     if index in (self.ced_decoder_start, self.ced_decoder_start + 1):
                         counts = self.decoder_collective_counts(ctx, 0)
                     with report_collective_sizing(ctx, 0, counts):
-                        hidden, pre_mix, _, _ = layer(
+                        hidden, pre_mix, _, _, _ = layer(
                             hidden,
                             pre_mix,
                             positions,
@@ -4290,6 +4321,7 @@ class DeepseekV41Model(nn.Module):
                             pending_post=None,
                             allow_ffn_reduce_fusion=False,
                             capture_input=False,
+                            engram_prefetch=None,
                         )
             return (
                 self.embed_tokens.weight.new_empty((0, self.config.hidden_size)),
@@ -4367,6 +4399,34 @@ class DeepseekV41Model(nn.Module):
             done.record(self.aux_stream)
         return done
 
+    def _engram_prefetch(
+        self,
+        next_layer_id: int,
+        state: V41RowState,
+        *,
+        stage_end: int,
+    ) -> EngramPrefetch | None:
+        """Build a prefetch request when the next layer serves MXFP8 rows.
+
+        Args:
+            next_layer_id: Index of the following layer in ``self.layers``.
+            state: Current stage row state supplying Engram hash IDs.
+            stage_end: Exclusive upper layer bound for the current stage.
+
+        Returns:
+            An ``EngramPrefetch`` for ``self.layers[next_layer_id]`` when it
+            falls inside ``stage_end`` and serves MXFP8 rows, or None.
+        """
+        if next_layer_id >= stage_end:
+            return None
+        next_engram = self.layers[next_layer_id].engram
+        if next_engram is None:
+            return None
+        next_hashes = state.hashes[:, next_engram.layer_hash_index]
+        if not next_engram.serves_mxfp8_rows(next_hashes):
+            return None
+        return EngramPrefetch(next_engram, next_hashes)
+
     def _run_layer(
         self,
         layer: DeepseekV41DecoderLayer,
@@ -4376,10 +4436,22 @@ class DeepseekV41Model(nn.Module):
         ctx: ForwardContext,
         captured: list[torch.Tensor],
         pending_post: V41HCPost | None,
+        engram_rows: tuple[torch.Tensor, torch.Tensor] | None,
         *,
         stage_end: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, V41HCPost | None]:
-        """Finish an incoming post before Engram; capture the input after it."""
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        V41HCPost | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        """Finish an incoming post before Engram; capture the input after it.
+
+        ``engram_rows`` are this layer's Engram MXFP8 rows when the previous
+        layer gathered them beside its FFN. Returns the next layer's rows when
+        this layer gathered them: only a stage's own next layer, whose hashes
+        describe the same rows.
+        """
         if layer.engram is not None:
             if pending_post is not None:
                 hidden = pending_post.finish(hidden)
@@ -4393,8 +4465,17 @@ class DeepseekV41Model(nn.Module):
                     if ctx.query_shard is not None
                     else None
                 ),
+                prefetched=engram_rows,
             )
-        hidden, pre_mix, pending_post, tap = layer(
+        next_engram = (
+            self.layers[layer.layer_id + 1].engram
+            if layer.layer_id + 1 < stage_end
+            else None
+        )
+        engram_prefetch = self._engram_prefetch(
+            layer.layer_id + 1, state, stage_end=stage_end
+        )
+        hidden, pre_mix, pending_post, tap, next_rows = layer(
             hidden,
             pre_mix,
             state.positions,
@@ -4404,12 +4485,13 @@ class DeepseekV41Model(nn.Module):
             # Stage handoffs and Engram require a complete HC stream. Admit
             # deferred reduction only when the next input can consume it fused.
             allow_ffn_reduce_fusion=layer.layer_id + 1 < stage_end
-            and self.layers[layer.layer_id + 1].engram is None,
+            and next_engram is None,
             capture_input=layer.layer_id in self.dspark_capture_layers,
+            engram_prefetch=engram_prefetch,
         )
         if tap is not None:
             captured.append(tap)
-        return hidden, pre_mix, pending_post
+        return hidden, pre_mix, pending_post, next_rows
 
     def _prepare_prefill_stage(self, ctx, rows, *, decoder):
         backend = ctx.attn_backend
@@ -4497,8 +4579,9 @@ class DeepseekV41Model(nn.Module):
         )
         self._prepare_prefill_stage(ctx, state.rows, decoder=False)
         pending_post = None
+        engram_rows = None
         for layer in self.layers[: self.ced_decoder_start]:
-            h, pre_mix, pending_post = self._run_layer(
+            h, pre_mix, pending_post, engram_rows = self._run_layer(
                 layer,
                 h,
                 pre_mix,
@@ -4506,6 +4589,7 @@ class DeepseekV41Model(nn.Module):
                 ctx,
                 state.captured,
                 pending_post,
+                engram_rows,
                 stage_end=self.ced_decoder_start,
             )
         if pending_post is not None:
@@ -4573,13 +4657,15 @@ class DeepseekV41Model(nn.Module):
         captured = list(state.captured)
         # Ordinary EP needs the narrowed rows; fused EP exchanges counts itself.
         with report_collective_sizing(ctx, view.metadata.positions.numel(), counts):
-            hidden, pre_mix, pending_post = self._run_layer(
+            # The source is its stage's last layer: it gathers no Engram rows.
+            hidden, pre_mix, pending_post, _ = self._run_layer(
                 self.layers[start],
                 state.hidden,
                 state.pre_mix,
                 state,
                 ctx,
                 captured,
+                None,
                 None,
                 stage_end=start + 1,
             )
@@ -4635,11 +4721,12 @@ class DeepseekV41Model(nn.Module):
             return hidden, captured
         ctx.attn_backend.begin_indexer_stage()
         pending_post = None
+        engram_rows = None
         if self._decoder_starts_at_source(ctx):
             # The encoder already wrote global KV and captured the source input tap.
             counts = self.decoder_collective_counts(ctx, state.rows)
             with report_collective_sizing(ctx, state.rows, counts):
-                h, pre_mix, post, _ = self.layers[start](
+                h, pre_mix, post, _, engram_rows = self.layers[start](
                     h,
                     pre_mix,
                     state.positions,
@@ -4648,6 +4735,9 @@ class DeepseekV41Model(nn.Module):
                     pending_post=None,
                     allow_ffn_reduce_fusion=False,
                     capture_input=False,
+                    engram_prefetch=self._engram_prefetch(
+                        start + 1, state, stage_end=len(self.layers)
+                    ),
                     decoder_view=ctx.attn_backend.decoder_view(),
                 )
                 if post is not None:
@@ -4657,7 +4747,7 @@ class DeepseekV41Model(nn.Module):
             counts = self.decoder_collective_counts(ctx, state.rows)
             with report_collective_sizing(ctx, state.rows, counts):
                 for layer in layers:
-                    h, pre_mix, pending_post = self._run_layer(
+                    h, pre_mix, pending_post, engram_rows = self._run_layer(
                         layer,
                         h,
                         pre_mix,
@@ -4665,6 +4755,7 @@ class DeepseekV41Model(nn.Module):
                         ctx,
                         captured,
                         pending_post,
+                        engram_rows,
                         stage_end=len(self.layers),
                     )
                 if pending_post is not None:
@@ -5680,6 +5771,21 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         ]
         if attentions:
             _warmup_query_projections(attentions, _max_forward_tokens())
+        # Engram's gathered rows reach wkv through DeepGEMM's projection when
+        # they carry its packed scales; compile its tile configurations too.
+        engram_projections = {
+            (module.wkv.weight.device, tuple(module.wkv.weight.shape)): module.wkv
+            for module in self.modules()
+            if isinstance(module, DeepseekV41Engram)
+            and module.embed.has_full_packed_table
+            and module.wkv_scale_layout() == "packed"
+        }
+        for wkv in engram_projections.values():
+            warmup_fp8_projection(
+                wkv.weight,
+                wkv.quant_method.projection_weight_scales,
+                _max_forward_tokens(),
+            )
         warmed_loads = set()
         for module in self.modules():
             if isinstance(module, DeepseekV4MoE):
