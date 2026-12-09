@@ -412,6 +412,7 @@ def test_dynamic_mxfp4_deferred_ep(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             do_finalize=False,
+            routing_staged=False,
         )
     else:
         route_output, _, expanded_idx = gluon_mxfp_precomputed_mxfp4_fused_moe(

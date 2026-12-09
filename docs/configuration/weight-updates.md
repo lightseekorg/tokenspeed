@@ -161,7 +161,9 @@ provide canonical checkpoint shapes), only the new shards' header validity is
 checked, without a held-source shape comparison. A failure after
 the load has started says that the worker's weights may now mix the two
 checkpoints: reload a complete checkpoint or restart the engine before relying
-on its output. The weight version does not advance on any failure.
+on its output. When MoE weights are shared across ranks, a non-unit KV-cache
+scale on any rank rejects the disk update before ranks refresh shared weights
+or run post-load hooks. The weight version does not advance on any failure.
 
 ### Unsupported CUDA-IPC updates
 

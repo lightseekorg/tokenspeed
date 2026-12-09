@@ -37,7 +37,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal
 
 import pytest
 import torch
@@ -343,6 +343,10 @@ class _AutotuneExecutor:
         assert tuning_module.is_warming_up()
         self._events.append(("draft_experts", num_tokens))
 
+    def _warmup_runtime_and_scheduler_kernels(self):
+        assert tuning_module.is_warming_up()
+        self._events.append(("runtime_kernels",))
+
 
 class _DrafterDouble:
     """Records the startup's extend warmup (``BaseDrafter.warmup_extend``); a
@@ -506,6 +510,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
             ),
             *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
             *(["draft"] if speculative and not prefill_only else []),
+            ("runtime_kernels",),
             ("group", None),
             *(["save"] if not disabled else []),
         ]
@@ -582,6 +587,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         ("draft_experts", 16),
         *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
+        ("runtime_kernels",),
     ]
     assert not tuning_module.is_warming_up()
 
@@ -656,6 +662,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
     assert events == [
         ("load", None, group, 0),
         ("group", group),
+        ("runtime_kernels",),
         ("group", None),
         ("save", None, group, 0),
     ]
@@ -768,6 +775,7 @@ def test_decode_only_attention_tunes_on_a_decode_step(
         "scrub",
         *([("draft_experts", 24)] if speculative else []),
         "decode",
+        *([] if failure else [("runtime_kernels",)]),
         ("group", None),
         *(["save"] if not disabled and not failure else []),
     ]
@@ -1387,6 +1395,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         shared_weight=None,
         shared_out=None,
         out=out if do_finalize else None,
+        routing_staged=False,
     )
     actual = ("kernel_routing" if ids is None else "precomputed_topk", do_finalize)
     modes = (
@@ -1465,6 +1474,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
             shared_weight=None,
             shared_out=None,
             out=out,
+            routing_staged=False,
         )
     assert len(calls) == 1
     assert torch.all(out == -1)
@@ -1497,6 +1507,7 @@ def test_moe_apply_rejects_output_requests_the_plan_cannot_honor(monkeypatch, ca
             shared_out=None,
             out=out if case == "out_without_finalize" else None,
             defer_topk_reduce=case == "defer_without_support",
+            routing_staged=False,
         )
     assert calls == []
     assert torch.all(out == -1)

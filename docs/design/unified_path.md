@@ -523,6 +523,15 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
+and scales, and its fused router the routes, straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
+unpadded and see (1, 1); captured decode graphs and prefill graph segments
+stage through the kernel. Under expert placement the kernel still stages the
+routes, mapping and counting them. The fused router allocates its per-stream
+barrier at its first uncaptured launch on a stream, inside the persistent
+workspace region, so a capture must follow a warmup on its stream.
+
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
 
@@ -919,7 +928,12 @@ FP8 `o_proj` rows, `output_fp8`). Sequential
 breaks may reuse handoffs after their previous results are consumed, and captures
 that never replay concurrently may share those storage slots across token buckets.
 Tensor inputs keep their weak storage aliases and context arguments are rebound
-to the live forward context, independently of the output structure.
+to the live forward context, independently of the output structure. A
+non-contiguous leaf keeps its strides: its handoff is an `as_strided` view over
+a zero-initialized flat buffer sized for the leaf's span. MN-major leaves whose
+column stride is the row count rounded up (such as 4-row-aligned scales) share
+one slot across token buckets, so widest-first captures reuse the widest
+bucket's buffer.
 
 ### One output layout per forward
 
@@ -1027,6 +1041,12 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+An Engram layer's MXFP8 table rows depend only on the Engram layer's hash IDs.
+In every phase including prefill graph capture, the preceding decoder layer in
+the same stage gathers the Engram layer's rows on the HC stream beside the
+preceding layer's own FFN and joins the fork before returning complete rows.
+The fork opens after the attention break, so this overlap relies on the FFN
+holding no graph break; a decode monokernel launch skips Engram prefetch.
 On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
@@ -3157,9 +3177,8 @@ replays defer acceptance again after an eager prefill.
 
 In the banked chain path, convolution waits for the snapshot and old
 state before signaling its successor. The deferred replay descriptor
-carries that ordering. The packed WY graph kernel can prepare those
-inputs while convolution runs and waits for current Q/K/V before reading
-them.
+carries that ordering. WY uses a completion dependency on the banked
+convolution; other pending callers retain PDL.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do

@@ -125,7 +125,13 @@ def _cross_rank(rank, init_method):
             x = torch.zeros((3, _SIZE), device="npu", dtype=torch.bfloat16)
             x[:, 0] = 2
             result = moe_apply(
-                plan, x, layer, None, topk_ids=ids, topk_weights=route_weights
+                plan,
+                x,
+                layer,
+                None,
+                topk_ids=ids,
+                topk_weights=route_weights,
+                routing_staged=False,
             )
             # SiLU(2)*2 quantizes to 3.5 in E4M3. The down expert and
             # the routing weight multiply it by (expert + 1) * 0.5.
