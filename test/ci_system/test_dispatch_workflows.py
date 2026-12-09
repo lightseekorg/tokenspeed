@@ -25,6 +25,7 @@ PR_TEST_WORKFLOWS = (
     "amd-mi350-tests.yml",
     "amd-mi450-tests.yml",
     "nvidia-b200-tests.yml",
+    "nvidia-arm-tests.yml",
 )
 MI450_STACK_KEYS = (
     "ROCM_NIGHTLY_INDEX",
@@ -57,6 +58,7 @@ def load_yaml(path: Path) -> dict:
         "nvidia-gb200-tests.yml",
         "nvidia-gb300-tests.yml",
         "ascend-npu-tests.yml",
+        "nvidia-arm-tests.yml",
     ),
 )
 def test_test_workflows_cancel_only_pull_request_runs(name: str):
@@ -1276,6 +1278,17 @@ def test_gb300_slurm_per_commit_matrix_excludes_nightly_tp8_tasks(monkeypatch):
     ]
 
 
+def test_nvidia_arm_workflow_excludes_multi_node_tasks():
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-arm-tests.yml")
+    scan_script = next(
+        step["run"]
+        for step in workflow["jobs"]["scan"]["steps"]
+        if step.get("name") == "Build task matrix"
+    )
+
+    assert "--multi-node exclude" in scan_script
+
+
 def test_qwen35_agentic_allows_declared_80k_context():
     task = load_yaml(
         REPO_ROOT / "test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-agentic.yaml"
@@ -1283,6 +1296,12 @@ def test_qwen35_agentic_allows_declared_80k_context():
 
     assert "--max-model-len 80000" in task["server"]["command"]
     assert task["env"]["TOKENSPEED_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN"] == "1"
+
+
+def test_nvidia_arm_model_tests_allow_runner_wait_time():
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-arm-tests.yml")
+
+    assert workflow["jobs"]["model-test"]["with"]["timeout_minutes"] >= 120
 
 
 def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
