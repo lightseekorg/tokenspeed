@@ -45,6 +45,17 @@ def gh_lines(*args: str) -> list[str]:
 
 
 def changed_paths(event_name: str, event: dict[str, Any], repository: str) -> list[str]:
+    """List the paths an event changes, through ``gh api``.
+
+    Args:
+        event_name: The GitHub event name.
+        event: The GitHub event payload.
+        repository: The repository as ``owner/name``.
+
+    Returns:
+        For ``pull_request`` and ``push`` events, every changed path and the
+        previous path of each renamed file. An empty list for other events.
+    """
     files = ".filename, (.previous_filename // empty)"
     if event_name == "pull_request":
         number = event["pull_request"]["number"]
@@ -217,6 +228,13 @@ def plan(
 
 
 def main() -> None:
+    """Plan the tasks for the GitHub event of the current workflow run.
+
+    Reads the event from ``GITHUB_EVENT_NAME``, ``GITHUB_EVENT_PATH`` and
+    ``GITHUB_REPOSITORY``, and the checkout from ``GITHUB_WORKSPACE``. ``gh``
+    needs ``GH_TOKEN``. Appends the planned outputs to the ``GITHUB_OUTPUT``
+    file.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--runner-group", choices=ci_path_filter.RUNNER_GROUPS, required=True
