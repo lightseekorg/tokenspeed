@@ -249,10 +249,10 @@ def _load_kv_cache_scales(model: nn.Module, scales: dict[str, torch.Tensor]) -> 
 
 @dataclasses.dataclass(frozen=True)
 class LoadedCheckpointSource:
-    """One resolved checkpoint and the object names selected for a remote stream."""
+    """One resolved checkpoint and its explicitly selected shards, if any."""
 
     path: str
-    remote_weight_names: tuple[str, ...] | None = None
+    weight_names: tuple[str, ...] | None = None
 
 
 class BaseModelLoader(ABC):
@@ -992,7 +992,6 @@ class ShardedStateLoader(BaseModelLoader):
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
-        self.checkpoint_sources = [LoadedCheckpointSource(local_model_path)]
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -1011,12 +1010,20 @@ class ShardedStateLoader(BaseModelLoader):
                 local_model_path,
                 self.pattern.format(rank=rank, part="*"),
             )
-            filepaths = glob.glob(pattern)
+            filepaths = sorted(glob.glob(pattern))
             if not filepaths:
                 raise ValueError(
                     f"Could not find checkpoint files '{pattern}', only "
                     f"pre-sharded checkpoints are currently supported!"
                 )
+            self.checkpoint_sources = [
+                LoadedCheckpointSource(
+                    local_model_path,
+                    tuple(
+                        os.path.relpath(path, local_model_path) for path in filepaths
+                    ),
+                )
+            ]
             state_dict = self._filter_subtensors(model.state_dict())
             for path in filepaths:
                 with safe_open(path, framework="pt") as f:
@@ -1106,6 +1113,7 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
             )
         self.concurrency: int | None = concurrency
         self.memory_limit: int | None = memory_limit
+        self.rank_local_reload = False
         self.distributed: bool = distributed
         self.distributed_scope: str | None = distributed_scope
 
@@ -1199,22 +1207,28 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
 
         from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
 
-        if self.distributed and checkpoint_load_group is not None:
-            raise ValueError(
-                "runai_streamer distributed=True is incompatible with "
-                f"checkpoint_load_group={checkpoint_load_group!r}: Run:ai "
-                "distributed streaming broadcasts across the full default "
-                "process group rather than a rank subset."
+        if self.rank_local_reload:
+            # Run:ai 0.16.1 discovers peers before checking is_distributed=False.
+            weights_iterator = safetensors_filtered_weights_iterator(
+                hf_weights_files, prefixed_filter, local_rank=0, local_world_size=1
             )
-        weights_iterator = runai_streamer_weights_iterator(
-            hf_weights_files,
-            distributed=self.distributed,
-            distributed_scope=self.distributed_scope,
-            weight_name_filter=prefixed_filter,
-            index_weight_map=index_weight_map,
-            concurrency=self.concurrency,
-            memory_limit=self.memory_limit,
-        )
+        else:
+            if self.distributed and checkpoint_load_group is not None:
+                raise ValueError(
+                    "runai_streamer distributed=True is incompatible with "
+                    f"checkpoint_load_group={checkpoint_load_group!r}: Run:ai "
+                    "distributed streaming broadcasts across the full default "
+                    "process group rather than a rank subset."
+                )
+            weights_iterator = runai_streamer_weights_iterator(
+                hf_weights_files,
+                distributed=self.distributed,
+                distributed_scope=self.distributed_scope,
+                weight_name_filter=prefixed_filter,
+                index_weight_map=index_weight_map,
+                concurrency=self.concurrency,
+                memory_limit=self.memory_limit,
+            )
         if is_object_store_uri(source.model_or_path):
             root = source.model_or_path.rstrip("/")
             names = tuple(uri.removeprefix(root + "/") for uri in hf_weights_files)

@@ -618,6 +618,22 @@ class ModelRunner:
                     raise
                 logger.exception("Device cache cleanup after a failed weight update")
 
+    def check_disk_reloadable(self, model_path: str) -> None:
+        from tokenspeed.runtime.model_loader.loader import post_load_transformed_modules
+
+        transformed = post_load_transformed_modules(self.model)
+        if transformed:
+            more = len(transformed) - 3
+            message = (
+                "update_weights_from_disk cannot reload this model in place: the "
+                "startup loader transformed its weights after loading ("
+                + ", ".join(transformed[:3])
+                + (f", and {more} more" if more > 0 else "")
+                + "), and a checkpoint holds them untransformed. Nothing was "
+                f"written; restart the engine with {model_path!r} instead"
+            )
+            raise ValueError(message)
+
     def update_weights_from_disk(self, obj) -> tuple[bool, str]:
         """Reload this worker's parameters in place from a checkpoint directory.
 
@@ -639,8 +655,8 @@ class ModelRunner:
         from tokenspeed.runtime.configs.load_config import LoadConfig
         from tokenspeed.runtime.model_loader.loader import (
             DefaultModelLoader,
+            RunaiModelStreamerLoader,
             get_model_loader,
-            post_load_transformed_modules,
         )
 
         model_path = str(obj.model_path)
@@ -663,6 +679,8 @@ class ModelRunner:
             peer_checkpoint_id = None
             loader = None
 
+            cpu_group = self._weight_update_cpu_group([self.model])
+
             def _prepare_disk_load() -> None:
                 """Validate and open this rank's stream before any peer starts loading."""
                 nonlocal ignored_disk_names, shapes, weights, model_path, loader
@@ -671,18 +689,7 @@ class ModelRunner:
                         self.model.weight_discard_ignored_disk_checkpoint_names()
                     )
                     self.model.allow_redundant_checkpoint_names(ignored_disk_names)
-                transformed = post_load_transformed_modules(self.model)
-                if transformed:
-                    more = len(transformed) - 3
-                    message = (
-                        "update_weights_from_disk cannot reload this model in place: the "
-                        "startup loader transformed its weights after loading ("
-                        + ", ".join(transformed[:3])
-                        + (f", and {more} more" if more > 0 else "")
-                        + "), and a checkpoint holds them untransformed. Nothing was "
-                        f"written; restart the engine with {model_path!r} instead"
-                    )
-                    raise ValueError(message)
+                self.check_disk_reloadable(model_path)
                 loader = get_model_loader(
                     LoadConfig(
                         load_format=load_format,
@@ -707,6 +714,12 @@ class ModelRunner:
                         "files; an in-place reload needs a file-backed format"
                     )
                     raise ValueError(message)
+                if (
+                    isinstance(loader, RunaiModelStreamerLoader)
+                    and cpu_group is None
+                    and self.mapping.world_size > 1
+                ):
+                    loader.rank_local_reload = True
                 folder, shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
@@ -729,7 +742,7 @@ class ModelRunner:
             with weight_update_session(
                 [self.model],
                 require_complete=require_complete,
-                cpu_group=self._weight_update_cpu_group([self.model]),
+                cpu_group=cpu_group,
                 preflight=_prepare_disk_load,
             ):
                 # Same session and KV-cache scale screen as a distributed load.

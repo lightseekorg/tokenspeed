@@ -80,7 +80,7 @@ def loaded_peer_checkpoint_id(
             model_loader_extra_config=server_args.model_loader_extra_config,
             ext_yaml=str(server_args.ext_yaml or ""),
             fresh_fingerprint=True,
-            remote_weight_names=source.remote_weight_names,
+            weight_names=source.weight_names,
         )
         for source in sources
     ]

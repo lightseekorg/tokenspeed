@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any
 
 import filelock
@@ -798,7 +798,7 @@ def safetensors_weights_iterator(
 
 def safetensors_filtered_weights_iterator(
     hf_weights_files: list[str],
-    accept: Callable[[str], bool],
+    accept: Callable[[str], bool] | None,
     prefetch: bool = False,
     prefetch_num_threads: int = 8,
     *,
@@ -810,6 +810,11 @@ def safetensors_filtered_weights_iterator(
     Used when a model must skip huge tables (Engram embed) that share a shard
     with ordinary weights. Rejected keys are not materialized.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -833,9 +838,13 @@ def safetensors_filtered_weights_iterator(
         ):
             if prefetcher is not None:
                 prefetcher.wait_file(file_idx)
-            with safe_open(st_file, framework="pt", device="cpu") as handle:
+            with (
+                nullcontext(RemoteSafetensorsFile(st_file))
+                if is_object_store_uri(st_file)
+                else safe_open(st_file, framework="pt", device="cpu")
+            ) as handle:
                 for key in handle.keys():
-                    if not accept(key):
+                    if accept is not None and not accept(key):
                         continue
                     yield key, handle.get_tensor(key)
             if prefetcher is not None:

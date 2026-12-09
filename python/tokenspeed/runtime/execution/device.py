@@ -1442,6 +1442,8 @@ class DeviceHandle:
             return False, "Discard policy requires a complete Model Updater SDK update"
         try:
             state.check_update()
+            if type(req) is UpdateWeightFromDiskReqInput:
+                self._executor.model_runner.check_disk_reloadable(req.model_path)
             if (
                 state.policy == "cpu_backup"
                 and self._rebuild_peer_geometry is not None

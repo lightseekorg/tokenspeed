@@ -640,14 +640,16 @@ until the load returns. Each load fingerprints the local checkpoint contents,
 including paths under the Hugging Face snapshot cache. If the loader can read
 the shards but cannot fingerprint the local checkpoint, the worker serves with
 a private peer identity for that load. Run:ai object-store loads use the versions
-of the selected shards, including indexed subdirectories.
+of the selected shards, including indexed subdirectories. With `sharded_state`,
+each replica fingerprints the parts loaded for its rank. An independent replica
+reads Run:ai shards locally during a disk reload.
 Later loads may reuse the directory. Weights can change
 on reload, but each worker keeps the model configuration it started with. Peers
 must agree on that configuration, including settings such as RoPE, to reuse KV.
-A CPU-backed peer whose model cannot validate a complete replacement refuses
-the update before flushing its cache. A WeightStore request also requires a
-configured Model Updater. After either refusal the peer can resume with its
-resident weights.
+A CPU-backed peer refuses a disk reload before flushing its cache if startup
+repacked its weights. It also refuses updates it cannot validate as complete.
+A WeightStore request requires a configured Model Updater. After a refusal the
+peer can resume with its resident weights.
 The worker retains the identity of its loaded checkpoint across remaps, including
 when a WeightStore updater is configured. A dummy bootstrap uses a private
 identity. Only a complete, replica-wide WeightStore commit moves a worker into

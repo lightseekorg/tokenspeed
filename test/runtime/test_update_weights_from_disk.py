@@ -370,6 +370,21 @@ def _check_partial_disk_update_group(rank, root):
             disk_weight = qwen3_checkpoint()[weight_name]
             torch.testing.assert_close(model.model.embed_tokens.weight, disk_weight)
 
+            runner.server_args.load_format = "runai_streamer"
+            runner.server_args.model_loader_extra_config = {
+                "distributed": True,
+                "distributed_scope": "global",
+            }
+            # The SDK itself discovers peers even in its non-distributed mode.
+            with mock.patch.object(
+                loader_module, "runai_streamer_weights_iterator"
+            ) as stream:
+                model.model.embed_tokens.weight.data.zero_()
+                ok, message = runner.update_weights_from_disk(req)
+                stream.assert_not_called()
+            assert ok, message
+            torch.testing.assert_close(model.model.embed_tokens.weight, disk_weight)
+
             def sdk_update(models, version, *, snapshot):
                 models[0].load_weights([(weight_name, disk_weight + version)])
 
@@ -434,6 +449,24 @@ def test_cpu_backed_peer_refuses_unsupported_load_before_invalidating_weights(
         assert not ok and "does not support complete weight updates" in message
         state.require_usable()
     handle.before_kv_resume()
+    assert state.local_update_success is None
+
+
+def test_cpu_backed_peer_can_resume_after_repacked_disk_reload_refusal(
+    tmp_path, monkeypatch
+):
+    model = _quantized(make_qwen3_model(tied=True))
+    handle, runner, state = _saver_handle(
+        model, tmp_path, "cpu_backup", monkeypatch, device="cpu"
+    )
+    runner.server_args.peer_prefix_port = 7100
+    handle._rebuild_peer_geometry = lambda version: None
+    req = UpdateWeightFromDiskReqInput(model_path=str(tmp_path))
+    ok, reason = handle.check_weight_update(req)
+    assert not ok and "proj (Fp8LinearMethod)" in reason
+    assert handle.update_weights(req) == (False, reason)
+    handle.before_kv_resume()
+    state.require_usable()
     assert state.local_update_success is None
 
 

@@ -221,7 +221,7 @@ def checkpoint_id(
     model_loader_extra_config: dict,
     ext_yaml: str,
     fresh_fingerprint: bool,
-    remote_weight_names: tuple[str, ...] | None = None,
+    weight_names: tuple[str, ...] | None = None,
 ) -> str:
     """Return an immutable identity for the loaded checkpoint bytes.
 
@@ -295,7 +295,7 @@ def checkpoint_id(
         normalized_uri = model_path.rstrip("/")
         return _checkpoint_id_with_load_format(
             "objstore-"
-            + object_fingerprint(normalized_uri, fmt, extra_json, remote_weight_names),
+            + object_fingerprint(normalized_uri, fmt, extra_json, weight_names),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -311,7 +311,7 @@ def checkpoint_id(
                 ext_digest=ext_digest,
             )
         return _checkpoint_id_with_load_format(
-            "local-" + local_fingerprint(model_path, fmt, extra_json),
+            "local-" + local_fingerprint(model_path, fmt, extra_json, weight_names),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -955,6 +955,7 @@ def _hash_local_checkpoint(
     model_dir: str,
     load_format: str,
     extra_config_json: str,
+    weight_names: tuple[str, ...] | None = None,
     *,
     onerror: Callable[[OSError], None] | None = None,
 ) -> str:
@@ -986,9 +987,17 @@ def _hash_local_checkpoint(
     extra_config = json.loads(extra_config_json)
     if not isinstance(extra_config, dict):
         raise TypeError("model_loader_extra_config must be a dict")
-    selected_weights, extra_weight_files = _selected_weight_targets(
-        model_dir, names=names, load_format=load_format, extra_config=extra_config
-    )
+    if weight_names is None:
+        selected_weights, extra_weight_files = _selected_weight_targets(
+            model_dir, names=names, load_format=load_format, extra_config=extra_config
+        )
+    else:
+        # Rank-specific filenames can hold identical state on independent replicas.
+        # Frame each part by its content digest in the order used by the loader.
+        hasher.update(b"rank-shards-v1")
+        for name in weight_names:
+            hasher.update(_file_digest(os.path.join(model_dir, name)).encode())
+        selected_weights, extra_weight_files = (), ()
     for rel, path in _local_checkpoint_code_files(model_dir, onerror):
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
@@ -1013,7 +1022,10 @@ _local_checkpoint_fingerprint = functools.cache(_hash_local_checkpoint)
 
 
 def _fresh_local_checkpoint_fingerprint(
-    model_dir: str, load_format: str, extra_config_json: str
+    model_dir: str,
+    load_format: str,
+    extra_config_json: str,
+    weight_names: tuple[str, ...] | None = None,
 ) -> str:
     # A loader may read explicit shard names in a search-only directory.
     # Keep those weights usable without publishing a partial digest to peers.
@@ -1022,7 +1034,11 @@ def _fresh_local_checkpoint_fingerprint(
 
     try:
         return _hash_local_checkpoint(
-            model_dir, load_format, extra_config_json, onerror=require_listing
+            model_dir,
+            load_format,
+            extra_config_json,
+            weight_names,
+            onerror=require_listing,
         )
     except OSError as exc:
         logging.getLogger(__name__).warning(

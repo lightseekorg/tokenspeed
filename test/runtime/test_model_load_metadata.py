@@ -271,6 +271,48 @@ def test_empty_snapshot_does_not_reprobe_the_source(
         assert loaded.checkpoint_shapes == {}
 
 
+def test_sharded_state_peer_identifies_only_the_loaded_rank(tmp_path, monkeypatch):
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    paths = [shards / f"{rank}-0.safetensors" for rank in range(2)]
+    model = _CheckpointLinear()
+    save_file(model.state_dict(), str(paths[0]))
+    shutil.copyfile(paths[0], paths[1])
+
+    def load(root, rank):
+        runner = _startup_runner(root, "sharded_state", _CheckpointLinear, monkeypatch)
+        runner.mapping = runner.model_config.mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=1,
+            moe_weight_sharing_size=2,
+        )
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.peer_prefix_port = 7100
+        runner.server_args.model_loader_extra_config = {
+            "pattern": "shards/{rank}-{part}.safetensors"
+        }
+        runner.load_model()
+        return runner
+
+    first = load(tmp_path, 0)
+    assert first.peer_checkpoint_id is not None
+    copied = tmp_path / "copy"
+    shutil.copytree(shards, copied / "shards")
+    assert load(copied, 1).peer_checkpoint_id == first.peer_checkpoint_id
+    model.weight.data.add_(1)
+    save_file(model.state_dict(), str(paths[1]))
+    second = load(tmp_path, 1)
+    torch.testing.assert_close(second.model.weight, first.model.weight + 1)
+    reloaded = load(tmp_path, 0)
+    assert second.peer_checkpoint_id != reloaded.peer_checkpoint_id
+    assert reloaded.peer_checkpoint_id == first.peer_checkpoint_id
+
+
 @pytest.mark.parametrize(
     "startup_format",
     ["sharded_state", loader_module.ShardedStateLoader],
