@@ -680,6 +680,8 @@ class MoELayer(torch.nn.Module):
             solution=self.plan["solution"],
         )
         self._weights_processed = False
+        self.cutedsl_fc1_alpha: torch.nn.Parameter | None = None
+        self.cutedsl_fc1_norm: torch.nn.Parameter | None = None
         self._moe_backend_state: object | None = None
         self._input_buffer_factory: (
             Callable[

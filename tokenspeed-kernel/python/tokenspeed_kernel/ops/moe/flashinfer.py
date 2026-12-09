@@ -4119,6 +4119,7 @@ if platform.is_nvidia:
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -4177,6 +4178,7 @@ if platform.is_nvidia:
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
         },
         # One below in-kernel routing: this wins only for plans with routing_mode="precomputed_topk".
         priority=Priority.PERFORMANT + 3,
