@@ -1040,7 +1040,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     pg.drafter = None
     executor.token_to_kv_pool = pg.token_to_kv_pool
     executor.draft_token_to_kv_pool = None
-    executor.sampling_backend = SimpleNamespace(_sampling_offsets_pool=None)
+    executor.sampling_backend = SimpleNamespace(
+        warmup_sampling_offsets=lambda valid_cache_lengths: None
+    )
     executor.prefill_graph = pg
     monkeypatch.setattr(model_executor, "autotune", tuner)
     monkeypatch.setattr(

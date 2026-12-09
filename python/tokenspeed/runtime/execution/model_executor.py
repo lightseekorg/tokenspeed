@@ -36,7 +36,6 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
     load_hipblaslt_tuned_solutions,
 )
 from tokenspeed_kernel.ops.metadata import (
-    Reg,
     advance_accepted_frontier,
     expand_block_table_rows,
 )
@@ -73,7 +72,6 @@ from tokenspeed.runtime.execution.accept_simulation import (
     simulated_output_tokens,
 )
 from tokenspeed.runtime.execution.breakable_cuda_graph import active_forward
-from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.context import ForwardContext, InputLogprobRows
 from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
@@ -89,7 +87,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
-    compute_position_triton,
 )
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -1590,31 +1587,7 @@ class ModelExecutor:
 
         ib = self.input_buffers
         device = torch.device(self.device)
-        positions_scratch = torch.zeros((1,), dtype=torch.int64, device=device)
-        seq_lens_scratch = torch.zeros((1,), dtype=torch.int32, device=device)
-        fused_decode_input_prep(
-            positions_scratch,
-            seq_lens_scratch,
-            torch.zeros((1,), dtype=torch.int64, device=device),
-            self.runtime_states.valid_cache_lengths,
-            1,
-        )
-        extend_seq_lens = torch.ones((1,), dtype=torch.int32, device=device)
-        compute_position_triton(
-            torch.zeros((0,), dtype=torch.int32, device=device),
-            extend_seq_lens,
-            1,
-            out=positions_scratch,
-        )
-        compute_position_triton(
-            torch.zeros((1,), dtype=torch.int32, device=device),
-            extend_seq_lens,
-            1,
-            out=positions_scratch,
-        )
-        if ib._pad_tape is not None:
-            # Scrubbing from row 0 also clears the dummy extends' inputs.
-            ib._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
+        ib.warmup_kernels(self.runtime_states.valid_cache_lengths)
         expand_block_table_rows(
             torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
             torch.zeros((1,), dtype=torch.int32, device=device),
@@ -1645,18 +1618,9 @@ class ModelExecutor:
                 padding_index=padding_index,
             )
 
-        if self.sampling_backend._sampling_offsets_pool is not None:
-            sample_padding = torch.zeros((1,), dtype=torch.int64, device=device)
-            for extend_lengths in (None, ones_i32):
-                self.sampling_backend._prepare_sampling_offsets(
-                    SamplingBatchInfo(
-                        req_pool_indices=sample_padding,
-                        valid_cache_lengths=self.runtime_states.valid_cache_lengths,
-                        extend_lengths=extend_lengths,
-                        vocab_size=self.runtime_states.vocab_size,
-                        device=device,
-                    )
-                )
+        self.sampling_backend.warmup_sampling_offsets(
+            self.runtime_states.valid_cache_lengths
+        )
 
         tail = self.runtime_states.ngram_accepted_tokens
         if tail is not None:
