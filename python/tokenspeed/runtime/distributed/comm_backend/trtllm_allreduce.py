@@ -459,6 +459,8 @@ class TrtllmAllReduceBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
         raise NotImplementedError("Use AutoBackend for token-aware ops")
 

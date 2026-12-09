@@ -898,11 +898,15 @@ and aborts are the last stage's.
 
 KV event publishing has drain semantics: cache mutations accumulate inside
 the C++ scheduler across any number of calls (advance,
-`next_execution_plan`), so a single unconditional `drain_kv_events` after the
-round's last scheduler mutation publishes everything the round produced, in
-order, as one batch. The batch is the round's net change: a block evicted and
-cached again within the round produces no event. Do not add per-mutation
-publish calls. They only fragment batches.
+`next_execution_plan`), so on ranks with KV-event tracking enabled, a single
+`drain_kv_events` after the round's last scheduler mutation publishes
+everything the round produced, in order, as one batch. The batch is the round's
+net change: a block evicted and cached again within the round produces no
+event. Do not add per-mutation publish calls. They only fragment batches. Only
+each replica's leader (attention-TP rank 0 on the first pipeline stage) with a
+publishing backend (`None` or `"zmq"`) enables scheduler KV-event recording and
+draining; non-leader TP/PP ranks and `"null"` mirror the scheduler without
+KV-event tracking.
 
 The control thread drains an independent, contiguous event snapshot. The
 publisher takes ownership of that batch; its thread encodes MessagePack, frees
@@ -1153,6 +1157,8 @@ Zeroed kernel state (split-K and arrival counters from
 each stream's eager buffer and each capture session's arena, which the graph
 replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
+Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
+DSA top-k workspaces) join it through `add_state_region_setter`.
 
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
@@ -2060,8 +2066,13 @@ L3 store (the flush would delete its shared namespace) and a shared L2 pool
 
 ## Frontend load reports
 
-After the round's scheduler mutations and releases, the replica's frontend owner
-publishes its current request and cache load. Token outputs carry that snapshot;
+Running and waiting counts are disjoint: running excludes the scheduler's
+waiting queue, so their sum is the output processor's live request count.
+After ingress and shared-L2 lookups, the replica's frontend owner publishes its
+current request and cache load before planning can wait for a forward. This lets
+routing replace full-prompt dispatch estimates with cache-adjusted pending work
+while the device runs. After the round's scheduler mutations and releases,
+token outputs carry the updated snapshot;
 a changed snapshot is also sent in an empty output batch. Client cancellation
 can reap the final request without producing a final token, so reporting only
 nonempty outputs would leave routing and drain checks with a stale running
@@ -2073,9 +2084,13 @@ far inside the three seconds the frontend considers a report fresh.
 Token counts are independent of allocator occupancy. `num_resident_tokens`
 sums prompt plus committed output tokens over the output processor's live
 requests. `num_waiting_uncached_tokens` sums waiting prompts less the cache
-hit observed by their last admission probe, plus unscheduled local prefill
-tokens. Before the first probe a waiting prompt counts in full; reporting
-does not trigger a probe, and admission always rechecks cache residency.
+hit observed by cache lookup or admission, plus unscheduled local prefill
+tokens. Without shared L2, a local-prefill request's submission probes its
+local cache prefix once and retains the lookup keys for admission. With shared
+L2, the existing Device probe and the pool's answer update the estimate before
+admission; only a usable checkpoint hit counts, never KV coverage without its
+state. Reporting does not trigger a probe or claim cache pages, and admission
+always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 

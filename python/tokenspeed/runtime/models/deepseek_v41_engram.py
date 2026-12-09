@@ -68,6 +68,7 @@ import ctypes
 import ctypes.util
 import json
 import math
+import mmap
 import os
 import shutil
 import sys
@@ -76,7 +77,6 @@ import time
 import weakref
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 from typing import TypeAlias
 
 import numpy as np
@@ -89,7 +89,11 @@ from tokenspeed_kernel.ops.communication.fabric import (
     fabric_allocation_supported,
     host_identity,
 )
-from tokenspeed_kernel.ops.embedding import host_gather
+from tokenspeed_kernel.ops.embedding import (
+    PublishedEngramShard,
+    host_gather,
+    publish_engram_shard,
+)
 from tokenspeed_kernel.ops.metadata.ngram import (
     NGramHashParams,
     engram_hash_reciprocals,
@@ -110,6 +114,7 @@ from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.engram_group_store import join_engram_group
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -509,10 +514,16 @@ def _allocate_host_bytes(
         return torch.empty(shape, dtype=dtype, device="meta"), None
     nbytes = _host_table_nbytes(shape, dtype)
     if shared_file:
-        mmap = np.memmap(path, dtype=np.uint8, mode="r+", shape=(nbytes,))
-        _advise_hugepages(mmap, nbytes)
-        return _tensor_from_host_bytes(mmap, shape, dtype), mmap
-    buffer = np.empty(nbytes, dtype=np.uint8)
+        mapped = np.memmap(path, dtype=np.uint8, mode="r+", shape=(nbytes,))
+        _advise_hugepages(mapped, nbytes)
+        return _tensor_from_host_bytes(mapped, shape, dtype), mapped
+    # CANN registers page-aligned host addresses. A private mmap also keeps
+    # the anonymous huge-page policy for rank-local tables.
+    if device.type == "npu":
+        allocation = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        buffer = np.frombuffer(allocation, dtype=np.uint8)
+    else:
+        buffer = np.empty(nbytes, dtype=np.uint8)
     _advise_hugepages(buffer, nbytes)
     return _tensor_from_host_bytes(buffer, shape, dtype), buffer
 
@@ -706,7 +717,10 @@ class EngramGroup:
 
     Args:
         size: Total GPU processes in all participating engines.
-        store_path: A fresh directory visible to every process in this deployment.
+        store: Startup store, fresh for each launch: ``tcp://HOST:PORT`` of a
+            server started with ``python -m
+            tokenspeed.runtime.models.engram_group_store --serve HOST:PORT``,
+            or a directory visible to every process.
         device: Local CUDA device that reads the mapped rows.
         host: Allocate each shard in its local host NUMA node when true, HBM otherwise.
         timeout: Maximum wait for peers at one startup stage.
@@ -715,7 +729,7 @@ class EngramGroup:
     def __init__(
         self,
         size: int,
-        store_path: str,
+        store: str,
         device: torch.device,
         *,
         host: bool,
@@ -734,26 +748,7 @@ class EngramGroup:
         self.timeout = timeout
         # Retain the exporting tables until every peer has finished mapping and loading.
         self._loading_tables: list[torch.Tensor] = []
-        directory = Path(store_path)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        store_file = directory / "store"
-        if any(entry != store_file for entry in directory.iterdir()):
-            raise ValueError("Use a fresh, empty directory for each Engram group")
-        self.store = torch.distributed.FileStore(str(store_file), -1)
-        spec = json.dumps([size, host]).encode()
-        registered = self.store.compare_set("spec", b"", spec)
-        if registered != spec:
-            message = "Engram settings differ between peers (size or placement)"
-            # Wake members still waiting for a slot. An extra caller arriving
-            # after the group filled must not abort that group's weight load.
-            if self.store.add("next_rank", 0) < json.loads(registered)[0]:
-                self.store.compare_set("failure", b"", message.encode())
-            raise ValueError(message)
-        self.rank = self.store.add("next_rank", 1) - 1
-        if self.rank >= size:
-            raise RuntimeError(
-                "Engram group is full or stale. Use a fresh store path for each launch"
-            )
+        self.store, self.rank = join_engram_group(store, size, host, timeout)
         try:
             if not fabric_allocation_supported(self.device.index):
                 raise RuntimeError(
@@ -840,7 +835,14 @@ class EngramGroup:
 
 def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     values = codes.view(torch.uint8).view(torch.float8_e4m3fn).float()
-    scale = scales.view(torch.uint8).view(torch.float8_e8m0fnu).float()
+    if scales.device.type == "npu":
+        # torch-npu has no E8M0 -> FP32 cast. Preserve the subnormal at byte
+        # zero and the NaN at 255 when expanding each exponent to FP32.
+        exp = scales.view(torch.uint8).int()
+        bits = torch.where(exp == 0, 0x00400000, exp << 23)
+        scale = bits.view(torch.float32).masked_fill(exp == 255, float("nan"))
+    else:
+        scale = scales.view(torch.uint8).view(torch.float8_e8m0fnu).float()
     return (
         (values.unflatten(-1, (-1, 32)) * scale.unsqueeze(-1))
         .flatten(-2)
@@ -848,8 +850,46 @@ def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     )
 
 
+class PeerEngramGroup:
+    """Publish checkpoint row shards to one device process group after loading."""
+
+    def __init__(self, group, device, *, columns: int, capacity: int):
+        self.group = group
+        self.device = device
+        self.columns = columns
+        self.capacity = capacity
+        self.ready = False
+        self.tables: list[RowShardedEngramEmbedding] = []
+
+    def bind(self, table: RowShardedEngramEmbedding, rows: int) -> tuple[int, int, int]:
+        self.tables.append(table)
+        alignment = math.lcm(256, self.group.size())
+        shard_rows = (
+            ((rows + alignment - 1) // alignment) * alignment // self.group.size()
+        )
+        start = shard_rows * self.group.rank()
+        return min(start, rows), min(start + shard_rows, rows), shard_rows
+
+    def publish_loaded(self) -> None:
+        for table in self.tables:
+            table.peer_fetch = publish_engram_shard(
+                self.group,
+                self.device,
+                table.weight,
+                table.scale,
+                rows=table.num_embeddings,
+                columns=self.columns,
+                capacity=self.capacity,
+            )
+            # The immutable native buffer owns the bytes after publication.
+            table.weight.data = table.weight.new_empty(0)
+            table.scale.data = table.scale.new_empty(0)
+        self.tables.clear()
+        self.ready = True
+
+
 # None selects ordinary GPU storage sharded across attention TP.
-EngramStorage: TypeAlias = EngramGroup | EngramHostAlloc | None
+EngramStorage: TypeAlias = EngramGroup | PeerEngramGroup | EngramHostAlloc | None
 
 
 class RowShardedEngramEmbedding(nn.Module):
@@ -873,18 +913,23 @@ class RowShardedEngramEmbedding(nn.Module):
             raise ValueError(
                 "Engram embedding requires rows per TP rank and 32-wide scale blocks"
             )
+        self.peer_group = storage if isinstance(storage, PeerEngramGroup) else None
+        self.peer_fetch: PublishedEngramShard | None = None
         if isinstance(storage, EngramGroup):
             self.group: EngramGroup | None = storage
             host_alloc = None
         else:
             self.group = None
-            host_alloc = storage
+            host_alloc = storage if isinstance(storage, EngramHostAlloc) else None
         shared_host = host_alloc is not None and host_alloc.layout == "shared"
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
         self.tp_group = mapping.attn.tp_group
         self.needs_tp_reduce = (
-            len(self.tp_group) > 1 and self.group is None and not shared_host
+            len(self.tp_group) > 1
+            and self.group is None
+            and self.peer_group is None
+            and not shared_host
         )
         self.layer_id = layer_id
         self._mmap_keep: list[object] = []
@@ -899,6 +944,12 @@ class RowShardedEngramEmbedding(nn.Module):
                 )
             )
             self.part_num_embeddings = self.row_end - self.row_start
+        elif self.peer_group is not None:
+            self.row_start, self.row_end, self.part_num_embeddings = (
+                self.peer_group.bind(self, num_embeddings)
+            )
+            # Stage only local checkpoint rows until the group publishes them.
+            device = torch.device("cpu")
         elif not shared_host:
             self.part_num_embeddings = (
                 num_embeddings + mapping.attn.tp_size - 1
@@ -1001,7 +1052,7 @@ class RowShardedEngramEmbedding(nn.Module):
             self.weight.data[local_rows:].zero_()
             self.scale.data[local_rows:].fill_(127)
             if host_alloc is not None:
-                self._register_host_for_gpu()
+                self._register_host_for_gpu(torch.device(device))
 
     def _allocate_mmap_rows(
         self,
@@ -1037,24 +1088,23 @@ class RowShardedEngramEmbedding(nn.Module):
                 _unlink_host_file(packed_path)
         return packed
 
-    def _register_host_for_gpu(self) -> None:
-        """cudaHostRegister once. Gather kernels must not register."""
+    def _register_host_for_gpu(self, device: torch.device) -> None:
+        """Register the packed allocation once, before running device gathers."""
         if self._host_gpu_registered:
             return
         if self.cumem is not None:
             # cuMem memory is mapped for the GPU when it is created.
             self._host_gpu_registered = True
             return
-        if (
-            torch.device(self.weight.device).type != "cpu"
-            or not torch.cuda.is_available()
+        if torch.device(self.weight.device).type != "cpu" or (
+            device.type != "npu" and not torch.cuda.is_available()
         ):
             self._host_gpu_registered = True
             return
         platform = current_platform()
         # weight and scale are views of the packed rows: register those once.
         packed = self.packed
-        if not packed.is_pinned():
+        if device.type == "npu" or not packed.is_pinned():
             platform.register_host_tensor_for_gpu_access(packed)
             weakref.finalize(
                 self, platform.unregister_host_tensor_for_gpu_access, packed
@@ -1062,14 +1112,14 @@ class RowShardedEngramEmbedding(nn.Module):
         self._host_gpu_registered = True
 
     def _apply(self, fn, recurse=True):
-        if self.packed is not None:
+        if self.packed is not None or self.peer_group is not None:
             return self
         return super()._apply(fn, recurse)
 
     def _copy_rows(
         self, param: nn.Parameter, rows: torch.Tensor, local_start: int
     ) -> None:
-        if self.group is not None and self.group.ready:
+        if (self.group is not None and self.group.ready) or self.peer_fetch is not None:
             raise RuntimeError("Published Engram group shards are immutable")
         if param is self.scale:
             if rows.dtype not in (torch.uint8, torch.float8_e8m0fnu):
@@ -1262,6 +1312,10 @@ class RowShardedEngramEmbedding(nn.Module):
                 indices = token_all_gather_rows(
                     indices, self.tp_group, list(query_shard.row_counts)
                 )
+        if self.peer_group is not None:
+            if self.peer_fetch is None:
+                raise RuntimeError("Engram group weights are not ready")
+            return self.peer_fetch(indices)
         if self.has_full_packed_table:
             if self.group is not None and not self.group.ready:
                 raise RuntimeError("Engram group weights are not ready")
@@ -1511,12 +1565,25 @@ class DeepseekV41Engram(nn.Module):
                 return hidden_states
             codes, scales = self.embed.mxfp8_rows(hash_ids)
             kv, _ = self.wkv(codes, block_scale=scales, output_dtype=torch.bfloat16)
+        elif (
+            self.embed.peer_fetch is not None
+            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.quant_method.projection_weight_scales is not None
+            and self.wkv.quant_method.projection_weight_scales.dtype == torch.int16
+            and (query_shard is None or query_shard.size == 1)
+        ):
+            codes, scales = self.embed.peer_fetch.fp8_rows(hash_ids)
+            kv, _ = self.wkv(
+                codes.flatten(-2),
+                block_scale=scales.flatten(-2),
+                output_dtype=torch.bfloat16,
+            )
         else:
             embeddings = self.embed(hash_ids, query_shard=query_shard).flatten(-2)
             if hidden_states.numel() == 0:
                 return hidden_states
             kv, _ = self.wkv(embeddings, block_scale=None, output_dtype=None)
-        if hidden_states.is_cuda:
+        if hidden_states.device.type in ("cuda", "npu"):
             from tokenspeed_kernel.ops.residual import normalized_dot_gate
 
             return normalized_dot_gate(

@@ -25,6 +25,7 @@ import os
 
 def uses_default_nvfp4_recipe() -> bool:
     """Whether a fused BF16 packer can reproduce FlashInfer's default NVFP4 quantization."""
+    # FlashInfer changes the recipe only for the literal value "1".
     return not any(
         os.environ.get(name) == "1"
         for name in (

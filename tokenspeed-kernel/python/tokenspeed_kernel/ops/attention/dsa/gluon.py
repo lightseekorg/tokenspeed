@@ -32,6 +32,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 if current_platform().is_amd:
     _DSA_FULL_TOPK_WIDTHS = frozenset({512, 1024, 2048, 2049, 2050, 2051})
@@ -85,6 +86,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_standard_gfx950 as _dsa_prefill_topk_standard_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+        set_topk_workspace_region,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.union_prefill import (
         launch_gluon_dsa_prefill_union_gfx950 as _dsa_prefill_union_impl,
     )
@@ -106,6 +110,10 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_standard_gfx1250 as _dsa_prefill_topk_standard_gfx1250_impl,
     )
+
+    # The gfx950 top-k's cached per-stream workspaces follow the zeroed-state
+    # region, as the split-K partials do.
+    add_state_region_setter(set_topk_workspace_region)
 
     @register_kernel(
         "attention",

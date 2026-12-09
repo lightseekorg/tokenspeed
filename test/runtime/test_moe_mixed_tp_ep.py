@@ -358,11 +358,18 @@ def shard_partials(
             )
         if case.routes_only:
             routes, weights, _ = layer(
-                hidden_states, routing, TOKENS, TOKENS, do_finalize=False
+                hidden_states,
+                routing,
+                TOKENS,
+                TOKENS,
+                do_finalize=False,
+                routing_staged=False,
             )
             routes = routes.view(TOKENS, TOP_K, HIDDEN).float()
             return (routes * weights.float().unsqueeze(-1)).sum(1)
-        return layer(hidden_states, routing, TOKENS, TOKENS).float()
+        return layer(
+            hidden_states, routing, TOKENS, TOKENS, routing_staged=False
+        ).float()
 
     reference = forward(
         _layer(case, checkpoint, tp_rank=0, tp_size=1, ep_rank=0, ep_size=1)

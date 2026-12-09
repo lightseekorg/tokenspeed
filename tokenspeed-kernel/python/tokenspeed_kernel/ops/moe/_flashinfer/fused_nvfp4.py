@@ -21,6 +21,7 @@
 """FP4 expert GEMMs using routes and quantized inputs produced in one launch."""
 
 from dataclasses import replace
+from typing import Any
 
 import torch
 from flashinfer.autotuner import AutoTuner
@@ -58,7 +59,7 @@ def supports_fused_routing(
         and logits.shape == (x.shape[0], 512)
         and x.device == logits.device == w.w13_input_scale_quant.device
         and x.dtype == logits.dtype == torch.bfloat16
-        and getattr(w, "_routing_logits_dtype", torch.bfloat16) == torch.bfloat16
+        and w._routing_logits_dtype == torch.bfloat16
         and x.is_contiguous()
         and logits.is_contiguous()
         and x.data_ptr() % 16 == logits.data_ptr() % 16 == 0
@@ -67,19 +68,42 @@ def supports_fused_routing(
         and spec.ep_rank == 0
         and w.intermediate_size_per_partition == 640
         and w.gemm2_weights_fp4_shuffled.shape[1] == x.shape[1]
-        and getattr(w, "_routing_method_type", 0) == RoutingMethodType.RenormalizeNaive
-        and getattr(w, "_correction_bias", None) is None
-        and not getattr(w, "_n_group", 0)
-        and not getattr(w, "_topk_group", 0)
-        and getattr(w, "_routed_scaling_factor", 1.0) == 1.0
+        and w._routing_method_type == RoutingMethodType.RenormalizeNaive
+        and w._correction_bias is None
+        and not w._n_group
+        and not w._topk_group
+        and w._routed_scaling_factor == 1.0
         and w.w13_input_scale_quant.dtype == torch.float32
         and w.w13_input_scale_quant.numel() == 1
         and uses_default_nvfp4_recipe()
     )
 
 
-def try_fused_routing(x, w, logits, body_kwargs, *, tune_max_num_tokens):
-    """Use an existing FromLogits tactic; leave misses to the ordinary apply."""
+def try_fused_routing(
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    logits: torch.Tensor,
+    body_kwargs: dict[str, Any],
+    *,
+    tune_max_num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run the fused frontend with a cached FlashInfer FromLogits tactic.
+
+    Args:
+        x: BF16 hidden states with one row per token.
+        w: Processed NVFP4 expert weights and routing configuration.
+        logits: BF16 routing scores with one column per expert.
+        body_kwargs: Full FlashInfer body arguments from _nvfp4_runner_kwargs
+            with the layer's routing parameters. The tactic and workspace
+            lookup use gemm1_weights, gemm1_weights_scale, activation_type
+            and enable_pdl.
+        tune_max_num_tokens: Token ceiling for the FromLogits tuning buckets.
+
+    Returns:
+        FC2 output rows, top-k routing weights and the expanded-to-permuted
+        row map for deferred finalization. Returns None for an unusable or
+        missing tactic, or a missing workspace layout during graph capture.
+    """
     rows, hidden = x.shape
     spec = w._spec
     device = x.device

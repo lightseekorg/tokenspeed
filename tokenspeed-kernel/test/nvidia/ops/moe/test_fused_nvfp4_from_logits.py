@@ -49,6 +49,11 @@ class _PackedExperts(torch.nn.Module):
 
         self._spec = _ExpertPartition()
         self._routing_method_type = RoutingMethodType.RenormalizeNaive
+        self._routing_logits_dtype = torch.bfloat16
+        self._correction_bias = None
+        self._n_group = 0
+        self._topk_group = 0
+        self._routed_scaling_factor = 1.0
         self.intermediate_size_per_partition = 640
 
         def packed(rows, cols):
@@ -141,12 +146,20 @@ def _test_replay(*, use_4over6):
             nvfp4_4over6=recipe,
         )
         result = moe_apply(
-            plan, x, weights, logits, do_finalize=False, x_quantized=(q, sf)
+            plan,
+            x,
+            weights,
+            logits,
+            do_finalize=False,
+            x_quantized=(q, sf),
+            routing_staged=False,
         )
         return result, q, sf
 
     def candidate():
-        return moe_apply(plan, x, weights, logits, do_finalize=False)
+        return moe_apply(
+            plan, x, weights, logits, do_finalize=False, routing_staged=False
+        )
 
     def finalize(result):
         fc2, scores, row_map = result

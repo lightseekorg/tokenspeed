@@ -193,6 +193,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("D", tokenspeed::Role::kD)
         .value("Fused", tokenspeed::Role::kFused);
 
+    nb::enum_<tokenspeed::ShortPrefillAging>(scheduler_config, "ShortPrefillAging")
+        .value("Bypass", tokenspeed::ShortPrefillAging::kBypass)
+        .value("WaitRounds", tokenspeed::ShortPrefillAging::kWaitRounds)
+        .value("Disabled", tokenspeed::ShortPrefillAging::kDisabled);
     nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
         .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
         .value("ShortPrefillFirst", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirst);
@@ -262,6 +266,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("max_scheduled_tokens", &tokenspeed::SchedulerConfig::max_scheduled_tokens)
         .def_rw("prefill_scheduling_policy", &tokenspeed::SchedulerConfig::prefill_scheduling_policy)
         .def_rw("enable_short_prefill_first", &tokenspeed::SchedulerConfig::enable_short_prefill_first)
+        .def_rw("short_prefill_aging", &tokenspeed::SchedulerConfig::short_prefill_aging)
         .def_rw("max_kv_page_num", &tokenspeed::SchedulerConfig::max_kv_page_num)
         .def_rw("max_batch_size", &tokenspeed::SchedulerConfig::max_batch_size)
         .def_rw("max_resident_requests", &tokenspeed::SchedulerConfig::max_resident_requests)
@@ -652,9 +657,16 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
 
     // Every cache owner finished a Disk operation (docs/rfcs/0006-disk-tier.md).
     nb::class_<tokenspeed::cache::DiskDone>(cache, "DiskDone")
-        .def(nb::init<std::uint64_t, bool>(), nb::arg("op_id"), nb::arg("success"))
+        .def(
+            "__init__",
+            [](tokenspeed::cache::DiskDone* self, std::uint64_t op_id, bool success,
+               const std::vector<std::uint32_t>& failed_rows) {
+                new (self) tokenspeed::cache::DiskDone{op_id, success, {failed_rows.begin(), failed_rows.end()}};
+            },
+            nb::arg("op_id"), nb::arg("success"), nb::arg("failed_rows") = std::vector<std::uint32_t>{})
         .def_ro("op_id", &tokenspeed::cache::DiskDone::op_id)
-        .def_ro("success", &tokenspeed::cache::DiskDone::success);
+        .def_ro("success", &tokenspeed::cache::DiskDone::success)
+        .def_ro("failed_rows", &tokenspeed::cache::DiskDone::failed_rows);
 
     // A shared L2 rank's commands to its pool, relayed by the runtime; keys,
     // tails and tokens have the shapes SharedL2Pool takes.

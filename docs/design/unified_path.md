@@ -523,8 +523,26 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
+and scales, and its fused router the routes, straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
+unpadded and see (1, 1); captured decode graphs and prefill graph segments
+stage through the kernel. Under expert placement the kernel still stages the
+routes, mapping and counting them. The fused router allocates its per-stream
+barrier at its first uncaptured launch on a stream, inside the persistent
+workspace region, so a capture must follow a warmup on its stream.
+
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
+
+Kimi K3 decode also routes no experts for a padded replay's filler rows. Its
+model reads the live row count on device from the KDA decode metadata: the
+last `query_start_loc` offset, which the padded refresh writes as live
+requests times the verify width. The TP8 decode chain's experts group and
+finalize only the leading live rows and publish zero partials for the rest;
+the layer path's biased-sigmoid top-k (`num_token_non_padded`) gives the rest
+ids -1 and weights 0, which the routing plan skips. Live rows keep their
+routes, their order and their weights.
 
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
@@ -2987,12 +3005,17 @@ ownership, graph lifetime and supported configurations.
 
 ### V4.1 context encoder/decoder with attention DP
 
-With attention DP, ordinary EP requires TP1 for attention, dense and MoE
-layers and `--disable-prefill-graph` for prefill. Each rank exchanges its
-narrowed row count on a dedicated host process group before the source FFN
-and again before the remaining decoder layers. Idle ranks join both exchanges
-and the expert collectives with zero rows. Pure decode uses the scheduler's
-counts. Fused EP manages its own dispatch and row-count exchange.
+With attention DP, attention and dense layers run TP1, and the MoE runs either
+ordinary EP (MoE TP1) or an MoE TPxEP group that spans every rank, such as DP2
+attention with MoE TP2: each MoE gathers every DP rank's rows over that group
+and reduce-scatters the partial sums back, the same exchange whether the group
+splits the experts or their intermediate dimension. Other attention-DP layouts
+(attention or dense TP > 1) are rejected during model construction. Prefill
+requires `--disable-prefill-graph`. Each rank exchanges its narrowed row count
+on a dedicated host process group before the source FFN and again before the
+remaining decoder layers. Idle ranks join both exchanges and the expert
+collectives with zero rows. Pure decode uses the scheduler's counts. Fused EP
+manages its own dispatch and row-count exchange.
 
 For mixed text/image prefills, ordinary EP gathers the routing mask with
 the activations in eight additional aligned lanes. The mask therefore
@@ -3126,12 +3149,19 @@ Stable slot records carry a generation, bank/row, logical frontier and current
 batch membership. The preceding accepted pages remain in the payload bank's
 metadata. A new forward toggles the destination bank, matches its slots against
 the old generation and materializes rows absent from the new batch before
-convolution can reuse their bank. Each layer consumes the matched old row;
+convolution can reuse their bank. The snapshot records the matched length in
+the current row workspace after checking the source pages across all layers.
+Verify reads that length directly. Each layer consumes the matched old row;
 acceptance retires that generation and records the new one. Padding owns no
 pending row. Batch counts, strides, bank choices and accepted lengths are
 runtime kernel inputs, including when the graph bucket changes. Acceptance
 refreshes its execution choice from the current forward. This lets graph
 replays defer acceptance again after an eager prefill.
+
+In the banked chain path, convolution waits for the snapshot and old
+state before signaling its successor. The deferred replay descriptor
+carries that ordering. WY uses a completion dependency on the banked
+convolution; other pending callers retain PDL.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do
@@ -3149,3 +3179,19 @@ to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
 including acceptance and exit operations outside target capture, are warmed
 before serving. Pipeline-parallel execution commits immediately.
+
+### Retained GDN history
+
+`--gdn-history-capacity` extends deferred replay across verify rounds. The
+same slot and page ownership checks select each row's accepted prefix.
+Each verify layer applies that prefix to the current query and key products
+of the dense checkpoint and appends its candidates in FP32. Acceptance
+commits the convolution and advances the shared record count by the
+accepted prefix length. The next verify overwrites rejected candidates.
+
+Preparation folds a row's accepted records into its dense page when the
+next full window would exceed capacity. Stopped rows and page moves commit
+immediately. Dropouts, prefill, mixed forwards, and request retirement use
+the existing materialization boundaries. Eager and captured verification
+use the same history and metadata buffers. The arena is reserved with the
+verify workspace and uses the CPU-backed `attention_state` region.

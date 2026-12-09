@@ -347,6 +347,7 @@ class QSABf16PrefillScratch:
                     v_cache,
                     sparse_metadata,
                     max_seq_len=max(lengths.seq_lens),
+                    host_seq_lens=lengths.seq_lens,
                     scale=scale,
                     out=self.output[:rows],
                 )

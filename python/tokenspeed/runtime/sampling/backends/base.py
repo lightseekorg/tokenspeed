@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.sampling import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
-from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.execution.slot_state import (
@@ -61,6 +60,20 @@ from tokenspeed.runtime.sampling.registry import DEFAULT_RANDOM_SEED
 CUDA_GRAPH_VARIANT_DEFAULT = "default"
 SPECULATIVE_ACCEPT_THRESHOLD_SINGLE = 1.0
 SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
+
+
+def verify_outputs_words(max_rows: int, max_n: int) -> int:
+    """Return the int32 word count of the packed verify outputs.
+
+    ``broadcast_verify_outputs`` sends predict and accept_index,
+    ``max_rows * max_n`` words each, then ``max_rows`` accept lengths.
+    """
+    return 2 * max_rows * max_n + max_rows
+
+
+def padded_sampling_rows(max_bs: int, tp_size: int) -> int:
+    """Rows a sampler pads ``max_bs`` to on a TP group of ``tp_size`` ranks."""
+    return -(-max_bs // tp_size) * tp_size
 
 
 @dataclass(frozen=True)
@@ -363,7 +376,7 @@ class SamplingBackend(ABC):
         """
         self._predict_max = max_rows * max_n
         self._output_pack_buf = torch.zeros(
-            (2 * self._predict_max + max_rows,),
+            (verify_outputs_words(max_rows, max_n),),
             dtype=torch.int32,
             device=self.config.device,
         )
@@ -559,8 +572,7 @@ class SamplingBackend(ABC):
             return
         for t in tensors:
             if (
-                current_platform().is_cdna4
-                and self.config.tp_group is not None
+                self.config.tp_group is not None
                 and get_global_backend().broadcast_from_first_rank(
                     t, self.config.tp_group
                 )

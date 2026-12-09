@@ -102,8 +102,11 @@ struct NodeGroupKeyHash {
 }  // namespace
 
 void DiskConfig::Validate() const {
-    if (max_operations <= 0 || max_blocks_per_operation <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 ||
-        max_queued_cleanings <= 0 || min_prefetch_tokens <= 0 || wait_timeout_us <= 0 || ready_timeout_us <= 0) {
+    if (max_blocks_per_operation <= 0 || max_blocks_per_operation > (1 << 20)) {
+        throw std::invalid_argument("Disk tier max_blocks_per_operation must be in [1, 1048576]");
+    }
+    if (max_operations <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 || max_queued_cleanings <= 0 ||
+        min_prefetch_tokens <= 0 || wait_timeout_us <= 0 || ready_timeout_us <= 0) {
         throw std::invalid_argument("Disk tier limits and deadlines must be positive");
     }
     if (max_write_host_blocks > max_host_blocks) {
@@ -128,7 +131,12 @@ std::uint64_t DiskTransferManager::nextId() {
 }
 
 bool DiskTransferManager::HasProgressPending() const {
-    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.completed; });
+    return std::ranges::any_of(operations_,
+                               [](const auto& entry) { return !entry.second.completed && !entry.second.quarantined; });
+}
+
+bool DiskTransferManager::HasCurrentPending() const {
+    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.quarantined; });
 }
 
 std::size_t DiskTransferManager::NumHeldHostBlocks() const {
@@ -144,7 +152,7 @@ std::size_t DiskTransferManager::numOperations(DiskOpKind kind) const {
 }
 
 bool DiskTransferManager::HasReadCredits() const {
-    return operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
+    return !disabled_ && operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
            NumHeldHostBlocks() < static_cast<std::size_t>(config_.max_host_blocks);
 }
 
@@ -164,6 +172,21 @@ std::vector<const CacheBlockRef*> DiskTransferManager::HeldHostBlockRefs() const
         }
         for (const CacheBlockRef& block : ticket.host_blocks) {
             if (block) refs.push_back(&block);
+        }
+    }
+    return refs;
+}
+
+std::vector<const CacheBlockRef*> DiskTransferManager::HeldDiskBlockRefs() const {
+    std::vector<const CacheBlockRef*> refs;
+    for (const auto& [id, ticket] : operations_) {
+        for (const auto& block : ticket.disk_blocks) {
+            if (block) refs.push_back(&block);
+        }
+        for (const Ticket::Branch& branch : ticket.branches) {
+            for (const auto& block : branch.disk_dependencies) {
+                if (block) refs.push_back(&block);
+            }
         }
     }
     return refs;
@@ -192,6 +215,7 @@ DiskOperation DiskTransferManager::command(std::uint64_t id, const Ticket& ticke
 
 DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const PromptPrefix& prompt,
                                                                        std::int32_t local_tokens) {
+    if (disabled_) return {.retryable = false};
     const std::vector<CacheKey> hits = coordinator_.Disk().PrefixHits(prompt);
     if (hits.empty()) return {.retryable = false};
     // Only report `retryable = true` when Disk actually extends the resumable
@@ -242,7 +266,20 @@ void DiskTransferManager::QueueCleaning(std::span<const CacheKey>) {
 
 void DiskTransferManager::DropCleaning() {}
 
+void DiskTransferManager::Disable() {
+    if (disabled_) return;
+    disabled_ = true;
+    DropCleaning();
+    coordinator_.Disk().InvalidateAll();
+    // Still in the scheduler's outbox, so no executor can own these blocks.
+    for (const DiskOperation& command : commands_) {
+        Complete(cache::DiskDone{.op_id = command.op_id, .success = false});
+    }
+    commands_.clear();
+}
+
 void DiskTransferManager::StartCleaning() {
+    if (disabled_) return;
     if (write_backoff_ticks_remaining_ > 0) {
         --write_backoff_ticks_remaining_;
         return;
@@ -635,17 +672,18 @@ void DiskTransferManager::StartCleaning() {
         // full chains only for validated branches.
         const std::int32_t page = store.PrefixGranularity();
         std::vector<std::size_t> swa_groups;
-        std::int32_t max_sink_pages = 0;
+        std::int64_t max_sink_pages = 0;
         for (const std::size_t g : store.MatchOrder()) {
             if (store.GroupIsState(g) || store.Groups()[g].Matcher().IsPrefixClosed()) continue;
             swa_groups.push_back(g);
             const std::int32_t sink_blocks = store.Groups()[g].Allocator().KeptHeadBlocks();
             if (sink_blocks > 0) {
-                const std::int32_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
-                max_sink_pages = std::max(max_sink_pages, (sink_blocks + per_page - 1) / per_page);
+                const std::int64_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                const std::int64_t pages = (static_cast<std::int64_t>(sink_blocks) + per_page - 1) / per_page;
+                max_sink_pages = std::max(max_sink_pages, pages);
             }
         }
-        const std::int32_t max_sink_tokens = max_sink_pages * page;
+        const std::int64_t max_sink_tokens = max_sink_pages * static_cast<std::int64_t>(page);
 
         enum class HdStatus : std::uint8_t { kDisk, kHostDirty, kBad };
         const auto device_cleanable = [&](std::size_t g, const CacheKey& key, bool is_state) -> bool {
@@ -736,7 +774,7 @@ void DiskTransferManager::StartCleaning() {
                     if (all_dev) running.device_full_split = n->boundary_tokens;
                     if (any_bad) running.max_bad_host_disk_tokens = n->boundary_tokens;
                     if (any_dirty) running.max_dirty_full_tokens = n->boundary_tokens;
-                    if (max_sink_tokens > 0 && n->boundary_tokens <= max_sink_tokens) {
+                    if (max_sink_tokens > 0 && static_cast<std::int64_t>(n->boundary_tokens) <= max_sink_tokens) {
                         running.sink_tip = n;
                     }
                 }
@@ -1558,17 +1596,38 @@ void DiskTransferManager::StartCleaning() {
     operations_.emplace(id, std::move(ticket));
 }
 
+void DiskTransferManager::Quarantine(std::uint64_t op_id) {
+    const auto it = operations_.find(op_id);
+    if (!disabled_ || it == operations_.end() || it->second.completed || it->second.quarantined) {
+        throw std::invalid_argument("Disk quarantine requires a disabled tier and an issued operation");
+    }
+    // The operation will never receive a replica completion. Its buffer
+    // references stay owned by this ticket, even after the request detaches.
+    Ticket& ticket = it->second;
+    ticket.recovery_metadata = {};
+    ticket.branches.clear();
+    ticket.metadata.clear();
+    ticket.quarantined = true;
+    has_quarantined_ = true;
+}
+
 void DiskTransferManager::Complete(const cache::DiskDone& event) {
     const auto it = operations_.find(event.op_id);
-    if (it == operations_.end() || it->second.completed) {
+    if (it == operations_.end() || it->second.completed || it->second.quarantined) {
         throw std::invalid_argument("a Disk completion names no pending operation");
     }
     Ticket& ticket = it->second;
+    if ((event.success && !event.failed_rows.empty()) ||
+        std::ranges::any_of(event.failed_rows, [&](std::size_t row) { return row >= ticket.keys.size(); })) {
+        throw std::invalid_argument("a Disk completion has invalid failed rows");
+    }
     ticket.completed = true;
     if (ticket.kind == DiskOpKind::kRead) {
         if (event.success) {
             read_blocks_ += ticket.keys.size();
-            if (!ticket.detached) {
+            // The Host boundary is atomic: every owner must move every row
+            // before publishing Full, SWA and State together with the tail.
+            if (!disabled_ && !ticket.detached) {
                 for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
                     coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
                                                        /*inherited_metadata=*/std::nullopt);
@@ -1576,12 +1635,14 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                 if (ticket.tail) {
                     coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
                 }
+            } else {
+                ticket.host_blocks.clear();
             }
         } else {
             ++failed_reads_;
-            spdlog::warn("[Disk] read op_id={} of {} blocks failed; dropping their Disk entries", event.op_id,
-                         ticket.keys.size());
-            for (std::size_t i = 0; i < ticket.keys.size(); ++i)
+            spdlog::warn("[Disk] read op_id={} of {} blocks failed, {} confirmed unreadable", event.op_id,
+                         ticket.keys.size(), event.failed_rows.size());
+            for (const std::size_t i : event.failed_rows)
                 coordinator_.Disk().DropUnreadableEntry(ticket.keys[i], ticket.disk_blocks[i]);
             ticket.host_blocks.clear();
         }
@@ -1595,30 +1656,34 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
         consecutive_write_failures_ = 0;
         write_backoff_ticks_remaining_ = 0;
         written_blocks_ += ticket.keys.size();
-        const auto* host = coordinator_.Store().HostPool();
-        for (const Ticket::Branch& branch : ticket.branches) {
-            bool valid = branchDependenciesIndexed(branch);
-            for (std::size_t i = branch.first_row; valid && i < branch.past_end_row; ++i) {
-                if (!mayClean(ticket.keys[i])) valid = false;
-            }
-            if (!valid) {
-                dropped_cleanings_ += branch.past_end_row - branch.first_row;
-                continue;
-            }
-            for (std::size_t i = branch.first_row; i < branch.past_end_row; ++i) {
-                const auto& key = ticket.keys[i];
-                const auto& index = coordinator_.Store().Groups()[key.group_id].Index();
-                if (index.Find(*host, key) != ticket.cleaning_sources[i].Block()) {
-                    // Never skip a vanished history row and publish a later
-                    // dependent suffix/State row in the same branch.
-                    dropped_cleanings_ += branch.past_end_row - i;
-                    break;
+        if (!disabled_) {
+            const auto* host = coordinator_.Store().HostPool();
+            for (const Ticket::Branch& branch : ticket.branches) {
+                bool valid = branchDependenciesIndexed(branch);
+                for (std::size_t i = branch.first_row; valid && i < branch.past_end_row; ++i) {
+                    if (!mayClean(ticket.keys[i])) valid = false;
                 }
-                // Content is immutable while owned. Inherit a newer use,
-                // rather than resurrecting an older demotion at a late ACK.
-                const auto metadata = index.MetadataFor(*host, ticket.cleaning_sources[i].Block()->Location());
-                coordinator_.Disk().CacheDiskBlock(ticket.disk_blocks[i], key, *metadata);
+                if (!valid) {
+                    dropped_cleanings_ += branch.past_end_row - branch.first_row;
+                    continue;
+                }
+                for (std::size_t i = branch.first_row; i < branch.past_end_row; ++i) {
+                    const auto& key = ticket.keys[i];
+                    const auto& index = coordinator_.Store().Groups()[key.group_id].Index();
+                    if (index.Find(*host, key) != ticket.cleaning_sources[i].Block()) {
+                        // Never skip a vanished history row and publish a later
+                        // dependent suffix/State row in the same branch.
+                        dropped_cleanings_ += branch.past_end_row - i;
+                        break;
+                    }
+                    // Content is immutable while owned. Inherit a newer use,
+                    // rather than resurrecting an older demotion at a late ACK.
+                    const auto metadata = index.MetadataFor(*host, ticket.cleaning_sources[i].Block()->Location());
+                    coordinator_.Disk().CacheDiskBlock(ticket.disk_blocks[i], key, *metadata);
+                }
             }
+        } else {
+            dropped_cleanings_ += ticket.keys.size();
         }
         operations_.erase(it);
         return;
