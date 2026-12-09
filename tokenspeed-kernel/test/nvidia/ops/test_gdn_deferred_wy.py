@@ -22,6 +22,13 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+
+# The CUDA driver bindings exist only on NVIDIA builds: skip before importing
+# them, as test_gdn_wy_cute_dsl (whose helpers this test reuses) does.
+if not current_platform().is_hopper_plus:
+    pytest.skip("CuTe GDN WY requires NVIDIA SM90+", allow_module_level=True)
+
 from cuda.bindings import driver as cu
 from test_gdn_wy_cute_dsl import make_case, recurrence, reference
 from tokenspeed_kernel.ops.attention.gdn import (
@@ -30,7 +37,6 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
 )
 from tokenspeed_kernel.ops.conv import causal_conv1d_update
-from tokenspeed_kernel.platform import pdl_enabled
 from utils import assert_no_cute_compile, cuda_graph_edges, move_pages_past_int32
 
 
