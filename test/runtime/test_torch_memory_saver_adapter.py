@@ -2862,7 +2862,11 @@ def test_qsa_rowtile_prefill_survives_sleep_and_growth():
 
 @torch.inference_mode()
 def _check_deferred_qsa_slots_on_cuda():
-    import weakref
+    """Check that the next forward retires the previous layer's physical slots.
+
+    Ordinary allocator bytes return to zero across sleep and resume, and slot
+    expansion still produces the expected indices after the row count grows.
+    """
     from dataclasses import replace
     from test.runtime.cache_pool_test_utils import make_qsa_pool_for_layers
     from test.runtime.test_qwen4_exp import _qsa_config

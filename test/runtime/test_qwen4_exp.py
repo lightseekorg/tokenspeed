@@ -113,6 +113,7 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     qsa_forward_layout,
 )
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import physical_slots
 from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
     GroupedGemmaRMSNorm,
@@ -1567,8 +1568,6 @@ def test_qwen4_exp_qsa_does_not_mix_adjacent_requests() -> None:
 @_requires_cuda
 @pytest.mark.parametrize("defer_slots", [False, True])
 def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
-    from tokenspeed.runtime.layers.attention.qsa.slot_expansion import physical_slots
-
     device = "cuda"
     indexer, pool, _, _, _ = _qsa_cache_test_indexer(device)
     # The scoring dot product needs head_dim >= 8, and the streaming block

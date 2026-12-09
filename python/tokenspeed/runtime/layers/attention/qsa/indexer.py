@@ -71,6 +71,11 @@ _DRAFT_INVALID_POSITION = torch.iinfo(torch.int64).min
 def _can_defer_slots(
     ctx: ForwardContext, q: torch.Tensor, *, is_draft: bool, share_topk: bool
 ) -> bool:
+    """Allow deferred expansion only for pure eager target prefill.
+
+    is_draft identifies a draft indexer, and share_topk reserves the selection
+    for reuse by a draft step. Both paths require physical slots up front.
+    """
     # Breaks execute Python again on replay, including for an exact-size bucket.
     # active_forward spans both capture and replay. They retain Tensor handoffs.
     return (
