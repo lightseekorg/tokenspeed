@@ -2297,8 +2297,8 @@ ATTNRES_STREAM_FORK_THRESHOLD = float("inf") if current_platform().is_amd else 0
 # On AMD the MoE routing branch also costs more in cross-stream waits than it
 # hides, so it stays on the main stream. Preserve NVIDIA's policy.
 MOE_ROUTING_STREAM_FORK = not current_platform().is_amd
-# Fewest rows whose router splits by expert: TP8 TTFT +0.8% at 2000 rows, -2.2% at 3000.
-_COLUMN_ROUTER_MIN_TOKENS = 2560
+# Fewest rows whose router splits by expert: TP8 break-even lies at 2000 to 4000 rows by GPU.
+_COLUMN_ROUTER_MIN_TOKENS = 4096
 
 
 def _attnres_mlp_slot(layer_id: int) -> int:
