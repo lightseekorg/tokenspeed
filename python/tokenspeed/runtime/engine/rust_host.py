@@ -57,7 +57,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
@@ -66,7 +66,12 @@ from multiprocessing.connection import Connection
 import msgspec
 import torch
 import torch.distributed as dist
-from tokenspeed_engine.scheduler import Scheduler, SharedL2Config
+from tokenspeed_engine.scheduler import (
+    AttnKind,
+    CacheGroupConfig,
+    Scheduler,
+    SharedL2Config,
+)
 from tokenspeed_kernel.compile_monitor import compile_stats
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 
@@ -110,6 +115,7 @@ from tokenspeed.runtime.engine.rank_setup import (
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
     request_length_limits,
+    resolve_chunked_prefill_size,
     scheduler_config_from_args,
 )
 from tokenspeed.runtime.engine.result_buffers import completed_result
@@ -153,6 +159,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
 )
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
+from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.multimodal.inputs import (
@@ -167,7 +174,7 @@ from tokenspeed.runtime.pd.host_peer import (
     mooncake_library,
     mooncake_protocol,
 )
-from tokenspeed.runtime.pd.kv_events import KVEventsConfig, kv_events_enabled
+from tokenspeed.runtime.pd.kv_events import KVEventsConfig
 from tokenspeed.runtime.plugins.registry import (
     TraceProvider,
     get_trace_provider,
@@ -236,6 +243,72 @@ def host_binary() -> str:
     return str(tokenspeed_engine.host_binary())
 
 
+def _publishing_kv_events_config(config_cli: str | None) -> KVEventsConfig | None:
+    """Parse ``--kv-events-config`` and return it when a publishing backend is active.
+
+    Raises:
+        ValueError: if an enabled config requests a publisher outside
+            ``(None, "null", "zmq")`` (``rust_host_refusals`` also rejects
+            unknown publishers before launch).
+    """
+    if not config_cli:
+        return None
+    kv_events_config = KVEventsConfig.from_cli(config_cli)
+    if not kv_events_config.enable_kv_cache_events:
+        return None
+    if kv_events_config.publisher == "null":
+        return None
+    if kv_events_config.publisher not in (None, "zmq"):
+        raise ValueError(
+            f"Unsupported KV event publisher: {kv_events_config.publisher!r}"
+        )
+    return kv_events_config
+
+
+def resolve_rank_kv_events(
+    config_cli: str | None,
+    *,
+    attn_tp_rank: int,
+    has_pp: bool,
+    pp_rank: int,
+) -> tuple[bool, KVEventsConfig | None]:
+    """Resolve whether this rank records and publishes KV cache events.
+
+    Only each replica's leader (attention-TP rank 0 on the first pipeline
+    stage) publishes KV cache events, and only when the configured publisher
+    emits them (``None`` or ``"zmq"``). Non-leader TP/PP ranks mirror the
+    same scheduler without recording or draining KV events, and ``"null"``
+    disables both publishing and scheduler-side recording.
+    """
+    kv_events_config = _publishing_kv_events_config(config_cli)
+    if kv_events_config is None:
+        return False, None
+    if attn_tp_rank != 0 or (has_pp and pp_rank != 0):
+        return False, None
+    return True, kv_events_config
+
+
+def validate_kv_events_cache_groups(
+    config_cli: str | None,
+    cache_groups: Sequence[CacheGroupConfig],
+) -> None:
+    """Reject unsupported cache layouts symmetrically on every rank.
+
+    Non-leader ranks disable ``enable_kv_cache_events``, so they would skip
+    ``SchedulerConfig::Validate``'s Full-group check and enter
+    ``collective_addresses()`` while the leader throws. Validating here
+    ensures every rank fails fast with the same error before any collective.
+    """
+    if _publishing_kv_events_config(config_cli) is None or not cache_groups:
+        return
+    if not any(group.attn_kind == AttnKind.Full for group in cache_groups):
+        raise ValueError(
+            "Scheduler: KV cache events require a continuous Full/history cache group; "
+            "State-only, SWA-only, and State + SWA layouts are unsupported. "
+            "Disable enable_kv_cache_events to use these layouts without KV event routing."
+        )
+
+
 def rust_host_refusals(server_args: ServerArgs) -> list[str]:
     """What in ``server_args`` the Rust host cannot serve yet, empty when
     it can serve all of it."""
@@ -244,10 +317,13 @@ def rust_host_refusals(server_args: ServerArgs) -> list[str]:
     # they run no scheduler.
     if server_args.disaggregation_mode not in ("null", "prefill", "decode"):
         refusals.append(f"--disaggregation-mode {server_args.disaggregation_mode}")
-    if kv_events_enabled(server_args.kv_events_config):
-        publisher = KVEventsConfig.from_cli(server_args.kv_events_config).publisher
-        if publisher not in (None, "null", "zmq"):
-            refusals.append(f"the KV event publisher {publisher!r}")
+    if server_args.kv_events_config:
+        kv_events_config = KVEventsConfig.from_cli(server_args.kv_events_config)
+        if (
+            kv_events_config.enable_kv_cache_events
+            and kv_events_config.publisher not in (None, "null", "zmq")
+        ):
+            refusals.append(f"the KV event publisher {kv_events_config.publisher!r}")
     return refusals
 
 
@@ -255,8 +331,16 @@ class HostProcess:
     """A running host, with the ``multiprocessing.Process`` surface the
     headless launcher supervises its ranks through."""
 
-    def __init__(self, popen: subprocess.Popen, sentinel: int) -> None:
+    def __init__(
+        self,
+        popen: subprocess.Popen,
+        sentinel: int,
+        *,
+        prometheus_dir: str | None = None,
+    ) -> None:
         self._popen = popen
+        self._prometheus_dir = prometheus_dir
+        self._metrics_cleaned = False
         #: Readable once the process exits, which is what
         #: ``multiprocessing.connection.wait`` needs of a sentinel: the read
         #: end of a pipe whose only write end the process holds.
@@ -270,9 +354,25 @@ class HostProcess:
     @property
     def exitcode(self) -> int | None:
         # Negative for a signal, as ``multiprocessing`` reports it.
-        return self._popen.poll()
+        code = self._popen.poll()
+        if code is not None:
+            self._cleanup_metrics()
+        return code
+
+    def _cleanup_metrics(self) -> None:
+        if self._metrics_cleaned or self._prometheus_dir is None:
+            return
+        try:
+            mark_process_dead(self.pid, path=self._prometheus_dir)
+        except OSError as error:
+            # Metric cleanup must not interrupt cleanup of the other ranks.
+            # Leave the latch unset so the next join/poll can retry.
+            logger.warning(f"Failed to clean exited host {self.pid} metrics: {error}")
+        else:
+            self._metrics_cleaned = True
 
     def is_alive(self) -> bool:
+        # Called by the launcher's signal handler: no metric I/O here.
         return self._popen.poll() is None
 
     def join(self, timeout: float | None = None) -> None:
@@ -280,6 +380,8 @@ class HostProcess:
             self._popen.wait(timeout)
         except subprocess.TimeoutExpired:
             pass
+        else:
+            self._cleanup_metrics()
 
     def terminate(self) -> None:
         if self.is_alive():
@@ -389,11 +491,26 @@ def start_rust_host(
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
         parent.send((server_args, port_args, metrics_relay_endpoint))
-        return HostProcess(popen, sentinel), parent
+        return (
+            HostProcess(
+                popen,
+                sentinel,
+                prometheus_dir=host_env.get("PROMETHEUS_MULTIPROC_DIR"),
+            ),
+            parent,
+        )
     except BaseException:
         if popen is not None:
             popen.kill()
             popen.wait()
+            # This spawn failed before a HostProcess could own its cleanup.
+            try:
+                if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
+                    mark_process_dead(popen.pid, path=directory)
+            except OSError as error:
+                logger.warning(
+                    f"Failed to clean exited host {popen.pid} metrics: {error}"
+                )
         parent.close()
         os.close(sentinel)
         raise
@@ -574,11 +691,13 @@ class HostConfig:
             attention-TP group's first rank.
         log_request_stats: ``--enable-log-request-stats``: the finish line is
             the request's timing summary.
-        kv_events: The scheduler records KV cache events
-            (``--kv-events-config`` with ``enable_kv_cache_events``).
+        kv_events: This rank's scheduler records and drains KV cache events:
+            the attention-TP group's first rank on the first pipeline stage
+            when ``--kv-events-config`` enables a publishing backend (``None``
+            or ``"zmq"``); False on non-leader TP/PP ranks and with ``"null"``.
         kv_events_publisher: Where this rank publishes them (the ZMQ
-            publisher's fields), on the attention-TP group's first rank; else
-            None.
+            publisher's fields), on the replica leader when ``kv_events`` is
+            True; else None.
         otlp_traces_endpoint: ``--otlp-traces-endpoint``, the OTLP/HTTP
             receiver finished requests trace to.
         trace_provider: Optional registered provider of custom span context.
@@ -1210,6 +1329,9 @@ class HostDataPlane:
             for tag in tags:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
+            if release:
+                # Return eager cache before the replica reports release complete.
+                self._device.empty_cache()
 
     def describe_resumed_peer_cache(self, weight_version: str):
         return self._device.describe_resumed_peer_cache(weight_version)
@@ -1545,6 +1667,7 @@ class HostBootstrap:
                 download_dir=server_args.download_dir,
                 **model_config.tokenizer_kwargs,
             )
+            resolve_chunked_prefill_size(server_args, model_config, draft_model_config)
             ngram_context_len = engram_context_len(model_config.hf_text_config)
             in_flight_depth = host_in_flight_depth(server_args)
             if ngram_context_len and in_flight_depth > 1:
@@ -1594,11 +1717,11 @@ class HostBootstrap:
                 if spec_algorithm is not None
                 else 1
             )
-            kv_events = kv_events_enabled(server_args.kv_events_config)
-            kv_events_config = (
-                KVEventsConfig.from_cli(server_args.kv_events_config)
-                if kv_events
-                else None
+            kv_events, kv_events_publisher = resolve_rank_kv_events(
+                server_args.kv_events_config,
+                attn_tp_rank=attn_tp_rank,
+                has_pp=mapping.has_pp,
+                pp_rank=mapping.pp_rank,
             )
             # The scheduler's request slots are per attention-DP rank.
             max_batch_size = server_args.max_num_seqs // max(mapping.attn.dp_size, 1)
@@ -1624,6 +1747,9 @@ class HostBootstrap:
                     peer_outbox if server_args.peer_prefix_port is not None else None
                 ),
                 shared_l2_handle=shared_l2_handle,
+            )
+            validate_kv_events_cache_groups(
+                server_args.kv_events_config, device.specs.cache_groups
             )
             # The L3 tier the host runs over the shared Host pool; None
             # without a storage backend.
@@ -1681,16 +1807,16 @@ class HostBootstrap:
                     incarnation=self.peer_sharing.incarnation,
                     answer_timeout_ms=server_args.peer_prefix_answer_timeout_ms,
                     min_fetch_tokens=server_args.peer_prefix_min_fetch_tokens,
-                    landing_tier=server_args.peer_prefix_landing_tier,
+                    is_reader=server_args.disaggregation_mode != "decode",
+                    max_host_landing_size=server_args.peer_prefix_max_host_landing_size,
                     versioned_shards=bool(self.peer_sharing.semantic_id),
-                    num_host_blocks=(
-                        host_block_capacity(
-                            device.host_cache.storage,
-                            device.host_cache.ownership.shard_counts,
-                        )
+                    host_pool_bytes=(
+                        device.host_cache.storage.host_buffer_bytes
                         if device.host_cache is not None
                         else 0
                     ),
+                    host_block_bytes=device.specs.host_cache_block_bytes,
+                    host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
             geometry = specs.cache_geometry
@@ -1894,13 +2020,7 @@ class HostBootstrap:
                 finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
                 kv_events=kv_events,
-                kv_events_publisher=(
-                    kv_events_config
-                    if kv_events
-                    and attn_tp_rank == 0
-                    and kv_events_config.publisher in (None, "zmq")
-                    else None
-                ),
+                kv_events_publisher=kv_events_publisher,
                 otlp_traces_endpoint=server_args.otlp_traces_endpoint,
                 trace_sample_ratio=server_args.trace_sample_ratio,
                 trace_provider=(

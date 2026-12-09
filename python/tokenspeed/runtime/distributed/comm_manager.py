@@ -25,6 +25,7 @@ import torch
 from tokenspeed.runtime.distributed.comm_ops import (
     all_reduce,
     all_to_all_transpose,
+    quantized_allreduce_selected,
     token_all_gather,
     token_all_gather_rows,
     token_reduce_scatter,
@@ -578,11 +579,50 @@ class CommManager:
 
         return hidden_states, residual
 
+    def post_attn_all_reduce_group(self, ctx: ForwardContext) -> Group | None:
+        """The group ``post_attn_comm`` all-reduces the attention output over
+        on this forward, when that all-reduce is its only work (no residual
+        gather or slice); otherwise None."""
+        if self.query_sharded or not self.mapping.has_attn_tp:
+            return None
+        if not self.use_all_reduce(self.is_moe):
+            return None
+        if self.layer_id > 0 and not self.use_all_reduce(self.prev_is_moe):
+            return None
+        return self.mapping.attn.tp_group
+
+    def post_mlp_all_reduce_group(self, ctx: ForwardContext) -> Group | None:
+        """The group ``post_mlp_comm`` all-reduces the MLP output over on this
+        forward, when it does; otherwise None."""
+        if self.is_moe:
+            return (
+                self.mapping.moe.tp_ep_group
+                if self.moe_output_all_reduced(ctx)
+                else None
+            )
+        if not self.mapping.dense.has_tp:
+            return None
+        if self._shard(ctx) is None and self.use_all_reduce(is_moe=False):
+            return self.mapping.dense.tp_group
+        return None
+
     def pre_mlp_comm(self, hidden_states: torch.Tensor, ctx: ForwardContext):
         if self.is_moe:
             return self.pre_moe_comm(hidden_states, ctx)
         else:
             return self.pre_dense_comm(hidden_states, ctx)
+
+    def pre_mlp_comm_keeps_rows(self, ctx: ForwardContext) -> bool:
+        """Whether ``pre_mlp_comm`` returns its input unchanged on this
+        forward (no all-gather of other ranks' rows), so values derived from
+        the input rows, such as their quantized form, still match the MLP's."""
+        if self.is_moe:
+            return not self.mapping.moe.has_tp_ep or (
+                self._shard(ctx) is None and self.use_all_reduce(is_moe=True)
+            )
+        return not self.mapping.dense.has_tp or (
+            self._shard(ctx) is None and self.use_all_reduce(is_moe=False)
+        )
 
     def pre_dense_comm(self, hidden_states: torch.Tensor, ctx: ForwardContext):
         if not self.mapping.dense.has_tp:
@@ -739,7 +779,8 @@ class CommManager:
         veto, not only in ``resolve_numerics``: the unfused boundary norm needs
         the bf16 ``hidden + residual`` materialized first, and the slot-order
         MoE combine returns complete rows a fused all-reduce would sum
-        ``tp_size`` times.
+        ``tp_size`` times. Rows past ``--comm-fusion-max-num-tokens`` fuse
+        only with ``--allreduce-quantization`` (``quantized_allreduce_selected``).
         """
         return self._should_fuse(num_tokens, is_moe=self.is_moe)
 
@@ -762,7 +803,10 @@ class CommManager:
         return (
             self.use_all_reduce_norm_fusion(is_moe)
             and num_tokens > 0
-            and num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
+            and (
+                num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
+                or quantized_allreduce_selected(num_tokens)
+            )
         )
 
     def _fused_add_norm(
@@ -856,6 +900,48 @@ class CommManager:
                 fuse_all_reduce=self.should_fuse_input(hidden_states.shape[0]),
             )
         return hidden_states, residual
+
+    def input_reduce_norm_group_fp8(
+        self,
+        hidden_states: torch.Tensor | DeferredMoECombine,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """``input_reduce_norm`` for a layer whose first projection takes rows
+        its producer quantized (``takes_group_fp8_rows``): a fused all-reduce
+        + norm also returns the normalized rows as E4M3 codes and FP32
+        per-128-column scales.
+
+        Returns ``(hidden_states, residual, (codes, scales))``, with None in
+        place of the pair where no fused kernel ran (the first layer, an
+        unfused boundary, a launch past the fusion's token limit, a
+        one-rank group); the projection then quantizes the BF16 rows.
+        """
+        norm = self.input_layernorm
+        if isinstance(hidden_states, DeferredMoECombine):
+            fused = norm.forward_with_moe_combine_allreduce_fusion_group_fp8(
+                self.mapping.attn.tp_rank,
+                self.mapping.attn.tp_group,
+                hidden_states.route_outputs,
+                hidden_states.route_weights,
+                hidden_states.shared_outputs,
+                residual,
+            )
+            if fused is not None:
+                return fused
+            hidden_states = hidden_states.finalize()
+        elif residual is None or self.layer_boundary_norm == "unfused":
+            return (*self.input_reduce_norm(hidden_states, residual), None)
+        # Like input_reduce_norm: the producer's layout decided whether its
+        # all-reduce is still pending here.
+        if self.should_fuse_input(hidden_states.shape[0]):
+            return norm.forward_with_allreduce_fusion_group_fp8(
+                self.mapping.attn.tp_rank,
+                self.mapping.attn.tp_group,
+                hidden_states,
+                residual,
+            )
+        hidden_states, residual = norm(hidden_states, residual)
+        return hidden_states, residual, None
 
     def intra_layer_add_norm(self, hidden_states: torch.Tensor, residual: torch.Tensor):
         """An add+norm inside a physical layer on ``input_layernorm`` (LongCat's

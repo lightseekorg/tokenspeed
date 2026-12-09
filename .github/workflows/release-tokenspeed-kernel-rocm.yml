@@ -262,6 +262,7 @@ jobs:
               "nvidia-cutlass-dsl",
               "nvidia-ml-py",
               "tokenspeed-deepgemm",
+              "tokenspeed-mooncake",
           }
           present = sorted(forbidden & requirements.keys())
           if present:

@@ -60,14 +60,15 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     See ``tokenspeed_kernel.ops.gemm._hipblaslt.tuning.load_hipblaslt_tuned_solutions``.
 
     Args:
-        path: TunableOp results CSV made on the same software stack and GPU
-            architecture. When omitted, the committed file of the current
-            GPU's architecture is loaded, at most once per process; on a
-            non-ROCm build or an architecture without a file this is a no-op.
+        path: Tuned file for the GPU architecture, with a section made on
+            the running software stack. When omitted, the committed file of
+            the current GPU's architecture is loaded, at most once per
+            process; on a non-ROCm build or an architecture without a file
+            this is a no-op.
 
     Returns:
-        Whether the file was loaded. False on a non-ROCm build or when the
-        implementation rejects every file.
+        Whether a section was loaded. False on a non-ROCm build or when the
+        implementation rejects the file.
     """
     if path is None:
         return _load_default()

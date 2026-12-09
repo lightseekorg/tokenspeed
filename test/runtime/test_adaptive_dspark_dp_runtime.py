@@ -35,9 +35,12 @@ from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolic
 from tokenspeed.runtime.execution.drafter.verify_calibration import (
     VerifyCalibration,
 )
-from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 
 class DraftModel(nn.Module):
@@ -47,24 +50,24 @@ class DraftModel(nn.Module):
 
 
 def _make_drafter(mapping):
+    """Build a minimal DeepseekV41DSpark for distributed budget tests."""
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
+    drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
     drafter.draft_model = DraftModel(mapping)
     drafter.tp_group = mapping.attn.tp_group
-    drafter.verify_feedback = VerifyFeedback(draft_width=5)
-    drafter._pending_verify_feedback = []
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None
     drafter._cached_verify_profiles = ()
-    drafter._verify_calibrations = ()
-    drafter._verify_policy_ms = None
     drafter.device = "cuda"
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-
+    drafter.adaptive_verify = drafter._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 4, 6, 0.02)
+    )
     drafter.confidence_scores = torch.full((4, 5), float("inf"), device="cuda")
     drafter.input_buffers = InputBuffers.__new__(InputBuffers)
     drafter.input_buffers.req_pool_indices_buf = torch.arange(4, device="cuda")
@@ -72,6 +75,8 @@ def _make_drafter(mapping):
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
     drafter._verify_layout_counts = None
+    drafter._verify_layouts = {}
+    drafter._verify_live_rows = None
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
     drafter._verify_budget_counts = {}
@@ -95,15 +100,15 @@ def _serving_budget(drafter, world):
 
 
 def _publish_context_feedback(drafter, ids, slots, context_lengths):
-    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
-    snapshot = drafter.verify_feedback.snapshot()
-    drafter.verify_feedback.publish(
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
+    snapshot = drafter.adaptive_verify.feedback.snapshot()
+    drafter.adaptive_verify.feedback.publish(
         snapshot,
         [[0.0] * drafter.block_size for _ in slots],
         context_lengths=context_lengths,
     )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
 
 
 @pytest.mark.skipif(
@@ -144,25 +149,25 @@ def test_dp_budget_agreement_and_native_fallback():
     profile = VerifyCalibration(4, 1, 16384, 6, 100.0, ((12, 1.0),), 8)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
     ids, slots = [f"{rank}-{i}" for i in range(4)], list(range(4))
-    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     local_scores = [[float((i + rank) % 4 - 2)] * 5 for i in range(4)]
     # One rank's missing feedback forces all ranks to retain native execution.
     if rank != world - 1:
-        drafter.verify_feedback.publish(
-            drafter.verify_feedback.snapshot(),
+        drafter.adaptive_verify.feedback.publish(
+            drafter.adaptive_verify.feedback.snapshot(),
             local_scores,
             context_lengths=[120 + rank] * 4,
         )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     assert _serving_budget(drafter, world) == 24
-    drafter.verify_feedback.publish(
-        drafter.verify_feedback.snapshot(),
+    drafter.adaptive_verify.feedback.publish(
+        drafter.adaptive_verify.feedback.snapshot(),
         local_scores,
         context_lengths=[120 + rank] * 4,
     )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     assert _serving_budget(drafter, world) == 12
     assert drafter._verify_indptr[-1].item() == 12
     assert drafter._verify_budget_buffers[4].valid.item()
@@ -172,13 +177,13 @@ def test_dp_budget_agreement_and_native_fallback():
     for iteration in range(24):
         favored = (rank + iteration) % 4
         changing_scores = [[20.0 if i == favored else -20.0] * 5 for i in range(4)]
-        drafter.verify_feedback.publish(
-            drafter.verify_feedback.snapshot(),
+        drafter.adaptive_verify.feedback.publish(
+            drafter.adaptive_verify.feedback.snapshot(),
             changing_scores,
             context_lengths=[120 + rank] * 4,
         )
         for _ in range(2):
-            drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+            drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
         assert _serving_budget(drafter, world) == 12
         pending_layouts.append(
             (
@@ -244,14 +249,15 @@ def test_dp_budget_agreement_and_native_fallback():
     )
     # Startup owns profiling: an uncovered serving shape must remain native,
     # without starting online collection or allocating step timing events.
-    profiles = drafter._verify_calibrations
-    drafter._verify_calibrations = ()
+    profiles = drafter.adaptive_verify.costs.profiles("default")
+    policy_ms = drafter.adaptive_verify.costs.policy_ms("default")
+    drafter.adaptive_verify.costs.clear()
     for _ in range(3):
         assert (
             drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=4)
             == 24
         )
-    drafter._verify_calibrations = profiles
+    drafter.adaptive_verify.costs.install("default", profiles, policy_ms=policy_ms)
     # CED prefill may narrow each rank to a different count, including zero.
     from tokenspeed.runtime.models.deepseek_v41 import _exchange_decoder_counts
 
@@ -313,16 +319,18 @@ def test_budget_without_forward_thread_sync(topology):
     )
     ids = [f"{mapping.attn.dp_rank}-{i}" for i in range(4)]
     slots = list(range(4))
-    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     favored = mapping.attn.dp_rank % 4
     scores = [[20.0 if i == favored else -20.0] * 5 for i in range(4)]
     # Missing non-root feedback is allowed only for authoritative TP broadcast.
     if rank != world - 1:
-        drafter.verify_feedback.publish(
-            drafter.verify_feedback.snapshot(), scores, context_lengths=[120] * 4
+        drafter.adaptive_verify.feedback.publish(
+            drafter.adaptive_verify.feedback.snapshot(),
+            scores,
+            context_lengths=[120] * 4,
         )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     missing_feedback_counts = dict(drafter._verify_budget_counts)
     with _strict_serving_sync():
         selected = _serving_budget(drafter, world)
@@ -340,11 +348,11 @@ def test_budget_without_forward_thread_sync(topology):
         )
     assert startup_selected == selected
 
-    drafter.verify_feedback.publish(
-        drafter.verify_feedback.snapshot(), scores, context_lengths=[120] * 4
+    drafter.adaptive_verify.feedback.publish(
+        drafter.adaptive_verify.feedback.snapshot(), scores, context_lengths=[120] * 4
     )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     with _strict_serving_sync():
         selected = _serving_budget(drafter, world)
     assert selected == 12
@@ -509,7 +517,7 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
     # Loaded-model admission is exercised by the model and service tests.
     drafter.dp_local_graph = True
     drafter.adaptive_min_batch_size = 1
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 1, 6, 0.02)
+    drafter.adaptive_verify.policy = VerifyBudgetPolicy(True, 1, 6, 0.02)
     stream = torch.cuda.Stream()
     pool = torch.cuda.graph_pool_handle()
     for size in (1, 2, 4):
@@ -525,15 +533,15 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
     actual = sizes[rank]
     padded = (4, 4, 2, 1)[rank % 4]
     ids, slots = [f"local-{rank}-{i}" for i in range(actual)], list(range(actual))
-    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     if rank % 4 != 1:
-        drafter.verify_feedback.publish(
-            drafter.verify_feedback.snapshot(),
+        drafter.adaptive_verify.feedback.publish(
+            drafter.adaptive_verify.feedback.snapshot(),
             [[0.0] * 5 for _ in slots],
             context_lengths=[120] * actual,
         )
     for _ in range(2):
-        drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+        drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     ctx = ForwardContext(
         attn_backend=None,
         token_to_kv_pool=None,
@@ -565,13 +573,13 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
     # A padded rank acquiring feedback can shorten independently on its next
     # round; no other rank needs to enter a budget collective for this call.
     if rank % 4 == 1:
-        drafter.verify_feedback.publish(
-            drafter.verify_feedback.snapshot(),
+        drafter.adaptive_verify.feedback.publish(
+            drafter.adaptive_verify.feedback.snapshot(),
             [[0.0] * 5 for _ in slots],
             context_lengths=[120] * actual,
         )
         for _ in range(2):
-            drafter.verify_feedback.prepare(ids, slots, num_extends=0)
+            drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
         assert (
             drafter.prepare_decode_graph_token_layout(
                 ctx, actual_bs=actual, padded_bs=padded
@@ -581,4 +589,81 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
         counts = drafter._verify_indptr[: padded + 1].diff().cpu().tolist()
         assert counts[-1] == 1
         assert sum(counts) == 12
+    torch.distributed.barrier()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) < 2,
+    reason="requires torchrun with multiple GPUs",
+)
+@torch.inference_mode()
+def test_local_graph_device_budget_runs_independently_per_rank():
+    """Verify DP-local ranks select independent GPU budgets without Gloo."""
+    world = int(os.environ["WORLD_SIZE"])
+    rank = int(os.environ["RANK"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    mapping = Mapping(
+        rank=rank,
+        world_size=world,
+        attn_tp_size=1,
+        attn_dp_size=world,
+        moe_ep_size=world,
+    )
+    process_group_manager.init_distributed(
+        mapping,
+        distributed_init_method="env://",
+        backend="nccl",
+        timeout=120,
+        device_id=torch.device("cuda", local_rank),
+    )
+    process_group_manager.init_process_group(tuple(range(world)), backend="nccl")
+    drafter = _make_drafter(mapping)
+    drafter.dp_local_graph = True
+    drafter.adaptive_min_batch_size = 1
+    drafter.adaptive_verify = drafter._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 1, 6, 0.02)
+    )
+    drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
+    drafter.input_buffers.req_pool_indices_buf[:4].copy_(
+        torch.arange(4, dtype=torch.int32, device="cuda")
+    )
+    drafter._confidence_admission_ids = [None] * 4
+    stream = torch.cuda.Stream()
+    pool = torch.cuda.graph_pool_handle()
+    drafter.capture_round_graphs(4, stream=stream, pool=pool)
+    preferred = 12 if rank % 2 == 0 else 8
+    drafter.install_verify_calibration(
+        (VerifyCalibration(4, 1, 16384, 6, 100.0, ((preferred, 1.0),), 8),),
+        policy_ms=0.0,
+    )
+    ids, slots = [f"dev-{rank}-{i}" for i in range(4)], list(range(4))
+    drafter.prepare_request_state(ids, slots, num_extends=4)
+    drafter.confidence_scores.fill_(0.0)
+    drafter.input_buffers.seq_lens_buf[:4].fill_(120)
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=4,
+        num_extends=0,
+        input_num_tokens=24,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 4, 6),
+        global_bs=[4] * world,
+        global_num_decodes=[4] * world,
+        global_num_tokens=[24] * world,
+        all_decode_or_idle=True,
+    )
+    drafter.finish_round(ctx, graph_bs=4)
+    assert not drafter.adaptive_verify.pending
+    torch.cuda.synchronize()
+    drafter.prepare_request_state(ids, slots, num_extends=0)
+    with _strict_serving_sync():
+        selected = drafter.prepare_decode_graph_token_layout(
+            ctx, actual_bs=4, padded_bs=4
+        )
+    assert selected == preferred
+    gathered = [None] * world
+    torch.distributed.all_gather_object(gathered, selected)
+    assert gathered == [12 if peer % 2 == 0 else 8 for peer in range(world)]
     torch.distributed.barrier()

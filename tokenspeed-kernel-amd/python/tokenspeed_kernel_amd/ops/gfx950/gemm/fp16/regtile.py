@@ -94,6 +94,56 @@ def _load_k_tile(base, offs, t, BLOCK_K: gl.constexpr, CACHE: gl.constexpr):
     )
 
 
+@gluon.jit
+def _k_tile_step(
+    acc,
+    a,
+    b,
+    a_regs,
+    b_regs,
+    smem_a,
+    smem_b,
+    a_base,
+    b_base,
+    a_offs,
+    b_offs,
+    t,
+    SLOT: gl.constexpr,
+    BUFFER: gl.constexpr,
+    K_TILES: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    DOT_A: gl.constexpr,
+    DOT_B: gl.constexpr,
+    CD: gl.constexpr,
+):
+    """Accumulate K tile ``t`` and stage K tile ``t + 1`` in LDS ``BUFFER``.
+
+    Register ``SLOT`` holds K tile ``t + 1`` and is refilled with the K tile
+    one prefetch depth (the register count) further on. ``BUFFER`` must be
+    ``(t + 1) % 2``: until the barrier, other waves may still be reading K
+    tile ``t`` from the other buffer.
+    """
+    depth: gl.constexpr = len(a_regs)
+    acc = cdna4.mfma(a, b, acc, cd_regclass=CD)
+    smem_a.index(BUFFER).store(a_regs[SLOT])
+    smem_b.index(BUFFER).store(b_regs[SLOT])
+    t_next = gl.minimum(t + 1 + depth, K_TILES - 1)
+    a_regs = (
+        a_regs[:SLOT]
+        + (_load_k_tile(a_base, a_offs, t_next, BLOCK_K, ""),)
+        + a_regs[SLOT + 1 :]
+    )
+    b_regs = (
+        b_regs[:SLOT]
+        + (_load_k_tile(b_base, b_offs, t_next, BLOCK_K, ".cg"),)
+        + b_regs[SLOT + 1 :]
+    )
+    gl.barrier()
+    a = smem_a.index(BUFFER).load(DOT_A)
+    b = smem_b.index(BUFFER).permute([1, 0]).load(DOT_B)
+    return acc, a, b, a_regs, b_regs
+
+
 @gluon.jit(
     launch_metadata=_regtile_launch_metadata,
     do_not_specialize=("M", "a_ptr", "b_ptr", "c_ptr"),
@@ -125,6 +175,16 @@ def gluon_mm_a16w16_regtile_gfx950(
     gl.static_assert(K % BLOCK_K == 0, "register-staged GEMM needs whole K tiles")
     K_TILES: gl.constexpr = K // BLOCK_K
     gl.static_assert(K_TILES % DEPTH == 0, "DEPTH must divide the K tiles")
+    gl.static_assert(DEPTH < K_TILES, "the prologue requests K tiles 1 to DEPTH")
+    # K tiles the loop body unrolls: a multiple of DEPTH, so that step d uses
+    # register d % DEPTH, and even, so that K tile t is always in LDS buffer
+    # t % 2. The K tiles an odd tile count leaves over follow the loop.
+    PERIOD: gl.constexpr = DEPTH if DEPTH % 2 == 0 else 2 * DEPTH
+    gl.static_assert(
+        PERIOD % 2 == 0 and PERIOD % DEPTH == 0,
+        "the LDS buffers alternate by K tile only over an even unroll",
+    )
+    TAIL_TILES: gl.constexpr = K_TILES % PERIOD
     CD: gl.constexpr = "a" if ACC_AGPR else None
 
     pid = gl.program_id(axis=0)
@@ -195,25 +255,51 @@ def gluon_mm_a16w16_regtile_gfx950(
     # into the freed registers; one barrier, then tile t + 1 is read back.
     # Buffer (t + 1) % 2 was last read for tile t - 1, before the previous
     # barrier. Past the last tile the loads repeat it and nothing reads them.
-    for t0 in range(0, K_TILES, DEPTH):
-        for d in gl.static_range(DEPTH):
-            acc = cdna4.mfma(a, b, acc, cd_regclass=CD)
-            smem_a.index((d + 1) % 2).store(a_regs[d])
-            smem_b.index((d + 1) % 2).store(b_regs[d])
-            t_next = gl.minimum(t0 + d + 1 + DEPTH, K_TILES - 1)
-            a_regs = (
-                a_regs[:d]
-                + (_load_k_tile(a_base, a_offs, t_next, BLOCK_K, ""),)
-                + a_regs[d + 1 :]
+    for t0 in range(0, K_TILES - TAIL_TILES, PERIOD):
+        for d in gl.static_range(PERIOD):
+            acc, a, b, a_regs, b_regs = _k_tile_step(
+                acc,
+                a,
+                b,
+                a_regs,
+                b_regs,
+                smem_a,
+                smem_b,
+                a_base,
+                b_base,
+                a_offs,
+                b_offs,
+                t0 + d,
+                d % DEPTH,
+                (d + 1) % 2,
+                K_TILES,
+                BLOCK_K,
+                dot_a,
+                dot_b,
+                CD,
             )
-            b_regs = (
-                b_regs[:d]
-                + (_load_k_tile(b_base, b_offs, t_next, BLOCK_K, ".cg"),)
-                + b_regs[d + 1 :]
-            )
-            gl.barrier()
-            a = smem_a.index((d + 1) % 2).load(dot_a)
-            b = smem_b.index((d + 1) % 2).permute([1, 0]).load(dot_b)
+    for d in gl.static_range(TAIL_TILES):
+        acc, a, b, a_regs, b_regs = _k_tile_step(
+            acc,
+            a,
+            b,
+            a_regs,
+            b_regs,
+            smem_a,
+            smem_b,
+            a_base,
+            b_base,
+            a_offs,
+            b_offs,
+            K_TILES - TAIL_TILES + d,
+            d % DEPTH,
+            (d + 1) % 2,
+            K_TILES,
+            BLOCK_K,
+            dot_a,
+            dot_b,
+            CD,
+        )
 
     # Rows of 8 contiguous outputs, 16 bytes a lane.
     lanes_n: gl.constexpr = BLOCK_N // 8 if BLOCK_N // 8 < 64 else 64
@@ -284,7 +370,10 @@ def _config(M: int, N: int, K: int, cus: int) -> _RegtileConfig:
     """Tile, K tile and prefetch depth for ``M`` rows of an ``[N, K]`` weight."""
     block_m, block_n = _tile(M, N, cus)
     stage_wide = (block_m + block_n) * 128 * 2
-    block_k = 128 if stage_wide <= _WIDE_STAGE_BYTES and K % 128 == 0 else 64
+    # K = 128 takes two K tiles of 64: the prologue stages one in LDS and
+    # requests the next, so a program needs at least two.
+    wide = stage_wide <= _WIDE_STAGE_BYTES and K % 128 == 0 and K >= 256
+    block_k = 128 if wide else 64
     stage = (block_m + block_n) * block_k * 2
     k_tiles = K // block_k
     # The deepest prefetch within the staged bytes that divides the K tiles and

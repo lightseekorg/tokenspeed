@@ -62,27 +62,4 @@ private:
     std::optional<PeerHit> hit_;
 };
 
-// The whole landed prefix is the request's own: it prefills on from there.
-struct PeerLandedEvent : InvalidTransitionHandler<PeerLandedEvent> {
-    using InvalidTransitionHandler<PeerLandedEvent>::operator();
-
-    Prefilling operator()(PeerLanding&& state) {
-        const std::int32_t reserve = state.ReserveNumTokensInNextScheduleEvent();
-        return Prefilling{std::move(state.resources), state.window, reserve};
-    }
-};
-
-// The landing fell short: its pages go back and the request is admitted
-// again, as a prompt that asked its holder already, from its local hit.
-struct PeerLandingFailedEvent : InvalidTransitionHandler<PeerLandingFailedEvent> {
-    using InvalidTransitionHandler<PeerLandingFailedEvent>::operator();
-
-    explicit PeerLandingFailedEvent(CacheCoordinator* coordinator) : coordinator_{coordinator} {}
-
-    Submitted operator()(PeerLanding&& state);
-
-private:
-    CacheCoordinator* coordinator_{};
-};
-
 }  // namespace tokenspeed::fsm

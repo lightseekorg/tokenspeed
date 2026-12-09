@@ -20,6 +20,8 @@
 
 """Layered convolution, retained recurrence and prefill ownership references."""
 
+from numbers import Integral
+
 import torch
 
 
@@ -92,11 +94,23 @@ def checked_convolution(raw, conv, *, conv_weights, bias, prefill):
             ),
         ).T.reshape_as(raw)
     else:
+        from tokenspeed_kernel.ops.attention.kda import KdaQkvRing
+
+        # Each request's ring holds its taps before row 3, as a first round's
+        # prepare seeds it.
+        ring = torch.zeros(
+            batch, width + 3, channels, device=raw.device, dtype=conv.dtype
+        )
+        ring[:, :3] = conv.transpose(1, 2)
+        heads = torch.full((batch,), 3, device=raw.device, dtype=torch.int32)
         actual = kda_verify_conv_update(
             rows,
             conv_weights,
-            pool,
             pages,
+            live_indices=pages,
+            qkv_ring=KdaQkvRing(ring, heads),
+            record_slots=pages - 1,
+            page_count=pool.shape[0],
             num_heads=channels // (3 * 128),
             head_dim=128,
             draft_token_num=width,
@@ -246,3 +260,25 @@ def kda_torch_reference(
         )
         states.append(state.clone())
     return torch.stack(outputs, 1), torch.stack(states, 1), windows
+
+
+def kda_logical_conv(backend, layer, pages, slots):
+    """Return active conv taps from the slot's QKV ring when seeded, else its page."""
+    scalar = isinstance(pages, Integral)
+    page_ids = [int(pages)] if scalar else pages
+    slot_ids = [int(slots)] if scalar else slots
+    conv = backend.kv_pool.get_component(layer, "conv_state")[page_ids].clone()
+    if backend._qkv_ring is not None:
+        ring = backend._qkv_ring[:, backend._descriptor_row_by_layer[layer]]
+        rows = ring.shape[1]
+        slot_list = (
+            slot_ids.tolist() if isinstance(slot_ids, torch.Tensor) else slot_ids
+        )
+        states = backend._retained_slot_state[slot_ids, 1].tolist()
+        for row, (slot, qkv_ring_state) in enumerate(
+            zip(slot_list, states, strict=True)
+        ):
+            if qkv_ring_state:
+                head = qkv_ring_state - 1
+                conv[row] = ring[slot, [(head - 3 + i) % rows for i in range(3)]].T
+    return conv[0] if scalar else conv

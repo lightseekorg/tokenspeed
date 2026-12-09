@@ -36,7 +36,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=20, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
 WORLD = 2
 
@@ -89,6 +89,15 @@ def _worker(rank: int, port: int, errors) -> None:
         import traceback
 
         errors[rank] = traceback.format_exc()
+    finally:
+        # Destroy the Gloo groups once _run's references are gone. Left alive
+        # to interpreter exit, a group's worker thread can abort the process
+        # ("terminate called without an active exception").
+        from tokenspeed.runtime.distributed.process_group_manager import (
+            process_group_manager,
+        )
+
+        process_group_manager.shutdown()
 
 
 def test_named_group_is_a_separate_process_group_its_backend_runs_on():

@@ -32,7 +32,7 @@ from tokenspeed.runtime.engine.memory_protocol import (
 )
 
 # CPU regressions use the runtime job's complete dependency environment.
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 def _rendezvous(rank, rendezvous, protocols):

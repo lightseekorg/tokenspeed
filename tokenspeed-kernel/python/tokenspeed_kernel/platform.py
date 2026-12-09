@@ -46,6 +46,7 @@ __all__ = [
     "current_platform",
     "max_active_ctas",
     "prepare_cuda_toolkit_env",
+    "stage_host_tensor_for_copy",
 ]
 
 
@@ -197,6 +198,10 @@ class PlatformInfo:
         return self.vendor == "ascend"
 
     @property
+    def is_ascend_950(self) -> bool:
+        return self.is_npu and self.device_name.startswith("Ascend950")
+
+    @property
     def is_cdna4(self) -> bool:
         return self.is_amd and self.arch_version == ArchVersion(9, 5)
 
@@ -237,6 +242,11 @@ class PlatformInfo:
         """Register host memory that GPU kernels will directly dereference."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
+        if self.is_ascend_950:
+            from tokenspeed_kernel_npu import host_memory
+
+            host_memory.register(tensor)
+            return
         status = torch.cuda.cudart().cudaHostRegister(
             tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0
         )
@@ -247,6 +257,11 @@ class PlatformInfo:
         """Release a host registration while its backing tensor is still alive."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
+        if self.is_ascend_950:
+            from tokenspeed_kernel_npu import host_memory
+
+            host_memory.unregister(tensor)
+            return
         status = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
         if int(status) != 0:
             raise RuntimeError(f"cudaHostUnregister failed with {status!s}")
@@ -254,6 +269,10 @@ class PlatformInfo:
     def device_visible_data_ptr(self, tensor: torch.Tensor) -> int:
         """Return a pointer value that is valid to dereference from GPU kernels."""
         ptr = tensor.data_ptr()
+        if self.is_ascend_950 and tensor.device.type == "cpu" and tensor.numel():
+            from tokenspeed_kernel_npu import host_memory
+
+            return host_memory.device_pointer(tensor)
         if self.is_amd and tensor.device.type == "cpu" and tensor.numel() > 0:
             return _hip_host_get_device_pointer(ptr)
         return ptr
@@ -397,6 +416,37 @@ def current_platform() -> PlatformInfo:
     return Platform.get()
 
 
+def stage_host_tensor_for_copy(
+    tensor: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    """Stage a pageable host tensor in pinned memory before a copy to a GPU.
+
+    HIP pins a pageable source for each copy above 64 KiB (1 MiB in ROCm 7.2),
+    about 2 ms per copy. On AMD this copies the tensor into a pinned buffer
+    that PyTorch's caching host allocator reuses.
+
+    Args:
+        tensor: Source of the upcoming copy.
+        device: Destination device of the upcoming copy.
+
+    Returns:
+        A pinned CPU copy of `tensor` on AMD when `tensor` is a pageable CPU
+        tensor and `device` is not the CPU; otherwise `tensor` unchanged.
+    """
+    if (
+        tensor.device.type != "cpu"
+        or device.type == "cpu"
+        or tensor.is_pinned()
+        or not current_platform().is_amd
+    ):
+        return tensor
+    staged = torch.empty(
+        tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
+    )
+    staged.copy_(tensor)
+    return staged
+
+
 @cache
 def max_active_ctas(kernel) -> int:
     """Return the resident CTAs per SM/CU for a compiled non-cluster kernel.
@@ -446,15 +496,36 @@ def max_active_ctas(kernel) -> int:
     return resident.value
 
 
-_pdl_enabled: bool | None = None
+# Whether PDL is requested: by default, or as last set through
+# ``pdl_enabled(overwrite)``.
+_pdl_requested = True
+# The request resolved on ``_pdl_platform``. It is resolved again whenever the
+# request changes or the current platform is another object, however the
+# platform was swapped (``Platform.override``/``reset`` or a test assigning
+# ``Platform._instance``), so a value never outlives its platform.
+_pdl_enabled = False
+_pdl_platform: PlatformInfo | None = None
 
 
 def pdl_enabled(overwrite: bool | None = None) -> bool:
-    global _pdl_enabled
+    """Whether kernels launch with PDL by default.
+
+    Args:
+        overwrite: When not None, requests (True) or declines (False) PDL from
+            now on, replacing the default request to use it.
+
+    Returns:
+        Whether PDL is requested and the current platform supports it (NVIDIA
+        Hopper or newer).
+    """
+    global _pdl_requested, _pdl_enabled, _pdl_platform
+    platform = current_platform()
     if overwrite is not None:
-        _pdl_enabled = bool(overwrite) and current_platform().is_hopper_plus
-    elif _pdl_enabled is None:
-        _pdl_enabled = current_platform().is_hopper_plus
+        _pdl_requested = bool(overwrite)
+        _pdl_platform = None
+    if platform is not _pdl_platform:
+        _pdl_enabled = _pdl_requested and platform.is_hopper_plus
+        _pdl_platform = platform
     return _pdl_enabled
 
 
@@ -863,6 +934,13 @@ def _check_nvlink_available() -> bool:
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
     candidates = []
+    # Prefer the copy the process already mapped (torch's), so the ctypes
+    # handle shares torch's HIP state instead of loading a second runtime.
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if lib_name in line:
+                candidates.append(line.split()[-1])
+                break
     torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
     if torch_hip_path.exists():
         candidates.append(str(torch_hip_path))

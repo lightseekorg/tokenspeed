@@ -24,26 +24,30 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
     _mxfp4_index_rows,
     _ue8m0_word,
+    write_global_slots,
 )
 
 _PAGE_SIZE = 64
-# Match the native paged scorer's transient score budget. Heads are gathered
-# once per API chunk; only score/selection work is split at wider histories.
+# gfx1250 keeps the native paged scorer's transient score budget and 256-query
+# API chunks; gfx950 sizes tiles by TOKENSPEED_PREFILL_INDEX_LOGITS_MB instead.
 _LOGITS_BUDGET_BYTES = 32 << 20
-_FP32_BYTES = 4
+_QUERY_CHUNK_CAP = 256
 
 
-def _score_query_tile(queries: int, width: int) -> int:
-    """Fit as many queries as possible in one bounded FP32 logits tile."""
-    return min(
-        queries,
-        max(1, _LOGITS_BUDGET_BYTES // (width * _FP32_BYTES)),
-    )
+def _score_query_tile(queries: int, width: int, budget: int | None = None) -> int:
+    """Fit as many queries as possible in one bounded FP32 logits tile.
+
+    Heads are packed once per call; only score/selection work is split at
+    wider histories. ``budget`` defaults to tiled_index_logit_rows' budget
+    (TOKENSPEED_PREFILL_INDEX_LOGITS_MB).
+    """
+    return min(queries, tiled_index_logit_rows(width, budget))
 
 
 @triton.jit(
@@ -180,16 +184,22 @@ def run_dsv41_csa2_index_topk(
     process_group,
     out,
     index_metadata,
+    slots=None,
+    *,
     launch_logits,
     select_rows,
     select_blocks,
+    legacy_tiles,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
     ``launch_logits`` scores a tile of packed queries into FP32 logits and
     writes every column the selections read (-inf where nothing is scored);
     ``select_rows`` has the ``select_rows_torch`` contract and
-    ``select_blocks`` the ``index_block_select`` contract.
+    ``select_blocks`` the ``index_block_select`` contract. ``slots`` is a
+    SelectionSlots for every query row, or None; its out receives the
+    global_slots of the selected rows. ``legacy_tiles`` keeps the fixed 32MiB
+    logits tiles and 256-query chunks instead of tiled_index_logit_rows.
     """
     del index_metadata
     out = _index_topk_outputs(
@@ -218,13 +228,15 @@ def run_dsv41_csa2_index_topk(
         else int(page_table.shape[1]) * _PAGE_SIZE
     )
 
-    tokens = index_q.shape[0]
+    tokens = page_table.shape[0]
     row_out, row_lens, block_out, block_lens = out
     if not tokens or not page_table.shape[1] or need < 1:
         row_out.fill_(-1)
         row_lens.zero_()
         block_out.fill_(-1)
         block_lens.zero_()
+        if slots is not None:
+            slots.out.fill_(-1)
         return out
 
     # Arena pages have gaps between them but contiguous bytes within each page.
@@ -236,11 +248,26 @@ def run_dsv41_csa2_index_topk(
         # loads 16-byte row chunks, so normalize only those layouts. Runtime
         # arenas align index pages to 256 bytes and never take this copy.
         cache_2d = cache_2d.contiguous()
-    query_chunk_size = min(int(query_chunk_size), 256)
+    query_chunk_size = int(query_chunk_size)
+    budget = None
+    if legacy_tiles:
+        budget = _LOGITS_BUDGET_BYTES
+        query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
     # Pack every query once; the pack also zeroes unused block lengths.
     q, w, _shards = _index_gather_heads(index_q, weights, process_group)
     values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    # Every tile has the same width, so one logits buffer serves them all; a
+    # short final tile scores into its leading rows.
+    width = need
+    score_query_tile = _score_query_tile(min(query_chunk_size, tokens), width, budget)
+    # The scorers index a tile with int32 row offsets (query row times packed
+    # query stride, and row times page-table width); keep both below 2**31.
+    row_elems = max(values[0].numel(), int(page_table.shape[1]), 1)
+    score_query_tile = max(1, min(score_query_tile, (2**31 - 1) // row_elems))
+    logits_buffer = torch.empty(
+        (score_query_tile, width), dtype=torch.float32, device=values.device
+    )
 
     for start in range(0, tokens, query_chunk_size):
         end = min(start + query_chunk_size, tokens)
@@ -256,8 +283,6 @@ def run_dsv41_csa2_index_topk(
             else candidate_blocks[start:end].contiguous()
         )
         queries = end - start
-        width = need
-        score_query_tile = _score_query_tile(queries, width)
         for query_begin in range(0, queries, score_query_tile):
             query_end = min(query_begin + score_query_tile, queries)
             output_begin = start + query_begin
@@ -266,10 +291,7 @@ def run_dsv41_csa2_index_topk(
                 None if candidates is None else candidates[query_begin:query_end]
             )
             tile_visible = visible[query_begin:query_end]
-            tile_queries = query_end - query_begin
-            logits = torch.empty(
-                (tile_queries, width), dtype=torch.float32, device=q.device
-            )
+            logits = logits_buffer[: query_end - query_begin]
             launch_logits(
                 values[output_begin:output_end],
                 scales[output_begin:output_end],
@@ -301,6 +323,17 @@ def run_dsv41_csa2_index_topk(
                     block_lens[output_begin:output_end],
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                 )
+    if slots is not None:
+        # One pass over every selected row writes the caller's slots directly.
+        write_global_slots(
+            row_out,
+            slots.positions,
+            slots.requests,
+            slots.table,
+            slots.ratio,
+            slots.pages,
+            slots.out,
+        )
     return out
 
 

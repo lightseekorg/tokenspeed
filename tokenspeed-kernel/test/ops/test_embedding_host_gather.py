@@ -98,62 +98,129 @@ def _quantized_rows(table: torch.Tensor, indices: torch.Tensor):
     ).reshape(tokens, -1)
 
 
+def _scales_as(scales: torch.Tensor, scale_layout: str) -> torch.Tensor:
+    """Reference canonical uint8 [tokens, K / 32] scales in ``scale_layout``.
+
+    Packed words hold four group exponents each, little-endian, MN-major with
+    the token count padded to four, as ``fp8_projection`` reads them.
+    """
+    if scale_layout == "canonical":
+        return scales
+    tokens, groups = scales.shape
+    words = scales.to(torch.int32).reshape(tokens, groups // 4, 4)
+    packed = words[..., 0] | words[..., 1] << 8 | words[..., 2] << 16
+    packed |= words[..., 3] << 24
+    stride = (tokens + 3) // 4 * 4
+    out = torch.zeros(groups // 4 * stride, dtype=torch.int32)
+    out = out.as_strided((tokens, groups // 4), (1, stride))
+    out.copy_(packed)
+    return out
+
+
+def _assert_scales(actual: torch.Tensor, expected: torch.Tensor, scale_layout: str):
+    """Compare gathered scales with canonical reference bytes and layout."""
+    reference = _scales_as(expected, scale_layout)
+    assert actual.dtype == reference.dtype and actual.shape == reference.shape
+    assert actual.stride() == reference.stride()
+    assert torch.equal(actual.cpu(), reference)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-def test_cuda_mxfp8_row_gather_matches_quantized_dequant(index_dtype):
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+@pytest.mark.parametrize("dim", [64, 256])
+def test_cuda_mxfp8_row_gather_matches_quantized_dequant(
+    index_dtype, scale_layout, dim
+):
+    """Verify unsorted MXFP8 gather matches quantized dequant across layouts."""
+    # D = 64 puts two lookups' exponents in one packed word.
     generator = torch.Generator().manual_seed(0)
-    table = _mxfp8_table(40, 256, generator).pin_memory()
+    table = _mxfp8_table(40, dim, generator).pin_memory()
     ids = torch.randint(0, 40, (5, 3, 4), generator=generator)
     ids[0, 1, 0], ids[2, 1, 3], ids[4, 1, 1] = -1, 40, 0
     # Rows 1 and 2 hold exponent bytes 0 and 1; gather them whatever the draw.
     ids[1, 1, 0], ids[3, 1, 2] = 1, 2
     # A layer's slice of [tokens, layers, columns] ids: not contiguous.
     indices = ids.to(device="cuda:0", dtype=index_dtype)[:, 1]
-    codes, scales = host_gather.mxfp8_row_gather(table, indices, None, None)
+    codes, scales = host_gather.mxfp8_row_gather(
+        table, indices, None, None, scale_layout=scale_layout
+    )
     expected_codes, expected_scales = _quantized_rows(table, indices)
-    assert codes.shape == (5, 4 * 256) and codes.dtype == torch.float8_e4m3fn
+    assert codes.shape == (5, 4 * dim) and codes.dtype == torch.float8_e4m3fn
     assert torch.equal(codes.view(torch.uint8).cpu(), expected_codes)
-    assert torch.equal(scales.cpu(), expected_scales)
+    _assert_scales(scales, expected_scales, scale_layout)
     # Most rows are re-scaled, not copied: the same values, new codes.
-    assert not torch.equal(scales.cpu(), table[ids[:, 1].clamp(0, 39), 256:])
+    assert not torch.equal(expected_scales, table[ids[:, 1].clamp(0, 39), dim:])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_mxfp8_row_gather_reads_rows_past_2gib():
+def test_cuda_mxfp8_row_gather_writes_packed_scales_at_the_given_stride():
+    """Verify packed gather respects a caller's wider scale word stride."""
+    # A caller's packed buffer may space its word columns wider than the
+    # token count needs; the gather writes at that stride and nowhere else.
+    generator = torch.Generator().manual_seed(6)
+    table = _mxfp8_table(40, 256, generator).pin_memory()
+    indices = torch.randint(0, 40, (5, 2), generator=generator).cuda()
+    codes = torch.empty(5, 512, dtype=torch.float8_e4m3fn, device="cuda:0")
+    storage = torch.full((4 * 12,), -1, dtype=torch.int32, device="cuda:0")
+    scales = storage.as_strided((5, 4), (1, 12))
+    host_gather.mxfp8_row_gather(table, indices, codes, scales, scale_layout="packed")
+    expected_codes, expected_scales = _quantized_rows(table, indices)
+    assert torch.equal(codes.view(torch.uint8).cpu(), expected_codes)
+    assert torch.equal(scales.cpu(), _scales_as(expected_scales, "packed"))
+    untouched = storage.view(4, 12)[:, 5:]
+    assert torch.equal(untouched, torch.full_like(untouched, -1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_mxfp8_row_gather_reads_rows_past_2gib(scale_layout):
+    """Verify unsorted MXFP8 gather addresses table rows beyond 2 GiB."""
     # Row offsets are bytes: the last rows of a 2.2 GB table lie past 2^31.
     rows = (1 << 31) // 264 + 2
     table = torch.zeros(rows, 264, dtype=torch.uint8, device="cuda:0")
     tail = _mxfp8_table(3, 256, torch.Generator().manual_seed(1))
     table[-2:] = tail[1:].cuda()
     indices = torch.tensor([[rows - 1, rows - 2]], device="cuda:0")
-    codes, scales = host_gather.mxfp8_row_gather(table, indices, None, None)
+    codes, scales = host_gather.mxfp8_row_gather(
+        table, indices, None, None, scale_layout=scale_layout
+    )
     expected_codes, expected_scales = _quantized_rows(tail, torch.tensor([[2, 1]]))
     assert torch.equal(codes.view(torch.uint8).cpu(), expected_codes)
-    assert torch.equal(scales.cpu(), expected_scales)
+    _assert_scales(scales, expected_scales, scale_layout)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_mxfp8_row_gather_does_not_recompile_per_batch():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_mxfp8_row_gather_does_not_recompile_per_batch(scale_layout):
+    """Verify unsorted MXFP8 gather reuses one binary across batch sizes."""
+    # Packed outputs space their word columns by the padded token count.
     table = _mxfp8_table(64, 256, torch.Generator().manual_seed(2)).pin_memory()
     ids = torch.randint(0, 64, (64, 2, 24), device="cuda:0")
-    codes = torch.empty(64, 24 * 256, dtype=torch.float8_e4m3fn, device="cuda:0")
-    scales = torch.empty(64, 24 * 8, dtype=torch.uint8, device="cuda:0")
-    host_gather.mxfp8_row_gather(table, ids[:3, 0], codes[:3], scales[:3])
+    host_gather.mxfp8_row_gather(
+        table, ids[:3, 0], None, None, scale_layout=scale_layout
+    )
     with assert_no_triton_compile(triton_host_gather._host_mxfp8_row_gather_kernel):
         for tokens in (1, 5, 16, 17, 64):
             host_gather.mxfp8_row_gather(
-                table, ids[:tokens, 1], codes[:tokens], scales[:tokens]
+                table, ids[:tokens, 1], None, None, scale_layout=scale_layout
             )
     torch.cuda.synchronize()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-def test_cuda_mxfp8_row_gather_sorted_path_matches_with_repeated_ids(index_dtype):
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+@pytest.mark.parametrize("dim", [64, 256])
+def test_cuda_mxfp8_row_gather_sorted_path_matches_with_repeated_ids(
+    index_dtype, scale_layout, dim
+):
+    """Verify sorted duplicate-dedup MXFP8 gather across layouts and widths."""
     # Enough entries to take the sorted path; few table rows so most ids
     # repeat and each run of equal ids is read once and copied to the rest.
+    # Packed duplicate copies move exponent bytes within shared words.
     generator = torch.Generator().manual_seed(3)
-    table = _mxfp8_table(97, 256, generator).pin_memory()
+    table = _mxfp8_table(97, dim, generator).pin_memory()
     columns = 24
     tokens = triton_host_gather._SORT_MIN_ROWS // columns + 3
     ids = torch.randint(0, 97, (tokens, 2, columns), generator=generator)
@@ -162,14 +229,18 @@ def test_cuda_mxfp8_row_gather_sorted_path_matches_with_repeated_ids(index_dtype
     ids[1, 1, 0], ids[6, 1, 7], ids[tokens - 2, 1, columns - 1] = -1, 97, -5
     indices = ids.to(device="cuda:0", dtype=index_dtype)[:, 1]
     assert indices.numel() >= triton_host_gather._SORT_MIN_ROWS
-    codes, scales = host_gather.mxfp8_row_gather(table, indices, None, None)
+    codes, scales = host_gather.mxfp8_row_gather(
+        table, indices, None, None, scale_layout=scale_layout
+    )
     expected_codes, expected_scales = _quantized_rows(table, indices)
     assert torch.equal(codes.view(torch.uint8).cpu(), expected_codes)
-    assert torch.equal(scales.cpu(), expected_scales)
+    _assert_scales(scales, expected_scales, scale_layout)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_mxfp8_row_gather_sorted_path_reads_rows_past_2gib():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_mxfp8_row_gather_sorted_path_reads_rows_past_2gib(scale_layout):
+    """Verify sorted MXFP8 gather widens int32 ids past 2 GiB byte offsets."""
     # The sorted path widens its own id load, so it needs its own far-offset
     # case: enough entries to take it, all on the last two rows of a 2.2 GB
     # table. The duplicate-copy outputs here are small; their row offsets
@@ -189,31 +260,33 @@ def test_cuda_mxfp8_row_gather_sorted_path_reads_rows_past_2gib():
     )
     indices[::3, 0] = rows - 2
     assert indices.numel() >= triton_host_gather._SORT_MIN_ROWS
-    codes, scales = host_gather.mxfp8_row_gather(table, indices, None, None)
+    codes, scales = host_gather.mxfp8_row_gather(
+        table, indices, None, None, scale_layout=scale_layout
+    )
     # Table row rows - 1 holds tail row 2, and rows - 2 holds tail row 1.
     expected_codes, expected_scales = _quantized_rows(tail, indices - (rows - 3))
     assert torch.equal(codes.view(torch.uint8).cpu(), expected_codes)
-    assert torch.equal(scales.cpu(), expected_scales)
+    _assert_scales(scales, expected_scales, scale_layout)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_mxfp8_row_gather_sorted_path_does_not_recompile_per_batch():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_mxfp8_row_gather_sorted_path_does_not_recompile_per_batch(scale_layout):
+    """Verify sorted MXFP8 gather reuses compiled binaries across batches."""
     table = _mxfp8_table(64, 256, torch.Generator().manual_seed(4)).pin_memory()
     columns = 24
     base = triton_host_gather._SORT_MIN_ROWS // columns + 1
     ids = torch.randint(0, 64, (base + 64, 2, columns), device="cuda:0")
-    codes = torch.empty(
-        base + 64, columns * 256, dtype=torch.float8_e4m3fn, device="cuda:0"
+    host_gather.mxfp8_row_gather(
+        table, ids[:base, 0], None, None, scale_layout=scale_layout
     )
-    scales = torch.empty(base + 64, columns * 8, dtype=torch.uint8, device="cuda:0")
-    host_gather.mxfp8_row_gather(table, ids[:base, 0], codes[:base], scales[:base])
     with assert_no_triton_compile(
         triton_host_gather._host_mxfp8_row_gather_kernel,
         triton_host_gather._copy_duplicate_rows_kernel,
     ):
         for tokens in (base + 2, base + 17, base + 33, base + 64):
             host_gather.mxfp8_row_gather(
-                table, ids[:tokens, 1], codes[:tokens], scales[:tokens]
+                table, ids[:tokens, 1], None, None, scale_layout=scale_layout
             )
     torch.cuda.synchronize()
 
@@ -237,7 +310,10 @@ def test_cuda_host_uint8_row_gather_does_not_recompile_across_tables():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides(
+    scale_layout,
+):
     """Warmup covers sorted, unsorted, and misaligned MXFP8 gather paths.
 
     Verifies that warming up on a small batch precompiles the unsorted,
@@ -248,7 +324,9 @@ def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides():
     warm_table = _mxfp8_table(32, 256, generator).pin_memory()
     warm_ids = torch.randint(0, 32, (2, 4), device="cuda:0", dtype=torch.int64)
     with kernel_warmup(enabled=True):
-        host_gather.mxfp8_row_gather(warm_table, warm_ids, None, None)
+        host_gather.mxfp8_row_gather(
+            warm_table, warm_ids, None, None, scale_layout=scale_layout
+        )
 
     small_table = _mxfp8_table(53, 256, generator).pin_memory()
     strided_small = torch.randint(
@@ -269,23 +347,23 @@ def test_cuda_mxfp8_row_gather_warmup_covers_sorted_threshold_and_strides():
         triton_host_gather._copy_duplicate_rows_kernel,
     ):
         small_codes, small_scales = host_gather.mxfp8_row_gather(
-            small_table, strided_small, None, None
+            small_table, strided_small, None, None, scale_layout=scale_layout
         )
         odd_codes, odd_scales = host_gather.mxfp8_row_gather(
-            small_table, odd_small, None, None
+            small_table, odd_small, None, None, scale_layout=scale_layout
         )
         large_codes, large_scales = host_gather.mxfp8_row_gather(
-            small_table, large_ids, None, None
+            small_table, large_ids, None, None, scale_layout=scale_layout
         )
     exp_small_c, exp_small_s = _quantized_rows(small_table, strided_small)
     assert torch.equal(small_codes.view(torch.uint8).cpu(), exp_small_c)
-    assert torch.equal(small_scales.cpu(), exp_small_s)
+    _assert_scales(small_scales, exp_small_s, scale_layout)
     exp_odd_c, exp_odd_s = _quantized_rows(small_table, odd_small)
     assert torch.equal(odd_codes.view(torch.uint8).cpu(), exp_odd_c)
-    assert torch.equal(odd_scales.cpu(), exp_odd_s)
+    _assert_scales(odd_scales, exp_odd_s, scale_layout)
     exp_large_c, exp_large_s = _quantized_rows(small_table, large_ids)
     assert torch.equal(large_codes.view(torch.uint8).cpu(), exp_large_c)
-    assert torch.equal(large_scales.cpu(), exp_large_s)
+    _assert_scales(large_scales, exp_large_s, scale_layout)
 
 
 def test_cpu_canonicalize_mxfp8_table_exhaustive_matches_reference():
@@ -337,13 +415,15 @@ def test_cpu_canonicalize_mxfp8_table_exhaustive_matches_reference():
 @pytest.mark.parametrize("dim", [96, 256])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("sorted_path", [False, True])
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
 def test_cuda_canonical_mxfp8_row_gather_matches_mxfp8_row_gather(
-    dim, index_dtype, sorted_path
+    dim, index_dtype, sorted_path, scale_layout
 ):
     """Verify canonical and on-demand MXFP8 gathers match on CUDA.
 
     Checks bit-for-bit parity across power-of-two and non-power-of-two widths
-    (D divisible by 32), unsorted and sorted paths, and int32/int64 indices.
+    (D divisible by 32), unsorted and sorted paths, int32/int64 indices, and
+    both scale layouts.
     """
     generator = torch.Generator().manual_seed(11 if sorted_path else 10)
     raw = _mxfp8_table(97, dim, generator).pin_memory()
@@ -360,16 +440,20 @@ def test_cuda_canonical_mxfp8_row_gather_matches_mxfp8_row_gather(
     indices = ids.to(device="cuda:0", dtype=index_dtype)[:, 1]
     assert (indices.numel() >= triton_host_gather._SORT_MIN_ROWS) == sorted_path
 
-    ref_codes, ref_scales = host_gather.mxfp8_row_gather(raw, indices, None, None)
+    ref_codes, ref_scales = host_gather.mxfp8_row_gather(
+        raw, indices, None, None, scale_layout=scale_layout
+    )
     got_codes, got_scales = host_gather.canonical_mxfp8_row_gather(
-        canonical, indices, None, None
+        canonical, indices, None, None, scale_layout=scale_layout
     )
     assert torch.equal(got_codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert got_scales.stride() == ref_scales.stride()
     assert torch.equal(got_scales, ref_scales)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_canonicalize_and_gather_reads_rows_past_2gib():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_canonicalize_and_gather_reads_rows_past_2gib(scale_layout):
     """Verify canonicalization and gather work at table offsets past 2 GiB.
 
     Checks canonicalizing and gathering tail rows beyond 2^31 bytes alongside
@@ -383,16 +467,19 @@ def test_cuda_canonicalize_and_gather_reads_rows_past_2gib():
         table, start_row=rows - 2, end_row=rows, device="cuda:0"
     )
     indices = torch.tensor([[rows - 1, rows - 2, -1, rows]], device="cuda:0")
-    codes, scales = host_gather.canonical_mxfp8_row_gather(table, indices, None, None)
+    codes, scales = host_gather.canonical_mxfp8_row_gather(
+        table, indices, None, None, scale_layout=scale_layout
+    )
     expected_codes, expected_scales = _quantized_rows(
         tail, torch.tensor([[2, 1, -1, 3]])
     )
     assert torch.equal(codes.view(torch.uint8).cpu(), expected_codes)
-    assert torch.equal(scales.cpu(), expected_scales)
+    _assert_scales(scales, expected_scales, scale_layout)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_canonical_mxfp8_does_not_recompile_per_batch():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_canonical_mxfp8_does_not_recompile_per_batch(scale_layout):
     """Verify canonicalization and gather reuse compiled Triton kernels.
 
     Checks that varying canonicalization row ranges and gather batch sizes
@@ -425,27 +512,24 @@ def test_cuda_canonical_mxfp8_does_not_recompile_per_batch():
     columns = 24
     base = triton_host_gather._SORT_MIN_ROWS // columns + 1
     ids = torch.randint(0, 64, (base + 32, 2, columns), device="cuda:0")
-    codes = torch.empty(
-        base + 32, columns * 256, dtype=torch.float8_e4m3fn, device="cuda:0"
-    )
-    scales = torch.empty(base + 32, columns * 8, dtype=torch.uint8, device="cuda:0")
-    host_gather.canonical_mxfp8_row_gather(table, ids[:3, 0], codes[:3], scales[:3])
-    host_gather.canonical_mxfp8_row_gather(
-        table, ids[:base, 0], codes[:base], scales[:base]
-    )
+    for tokens in (3, base):
+        host_gather.canonical_mxfp8_row_gather(
+            table, ids[:tokens, 0], None, None, scale_layout=scale_layout
+        )
     with assert_no_triton_compile(
         triton_host_gather._host_mxfp8_row_gather_kernel,
         triton_host_gather._copy_duplicate_rows_kernel,
     ):
         for tokens in (1, 5, 16, 64, base + 2, base + 17, base + 32):
             host_gather.canonical_mxfp8_row_gather(
-                table, ids[:tokens, 1], codes[:tokens], scales[:tokens]
+                table, ids[:tokens, 1], None, None, scale_layout=scale_layout
             )
     torch.cuda.synchronize()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_canonical_mxfp8_zero_ordinary_pool_occupancy():
+@pytest.mark.parametrize("scale_layout", ["canonical", "packed"])
+def test_cuda_canonical_mxfp8_zero_ordinary_pool_occupancy(scale_layout):
     """Verify repeated canonicalization and gather leave zero pool growth.
 
     Checks that active bytes in ordinary CUDA allocator segments
@@ -467,8 +551,37 @@ def test_cuda_canonical_mxfp8_zero_ordinary_pool_occupancy():
     for _ in range(3):
         host_gather.canonicalize_mxfp8_table(table, device="cuda:0")
         ids = torch.randint(0, 64, (16, 24), device="cuda:0")
-        codes, scales = host_gather.canonical_mxfp8_row_gather(table, ids, None, None)
+        codes, scales = host_gather.canonical_mxfp8_row_gather(
+            table, ids, None, None, scale_layout=scale_layout
+        )
         del ids, codes, scales
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         assert _ordinary_pool_bytes() == baseline
+
+
+@pytest.mark.parametrize(
+    "gather",
+    [host_gather.mxfp8_row_gather, host_gather.canonical_mxfp8_row_gather],
+)
+def test_mxfp8_row_gather_checks_scale_layout_before_launching(gather):
+    """Verify scale_layout and output-stride validation runs before launch."""
+    table = torch.zeros(4, 33, dtype=torch.uint8)  # D = 32
+    ids = torch.zeros(2, 4, dtype=torch.int64)
+    with pytest.raises(ValueError, match="scale_layout"):
+        gather(table, ids, None, None, scale_layout="swizzled")
+    # Packed words cover whole 128-element spans of a token's row.
+    with pytest.raises(ValueError, match="divisible by 128"):
+        gather(table, ids[:, :3], None, None, scale_layout="packed")
+    codes = torch.empty(2, 128, dtype=torch.float8_e4m3fn)
+    for scales in (
+        torch.empty(2, 4, dtype=torch.uint8),  # Canonical bytes.
+        torch.empty(2, 1, dtype=torch.int32),  # Word columns closer than pad4.
+        torch.empty(8, dtype=torch.int32).as_strided((2, 1), (1, 6)),
+    ):
+        with pytest.raises(ValueError, match="MN-major"):
+            gather(table, ids, codes, scales, scale_layout="packed")
+    # Correctly laid-out outputs pass every check but the device's.
+    packed = torch.empty(4, dtype=torch.int32).as_strided((2, 1), (1, 4))
+    with pytest.raises(ValueError, match="CUDA ids"):
+        gather(table, ids, codes, packed, scale_layout="packed")

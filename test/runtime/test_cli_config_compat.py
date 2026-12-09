@@ -373,7 +373,7 @@ class TestCLIConfigCompat:
             sa.resolve_memory_and_scheduling()
 
         assert (sa.max_prefill_tokens) == (8192)
-        assert (sa.chunked_prefill_size) == (8192)
+        assert (sa.chunked_prefill_size) is None
         assert not (sa.enable_mixed_batch)
 
     def test_constrained_decoding_is_internal_and_defaults_to_none(self):
@@ -555,6 +555,27 @@ class TestCLIConfigCompat:
         )
         assert (sa.synthetic_acceptance_length) is None
 
+    def test_synthetic_acceptance_length_allows_dp_sampling(self):
+        args = self._parse_args(
+            [
+                "--model",
+                "test/model",
+                "--speculative-algorithm",
+                "MTP",
+                "--sampling-backend",
+                "greedy",
+                "--dp-sampling",
+                "--synthetic-acceptance-length",
+                "2.6",
+            ]
+        )
+        sa = self._from_cli_args_no_init(args)
+        sa.resolve_basic_defaults()
+        sa.resolve_speculative_decoding()
+        assert sa.dp_sampling
+        assert sa.synthetic_acceptance_length == 2.6
+        assert sa.speculative_rejection_sample_method == "synthetic"
+
     def test_synthetic_acceptance_length_rejects_unsupported_modes(self, subtests):
         unsupported = [
             ([], "requires --sampling-backend greedy"),
@@ -562,10 +583,10 @@ class TestCLIConfigCompat:
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
                 for name in ("triton", "triton_full", "flashinfer", "flashinfer_full")
             ],
-            *[
-                (["--sampling-backend", "greedy", flag], "does not support")
-                for flag in ("--dp-sampling", "--enable-output-logprobs")
-            ],
+            (
+                ["--sampling-backend", "greedy", "--enable-output-logprobs"],
+                "does not support --enable-output-logprobs",
+            ),
             (
                 [
                     "--sampling-backend",

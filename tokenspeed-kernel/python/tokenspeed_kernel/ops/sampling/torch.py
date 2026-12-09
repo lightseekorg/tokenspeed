@@ -29,6 +29,28 @@ from tokenspeed_kernel.signature import format_signatures
 
 @register_kernel(
     "sampling",
+    "synthetic_targets",
+    name="torch_synthetic_targets",
+    solution="torch",
+    signatures=format_signatures("probs", "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
+    from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import gumbel_noise_torch
+
+    rows, _, vocab = probs.shape
+    row_ids = torch.arange(rows, device=probs.device)
+    selected = probs[row_ids, lengths.long() - 1]
+    noise = gumbel_noise_torch(
+        seeds[slots][:, None],
+        (frontiers[slots].long() + lengths)[:, None],
+        torch.arange(vocab, device=probs.device)[None, :],
+    )
+    return (selected.log() + noise).argmax(-1)
+
+
+@register_kernel(
+    "sampling",
     "block_sumexp",
     name="torch_block_sumexp",
     solution="torch",

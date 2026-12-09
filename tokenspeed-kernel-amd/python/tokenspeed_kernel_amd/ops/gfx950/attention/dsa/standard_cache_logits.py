@@ -33,6 +33,7 @@ tile is shared by the block's rows (see ``_multi_row_index_k_scores_body``);
 the ``*_fp8_rows_*`` scorers do the same over the standard fp8_scaled pages.
 """
 
+import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 
 __all__ = [
@@ -737,7 +738,12 @@ def _standard_cache_logits_body(
     gl.amd.cdna4.async_copy.wait_group(0)
 
 
-@gluon.jit
+# The logits width follows the prefix; a row tile passes slices of the row
+# bounds at any row offset.
+@gluon.jit(
+    do_not_specialize=("logits_stride", "workspace_rows"),
+    do_not_specialize_on_alignment=("row_starts", "row_ends"),
+)
 def gluon_dsa_prefill_topk_standard_gfx950(
     q,
     q_scales,
@@ -898,18 +904,85 @@ def gluon_kpool_prefill_topk_fp8_gfx950(
     )
 
 
+@gluon.constexpr_function
+def _request_lanes_layout(batch_pad, num_warps):
+    # One request per lane (more per lane past 64), every warp a copy.
+    return gl.BlockedLayout([max(1, batch_pad // 64)], [64], [num_warps], [0])
+
+
 @gluon.jit
-def gluon_kpool_prefill_topk_fp8_plan_gfx950(
+def _shared_page_id(ids_shared, index, NUM_WARPS: gl.constexpr):
+    # Every lane reads the same LDS word; the max makes it a uniform scalar.
+    read_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    indices = gl.full([1], 0, gl.int32, layout=read_layout) + index
+    return gl.max(ids_shared.gather(indices, axis=0), 0)
+
+
+@gluon.jit
+def _copy_decode_page(
+    index_k_fp8,
+    index_k_scale,
+    key_shared,
+    scale_shared,
+    stage,
+    page,
+    valid,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Copy one page's FP8 key rows and their FP32 scales into LDS ``stage``
+    as one async copy group; ``valid`` False issues an empty group."""
+    # A lane copies 16 contiguous bytes of a key row; a page's rows are contiguous.
+    key_layout: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[16, 1],
+        threads_per_warp=[HEAD_DIM // 16, 64 // (HEAD_DIM // 16)],
+        warps_per_cta=[1, NUM_WARPS],
+        order=[0, 1],
+    )
+    dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, key_layout))[:, None]
+    rows = gl.arange(0, PAGE_SIZE, layout=gl.SliceLayout(0, key_layout))[None, :]
+    key_offsets = rows * HEAD_DIM + dims
+    scale_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    scale_offsets = gl.arange(0, PAGE_SIZE, layout=scale_layout)
+    # The page base is a 64-bit scalar, so in-page offsets stay small for any plane.
+    page_keys = index_k_fp8 + page.to(gl.int64) * PAGE_STRIDE_BYTES
+    page_scales = index_k_scale + (
+        page.to(gl.int64) * (PAGE_STRIDE_BYTES // 4) + (PAGE_SIZE * HEAD_DIM) // 4
+    )
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        key_shared.index(stage),
+        page_keys,
+        key_offsets,
+        mask=(key_offsets >= 0) & valid,
+    )
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
+        scale_shared.index(stage),
+        page_scales,
+        scale_offsets,
+        mask=(scale_offsets >= 0) & valid,
+    )
+    gl.amd.cdna4.async_copy.commit_group()
+
+
+@gluon.jit
+def _score_decode_request_pages(
     q,
     q_scales,
     index_k_fp8,
     index_k_scale,
     weights,
-    pool_workspace_slots,
-    row_starts,
-    row_ends,
+    block_table,
     logits,
-    local_row_ends,
+    key_shared,
+    scale_shared,
+    ids_shared,
+    request,
+    page_begin,
+    page_end,
+    seq_len,
+    q_len_per_req,
     stride_q_row,
     stride_q_head,
     stride_q_dim,
@@ -917,73 +990,221 @@ def gluon_kpool_prefill_topk_fp8_plan_gfx950(
     stride_qs_head,
     stride_w_row,
     stride_w_head,
+    block_table_stride,
     logits_stride,
     model_scale,
-    workspace_rows,
-    pool_offset,
+    max_candidates,
     PAGE_SIZE: gl.constexpr,
     PAGE_STRIDE_BYTES: gl.constexpr,
-    POOL_SIZE: gl.constexpr,
     NUM_HEADS: gl.constexpr,
     HEAD_DIM: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    WINDOW_COLS: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    ORDERED_HEAD_FOLD: gl.constexpr,
-    USE_BUFFER_LOAD: gl.constexpr,
+    ROWS: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    RUN_PAGES: gl.constexpr,
+    Q_IS_FP8: gl.constexpr,
     USE_BUFFER_STORE: gl.constexpr,
 ):
-    row_id = gl.program_id(0)
-    workspace_start = gl.maximum(gl.load(row_starts + row_id), 0)
-    workspace_end = gl.minimum(gl.load(row_ends + row_id), workspace_rows)
-    row_pools = gl.maximum(workspace_end - workspace_start, 0)
-    local_end = gl.minimum(gl.maximum(row_pools - pool_offset, 0), WINDOW_COLS)
-    gl.store(local_row_ends + row_id, local_end)
-
-    _standard_cache_logits_body(
-        q,
-        q_scales,
-        index_k_fp8,
-        index_k_scale,
-        weights,
-        pool_workspace_slots,
-        row_starts,
-        row_ends,
-        row_ends,
-        row_ends,
-        row_ends,
-        logits,
-        stride_q_row,
-        stride_q_head,
-        stride_q_dim,
-        stride_qs_row,
-        stride_qs_head,
-        stride_w_row,
-        stride_w_head,
-        0,
-        logits_stride,
-        model_scale,
-        workspace_rows,
-        1,
-        pool_offset,
-        PAGE_SIZE,
-        PAGE_STRIDE_BYTES,
-        POOL_SIZE,
-        NUM_HEADS,
-        HEAD_DIM,
-        BLOCK_N,
-        WINDOW_COLS,
-        NUM_WARPS,
-        False,
-        True,
-        True,
-        ORDERED_HEAD_FOLD,
-        USE_BUFFER_LOAD,
-        USE_BUFFER_STORE,
+    """Score pages ``[page_begin, page_end)`` of ``request`` for all its rows:
+    each page is copied once into LDS and serves every row of the request."""
+    NUM_WARPS: gl.constexpr = WARPS_M * WARPS_N
+    Q_FORMAT: gl.constexpr = "fp8_e4m3" if Q_IS_FP8 else "bf16"
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[32, 32, 64] if Q_IS_FP8 else [32, 32, 16],
+        transposed=False,
+        warps_per_cta=[WARPS_M, WARPS_N],
     )
+    k_width: gl.constexpr = 16 if Q_IS_FP8 else 8
+    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_layout, k_width=k_width
+    )
+    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_layout, k_width=k_width
+    )
+    # The head sum's layout: scores store straight from it.
+    sum_layout: gl.constexpr = gl.sum(
+        gl.reshape(
+            gl.zeros([ROWS * 32, PAGE_SIZE], gl.float32, layout=mfma_layout),
+            [ROWS, 32, PAGE_SIZE],
+        ),
+        axis=1,
+    ).type.layout
+    local_rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, sum_layout))
+    columns = gl.arange(0, PAGE_SIZE, layout=gl.SliceLayout(0, sum_layout))
+    # Row j of a request sees its first seq_len - (q_len - 1) + j keys.
+    ends = gl.minimum(
+        gl.maximum(seq_len - (q_len_per_req - 1) + local_rows, 0), max_candidates
+    )
+    ends = gl.where(local_rows < q_len_per_req, ends, 0)
+    row_offsets = (request * q_len_per_req + local_rows).to(gl.int64) * logits_stride
+
+    pages = block_table + request.to(gl.int64) * block_table_stride
+    # Page ids reach the copies through LDS: a VMEM page-id load would share the
+    # in-order vmcnt with the key copies and drain the pipeline on every wait.
+    id_layout: gl.constexpr = gl.BlockedLayout(
+        [RUN_PAGES // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
+    id_offsets = gl.arange(0, RUN_PAGES, layout=id_layout)
+    for chunk_begin in range(page_begin, page_end, RUN_PAGES):
+        chunk_end = gl.minimum(chunk_begin + RUN_PAGES, page_end)
+        ids_shared.store(
+            gl.load(
+                pages + chunk_begin + id_offsets,
+                mask=chunk_begin + id_offsets < chunk_end,
+                other=0,
+            )
+        )
+        count = chunk_end - chunk_begin
+        for prologue in gl.static_range(NUM_STAGES - 1):
+            _copy_decode_page(
+                index_k_fp8,
+                index_k_scale,
+                key_shared,
+                scale_shared,
+                prologue,
+                _shared_page_id(ids_shared, gl.minimum(prologue, count - 1), NUM_WARPS),
+                prologue < count,
+                PAGE_SIZE,
+                PAGE_STRIDE_BYTES,
+                HEAD_DIM,
+                NUM_WARPS,
+            )
+        # The query loads behind the first copies, off the page-id -> key chain.
+        m_local = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, mfma_layout)) // 32
+        m_rows = request * q_len_per_req + m_local
+        m_valid = m_local < q_len_per_req
+        query_0, weight_0 = _load_query_group(
+            q,
+            weights,
+            q_scales,
+            m_rows,
+            m_valid,
+            0,
+            stride_q_row,
+            stride_q_head,
+            stride_q_dim,
+            stride_w_row,
+            stride_w_head,
+            stride_qs_row,
+            stride_qs_head,
+            mfma_layout,
+            dot_a_layout,
+            ROWS,
+            HEAD_DIM,
+            NUM_WARPS,
+            Q_FORMAT,
+        )
+        if NUM_HEADS == 64:
+            query_1, weight_1 = _load_query_group(
+                q,
+                weights,
+                q_scales,
+                m_rows,
+                m_valid,
+                32,
+                stride_q_row,
+                stride_q_head,
+                stride_q_dim,
+                stride_w_row,
+                stride_w_head,
+                stride_qs_row,
+                stride_qs_head,
+                mfma_layout,
+                dot_a_layout,
+                ROWS,
+                HEAD_DIM,
+                NUM_WARPS,
+                Q_FORMAT,
+            )
+        else:
+            query_1 = query_0
+            weight_1 = weight_0
+        for step in range(0, count):
+            stage = step % NUM_STAGES
+            # One copy group per iteration, empty or not, keeps NUM_STAGES - 2 in flight.
+            gl.amd.cdna4.async_copy.wait_group(NUM_STAGES - 2)
+            key = key_shared.index(stage).load(layout=dot_b_layout)
+            key_scales = scale_shared.index(stage).load(
+                layout=gl.SliceLayout(0, sum_layout)
+            )
+            ahead = step + NUM_STAGES - 1
+            _copy_decode_page(
+                index_k_fp8,
+                index_k_scale,
+                key_shared,
+                scale_shared,
+                ahead % NUM_STAGES,
+                _shared_page_id(ids_shared, gl.minimum(ahead, count - 1), NUM_WARPS),
+                ahead < count,
+                PAGE_SIZE,
+                PAGE_STRIDE_BYTES,
+                HEAD_DIM,
+                NUM_WARPS,
+            )
+            if not Q_IS_FP8:
+                key = key.to(gl.bfloat16)
+            scores = _score_rows_key_tile(
+                query_0, weight_0, key, mfma_layout, ROWS, PAGE_SIZE, Q_FORMAT
+            )
+            if NUM_HEADS == 64:
+                scores += _score_rows_key_tile(
+                    query_1, weight_1, key, mfma_layout, ROWS, PAGE_SIZE, Q_FORMAT
+                )
+            # Positive key scales apply after the head sum.
+            scores = scores * model_scale * key_scales[None, :]
+            positions = (chunk_begin + step) * PAGE_SIZE + columns
+            output_offsets = row_offsets[:, None] + positions[None, :].to(gl.int64)
+            valid = positions[None, :] < ends[:, None]
+            if USE_BUFFER_STORE:
+                gl.amd.cdna4.buffer_store(
+                    scores, ptr=logits, offsets=output_offsets.to(gl.int32), mask=valid
+                )
+            else:
+                gl.store(logits + output_offsets, scores, mask=valid)
+        # Drain the empty groups issued past the chunk.
+        gl.amd.cdna4.async_copy.wait_group(0)
 
 
-@gluon.jit
+def _standard_decode_launch_metadata(grid, kernel, args):
+    seq_lens = args["seq_lens"]
+    heads = args["NUM_HEADS"]
+    head_dim = args["HEAD_DIM"]
+    q_len = args["q_len_per_req"]
+    page_size = args["PAGE_SIZE"]
+    if torch.cuda.is_current_stream_capturing():
+        # Upper bound: every request fills the table.
+        keys = seq_lens.numel() * args["max_candidates"]
+    else:
+        lengths = seq_lens.clamp(0, args["max_candidates"]).to(torch.int64)
+        keys = int(((lengths + page_size - 1) // page_size).sum()) * page_size
+    q_bytes = 1 if args["Q_IS_FP8"] else 2
+    return {
+        "name": kernel.name,
+        ("flops8" if args["Q_IS_FP8"] else "flops16"): 2
+        * q_len
+        * keys
+        * heads
+        * head_dim,
+        # Index keys with their scales, the logits, and every program's queries.
+        "bytes": keys * (head_dim + 4)
+        + q_len * keys * 4
+        + grid[0] * q_len * heads * head_dim * q_bytes,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_standard_decode_launch_metadata,
+    do_not_specialize=(
+        "num_requests",
+        "block_table_stride",
+        "logits_stride",
+        "max_candidates",
+        "q_len_per_req",
+    ),
+    do_not_specialize_on_alignment=("seq_lens", "block_table"),
+)
 def gluon_dsa_decode_topk_standard_gfx950(
     q,
     q_scales,
@@ -993,6 +1214,7 @@ def gluon_dsa_decode_topk_standard_gfx950(
     seq_lens,
     block_table,
     logits,
+    num_requests,
     stride_q_row,
     stride_q_head,
     stride_q_dim,
@@ -1009,54 +1231,113 @@ def gluon_dsa_decode_topk_standard_gfx950(
     PAGE_STRIDE_BYTES: gl.constexpr,
     NUM_HEADS: gl.constexpr,
     HEAD_DIM: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    CHUNK_N: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
+    ROWS: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    RUN_PAGES: gl.constexpr,
+    BATCH_PAD: gl.constexpr,
     Q_IS_FP8: gl.constexpr,
-    USE_BUFFER_LOAD: gl.constexpr,
     USE_BUFFER_STORE: gl.constexpr,
 ):
-    _standard_cache_logits_body(
-        q,
-        q_scales,
-        index_k_fp8,
-        index_k_scale,
-        weights,
-        block_table,
-        seq_lens,
-        seq_lens,
-        seq_lens,
-        seq_lens,
-        block_table,
-        logits,
-        stride_q_row,
-        stride_q_head,
-        stride_q_dim,
-        stride_qs_row,
-        stride_qs_head,
-        stride_w_row,
-        stride_w_head,
-        block_table_stride,
-        logits_stride,
-        model_scale,
-        max_candidates,
-        q_len_per_req,
-        0,
-        PAGE_SIZE,
-        PAGE_STRIDE_BYTES,
-        1,
-        NUM_HEADS,
-        HEAD_DIM,
-        BLOCK_N,
-        CHUNK_N,
-        NUM_WARPS,
-        Q_IS_FP8,
-        False,
-        False,
-        False,
-        USE_BUFFER_LOAD,
-        USE_BUFFER_STORE,
+    """Decode scorer over the standard fp8_scaled paged plane.
+
+    Launch on a 1-D grid sized to the GPU, ``ROWS >= q_len_per_req`` and
+    ``BATCH_PAD >= num_requests`` (a power of two, at least 64). The batch's
+    pages, request after request, split into one equal run per program, so a
+    long request takes more programs rather than longer ones and the grid
+    never follows the block table's width. A program scores its run's pages
+    for every row of their request: each page (``PAGE_SIZE`` FP8 key rows,
+    then their FP32 scales, ``PAGE_STRIDE_BYTES`` apart) is copied into LDS
+    once and multiplied against all the rows' heads. Row ``j`` of request
+    ``r`` writes ``logits[r * q_len_per_req + j, s]`` for its first
+    ``seq_lens[r] - (q_len_per_req - 1) + j`` positions ``s`` only.
+
+    ``Q_IS_FP8`` takes E4M3 ``q`` with FP32 ``q_scales[row, head]`` on the
+    FP8 MFMA; otherwise ``q`` is BF16 and keys widen to BF16.
+    """
+    NUM_WARPS: gl.constexpr = WARPS_M * WARPS_N
+    gl.static_assert(BATCH_PAD % 64 == 0, "requests fill whole lanes")
+    request_layout: gl.constexpr = _request_lanes_layout(BATCH_PAD, NUM_WARPS)
+    requests = gl.arange(0, BATCH_PAD, layout=request_layout)
+    request_lens = gl.load(
+        seq_lens + requests, mask=requests < num_requests, other=0
+    ).to(gl.int32)
+    # A request's last row sees all its seq_len keys.
+    request_pages = gl.cdiv(
+        gl.minimum(gl.maximum(request_lens, 0), max_candidates), PAGE_SIZE
     )
+    request_last = gl.associative_scan(request_pages, 0, _add_i32)
+    total = gl.max(request_last, 0)
+    per = gl.cdiv(total, gl.num_programs(0))
+    position = gl.program_id(0) * per
+    run_end = gl.minimum(position + per, total)
+
+    key_shared = gl.allocate_shared_memory(
+        index_k_fp8.type.element_ty,
+        [NUM_STAGES, HEAD_DIM, PAGE_SIZE],
+        # XOR-swizzled 16-byte chunks spread 16 consecutive keys over all LDS banks.
+        layout=gl.SwizzledSharedLayout(
+            vec=16, per_phase=1, max_phase=HEAD_DIM // 16, order=[0, 1]
+        ),
+    )
+    scale_shared = gl.allocate_shared_memory(
+        index_k_scale.type.element_ty,
+        [NUM_STAGES, PAGE_SIZE],
+        layout=gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[0]),
+    )
+    ids_shared = gl.allocate_shared_memory(
+        gl.int32,
+        [RUN_PAGES],
+        layout=gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[0]),
+    )
+    # A run that crosses a request boundary scores each request's part in turn.
+    while position < run_end:
+        request = gl.sum((request_last <= position).to(gl.int32), 0)
+        mine = requests == request
+        last = gl.sum(gl.where(mine, request_last, 0), 0)
+        first = last - gl.sum(gl.where(mine, request_pages, 0), 0)
+        part_end = gl.minimum(run_end, last)
+        _score_decode_request_pages(
+            q,
+            q_scales,
+            index_k_fp8,
+            index_k_scale,
+            weights,
+            block_table,
+            logits,
+            key_shared,
+            scale_shared,
+            ids_shared,
+            request,
+            position - first,
+            part_end - first,
+            gl.sum(gl.where(mine, request_lens, 0), 0),
+            q_len_per_req,
+            stride_q_row,
+            stride_q_head,
+            stride_q_dim,
+            stride_qs_row,
+            stride_qs_head,
+            stride_w_row,
+            stride_w_head,
+            block_table_stride,
+            logits_stride,
+            model_scale,
+            max_candidates,
+            PAGE_SIZE,
+            PAGE_STRIDE_BYTES,
+            NUM_HEADS,
+            HEAD_DIM,
+            ROWS,
+            WARPS_M,
+            WARPS_N,
+            NUM_STAGES,
+            RUN_PAGES,
+            Q_IS_FP8,
+            USE_BUFFER_STORE,
+        )
+        position = part_end
 
 
 def _bf16_index_k_launch_metadata(grid, kernel, args):
@@ -1278,6 +1559,36 @@ def _score_rows_key_tile(
     head_scores = _relu_f32(head_scores)
     contributions = head_scores * head_weights[:, None]
     return gl.sum(gl.reshape(contributions, [ROWS, 32, BLOCK_N]), axis=1)
+
+
+@gluon.jit
+def _add_f32(a, b):
+    return a + b
+
+
+@gluon.jit
+def _score_rows_key_tile_ordered_head_fold(
+    query,
+    head_weights,
+    key,
+    mfma_layout: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+):
+    # _score_rows_key_tile with each row's 32 signed head contributions added
+    # in logical head order. One thread holds a (row, key)'s 32 heads; its
+    # inclusive scan accumulates them sequentially, and the last head's prefix
+    # is the ordered sum. Picking it with a sum of zeros keeps it exact and
+    # maps an all-zero -0.0 to +0.0, as a fold starting from zero gives.
+    accumulator = gl.zeros([ROWS * 32, BLOCK_N], dtype=gl.float32, layout=mfma_layout)
+    head_scores = _relu_f32(gl.amd.cdna4.mfma(query, key, accumulator))
+    contributions = gl.reshape(head_scores * head_weights[:, None], [ROWS, 32, BLOCK_N])
+    fold_layout: gl.constexpr = _kpool_fold_layout(gl.num_warps())
+    prefixes = gl.associative_scan(
+        gl.convert_layout(contributions, fold_layout), 1, _add_f32
+    )
+    heads = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(2, fold_layout)))
+    return gl.sum(gl.where(heads[None, :, None] == 31, prefixes, 0.0), axis=1)
 
 
 @gluon.jit
@@ -1993,7 +2304,8 @@ def _multi_row_index_k_scores_body(
 
 @gluon.jit(
     launch_metadata=_bf16_index_k_launch_metadata,
-    do_not_specialize=("num_rows", "num_candidates"),
+    do_not_specialize=("num_rows", "num_candidates", "logits_stride"),
+    do_not_specialize_on_alignment=("row_starts", "row_ends"),
 )
 def gluon_dsa_prefill_topk_bf16_gfx950(
     q,
@@ -2184,7 +2496,8 @@ def _fp8_index_k_launch_metadata(grid, kernel, args):
 
 @gluon.jit(
     launch_metadata=_fp8_index_k_launch_metadata,
-    do_not_specialize=("num_rows", "num_candidates"),
+    do_not_specialize=("num_rows", "num_candidates", "logits_stride"),
+    do_not_specialize_on_alignment=("row_starts", "row_ends"),
 )
 def gluon_dsa_prefill_topk_fp8_rows_gfx950(
     q,
@@ -2375,6 +2688,414 @@ def gluon_dsa_owned_prefill_topk_fp8_rows_gfx950(
         True,
         True,
     )
+
+
+@gluon.constexpr_function
+def _kpool_fold_layout(num_warps):
+    # One thread holds a (row, key)'s 32 heads (_score_rows_key_tile_ordered_head_fold).
+    return gl.BlockedLayout(
+        size_per_thread=[1, 32, 1],
+        threads_per_warp=[1, 1, 64],
+        warps_per_cta=[num_warps, 1, 1],
+        order=[2, 1, 0],
+    )
+
+
+@gluon.jit
+def _copy_kpool_key_tile(
+    index_k_fp8,
+    key_shared,
+    buffer_id,
+    row_shared,
+    tile_id,
+    tile_start,
+    candidate_end,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    CHUNK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    USE_BUFFER_LOAD: gl.constexpr,
+):
+    # _copy_key_tile over the chunk's staged key-row offsets (16-byte units):
+    # a lane copies 16 bytes of a row. Copies past the chunk are masked and
+    # clamp their offset reads into the buffer.
+    blocked: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[16, 1],
+        threads_per_warp=[HEAD_DIM // 16, 64 // (HEAD_DIM // 16)],
+        warps_per_cta=[1, NUM_WARPS],
+        order=[0, 1],
+    )
+    dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(1, blocked))[:, None]
+    columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, blocked))
+    valid = (tile_start + columns < candidate_end)[None, :]
+    row_tile = gl.minimum(tile_id, CHUNK_N // BLOCK_N - 1)
+    rows = row_shared.gather(row_tile * BLOCK_N + columns, axis=0)[None, :] * 16
+    if USE_BUFFER_LOAD:
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            key_shared.index(buffer_id), index_k_fp8, rows + dims, mask=valid
+        )
+    else:
+        gl.amd.cdna4.async_copy.global_load_to_shared(
+            key_shared.index(buffer_id), index_k_fp8 + (rows + dims), mask=valid
+        )
+    gl.amd.cdna4.async_copy.commit_group()
+
+
+@gluon.jit
+def _score_kpool_window_chunk(
+    index_k_fp8,
+    index_k_scale,
+    pool_workspace_slots,
+    logits,
+    query,
+    head_weights,
+    lo,
+    hi,
+    row_offsets,
+    model_scale,
+    candidate_start,
+    candidate_end,
+    mfma_layout: gl.constexpr,
+    dot_b_layout: gl.constexpr,
+    score_layout: gl.constexpr,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    CHUNK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    ORDERED_HEAD_FOLD: gl.constexpr,
+    USE_BUFFER_LOAD: gl.constexpr,
+    USE_BUFFER_STORE: gl.constexpr,
+):
+    """Score workspace positions [candidate_start, candidate_end) for a row block.
+
+    ``_score_candidate_chunk``'s key pipeline for BF16 KPool queries; the
+    scores stay in the head reduction's ``score_layout`` (rows ``lo``,
+    ``hi`` and ``row_offsets`` too), so stores need no LDS layout change.
+    """
+    # Row offsets and scales stay in LDS so their reads never queue behind key
+    # copies on the shared vmcnt.
+    slot_positions = candidate_start + gl.arange(
+        0, CHUNK_N, layout=gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    )
+    slot_valid = slot_positions < candidate_end
+    slot_values = gl.amd.cdna4.buffer_load(
+        ptr=pool_workspace_slots, offsets=slot_positions, mask=slot_valid, other=0
+    ).to(gl.int32)
+    flat_layout: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=1, per_phase=1, max_phase=1, order=[0]
+    )
+    # Each slot's page and row, resolved once per chunk instead of per key
+    # copy: the copies read the row's offset in 16-byte units (64-bit past a
+    # 2 GiB view; scaling it back keeps the 16-byte alignment visible) and the
+    # scale loads its FP32 offset. A page's scales follow its FP8 rows.
+    tl.static_assert(PAGE_STRIDE_BYTES % 16 == 0 and HEAD_DIM % 16 == 0)
+    slots = slot_values
+    if not USE_BUFFER_LOAD:
+        slots = slots.to(gl.int64)
+    pages = slots // PAGE_SIZE
+    page_rows = slots - pages * PAGE_SIZE
+    key_rows = pages * (PAGE_STRIDE_BYTES // 16) + page_rows * (HEAD_DIM // 16)
+    row_shared = gl.allocate_shared_memory(
+        key_rows.dtype, [CHUNK_N], layout=flat_layout, value=key_rows
+    )
+    scale_offsets = (
+        pages * (PAGE_STRIDE_BYTES // 4) + (PAGE_SIZE * HEAD_DIM) // 4 + page_rows
+    )
+    if USE_BUFFER_LOAD:
+        scale_values = gl.amd.cdna4.buffer_load(
+            ptr=index_k_scale, offsets=scale_offsets, mask=slot_valid, other=0
+        )
+    else:
+        scale_values = gl.load(index_k_scale + scale_offsets, mask=slot_valid, other=0)
+    scale_shared = gl.allocate_shared_memory(
+        index_k_scale.type.element_ty, [CHUNK_N], layout=flat_layout, value=scale_values
+    )
+    # XOR-swizzled 16-byte chunks spread 16 consecutive keys over all LDS banks.
+    key_shared = gl.allocate_shared_memory(
+        index_k_fp8.type.element_ty,
+        [NUM_STAGES, HEAD_DIM, BLOCK_N],
+        layout=gl.SwizzledSharedLayout(
+            vec=16, per_phase=1, max_phase=HEAD_DIM // 16, order=[0, 1]
+        ),
+    )
+    tile_count = tl.cdiv(candidate_end - candidate_start, BLOCK_N)
+    columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, score_layout))
+    for stage in gl.static_range(NUM_STAGES - 1):
+        _copy_kpool_key_tile(
+            index_k_fp8,
+            key_shared,
+            stage,
+            row_shared,
+            stage,
+            candidate_start + stage * BLOCK_N,
+            candidate_end,
+            HEAD_DIM,
+            BLOCK_N,
+            CHUNK_N,
+            NUM_WARPS,
+            USE_BUFFER_LOAD,
+        )
+
+    for tile_id in tl.range(0, tile_count):
+        tile_start = candidate_start + tile_id * BLOCK_N
+        # One copy group per iteration, masked or not, so NUM_STAGES - 2 stay in flight.
+        gl.amd.cdna4.async_copy.wait_group(NUM_STAGES - 2)
+        key = key_shared.index(tile_id % NUM_STAGES).load(layout=dot_b_layout)
+        key = key.to(gl.bfloat16)
+        _copy_kpool_key_tile(
+            index_k_fp8,
+            key_shared,
+            (tile_id + NUM_STAGES - 1) % NUM_STAGES,
+            row_shared,
+            tile_id + NUM_STAGES - 1,
+            tile_start + (NUM_STAGES - 1) * BLOCK_N,
+            candidate_end,
+            HEAD_DIM,
+            BLOCK_N,
+            CHUNK_N,
+            NUM_WARPS,
+            USE_BUFFER_LOAD,
+        )
+        if ORDERED_HEAD_FOLD:
+            scores = _score_rows_key_tile_ordered_head_fold(
+                query, head_weights, key, mfma_layout, ROWS, BLOCK_N
+            )
+        else:
+            scores = _score_rows_key_tile(
+                query, head_weights, key, mfma_layout, ROWS, BLOCK_N, "bf16"
+            )
+        scores = gl.convert_layout(scores, score_layout)
+        key_scales = scale_shared.gather(tile_id * BLOCK_N + columns, axis=0)
+        scores = scores * key_scales[None, :] * model_scale
+        positions = tile_start + columns
+        valid = (
+            (positions[None, :] >= lo[:, None])
+            & (positions[None, :] < hi[:, None])
+            & (positions < candidate_end)[None, :]
+        )
+        output_offsets = row_offsets[:, None] + positions[None, :].to(gl.int64)
+        if USE_BUFFER_STORE:
+            gl.amd.cdna4.buffer_store(
+                scores, ptr=logits, offsets=output_offsets.to(gl.int32), mask=valid
+            )
+        else:
+            gl.store(logits + output_offsets, scores, mask=valid)
+    # Drain the masked copies issued past the span.
+    gl.amd.cdna4.async_copy.wait_group(0)
+
+
+def _kpool_plan_launch_metadata(grid, kernel, args):
+    rows = args["num_rows"]
+    head_dim = args["HEAD_DIM"]
+    cols = args["window_cols"]
+    # Upper bound: every row scores the whole window; a key row is its FP8
+    # bytes and FP32 scale, read once per row block.
+    return {
+        "name": kernel.name,
+        "flops16": 2 * rows * 32 * head_dim * cols,
+        "bytes": grid[0] * cols * (head_dim + 4)
+        + grid[1] * rows * 32 * head_dim * 2
+        + rows * cols * 4,
+    }
+
+
+# The window offset and width follow the batch's prefixes, and row tiles pass
+# slices of the row metadata at any row offset.
+@gluon.jit(
+    launch_metadata=_kpool_plan_launch_metadata,
+    do_not_specialize=(
+        "num_rows",
+        "logits_stride",
+        "workspace_rows",
+        "pool_offset",
+        "window_cols",
+        "chunk_cols",
+    ),
+    do_not_specialize_on_alignment=(
+        "q",
+        "weights",
+        "row_starts",
+        "row_ends",
+        "local_row_ends",
+    ),
+)
+def gluon_kpool_prefill_topk_fp8_plan_gfx950(
+    q,
+    weights,
+    index_k_fp8,
+    index_k_scale,
+    pool_workspace_slots,
+    row_starts,
+    row_ends,
+    logits,
+    local_row_ends,
+    num_rows,
+    stride_q_row,
+    stride_q_head,
+    stride_q_dim,
+    stride_w_row,
+    stride_w_head,
+    logits_stride,
+    model_scale,
+    workspace_rows,
+    pool_offset,
+    window_cols,
+    chunk_cols,
+    PAGE_SIZE: gl.constexpr,
+    PAGE_STRIDE_BYTES: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    CHUNK_N: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    ORDERED_HEAD_FOLD: gl.constexpr,
+    USE_BUFFER_LOAD: gl.constexpr,
+    USE_BUFFER_STORE: gl.constexpr,
+):
+    """Score one window of every query row's KPool prefix with BF16 queries.
+
+    Launch on ``(cdiv(num_rows, ROWS), splits)`` with ``WARPS_M`` warps.
+    Row ``t`` sees workspace rows ``[row_starts[t], row_ends[t])`` (clamped
+    to ``workspace_rows``); its window is its own pools ``[pool_offset,
+    pool_offset + window_cols)``, stored at ``logits[t, 0:count]`` with
+    ``local_row_ends[t] = count``. Program ``(i, j)`` scores rows
+    ``[i * ROWS, (i + 1) * ROWS)`` over window chunks ``j, j + splits, ...``
+    of ``chunk_cols`` columns (a multiple of ``BLOCK_N`` of at most
+    ``CHUNK_N``, the staged key rows) and shares every gathered key tile
+    across its rows. A score is ``(sum_h w[t, h] * relu(q[t, h] . k) * key_scale) *
+    model_scale``, its heads added in the MFMA layout's tree order or, with
+    ``ORDERED_HEAD_FOLD``, in logical head order.
+    """
+    row_block = gl.program_id(0)
+    split = gl.program_id(1)
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[32, 32, 16],
+        transposed=False,
+        warps_per_cta=[WARPS_M, 1],
+    )
+    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_layout, k_width=8
+    )
+    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_layout, k_width=8
+    )
+    # The head reduction's own layout; row metadata lives there too.
+    if ORDERED_HEAD_FOLD:
+        score_layout: gl.constexpr = gl.SliceLayout(1, _kpool_fold_layout(WARPS_M))
+    else:
+        tree_probe = gl.sum(
+            gl.reshape(
+                gl.zeros([ROWS * 32, BLOCK_N], dtype=gl.float32, layout=mfma_layout),
+                [ROWS, 32, BLOCK_N],
+            ),
+            axis=1,
+        )
+        score_layout: gl.constexpr = tree_probe.type.layout
+
+    rows = row_block * ROWS + gl.arange(0, ROWS, layout=gl.SliceLayout(1, score_layout))
+    row_valid = rows < num_rows
+    starts = gl.maximum(
+        gl.amd.cdna4.buffer_load(ptr=row_starts, offsets=rows, mask=row_valid, other=0),
+        0,
+    )
+    ends = gl.minimum(
+        gl.amd.cdna4.buffer_load(ptr=row_ends, offsets=rows, mask=row_valid, other=0),
+        workspace_rows,
+    )
+    # Row t's window holds workspace positions [lo, lo + count).
+    lo = starts + pool_offset
+    count = gl.minimum(gl.maximum(ends - lo, 0), window_cols)
+    if split == 0:
+        gl.amd.cdna4.buffer_store(
+            count, ptr=local_row_ends, offsets=rows, mask=row_valid
+        )
+    count = gl.where(row_valid, count, 0)
+    # Program j takes every splits-th chunk of the window, starting with
+    # chunk j: the resident programs then sweep neighboring chunks together
+    # and share their keys in L2.
+    splits = gl.num_programs(1)
+    # Programs whose first chunk is past every row's window store nothing.
+    if gl.max(count, axis=0) <= split * chunk_cols:
+        return
+
+    m_rows = (
+        row_block * ROWS
+        + gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, mfma_layout)) // 32
+    )
+    query, head_weights = _load_query_group(
+        q,
+        weights,
+        weights,
+        m_rows,
+        m_rows < num_rows,
+        0,
+        stride_q_row,
+        stride_q_head,
+        stride_q_dim,
+        stride_w_row,
+        stride_w_head,
+        0,
+        0,
+        mfma_layout,
+        dot_a_layout,
+        ROWS,
+        HEAD_DIM,
+        WARPS_M,
+        "bf16",
+    )
+    # Window column = workspace position - lo.
+    row_offsets = rows.to(gl.int64) * logits_stride - lo.to(gl.int64)
+    hi = lo + count
+    no_request = 2147483647
+    previous = gl.min(gl.where(row_valid, starts, no_request), axis=0) - 1
+    # A request's rows share their starts. One pass per request in the block,
+    # in ascending order, scans the run's windows; other rows are masked.
+    for _ in range(0, ROWS):
+        request = gl.min(
+            gl.where(row_valid & (starts > previous), starts, no_request), axis=0
+        )
+        if request < no_request:
+            in_run = row_valid & (starts == request)
+            run_lo = request + pool_offset
+            run_end = run_lo + gl.max(gl.where(in_run, count, 0), axis=0)
+            for chunk_start in range(
+                run_lo + split * chunk_cols, run_end, splits * chunk_cols
+            ):
+                _score_kpool_window_chunk(
+                    index_k_fp8,
+                    index_k_scale,
+                    pool_workspace_slots,
+                    logits,
+                    query,
+                    head_weights,
+                    gl.where(in_run, lo, no_request),
+                    gl.where(in_run, hi, 0),
+                    row_offsets,
+                    model_scale,
+                    chunk_start,
+                    gl.minimum(run_end, chunk_start + chunk_cols),
+                    mfma_layout,
+                    dot_b_layout,
+                    score_layout,
+                    PAGE_SIZE,
+                    PAGE_STRIDE_BYTES,
+                    HEAD_DIM,
+                    ROWS,
+                    BLOCK_N,
+                    CHUNK_N,
+                    WARPS_M,
+                    NUM_STAGES,
+                    ORDERED_HEAD_FOLD,
+                    USE_BUFFER_LOAD,
+                    USE_BUFFER_STORE,
+                )
+        previous = request
 
 
 @gluon.jit

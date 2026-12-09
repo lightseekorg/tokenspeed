@@ -24,6 +24,7 @@ register_cuda_ci(
     suite="runtime-1gpu",
     disabled_on_runners=["amd-*", "h100-*"],
     disabled_on_runners_reason="Qwen3.5 FP8 VLM requires NVIDIA Blackwell.",
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
 )
 
 MODEL = os.environ.get("QWEN35_VLM_E2E_MODEL", "Qwen/Qwen3.5-35B-A3B-FP8")

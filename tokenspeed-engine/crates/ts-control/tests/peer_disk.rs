@@ -107,7 +107,7 @@ fn scheduler(name: &str, incarnation: u64, holder: bool) -> Scheduler {
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.num_disk_pages = {disk_pages}\n\
              cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
-                                             max_host_blocks=4, max_write_host_blocks=2,\n\
+                                             max_host_blocks=6, max_write_host_blocks=6,\n\
                                              max_queued_cleanings=64, min_prefetch_tokens=1,\n\
                                              wait_timeout_us=10_000_000, ready_timeout_us=10_000_000,\n\
                                              min_clean_tokens=0, require_reuse_for_cleaning=False)\n\
@@ -118,7 +118,7 @@ fn scheduler(name: &str, incarnation: u64, holder: bool) -> Scheduler {
     } else {
         "cfg.num_device_pages = 64\n\
          cfg.num_snapshot_pages = 1\n\
-         cfg.disable_l2_cache = True\n\
+         cfg.disable_l2_cache = False; cfg.num_host_pages = 9; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
          device_pages = 64"
             .to_owned()
     };
@@ -139,8 +139,8 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity={PAGE
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
                                 soft_pin_us=1_000_000, hard_pin_us=1_000_000,
                                 lookup_timeout_us=1_000_000, min_fetch_tokens={PAGE},
-                                landing_tier=ts.PeerLandingTier.Device, max_host_landing_blocks=0,
-                                host_ready_timeout_us=0, versioned_shards=True)
+                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={HOST_BLOCKS} * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}], host_rank_count=1,
+                                host_ready_timeout_us=1_000_000, versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#
         );
@@ -178,7 +178,7 @@ fn geometry(base: u64, push: &str) -> RankGeometry {
             bytes: BLOCK_BYTES as u64,
         }],
         host: Some(HostPool {
-            address: 0,
+            address: base + (DEVICE_PAGES * BLOCK_BYTES) as u64,
             groups: vec![HostGroup {
                 parent_bytes: BLOCK_BYTES as u64,
                 packing: 1,
@@ -245,7 +245,7 @@ struct Replica {
     name: String,
     scheduler: Arc<Mutex<Scheduler>>,
     peer: Peer,
-    disk: Option<(DiskTier, Memory, ScratchFile)>,
+    disk: Option<(DiskTier, Arc<parking_lot::Mutex<Memory>>, ScratchFile)>,
     acks: Vec<CacheEvent>,
     in_flight: HashMap<u64, DiskOpView>,
     /// The bytes each cleaned Disk block holds.
@@ -264,7 +264,9 @@ impl Replica {
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
             let file = ScratchFile(dir.join(format!("ts-peer-disk-{}", std::process::id())));
-            let host = Memory::map(HOST_BLOCKS * BLOCK_BYTES).unwrap();
+            let host = Arc::new(parking_lot::Mutex::new(
+                Memory::map(HOST_BLOCKS * BLOCK_BYTES).unwrap(),
+            ));
             let tier = DiskTier::start(
                 &DiskSettings {
                     file: file.0.clone(),
@@ -276,10 +278,14 @@ impl Replica {
                         max_io_bytes: 1 << 20,
                         write_bytes_per_second: 1 << 30,
                     },
-                    host: HostBuffer {
-                        base: host.address(),
-                        len: host.size(),
+                    host: {
+                        let host = host.lock();
+                        HostBuffer {
+                            base: host.address(),
+                            len: host.size(),
+                        }
                     },
+                    host_owner: host.clone(),
                     host_layout: layout(HOST_BLOCKS),
                     disk_layout: layout(DISK_BLOCKS),
                     max_operations: 4,
@@ -324,7 +330,7 @@ impl Replica {
                 geometry: geometry.clone(),
                 bounds: vec![(HOST_BLOCKS + 1) as i64],
                 disk_bounds: Vec::new(),
-                regions: vec![(base, (DEVICE_PAGES * BLOCK_BYTES) as u64)],
+                regions: vec![(base, ((DEVICE_PAGES + HOST_BLOCKS) * BLOCK_BYTES) as u64)],
             };
             Arc::new(
                 RegisteredReplica::register(
@@ -367,14 +373,16 @@ impl Replica {
     fn round(&mut self) -> (Vec<(String, i32)>, Vec<PeerFetchView>) {
         let mut scheduler = self.scheduler.lock();
         if let Some((disk, host, _)) = &mut self.disk {
-            let storage = disk.agree(&[disk.report()], true, true).unwrap();
+            let report = disk.report();
+            let storage = disk.agree(&[report], true, true).unwrap();
             for done in &storage.disk_done {
                 assert!(done.success, "Disk operation {} failed", done.op_id);
                 let op = self.in_flight.remove(&done.op_id).expect("a started op");
                 if op.kind == DiskOpKind::Write {
                     // The Host copy may be dropped now; the Disk holds it.
                     for &block in &op.host_blocks {
-                        host.write_at((block as usize - 1) * BLOCK_BYTES, &[0; BLOCK_BYTES]);
+                        host.lock()
+                            .write_at((block as usize - 1) * BLOCK_BYTES, &[0; BLOCK_BYTES]);
                     }
                 }
             }
@@ -397,7 +405,8 @@ impl Replica {
                     for row in 0..op.group_ids.len() {
                         let page = vec![self.next_pattern; BLOCK_BYTES];
                         self.next_pattern = self.next_pattern.wrapping_add(1).max(1);
-                        host.write_at((op.host_blocks[row] as usize - 1) * BLOCK_BYTES, &page);
+                        host.lock()
+                            .write_at((op.host_blocks[row] as usize - 1) * BLOCK_BYTES, &page);
                         self.on_disk.insert(op.disk_blocks[row], page);
                     }
                 }
@@ -487,18 +496,18 @@ impl Replica {
         self.finish(request);
     }
 
-    /// Runs rounds until every queued cleaning is written.
+    /// Runs rounds until every residency cleaning write has settled.
     fn settle(&mut self) {
         let start = Instant::now();
-        while !self.in_flight.is_empty()
-            || !self.acks.is_empty()
-            || self.scheduler.lock().disk_stats().queued_cleanings > 0
-        {
+        loop {
+            self.round();
+            if self.in_flight.is_empty() && self.acks.is_empty() {
+                return;
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "cleaning stalled"
             );
-            self.round();
             std::thread::sleep(Duration::from_millis(1));
         }
     }

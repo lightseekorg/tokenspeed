@@ -31,6 +31,7 @@ import enum
 import logging
 
 import torch
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend.base import (
@@ -136,6 +137,8 @@ class AutoBackend(CommBackend):
         self._shard_exchanges: dict[tuple[Group, int], object] = {}
         # One-hop LL exchanges of small payloads (prepare_small_exchange).
         self._small_exchanges: dict[Group, object] = {}
+        # One-hop LL broadcasts from a group's first rank (prepare_broadcast).
+        self._broadcasts: dict[Group, object] = {}
 
     @property
     def nccl(self) -> NcclBackend:
@@ -356,10 +359,16 @@ class AutoBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
-            return self._rsag.token_all_gather(tensor, group, scattered_num_tokens)
-        return self._nccl.token_all_gather(tensor, group, scattered_num_tokens)
+            return self._rsag.token_all_gather(
+                tensor, group, scattered_num_tokens, safe=safe
+            )
+        return self._nccl.token_all_gather(
+            tensor, group, scattered_num_tokens, safe=safe
+        )
 
     def token_reduce_scatter(
         self,
@@ -384,8 +393,11 @@ class AutoBackend(CommBackend):
             if self._force_deterministic_rsag():
                 return None
             return self._trtllm_ar.prepared_lamport_all_gather(group, dtype)
+        # Unlike the all-reduce gates, gathers keep spanning groups on NCCL even
+        # where Iris maps other nodes: the column gather is unvalidated across
+        # the gfx1250 fabric.
         if (
-            not current_platform().is_cdna4
+            not iris_kernels_supported(current_platform())
             or len(group) not in (4, 8)
             or self._force_deterministic_rsag()
             or self._group_spans_nodes(group)
@@ -395,6 +407,18 @@ class AutoBackend(CommBackend):
         return self._iris.get_prepared_all_gather(group, dtype)
 
     def broadcast_from_first_rank(self, tensor: torch.Tensor, group: Group) -> bool:
+        state = self._broadcasts.get(group)
+        # Only the size decides, which every rank of a call shares.
+        if state is not None and state.serves(tensor.numel() * tensor.element_size()):
+            from tokenspeed_kernel.ops.communication.cute_dsl import (
+                cute_dsl_ll_broadcast,
+            )
+
+            target = _aligned(tensor)
+            cute_dsl_ll_broadcast(state, target)
+            if target is not tensor:
+                tensor.copy_(target)
+            return True
         if (
             not current_platform().is_cdna4
             or len(group) not in (4, 8)
@@ -405,6 +429,11 @@ class AutoBackend(CommBackend):
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         return self._iris.try_word_max(words, group)
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        if not self.can_prepare_all_reduce_buffers(group, torch.bfloat16):
+            return False
+        return self._iris.prepare_word_max(group, max_rows)
 
     def all_reduce(
         self,
@@ -554,8 +583,7 @@ class AutoBackend(CommBackend):
         Return None unless AMD uses a node-local tiered route without trtllm.
         """
         # The fused mHC kernel runs only on gfx950, which keeps groups spanning
-        # nodes on NCCL. Like the producer-direct and gather paths below, it
-        # stays node-local even where the Iris all-reduce spans trays.
+        # nodes on NCCL. It stays node-local even where the Iris all-reduce spans trays.
         if (
             not current_platform().is_amd
             or self.route(Collective.ALL_REDUCE, tensor, group) is not Route.TIERED
@@ -619,13 +647,14 @@ class AutoBackend(CommBackend):
         if (
             self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
             or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
             return False
         if current_platform().is_amd:
-            return self._iris.can_acquire_outputs(shapes, like, group, op=op)
+            return self._iris.can_acquire_outputs(
+                shapes, like, group, spans_nodes=self._group_spans_nodes(group), op=op
+            )
         return self._iris.can_acquire_all_reduce_outputs(shapes, like, group, op=op)
 
     def acquire_all_reduce_outputs(
@@ -641,24 +670,15 @@ class AutoBackend(CommBackend):
         if (
             self._force_deterministic_rsag()
             or self._batch_invariant_collectives()
-            or self._group_spans_nodes(group)
             or not self._iris_reaches(group)
             or self._trtllm_ar.has_trtllm_ar(group)
         ):
             return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        if current_platform().is_amd and not self._iris.can_acquire_outputs(
-            shapes,
-            like,
-            group,
-            op=op,
-        ):
-            return super().acquire_all_reduce_outputs(shapes, like, group, op=op)
-        return self._iris.acquire_all_reduce_outputs(
-            shapes,
-            like,
-            group,
-            op=op,
-        )
+        if current_platform().is_amd:
+            return self._iris.acquire_outputs(
+                shapes, like, group, spans_nodes=self._group_spans_nodes(group), op=op
+            )
+        return self._iris.acquire_all_reduce_outputs(shapes, like, group, op=op)
 
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
@@ -668,8 +688,9 @@ class AutoBackend(CommBackend):
             and tensor.dim() == 2
             and dim in (-1, tensor.dim() - 1)
         ):
+            # Spanning groups stay off Iris here too; see get_prepared_all_gather.
             if (
-                current_platform().is_cdna4
+                iris_kernels_supported(current_platform())
                 and not self._group_spans_nodes(group)
                 and self._iris_reaches(group)
                 and not self._trtllm_ar.has_trtllm_ar(group)
@@ -804,6 +825,30 @@ class AutoBackend(CommBackend):
         self._small_exchanges[group] = state
         return True
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
+        if group in self._broadcasts:
+            return self._broadcasts[group].cap_bytes >= cap_bytes
+        if len(group) < 2 or not current_platform().is_nvidia:
+            return False
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            create_ll_broadcast_state,
+        )
+
+        process_group = pg_manager.get_process_group("gloo", group)
+        state = create_ll_broadcast_state(
+            process_group,
+            torch.device("cuda", torch.cuda.current_device()),
+            root=torch.distributed.get_group_rank(process_group, group[0]),
+            cap_bytes=cap_bytes,
+            timeout_ns=timeout_ns,
+            eligible=not self._force_deterministic_rsag(),
+        )
+        if state is None:
+            return False
+        self._broadcasts[group] = state
+        return True
+
     def all_gather_float_words_single(
         self, output: torch.Tensor, input: torch.Tensor, group: Group
     ) -> None:
@@ -919,13 +964,21 @@ class AutoBackend(CommBackend):
 
         device = torch.device("cuda", torch.cuda.current_device())
         sms = torch.cuda.get_device_properties(device).multi_processor_count
-        self._shard_exchanges[(group, channels)] = TokenSpeedA2ALamportState(
+        state = TokenSpeedA2ALamportState(
             pg_manager.get_device_process_group(group),
             max_rows,
             channels,
             device,
             min(128, sms),
         )
+        # Use the projection backend's chunk transition for large exchanges.
+        chunk_threshold_bytes = 8 * 2**20 + 1
+        if (
+            max_rows * channels * 2 >= chunk_threshold_bytes
+            and channels % (8 * world_size) == 0
+        ):
+            state.prepare_chunk_exchange(chunk_threshold_bytes)
+        self._shard_exchanges[(group, channels)] = state
         return True
 
     def try_shard_exchange(

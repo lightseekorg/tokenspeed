@@ -3,6 +3,19 @@
 TRT-LLM's DeepSeek V3 fused-A projection and cuBLASLt NVFP4 GEMM provider are
 built into tokenspeed-kernel's CUDA extension, adapted from TensorRT-LLM.
 
+## BF16 projection-add3
+
+`kimi3_latent_projection_add3` selects `cute_dsl` automatically for Blackwell
+BF16 inputs with the TMA-required alignment. Explicit `solution="cute_dsl"`
+selects the same implementation. `thirdparty/cute_dsl/linear_add3.py` launches
+a CUTLASS-based projection with two residual additions, using the MLA GEMM+gate
+pipeline as its foundation.
+The projection rounds to BF16 before FP32 residual additions and the BF16 store.
+The launcher selects tiles and residual loads from the row count and GEMM aspect
+ratio. Startup kernel warmup compiles and loads the finite configurations for
+each model weight; row counts and strides remain runtime arguments. The launcher
+honors the process PDL setting.
+
 ## Blackwell block-FP8 automatic selection
 
 For standard FP32-scaled 128x128 block-FP8 GEMM on SM10x, automatic selection
@@ -43,7 +56,11 @@ therefore remains eligible for optimized GEMM; prequantized strided FP8 operands
 still require a compatible fallback.
 The same applies to UE8M0 group-32 online quantization when the dense input
 has unit inner stride; that quantizer supports row strides and emits contiguous
-FP8 values.
+FP8 values. A kernel with the `a16_activations` feature takes the 16-bit rows
+instead and `mm` skips the quantizer: on gfx950 the FP32-scaled block GEMM
+(`gluon_mm_fp8_blockscale_gfx950`) quantizes them itself, bitwise as the
+token-group quantizer does, in its decode kernel at the shapes where that
+measured faster (AMD ops README).
 
 Output and scale constraints differ by backend. CuTe-DSL and DeepGEMM require
 a contiguous output; CuTe-DSL also requires 16-byte alignment. Triton writes
@@ -131,7 +148,7 @@ unless it runs a row count that selects them. The AMD ops README records the ker
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
 
-#### hipBLASLt-free Qwen4 serving (gfx950)
+### hipBLASLt-free Qwen4 serving (gfx950)
 
 hipBLASLt is the performance bar and the oracle of the gfx950 Gluon GEMMs,
 not a serving path: on the Qwen4-35B-A3B projections the registry's
@@ -296,10 +313,13 @@ either kind (rocBLAS ones are named `Gemm_Rocblas_*`).
 tuning tool are in `_hipblaslt/tuning.py`. Tuned files are committed in
 `_hipblaslt/configs/`, one per GPU architecture:
 `gcn_arch=`*`architecture`*`.csv` serves every GPU whose `gcnArchName` equals
-the file's `GCN_ARCH_NAME` stamp. TunableOp checks solutions against the
-architecture and library builds stamped in a file, and the file is chosen by
-that stamp alone, never by `torch.cuda.get_device_name()`, which some drivers
-report as a generic `AMD Radeon Graphics`. Every GPU model of an architecture
+the file's `GCN_ARCH_NAME` stamp. A file has one section per software stack:
+the `Validator` rows TunableOp writes (PyTorch, HIP, hipBLASLt and rocBLAS
+builds, and the architecture), then the GEMM rows tuned on that stack, so the
+ROCm 7.2 and TheRock builds each keep their own rows. TunableOp checks
+solutions against the stamp, and the file is chosen by the architecture stamp
+alone, never by `torch.cuda.get_device_name()`, which some drivers report as a
+generic `AMD Radeon Graphics`. Every GPU model of an architecture
 loads the same solution rows. A row may change result
 bits against the default solution, within BF16 rounding, but it must be
 correct on every GPU model of the architecture and not slower than the
@@ -307,16 +327,16 @@ default on any of them.
 
 Serving loads its GPU's architecture file (`find_hipblaslt_tuned_file`)
 automatically, through `hipblaslt.py`, once per process and before graph
-capture, and replays it read-only through PyTorch TunableOp. GEMMs the file
-does not list keep the default solution. Serving never rewrites the file, and
+capture, and replays the section of the running stack read-only through
+PyTorch TunableOp. GEMMs the section does not list keep the default solution. Serving never rewrites the file, and
 tunes only with the opt-in switch below. An architecture without a file logs a
 warning that its GEMMs run untuned and keeps the defaults.
 
-A results file is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS
-versions and the GPU architecture stamped in its `Validator` rows. On any
-mismatch the whole file is ignored with one warning and every GEMM keeps the
-default. Regenerate the file after changing the stack, on an idle GPU of the
-serving type, for each weight shape `N x K` and each row count to cover
+A section is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS versions
+and the GPU architecture stamped in its `Validator` rows. When no section
+matches the running stack, the file is ignored with one warning and every GEMM
+keeps the default. Tune a section for each serving stack, on an idle GPU of
+the serving type, for each weight shape `N x K` and each row count to cover
 (captured verify or decode token counts):
 
 ```bash
@@ -326,9 +346,10 @@ python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning --dtype bfloat16 \
 ```
 
 Without `--out`, the tool writes the architecture file of the GPU it runs on
-in `_hipblaslt/configs/`. If the file exists with the running stack's stamp,
-its GEMMs are kept and only new ones are timed; on another stack the tool
-stops, and the file must be deleted to re-tune. Before committing new rows,
+in `_hipblaslt/configs/`. If the file has a section with the running stack's
+stamp, its GEMMs are kept and only new ones are timed; otherwise the tool adds
+a section. Sections of other stacks are kept as they are; delete a section to
+re-tune its GEMMs. Before committing new rows,
 check each on every GPU model of the architecture: drop a row that is slower
 than the default on any of them. Tuning rotates weight copies through
 `--cold-bytes`, so each timing reads the weight from HBM as a serving step
@@ -341,8 +362,9 @@ During kernel warmup, before graph capture, serving then runs one eager
 decode step per captured batch size inside `hipblaslt_online_tuning()`:
 TunableOp times every solution of each GEMM it has no entry for, with the
 same rotating cold-weight buffer as the tool (512 MiB), and keeps the
-fastest. GEMMs the file lists are not re-timed, and a file from another stack
-is still ignored, so then every GEMM of those steps is tuned. Tuning stops
+fastest. GEMMs the loaded section lists are not re-timed, and a file with no section
+for the running stack is still ignored, so then every GEMM of those steps is
+tuned. Tuning stops
 before capture; the picks stay in the process and nothing is written, the
 committed file included. The cost is startup time on every start and every
 rank, and picks may differ between starts and ranks within BF16 rounding;
@@ -425,9 +447,34 @@ BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight
 scales) reads directly, so no quantization kernel runs between the two.
 
-DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
+On Ascend 950, DeepGEMM-Ascend reads the grouped and dense weight scales as
+int16 views of the canonical UE8M0 bytes. After inverse RoPE, CANN quantizes
+32-channel activation blocks. The grouped FP8 einsum writes E4M3 output and
+int16 scales directly to the dense FP8 GEMM. The dense projection returns
+BF16. The two projections share the scale layout through
+`prepare_fp8_projection(..., upstream_scales=...)`. This path exercises the
+one-token and maximum-token shapes at warmup. Standalone V4.1 dense
+projections use the same registered operation. A BF16 input is quantized
+in 32-channel groups, while a prequantized input passes its existing scale
+bytes. Main and index Q can share one GEMM when both consume the same
+normalized query rows. The combined operand stores the two canonical
+checkpoint weights and scales in adjacent rows.
+
+On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
+
+## MXFP8 (1x32 UE8M0) startup warmup
+
+`flashinfer_mm_mxfp8` uses FlashInfer's CuTe DSL runner, which compiles each
+tactic, and its cluster probe, on first execution. When startup loads a
+persisted autotune cache or runs without autotuning, only the warmup batch's
+row count runs. During `kernel_warmup(enabled=True)`, each new
+`(device, N, K, dtype, out_dtype)` shape also runs FlashInfer's hybrid token
+buckets up to `max(M, get_autotune_max_num_tokens())` under lookup-only
+`autotune(tune_mode=False, ...)`. Every cached or default serving tactic then
+compiles before serving starts, without profiling; its scratch rows are freed
+when the call returns.
 
 ## Small-N BF16 Split-K policy
 

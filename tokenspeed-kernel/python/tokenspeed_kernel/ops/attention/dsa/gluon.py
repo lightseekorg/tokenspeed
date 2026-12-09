@@ -32,6 +32,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 if current_platform().is_amd:
     _DSA_FULL_TOPK_WIDTHS = frozenset({512, 1024, 2048, 2049, 2050, 2051})
@@ -85,6 +86,12 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_standard_gfx950 as _dsa_prefill_topk_standard_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+        set_topk_workspace_region,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.union_prefill import (
+        launch_gluon_dsa_prefill_union_gfx950 as _dsa_prefill_union_impl,
+    )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_decode_gfx1250 as _dsa_decode_gfx1250_impl,
     )
@@ -103,6 +110,10 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_standard_gfx1250 as _dsa_prefill_topk_standard_gfx1250_impl,
     )
+
+    # The gfx950 top-k's cached per-stream workspaces follow the zeroed-state
+    # region, as the split-K partials do.
+    add_state_region_setter(set_topk_workspace_region)
 
     @register_kernel(
         "attention",
@@ -124,7 +135,9 @@ if current_platform().is_amd:
                 for weight_dtype in (torch.bfloat16, torch.float32)
             }
         ),
-        priority=Priority.SPECIALIZED + 1,
+        # Above the fp8_rows decode leaf (+2): faster for E4M3 queries at every
+        # measured shape but 64 heads x 8 rows a request at batch 1-2.
+        priority=Priority.SPECIALIZED + 3,
         traits={
             "logits_dtype": frozenset({torch.float32}),
             "q_len": frozenset(range(1, 9)),
@@ -134,6 +147,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_decode_topk_standard_gfx950(
@@ -170,6 +184,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_prefill_topk_standard_gfx950(
@@ -281,6 +296,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"fp8_scaled"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_prefill_topk_fp8_rows_gfx950(
@@ -318,6 +334,7 @@ if current_platform().is_amd:
             "topk": frozenset({512, 1024, 2048}),
             "index_k_format": frozenset({"mxfp4"}),
             "index_k_layout": frozenset({"packed", "page_planar"}),
+            "slot_order": frozenset({"selection", "sorted"}),
         },
     )
     def gluon_dsa_prefill_topk_mxfp4_rows_gfx950(
@@ -696,6 +713,57 @@ if current_platform().is_amd:
         del slot_order
         kwargs.pop("kv_seq_lens", None)
         return _dsa_prefill_impl(*args, warm_split_variants=is_warming_up(), **kwargs)
+
+    @register_kernel(
+        "attention",
+        "dsa_prefill",
+        name="gluon_dsa_prefill_union_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(q=dense_tensor_format(torch.float8_e4m3fn)),
+                format_signature(q=dense_tensor_format(torch.float8_e5m2)),
+            }
+        ),
+        # Above gluon_dsa_prefill_fp8_dense_gfx950: faster at GLM-5.3's prefill
+        # shapes (8192 rows over 2048 slots) at 16 and 8 heads, where adjacent
+        # rows share most of their keys. Rows that share almost none run 2-4%
+        # slower, and launches of a few hundred rows slower still, even with
+        # shared keys (see the ops README).
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            "q_len": frozenset({1}),
+            "qk_nope_head_dim": frozenset({128, 192, 256}),
+            "kv_lora_rank": frozenset({512}),
+            "qk_rope_head_dim": frozenset({64}),
+            "page_size": frozenset({64}),
+            "topk": _DSA_PREFILL_TOPK_WIDTHS,
+            "has_kv_cache": frozenset({True}),
+            "has_sparse_kv_cache": frozenset({False}),
+            "logit_cap": frozenset({False}),
+            "return_lse": frozenset({False, True}),
+            "topk_layout": frozenset({"global_slots"}),
+            # A program walks the union of adjacent rows' selections, so a
+            # row's slots meet in an order (and tiles) its neighbours shape.
+            "slot_order": frozenset({"selection"}),
+        },
+    )
+    def gluon_dsa_prefill_union_gfx950(
+        *args,
+        enable_pdl: bool = False,
+        slot_order: str,
+        kv_seq_lens: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        # The core gathers the selected slots' rows directly: physical KV
+        # lengths and PDL do not apply.
+        del enable_pdl, slot_order, kv_seq_lens
+        return _dsa_prefill_union_impl(*args, **kwargs)
 
     @register_kernel(
         "attention",

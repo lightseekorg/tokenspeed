@@ -333,9 +333,10 @@ _STREAM_ROWS: dict[tuple[int, int], tuple[int, int]] = {
     # MTP fc, 8 MB weight: 0.67-0.69x at 17-32 rows.
     (2048, 2048): (17, 32),
     # QSA indexer projection, 2.6 MB weight: 0.79-0.91x the decode GEMM at
-    # 17-64 rows (4.7-5.1 us against 5.2-5.6 us for its measured config) (hipBLASLt is faster from 80); 0.94-0.99x hipBLASLt at 65-73
-    # rows (four placements at every row; from 74 the stream GEMM is up to 8%
-    # slower and the direct-to-LDS GEMM ties hipBLASLt).
+    # 17-64 rows (4.7-5.1 us against 5.2-5.6 us for its measured config);
+    # 0.94-0.99x hipBLASLt at 65-73 rows (four placements at every row;
+    # hipBLASLt is faster from 80, and from 74 the stream GEMM is up to 8%
+    # slower while the direct-to-LDS GEMM ties hipBLASLt).
     (640, 2048): (17, 73),
     # MTP draft layer's shared expert (BF16 checkpoint): gate|up, 4 MB weight,
     # 0.66-0.85x hipBLASLt at 17-64 rows; down, 2 MB weight, 0.65-0.67x.

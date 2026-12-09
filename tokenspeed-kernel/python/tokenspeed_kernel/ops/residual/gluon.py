@@ -80,7 +80,7 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         priority=Priority.SPECIALIZED,
         traits={
             "delta_compatible": frozenset({True}),
-            "fused_output_norm": frozenset({True}),
+            "fused_output_norm": frozenset({False, True}),
             "has_delta": frozenset({False, True}),
             "hidden_dimension_contiguous": frozenset({True}),
             "inputs_on_same_gpu": frozenset({True}),
@@ -105,8 +105,6 @@ if _attn_res_rmsnorm_gfx950_impl is not None:
         block_write_idx: int,
     ) -> torch.Tensor:
         """Adapt block-major runtime storage to the Gluon token-major kernel."""
-        if out_norm_weight is None:
-            raise ValueError("Gluon AttnRes forward requires an output RMSNorm")
         return _attn_res_rmsnorm_gfx950_impl(
             layer_residual=layer_residual,
             block_residual=block_residual.transpose(0, 1),
@@ -194,41 +192,50 @@ else:
 
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
-        gluon_mhc_pre_reduce_apply_gfx950 as _mhc_pre_reduce_apply_impl,
+        launch_gluon_mhc_pre_decode_gfx950 as _mhc_pre_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         launch_gluon_mhc_prefill_gfx950 as _mhc_prefill_impl,
     )
 
+    _MHC_PRE_SIGNATURES = frozenset(
+        {
+            format_signature(
+                residual=dense_tensor_format(torch.bfloat16),
+                fn=dense_tensor_format(torch.float32),
+                hc_scale=dense_tensor_format(torch.float32),
+                hc_base=dense_tensor_format(torch.float32),
+            )
+        }
+    )
+    # Decode-sized batches: one CTA per token mixes the streams after the
+    # split-K projection. Up to 256 rows it beats the separate projection,
+    # reduction and RMSNorm kernels; larger batches take the prefill kernel.
+    _MHC_PRE_DECODE_TRAITS = {
+        "num_tokens_max": frozenset({256}),
+        # The FP8 groups and the projection's K tiles; one CTA keeps a row
+        # of up to 8192 values in registers.
+        "hidden_size_align": frozenset({128}),
+        "hidden_size_max": frozenset({8192}),
+        "buffer_offsets_fit_int32": frozenset({True}),
+        "hc_mult": frozenset({4}),
+    }
+
     @register_kernel(
         "residual",
         "mhc_pre",
-        name="gluon_mhc_pre_gfx950",
+        name="gluon_mhc_pre_decode_gfx950",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
             max_arch_version=ArchVersion(9, 5),
             vendors=frozenset({"amd"}),
         ),
-        signatures=frozenset(
-            {
-                format_signature(
-                    residual=dense_tensor_format(torch.bfloat16),
-                    fn=dense_tensor_format(torch.float32),
-                    hc_scale=dense_tensor_format(torch.float32),
-                    hc_base=dense_tensor_format(torch.float32),
-                )
-            }
-        ),
-        traits={
-            "num_tokens": frozenset(range(1, 65)),
-            "hc_mult": frozenset({4}),
-            "hidden_size": frozenset({4096, 7168}),
-            "sinkhorn_iters": frozenset({20}),
-        },
+        signatures=_MHC_PRE_SIGNATURES,
+        traits=_MHC_PRE_DECODE_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_pre_gfx950(
+    def gluon_mhc_pre_decode_gfx950(
         residual: torch.Tensor,
         fn: torch.Tensor,
         hc_scale: torch.Tensor,
@@ -239,8 +246,9 @@ if current_platform().is_amd:
         norm_weight: torch.Tensor | None,
         norm_eps: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run split-K prenorm with a GFX950 Gluon reduction/Sinkhorn stage."""
-        return _mhc_pre_impl(
+        """Run the GFX950 split-K projection, then the per-token coefficients,
+        stream collapse and optional RMSNorm in a second launch."""
+        return _mhc_pre_decode_impl(
             residual,
             fn,
             hc_scale,
@@ -248,10 +256,49 @@ if current_platform().is_amd:
             rms_eps,
             hc_eps,
             sinkhorn_iters,
-            _mhc_prenorm_gemm_triton,
-            pre_reduce_apply_impl=_mhc_pre_reduce_apply_impl,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
+            norm_weight,
+            norm_eps,
+            quantize=False,
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_pre_fp8_group128",
+        name="gluon_mhc_pre_decode_fp8_group128_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_MHC_PRE_SIGNATURES,
+        traits=_MHC_PRE_DECODE_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_pre_decode_fp8_group128_gfx950(
+        residual: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``gluon_mhc_pre_decode_gfx950`` with RMSNorm whose second launch also
+        writes the layer input's group-128 E4M3 codes and FP32 scales."""
+        return _mhc_pre_decode_impl(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            quantize=True,
         )
 
     @register_kernel(

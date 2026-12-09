@@ -37,6 +37,8 @@
 
 namespace tokenspeed {
 
+enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled };
+
 // Resolved once after startup validation. Legacy binding fields below remain
 // input adapters; production, publication and retention consume these contracts.
 struct CheckpointProductionConfig {
@@ -105,8 +107,8 @@ struct SchedulerConfig {
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
     bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
     // The Host pool's blocks in its densest group: its usable parents times
-    // the largest host_group_packing. The bound on the Host credits of L3,
-    // the Disk tier and peer Host landings, which count blocks in any group:
+    // the largest host_group_packing. The bound on the Host credits of L3
+    // and the Disk tier, which count blocks in any group:
     // a hybrid model's read holds every KV page under the State checkpoint it
     // reaches.
     std::int64_t HostBlockCapacity() const {
@@ -193,11 +195,10 @@ struct SchedulerConfig {
     std::optional<PrefillSchedulingPolicyKind> prefill_scheduling_policy;
     // Legacy selector, used only when prefill_scheduling_policy is absent.
     // P and fused roles: rank new local prefills by work after Device/Host
-    // prefix reuse, keeping stable ties and resident chunks first. Only the
-    // oldest waiting prompt counts successful later first admissions; after
-    // eight, it gains selection priority. Off preserves submission order.
+    // prefix reuse, keeping resident chunks first. Off preserves submission order.
     // See docs/design/scheduler.md section 1.1.
     bool enable_short_prefill_first{false};
+    ShortPrefillAging short_prefill_aging{ShortPrefillAging::kBypass};
 
     // The P and D roles ARE the cache-transfer PD protocol: there is no
     // disaggregated deployment without it, so everything PD-specific
@@ -269,6 +270,7 @@ struct SchedulerConfig {
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
     std::string prefix_cache_evict_policy{"lru"};
+    bool evict_host_tail_checkpoints_first{false};
     std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
     std::vector<double> prefix_cache_gds_disk_block_costs;
     PrefixCacheEvictionConfig ResolveEvictionConfig() const;

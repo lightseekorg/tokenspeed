@@ -30,6 +30,8 @@ from tokenspeed_kernel.thirdparty.cuda.attn_res import (
 
 HIDDEN = 7168
 ONLINE_V2 = 0
+# Online v2 runs at prefill rows held to one token-kernel run.
+ONLINE_V2_REPEATS = 32
 
 
 def _blackwell_available() -> bool:
@@ -104,6 +106,26 @@ def test_token_kernel_wide_logit_range_bitwise() -> None:
     actual, actual_layer = _run(4, inputs, 8, True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(actual_layer, expected_layer, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("has_delta", [False, True])
+def test_online_v2_repeats_the_token_kernel_bits_at_prefill_rows(
+    has_delta: bool,
+) -> None:
+    """Online v2's persistent CTAs walk many rows each; every run keeps the bits at 12 sources."""
+    tokens, num_blocks = 16384, 11
+    inputs = _inputs(tokens, num_blocks, has_delta, seed=tokens)
+    expected, expected_layer = _run(1, inputs, num_blocks, True)
+    bad_rows: set[int] = set()
+    for _ in range(ONLINE_V2_REPEATS):
+        actual, actual_layer = _run(ONLINE_V2, inputs, num_blocks, True)
+        for got, want in ((actual, expected), (actual_layer, expected_layer)):
+            bad = (got.view(torch.int16) != want.view(torch.int16)).any(dim=-1)
+            bad_rows.update(torch.nonzero(bad.flatten()).flatten().tolist())
+    assert not bad_rows, (
+        f"{len(bad_rows)} of {tokens} rows differ in some of {ONLINE_V2_REPEATS} runs,"
+        f" first {sorted(bad_rows)[:16]}"
+    )
 
 
 def test_plan_picks_token_kernel_for_decode_rows_only() -> None:

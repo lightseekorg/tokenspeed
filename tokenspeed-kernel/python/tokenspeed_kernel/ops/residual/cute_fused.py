@@ -56,6 +56,8 @@ _WORKSPACE_LOCK = threading.Lock()
 _WORKSPACE_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
 _PROBE_SPLIT_K = 16
 _MAX_AUTO_TOKENS = 256
+# Paired SM107 measurements regressed from 449 through 512 rows with injection.
+_SM107_MAX_AUTO_TOKENS = 448
 _MAX_OVERRIDE_TOKENS = 1024
 _MAX_LAYOUT_BYTES = (1 << 31) - 1
 _PLANS = {}
@@ -1028,10 +1030,26 @@ def _down_tactic(
     return split_k, m, n, lp, lb, down_stages, f, pin, reuse
 
 
-def prefers_fused_hc(rows: int, hc_count: int, hidden_size: int, lowrank: int) -> bool:
-    """Bound serialized MMA work before preferring fusion over library GEMMs.
+def _automatic_token_limit(hc_count: int, hidden_size: int, lowrank: int) -> int:
+    if current_platform().arch_version == ArchVersion(10, 7) and (
+        hc_count,
+        hidden_size,
+        lowrank,
+    ) == (4, 2560, 320):
+        return _SM107_MAX_AUTO_TOKENS
+    return _MAX_AUTO_TOKENS
 
-    Count K16 instructions in M64 units using the conservative resident budget.
+
+def prefers_fused_hc(
+    rows: int,
+    hc_count: int,
+    hidden_size: int,
+    lowrank: int,
+) -> bool:
+    """Return whether automatic selection supports the fused implementation.
+
+    Use measured row limits where available; otherwise count K16 instructions
+    in M64 units against the conservative resident-worker budget.
 
     Args:
         rows: Number of token rows in this invocation.
@@ -1040,14 +1058,14 @@ def prefers_fused_hc(rows: int, hc_count: int, hidden_size: int, lowrank: int) -
         lowrank: Rank of the mix projection.
 
     Returns:
-        Whether conservative per-worker work fits the automatic selection budget.
+        Whether automatic selection supports this row count and geometry.
     """
-    if not 1 <= rows <= _MAX_AUTO_TOKENS or not supports_fused_hc_shape(
+    if not 1 <= rows <= _automatic_token_limit(
         hc_count, hidden_size, lowrank
-    ):
+    ) or not supports_fused_hc_shape(hc_count, hidden_size, lowrank):
         return False
     if (hc_count, hidden_size, lowrank) == (4, 2560, 320):
-        # Preserve the existing model's validated automatic row bound.
+        # Use this geometry's measured tactics throughout the automatic range.
         return True
     projection_rows = lowrank + hc_count
     s, m, n, lp, lb, stages, f, pin, reuse, _ = _model_tactic(
@@ -1113,7 +1131,11 @@ def warmup(
         return
     from tokenspeed_kernel.ops.residual import select_gated_residual_mix_kernel
 
-    max_rows = _MAX_AUTO_TOKENS if effective_override is None else _MAX_OVERRIDE_TOKENS
+    max_rows = (
+        _automatic_token_limit(hc_count, hidden_size, lowrank)
+        if effective_override is None
+        else _MAX_OVERRIDE_TOKENS
+    )
     key = (
         normalized.device.index,
         normalized.dtype,
@@ -1134,7 +1156,12 @@ def warmup(
         token_counts = [
             rows
             for rows in token_counts
-            if prefers_fused_hc(rows, hc_count, hidden_size, lowrank)
+            if prefers_fused_hc(
+                rows,
+                hc_count,
+                hidden_size,
+                lowrank,
+            )
         ]
     if not token_counts:
         _WARMED.add(key)
@@ -1190,7 +1217,7 @@ if _AVAILABLE:
         traits={
             # Batch size selects a CTA tactic, not a separate implementation.
             # Larger batches use the GEMM/Triton path to avoid fused regressions.
-            "num_tokens": frozenset(range(1, _MAX_AUTO_TOKENS + 1)),
+            "num_tokens": frozenset(range(1, _SM107_MAX_AUTO_TOKENS + 1)),
             "fused_shape_supported": frozenset({True}),
             "fused_workload_supported": frozenset({True}),
             "contiguous": frozenset({True}),
@@ -1219,10 +1246,6 @@ if _AVAILABLE:
         weights must already be ready and remain immutable within forward;
         the conservative value also waits for a PDL weight producer. Returns
         the mixed tensor and optional inject logits, owned by this invocation.
-
-        Automatic selection is limited to 1..256 rows; larger batches use the
-        GEMM/Triton implementation. Exact overrides support up to 1024 rows for
-        kernel diagnostics.
 
         Different row counts and streams share a compiled plan within the same
         CTA tactic, resident-worker count and scheduling-round bucket, with

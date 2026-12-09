@@ -684,6 +684,7 @@ def test_layout_and_decoder_metadata_agree_on_current_prefill_target(
         _prepared_swa_writes={},
         _decode_schedules={},
         _index_geometry={},
+        _prefill_indices={},
         sparse_topk={},
         _check_tables=lambda *args: None,
         _upload_int64=lambda values: torch.tensor(values, dtype=torch.int64),
