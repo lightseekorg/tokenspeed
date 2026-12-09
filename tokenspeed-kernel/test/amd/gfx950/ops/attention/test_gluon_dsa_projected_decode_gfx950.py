@@ -269,7 +269,9 @@ def test_decode_core_reuses_its_binaries_across_token_counts() -> None:
 def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
     # --dsa-slot-order sorted: the cores reduce the slots as the top-k leaf
     # emitted them, so an ascending selection gives the same bits under
-    # either order.
+    # either order. The union prefill core serves the selection order only
+    # (it walks adjacent rows' merged selections); pin the row core, which
+    # serves both.
     kwargs, value_weight = _inputs(tokens, 8, seed=200 + tokens)
     kwargs["topk_slots"] = torch.sort(
         torch.where(kwargs["topk_slots"] >= 0, kwargs["topk_slots"], _SLOTS),
@@ -288,7 +290,11 @@ def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
         by_order[slot_order] = (
             dsa_decode(sparse_kv_cache=None, **kwargs),
             out,
-            dsa_prefill(sparse_kv_cache=None, **kwargs),
+            dsa_prefill(
+                sparse_kv_cache=None,
+                override="gluon_dsa_prefill_fp8_dense_gfx950",
+                **kwargs,
+            ),
         )
     for expected, got in zip(by_order["selection"], by_order["sorted"]):
         assert torch.equal(got.view(torch.int16), expected.view(torch.int16))

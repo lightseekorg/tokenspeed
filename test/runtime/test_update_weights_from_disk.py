@@ -49,7 +49,7 @@ from safetensors.torch import save_file
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.configs.qwen3_config import Qwen3Config  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
@@ -319,6 +319,87 @@ def _check_disk_refusal_on_rank(rank, root):
         dist.destroy_process_group()
 
 
+def _check_peer_disk_scale_rejection_on_rank(rank, root):
+    from test.runtime.layers.test_moe_peer_weights import _manager
+
+    class PeerModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.peers, (self.expert,), self.store = _manager(1)
+            self.peers.enable_owned_updates()
+
+        def peer_weights_controller(self):
+            return self.peers
+
+        def close_peer_weights(self):
+            self.peers.close()
+
+        def load_weights(self, weights):
+            owned = self.peers.owned_weights(0)
+            for name, value in weights:
+                owned[name].copy_(value)
+
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            dense_dp_size=2,
+            moe_dp_size=2,
+            moe_weight_sharing_size=2,
+        )
+        pg_manager.register_process_group("gloo", mapping.world_group, dist.group.WORLD)
+        model = PeerModel()
+        runner = _runner(model, root / "startup")
+        runner.mapping = runner.model_config.mapping = mapping
+        published = model.store.sources[0].clone()
+
+        ok, message = runner.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(model_path=str(root / f"rank-{rank}"))
+        )
+        assert not ok, message
+        assert "attn.k_scale=" in message
+        assert runner.model_config.model_path == str(root / "startup")
+        torch.testing.assert_close(model.store.sources[0], published)
+
+        ok, message = runner.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(model_path=str(root / "retry"))
+        )
+        assert ok, message
+        torch.testing.assert_close(model.store.sources[0], published + 2)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
+def test_peer_disk_reload_rejects_bad_kv_scale_before_refresh_and_can_retry(tmp_path):
+    # The CPU peer store starts with an owned shard of ones. Only rank 1
+    # sees the invalid scale; rank 0 would otherwise publish its new shard.
+    for name, value in (
+        ("startup", 1.0),
+        ("rank-0", 7.0),
+        ("rank-1", 7.0),
+        ("retry", 3.0),
+    ):
+        path = tmp_path / name
+        path.mkdir()
+        weights = {"weight": torch.full((2, 3), value)}
+        if name == "rank-1":
+            weights["attn.k_scale"] = torch.tensor([2.0])
+        save_file(weights, str(path / "model.safetensors"))
+    torch.multiprocessing.spawn(
+        _check_peer_disk_scale_rejection_on_rank, args=(tmp_path,), nprocs=2
+    )
+
+
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
 @pytest.mark.parametrize("failure", ["missing-source", "missing-file"])
 def test_ascend_complete_disk_reload_converges_load_errors_before_commit(
@@ -558,6 +639,48 @@ def test_qwen3_update_requires_all_fused_sources(missing):
     with pytest.raises(ValueError, match=rf"missing checkpoint weights: .*{missing}"):
         with weight_update_session([model], require_complete=True, cpu_group=None):
             model.load_weights(source.items())
+
+
+def test_a_wrapped_causal_lm_derives_once_at_the_session_end():
+    """A multimodal entry class is no BaseCausalLM; the causal LM it holds
+    still defers its derivation to the end of a chunked update."""
+    from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
+    from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
+
+    class _LM(BaseCausalLM):
+        def __init__(self) -> None:
+            super().__init__(
+                config=SimpleNamespace(), mapping=SimpleNamespace(), encoder_only=True
+            )
+            self.proj = torch.nn.Linear(4, 4, bias=False)
+            self.derived: torch.Tensor | None = None
+            self.post_load_calls = 0
+
+        def post_load_weights(self) -> None:
+            self.post_load_calls += 1
+            self.derived = bind_or_copy(self.derived, self.proj.weight.detach() * 2)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = _LM()
+
+        def load_weights(self, weights) -> None:
+            self.language_model.load_weights(weights)
+
+    wrapper = _Wrapper()
+    lm = wrapper.language_model
+    lm.load_weights([("proj.weight", torch.ones(4, 4))])
+    derived = lm.derived
+    with weight_update_session([wrapper], require_complete=False, cpu_group=None):
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 3.0))])
+        wrapper.load_weights([("proj.weight", torch.full((4, 4), 5.0))])
+        assert lm.post_load_calls == 1
+    assert lm.post_load_calls == 2
+    assert lm.derived is derived and torch.equal(derived, torch.full((4, 4), 10.0))
+    with pytest.raises(TypeError, match="complete weight update"):
+        with weight_update_session([wrapper], require_complete=True, cpu_group=None):
+            pass
 
 
 def test_qwen3_weight_discard_preserves_all_registered_buffers():

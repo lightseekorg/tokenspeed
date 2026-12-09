@@ -20,8 +20,9 @@ env:
   CI: "true"
 install:
   - bash test/ci_system/install_deps.sh
+  - python3 -m pip install --break-system-packages pytest-xdist==3.8.0
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/attention/ tokenspeed-kernel/test/nvidia/ops/moe/ -v
+    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/attention/ tokenspeed-kernel/test/nvidia/ops/moe/ -v -n 4 --dist loadfile
 report:
   github_step_summary: true

@@ -32,6 +32,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 static NEXT_LIBRARY: AtomicU64 = AtomicU64::new(0);
 
 /// An isolated native library; its global engine state belongs to one test.
@@ -95,16 +102,11 @@ impl NativeLibrary {
 
     #[allow(dead_code)]
     pub(crate) fn retirement_samples(&self) -> Vec<serde_json::Value> {
-        let output = Command::new("python3")
-            .env("PROMETHEUS_MULTIPROC_DIR", self.directory.join("metrics"))
-            .args(["-c", "import json; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(json.dumps([{'value': s.value, 'labels': s.labels} for m in r.collect() for s in m.samples if s.name == 'tokenspeed:transfer_retirement_errors_total']))"])
-            .output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+        prometheus_test::samples(&self.directory.join("metrics"))
+            .into_iter()
+            .filter(|row| row["name"] == "tokenspeed:transfer_retirement_errors_total")
+            .map(|row| serde_json::json!({"value": row["value"], "labels": row["labels"]}))
+            .collect()
     }
 
     /// Hold native writes before they inspect or copy registered memory.

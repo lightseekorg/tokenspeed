@@ -25,11 +25,8 @@ from functools import lru_cache
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import (
-    _mxfp4_cache_view,
-    warmup_mqa_logits,
-)
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
+    _mxfp4_cache_view,
     _sparse_candidate_logits,
     _sparse_geometry,
     clean_logits_and_block_max,
@@ -86,6 +83,26 @@ from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 
 platform = current_platform()
 
+if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        ascend_deep_gemm_dsv41_index_topk,
+    )
+
+    register_kernel(
+        "attention",
+        "dsv41_index_topk",
+        name="ascend_deep_gemm_dsv41_index_topk",
+        solution="deep_gemm",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_shards": frozenset({1}),
+            "index_heads": frozenset(range(4, 65, 4)),
+        },
+    )(ascend_deep_gemm_dsv41_index_topk)
+
 if platform.is_blackwell and has_optional_package("deep_gemm"):
     prepare_cuda_toolkit_env()
     import deep_gemm
@@ -97,6 +114,129 @@ if platform.is_hopper:
 
     # The selector compiles with nvidia-cutlass-dsl, a CUDA-only dependency.
     from tokenspeed_kernel.ops.attention.dsa._cute_dsl import deep_select as row_select
+
+
+def _warmup_fp8_fp4_mqa_logits(
+    *,
+    num_heads: int,
+    index_head_dim: int,
+    device: torch.device,
+    max_kv_len: int,
+    weights_dtype: torch.dtype,
+    logits_dtype: torch.dtype,
+) -> None:
+    """Pre-compile the ragged prefill sparse-indexer kernel."""
+    head_dim_bytes = index_head_dim // 2
+    for num_tokens in (1, 256):
+        q_vals = torch.zeros(
+            num_tokens, num_heads, head_dim_bytes, dtype=torch.uint8, device=device
+        ).view(torch.int8)
+        q_scales = torch.zeros(num_tokens, num_heads, dtype=torch.int32, device=device)
+        k_vals = torch.zeros(
+            max_kv_len, head_dim_bytes, dtype=torch.uint8, device=device
+        ).view(torch.int8)
+        k_scales = torch.zeros(max_kv_len, dtype=torch.int32, device=device)
+        weights = torch.ones(num_tokens, num_heads, dtype=weights_dtype, device=device)
+        cu_start = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+        cu_end = torch.full((num_tokens,), max_kv_len, dtype=torch.int32, device=device)
+
+        deep_gemm.fp8_fp4_mqa_logits(
+            q=(q_vals, q_scales),
+            kv=(k_vals, k_scales),
+            weights=weights,
+            cu_seq_len_k_start=cu_start,
+            cu_seq_len_k_end=cu_end,
+            max_seqlen_k=max_kv_len,
+            logits_dtype=logits_dtype,
+        )
+
+
+def _warmup_fp8_fp4_paged_mqa_logits(
+    *,
+    num_heads: int,
+    index_head_dim: int,
+    cache_block_size: int,
+    max_decode_tokens: int,
+    device: torch.device,
+    weights_dtype: torch.dtype,
+    logits_dtype: torch.dtype,
+) -> None:
+    """Pre-compile paged decode indexer and schedule-metadata kernels."""
+    head_dim_bytes = index_head_dim // 2
+    row_bytes = head_dim_bytes + 4
+    num_sms = deep_gemm.get_num_sms()
+    top_bucket = max(32, ((max_decode_tokens + 31) // 32) * 32)
+
+    for num_tokens in range(32, top_bucket + 1, 32):
+        num_blocks = max(1, num_tokens)
+        q_values = torch.zeros(
+            num_tokens, num_heads, head_dim_bytes, dtype=torch.uint8, device=device
+        )
+        q_scales = torch.zeros(num_tokens, num_heads, dtype=torch.int32, device=device)
+        cache_2d = torch.zeros(
+            num_blocks, cache_block_size * row_bytes, dtype=torch.uint8, device=device
+        )
+        kv_cache = torch.as_strided(
+            cache_2d,
+            (num_blocks, cache_block_size, 1, row_bytes),
+            (cache_2d.stride(0), row_bytes, row_bytes, 1),
+        )
+        weights = torch.ones(num_tokens, num_heads, dtype=weights_dtype, device=device)
+        context_lens = torch.full(
+            (num_tokens, 1), cache_block_size, dtype=torch.int32, device=device
+        )
+        rows = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        # Compile both independent rows and request-grouped verify rows before
+        # capture. Blackwell scores one query row per request entry and takes
+        # the request of every row through ``indices``; rows of one group share
+        # a physical history table. The group density is only a sample.
+        for indices in (rows, rows // 4):
+            block_table = indices.view(num_tokens, 1)
+            schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+                context_lens, cache_block_size, num_sms, indices=indices
+            )
+            deep_gemm.fp8_fp4_paged_mqa_logits(
+                q=(q_values.view(torch.int8).unsqueeze(1), q_scales.unsqueeze(1)),
+                kv_cache=kv_cache,
+                weights=weights,
+                context_lens=context_lens,
+                block_table=block_table,
+                schedule_meta=schedule_meta,
+                max_context_len=cache_block_size,
+                logits_dtype=logits_dtype,
+                indices=indices,
+            )
+    torch.cuda.synchronize()
+
+
+def warmup_mqa_logits(
+    *,
+    num_heads: int,
+    index_head_dim: int,
+    cache_block_size: int,
+    max_decode_tokens: int,
+    device: torch.device,
+    weights_dtype: torch.dtype,
+    logits_dtype: torch.dtype,
+) -> None:
+    """Compile packed MQA scoring and paged metadata kernels before capture."""
+    _warmup_fp8_fp4_mqa_logits(
+        num_heads=num_heads,
+        index_head_dim=index_head_dim,
+        device=device,
+        max_kv_len=4096,
+        weights_dtype=weights_dtype,
+        logits_dtype=logits_dtype,
+    )
+    _warmup_fp8_fp4_paged_mqa_logits(
+        num_heads=num_heads,
+        index_head_dim=index_head_dim,
+        cache_block_size=cache_block_size,
+        max_decode_tokens=max_decode_tokens,
+        device=device,
+        weights_dtype=weights_dtype,
+        logits_dtype=logits_dtype,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -318,26 +458,61 @@ def _paged_scores(
     )
 
 
-def _pack_index_keys(cache, page_table, history_rows):
+def _pack_index_keys(cache, page_table, history_rows, index_metadata=None):
     """Gather each request history once into one packed key buffer.
 
     history_rows gives the consecutive query rows sharing one history. Returns
     (keys, scales) for all histories back to back, the flattened history page
     list they came from, and each row's int32 start.
-    Host ints only drive slicing and fills, so no host-device copy or sync.
+    Run boundaries reach the device through one pinned upload, or as host
+    slices and fills under CUDA graph capture; neither waits for the stream,
+    and geometry is cached within a shared IndexMetadata.
     """
     page_size = 64
-    span = page_table.shape[1] * page_size
-    starts = torch.empty(
-        page_table.shape[0], dtype=torch.int32, device=page_table.device
-    )
-    rows = []
-    first = 0
-    for run, count in enumerate(history_rows):
-        rows.append(page_table[first : first + 1])
-        starts[first : first + count].fill_(run * span)
-        first += count
-    pages = rows[0][0] if len(rows) == 1 else torch.cat(rows).reshape(-1)
+    columns = page_table.shape[1]
+    span = columns * page_size
+    device = page_table.device
+    entry = None if index_metadata is None else index_metadata.dense.get(columns)
+    if entry is None:
+        runs = len(history_rows)
+        if runs == 1:
+            pages = page_table[0]
+            starts = torch.zeros(page_table.shape[0], dtype=torch.int32, device=device)
+        else:
+            first_rows = []
+            first = 0
+            for count in history_rows:
+                first_rows.append(first)
+                first += count
+            if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                # Captured copies would re-read the host buffer on replay.
+                starts = torch.empty(
+                    page_table.shape[0], dtype=torch.int32, device=device
+                )
+                for run, (row, count) in enumerate(
+                    zip(first_rows, history_rows, strict=True)
+                ):
+                    starts[row : row + count].fill_(run * span)
+                pages = torch.cat([page_table[row : row + 1] for row in first_rows])
+                pages = pages.reshape(-1)
+            else:
+                host = torch.tensor(
+                    first_rows + list(history_rows),
+                    dtype=torch.int64,
+                    pin_memory=device.type == "cuda",
+                ).to(device, non_blocking=True)
+                pages = page_table.index_select(0, host[:runs]).reshape(-1)
+                starts = torch.repeat_interleave(
+                    torch.arange(
+                        0, runs * span, span, dtype=torch.int32, device=device
+                    ),
+                    host[runs:],
+                    output_size=page_table.shape[0],
+                )
+        if index_metadata is not None:
+            index_metadata.dense[columns] = (pages, starts)
+    else:
+        pages, starts = entry
     return gather_index_pages(cache, pages, page_size), pages, starts
 
 
@@ -481,7 +656,7 @@ def index_topk(
     key_offsets = None
     if dense:
         keys, history_pages, key_offsets = _pack_index_keys(
-            cache, page_table, history_rows
+            cache, page_table, history_rows, index_metadata
         )
     for begin in range(0, n, tile):
         end = min(begin + tile, n)

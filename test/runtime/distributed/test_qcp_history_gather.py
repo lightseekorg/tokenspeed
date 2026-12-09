@@ -72,7 +72,7 @@ from tokenspeed.runtime.layers.attention.page_table import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 WORLD = 4
@@ -203,7 +203,8 @@ class _RecordingBackend:
         self.sent_shapes.append(tuple(input.shape))
         return self.delegate.all_gather_single(output, input, group)
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         raise AssertionError("the history gather took the token all-gather")
 
     def __getattr__(self, name):

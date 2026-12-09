@@ -74,11 +74,29 @@ class CommBackend(ABC):
         """Broadcast in place when prepared; otherwise let the caller fall back."""
         return False
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        """Collectively prepare a one-hop ``broadcast_from_first_rank``.
+
+        Payloads of up to ``cap_bytes`` take it; False keeps the generic
+        broadcast.
+        """
+        return False
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         """Reduce 1-D int64 ``words`` with MAX over ``group`` in place when a
         model prepared the group's word MAX; False lets the caller run
         ``all_reduce`` MAX. Only group-wide facts decide, so every rank takes
         the same path."""
+        return False
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
+        ``max_rows`` words, unless one is prepared already.
+
+        Collective: every rank of the group calls it in the same order,
+        before graph capture. Returns whether the group's word MAX takes
+        ``max_rows`` words; False keeps ``all_reduce`` MAX.
+        """
         return False
 
     def prepare_shard_exchange(
@@ -554,6 +572,8 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor: ...
 
     @abstractmethod

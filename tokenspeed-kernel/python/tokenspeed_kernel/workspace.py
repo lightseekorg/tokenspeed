@@ -42,7 +42,7 @@ Eager buffers and arenas outlive the launches that ask for them, so they are
 allocated inside the scope a runtime registers with
 :func:`set_zeroed_state_region` (one that keeps their storage across a memory
 release). Vendor kernel packages that cache their own buffers across launches
-(split-K partials) take the same scope through
+(split-K partials, DSA top-k workspaces) take the same scope through
 :func:`add_state_region_setter`.
 """
 

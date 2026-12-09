@@ -21,12 +21,22 @@
 
 set -euo pipefail
 
+source test/ci_system/package_cache.sh
+# A direct URL makes pip download even an already installed wheel. Reuse only
+# the exact CPU wheel, verified using its installed PEP 610 archive hash.
+torchvision_version=0.28.0+cpu
+torchvision_sha256=2f768c4f6d5adf6d5535061fd69ec44827608bac0e96e12114942a6fdfce1107
+torchvision_requirement="torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.28.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl#sha256=$torchvision_sha256"
+if installed_wheel_matches torchvision "$torchvision_version" "$torchvision_sha256"; then
+    torchvision_requirement="torchvision==$torchvision_version"
+fi
+
 # Keep the CANN-compatible packages supplied by the runner image. Native engine
 # and Python runtime must come from this checkout, not a moving nightly wheel.
 constraints=$(mktemp)
 requirements=$(mktemp)
 trap 'rm -f "$constraints" "$requirements"' EXIT
-python3 - "$constraints" "$requirements" <<'PYTHON'
+python3 - "$constraints" "$requirements" "$torchvision_requirement" <<'PYTHON'
 import sys
 import tomllib
 from importlib.metadata import version
@@ -47,11 +57,7 @@ metadata = tomllib.loads(Path("python/pyproject.toml").read_text())
 # pytest required by Triton-Ascend; runtime development tests run separately.
 source_packages = {"tokenspeed-kernel", "tokenspeed-engine", "pytest"}
 # The ARM64/Python 3.12 NPU image uses CPU torch. PyPI torchvision links CUDA.
-torchvision_cpu = (
-    "torchvision @ https://download-r2.pytorch.org/whl/cpu/"
-    "torchvision-0.28.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl"
-    "#sha256=2f768c4f6d5adf6d5535061fd69ec44827608bac0e96e12114942a6fdfce1107"
-)
+torchvision_cpu = sys.argv[3]
 Path(sys.argv[2]).write_text(
     "\n".join(
         torchvision_cpu if Requirement(requirement).name.lower() == "torchvision" else requirement

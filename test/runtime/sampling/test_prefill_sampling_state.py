@@ -95,6 +95,7 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
         sampling_stream="batch",
         logprob_order="torch",
         device="cuda",
+        enable_packed_verify=False,
     )
     split, whole = backend_type(config), backend_type(config)
     params = [SamplingParams(seed=i, top_k=4, frequency_penalty=0.75) for i in (73, 74)]

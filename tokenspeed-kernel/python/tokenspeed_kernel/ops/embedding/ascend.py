@@ -23,6 +23,8 @@
 from typing import Any
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -74,3 +76,30 @@ if current_platform().is_npu:
             q_rope_out=q_rope_out,
             k_rope_out=k_rope_out,
         )
+
+    if current_platform().is_ascend_950:
+        register_kernel(
+            "embedding",
+            "host_uint8_row_gather",
+            name="triton_ascend_host_uint8_row_gather",
+            solution="triton",
+            capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+            signatures=format_signatures("x", "dense", {torch.uint8}),
+            priority=Priority.SPECIALIZED,
+        )(
+            ImportRef(
+                "tokenspeed_kernel_npu.ops.host_gather",
+                "triton_ascend_host_uint8_row_gather",
+            )
+        )
+
+    if current_platform().is_ascend_950 and has_optional_package("deep_ep"):
+        register_kernel(
+            "embedding",
+            "publish_engram_shard",
+            name="deep_ep_publish_engram_shard",
+            solution="deep_ep",
+            capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+            signatures=format_signatures("x", "dense", {torch.float8_e4m3fn}),
+            priority=Priority.SPECIALIZED,
+        )(ImportRef("tokenspeed_kernel_npu.ops.engram", "deep_ep_publish_engram_shard"))

@@ -626,9 +626,11 @@ def _with_peer_sharing(cfg):
         hard_pin_us=1000,
         lookup_timeout_us=1000,
         min_fetch_tokens=GRAIN,
-        landing_tier=ts.PeerLandingTier.Device,
-        max_host_landing_blocks=0,
-        host_ready_timeout_us=0,
+        landing_tier=ts.PeerLandingTier.Host,
+        max_host_landing_bytes=cfg.num_host_pages - 1,
+        host_block_bytes=[1] * len(cfg.cache_groups),
+        host_rank_count=1,
+        host_ready_timeout_us=1000,
         versioned_shards=False,
     )
 
@@ -644,7 +646,7 @@ def _with_peer_sharing(cfg):
         (_with_sharded_groups, "requires replicated groups"),
         (_writing_evictions_back, "WriteThrough"),
         (_without_write_room, "positive write limits"),
-        (_with_peer_sharing, "peer prefix sharing"),
+        (_with_peer_sharing, "shared L2 excludes peer prefix sharing"),
     ],
 )
 def test_a_shared_l2_config_refuses_what_its_proxy_cannot_serve(breaks, message):

@@ -37,16 +37,18 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
+sys.path.insert(0, str(_TEST_DIR.parent))  # ``test.runtime.*``
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
 
-register_cuda_ci(est_time=120, suite="runtime-2gpu")
+register_cuda_ci(est_time=120, suite="runtime-2gpu", exclusive_group="process-groups")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -55,6 +57,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _HEADS, _LATENT, _DIM, _VALUE, _PAGE, _GRANULARITY = 12, 512, 576, 128, 64, 128
+# A rank may still compile a cold kernel for minutes while its peer waits.
+_GROUP_TIMEOUT_S = 600
 
 
 def _leaf(rank: int, *, kvp: bool, dtype, queries: int, draft: bool, blocks: int):
@@ -121,7 +125,7 @@ def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
         "gloo", group, dist.new_group(backend="gloo")
     )
     comm.prepare_decode_exchange(
-        group, 120, value_heads=_HEADS, decode_rows=rows, float_words=False
+        group, _GROUP_TIMEOUT_S, value_heads=_HEADS, decode_rows=rows, float_words=False
     )
     return comm._VALUE_TAILS[group]
 
@@ -263,11 +267,10 @@ def _case(rank: int, dtype, queries: int, draft: bool, value_tail: bool):
                 forward(value_weight=k_major, output_gate=None, projected_output=out)
 
 
-def _worker(rank: int, rendezvous: str, *case_args):
-    """Run :func:`_case` with ``case_args`` as one rank of a KVP 2 group.
+def _setup(rank: int, world_size: int, rendezvous: str) -> None:
+    """Join the process group at ``rendezvous`` as one rank of a KVP group.
 
-    It joins the process group at ``rendezvous``, prepares the communication
-    backend, and destroys the group only after a clean run.
+    It also prepares the communication backend.
     """
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
@@ -285,12 +288,16 @@ def _worker(rank: int, rendezvous: str, *case_args):
         "nccl",
         init_method=rendezvous,
         rank=rank,
-        world_size=2,
+        world_size=world_size,
         device_id=torch.device("cuda", rank),
-        timeout=timedelta(seconds=120),
+        timeout=timedelta(seconds=_GROUP_TIMEOUT_S),
     )
     mapping = Mapping(
-        rank=rank, world_size=2, attn_tp_size=2, attn_dp_size=1, attn_kvp_size=2
+        rank=rank,
+        world_size=world_size,
+        attn_tp_size=world_size,
+        attn_dp_size=1,
+        attn_kvp_size=world_size,
     )
     process_group_manager.register_process_group(
         "nccl", mapping.world_group, dist.group.WORLD
@@ -300,28 +307,30 @@ def _worker(rank: int, rendezvous: str, *case_args):
     )
     global_server_args_dict.update(mapping=mapping, chunked_prefill_size=8192)
     initialize_comm_backend(use_pynccl=False)
-    _case(rank, *case_args)
-    # Clean runs only: a failed run's pending collective would hang teardown.
-    dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=600)
+    yield workers
+    workers.close()
 
 
 @pytest.mark.parametrize("value_tail", [False, True])
 @pytest.mark.parametrize("queries, draft", [(1, False), (4, True)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_a_kvp_decode_projects_its_merged_values_bit_for_bit(
-    tmp_path, dtype, queries, draft, value_tail
+    ranks, dtype, queries, draft, value_tail
 ):
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
-        pytest.skip("requires two GPUs")
     if value_tail and torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
         (10, 7),
     ):
         pytest.skip("the decode value tail runs on SM100, SM103 and SM107")
-    mp.spawn(
-        _worker,
-        args=(f"file://{tmp_path / 'rendezvous'}", dtype, queries, draft, value_tail),
-        nprocs=2,
-        join=True,
-    )
+    ranks.run(2, _case, dtype, queries, draft, value_tail)
+    if value_tail:
+        # The group keeps its value tail, sized by these rows, for its lifetime.
+        ranks.close()

@@ -444,7 +444,8 @@ public:
     // Ordinary clear preparation: indexed pins must be clearable after the
     // supplied storage references retire. Unindexed owners keep their blocks
     // and do not participate in an index-only clear, as in CacheIsClearable.
-    bool CacheIsClearableAfterStorageDrain(std::span<const CacheBlockRef* const> storage_refs) const;
+    bool CacheIsClearableAfterStorageDrain(std::span<const CacheBlockRef* const> storage_refs,
+                                           std::span<const CacheBlockRef* const> disk_storage_refs) const;
     // Recovery preflight: all remaining Host owners must be exactly these
     // borrowed storage refs. No inspection may acquire an extra owning ref.
     bool CacheIsClearableRetainingStorage(std::span<const CacheBlockRef* const> storage_refs) const;
@@ -521,6 +522,10 @@ public:
     std::uint64_t LatestStateAccessEpoch(const ContentHash& hash) const;
 
     CacheBlockRef AcquireDeviceCachedBlock(const CacheKey& key) const;
+    // Returns the cache key under which `block` is currently indexed on the
+    // Device pool, or nullopt if `block` is null, on another tier, or unindexed.
+    std::optional<CacheKey> DeviceCacheKeyOf(const CacheBlockRef& block) const;
+    bool IsDeviceBlock(const CacheBlockRef& block) const;
     // Collection/pinning follows host-tier presence, so the slide credit flips count_uncached on this.
     bool StreamsDeviceCacheToHost() const { return stream_device_cache_to_host_; }
 
@@ -551,7 +556,7 @@ public:
                           CacheBoundaryKind boundary_kind, std::uint64_t access_epoch);
 
     // Reports real Device cache entry insertions and removals, and changes of
-    // a boundary's Host entries (CacheMutation). The scheduler folds the
+    // a boundary's Host or Disk entries (CacheMutation). The scheduler folds the
     // per-group mutations into one externally visible prefix event per medium.
     void SetCacheMutationSink(CacheMutationSink sink) { store_.SetMutationSink(std::move(sink)); }
     struct BoundaryEventStatus {
@@ -560,22 +565,17 @@ public:
         bool disk_publishable;
         bool retains_descriptor;
     };
-    // Routing requires every continuous-history group on the medium (the
-    // Device, or the Host); auxiliary windows and State do not gate
-    // publication. Without continuous history, no boundary is publishable.
-    // Any Device entry, Host entry or pending Host store retains the
-    // descriptor: a write-back store follows the Device eviction.
-    BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // Refreshes dirty subtrees and returns boundaries whose route or local
+    // residency needs reconciliation. A change of Disk policy visits the forest.
+    std::vector<ContentHash> RefreshBoundaryRoutes(bool disk_enabled);
+    BoundaryEventStatus BoundaryEventStatusFor(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // Drains pending route changes for standalone queries. Do not interleave with DrainKvEventBatch.
+    BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens, bool disk_enabled);
     // Whether every State group caches its checkpoint published under the
     // chain hash content_hash, on the Device or the Host, as the probe takes
     // each from whichever tier holds it (false for a model without State
     // groups).
     bool HoldsStateCheckpoint(const ContentHash& content_hash) const;
-    // Whether any non-replayable SWA block required at `boundary` resides on
-    // Disk without a Device or Host copy (e.g. partial Host eviction of a
-    // multi-block DFLASH SWA boundary).
-    bool HasDiskOnlySwaEntry(const CacheKey& boundary, std::int32_t tail_tokens) const;
-
     const CheckpointTree& Checkpoints() const { return store_.Checkpoints(); }
 
     // Published tail boundaries the probe can enumerate, and how many the
@@ -585,6 +585,14 @@ public:
 
 private:
     friend struct CacheCoordinatorTestAccess;
+
+    struct BoundaryRouteRefreshStats {
+        std::size_t visited_nodes{0};
+        std::size_t ancestor_steps{0};
+    };
+    template <bool TrackStats>
+    std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
+    std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
 
     struct AcquiredPrefix {
         CoordinatorMatch device;
@@ -669,6 +677,7 @@ private:
             store_.Groups()[static_cast<std::size_t>(i)].Spec(), num_computed_tokens);
     }
     // The cache's groups, geometry, pools and boundary tree.
+    std::optional<bool> boundary_routes_disk_enabled_;
     CacheStore store_;
     // Device eviction and the write-back records it leaves.
     CacheEvictor evictor_{store_};

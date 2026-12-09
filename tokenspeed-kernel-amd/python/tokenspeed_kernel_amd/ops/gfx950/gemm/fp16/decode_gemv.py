@@ -87,6 +87,11 @@ _ROWS_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
     (5120, 5120): {2: (4, 4)},  # attention o_proj
     (15360, 10240): {2: (2, 4)},  # attention QKV
     (32768, 5120): {2: (4, 4)},  # MLP gate-up
+    # GLM-5.3 LM head, vocab-sharded over TP8 / TP4: the verify rows at C1
+    # and the draft rows at C2-C4 (faster than hipBLASLt at 2 and 4 rows;
+    # hipBLASLt wins from 8 rows).
+    (19360, 6144): {2: (4, 4), 4: (4, 4)},
+    (38720, 6144): {2: (4, 4), 4: (4, 4)},
 }
 
 
@@ -754,10 +759,14 @@ def launch_gluon_gated_rowcta_bf16_gemv_gfx950(
 _PREFERRED_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {
         (160, 4096),
+        (256, 2048),
         (288, 4096),
         (512, 5120),
         (512, 8192),
+        (640, 2048),
         (896, 21504),
+        (2048, 2048),
+        (2048, 4096),
         (2112, 14336),
         (2304, 8192),
         (2560, 2560),
@@ -774,16 +783,22 @@ _PREFERRED_SHAPES: frozenset[tuple[int, int]] = frozenset(
         (7168, 4224),
         (8192, 1024),
         (8448, 7168),
+        (9216, 2048),
+        (10240, 2048),
+        (12352, 2048),
         (12800, 2560),
         (14336, 5120),
         (15360, 10240),
         (16480, 5120),
+        (19360, 6144),  # GLM-5.3 LM head over TP8
         (20480, 7168),
         (32320, 5120),
         (32768, 5120),
         (34816, 5120),
         (38720, 4096),
+        (38720, 6144),  # GLM-5.3 LM head over TP4
         (124160, 2560),
+        (248320, 2048),
     }
 )
 

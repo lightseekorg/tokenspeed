@@ -62,8 +62,8 @@ which covers row `r`'s keys `[0, P - R + 1 + r)` (no head folding, so no limit
 on `R x group`). `tree_window_attention` attends the rest of each row (the
 prefix tail it missed and its masked window) and merges both in one Triton
 kernel. Verify runs it with `R = W = N`. Draft lanes run it with `R = K`
-over the `(S - 1) * K`-key lane window (below). There is no size-dependent
-second path.
+over the `(S - 1) * K`-key lane window. There is no size-dependent second
+path.
 
 The `mha` leaf (the AMD path) runs the same cascade with a portable prefix
 half: the Triton decode, causal over `q_len = R` rows with its log-sum-exp
@@ -83,10 +83,25 @@ same keys, so its prefix half folds the `K` lanes into the query heads (lane
 the same folded Triton decode with `q_len = 1`: the keys are read once per
 request instead of `K` times.
 
+Where a `tree_decode` kernel serves the cache (gfx950: the Gluon split decode
+with a tree window), the `mha` leaf skips the cascade: every tree row sees
+all of the prefix (or the sliding window ending at the prefix end) plus the
+window keys its mask words set, so `tree_decode_attention` reads each key
+once per KV head in one pass over `[kv_start, P + W)`, split along the keys
+and merged by the decode's reduce, with no log-sum-exp round trip, no lane
+folding and no window kernel. Window V pages are sanitised (non-finite to 0)
+so an unseen slot cannot poison `P @ V`, and a row without keys (padding)
+writes zeros. Verify and lanes, full and sliding, take the same kernel.
+
 An FP8 KV cache (E4M3, unscaled like every FP8 KV cache here) changes no
 structure: trtllm-gen takes the query cast to FP8 as it does for any decode,
 and `tree_window_attention` takes the unquantized query and widens the
-window's FP8 K/V to its dtype after loading them.
+window's FP8 K/V to its dtype after loading them. In the `mha` leaf only the
+`tree_decode` kernel reads an FP8 cache: the tree rows keep the activation
+dtype (`query_dtype` returns it for a bound tree), and the kernel widens each
+FP8 K/V tile to it after the LDS read, so scores and probabilities stay out
+of FP8 for the rows that decide acceptance. Without that kernel (or with
+MXFP8, E5M2 or per-tensor scales) `tree_support` refuses the FP8 cache.
 
 MLA runs the same cascade over its latent cache. The prefix half is the leaf's
 own MLA decode with its base-2 log-sum-exp: trtllm-gen's MLA decode for
@@ -123,33 +138,38 @@ the chunked form of the delta rule, every node at once with the ancestor mask
 in place of the causal one, and keeps no node states; it also writes each
 node's replay payload row (`[k | v | a | b]`) as it reads them, so that verify
 skips the q/k/v split.
+
 On supported NVIDIA geometry, the kernel registry prefers the CuTe DSL WY leaf
 for short chains and 8–16-node output-only trees. Head dimensions, token count,
 output-only execution and tree support are selection traits shared by runtime
 capability queries and the actual verify call; the runtime does not choose a
 WY-specific solution. It computes the same operation with native TF32 MMA and
 can fill the same replay payload; state ownership and replay commit stay the
-same. Chains and trees enter through `gdn_decode_mtp`; the runtime passes no
+same.
+
+Chains and trees enter through `gdn_decode_mtp`; the runtime passes no
 ancestor mask for a chain. The kernel package owns selection between CuTe WY,
 the Triton chunked chain and general MTP, including any one-path mask used
 internally by the fallback. Capability queries use that same selection
-contract, including the pool's state dtype. Selected implementations prepare
-their finite compilation variants during the normal startup forward under
-`kernel_warmup`; the runtime neither dispatches a vendor solution nor builds
-special warmup launches. Unsupported geometry or platforms use normal registry
-fallback. Automatic BF16 state writes require the kernel package's
-`padding_safe` capability; read-only verify leaves the
-null page untouched and ignores padded outputs. In other trees the state of
-every branch point (a node with a child other than the next node) goes to one
-workspace shared by all layers
+contract, including the pool's state dtype.
+
+Selected implementations prepare their finite compilation variants during the
+normal startup forward under `kernel_warmup`; the runtime neither dispatches a
+vendor solution nor builds special warmup launches. Unsupported geometry or
+platforms use normal registry fallback. Automatic BF16 state writes require the
+kernel package's `padding_safe` capability; read-only verify leaves the null
+page untouched and ignores padded outputs.
+
+In other trees the state of every branch point (a node with a child other than
+the next node) goes to one workspace shared by all layers
 (`gdn_decode_mtp(intermediate_states_buffer=...)`, one layer's worth per node),
 and a branch reloads its parent from there. Mamba2 has no such workspace: its
 elementwise update lets a branch replay the parent's ancestors over the read
 state, cheaper than storing and reloading a 4 MiB state. The commit packs the
 accepted path's replay payload rows to the window's front (`compact_window_rows`)
 and replays them like a chain (`gdn_replay_commit`, or `mamba2_replay_commit` for
-Mamba2). With `--disable-replay-ssm`,
-or where the replay kernel is unsupported, the per-node staged path above remains.
+Mamba2). With `--disable-replay-ssm`, or where the replay kernel is
+unsupported, the per-node staged path remains.
 
 KV compaction covers the attention layers only (`history_group_by_layer`, read
 by the router from its bound pool) and moves each physical region once per
@@ -186,15 +206,17 @@ window lengths `frontier + (S - 1) * K`, the lanes' ancestor masks, and
 `active`, a Python flag set around each lane forward), which the drafter owns
 and writes within the round: lengths once per round, masks by
 `draft_tree_expand` for the next step. This is the one exception to the
-refresh-only draft metadata contract of `unified_path.md`. It is graph-safe
-because the runtime binds the buffers once at fixed addresses and in-graph ops
+refresh-only draft metadata contract of
+[the unified decode path](unified_path.md). It is graph-safe because the
+runtime binds the buffers once at fixed addresses and in-graph ops
 write them before the lane forward reads them.
 
 ### A drafter may finish its round in the next forward
 
 A drafter may leave its round pending past the forward (`BaseDrafter.finish_round`)
-and write the next round's tree in the next forward's settle (`complete_round`,
-`event-loop.md`), which runs before that forward's draft refresh, so its lanes
+and write the next round's tree in the next forward's settle (`complete_round`;
+see [Event loop: design principles](event-loop.md)), which runs before that
+forward's draft refresh, so its lanes
 read the tables they started on. EAGLE-Harness does, and lists where it departs
 from this document in `drafter/eagle_harness/__init__.py`.
 
@@ -229,10 +251,24 @@ keyed by `(seed, position)`. For a tree the key is the position predicted by the
 parameters and its offset advanced by its depth, so the token accepted at every
 position is the one plain decoding samples there. Acceptance is the greedy tree
 walk over those draws, accepting a child when it equals its parent's draw.
+
 The flashinfer backend instead accepts every tree by recursive rejection
 sampling (`TreeRejectionSampler`), against the draft q that drew a sampled
 node's children (`RuntimeStates.future_draft_q`), exact in distribution rather
 than the plain-decoding draw.
+
+The Triton backend does the same for a sampled tree (`tree.draft_q` set) on the
+routes with an exact filtered distribution
+(no filter, finite top-k with any top-p): each backend computes its own target
+p' (the distribution it samples plain rows from) and hands it to the shared
+sampler.
+
+Its uniforms are keyed by position too, salted apart from the plain stream: a
+node at depth `d` takes lane `i` (its node index) of row
+`max(d - 1, 0)`, the bonus lane `N` of row 0, and the next round's offsets
+start past every row consulted. The same backend's dense chain rule (the step
+drafters' recorded `draft_probs`) keys its accept coin on lane 0 and its
+residual draw on lane 1 of the verified row.
 The Triton backend's chain verify (DFLASH with a DFlash2 draft under
 `--enable-speculative-sampling`) gives up the plain-decoding draw the same way
 for rows that carry a recorded q (`future_draft_q`, chain layout: node `i`
@@ -244,6 +280,7 @@ stream's position keys, while the walk's draft noise and the accept coins
 use their own salted offsets. Greedy rows, rows without a q (slot `-1`) and
 routes without an exact filtered distribution (top-p only, mixed batches)
 keep the plain-decoding draw.
+
 The `sonic` backend draws every node row the way its `sample` draws
 (`sonic.tree_targets`): Philox noise keyed by the request's offset and the
 node's depth, and penalties counting the tokens of the node's path on top of
@@ -251,6 +288,7 @@ the request's decode counts. The same walk accepts the child holding its
 parent's draw, and the emitted tokens then join the decode counts. Like
 `triton` it reads no draft q, so the tokens it emits are exact samples of the
 target for any tree, and a sampled node is accepted at its target probability.
+
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
 
@@ -258,7 +296,8 @@ executor refuses tree drafting with them at startup.
 
 EAGLE3 and EAGLE-style MTP drafters (the `Eagle` drafter; the multi-depth `Mtp`
 drafter refuses trees at startup) and EAGLE4; `greedy`, `triton`, `flashinfer` and `sonic` sampling backends; the `trtllm`
-attention backend, the `mha` backend with bf16 KV, or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
+attention backend, the `mha` backend with bf16 KV (or unit-scale FP8 E4M3 KV
+on gfx950, through the Gluon `tree_decode`), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
 KV parallelism), with bf16 or FP8 E4M3 KV in full-history KV cache groups, alone or inside the
 hybrid linear-attention backend (GDN or Mamba2, ReplaySSM or staged); no structured output,
 no mixed batches, no pipeline parallelism, no prefill/decode disaggregation, no
@@ -303,7 +342,12 @@ workspace), so nothing here is a cache group for the C++ scheduler to own.
   `trtllm`, `trtllm_mla`, and `tokenspeed_mla` leaves (each leaf's prefix decode plus
   the window kernel) against fp32.
 * `test/runtime/test_tree_attention_cascade_mha.py` — the same through the
-  `mha` leaf's Triton prefix half.
+  `mha` leaf (the Gluon `tree_decode` on gfx950, else the Triton prefix half),
+  over bf16 and, where served, FP8 E4M3 caches.
+* `tokenspeed-kernel/test/amd/gfx950/ops/attention/test_gluon_mha_tree_decode_gfx950.py`
+  — the Gluon tree decode against fp32: verify and lane rows, one and two
+  mask words, sliding, padding requests, NaN in unseen window slots, BF16 and
+  FP8 caches under BF16 and FP8 queries.
 * `test/runtime/test_draft_tree.py` — tree construction against a per-request
   EAGLE-2 reference, depth-first order, strided roots, NaN scores.
 * `test/runtime/test_tree_spec.py` — hidden-row and position compaction; the

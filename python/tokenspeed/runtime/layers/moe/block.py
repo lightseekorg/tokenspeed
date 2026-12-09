@@ -35,6 +35,8 @@ from tokenspeed.runtime.execution.forward_step import (
     get_is_capture_mode,
     get_is_cuda_graph_phase,
 )
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import (
@@ -57,6 +59,10 @@ class MoEBlockFusion(enum.Enum):
     # The routed experts' launch runs the MXFP4 shared expert as one more
     # expert and adds its output (``MoELayer.fuse_shared_expert``).
     SHARED_EXPERT_IN_ROUTED = "shared_expert_in_routed"
+    # The fused all-reduce + residual + RMSNorm after the block finalizes the
+    # routed experts' deferred per-route outputs as it reads them
+    # (``MoEBlock.forward_deferred_combine``).
+    COMBINE_IN_ALLREDUCE = "combine_in_allreduce"
 
 
 class MoEBlock(nn.Module):
@@ -104,6 +110,7 @@ class MoEBlock(nn.Module):
         )
         # Set once the routed launch took the shared expert after loading.
         self.shared_expert_fused = False
+        self.combine_in_allreduce = MoEBlockFusion.COMBINE_IN_ALLREDUCE in fusions
 
     def router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The ``[tokens, experts]`` router logits for ``hidden_states``."""
@@ -202,13 +209,81 @@ class MoEBlock(nn.Module):
         )
         return empty, None
 
+    def defers_combine(self, num_tokens: int) -> bool:
+        """Whether ``forward_deferred_combine`` serves a batch of this size.
+
+        The fused all-reduce computes the experts' own finalize only for
+        token-order deferred routes whose finalize is the slot-order sum
+        (``MoELayer.deferred_finalize_is_slot_sum``), and needs the shared
+        expert, if any, inside the routed launch.
+        """
+        return (
+            self.combine_in_allreduce
+            and num_tokens > 0
+            and self.experts.deferred_finalize_is_slot_sum
+            and self.experts.deferred_output_is_token_order
+            and (self.shared_experts is None or self.shared_expert_fused)
+        )
+
+    def forward_deferred_combine(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> DeferredMoECombine:
+        """``forward``, leaving the finalize to the fused all-reduce after it.
+
+        For a caller whose next step is a fused all-reduce + residual +
+        RMSNorm (``CommManager.input_reduce_norm`` / ``final_norm``), which
+        finalizes the experts' deferred routes as it reads them. Requires
+        ``defers_combine``.
+        """
+        topk_output, routing_prepared = self.route(hidden_states)
+        route_outputs, route_weights, row_map = self.experts(
+            hidden_states=hidden_states,
+            topk_output=topk_output,
+            num_global_tokens=num_global_tokens,
+            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            do_finalize=False,
+            routing_prepared=routing_prepared,
+            routing_staged=False,
+        )
+        if row_map is not None:
+            raise RuntimeError(
+                "a deferred MoE finalize needs token-order routes with every row "
+                "defined"
+            )
+        # A shared expert in the routed launch adds its rows after the routes.
+        num_routes = hidden_states.shape[0] * self.experts.top_k
+        return DeferredMoECombine(
+            route_outputs=route_outputs[:num_routes],
+            route_weights=route_weights,
+            shared_outputs=(
+                route_outputs[num_routes:] if self.shared_expert_fused else None
+            ),
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        shared_input_fp8: GroupFp8Rows | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """``shared_input_fp8``: ``hidden_states`` as its producer quantized
+        them for the shared expert's gate/up projection
+        (``takes_group_fp8_rows``), or None. ``out``: optional contiguous
+        ``[tokens, hidden]`` destination of the block output, such as
+        producer-direct all-reduce memory; the routed and shared outputs are
+        summed into it."""
         num_tokens = hidden_states.shape[0]
+        if shared_input_fp8 is not None and (
+            self.shared_experts is None or self.shared_expert_fused
+        ):
+            raise ValueError(
+                "block-FP8 shared-expert rows need the separate shared expert"
+            )
         # Checked per call: a model may disable deferral after construction.
         # A routed launch that took the shared expert finalizes its rows itself.
         deferred = (
@@ -231,6 +306,7 @@ class MoEBlock(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not deferred,
                 routing_prepared=routing_prepared,
+                routing_staged=False,
             )
 
             shared_output = None
@@ -240,11 +316,17 @@ class MoEBlock(nn.Module):
                     and not self.shared_expert_fused
                     and num_tokens > 0
                 ):
-                    shared_output = self.shared_experts(hidden_states)
+                    # Only callers that quantized the input pass FP8 rows;
+                    # other models' shared experts keep their plain call.
+                    shared_output = (
+                        self.shared_experts(hidden_states)
+                        if shared_input_fp8 is None
+                        else self.shared_experts(hidden_states, x_fp8=shared_input_fp8)
+                    )
 
         if deferred:
             gemm2_out, expert_weights, expanded_idx = routed_output
-            return moe_finalize_fuse_shared(
+            output = moe_finalize_fuse_shared(
                 gemm2_out,
                 expanded_idx,
                 expert_weights,
@@ -252,6 +334,11 @@ class MoEBlock(nn.Module):
                 top_k=self.topk.topk_config.top_k,
                 hidden_dim=hidden_states.shape[-1],
             )
-        if shared_output is None:
-            return routed_output
-        return routed_output + shared_output
+        elif shared_output is not None:
+            return torch.add(routed_output, shared_output, out=out)
+        else:
+            output = routed_output
+        if out is None:
+            return output
+        out.copy_(output)
+        return out

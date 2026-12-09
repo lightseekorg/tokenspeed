@@ -32,7 +32,7 @@ name: Ascend NPU Model Tests
       - "test/ci/eval/*-npu.yaml"
       - "test/ci_system/**"
       - ".github/workflows/ascend-npu-model-tests.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/workflows/ci-run-npu.yml"
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -81,7 +81,7 @@ jobs:
   model:
     name: Ascend NPU model evaluation
     needs: select
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    uses: ./.github/workflows/ci-run-npu.yml
     with:
       matrix: ${{ needs.select.outputs.matrix }}
       install_tokenspeed_mla_from_source: 'false'

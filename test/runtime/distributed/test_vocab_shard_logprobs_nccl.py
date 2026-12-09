@@ -45,7 +45,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=90, suite="runtime-2gpu")
+register_cuda_ci(est_time=90, suite="runtime-2gpu", exclusive_group="process-groups")
 
 SHARD = 3000
 CAP = 30.0
@@ -124,6 +124,7 @@ def _backend(world_size: int, vocab: int, device):
             device=device,
             tp_group=tuple(range(world_size)),
             enable_tp_sync=False,
+            enable_packed_verify=False,
         )
     )
 

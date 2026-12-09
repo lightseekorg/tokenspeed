@@ -162,8 +162,10 @@ def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
         return recipe.setup().spec.memory_plan.arena_bytes
 
     assert arena_bytes(8) == arena_bytes(512)
-    # A cap, not a floor: a server smaller than the probe's batch stays smaller.
-    assert arena_bytes(1) < arena_bytes(512)
+    # The arena is floored by the rows the probe fabricates, not by
+    # max_num_seqs: a one-request server still has to admit the probe's two
+    # rows, so it cannot come out smaller.
+    assert arena_bytes(1) == arena_bytes(512)
 
 
 @pytest.mark.skipif(
@@ -171,6 +173,7 @@ def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
     reason="requires an NVIDIA GPU",
 )
 def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
+    from dataclasses import replace
     from test.runtime.test_cache_setup import _mla_config
 
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -181,6 +184,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         OrdinaryRecipe,
     )
 
+    attn_config = replace(_mla_config(), device=f"cuda:{torch.cuda.current_device()}")
     recipe = OrdinaryRecipe(
         family="mla",
         server_args=SimpleNamespace(
@@ -193,7 +197,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         model_config=SimpleNamespace(
             num_attention_layers=2, hf_config=SimpleNamespace()
         ),
-        attn_config=_mla_config(),
+        attn_config=attn_config,
         draft_model_config=None,
         draft_attn_config=None,
         cache_budget_bytes=0,
@@ -216,7 +220,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
     setup = recipe.setup()
     arena = CacheArena(
         setup.spec.memory_plan,
-        "cuda",
+        attn_config.device,
         cache_group_specs=setup.spec.cache_group_specs,
         storage_plan=setup.spec.storage_plan,
     )
@@ -245,12 +249,11 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
     assert serving.spec.storage_plan.device_budget_bytes < recipe.cache_budget_bytes
     serving_arena = CacheArena(
         serving.spec.memory_plan,
-        "cuda",
+        attn_config.device,
         cache_group_specs=serving.spec.cache_group_specs,
         storage_plan=serving.spec.storage_plan,
     )
     assert serving_arena.compute_field("layer.0.latent_kv").shape[0] == rows
-    from dataclasses import replace
 
     recipe.attn_config = replace(recipe.attn_config, context_len=131072)
     longer = recipe.setup()
@@ -513,6 +516,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         memory_reserved=lambda: 0,
         memory_allocated=lambda: 0,
         mem_get_info=lambda gpu: reads.append(gpu) or (free[0], 1 << 40),
+        memory_snapshot=lambda: [],
     )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: driver)
     monkeypatch.setattr(
@@ -548,6 +552,8 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         disaggregation_mode="null",
         mapping=Mapping(rank=0, world_size=1),
         enable_external_encoder=False,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,

@@ -26,12 +26,17 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.embedding.triton import (
+    MLARopeSetKVBufferLaunch,
+    launch_mla_rope_set_kv_buffer,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
@@ -88,6 +93,12 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.project_value import (
         launch_gluon_mla_project_value_gfx950 as _mla_project_value_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
+        MLAWriteFold,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.heads import (
+        launch_gluon_bmm_a16w16_heads_gfx950 as _heads_bmm_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         gluon_grouped_mm_a16w16_decode_num_counters_gfx950 as _grouped_decode_counters,
@@ -147,6 +158,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh16bn64(*args, **kwargs):
@@ -177,6 +189,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh16_multiblock(*args, **kwargs):
@@ -207,6 +220,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh64_small(*args, **kwargs):
@@ -241,6 +255,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xfp8_gfx950_bh16bn128(*args, **kwargs):
@@ -273,6 +288,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_fp8xfp8_gfx950_bh16bn128(*args, **kwargs):
@@ -411,6 +427,142 @@ if current_platform().is_amd:
     )
     def gluon_mla_project_value_gfx950(*args, **kwargs):
         return _mla_project_value_impl(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "mla_project_value_fp8",
+        name="gluon_mla_project_value_fp8_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    attention=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                    out=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # The per-head GEMM's measured (N, K): GLM-5.3's w_vc.
+            "value_head_dim": frozenset({256}),
+            "kv_lora_rank": frozenset({512}),
+            "weight_k_major": frozenset({True}),
+        },
+    )
+    def gluon_mla_project_value_fp8_gfx950(
+        *,
+        attention: torch.Tensor,
+        weight: torch.Tensor,
+        codes_out: torch.Tensor,
+        scales_out: torch.Tensor,
+    ) -> None:
+        """The per-head GEMM with its token-group quantizing epilogue: E4M3
+        codes and FP32 scales bit for bit as the quantizer writes them for
+        the BF16 projection, which is never materialized."""
+        batch, heads, _ = attention.shape
+        _heads_bmm_impl(
+            attention,
+            weight,
+            codes_out.view(batch, heads, weight.shape[2]),
+            scales=scales_out,
+            quant_group=128,
+            mla_write=None,
+        )
+
+    # Past this many token-heads the absorbing prologue absorbs in the
+    # per-head GEMM, writing the query's absorbed part directly in its dtype.
+    # The GEMM and the one-launch Triton write tie at 512 rows of 16 heads and
+    # 1024 of 8 (GLM-5.3, NoPE, FP8 cache); past that the GEMM gains with the
+    # row count over bmm then the assembling prologue, which writes the BF16
+    # absorbed query and reads it back.
+    _ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS = 8192
+
+    def _absorbs_in_heads_gemm(num_tokens: int, num_q_heads: int) -> bool:
+        return num_tokens * num_q_heads > _ABSORB_PROLOGUE_GEMM_MIN_TOKEN_HEADS
+
+    @register_kernel(
+        "attention",
+        "mla_absorb_prologue",
+        name="gluon_mla_absorb_prologue_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    query=dense_tensor_format(torch.bfloat16),
+                    weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        # Ahead of the one-launch Triton write wherever both take the rows.
+        priority=Priority.SPECIALIZED + 1,
+        traits={
+            # The per-head GEMM's measured (N, K): GLM-5.3's w_kc.
+            "qk_nope_head_dim": frozenset({192}),
+            "kv_lora_rank": frozenset({512}),
+            # Every GEMM lane moves 16 bytes of a row or a K-major weight column.
+            "inputs_aligned": frozenset({True}),
+            "rotary": frozenset({False, True}),
+            "weight_k_major": frozenset({True}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _absorbs_in_heads_gemm, "num_tokens", "num_q_heads"
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_mla_absorb_prologue_gfx950(
+        *,
+        launch: MLARopeSetKVBufferLaunch,
+        q_nope: torch.Tensor,
+        w_kc: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """The per-head GEMM absorbing ``q_nope`` into ``out``, which for a
+        NoPE write also makes ``launch``'s RoPE part and latent rows
+        (``MLAWriteFold``) with the Triton prologue's store conversions and
+        clamp; a rotary write runs the prologue's own launch beside it."""
+        if launch.constexprs["APPLY_ROPE"]:
+            # The rotation keeps the prologue's own launch, whose FMA
+            # rounding the per-head GEMM does not reproduce.
+            _heads_bmm_impl(
+                q_nope, w_kc, out, scales=None, quant_group=0, mla_write=None
+            )
+            launch_mla_rope_set_kv_buffer(launch, enable_pdl=False)
+            return
+        # mla_rope_set_kv_buffer_args' leading arguments are the write's
+        # tensors; its write mask follows the token count (args[10]).
+        q_rope, k_nope, k_rope, q_rope_out, kv_buffer, loc = launch.args[:6]
+        _heads_bmm_impl(
+            q_nope,
+            w_kc,
+            out,
+            scales=None,
+            quant_group=0,
+            mla_write=MLAWriteFold(
+                q_pe=q_rope,
+                query_rope=q_rope_out,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                kv_buffer=kv_buffer,
+                loc=loc,
+                write_mask=launch.args[10],
+                sanitize=launch.constexprs["SANITIZE"],
+                max_finite=launch.constexprs["MAX_FINITE"],
+            ),
+        )
 
     @register_kernel(
         "attention",
@@ -594,6 +746,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_bf16xbf16_gfx950_bh64(*args, **kwargs):
@@ -628,6 +781,7 @@ if current_platform().is_amd:
             "page_size": frozenset({64}),
             "logit_cap": frozenset({False}),
             "return_lse": frozenset({False, True}),
+            "sliding_window": frozenset({False}),
         },
     )
     def gluon_mla_decode_gfx1250(*args, **kwargs):
