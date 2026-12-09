@@ -2390,6 +2390,12 @@ def moe_plan(
     supports_defer_topk_reduce = True in apply_spec.traits.get(
         "supports_defer_topk_reduce", frozenset({False})
     )
+    # The apply call keeps the rank waiting for its EP peers long enough that a
+    # shared expert issued before it on another stream runs hidden, in captured
+    # HIP graphs too.
+    overlaps_shared_experts = True in apply_spec.traits.get(
+        "overlaps_shared_experts", frozenset({False})
+    )
     topk_weights_dtypes = apply_spec.traits.get(
         "topk_weights_dtype", frozenset({torch.float32})
     )
@@ -2467,6 +2473,7 @@ def moe_plan(
         "supports_deferred_out": supports_deferred_out,
         "supports_out": supports_out,
         "supports_defer_topk_reduce": supports_defer_topk_reduce,
+        "overlaps_shared_experts": overlaps_shared_experts,
         "topk_weights_dtype": topk_weights_dtype,
         "supports_prequantized_input": supports_prequantized_input,
         "supports_fp8_per_tensor_input": supports_fp8_per_tensor_input,
