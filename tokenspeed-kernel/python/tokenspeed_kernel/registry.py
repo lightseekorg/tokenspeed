@@ -651,7 +651,11 @@ class KernelRegistry:
         self._selection_cache[key] = selected_kernel
 
     def missed_selection(self, key: tuple) -> str | None:
-        """The error message of a cached selection that found no kernel, if any."""
+        """The error message of a cached selection that found no kernel, if any.
+
+        Args:
+            key: The selection cache key ``select_kernel`` built for the query.
+        """
         return self._missed_selections.get(key)
 
     def _invalidate_cache(self, key: tuple[str, str]) -> None:
