@@ -320,6 +320,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         """Whether the linear attention backend permits zero-token prefill slots."""
         return self.linear_attn_backend.prefill_graph_allows_empty_slots
 
+    def prefill_graph_promotes(self, bucket: int, candidate: int) -> bool:
+        return self.linear_attn_backend.prefill_graph_promotes(bucket, candidate)
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:

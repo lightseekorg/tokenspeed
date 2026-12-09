@@ -306,6 +306,31 @@ class KdaAttnBackend(CapacityPrefillBackend):
         # AMD's capacity launch plans over the live requests on the device.
         return current_platform().is_amd and self._prefill_supports_capacity
 
+    def prefill_graph_promotes(self, bucket: int, candidate: int) -> bool:
+        # On gfx1250 the larger bucket's padded rows cost more than the eager
+        # KDA breaks they spare once long histories bind the forward.
+        return not (current_platform().is_amd and self._prefill_supports_capacity)
+
+    @override
+    def prepare_prefill_metadata(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+    ) -> bool:
+        if (
+            not capture
+            and token_capacity == 3072
+            and current_platform().is_amd
+            and self._prefill_supports_capacity
+            and self.admits_prefill_graph(token_capacity, bs, forward_mode)
+        ):
+            live = self.forward_metadata.extend_seq_lens_cpu
+            # On gfx1250 the 3072-token variant is slower than the ordinary
+            # graph only when its requests fill every row, leaving none to pad.
+            if live.numel() == bs and int(live.sum()) == token_capacity:
+                return False
+        return super().prepare_prefill_metadata(
+            token_capacity, bs, forward_mode, capture=capture
+        )
+
     def _reset_replay_state(self) -> None:
         self._verify_producer_stream: torch.cuda.Stream | None = None
         self._verify_producer_forks: dict[int, StreamFork] = {}

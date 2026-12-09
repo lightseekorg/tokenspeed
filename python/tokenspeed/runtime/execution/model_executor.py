@@ -1181,6 +1181,7 @@ class ModelExecutor:
             memory_saver_adapter=self.memory_saver_adapter,
             drafter=self.drafter,
             graph_supported=self._graph_support.prefill_graph,
+            promotes=self.attn_backend.prefill_graph_promotes,
         )
 
         # Eager warmup can be DP-asymmetric; prewarm RSAG under uniform dummy inputs.

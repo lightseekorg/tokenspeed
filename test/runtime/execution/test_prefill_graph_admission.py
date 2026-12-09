@@ -307,5 +307,150 @@ def test_kda_on_amd_keeps_live_metadata_for_uncaptured_forwards(monkeypatch) -> 
         assert backend._capacity_layout_when_uncaptured
 
 
+def _promoting_graph(promotes):
+    graph = PrefillGraph.__new__(PrefillGraph)
+    graph._narrowing = None
+    graph.disable = False
+    graph.dp_size = 1
+    graph.attn_backend = SimpleNamespace(
+        step_counter=None, prefill_graph_allows_empty_slots=False
+    )
+    graph._captures = {
+        (bucket, count): None for bucket in (8, 16, 32) for count in (None, 4)
+    }
+    graph._captured_hidden_mode = None
+    graph._select_bucket = lambda ctx: min(
+        b for b in (8, 16, 32) if b >= ctx.input_num_tokens
+    )
+    if promotes is not None:
+        graph._promotes = promotes
+    return graph
+
+
+def _extend(bs, tokens):
+    return SimpleNamespace(
+        bs=bs,
+        input_num_tokens=tokens,
+        num_extends=bs,
+        forward_mode=ForwardMode.EXTEND,
+        draft_narrowing=None,
+        capture_hidden_mode=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "promotes, expected",
+    [
+        (None, (16, 4)),
+        (lambda _bucket, _candidate: True, (16, 4)),
+        (lambda _bucket, _candidate: False, (8, None)),
+        # Declining the next bucket ends the search: no jump past it.
+        (lambda _bucket, candidate: candidate == 32, (8, None)),
+    ],
+)
+def test_a_declined_promotion_replays_the_bucket_s_ordinary_graph(
+    promotes, expected
+) -> None:
+    # Three requests fill bucket 8: no room for the fourth slot's token.
+    asked = []
+
+    def recorded(bucket, candidate):
+        asked.append((bucket, candidate))
+        return promotes(bucket, candidate)
+
+    graph = _promoting_graph(None if promotes is None else recorded)
+    ctx = _extend(3, 8)
+    bucket, decoder = graph.select_buckets(ctx)
+    assert decoder is None
+    assert (bucket, graph._merged_capture_bs(bucket, ctx)) == expected
+    assert asked == ([] if promotes is None else [(8, 16)])
+
+
+def test_the_backend_is_asked_only_about_a_promotion() -> None:
+    # Forwards that fit their own bucket's variant, and one no variant fits.
+    asked = []
+    graph = _promoting_graph(lambda *pair: asked.append(pair) or True)
+    for bs, tokens in ((1, 5), (3, 7), (4, 8), (5, 8)):
+        assert graph.select_buckets(_extend(bs, tokens)) == (8, None)
+    assert asked == []
+
+
+def test_backends_promote_unless_their_recurrent_leaf_declines() -> None:
+    assert AttentionBackend.prefill_graph_promotes(object(), 8, 16) is True
+    hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+    hybrid.linear_attn_backend = SimpleNamespace(
+        prefill_graph_promotes=lambda bucket, candidate: (bucket, candidate) == (8, 16)
+    )
+    assert hybrid.prefill_graph_promotes(8, 16) is True
+    assert hybrid.prefill_graph_promotes(16, 32) is False
+
+
+@pytest.mark.parametrize("is_amd", [True, False])
+@pytest.mark.parametrize("supports_capacity", [True, False])
+def test_kda_on_amd_promotes_no_bucket(monkeypatch, is_amd, supports_capacity) -> None:
+    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_module
+
+    monkeypatch.setattr(
+        kda_module, "current_platform", lambda: SimpleNamespace(is_amd=is_amd)
+    )
+    backend = KdaAttnBackend.__new__(KdaAttnBackend)
+    backend._prefill_supports_capacity = supports_capacity
+    ladder = [256, 512, 1024, 1536, 2048, 3072]
+    promoted = {
+        (bucket, candidate)
+        for bucket, candidate in zip(ladder, ladder[1:])
+        if backend.prefill_graph_promotes(bucket, candidate)
+    }
+    every = set(zip(ladder, ladder[1:]))
+    assert promoted == (set() if is_amd and supports_capacity else every)
+    assert backend.prefill_graph_promotes(1024, 2048) is not (
+        is_amd and supports_capacity
+    )
+
+
+@pytest.mark.parametrize(
+    "is_amd, capture, capacity, lens, declined",
+    [
+        (True, False, 3072, [768, 768, 768, 768], True),
+        (True, False, 3072, [1000, 1000, 1000, 72], True),
+        # Padding rows, or an unused slot's token, keep the variant.
+        (True, False, 3072, [750, 750, 750, 750], False),
+        (True, False, 3072, [1024, 1024, 1023], False),
+        (True, False, 2048, [512, 512, 512, 512], False),
+        (True, True, 3072, [768, 768, 768, 768], False),
+        (False, False, 3072, [768, 768, 768, 768], False),
+    ],
+)
+def test_kda_on_amd_replays_the_ordinary_graph_when_requests_fill_3072_tokens(
+    monkeypatch, is_amd, capture, capacity, lens, declined
+) -> None:
+    from tokenspeed.runtime.layers.attention.backends.state import kda as kda_module
+    from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
+        CapacityPrefillBackend,
+    )
+
+    monkeypatch.setattr(
+        kda_module, "current_platform", lambda: SimpleNamespace(is_amd=is_amd)
+    )
+    prepared = []
+    monkeypatch.setattr(
+        CapacityPrefillBackend,
+        "prepare_prefill_metadata",
+        lambda _self, *args, capture: prepared.append((*args, capture)) or True,
+    )
+    backend = KdaAttnBackend.__new__(KdaAttnBackend)
+    backend._prefill_graph_enabled = True
+    backend.kda_backend = "auto"
+    backend.step_counter = None
+    backend._prefill_supports_capacity = True
+    live = SimpleNamespace(extend_seq_lens_cpu=torch.tensor(lens))
+    backend.forward_metadata = live
+    extend = ForwardMode.EXTEND
+    ready = backend.prepare_prefill_metadata(capacity, 4, extend, capture=capture)
+    assert ready is not declined
+    assert prepared == ([] if declined else [(capacity, 4, extend, capture)])
+    assert backend.forward_metadata is live
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

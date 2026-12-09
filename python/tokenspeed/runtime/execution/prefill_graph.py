@@ -506,7 +506,15 @@ class PrefillGraph:
         memory_saver_adapter: Executor-owned adapter for persistent graph metadata.
         drafter: If present, aux-hidden capture (EAGLE3/MTP) is baked into the
             captured graphs.
+        promotes: ``(bucket, candidate) -> bool``, whether a forward whose
+            unused request slots overflow ``bucket``'s inline variants
+            replays the larger ``candidate`` bucket's rather than ``bucket``'s
+            ordinary graph (the backend tree's ``prefill_graph_promotes``).
+            None promotes to the first larger bucket with a fitting variant.
     """
+
+    # None until __init__ binds the backend's answer: promote as far as needed.
+    _promotes: Callable[[int, int], bool] | None = None
 
     def __init__(
         self,
@@ -519,6 +527,7 @@ class PrefillGraph:
         drafter=None,
         num_warmup: int = 3,
         graph_supported: bool = True,
+        promotes: Callable[[int, int], bool] | None = None,
     ) -> None:
         model = model_runner.model if model_runner is not None else None
         requires_history = (
@@ -544,6 +553,7 @@ class PrefillGraph:
         self.memory_saver_adapter = memory_saver_adapter
         self.drafter = drafter
         self.num_warmup = num_warmup
+        self._promotes = promotes
         self.dp_size = config.data_parallel_size
         # The expert load counters' live-row mask (None without load
         # recording): a bucket replay marks the filler rows past each rank's
@@ -1813,7 +1823,8 @@ class PrefillGraph:
         if self.attn_backend.prefill_graph_allows_empty_slots:
             return bucket, None
         # A full token bucket may have no room for padded native scan slots.
-        # Reuse the next existing token bucket; never capture while serving.
+        # Reuse the next existing token bucket that fits unless the backend
+        # declines that promotion; never capture while serving.
         for candidate in sorted(
             {
                 tokens
@@ -1821,8 +1832,15 @@ class PrefillGraph:
                 if bs is not None and tokens >= bucket
             }
         ):
-            if self._merged_capture_bs(candidate, ctx) is not None:
+            if self._merged_capture_bs(candidate, ctx) is None:
+                continue
+            if (
+                candidate == bucket
+                or self._promotes is None
+                or self._promotes(bucket, candidate)
+            ):
                 return candidate, None
+            break
         return bucket, None
 
     def _stage_buckets(
