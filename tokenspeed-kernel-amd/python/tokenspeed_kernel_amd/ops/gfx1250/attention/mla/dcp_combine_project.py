@@ -25,16 +25,23 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import _WARP_BASES_N8
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _WARP_BASES_N4,
+    _WARP_BASES_N8,
+)
 
 _BLOCK_M = 16
-# Tokens a program merges and projects: half the WMMA row tile, so twice the
-# programs stream the records (MI455X, gated, 48/64/72/96/288 rows: 6.21/
-# 5.37/4.85/6.33/9.58 us as two launches -> 3.65/5.25/4.49/4.93/7.09 us).
+# Tokens a program merges and projects, one per warp: half the WMMA row tile,
+# so twice the programs stream the records (MI455X, gated, 48/64/72/96/288
+# rows: 6.21/5.37/4.85/6.33/9.58 us as two launches -> 3.65/5.25/4.49/4.93/
+# 7.09 us), and a quarter up to _FEW_ROWS_MAX_TOKENS tokens, where the
+# programs' extra weight reads cost less than the streams they add (cold, 48/
+# 64/72 rows: 3.76/3.84/3.88 -> 3.36/3.58/3.56 us; 96 rows 3.99 -> 4.41).
 _ROWS = 8
+_FEW_ROWS = 4
+_FEW_ROWS_MAX_TOKENS = 72
 _BLOCK_K = 128
 _NUM_BUFFERS = 4
-_NUM_WARPS = 8
 _LATENT = 512
 _VALUE = 128
 
@@ -66,7 +73,9 @@ def _dcp_combine_project_kernel(
     the dense kernel's K loop and gate epilogue, with A read from the merged
     rows in LDS (as ``_rmsnorm_dense_kernel`` reads its normalized rows). The
     WMMA row tile's ``BLOCK_M - ROWS`` other rows are neither merged nor
-    stored; a row's K order does not depend on them."""
+    stored; a row's K order does not depend on them. Each warp merges one
+    row, lane ``l`` its record words ``l``, ``l + 32``, ...: a record is only
+    4-byte aligned, and each load instruction reads 128 contiguous bytes."""
     pid_m = gl.program_id(0)
     head = gl.program_id(1)
     NUM_WARPS: gl.constexpr = gl.num_warps()
@@ -111,14 +120,10 @@ def _dcp_combine_project_kernel(
     lse_layout: gl.constexpr = gl.BlockedLayout(
         [1, 1], [32 // SHARDS, SHARDS], [NUM_WARPS, 1], [1, 0]
     )
-    lse_local = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, lse_layout))
+    lse_local = gl.arange(0, ROWS, layout=gl.SliceLayout(1, lse_layout))
     lse_rows = pid_m * ROWS + lse_local
     shards = gl.arange(0, SHARDS, layout=gl.SliceLayout(0, lse_layout))
-    lse_ok = (
-        (lse_rows[:, None] < tokens)
-        & (lse_local[:, None] < ROWS)
-        & (shards[None, :] < DEGREE)
-    )
+    lse_ok = (lse_rows[:, None] < tokens) & (shards[None, :] < DEGREE)
     lse = gl.load(
         records
         + ((shards[None, :] * tokens + lse_rows[:, None].to(gl.int64)) * HEADS + head)
@@ -134,18 +139,18 @@ def _dcp_combine_project_kernel(
     denominator = gl.sum(gl.exp(lse - safe_max[:, None]), axis=1)
 
     word_layout: gl.constexpr = gl.BlockedLayout(
-        [1, WORDS // 32], [1, 32], [NUM_WARPS, 1], [1, 0]
+        [1, 1], [1, 32], [NUM_WARPS, 1], [1, 0]
     )
     row_layout: gl.constexpr = gl.SliceLayout(1, word_layout)
-    local_rows = gl.arange(0, BLOCK_M, layout=row_layout)
+    local_rows = gl.arange(0, ROWS, layout=row_layout)
     rows = pid_m * ROWS + local_rows
-    row_ok = (rows < tokens) & (local_rows < ROWS)
+    row_ok = rows < tokens
     words = gl.arange(0, WORDS, layout=gl.SliceLayout(0, word_layout))
     safe_max = gl.convert_layout(safe_max, row_layout)
     scale = gl.maximum(gl.convert_layout(denominator, row_layout), MIN_NORMAL)
     has_nan = gl.convert_layout(has_nan, row_layout)
-    acc_lo = gl.zeros([BLOCK_M, WORDS], gl.float32, word_layout)
-    acc_hi = gl.zeros([BLOCK_M, WORDS], gl.float32, word_layout)
+    acc_lo = gl.zeros([ROWS, WORDS], gl.float32, word_layout)
+    acc_hi = gl.zeros([ROWS, WORDS], gl.float32, word_layout)
     for source in gl.static_range(DEGREE):
         base = ((source * tokens + rows.to(gl.int64)) * HEADS + head) * (WORDS + 1)
         local_lse = gl.load(records + base + WORDS, mask=row_ok, other=0).to(
@@ -171,7 +176,7 @@ def _dcp_combine_project_kernel(
             acc_hi + gl.where(empty, 0.0, hi.to(gl.float32)) * local_weight[:, None]
         )
     latent = gl.join(acc_lo.to(gl.bfloat16), acc_hi.to(gl.bfloat16))
-    a_smem.store(gl.reshape(latent, [BLOCK_M, LATENT]))
+    a_smem.slice(0, ROWS, 0).store(gl.reshape(latent, [ROWS, LATENT]))
     gl.barrier()
 
     half_k: gl.constexpr = BLOCK_K // 2
@@ -323,7 +328,8 @@ def launch_gluon_dcp_combine_project_gfx1250(
     degree, tokens, heads, _ = records.shape
     if tokens == 0:
         return out
-    _dcp_combine_project_kernel[(triton.cdiv(tokens, _ROWS), heads)](
+    rows = _FEW_ROWS if tokens <= _FEW_ROWS_MAX_TOKENS else _ROWS
+    _dcp_combine_project_kernel[(triton.cdiv(tokens, rows), heads)](
         records,
         weight,
         out if gate is None else gate,
@@ -338,11 +344,11 @@ def launch_gluon_dcp_combine_project_gfx1250(
         BLOCK_M=_BLOCK_M,
         BLOCK_K=_BLOCK_K,
         NUM_BUFFERS=_NUM_BUFFERS,
-        WARP_BASES=_WARP_BASES_N8,
+        WARP_BASES=_WARP_BASES_N4 if rows == _FEW_ROWS else _WARP_BASES_N8,
         HAS_GATE=gate is not None,
         MIN_NORMAL=torch.finfo(torch.float32).tiny,
-        ROWS=_ROWS,
-        num_warps=_NUM_WARPS,
+        ROWS=rows,
+        num_warps=rows,
         enable_fp_fusion=False,
     )
     return out
