@@ -44,6 +44,7 @@ from tokenspeed_kernel.warmup import (
     kernel_launcher,
     register_triton_warmup,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 hip_utils = triton.language.extra.hip.utils
 
@@ -71,7 +72,10 @@ class IrisAllGather:
         self.ready_flags = producer.peers.ctx.zeros(
             (84, producer.peers.world_size), dtype=torch.int32
         )
-        self.output = torch.empty_like(producer.data)
+        # Local, not symmetric: it outlives the gathers that borrow it, so it
+        # keeps its storage and address across a memory release.
+        with persistent_workspace_region():
+            self.output = torch.empty_like(producer.data)
 
     def can_run(self, tensor: torch.Tensor) -> bool:
         """Check prepared TP4/TP8 storage for a possibly chunked hidden-shard gather."""
