@@ -171,8 +171,9 @@ def plan(
     """Plan the tasks of each stage for one runner group.
 
     A stage runs when the changed paths require the runner group (or the
-    import check for ``import-check``), when ``full_tests`` is set, or for a
-    ``workflow_dispatch`` run; no stage runs for a draft pull request.
+    import check for ``import-check``), or for a ``workflow_dispatch`` run.
+    ``full_tests`` also runs every stage except ``import-check``. No stage
+    runs for a draft pull request.
     Prints a summary to stderr.
 
     Args:
