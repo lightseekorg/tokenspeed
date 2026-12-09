@@ -25,12 +25,14 @@ jobs:
             group: pr-test-amd-kernel-benchmark
           - name: NVIDIA B200 Tests
             group: pr-test-nvidia
-          - name: NVIDIA ARM Tests
-            group: pr-test-nvidia-arm
           - name: NVIDIA GB200 Tests
             group: gb200-slurm-per-commit
           - name: NVIDIA GB300 Tests
             group: gb300-slurm-per-commit
+          - name: Ascend NPU Tests
+            group: pr-test-npu-arm
+          - name: Ascend NPU Model Tests
+            group: pr-test-npu-model
           - name: NVIDIA Kernel Library Tests
             group: nvidia-gpu-library-tests
           - name: PR Review

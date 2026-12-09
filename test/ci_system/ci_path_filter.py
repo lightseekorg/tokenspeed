@@ -43,7 +43,7 @@ SHARED_DIRECTORIES = (
 SHARED_FILES = frozenset(
     {
         ".github/workflows/ci-pipeline.yml",
-        ".github/workflows/run-ci-task-matrix.yml",
+        ".github/workflows/ci-run-arc.yml",
     }
 )
 
@@ -180,7 +180,7 @@ VENDOR_WORKFLOWS = {
         ".github/workflows/amd-kernel-benchmark.yml",
     ),
     "amd-mi450": (".github/workflows/amd-mi450-tests.yml",),
-    "nvidia-arm": (".github/workflows/nvidia-arm-tests.yml",),
+    "nvidia-arm": (),
     "nvidia-gb200-slurm": (".github/workflows/nvidia-gb200-tests.yml",),
     "nvidia-gb300-slurm": (".github/workflows/nvidia-gb300-tests.yml",),
     "nvidia-x86": (".github/workflows/nvidia-b200-tests.yml",),

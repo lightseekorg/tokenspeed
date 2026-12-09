@@ -17,7 +17,7 @@ on:
       - "test/**"
       - ".github/workflows/amd-mi450-tests.yml"
       - ".github/workflows/ci-pipeline.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/workflows/ci-run-arc.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]

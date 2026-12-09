@@ -25,7 +25,6 @@ PR_TEST_WORKFLOWS = (
     "amd-mi350-tests.yml",
     "amd-mi450-tests.yml",
     "nvidia-b200-tests.yml",
-    "nvidia-arm-tests.yml",
 )
 MI450_STACK_KEYS = (
     "ROCM_NIGHTLY_INDEX",
@@ -58,7 +57,6 @@ def load_yaml(path: Path) -> dict:
         "nvidia-gb200-tests.yml",
         "nvidia-gb300-tests.yml",
         "ascend-npu-tests.yml",
-        "nvidia-arm-tests.yml",
     ),
 )
 def test_test_workflows_cancel_only_pull_request_runs(name: str):
@@ -1278,17 +1276,6 @@ def test_gb300_slurm_per_commit_matrix_excludes_nightly_tp8_tasks(monkeypatch):
     ]
 
 
-def test_nvidia_arm_workflow_excludes_multi_node_tasks():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-arm-tests.yml")
-    scan_script = next(
-        step["run"]
-        for step in workflow["jobs"]["scan"]["steps"]
-        if step.get("name") == "Build task matrix"
-    )
-
-    assert "--multi-node exclude" in scan_script
-
-
 def test_qwen35_agentic_allows_declared_80k_context():
     task = load_yaml(
         REPO_ROOT / "test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-agentic.yaml"
@@ -1298,14 +1285,8 @@ def test_qwen35_agentic_allows_declared_80k_context():
     assert task["env"]["TOKENSPEED_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN"] == "1"
 
 
-def test_nvidia_arm_model_tests_allow_runner_wait_time():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-arm-tests.yml")
-
-    assert workflow["jobs"]["model-test"]["with"]["timeout_minutes"] >= 120
-
-
 def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     job = workflow["jobs"]["test"]
 
     assert job["runs-on"] == "${{ matrix.runner }}"
@@ -1332,7 +1313,7 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
 def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
     tmp_path, task_type, runner, task_name, job_local_triton_cache
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     setup = next(
         step
         for step in workflow["jobs"]["test"]["steps"]
@@ -1367,10 +1348,10 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
 @pytest.mark.parametrize(
     ("workflow_name", "workflow_stage", "task_type"),
     [
-        ("run-ci-task-matrix.yml", "unit-test", "ut"),
-        ("run-ci-task-matrix.yml", "kernel-benchmark", "perf"),
-        ("run-ci-task-matrix.yml", "model-test", "eval"),
-        ("run-ci-task-matrix.yml", "model-test", "perf"),
+        ("ci-run-arc.yml", "unit-test", "ut"),
+        ("ci-run-arc.yml", "kernel-benchmark", "perf"),
+        ("ci-run-arc.yml", "model-test", "eval"),
+        ("ci-run-arc.yml", "model-test", "perf"),
         ("ci-run-npu.yml", "model-test", "eval"),
         ("ci-run-npu.yml", "model-test", "perf"),
     ],
@@ -1390,7 +1371,7 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     sentinel = shared_cache / "another-job"
     sentinel.touch()
     cache_variables = ("UV_CACHE_DIR", "TRITON_CACHE_DIR")
-    if workflow_name == "run-ci-task-matrix.yml":
+    if workflow_name == "ci-run-arc.yml":
         cache_variables += ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
     isolated_variables = tuple(
         variable

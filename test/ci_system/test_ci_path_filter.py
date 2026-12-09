@@ -66,7 +66,7 @@ def test_gb300_slurm_path_filter_covers_shared_and_own_workflow_changes():
 
 def test_gb300_slurm_path_filter_ignores_other_vendor_workflows():
     assert not should_run(
-        {".github/workflows/nvidia-arm-tests.yml"},
+        {".github/workflows/nvidia-b200-tests.yml"},
         "nvidia-gb300-slurm",
         "pull_request",
         REPO_ROOT,

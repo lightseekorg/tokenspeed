@@ -446,22 +446,20 @@ The CI system derives `SM` from common runner label prefixes by default:
 override or extend the defaults for a single runner label.
 
 PR workflows split runner labels by vendor and host architecture. `NVIDIA
-B200 Tests` uses the `nvidia-x86` runner group, while the disabled `NVIDIA ARM
-Tests` workflow uses the `nvidia-arm` runner group. The CI system
-classifies GB300 as NVIDIA ARM, but no task YAML declares GB300, so it does
-not enter default CI matrices.
+B200 Tests` uses the `nvidia-x86` runner group. The `nvidia-arm` runner group
+has no PR workflow of its own; `NVIDIA GB200 Tests` and `NVIDIA GB300 Tests`
+take their Slurm tasks from it. The CI system classifies GB300 as NVIDIA ARM,
+but no task YAML declares GB300, so it does not enter default CI matrices.
 
 ### Vendor path filtering
 
 Each vendor PR workflow starts with a job that classifies the changed files
 with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
 matrix jobs when nothing requires that runner group. The per-commit test
-workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
-`NVIDIA GB300 Nightly Tests`, call the shared
-`.github/workflows/ci-pipeline.yml`, whose `plan` job runs
-`test/ci_system/plan.py --runner-group <group>`; those two have their own
-`scan` job. The pipeline's stage jobs run the tasks
-on ARC runner pods (`run-ci-task-matrix.yml`), Ascend NPU runners
+workflows call the shared `.github/workflows/ci-pipeline.yml`, whose `plan`
+job runs `test/ci_system/plan.py --runner-group <group>`; only the scheduled
+`NVIDIA GB300 Nightly Tests` has its own `scan` job. The pipeline's stage jobs
+run the tasks on ARC runner pods (`ci-run-arc.yml`), Ascend NPU runners
 (`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
 The Ascend workflows select with their own NPU manifest instead of the rules
 below. The first matching rule decides (`ci_path_filter.py` holds the full
@@ -796,7 +794,7 @@ test is never rerun on another cluster. Reports retain the exact source SHA
 and effective GPU runner.
 
 B200 overflow expands each Slurm pack into independent tasks through
-`run-ci-task-matrix.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+`ci-run-arc.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
 Tasks keep their original selection, device count, source checkout and
 artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
 pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
@@ -852,8 +850,7 @@ thresholds.
 
 It runs automatically for relevant pushes to `main` and non-draft,
 same-repository pull requests. Manual dispatch selects the `manual` trigger.
-The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The shared
-pipeline does not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS` to its Slurm
+The shared pipeline does not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS` to its Slurm
 executor, so the Kubernetes `gb200` exclusion does not disable these tasks. Closing a PR cancels its run.
 The approved-PR and latest-main retry workflows also cover this workflow.
 
