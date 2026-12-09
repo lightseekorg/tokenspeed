@@ -336,6 +336,8 @@ def _check_projection(rank, world_size, port):
     pg_manager.init_process_group(mapping.attn.tp_group)
     global_server_args_dict["mapping"] = mapping
     global_server_args_dict["force_deterministic_rsag"] = False
+    # The normal rank setup sizes the RSAG workspace for the prefill chunk.
+    global_server_args_dict["chunked_prefill_size"] = ROWS
 
     hidden = 1024
     torch.manual_seed(11)
