@@ -22,8 +22,10 @@
 
 import pytest
 import torch
-from cuda.bindings import driver as cu
-from test_gdn_wy_cute_dsl import make_case, recurrence, reference
+
+cu = pytest.importorskip("cuda.bindings.driver")
+
+from test_gdn_wy_cute_dsl import make_case, recurrence, reference  # noqa: E402
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnConvolutionPendingReplay,
     GdnPendingReplay,
