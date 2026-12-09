@@ -276,8 +276,9 @@ def main() -> None:
 
     Reads the event from ``GITHUB_EVENT_NAME``, ``GITHUB_EVENT_PATH`` and
     ``GITHUB_REPOSITORY``, and the checkout from ``GITHUB_WORKSPACE``. ``gh``
-    needs ``GH_TOKEN``. Appends the planned outputs to the ``GITHUB_OUTPUT``
-    file.
+    needs ``GH_TOKEN``. Unit-test routing (``--ut-backend-1gpu`` or
+    ``--ut-backend-2gpu``) also reads ``TOKENSPEED_B200_RUNNER_LABEL``.
+    Appends the planned outputs to the ``GITHUB_OUTPUT`` file.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
