@@ -175,6 +175,8 @@ def get_available_gpu_memory(
 
 
 def is_pin_memory_available() -> bool:
+    if hasattr(torch, "accelerator"):
+        return torch.accelerator.is_available()
     return torch.cuda.is_available()
 
 
