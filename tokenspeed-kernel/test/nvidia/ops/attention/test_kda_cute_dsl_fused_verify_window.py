@@ -63,6 +63,7 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl import (  # noqa: E402
 from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (  # noqa: E402
     fused_kda_verify_conv_update,
 )
+from tokenspeed_kernel.platform import ArchVersion, current_platform  # noqa: E402
 
 HEADS, DIM, RANK = 12, 128, 128
 WIDTH = HEADS * DIM
@@ -380,8 +381,10 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
         (8, 64, HEADS, True),
         (16, 17, HEADS, False),
         (16, 40, HEADS, False),
-        # 144 batch-head pairs get 64-row tiles, so the split producers serve.
-        (8, 24, 6, False),
+        # 144 batch-head pairs fit one whole-head CTA per SM, 64-row tiles do not.
+        (8, 24, 6, True),
+        # 48 batch-head pairs get split-head tiles, so the split producers serve.
+        (8, 24, 2, False),
     ],
 )
 def test_fused_window_serves_small_batches_and_whole_head_tiles(
@@ -403,6 +406,53 @@ def test_fused_window_serves_small_batches_and_whole_head_tiles(
         )
         is fused
     )
+
+
+def _on_device(monkeypatch, sms, version):
+    """Report another SM count and architecture to the value tile choice."""
+    real = current_platform()
+
+    class _Platform:
+        # The real platform reporting another architecture.
+        arch_version = version
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    floor = window_kernel._two_per_sm(torch.cuda.current_device())[1]
+    monkeypatch.setattr(window_kernel, "current_platform", lambda: _Platform())
+    monkeypatch.setattr(window_kernel, "_two_per_sm", lambda index: (sms, floor))
+
+
+@pytest.mark.parametrize(
+    ("sms", "version", "tiles"),
+    [
+        # 32-row tiles up to two CTAs per SM, then whole heads.
+        (212, ArchVersion(10, 7), {32: range(1, 9), DIM: range(9, 65)}),
+        # 64-row tiles where they fit one CTA per SM or whole heads do not.
+        (
+            152,
+            ArchVersion(10, 3),
+            {
+                32: range(1, 4),
+                64: [*range(4, 7), *range(13, 17)],
+                DIM: [*range(7, 13), *range(17, 65)],
+            },
+        ),
+    ],
+)
+def test_whole_head_tiles_take_grids_of_one_cta_per_sm_that_64_row_tiles_exceed(
+    sms, version, tiles, monkeypatch
+):
+    _on_device(monkeypatch, sms, version)
+    device = torch.device("cuda", torch.cuda.current_device())
+    for rows, batches in tiles.items():
+        for batch in batches:
+            assert (
+                window_kernel._window_value_tile_rows(batch, HEADS, 8, device) == rows
+            )
+    # Windows past 8 tokens keep 32-row tiles.
+    assert window_kernel._window_value_tile_rows(12, HEADS, 16, device) == 32
 
 
 def _compile_buckets(window, *, packed):

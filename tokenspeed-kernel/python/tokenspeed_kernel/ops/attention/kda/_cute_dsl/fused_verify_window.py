@@ -1459,6 +1459,12 @@ def _window_value_tile_rows(
     fastest while the grid holds at most two CTAs per SM, which
     ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
     tiles; 8 requests: 8.7 us, 9.5 us).
+
+    Whole-head tiles replace 64-row tiles where they fit one CTA per SM and
+    64-row tiles do not: those put two CTAs on some SMs and split the head's
+    token work and gate projection between them (212 SMs, W = 8, 9 to 16
+    requests: 1.5 to 2.3 us faster; 16 requests: 12.0 us, 14.3 us on 64-row
+    tiles).
     """
     sms, _ = _two_per_sm(device.index)
     if (
@@ -1467,7 +1473,10 @@ def _window_value_tile_rows(
         and batch * heads * (DIM // 32) <= 2 * sms
     ):
         return 32
-    return _value_tile_rows(batch, heads, window, DIM)
+    rows = _value_tile_rows(batch, heads, window, DIM)
+    if rows == 64 and batch * heads <= sms < 2 * batch * heads:
+        return DIM
+    return rows
 
 
 def fused_verify_window_serves(
