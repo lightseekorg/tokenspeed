@@ -1368,6 +1368,18 @@ each stream's eager buffer and each capture session's arena, which the graph
 replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
 
+Torch GEMM providers also prepare ATen's current-thread/current-stream cuBLAS
+and cuBLASLt workspaces in the registered workspace region before eager math.
+ATen retains these buffers even after the operation's output dies; a graph may
+keep their raw addresses. Preparation includes the independent Lt pool rather
+than forcing the application's workspace-sharing environment. Outputs and
+ordinary temporaries stay outside this region. Graph capture reuses its eager
+warmup's addresses without entering another allocator scope. Lazy use on a new
+stream and workspace growth take the same preparation path. Standalone calls
+and a runtime without memory saving keep ordinary Torch allocation behavior.
+The small ATen bridge is compiled against the installed Torch headers during
+eager warmup and cached; no GEMM or numerical option is changed by preparation.
+
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain

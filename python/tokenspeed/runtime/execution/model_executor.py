@@ -690,6 +690,8 @@ class ModelExecutor:
         )
         register_kernel_workspace_region(
             partial(self.memory_saver_adapter.named_region, "workspace")
+            if config.enable_memory_saver
+            else None
         )
         register_hc_workspace_region(self.memory_saver_adapter)
         # Split-K and arrival counters (eager buffers and capture arenas) keep

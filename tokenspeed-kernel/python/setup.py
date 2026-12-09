@@ -1161,6 +1161,7 @@ setup(
         "tokenspeed_kernel.ops.gemm._hipblaslt": ["configs/*.csv"],
         "tokenspeed_kernel.thirdparty.cuda": [
             "objs/**/*.so",
+            "csrc/blas_workspace.cpp",
             "csrc/full_vocab_scoring.cu",
             "csrc/full_vocab_scoring_topk.cuh",
             "csrc/full_vocab_scoring_LICENSE",

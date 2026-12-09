@@ -91,6 +91,31 @@ def persistent_workspace_region() -> contextlib.AbstractContextManager[None]:
     return _workspace_region_factory()
 
 
+def prepare_torch_blas_workspace(device: torch.device) -> None:
+    """Place ATen's retained CUDA BLAS buffers in the registered workspace owner.
+
+    Args:
+        device: Device of the GEMM input. CPU, ROCm and standalone calls keep
+            their existing allocation behavior. CUDA graph capture reuses the
+            current thread/stream's eager warmup without changing allocators.
+    """
+    if (
+        device.type != "cuda"
+        or torch.version.cuda is None
+        or _workspace_region_factory is None
+    ):
+        return
+    from tokenspeed_kernel.thirdparty.cuda.blas_workspace import prepare
+
+    # Prepare only the library buffers. The GEMM's outputs and temporaries are
+    # allocated after this scope, with their ordinary eager/graph ownership.
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        with persistent_workspace_region():
+            prepare()
+
+
 # Slices start on this many bytes.
 _ALIGN = 256
 # A session's arena holds at least this many bytes (1024 slices), or twice the
@@ -262,6 +287,7 @@ __all__ = [
     "add_state_region_setter",
     "capture_session",
     "persistent_workspace_region",
+    "prepare_torch_blas_workspace",
     "register_workspace_region",
     "retain_for_capture",
     "set_zeroed_state_region",
