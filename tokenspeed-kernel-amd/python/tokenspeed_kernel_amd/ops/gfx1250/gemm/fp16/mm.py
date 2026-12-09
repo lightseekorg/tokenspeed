@@ -191,6 +191,21 @@ _WARP_BASES_M8 = ((1, 0), (2, 0), (4, 0))
 _WARP_BASES_4 = ((0, 1), (1, 0))
 _WARP_BASES_8 = ((0, 1), (1, 0), (2, 0))
 _WARP_BASES_N8 = ((0, 1), (0, 2), (0, 4))
+# K3.1 TP8 c48 decode steps verify 288 rows (48 x 6). Through these rows
+# from _K31_C48_ROWS[0] these projections, as (N, K), run on these tiles as
+# (block_m, block_n, warp_bases, partitioned), XCD-ordered, instead of the
+# mid-M rule's. Inside the step's graph the latent up's 128 x 128 tiles ran
+# 20-33 us a call by layer: their epilogue reads the add3 operands, fresh
+# from memory, as 128 rows of 256 B a program (4-7 us, 2 alone); 32 x 256
+# tiles run a flat 20 (alone they take 17.7 us to 15.3). In the step q_b
+# runs 8.0 -> 7.7 us and the shared down 7.1 -> 6.3. The K tile and split
+# stay, so every output keeps its bits.
+_K31_C48_ROWS = (257, 288)
+_K31_C48_TILES = {
+    (7168, 3584): (32, 256, _WARP_BASES_N4, False),
+    (6400, 1536): (64, 128, _WARP_BASES_4, True),
+    (7168, 768): (128, 128, _WARP_BASES_4, True),
+}
 _LARGEM_SHAPES = {
     (512, 3072),
     (768, 7168),
@@ -413,8 +428,12 @@ def _wmma_tdm_dense_kernel(
         "row tile is 16, 32, 64 or 128 rows",
     )
     gl.static_assert(
-        BLOCK_N == 16 or BLOCK_N == 32 or BLOCK_N == 64 or BLOCK_N == 128,
-        "column tile is one, two, four or eight WMMA output tiles",
+        BLOCK_N == 16
+        or BLOCK_N == 32
+        or BLOCK_N == 64
+        or BLOCK_N == 128
+        or BLOCK_N == 256,
+        "column tile is one, two, four, eight or sixteen WMMA output tiles",
     )
     gl.static_assert(
         BLOCK_K == 128 or BLOCK_K == 256, "candidate uses 128- or 256-wide K tiles"
@@ -1170,6 +1189,15 @@ def _dense_mid_m_tiles(
     return 128, 32, 128, _WARP_BASES_4, 6
 
 
+def _k31_c48_tiles(
+    m: int, k: int, n: int
+) -> tuple[int, int, tuple[tuple[int, int], ...], bool] | None:
+    """Return ``_K31_C48_TILES``' ``(block_m, block_n, warp_bases,
+    partitioned)`` for this projection at c48's rows, or None."""
+    lo, hi = _K31_C48_ROWS
+    return _K31_C48_TILES.get((n, k)) if lo <= m <= hi else None
+
+
 def _launch_dense_mid_m(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1180,7 +1208,11 @@ def _launch_dense_mid_m(
     n = B.shape[0]
     block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(m, k, n)
     partitioned = block_m == 128 and k >= _DENSE_MID_M_PARTITIONED_MIN_K
-    if (
+    c48 = _k31_c48_tiles(m, k, n)
+    if c48 is not None:
+        block_m, block_n, warp_bases, partitioned = c48
+        num_buffers = _DENSE_BUFFERS
+    elif (
         (n, k) in _DENSE_MID_M_PARTITIONED_WEIGHTS
         and m <= _DENSE_MID_M_PARTITIONED_MAX_M
         and block_m == 64
@@ -2466,10 +2498,15 @@ def gluon_wmma_tdm_add3_gfx1250(
 
     out = A.new_empty((m, 7168))
     block_n, block_k, num_buffers = 32, 256, _DENSE_BUFFERS
+    num_xcds, partitioned = 1, False
     if _use_dense_mid_m_tiles(m):
         block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(
             m, 3584, 7168
         )
+        c48 = _k31_c48_tiles(m, 3584, 7168)
+        if c48 is not None:
+            block_m, block_n, warp_bases, partitioned = c48
+            num_buffers, num_xcds = _DENSE_BUFFERS, _LARGEM_NUM_XCDS
     elif _use_dense_m64_tile(m):
         block_m, warp_bases = 64, _WARP_BASES_4
     else:
@@ -2485,6 +2522,8 @@ def gluon_wmma_tdm_add3_gfx1250(
         split_k=1,
         num_buffers=num_buffers,
         addends=(addend_a, addend_b),
+        num_xcds=num_xcds,
+        partitioned=partitioned,
     )
     return out
 

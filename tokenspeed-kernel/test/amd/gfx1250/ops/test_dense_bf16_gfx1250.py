@@ -30,14 +30,17 @@ if not is_cdna5():
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _DENSE_M16_XCD_WEIGHTS,
     _DENSE_M32_WEIGHTS,
+    _K31_C48_TILES,
     _WARP_BASES_8,
     _dense_m16_launch,
     _dense_m16_tiles,
     _dense_m64_tiles,
     _dense_mid_m_tiles,
     _dense_num_buffers,
+    _k31_c48_tiles,
     _launch_wmma_tdm_dense_tiles,
     _wmma_tdm_dense_kernel,
+    gluon_wmma_tdm_add3_gfx1250,
     gluon_wmma_tdm_dense_gfx1250,
     gluon_wmma_tdm_kda_qkvfab_gfx1250,
     use_gluon_wmma_dense_decode_gfx1250,
@@ -402,6 +405,52 @@ def test_dense_mid_m_partitioned_tiles_keep_the_bits(m, n, k):
     )
     assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), rule)
     torch.testing.assert_close(rule, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+# K3.1's c48 decode rows take _K31_C48_TILES' tiles, which split the output,
+# not the K sum, so they keep the bits of the mid-M rule's tiles (and the
+# latent up's add3 those of its unordered, unpartitioned rule tiles).
+@pytest.mark.parametrize("n,k", sorted(_K31_C48_TILES))
+@pytest.mark.parametrize("m", [257, 272, 288])
+def test_dense_k31_c48_tiles_keep_the_bits(m, n, k):
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(m, k, n)
+    rule_tiles = dict(
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=1,
+        num_buffers=num_buffers,
+    )
+    rule = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        rule,
+        num_xcds=8,
+        partitioned=block_m == 128 and k >= 3584,
+        **rule_tiles,
+    )
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), rule)
+    torch.testing.assert_close(rule, a @ b.T, atol=1e-2, rtol=1e-2)
+    if (n, k) == (7168, 3584):
+        prefix = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+        shared = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+        rule = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+        _launch_wmma_tdm_dense_tiles(a, b, rule, addends=(prefix, shared), **rule_tiles)
+        assert torch.equal(gluon_wmma_tdm_add3_gfx1250(a, b, prefix, shared), rule)
+
+
+def test_dense_k31_c48_tiles_band():
+    for n, k in _K31_C48_TILES:
+        assert _k31_c48_tiles(257, k, n) is not None
+        assert _k31_c48_tiles(288, k, n) is not None
+        assert _k31_c48_tiles(256, k, n) is None
+        assert _k31_c48_tiles(289, k, n) is None
+    assert _k31_c48_tiles(288, 1536, 7168) is None
 
 
 def test_dense_mid_m_batch_sizes_reuse_compilation():
