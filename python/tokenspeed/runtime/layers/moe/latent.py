@@ -811,6 +811,7 @@ class LatentMoELayer(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 out=routed_target if self.experts.supports_out else None,
+                routing_staged=False,
             )
             _check_shape(routed_latent, latent_shape, "routed experts")
 

@@ -1298,6 +1298,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 topk_ids=ids,
                 do_finalize=False,
                 deferred_out=output,
+                routing_staged=False,
             )
 
         run_reference()

@@ -2562,7 +2562,8 @@ physical allocation as before, without changing that capacity. A stage with
 fewer planes can leave memory unused because another stage limits the shared
 capacity. Fixed workspaces are charged once; they do not shrink automatically
 with the number of local layers. Offload retains its host-history and fixed
-hot-pool constraints and requires a complete field policy.
+hot-pool constraints and requires a complete field policy. PP budgets offload
+hash workspace using the device on which the stage allocates its arena.
 
 The agreement callback is supplied by the runtime, keeping recipe tests free
 of process-group dependencies. A local budget error is collected before any
@@ -3578,7 +3579,9 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
   *Storage vs. visibility*). Backends index their learned geometry by the
   bound id with no fallback (`CacheGroupGeometry.granularity_of` raises on
   unknown ids). Block drafters with attention layers use either target-owned full history
-  or a draft-owned sliding group checked by `check_block_drafter_storage`;
+  or a draft-owned sliding group checked by `check_block_drafter_storage`.
+  The ordinary and Kimi-K3 recipes give a block draft whose every layer
+  slides its own window group through `CacheRecipe.draft_window_tokens`.
   V4.1's same-checkpoint DSpark uses the target SWA group's extra fields. ✓
 * Capacity has three shapes and no more, and one place to read the scheduler's
   concurrency (see *The cache pipeline* above). ✓

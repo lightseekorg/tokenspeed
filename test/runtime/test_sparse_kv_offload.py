@@ -735,10 +735,10 @@ def test_offload_adapter_same_layer_prefetch_skips_redundant_seed_and_exposes_re
     seed_calls = 0
     real_seed = engine.seed
 
-    def counting_seed(field_name, *args):
+    def counting_seed(field_name, *args, stream=None):
         nonlocal seed_calls
         seed_calls += 1
-        return real_seed(field_name, *args)
+        return real_seed(field_name, *args, stream=stream)
 
     engine.seed = counting_seed
 

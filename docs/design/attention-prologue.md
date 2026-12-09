@@ -701,9 +701,10 @@ write slots at fixed addresses. The encoder also refreshes global write slots
 and compressor coordinates. Padding has no cache slots, but projecting a padded
 bucket can change the rounding of the compressor's FP32 reduction. The old SWA
 prefix can outgrow the token bucket, so a device descriptor supplies the current
-slot and workspace addresses. During capture the eager break uploads it
-synchronously from pageable memory to avoid a pinned-allocator event query in
-the next graph segment. Replay uploads it asynchronously from pinned memory.
+slot and workspace addresses. During capture the eager breaks upload it, and
+the prefill plan metadata they build, synchronously from pageable memory to
+avoid a pinned-allocator event query in the next graph segment. Replay uploads
+them asynchronously from pinned memory.
 
 Encoder layers snapshot the old SWA prefix before current writes can reuse
 its slots. CED decoder prefill starts its SWA window at the first retained
