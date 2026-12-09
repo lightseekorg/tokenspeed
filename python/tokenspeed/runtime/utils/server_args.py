@@ -433,8 +433,8 @@ def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -
     """Return a capacity large enough for a full verify window and its int32 count."""
     if type(capacity) is not int or not verify_width <= capacity < (1 << 31):
         raise ValueError(
-            "Linear-attention history capacity must fit int32 and be at least "
-            f"the verify window of {verify_width} tokens (got {capacity!r})"
+            "Linear-attention history capacity must be an integer less than 2**31 "
+            f"and at least the verify window of {verify_width} tokens (got {capacity!r})"
         )
     return capacity
 
@@ -3944,7 +3944,9 @@ class ServerArgs:
         self, capacity: int, *, verify_width: int
     ) -> int:
         if self.speculative_algorithm is None or verify_width < 2:
-            raise ValueError("GDN history requires speculative verification")
+            raise ValueError(
+                "GDN history requires speculative verification with a verify width of at least 2 tokens"
+            )
         if (
             self.speculative_draft_tree
             or self.decode_monokernel

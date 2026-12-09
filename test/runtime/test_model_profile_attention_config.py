@@ -199,7 +199,7 @@ def test_history_capacity_prefill_worker_skips_retained_history(
 
     args = prepare_server_args([*argv, "0"])
     args.mapping.rank = 0
-    with pytest.raises(ValueError, match="must fit int32"):
+    with pytest.raises(ValueError, match="must be an integer"):
         _create_attn_config(args, model)
 
 
@@ -213,7 +213,7 @@ def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")
     with pytest.raises(
         ValueError,
-        match=r"Linear-attention history capacity must fit int32.*4 tokens \(got 3\)",
+        match=r"Linear-attention history capacity must be an integer.*4 tokens \(got 3\)",
     ):
         args = prepare_server_args(
             [
