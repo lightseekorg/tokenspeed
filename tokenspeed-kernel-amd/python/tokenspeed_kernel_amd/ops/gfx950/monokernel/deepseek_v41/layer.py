@@ -797,8 +797,9 @@ def gluon_deepseek_v41_front_gfx950(
         step: int32 [1] device step counter (the launch tag's step).
         layer: The layer slot of the launch tag.
         front_ops: front.FrontOps's fields in order.
-        index_ops: front.IndexOps's fields in order when the plan projects
-            the indexer's query; a placeholder (unread) otherwise.
+        index_ops: front.IndexOps's fields but SCALE (IQ_SCALE) in order
+            when the plan projects the indexer's query; a placeholder
+            (unread) otherwise.
         select_ops: index.SelectOps's fields but CAND and RATIO
             (SELECT_DIMS) when the plan selects; a placeholder otherwise.
         compress_ops: compress.CompressOps's fields but RATIO, EPS and K_EPS

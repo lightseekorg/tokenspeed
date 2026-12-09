@@ -139,7 +139,7 @@ def ent_stage(
         )
     fn = seam.load_fn(ops.fn, task, H)
     mb.stamp(STAGE, trace.READY)
-    seam.publish(mb, task, outs, pre, fn, "eyw", "eyf", "esp")
+    seam.publish(mb, task, outs, pre, fn, "eyw", "eyf", "esp", None)
     mb.stamp(STAGE, trace.END)
 
 

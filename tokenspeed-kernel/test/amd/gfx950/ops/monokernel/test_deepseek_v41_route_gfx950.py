@@ -134,10 +134,10 @@ def test_moe_input_and_routing_match_regular_kernels(rows):
         xw[:, w8:w8s].contiguous().view(torch.uint8), want8.view(torch.uint8)
     )
     assert torch.equal(xw[:, w8s:].contiguous().view(torch.uint8), want8s)
-    # The router partials: the regular kernel's of y times the norm weight
-    # (the norm scale applies to their sum; up to 16 rows the launch's
-    # partials split K otherwise), and the top-k, the regular kernel's of
-    # their sum times the norm scale.
+    # The router partials: the regular kernel's partials applied to y times
+    # the norm weight (the norm scale applies to their sum; up to 16 rows
+    # the launch's partials split K otherwise), and the top-k: the regular
+    # kernel's top-k applied to their sum times the norm scale.
     want_parts = launch_gluon_router_sqrt_softplus_topk_gemv_gfx950(
         (y.float() * norm_w.float()).bfloat16(), gate_w
     )

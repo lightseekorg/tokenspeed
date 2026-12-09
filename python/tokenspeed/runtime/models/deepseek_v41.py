@@ -2738,7 +2738,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         image_mask,
         ctx,
         *,
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         allow_ffn_reduce_fusion: bool,
         capture_input: bool,
         decoder_view: V41DecoderView | None = None,

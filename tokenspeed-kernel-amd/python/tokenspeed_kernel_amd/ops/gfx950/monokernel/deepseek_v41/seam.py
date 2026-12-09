@@ -460,7 +460,7 @@ def publish(
     YW: gl.constexpr,
     YFLAG: gl.constexpr,
     SPR: gl.constexpr,
-    part_out=None,
+    part_out,
 ):
     """Seam task ``task``'s collapse of the streams ``outs`` (``[RP, 32]``
     each in :func:`_cols_layout`) with the mixes ``pre``: ``y`` as words

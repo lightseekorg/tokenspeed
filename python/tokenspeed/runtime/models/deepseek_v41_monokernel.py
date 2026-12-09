@@ -586,12 +586,12 @@ class DeepseekV41Monokernel:
     def run_front(
         self,
         layer_id: int,
-        codes: torch.Tensor,
-        scales: torch.Tensor,
+        codes: torch.Tensor | None,
+        scales: torch.Tensor | None,
         positions: torch.Tensor,
         slots: torch.Tensor,
         swa: torch.Tensor,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         select: IndexSelection | None,
         compress: CompressorWrite | None,
         entry: tuple[torch.Tensor, torch.Tensor] | None,
@@ -599,21 +599,25 @@ class DeepseekV41Monokernel:
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Launch layer ``layer_id``'s attention front (a layer that
         :meth:`fronts`) from its input's E4M3 codes and scales, or with
-        ``entry`` (a layer that :meth:`enters`) from its residual streams
-        and incoming pre mix: it writes the rows' SWA records into ``swa``
-        at ``slots``; an index source's also projects the indexer's query
-        from the BF16 input ``x`` and fills its top-k ``select``, after a
-        KV source's ``compress``; ``select``'s geometry must be built (the
-        caller waits on :attr:`geometry_events`). Returns the rotated query ``[rows, heads,
-        512]`` and, with ``entry``, the attention mixes (pre, post, comb),
-        the input and its codes and exponents. With ``mixes`` (the boundary's
-        pre, post and comb outputs of a layer that :meth:`front_mixes`) it
-        computes them first from the previous launch's join partials."""
+        ``entry`` (a layer that :meth:`enters`; ``codes``, ``scales`` and
+        ``x`` then None) from its residual streams and incoming pre mix: it
+        writes the rows' SWA records into ``swa`` at ``slots``; an index
+        source's front also projects the indexer's query from the BF16
+        input ``x`` and fills its top-k ``select``, after a KV source's
+        ``compress``; ``select``'s geometry must be built (the caller waits
+        on :attr:`geometry_events`). Returns the rotated query ``[rows,
+        heads, 512]`` and, with ``entry``, the attention mixes (pre, post,
+        comb), the input and its codes and exponents. With ``mixes`` (the
+        boundary's pre, post and comb outputs of a layer that
+        :meth:`front_mixes`) it computes them first from the previous
+        launch's join partials."""
         entered = None
         if entry is not None:
             rows = entry[0].shape[0]
             entered = tuple(t[:rows] for t in self.entry_outputs)
             x, codes, scales = entered[3:]
+        if codes is None or scales is None:
+            raise ValueError("a front without entry takes its input's codes")
         rows = codes.shape[0]
         # The q latent's codes and exponents feed no later stage (wqb and iqb
         # read them from the front's mailbox): they are the q norm's only
