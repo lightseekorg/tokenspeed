@@ -4071,6 +4071,7 @@ if platform.is_nvidia:
                 topk_group=getattr(w, "_topk_group", 0),
                 routed_scaling_factor=getattr(w, "_routed_scaling_factor", 1.0),
                 routing_method_type=getattr(w, "_routing_method_type", 0),
+                norm_topk_prob=getattr(w, "_normalize_topk_weights", True),
                 **common_kwargs,
             )
         if do_finalize:
@@ -4119,6 +4120,7 @@ if platform.is_nvidia:
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -4177,6 +4179,7 @@ if platform.is_nvidia:
             "ispp_alignment": frozenset({TRTLLM_NVFP4_ISPP_ALIGNMENT}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            "linear_nvfp4_input_alignment": frozenset({TRTLLM_NVFP4_HIDDEN_ALIGNMENT}),
         },
         # One below in-kernel routing: this wins only for plans with routing_mode="precomputed_topk".
         priority=Priority.PERFORMANT + 3,
