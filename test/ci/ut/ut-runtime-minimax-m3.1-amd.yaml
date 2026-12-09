@@ -1,5 +1,5 @@
 api_version: ci.tokenspeed.io/v1
-name: ut-minimax-m3.1-amd
+name: ut-runtime-minimax-m3.1-amd
 type: ut
 workflow_stage: unit-test
 triggers:
