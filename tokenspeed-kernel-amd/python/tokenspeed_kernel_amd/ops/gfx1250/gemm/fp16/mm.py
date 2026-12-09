@@ -156,6 +156,9 @@ _DENSE_MID_M_PARTITIONED_MIN_K = 3584
 _DENSE_MID_M_PARTITIONED_WEIGHTS = _DENSE_M32_WEIGHTS
 _DENSE_MID_M_PARTITIONED_MAX_M = 192
 _DENSE_MID_M_NARROW_TILE_MAX_M = 128
+# The K3.1 TP8 DSpark draft fc, as (N, K), unrolls its 140 K tiles into
+# 99 KB of code, past the instruction cache, so it loops over them instead.
+_DENSE_ROLLED_K_WEIGHTS = frozenset({(896, 35840)})
 # The K3.1 TP8 layer 0 dense MLP gate/up, as (N, K), is wider than
 # _DENSE_M64_MAX_N, so past 16 rows it ran on hipBLASLt. Through
 # _K3_DENSE_GATE_UP_MAX_M rows the decode entry runs it on these tiles,
@@ -367,6 +370,7 @@ def _wmma_tdm_dense_kernel(
     PARTITIONED: gl.constexpr = False,
     SIGMOID_COLUMNS: gl.constexpr = False,
     B_CACHE_MODIFIER: gl.constexpr = "",
+    ROLLED_K: gl.constexpr = False,
 ):
     """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
 
@@ -390,6 +394,10 @@ def _wmma_tdm_dense_kernel(
     product of columns [sigmoid_start, sigmoid_end), as ``tl.sigmoid`` of the
     stored value computes it, at ``sigmoid_ptr`` (column sigmoid_start first,
     rows ``stride_sigmoid_m`` apart).
+
+    ``ROLLED_K`` loops over the K tiles that issue a load instead of
+    unrolling them, with the same WMMAs in the same order, so every output
+    keeps its sum.
     """
     pid_n = gl.program_id(0)
     pid_split = gl.program_id(1)
@@ -516,7 +524,47 @@ def _wmma_tdm_dense_kernel(
         .permute([1, 0])
         .load(layout=dot_layout_b)
     )
-    for tile in gl.static_range(num_k_tiles):
+    # Unrolled code past the instruction cache runs at the rate it streams in.
+    rolled_tiles: gl.constexpr = num_k_tiles - (NUM_BUFFERS - 1) if ROLLED_K else 0
+    if ROLLED_K:
+        gl.static_assert(rolled_tiles > 0, "the rolled loop needs a full ring")
+        for tile in range(rolled_tiles):
+            offset = (k_base + tile + NUM_BUFFERS - 1) * BLOCK_K
+            buffer = (tile + NUM_BUFFERS - 1) % NUM_BUFFERS
+            gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(buffer))
+            gl.amd.cdna5.tdm.async_load(
+                b_desc,
+                [0, offset],
+                b_smem.index(buffer),
+                cache_modifier=B_CACHE_MODIFIER,
+            )
+            gl.amd.cdna5.tdm.async_wait(2 * (NUM_BUFFERS - 2))
+            buffer = (tile + 1) % NUM_BUFFERS
+            next_a_lo = (
+                a_smem.index(buffer).slice(0, half_k, 1).load(layout=dot_layout_a)
+            )
+            next_b_lo = (
+                b_smem.index(buffer)
+                .slice(0, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            next_a_hi = (
+                a_smem.index(buffer).slice(half_k, half_k, 1).load(layout=dot_layout_a)
+            )
+            next_b_hi = (
+                b_smem.index(buffer)
+                .slice(half_k, half_k, 1)
+                .permute([1, 0])
+                .load(layout=dot_layout_b)
+            )
+            acc = gl.amd.cdna5.wmma(a_lo, b_lo, acc)
+            acc_hi = gl.amd.cdna5.wmma(a_hi, b_hi, acc_hi)
+            a_lo = next_a_lo
+            b_lo = next_b_lo
+            a_hi = next_a_hi
+            b_hi = next_b_hi
+    for tile in gl.static_range(rolled_tiles, num_k_tiles):
         if tile + NUM_BUFFERS - 1 < num_k_tiles:
             # This buffer held tile - 1, which is already in registers.
             offset = (k_base + tile + NUM_BUFFERS - 1) * BLOCK_K
@@ -848,6 +896,7 @@ def _launch_wmma_tdm_dense_tiles(
     partitioned: bool = False,
     silu_and_mul_out: torch.Tensor | None = None,
     sigmoid_columns: tuple[torch.Tensor, int] | None = None,
+    rolled_k: bool = False,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -868,6 +917,8 @@ def _launch_wmma_tdm_dense_tiles(
     ``sigmoid_columns`` ``(sigmoids, start)`` also stores the FP32 sigmoid
     of the stored product's columns ``[start, start + W)`` in the FP32
     ``[M, W]`` ``sigmoids``, and needs one K split of one product.
+    ``rolled_k`` loops over the K tiles instead of unrolling them, on the
+    same sums.
     """
     grouped = A.ndim == 3
     groups = A.shape[1] if grouped else 1
@@ -1007,6 +1058,7 @@ def _launch_wmma_tdm_dense_tiles(
             and (n, A.shape[1]) in _DENSE_STREAMED_WEIGHTS
             else ""
         ),
+        ROLLED_K=rolled_k,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -1236,6 +1288,7 @@ def _launch_dense_mid_m(
         # (qkvfab 288 rows 33.4 -> 23.2 us), at most 3% slower on the others.
         num_xcds=_LARGEM_NUM_XCDS,
         partitioned=partitioned,
+        rolled_k=(n, k) in _DENSE_ROLLED_K_WEIGHTS,
     )
 
 

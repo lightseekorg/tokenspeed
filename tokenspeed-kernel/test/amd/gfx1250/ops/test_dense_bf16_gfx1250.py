@@ -30,7 +30,9 @@ if not is_cdna5():
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _DENSE_M16_XCD_WEIGHTS,
     _DENSE_M32_WEIGHTS,
+    _DENSE_ROLLED_K_WEIGHTS,
     _K31_C48_TILES,
+    _WARP_BASES_4,
     _WARP_BASES_8,
     _dense_m16_launch,
     _dense_m16_tiles,
@@ -442,6 +444,61 @@ def test_dense_k31_c48_tiles_keep_the_bits(m, n, k):
         rule = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
         _launch_wmma_tdm_dense_tiles(a, b, rule, addends=(prefix, shared), **rule_tiles)
         assert torch.equal(gluon_wmma_tdm_add3_gfx1250(a, b, prefix, shared), rule)
+
+
+# The K3.1 TP8 DSpark draft fc loops over its K tiles past 64 rows, running
+# the unrolled tiles' WMMAs in the same order, so it keeps their bits.
+@pytest.mark.parametrize("n,k", sorted(_DENSE_ROLLED_K_WEIGHTS))
+@pytest.mark.parametrize("m", [65, 72, 96, 288])
+def test_dense_rolled_k_keeps_the_bits(m, n, k):
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    block_m, block_n, block_k, warp_bases, num_buffers = _dense_mid_m_tiles(m, k, n)
+    unrolled = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    _launch_wmma_tdm_dense_tiles(
+        a,
+        b,
+        unrolled,
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        warp_bases=warp_bases,
+        split_k=1,
+        num_buffers=num_buffers,
+        num_xcds=8,
+    )
+    assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), unrolled)
+    torch.testing.assert_close(unrolled, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+# Every ring depth's rolled loop, whole or split, keeps the unrolled bits.
+@pytest.mark.parametrize(
+    "num_buffers,split_k", [(2, 1), (4, 1), (6, 1), (8, 1), (4, 2)]
+)
+def test_dense_rolled_k_rings_keep_the_bits(num_buffers, split_k):
+    m, n, k = 72, 128, 8192
+    torch.manual_seed(num_buffers + split_k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    outs = []
+    for rolled_k in (False, True):
+        outs.append(torch.empty(m, n, device="cuda", dtype=torch.bfloat16))
+        _launch_wmma_tdm_dense_tiles(
+            a,
+            b,
+            outs[-1],
+            block_m=32,
+            block_n=32,
+            block_k=256,
+            warp_bases=_WARP_BASES_4,
+            split_k=split_k,
+            num_buffers=num_buffers,
+            num_xcds=8,
+            rolled_k=rolled_k,
+        )
+    assert torch.equal(outs[1], outs[0])
+    torch.testing.assert_close(outs[0], a @ b.T, atol=1e-2, rtol=1e-2)
 
 
 def test_dense_k31_c48_tiles_band():
