@@ -8,16 +8,12 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ci_path_filter import (
-    RUNNER_GROUPS,
-    should_run,
-    should_run_import_check,
-    touches_directory,
-)
-from pr_test_scope import FULL_TESTS_LABEL, extra_changes
+import ci_path_filter
+import pr_test_scope
 
 PIPELINE = Path(__file__).resolve().with_name("pipeline.py")
 STAGES = ("import-check", "unit-test", "model-test", "kernel-benchmark")
@@ -70,7 +66,9 @@ def pull_request_scope(
         )
     )
     labels = {label["name"] for label in pull_request["labels"]}
-    return FULL_TESTS_LABEL in labels, extra_changes(pull_request["body"] or "")
+    return pr_test_scope.FULL_TESTS_LABEL in labels, pr_test_scope.extra_changes(
+        pull_request["body"] or ""
+    )
 
 
 def trigger(event_name: str, event: dict[str, Any]) -> str:
@@ -85,7 +83,7 @@ def scan(
     stage: str,
     runner_group: str,
     event_trigger: str,
-    paths: list[str],
+    paths: Sequence[str],
     full_tests: bool,
     repo_root: Path,
 ) -> dict[str, Any]:
@@ -129,18 +127,19 @@ def scan(
 
 def plan(
     runner_group: str,
-    stages: list[str],
+    stages: Sequence[str],
     event_name: str,
     event: dict[str, Any],
-    paths: list[str],
+    paths: Sequence[str],
     full_tests: bool,
     repo_root: Path,
 ) -> dict[str, str]:
     """Plan the tasks of each stage for one runner group.
 
-    A stage runs only when the changed paths require the runner group (or the
-    import check for ``import-check``), and no stage runs for a draft pull
-    request. Prints a summary to stderr.
+    A stage runs when the changed paths require the runner group (or the
+    import check for ``import-check``), when ``full_tests`` is set, or for a
+    ``workflow_dispatch`` run; no stage runs for a draft pull request.
+    Prints a summary to stderr.
 
     Args:
         runner_group: The runner group of the calling workflow.
@@ -158,8 +157,10 @@ def plan(
         (``0`` or ``1``).
     """
     changed = set(paths)
-    run_tests = full_tests or should_run(changed, runner_group, event_name, repo_root)
-    run_import_check = should_run_import_check(
+    run_tests = full_tests or ci_path_filter.should_run(
+        changed, runner_group, event_name, repo_root
+    )
+    run_import_check = ci_path_filter.should_run_import_check(
         changed, runner_group, event_name, repo_root
     )
     draft = event_name == "pull_request" and event["pull_request"].get("draft", False)
@@ -172,7 +173,7 @@ def plan(
         "install_tokenspeed_mla_from_source": str(
             int(
                 runner_group.startswith("nvidia")
-                and touches_directory(changed, "tokenspeed-mla")
+                and ci_path_filter.touches_directory(changed, "tokenspeed-mla")
             )
         )
     }
@@ -197,7 +198,9 @@ def plan(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--runner-group", choices=RUNNER_GROUPS, required=True)
+    parser.add_argument(
+        "--runner-group", choices=ci_path_filter.RUNNER_GROUPS, required=True
+    )
     parser.add_argument("--stages", nargs="+", choices=STAGES, required=True)
     args = parser.parse_args()
 

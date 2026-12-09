@@ -180,14 +180,14 @@ def test_amd_finish_follows_the_pipeline_result(tmp_path, name, result, passes):
     workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
     assert workflow["jobs"]["finish"]["needs"] == "pipeline"
     step = workflow["jobs"]["finish"]["steps"][0]
-    result = subprocess.run(
+    completed = subprocess.run(
         ["bash", "-c", step["run"]],
         cwd=tmp_path,
         env={**os.environ, "PIPELINE_RESULT": result},
         capture_output=True,
         text=True,
     )
-    assert (result.returncode == 0) == passes, result.stdout
+    assert (completed.returncode == 0) == passes, completed.stdout
 
 
 def run_slurm_dispatch_script(
