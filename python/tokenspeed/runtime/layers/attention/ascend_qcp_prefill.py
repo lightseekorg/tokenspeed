@@ -461,7 +461,13 @@ class AscendQCPPrefill:
         )
 
     def exchange_layer_kv(self, staged_history, current_kv, current_index):
-        """Run history + current KV collectives, deferring store_current."""
+        """Run history + current KV collectives, deferring store_current.
+
+        When ``current_index is None``, ``gather_current`` reads ``current_kv``
+        directly without packing, so callers must keep ``current_kv`` alive and
+        unmodified until the exchange (and ``store_layer_kv`` for degree == 1)
+        completes.
+        """
         kv, index = self.runtime.exchange_history(staged_history)
         packet = self.runtime.gather_current(
             current_kv, current_index, row_counts=self.row_counts
@@ -500,10 +506,13 @@ class AscendQCPPrefill:
         The caller selects kv_cache/index_cache by layer_id. All layers reuse
         batch metadata and workspace addresses, but supply different cache data.
         """
-        # 1. Stage owner-local history send buffers and exchange history + current.
-        staged = self.stage_layer_history_send(kv_cache, index_cache)
-        kv, index, packet = self.exchange_layer_kv(staged, current_kv, current_index)
-        # 2. Unpack into current regions, patch partial history pages, and write
+        # 1. Receive owner-local history directly into the attention planes.
+        kv, index = self.gather_layer_history(kv_cache, index_cache)
+        # 2. Gather current projections (single-plane KV sends directly without packing).
+        packet = self.runtime.gather_current(
+            current_kv, current_index, row_counts=self.row_counts
+        )
+        # 3. Unpack into current regions, patch partial history pages, and write
         # each new token to its KVP owner's persistent cache before attention.
         self.store_layer_kv(packet, kv, index, kv_cache, index_cache, slots)
         return kv, index

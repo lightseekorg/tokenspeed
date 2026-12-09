@@ -218,7 +218,7 @@ def test_gather_current_without_index_bypasses_pack_current(
             has_index=False,
         ),
     )
-    import tokenspeed_kernel_npu.ops.qcp_prefill as qcp_mod
+    qcp_mod = sys.modules[cls.__module__]
 
     def fail_pack(*_args, **_kwargs):
         raise AssertionError("pack_current must not run when index is None")
@@ -239,6 +239,39 @@ def test_gather_current_without_index_bypasses_pack_current(
     out = runtime.gather_current(cur, None, row_counts=(16, 16))
     assert seen["ptr"] == cur.data_ptr()
     assert seen["splits"] == [16, 16]
+    assert runtime.peak_buffer_bytes == 32 * 576 * 2
     exact(out[16:], cur)
     with pytest.raises(ValueError, match="contiguous BF16"):
         runtime.gather_current(cur.float(), None, row_counts=(16, 16))
+
+    # degree == 1 bypasses workspace completely and returns a view aliasing cur.
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    rt1 = cls(
+        cache,
+        None,
+        ranks=(0,),
+        history_group=None,
+        layout=AscendQCPPrefillWorkspaceLayout(
+            current_capacity=64,
+            history_capacity=128,
+            null_rows=128,
+            degree=1,
+            has_index=False,
+        ),
+    )
+    out1 = rt1.gather_current(cur, None, row_counts=(16,))
+    assert out1.data_ptr() == cur.data_ptr()
+    assert rt1.peak_buffer_bytes == 0
+    staged = rt1.stage_history_send(
+        cache,
+        None,
+        total_rows=16,
+        has_history=True,
+        history_slots=torch.arange(128, 144),
+        history_counts=(16,),
+    )
+    assert isinstance(staged, qcp_mod.StagedHistory)
+    assert staged.history_counts == (16,)
+    kv_ex, idx_ex = rt1.exchange_history(staged)
+    assert idx_ex is None
+    exact(kv_ex[128:144], cache[128:144])
