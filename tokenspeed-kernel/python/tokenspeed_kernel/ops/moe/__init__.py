@@ -2723,7 +2723,7 @@ import tokenspeed_kernel.ops.moe.deep_ep  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.flashinfer_cake  # noqa: E402,F401
-from tokenspeed_kernel.ops.moe import flashinfer_cute_fc1 as flashinfer_cute_fc1
+import tokenspeed_kernel.ops.moe.flashinfer_cute_fc1  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.flashinfer_cutedsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
