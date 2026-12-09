@@ -21,11 +21,13 @@
 import re
 import socket
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import require_iris
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import polling_cycles, votes_with_subgroup_mask
 
@@ -36,11 +38,60 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    require_iris()
 
 
-@pytest.mark.parametrize("rank", range(8))
-@pytest.mark.parametrize("fused_moe", (False, True))
+@pytest.fixture
+def lamport_on_cpu():
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import ProducerLamport
+
+    # A CPU allocator suffices to check validation before any kernel launch.
+    peers = SimpleNamespace(
+        ctx=torch, world_size=2, device=torch.device("cpu"), rank=0, addresses=(0, 0)
+    )
+    return ProducerLamport(peers, max_numel=512)
+
+
+@pytest.mark.parametrize(
+    ("numel", "input_offset", "output_offset", "message"),
+    [
+        (0, 0, 0, "whole 512-element tiles"),
+        (516, 0, 0, "whole 512-element tiles"),
+        (1024, 0, 0, "mailbox capacity"),
+        (512, 1, 0, "16-byte aligned"),
+        (512, 0, 1, "16-byte aligned"),
+    ],
+)
+def test_lamport_rejects_invalid_payloads(
+    lamport_on_cpu, numel, input_offset, output_offset, message
+):
+    inputs = torch.empty(numel + input_offset, dtype=torch.bfloat16)[input_offset:]
+    out = torch.empty(numel + output_offset, dtype=torch.bfloat16)[output_offset:]
+    with pytest.raises(ValueError, match=message):
+        lamport_on_cpu.run(inputs, out)
+
+
+def test_lamport_rejects_strided_views_and_short_input(lamport_on_cpu):
+    storage = torch.empty((2, 1024), dtype=torch.bfloat16)
+    inputs, out = storage.unbind()
+    with pytest.raises(ValueError, match="must be contiguous"):
+        lamport_on_cpu.run(inputs[::2], out[:512])
+    with pytest.raises(ValueError, match="must be contiguous"):
+        lamport_on_cpu.run(inputs[:512], out[::2])
+    with pytest.raises(ValueError, match="at least as many elements"):
+        lamport_on_cpu.run(inputs[:511], out[:512])
+
+
+# Every rank's binary once, and both kernels on the first and last rank, whose
+# peer offsets and local-term position in the sum differ the most.
+@pytest.mark.parametrize(
+    "fused_moe,rank",
+    [
+        pytest.param(fused_moe, rank, id=f"{fused_moe}-{rank}")
+        for fused_moe, ranks in ((False, (0, 1, 3, 5, 7)), (True, (0, 2, 4, 6, 7)))
+        for rank in ranks
+    ],
+)
 def test_lamport_buffer_polling_codegen(rank, fused_moe, tmp_path):
     """Cache flags alone do not prevent a future compiler from hoisting loads.
 
@@ -129,8 +180,9 @@ def test_lamport_buffer_polling_codegen(rank, fused_moe, tmp_path):
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
-def test_lamport_two_shot_polling_codegen(tmp_path):
-    """Both two-shot exchanges must reread all seven peer mailboxes per retry."""
+@pytest.mark.parametrize("world_size", (4, 8))
+def test_lamport_two_shot_polling_codegen(world_size, tmp_path):
+    """Both two-shot exchanges must reread every peer mailbox per retry."""
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
@@ -143,14 +195,14 @@ def test_lamport_two_shot_polling_codegen(tmp_path):
         "region_sym_ptr": "*bf16",
         "output_ptr": "*bf16",
         "epochs": "*i32",
-        "regions": ("i64",) * 8,
+        "regions": ("i64",) * world_size,
         "total_elements": "i32",
     }
     attrs = {}
     for index, name in enumerate(fn.arg_names):
         if name == "regions":
             attrs.update(
-                {(index, peer): [["tt.divisibility", 16]] for peer in range(8)}
+                {(index, peer): [["tt.divisibility", 16]] for peer in range(world_size)}
             )
         elif name in signature:
             attrs[(index,)] = [["tt.divisibility", 16]]
@@ -159,7 +211,7 @@ def test_lamport_two_shot_polling_codegen(tmp_path):
         signature,
         constexprs={
             "RANK": 3,
-            "WORLD_SIZE": 8,
+            "WORLD_SIZE": world_size,
             "MAX_SHARD_ELEMENTS": 131072,
             "NUM_STAGES": 3,
             "PEER_SIGNAL_STORE_CACHE": iris_arch_policy(
@@ -174,7 +226,7 @@ def test_lamport_two_shot_polling_codegen(tmp_path):
         options={"num_warps": 1},
     )
     assembly = kernel.asm["amdgcn"]
-    (tmp_path / "two-shot.amdgcn").write_text(assembly)
+    (tmp_path / f"two-shot-{world_size}.amdgcn").write_text(assembly)
     # Group system-scope peer loads by the loop that LLVM reports for them.
     loops = {}
     header = None
@@ -189,10 +241,13 @@ def test_lamport_two_shot_polling_codegen(tmp_path):
         for body in loops.values()
         if any("buffer_load_dword " in line and "sc0 sc1" in line for line in body)
     ]
-    assert sorted(
-        sum("buffer_load_dword " in line and "sc0 sc1" in line for line in body)
-        for body in polls
-    ) == [7, 7], "each exchange must poll all seven peers per retry"
+    assert (
+        sorted(
+            sum("buffer_load_dword " in line and "sc0 sc1" in line for line in body)
+            for body in polls
+        )
+        == [world_size - 1] * 2
+    ), "each exchange must poll every peer per retry"
     assert all(
         votes_with_subgroup_mask(body) for body in polls
     ), "each exchange must branch on one subgroup lane mask per retry"
@@ -287,6 +342,30 @@ def _new_state(rank, device, capacity, dtype):
         all_reduce=None,
         device=device,
     )
+
+
+def _check_lamport_compiles_once(rank, device):
+    """Every row count reuses the binary the first reduction compiled."""
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+        iris_lamport_allreduce,
+    )
+    from utils import assert_no_triton_compile
+
+    state = _new_state(rank, device, 6 * 10752, torch.bfloat16)
+
+    def reduce(rows):
+        inputs = state.all_reduce.acquire_outputs(((rows, 7168), (rows, 3584)))
+        for tensor in inputs:
+            tensor.fill_(rank + 1)
+        for output in state.reduce_moe(inputs):
+            torch.testing.assert_close(
+                output, torch.full_like(output, 36), atol=0, rtol=0
+            )
+
+    reduce(1)
+    with assert_no_triton_compile(iris_lamport_allreduce):
+        reduce(2)
+        reduce(6)
 
 
 def _check_lamport_state(rank, device):
@@ -466,6 +545,7 @@ def _lamport_worker(rank, port):
         timeout=timedelta(seconds=180),
     )
     try:
+        _check_lamport_compiles_once(rank, torch.device(f"cuda:{rank}"))
         _check_lamport_state(rank, torch.device(f"cuda:{rank}"))
     finally:
         dist.destroy_process_group()

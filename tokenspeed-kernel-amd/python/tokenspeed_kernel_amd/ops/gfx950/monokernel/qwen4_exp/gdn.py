@@ -24,7 +24,8 @@ Each stage serves every row of the launch. B1 runs all rows as MFMA rows and
 reads each weight once. B3 runs one task per (row, value head).
 
 * projection (B1), 256 tasks of 64 rows of ``in_proj_qkvzba`` (BF16, 320
-  KiB a task) on the BF16 mixed row. Tasks 0-159 own the ``q | k | v``
+  KiB a task, or weight-only FP8: E4M3 rows widened to BF16, each FP32 sum
+  times its row scale) on the BF16 mixed row. Tasks 0-159 own the ``q | k | v``
   channels and apply the depthwise causal conv: ``silu(w . [s0, s1, s2,
   x])``. Its per-slot state ``[QKV, 3]`` (channel-major BF16) becomes ``[s1,
   s2, x]``. Tasks 160-255 own ``z`` and each also computes one of the 96
@@ -105,13 +106,16 @@ def stages(bases: dict[str, int], rows: int, chain: int, X: str) -> tuple[Stage,
 class Weights:
     """A Gated DeltaNet layer's weights (``weights.DeltaLayerWeights``)."""
 
-    # in_proj_qkvzba, BF16 [QKV + VALUE + 2 * VALUE_HEADS, HIDDEN]
-    # (weights.bf16_tiles). The last 96 rows are in_proj_b, then in_proj_a.
+    # in_proj_qkvzba, BF16 or FP8 E4M3 [QKV + VALUE + 2 * VALUE_HEADS,
+    # HIDDEN] (weights.bf16_tiles). The last 96 rows are in_proj_b, then
+    # in_proj_a.
     qkvz_w: gl.tensor
     conv_w: gl.tensor  # conv weight, BF16 [QKV, 4]
     a_log: gl.tensor  # FP32 [VALUE_HEADS]
     dt_bias: gl.tensor  # FP32 [VALUE_HEADS]
     norm_w: gl.tensor  # gated RMS norm weight, BF16 [HEAD]
+    # FP32 row scales of an FP8 qkvz_w, or None for BF16.
+    qkvz_s: gl.tensor | gl.constexpr
 
 
 @aggregate
@@ -214,8 +218,9 @@ def projection_recurrence_stage(
 @gluon.jit
 def _projection_issue(task, weights):
     """Issue B1 task ``task``'s weight loads: 4 16-row blocks, each split
-    over two waves along K (320 KiB per task)."""
-    return bf16.load_weight_tiles(
+    over two waves along K (320 KiB per task, half of it for FP8), and
+    their row scales for an FP8 weight. Returns ``(tiles, scales)``."""
+    tiles = bf16.load_weight_tiles(
         weights.qkvz_w,
         nb0=task * (ROWS // 16),
         K=HIDDEN,
@@ -226,6 +231,7 @@ def _projection_issue(task, weights):
         GROUP=4,
         GROUP_STRIDE=0,
     )
+    return tiles, bf16.load_row_scales(weights.qkvz_s, task * (ROWS // 16), 4, 4, 0)
 
 
 @gluon.jit
@@ -238,7 +244,9 @@ def _projection_finish(
     X: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """B1 task ``task`` after its weight loads, for every row."""
+    """B1 task ``task`` after its weight loads (``tiles``: the tiles and
+    row scales of :func:`_projection_issue`), for every row."""
+    tiles, scales = tiles
     conv_w = weights.conv_w
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -271,7 +279,8 @@ def _projection_finish(
         gl.amd.hint.sched_barrier()
         x_smem, _ = bf16.load_rows(mb, X + "xbf", 0, HIDDEN, R)
         mb.stamp(STAGE, trace.READY)
-        x = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R).to(gl.bfloat16)
+        x = bf16.scale_rows(bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R), scales)
+        x = x.to(gl.bfloat16)
         x = gl.convert_layout(x, lr)
         mb.stamp(STAGE, trace.COMPUTED)
         # The request's sequence is S = (s0, s1, s2, x of token 0, x of token 1,
@@ -315,6 +324,9 @@ def _projection_finish(
             mask=on,
         )
         w_ba = gl.where(on, w_ba.to(gl.float32), 0.0)
+        if weights.qkvz_s is not None:
+            # An FP8 row's FP32 sum scales once, as the GEMV's rows do.
+            ba_scale = gl.load(weights.qkvz_s + ba_row)
         gl.amd.hint.sched_barrier()
         x_smem, _ = bf16.load_rows(mb, X + "xbf", 0, HIDDEN, R)
         mb.stamp(STAGE, trace.READY)
@@ -323,9 +335,11 @@ def _projection_finish(
             xr = x_smem.slice(r, 1, 0).load(kl).to(gl.float32)
             # TokenSpeed's projections output BF16.
             logit = gl.sum(gl.sum(xr * w_ba[None, :, :], axis=2), axis=1)
+            if weights.qkvz_s is not None:
+                logit = logit * ba_scale
             logit = logit.to(gl.bfloat16).to(gl.float32)
             mb.row(r).put("ba", row + one, logit)
-        projs = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
+        projs = bf16.scale_rows(bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R), scales)
         mb.stamp(STAGE, trace.COMPUTED)
         mx.put_bf16_rows(mb, "qkvz", task * (ROWS // 2), projs)
     mb.stamp(STAGE, trace.END)

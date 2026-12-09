@@ -361,9 +361,10 @@ def test_general_triton_mix_prefill_projection_padding(
     capture = ShapeCapture.get()
     capture.enabled = True
     with assert_no_triton_compile(_projection_epilogue_kernel, _mix_epilogue_kernel):
+        # Platforms with a specialized prefill mix select it by default.
         actual = _mix(
             (normalized, projection, up),
-            override=None,
+            override="triton_hyperconnection_mix",
             projection_scale=scale,
             weights_independent=False,
         )
@@ -574,6 +575,9 @@ def test_grouped_gemma_rmsnorm_production_shape(rows: int, dtype: torch.dtype) -
         (torch.float16, True, True, 4097, 4, 2560),
         (torch.bfloat16, False, False, 4097, 4, 2560),
         (torch.bfloat16, False, True, 65536, 4, 2560),
+        (torch.bfloat16, False, False, 4096, 4, 2048),
+        (torch.bfloat16, True, True, 4097, 4, 2048),
+        (torch.float16, False, True, 4096, 4, 2048),
     ],
 )
 def test_combine_norm_matches_separate_kernels(

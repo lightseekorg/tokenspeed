@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.attention.dsv41 import rope_quantize_fp8_grouped
 from tokenspeed_kernel.ops.gemm import (
     fp8_projection,
@@ -81,13 +82,7 @@ def _reference(values, positions, cache, groups):
 
 def _quantize_group32(x):
     """Group-32 UE8M0 quantization of FP32 values with a 1e-4 amax floor."""
-    blocks = x.unflatten(-1, (x.shape[-1] // 32, 32))
-    raw = blocks.abs().amax(-1).clamp_min(1e-4) / 448
-    bits = raw.view(torch.int32)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    scale = (exponent << 23).view(torch.float32)
-    codes = (blocks / scale[..., None]).flatten(-2).to(torch.float8_e4m3fn)
-    return codes, exponent
+    return quantize_fp8_ue8m0_groups(x, 32, min_amax=1e-4)
 
 
 def _unpack(scales):

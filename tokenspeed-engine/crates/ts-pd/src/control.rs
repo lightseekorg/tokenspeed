@@ -22,13 +22,48 @@
 //! loop sees them: requests register at admission, and every round the
 //! replica agrees on which transfers changed state.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ts_collective::{Group, Mesh};
+
+use crate::batch::BatchRows;
 
 /// How long a failed or cancelled transfer may take to stop before its peer
 /// warns that the request's pages are still pinned.
 pub(crate) const DRAIN_STALL: Duration = Duration::from_secs(30);
+
+/// Opt-in environment variable enabling time-based force-retirement of
+/// uncertain native writes after this many seconds. Unset or `0` disables it
+/// (preserving the default strict DMA-fence invariant).
+///
+/// Caveat: time-based expiry cannot prove hardware DMA cancellation (a very
+/// late RDMA write could still overwrite a reused slot), and on the EPD
+/// receiver side it expires relative to local failure while keeping slotless
+/// `Cancel` retries alive until the encode rank acknowledges. Remove once
+/// Mooncake confirms drained write retirement natively.
+pub(crate) const UNSAFE_RETIREMENT_TIMEOUT_ENV: &str = "TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS";
+
+pub(crate) fn unsafe_retirement_timeout() -> Option<Duration> {
+    parse_unsafe_retirement_timeout(std::env::var(UNSAFE_RETIREMENT_TIMEOUT_ENV).ok().as_deref())
+}
+
+fn parse_unsafe_retirement_timeout(raw: Option<&str>) -> Option<Duration> {
+    let text = raw?.trim();
+    if text.is_empty() || text == "0" {
+        return None;
+    }
+    match text.parse::<u64>() {
+        Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
+        _ => {
+            tracing::error!(
+                env = UNSAFE_RETIREMENT_TIMEOUT_ENV,
+                value = text,
+                "ignoring invalid unsafe retirement timeout; expected a positive integer number of seconds"
+            );
+            None
+        }
+    }
+}
 
 /// A failed or cancelled transfer whose readers or writers may still touch
 /// its request's pages ([`PdEvent::Stopped`] has not been reported).
@@ -41,7 +76,8 @@ pub(crate) struct Draining {
 /// The transfers draining for [`DRAIN_STALL`] or longer, as log entries; at
 /// most once per [`DRAIN_STALL`] (`logged_at`). One that never stops (a
 /// write whose DMA may still land, a peer lost mid-drain) keeps its pages
-/// pinned and holds off a cache release.
+/// pinned and holds off a cache release until a Decode revocation fences its
+/// writers, where the transport allows one.
 pub(crate) fn stalled_drains<'a>(
     draining: impl IntoIterator<Item = &'a Draining>,
     logged_at: &mut Option<Instant>,
@@ -82,7 +118,7 @@ pub struct BootstrapInfo {
 }
 
 /// A D-role request whose KV landed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RemotePrefill {
     /// The request.
     pub rid: String,
@@ -93,17 +129,42 @@ pub struct RemotePrefill {
     pub cached_tokens: i64,
     /// The first token's logprob, if the prefill node sent one.
     pub bootstrap_logprob: Option<f64>,
+    /// Owned packed full-vocabulary Top-K row for the first output token.
+    pub bootstrap_topk_row: Option<Vec<u8>>,
     /// The prefill node's drafter candidates, if any.
     pub spec_candidate_ids: Option<Vec<i32>>,
     /// The request's slot here.
     pub request_pool_index: i32,
+    /// Local observation after KV and bootstrap arrived, before emitting the event.
+    pub kv_ready_at: (SystemTime, Instant),
+}
+
+// Preserve the existing transfer debug record: response-only timings are not logged.
+impl std::fmt::Debug for RemotePrefill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemotePrefill")
+            .field("rid", &self.rid)
+            .field("bootstrap_token", &self.bootstrap_token)
+            .field("cached_tokens", &self.cached_tokens)
+            .field("bootstrap_logprob", &self.bootstrap_logprob)
+            .field("spec_candidate_ids", &self.spec_candidate_ids)
+            .field("request_pool_index", &self.request_pool_index)
+            .finish()
+    }
 }
 
 /// A transfer whose state the replica agreed changed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PdEvent {
-    /// The request's peers are connected.
+    /// The request may be admitted. D role: its peers are connected and,
+    /// when the prefill node defers the decode allocation, that node holds every
+    /// page of the prompt. P role under early decode allocation: every
+    /// decode rank allocated its destination. Deferred P requests are
+    /// schedulable on submission and do not receive this event.
     Bootstrapped(String),
+    /// P role, deferred decode allocation: every decode rank allocated
+    /// the request's destination.
+    DestinationReady(String),
     /// The request's transfer failed. Its readers or writers may still be
     /// stopping: [`PdEvent::Stopped`] follows.
     Failed(String),
@@ -132,14 +193,44 @@ pub trait TransferPeer {
     /// Track an admitted request, before the scheduler can plan it.
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError>;
 
+    /// A gated decode must reach the exact P route that reported its embeddings ready.
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
+        if version.is_some() {
+            return Err(PdError::Peer(
+                "transfer peer cannot validate an EPD readiness route".into(),
+            ));
+        }
+        self.register(rid, bootstrap)
+    }
+
     /// The transfers whose state changed since the last poll, as every
     /// member of `replica` sees them: a rank reports the least advanced
     /// state any member holds. Every member calls this in the same rounds.
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError>;
 
+    /// P role: send completed prompts' KV to their destinations once their
+    /// final chunk's completion fence has landed.
+    fn send_remote_decode(&mut self, rows: BatchRows) -> Result<(), PdError> {
+        let _ = rows;
+        Err(PdError::Peer(
+            "transfer peer cannot send remote decodes".into(),
+        ))
+    }
+
     /// P role: a committed prompt's usage, sent with its completion: the
-    /// prompt tokens served from the cache and the first token's logprob.
-    fn record_usage(&mut self, rid: &str, cached_tokens: i64, bootstrap_logprob: Option<f64>);
+    /// prompt tokens served from the cache and the first token's scores.
+    fn record_usage(
+        &mut self,
+        rid: &str,
+        cached_tokens: i64,
+        bootstrap_logprob: Option<f64>,
+        bootstrap_topk_row: Option<&[u8]>,
+    );
 
     /// The scheduling loop ended `rid` while its transfer may still run:
     /// stop it. Unless it succeeds first, [`PdEvent::Stopped`] reports it
@@ -150,6 +241,11 @@ pub trait TransferPeer {
     /// A transfer is still tracked or stopping: it may yet read or write
     /// the cache.
     fn has_in_flight(&self) -> bool;
+
+    /// Whether a tracked (including draining) request already owns `room`.
+    /// Decided solely from replica-identical loop state, never from worker
+    /// threads.
+    fn has_room(&self, room: u64) -> bool;
 
     /// EPD, P role: tell the decode node waiting on room `room` that the
     /// request failed before it could register (its embeddings never
@@ -188,17 +284,33 @@ pub struct LandedItem {
     pub row_count: i64,
     /// The image's rows.
     pub rows: i64,
-    /// The rows are this rank's shard: the ranks rebuild the rest.
-    pub sharded: bool,
 }
 
-/// EPD: a request whose items' embeddings all landed.
+/// EPD: the items of one request whose rows landed since the previous poll.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LandedRequest {
+pub struct LandedItems {
     /// The request.
     pub rid: String,
-    /// Its items, in the request's order.
+    /// The newly landed items, in the request's item order.
     pub items: Vec<LandedItem>,
+}
+
+/// EPD: what one poll of a prefill rank's receiver found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// Every staged request's state on this rank, in staging order: 0
+    /// failed or timed out, 1 receiving, 2 its items' rows all landed.
+    pub codes: Vec<i64>,
+    /// The items whose rows landed since the previous poll: one entry per
+    /// request that landed something and in staging order (a request with
+    /// nothing new is absent). Each must be published onto its item before
+    /// the next poll.
+    pub landed: Vec<LandedItems>,
+    /// Why each staged request failed, in `codes` order and `None` unless its
+    /// code is 0: the item's reason or the wait that expired, on this rank.
+    /// A request the replica MIN fails on a peer rank may have no local
+    /// reason.
+    pub failures: Vec<Option<String>>,
 }
 
 /// EPD, a prefill node's first stage: receiving the encode nodes'
@@ -209,20 +321,36 @@ pub trait EmbeddingReceiver {
     /// Start receiving `rid`'s items' embeddings.
     fn stage(&mut self, rid: &str, items: &[EmbeddingItem]);
 
-    /// Every staged request's state on this rank, in staging order: 0
-    /// failed or timed out, 1 receiving, 2 landed.
-    fn poll(&mut self) -> Vec<i64>;
+    /// Advance every staged request's receive and report the result. Items
+    /// are handed over as they land, so a request with more items than the
+    /// pool has slots still progresses: a handed slot returns through
+    /// [`EmbeddingReceiver::release`] once the data plane copied it out, and
+    /// the next item leases it.
+    fn poll(&mut self) -> Received;
 
     /// Act on the replica-agreed `codes` (`poll` order): forget the settled
-    /// requests, and return the landed ones' items for the data plane to
-    /// publish. Their slots stay leased until [`EmbeddingReceiver::release`].
-    fn settle(&mut self, codes: &[i64]) -> Vec<LandedRequest>;
+    /// requests. A settled request's landed items were already handed over
+    /// by `poll`. A published slot stays leased until its encode rank
+    /// retires the write; a failure notice alone never frees it.
+    fn settle(&mut self, codes: &[i64]);
 
     /// The data plane copied these slots' rows out: they take new receives.
     fn release(&mut self, slots: &[usize]);
 
-    /// Whether a landed slot still waits for its rows to be copied out.
+    /// Whether a handed slot awaits its local copy or a cancelled transfer
+    /// awaits remote write retirement. Such slots also prevent a memory
+    /// release, even after request failure.
     fn awaiting_release(&self) -> bool;
+
+    /// Whether this rank receives only its share of an item's rows, so a
+    /// forward needs the other ranks' rows rebuilt first. Every rank of the
+    /// replica agrees.
+    fn shards(&self) -> bool;
+
+    /// Whether a handed slot's rows have not been copied out yet. Such a slot
+    /// returns as soon as the copy finishes, and the round polls it instead
+    /// of waiting as an idle one.
+    fn copies_pending(&self) -> bool;
 }
 
 /// EPD, an encode rank: one item's embedding in its send slot, as the
@@ -249,11 +377,40 @@ pub struct EmbeddingChunk {
     pub deepstack_nbytes: u64,
 }
 
+/// What the encode loop does with a begun room now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// Every prefill rank of the room's block asked for its destination:
+    /// hand the rows over, which starts the write at once.
+    Ready,
+    /// The prefill ranks never asked in time: fail the room and give its
+    /// admission back without taking a send slot.
+    Expired,
+    /// The prefill ranks cancelled the room. It already concluded and can
+    /// never write, so give its admission back without encoding it or
+    /// taking a send slot.
+    Cancelled,
+    /// The sender no longer tracks the room: it concluded and was reclaimed,
+    /// or was never begun here. A queued admission for it cannot be written.
+    /// The loop drops it like a cancelled room; the distinction is the
+    /// room's outcome, which a cancellation never reports as success.
+    Concluded,
+    /// Still waiting for the room's prefill ranks.
+    Waiting,
+}
+
 /// EPD, an encode rank: sending each item's embedding to the prefill ranks
 /// that wait for it, as the scheduling loop drives it.
 pub trait EmbeddingSender {
-    /// `room`'s request arrived; false when another request holds the room.
+    /// `room`'s request arrived; false when another request holds the room or
+    /// the prefill ranks cancelled it.
     fn begin(&mut self, room: u64) -> bool;
+
+    /// What the encode loop must do with `room` now. It takes a send slot
+    /// only for [`Readiness::Ready`] rooms, so a handed-over item never holds
+    /// a send slot while the receive slot it needs waits for that same slot;
+    /// an [`Readiness::Expired`] room never takes one at all.
+    fn readiness(&self, room: u64) -> Readiness;
 
     /// Hand over a begun room's rows: they are written once every prefill
     /// rank of the block asked, and must stay in place until the room
@@ -263,6 +420,13 @@ pub trait EmbeddingSender {
     /// Conclude a begun room failed before its rows were handed over,
     /// telling the prefill ranks that asked.
     fn fail(&mut self, room: u64, reason: &str);
+
+    /// Conclude a begun room whose prefill ranks never asked in time, as a
+    /// timed-out transfer: the ones that asked are told it failed before its
+    /// rows were handed over. A room the prefill ranks already cancelled
+    /// keeps that outcome instead of reporting a timeout, and is concluded
+    /// now that its admission is gone.
+    fn timed_out(&mut self, room: u64);
 
     /// The begun rooms that concluded since the last call, sent or failed:
     /// their rows' slots take new rows.
@@ -303,5 +467,23 @@ mod tests {
         let mut fresh = None;
         assert!(stalled_drains(&list[..1], &mut fresh, now).is_empty());
         assert_eq!(fresh, None);
+    }
+
+    #[test]
+    fn unsafe_retirement_timeout_is_disabled_by_default_and_parses_positive_seconds() {
+        assert_eq!(parse_unsafe_retirement_timeout(None), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("   ")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("0")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("-10")), None);
+        assert_eq!(parse_unsafe_retirement_timeout(Some("abc")), None);
+        assert_eq!(
+            parse_unsafe_retirement_timeout(Some("300")),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            parse_unsafe_retirement_timeout(Some(" 180 ")),
+            Some(Duration::from_secs(180))
+        );
     }
 }

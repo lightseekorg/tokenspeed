@@ -17,7 +17,6 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.cute_dsl import MarkovArgmaxWorkspace
 
-from tokenspeed.runtime.execution.drafter import dflash as dflash_module
 from tokenspeed.runtime.execution.drafter import dspark as dspark_module
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -32,6 +31,8 @@ HIDDEN = 6
 def _drafter(spec_num_tokens: int = 8, vocab: int = VOCAB) -> DSpark:
     """A DSpark drafter shell carrying only the proposal state."""
     drafter = DSpark.__new__(DSpark)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = 16
     drafter.spec_num_tokens = spec_num_tokens
     drafter.lm_head = None
     drafter.draft_sampler = None  # the greedy walk
@@ -374,8 +375,7 @@ def _replicated_head_drafter(positions: int) -> DSpark:
         dp_lm_head_tp=False,
         attn_tp_size=1,
     )
-    # Not probed yet: a probe would read shard metadata this head lacks.
-    drafter._dist_argmax_state = dflash_module._UNSET
+    drafter._dist_argmax_state = None
     return drafter
 
 
@@ -525,10 +525,19 @@ class _RecordingSampler:
     def __init__(self) -> None:
         self.steps: list[tuple[int, torch.Tensor]] = []
 
-    def propose(self, logits: torch.Tensor, *, step: int) -> torch.Tensor:
-        assert logits.is_contiguous()
+    def propose(
+        self,
+        logits: torch.Tensor,
+        *,
+        step: int,
+        bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            logits = logits + bias.to(logits.dtype)
         self.steps.append((step, logits.clone()))
-        return torch.argmax(logits, dim=-1).to(torch.int32)
+        result = torch.argmax(logits, dim=-1).to(torch.int32)
+        return result if out is None else out.copy_(result)
 
 
 def test_the_sampled_step_reads_the_hoisted_projection() -> None:
@@ -697,7 +706,9 @@ def test_the_fused_step_is_never_resolved_inside_a_capture(monkeypatch) -> None:
     Allocation and compilation belong to warmup, so the verdict waits for an
     eager walk.
     """
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        dspark_module, "is_current_stream_capturing", lambda device: True
+    )
     monkeypatch.setattr(
         dspark_module,
         "create_markov_argmax_workspace",
@@ -706,3 +717,15 @@ def test_the_fused_step_is_never_resolved_inside_a_capture(monkeypatch) -> None:
     drafter = _gate_drafter(torch.bfloat16, 32, object())
     assert drafter._resolve_markov_argmax(torch.zeros(3, 16)) is None
     assert not drafter._markov_argmax_resolved
+
+
+def test_cpu_markov_fallback_does_not_query_cuda_capture(monkeypatch) -> None:
+    """The non-CUDA fallback must work without CUDA runtime bindings."""
+
+    def unavailable_cuda():
+        pytest.fail("CPU Markov fallback queried the CUDA capture state")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", unavailable_cuda)
+    drafter = _gate_drafter(torch.bfloat16, 32, None)
+    assert drafter._resolve_markov_argmax(torch.zeros(3, 16)) is None
+    assert drafter._markov_argmax_resolved

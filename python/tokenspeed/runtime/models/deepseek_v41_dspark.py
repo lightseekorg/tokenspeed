@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
+from typing_extensions import override
 
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_PREFILL_QUERY_TILE,
@@ -58,6 +59,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     _merged,
     _norm,
     _replicated,
+    _v41_hc_input,
     v41_hc_pre,
     v41_mxfp8_config,
     v41_quantize_fp8,
@@ -186,11 +188,14 @@ class _WindowAttention:
         fused_decode_groups,
         out_rope_cache=None,
         key_rows,
+        fp8_out=None,
     ):
         if key_rows is not None:
             raise ValueError("DSpark window attention does not accept query sharding")
         if index_q is not None or index_weights is not None:
             raise ValueError("DSpark window attention has no indexer")
+        if fp8_out is not None and fused_decode_groups is None:
+            raise ValueError("An FP8 destination requires fused DSpark attention")
         if fused_decode_groups is not None and (
             not forward_mode.is_decode()
             or swa_rope_cache is None
@@ -218,6 +223,8 @@ class _WindowAttention:
                 fused_decode_groups,
                 kv.view(-1, 1, kv.shape[-1]),
                 self.selection.indices,
+                positions_nonnegative=False,
+                out=fp8_out,
             )
         if q.is_cuda and q.shape[-1] == 512:
             out = self._kernel_forward(q, kv, attn_sink, softmax_scale)
@@ -327,9 +334,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         draft.kv_source_layer_ids = []
         draft.index_source_layer_ids = []
         draft.compress_ratios = [0] * stages
-        super().__init__(
-            draft, mapping, quant_config, prefix, False, "replicated", None
-        )
+        super().__init__(draft, mapping, quant_config, prefix, host_table=False)
         self.num_stages = stages
         self.block_size = block_size
         self.target_layer_ids = taps
@@ -486,7 +491,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 selection,
                 request_indices,
             )
-            h, pre_mix, pending_post, _ = layer(
+            h, pre_mix, pending_post, _, _ = layer(
                 h,
                 pre_mix,
                 positions,
@@ -495,21 +500,24 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 pending_post=pending_post,
                 allow_ffn_reduce_fusion=stage + 1 < len(self.layers),
                 capture_input=False,
+                # The draft has no Engram layers.
+                engram_prefetch=None,
             )
         if pending_post is not None:
             h = pending_post.finish(h)
+        if confidence_hidden_out is None:
+            return _v41_hc_input(h, pre_mix, self.norm).reshape(
+                batch, self.block_size, -1
+            )
         combined = v41_hc_pre(h, pre_mix)
         features = combined.reshape(batch, self.block_size, -1)
-        if confidence_hidden_out is not None:
-            if (
-                confidence_hidden_out.shape != features.shape
-                or confidence_hidden_out.dtype != combined.dtype
-                or confidence_hidden_out.device != combined.device
-            ):
-                raise ValueError(
-                    "DSpark confidence capture must match pre-norm features"
-                )
-            confidence_hidden_out.copy_(features)
+        if (
+            confidence_hidden_out.shape != features.shape
+            or confidence_hidden_out.dtype != combined.dtype
+            or confidence_hidden_out.device != combined.device
+        ):
+            raise ValueError("DSpark confidence capture must match pre-norm features")
+        confidence_hidden_out.copy_(features)
         return _norm(combined, self.norm).reshape(batch, self.block_size, -1)
 
     def confidence_logits(
@@ -548,6 +556,8 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     # still rejects them through the target's masked distribution.
     logits_processor_cls = LogitsProcessor
 
+    supports_draft_eplb = True
+
     def configure_target(self, target_model, target_config) -> None:
         """Install the checkpoint's target taps before draft execution exists."""
         del target_config
@@ -576,6 +586,18 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
         location.num_layers = config.text_config.dspark_num_stages
         location.num_logical_experts = config.text_config.dspark_n_routed_experts
         return location
+
+    @classmethod
+    @override
+    def get_routed_expert_shape(cls, config):
+        """The DSpark draft's routed-expert shape: the target's widths with
+        ``dspark_n_routed_experts`` experts and ``dspark_num_experts_per_tok``
+        per token."""
+        return replace(
+            super().get_routed_expert_shape(config),
+            num_experts=config.text_config.dspark_n_routed_experts,
+            top_k=config.text_config.dspark_num_experts_per_tok,
+        )
 
     def get_hot_token_id(self):
         return None

@@ -33,6 +33,8 @@ from tokenspeed_kernel.hot_reload import (
     reload_modules,
 )
 from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import format_signature
 from tokenspeed_kernel.warmup import warmup_registrations
 
 KERNELS = """
@@ -582,6 +584,67 @@ def test_an_import_inside_a_function_does_not_reorder_the_reload(package):
     package.reload_stale(tracker)
 
     assert a.f() == 2
+
+
+def test_reload_preserves_an_explicit_plugin_registration(package):
+    package.write("leaf", "def forward(x):\n    return x + 1\n")
+    package.write(
+        "plugin",
+        """
+        from tokenspeed_kernel.import_ref import ImportRef
+        from tokenspeed_kernel.registry import register_kernel
+        from tokenspeed_kernel.signature import format_signature
+
+        def register():
+            register_kernel("hot_reload_test", "apply", solution="{package}",
+                            signatures={format_signature()})(
+                ImportRef("{package}.leaf", "forward"))
+        """,
+    )
+    plugin = package.module("plugin")
+    plugin.register()
+
+    def select():
+        return select_kernel(
+            "hot_reload_test", "apply", format_signature(), solution=package.name
+        )
+
+    original = select()
+    assert original(3) == 4
+    tracker = package.tracker()
+    package.edit("leaf", "+ 1", "+ 2")
+    package.reload_stale(tracker)
+    assert original(3) == select()(3) == 5
+
+    tracker = package.tracker()
+    package.edit("plugin", "def register():", "def register():  # explicit activation")
+    package.reload_stale(tracker)
+    assert select()(3) == 5
+
+
+def test_removing_a_module_body_registration_drops_its_external_leaf(package):
+    package.write("leaf", "def forward(x):\n    return x + 1\n")
+    package.write(
+        "ops",
+        """
+        from tokenspeed_kernel.import_ref import ImportRef
+        from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+        from tokenspeed_kernel.signature import format_signature
+
+        spec = KernelSpec(name="{package}_direct", family="reload", mode="apply",
+                          format_signatures={format_signature()})
+        KernelRegistry.get().register(spec, ImportRef("{package}.leaf", "forward"))
+        """,
+    )
+    ops = package.module("ops")
+    registry = KernelRegistry.get()
+    assert registry.get_impl(ops.spec.name)(2) == 3
+    tracker = package.tracker()
+    package.edit(
+        "ops", "KernelRegistry.get().register(", "# removed: registry.register("
+    )
+    package.reload_stale(tracker)
+    assert registry.get_impl(ops.spec.name) is None
 
 
 def test_registrations_a_reload_drops_are_not_left_selectable(package):

@@ -97,15 +97,19 @@ def test_legacy_flatkv_plane_keeps_native_padded_pages():
 
 
 @pytest.mark.parametrize(
-    ("parents", "kernel_page_size", "error"),
+    ("parents", "kernel_page_size", "write_slot_dtype", "error"),
     [
-        (262143, 256, None),
-        (262144, 256, "kernel write slot 2147483903"),
-        (262144, 1, "atom page id"),
+        (262143, 256, torch.int32, None),
+        (262144, 256, torch.int32, "kernel token slot 2147483903"),
+        (262144, 1, torch.int32, "atom page id"),
+        # Int64 slots lift the slot bound; the int32 atom page IDs still bind.
+        (262144, 256, torch.int64, None),
+        (262143, 1, torch.int64, None),
+        (262144, 1, torch.int64, "atom page id 2147483903"),
     ],
 )
 def test_flat_kv_pool_validates_atom_capacity_without_allocating(
-    parents, kernel_page_size, error
+    parents, kernel_page_size, write_slot_dtype, error
 ):
     history = CacheGroupSpec("history", "full_history", 256, 1, replayable=False)
     state = CacheGroupSpec("state", "state", None, None, replayable=False)
@@ -148,11 +152,19 @@ def test_flat_kv_pool_validates_atom_capacity_without_allocating(
         layer_num=1,
         rank=0,
     )
+
     if error is None:
-        assert pool.atom_pages_per_block("history", kernel_page_size) == 32
+        assert (
+            pool.atom_pages_per_block(
+                "history", kernel_page_size, write_slot_dtype=write_slot_dtype
+            )
+            == 32 * 256 // kernel_page_size
+        )
     else:
         with pytest.raises(ValueError, match=error):
-            pool.atom_pages_per_block("history", kernel_page_size)
+            pool.atom_pages_per_block(
+                "history", kernel_page_size, write_slot_dtype=write_slot_dtype
+            )
 
 
 @requires_cuda
@@ -221,7 +233,7 @@ def test_atom_translation_gpu_and_graph(packed, graph):
         expected_locations.append(locations)
     torch.testing.assert_close(
         stacks.decode_locs.cpu(),
-        torch.tensor(expected_locations, dtype=torch.int32),
+        torch.tensor(expected_locations, dtype=torch.int64),
         atol=0,
         rtol=0,
     )
@@ -254,7 +266,9 @@ def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph
     )
     arena = CacheArena(layout.bind(8), "cuda", cache_group_specs=(spec,))
     pool = MHATokenToKVPool(arena, dtype, heads, dim, 2, 0)
-    multiplier = pool.atom_pages_per_block(spec.group_id, kernel_page_size)
+    multiplier = pool.atom_pages_per_block(
+        spec.group_id, kernel_page_size, write_slot_dtype=torch.int32
+    )
     tables = GroupTableStacks(
         [
             GroupTableSpec(
@@ -487,15 +501,23 @@ def _qwen4_exp_recipe(*, flat, device, kv_dtype, state_layers, draft_num_kv_head
 
 @pytest.mark.parametrize("draft_index_dim", [64, 128])
 @pytest.mark.parametrize("kernel_page_size", [64, 256])
+@pytest.mark.parametrize("draft_kernel_page_size", [64, 256])
 @pytest.mark.parametrize("pp_size", [1, 2])
 def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
-    draft_index_dim, kernel_page_size, pp_size
+    draft_index_dim, kernel_page_size, draft_kernel_page_size, pp_size
 ):
     from dataclasses import replace
     from test.runtime.test_cache_setup import _qwen4_exp_fp8_kv_recipe
 
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.distributed.pp_stage import pp_target_cache_windows
+    from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
+        GROUP_WRITE_SLOT_DTYPE,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.qsa import QSAAttnBackend
+    from tokenspeed.runtime.layers.attention.backends.specific.qsa_indexer import (
+        qsa_indexer_table_specs,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
     from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
     from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_pool
@@ -542,7 +564,8 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
         verify_width=4,
         max_bs=2,
         pp_size=1,
-        cache_budget_bytes=150 << 30,
+        # Large enough that the address bound, not the budget, sizes the pool.
+        cache_budget_bytes=1 << 60,
         device="meta",
     )
     recipe.server_args.qwen4_exp_flat_kv = True
@@ -551,11 +574,12 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
     )
     recipe.draft_model_config.hf_text_config.indexer_head_dim = draft_index_dim
 
-    def tp2_config(config):
+    def tp2_config(config, page_size):
         softmax = config.component(SoftmaxAttnConfig)
         return replace(
             config,
             kv_cache_dtype=torch.bfloat16,
+            kernel_page_size=page_size,
             components=tuple(
                 (
                     replace(component, attn_tp_size=2)
@@ -566,8 +590,10 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
             ),
         )
 
-    recipe.attn_config = tp2_config(recipe.attn_config)
-    recipe.draft_attn_config = tp2_config(recipe.draft_attn_config)
+    recipe.attn_config = tp2_config(recipe.attn_config, kernel_page_size)
+    recipe.draft_attn_config = tp2_config(
+        recipe.draft_attn_config, draft_kernel_page_size
+    )
     owners = pipeline_cache_ownership(
         len(layer_types),
         1,
@@ -612,11 +638,21 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
                 rank=0,
                 field_layer_offset=offset,
             )
-            for spec in setup.spec.cache_group_specs:
-                if spec.attn_kind == "full_history":
-                    pool.atom_pages_per_block(spec.group_id, kernel_page_size)
+            # The real consumers: the QSA indexer's tables and the router's K/V stacks.
+            qsa_indexer_table_specs(pool, recipe.attn_config.context_len)
+            pool.atom_pages_per_block(
+                FULL_ATTENTION,
+                config.kernel_page_size,
+                write_slot_dtype=GROUP_WRITE_SLOT_DTYPE,
+            )
+            QSAAttnBackend(
+                config,
+                config.component(SoftmaxAttnConfig),
+                kernel_page_size=config.kernel_page_size,
+            ).validate_cache_pool(pool)
 
-    # The CI TP2 geometry exceeded int32 after sizing to free GPU memory.
+    # Int64 writes preserve the int32 physical-page bounds and the separate
+    # QSA sparse reader's int32 full-K/V selected-slot bound.
     # Meta views exercise every real pool's checks without allocating the arena.
     def validate_stages(plan):
         for owner in owners:
@@ -635,8 +671,82 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
             for owner in owners
         ] == [28 << 20, 28 << 20]
     validate_stages(setup.spec.memory_plan)
-    with pytest.raises(ValueError, match="kernel write slot"):
+    # One more parent must exceed a real int32 read-address consumer.
+    with pytest.raises(
+        ValueError, match="QSA sparse read slot|atom page id|local cache slots"
+    ):
         validate_stages(layout.bind(setup.spec.memory_plan.num_lcm_blocks + 1))
+
+
+def test_flat_kv_non_qsa_draft_keeps_int64_write_capacity():
+    from dataclasses import replace
+
+    from tokenspeed.runtime.layers.attention.backends.paged.qsa import QSAAttnBackend
+    from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_pool
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+
+    def setup(draft_qsa):
+        recipe = _qwen4_exp_recipe(
+            flat=True,
+            device="meta",
+            kv_dtype=torch.bfloat16,
+            state_layers=7,
+            draft_num_kv_heads=1,
+        )
+        recipe.cache_budget_bytes = 1 << 60
+        target = recipe.attn_config.component(SoftmaxAttnConfig)
+        recipe.attn_config = replace(
+            recipe.attn_config,
+            components=tuple(
+                (
+                    replace(component, num_attention_heads=2, num_kv_heads=2)
+                    if component is target
+                    else component
+                )
+                for component in recipe.attn_config.components
+            ),
+        )
+        if not draft_qsa:
+            recipe.draft_model_config.hf_text_config.indexer_n_heads = None
+        return recipe, recipe.setup()
+
+    _, qsa_draft_setup = setup(True)
+    recipe, ordinary_draft_setup = setup(False)
+    assert ordinary_draft_setup.local_parent_limit > qsa_draft_setup.local_parent_limit
+    arena = CacheArena(
+        ordinary_draft_setup.spec.memory_plan,
+        "meta",
+        cache_group_specs=ordinary_draft_setup.spec.cache_group_specs,
+    )
+    target = create_cache_pool(
+        ordinary_draft_setup.spec.layer_view(first_layer=0, num_layers=9),
+        recipe.attn_config,
+        arena,
+        num_layers=9,
+        rank=0,
+        field_layer_offset=0,
+    )
+    QSAAttnBackend(
+        recipe.attn_config,
+        recipe.attn_config.component(SoftmaxAttnConfig),
+        kernel_page_size=256,
+    ).validate_cache_pool(target)
+    draft = create_cache_pool(
+        ordinary_draft_setup.spec.layer_view(first_layer=9, num_layers=1),
+        recipe.draft_attn_config,
+        arena,
+        num_layers=1,
+        rank=0,
+        field_layer_offset=9,
+    )
+    atoms = draft.atom_pages_per_block(
+        FULL_ATTENTION, 256, write_slot_dtype=torch.int64
+    )
+    max_slot = (arena.plan.group(FULL_ATTENTION).page_count - 1) * atoms * 256 + 255
+    assert max_slot > torch.iinfo(torch.int32).max
+    with pytest.raises(ValueError, match="kernel token slot"):
+        draft.atom_pages_per_block(FULL_ATTENTION, 256, write_slot_dtype=torch.int32)
 
 
 def _qwen4_exp_pool(*, flat, device, kv_dtype, draft_num_kv_heads):
@@ -684,6 +794,9 @@ def test_flat_kv_pipeline_stages_pack_local_fields(partition, device):
     from tokenspeed.runtime.layers.attention.kv_cache.factory import (
         create_cache_arena,
         create_cache_pool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        QWEN4_EXP_QSA_CACHE_GROUP,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.capacity import (
         local_cache_capacity,
@@ -782,7 +895,13 @@ def test_flat_kv_pipeline_stages_pack_local_fields(partition, device):
                     index = block
                     if spec_group.attn_kind == "full_history":
                         index *= pool.atom_pages_per_block(
-                            group.group_id, spec_group.block_granularity
+                            group.group_id,
+                            spec_group.block_granularity,
+                            write_slot_dtype=(
+                                torch.int64
+                                if group.group_id == QWEN4_EXP_QSA_CACHE_GROUP
+                                else torch.int32
+                            ),
                         )
                         if spec_group.rows_per_page == plan.prefix_granularity:
                             view = view.unflatten(0, (-1, spec_group.rows_per_page))
@@ -840,9 +959,24 @@ def test_flat_kv_groups_gdn_layers_on_one_plane(kv_dtype):
     } == {"linear_attention_0", "linear_attention_1"}
     for pool in (target, draft):
         assert pool.arena is arena
-        assert pool.atom_pages_per_block("full_attention", 64) > 1
-        assert pool.atom_pages_per_block(QWEN4_EXP_QSA_CACHE_GROUP, 256) > 1
-        assert pool.atom_pages_per_block(QWEN4_EXP_QSA_RECENT_CACHE_GROUP, 64) == 1
+        assert (
+            pool.atom_pages_per_block(
+                "full_attention", 64, write_slot_dtype=torch.int32
+            )
+            > 1
+        )
+        assert (
+            pool.atom_pages_per_block(
+                QWEN4_EXP_QSA_CACHE_GROUP, 256, write_slot_dtype=torch.int64
+            )
+            > 1
+        )
+        assert (
+            pool.atom_pages_per_block(
+                QWEN4_EXP_QSA_RECENT_CACHE_GROUP, 64, write_slot_dtype=torch.int32
+            )
+            == 1
+        )
     kv_group = arena.plan.group("full_attention")
     kv_payload = sum(
         f.payload_bytes for f in arena.plan.fields if f.group_id == "full_attention"
@@ -893,6 +1027,9 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         qwen4_exp_qsa_recent_write,
     )
 
+    from tokenspeed.runtime.layers.attention.backends.specific.qsa_indexer import (
+        qsa_indexer_table_specs,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
         QWEN4_EXP_QSA_CACHE_GROUP,
         QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -912,18 +1049,13 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
     weight = torch.ones(128, device="cuda")
     cos_sin = torch.cat((torch.ones(8, 64), torch.zeros(8, 64)), dim=-1).cuda()
     stacks = GroupTableStacks(
-        [
-            GroupTableSpec(gid, grain, grain, 1, pool.atom_pages_per_block(gid, grain))
-            for gid, grain in (
-                (QWEN4_EXP_QSA_CACHE_GROUP, 256),
-                (QWEN4_EXP_QSA_RECENT_CACHE_GROUP, 64),
-            )
-        ],
+        qsa_indexer_table_specs(pool, max_context_len=256),
         max_bs=1,
         max_tokens_per_req=4,
         max_extend_tokens=0,
         device="cuda",
     )
+    assert stacks.decode_locs.dtype == torch.int64
     raw_tables = {
         gid: torch.full(
             (1, 1),
@@ -935,8 +1067,8 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
             (QWEN4_EXP_QSA_CACHE_GROUP, QWEN4_EXP_QSA_RECENT_CACHE_GROUP)
         )
     }
-    qsa_locs = torch.empty(4, device="cuda", dtype=torch.int32)
-    recent_locs = torch.empty_like(qsa_locs)
+    qsa_locs = torch.empty(4, device="cuda", dtype=torch.int64)
+    recent_locs = torch.empty(4, device="cuda", dtype=torch.int32)
 
     def run():
         stacks.fill(1, 1, raw_tables)
@@ -1093,7 +1225,17 @@ def test_shared_plane_ple_and_qsa_verify_commit(graph):
     context_id = qwen4_exp_ple_context_field(1)
     context, conv = ple.ple_verify_scratch(context_id, 1, 2)
     context.copy_(torch.arange(len(context), device="cuda")[:, None].expand_as(context))
-    conv.copy_(torch.arange(len(conv), device="cuda")[:, None, None].expand_as(conv))
+    batch, width = 2, 4
+    _, channels, state = conv.shape
+    history = (
+        torch.arange(batch * channels * (state + width), device=conv.device)
+        .reshape(batch, channels, state + width)
+        .remainder(127)
+        .to(conv.dtype)
+    )
+    scratch = conv.view(batch, width + 1, channels * state)
+    scratch[:, 0].copy_(history[:, :, :state].flatten(1))
+    scratch[:, 1:, :channels].copy_(history[:, :, state:].transpose(1, 2))
     qsa = QSAVerifyState(recipe.attn_config, pool)
     qsa.preallocate_verify_workspace(2, 4)
     recent_packing = arena.plan.group(
@@ -1142,7 +1284,10 @@ def test_shared_plane_ple_and_qsa_verify_commit(graph):
             arena.field(context_id)[page], context[source], atol=0, rtol=0
         )
         torch.testing.assert_close(
-            arena.field(qwen4_exp_ple_conv_field(1))[page], conv[source], atol=0, rtol=0
+            arena.field(qwen4_exp_ple_conv_field(1))[page],
+            history[request, :, steps : steps + state],
+            atol=0,
+            rtol=0,
         )
         for layer in (7, 8):
             raw = arena.field(qsa_raw_key_field(layer))[recent_blocks[request].item()]

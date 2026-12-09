@@ -55,8 +55,10 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     scatter_stored_dtype_name,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    DRAFT_SLIDING_ATTENTION,
     FULL_ATTENTION,
     MXFP8_KV_SCALE_TILE_TOKENS,
+    SLIDING_ATTENTION,
     CacheGroupDeclaration,
     SlidingWindowTokens,
     layer_attn_kind_windows,
@@ -88,6 +90,8 @@ class OrdinaryRecipe(CacheRecipe):
         ids = _config_group_ids(self.attn_config, self.num_target_layers)
         if self.draft_attn_config is None:
             return ids
+        if self.draft_window_tokens is not None:
+            return ids + (DRAFT_SLIDING_ATTENTION,) * self.num_draft_layers
         return ids + _config_group_ids(self.draft_attn_config, self.num_draft_layers)
 
     @cached_property
@@ -105,6 +109,8 @@ class OrdinaryRecipe(CacheRecipe):
             target = (FULL_ATTENTION,) * self.num_target_layers
         if self.draft_attn_config is None:
             return target
+        if self.draft_window_tokens is not None:
+            return target + (SLIDING_ATTENTION,) * self.num_draft_layers
         draft = tuple(
             self.draft_attn_config.component(SoftmaxAttnConfig).cache_layer_types
         )
@@ -120,13 +126,24 @@ class OrdinaryRecipe(CacheRecipe):
         concatenated: each draft layer takes the window given by its own layer
         type and the draft config. A single target window is returned
         unchanged and, as before, also applies to sliding draft layers. Block
-        drafters mark their layers full-history, so in neither case does a
-        draft window change how many tokens the cache keeps.
+        drafters mark their layers full-history, except a block draft whose
+        every layer slides: it keeps :attr:`draft_window_tokens` in a group of
+        its own.
         """
         target = self.attn_config.component(SoftmaxAttnConfig).sliding_window_tokens
+        num_target = self.num_target_layers
+        if self.draft_window_tokens is not None:
+            return (
+                tuple(
+                    window
+                    for _, window in layer_attn_kind_windows(
+                        self.layer_types[:num_target], target
+                    )
+                )
+                + (self.draft_window_tokens,) * self.num_draft_layers
+            )
         if self.draft_attn_config is None or not isinstance(target, Sequence):
             return target
-        num_target = self.num_target_layers
         draft_spec = self.draft_attn_config.component(SoftmaxAttnConfig)
         # Without one layer type per draft layer, the draft layers default to
         # full-history and have no window.
@@ -149,8 +166,16 @@ class OrdinaryRecipe(CacheRecipe):
         groups = super().groups()
         if self.family not in ("mla", "dsa") or self.attn_config.kvp_size == 1:
             return groups
+        # A draft window group stays unsharded (see draft_window_tokens).
         return tuple(
-            (replace(spec, shard_count=self.attn_config.kvp_size), fields)
+            (
+                (
+                    spec
+                    if spec.group_id == DRAFT_SLIDING_ATTENTION
+                    else replace(spec, shard_count=self.attn_config.kvp_size)
+                ),
+                fields,
+            )
             for spec, fields in groups
         )
 
@@ -212,7 +237,7 @@ class OrdinaryRecipe(CacheRecipe):
         """The block span, so it holds whole pages of every kernel reading it.
 
         That is the lcm of a fixed-page leaf's page (the registry pins it on
-        the side's config), the MSA sparse page, and the MXFP8 scale tile,
+        the side's config), the MSA sparse page, and the MHA MXFP8 scale tile,
         never below ``_MIN_PREFIX_GRANULARITY``.
         """
         configs = [self.attn_config]
@@ -222,7 +247,11 @@ class OrdinaryRecipe(CacheRecipe):
         pages += [c.kernel_page_size for c in configs if c.kernel_page_size is not None]
         if self.family == "msa":
             pages.append(MSA_PAGE_SIZE)
-        if any(c.kv_cache_mxfp8 for c in configs):
+        # Packed latent rows carry their scales inline, without a page-scale tile.
+        if any(
+            c.kv_cache_mxfp8 and not c.component(SoftmaxAttnConfig).is_latent_kv
+            for c in configs
+        ):
             pages.append(MXFP8_KV_SCALE_TILE_TOKENS)
         return math.lcm(*pages)
 
@@ -255,12 +284,20 @@ class OrdinaryRecipe(CacheRecipe):
         else:
             config = self.draft_attn_config
             local_layer_id = layer_id - self.num_target_layers
-        return _config_layer_fields(
+        fields = _config_layer_fields(
             config,
             prefix_granularity=self.prefix_granularity,
             layer_id=layer_id,
             local_layer_id=local_layer_id,
             occurrence=occurrence,
+        )
+        if group_id != DRAFT_SLIDING_ATTENTION:
+            return fields
+        # Groups share a plane by occurrence, and a plane gives one page
+        # stride per group. A draft window page differs in size from the
+        # target pages at the same occurrence, so it gets planes of its own.
+        return tuple(
+            replace(field, plane_id=f"draft.{field.plane_id}") for field in fields
         )
 
     # ---- capacity: logical token caps after resident storage sizing ----
@@ -383,12 +420,12 @@ def _mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     if rows <= 0:
         raise ValueError("MLA full-attention geometry must be positive")
     if config.kv_cache_quant_method != "per_token_head":
-        latent_width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        row_elements = spec.cache_row_elements(config)
         return (
             CacheFieldSpec(
                 f"layer.{layer_id}.latent_kv",
                 f"slot.{occurrence}",
-                (rows, 1, latent_width),
+                (rows, 1, row_elements),
                 scatter_stored_dtype_name(config.kv_cache_dtype),
             ),
         )

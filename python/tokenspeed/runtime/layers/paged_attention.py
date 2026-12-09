@@ -48,6 +48,8 @@ from tokenspeed_kernel.ops.attention.prologue import (
     latent_store,
     mla_prologue,
 )
+from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
+from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -92,6 +94,22 @@ class QueryShardGather:
                 f"query shard group of {len(self.group)} ranks does not match a "
                 f"plan over {self.plan.size}"
             )
+
+
+@dataclass(frozen=True)
+class RMSNormOutputGate:
+    """Per-head weightless RMSNorm of an attention output, times sigmoid(gate).
+
+    Frozen, so an eager graph break holds the gate without pinning its memory
+    (see ``breakable_cuda_graph._weak_ref_arg``).
+
+    Attributes:
+        gate: ``[tokens, heads * head_dim]`` output-gate logits.
+        eps: RMSNorm epsilon.
+    """
+
+    gate: torch.Tensor
+    eps: float
 
 
 def hf_sliding_window_to_window_left(sliding_window: int) -> int:
@@ -271,16 +289,30 @@ class PagedAttention(nn.Module):
         k: torch.Tensor | None,
         v: torch.Tensor | None,
         ctx: ForwardContext,
+        rmsnorm_output_gate: RMSNormOutputGate | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Core attention over prepared inputs, the eager break: the prologue's
         query and, for a forward that is not a decode, its returned key and
         value rows. A model that runs :meth:`prologue` inside its own stream
-        scope calls this afterwards."""
+        scope calls this afterwards.
+
+        ``rmsnorm_output_gate`` returns the gated output instead. A decode
+        whose backend ``gates_decode_output`` applies it where the kernel
+        stores the output, with the same bits; every other forward runs the
+        separate ``weightless_rmsnorm_gated_sigmoid`` after.
+        """
         if k is not None:
             k = k.view(-1, self.tp_k_head_num, self.qk_head_dim)
             v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
-        return ctx.attn_backend.forward(
+        in_kernel = (
+            rmsnorm_output_gate is not None
+            and ctx.forward_mode.is_decode()
+            and ctx.attn_backend.gates_decode_output(self)
+        )
+        if in_kernel:
+            kwargs["rmsnorm_output_gate"] = rmsnorm_output_gate
+        output = ctx.attn_backend.forward(
             q,
             k,
             v,
@@ -291,6 +323,16 @@ class PagedAttention(nn.Module):
             save_kv_cache=False,
             ctx=ctx,
             **kwargs,
+        )
+        if rmsnorm_output_gate is None or in_kernel:
+            return output
+        return weightless_rmsnorm_gated_sigmoid(
+            output.contiguous(),
+            rmsnorm_output_gate.gate,
+            self.tp_q_head_num,
+            self.v_head_dim,
+            rmsnorm_output_gate.eps,
+            pdl_enabled(),
         )
 
     def decode_kv_view(self, ctx: ForwardContext) -> "DecodeKVView | None":
@@ -444,6 +486,15 @@ class PagedAttention(nn.Module):
         if (
             self.fp8_kv_scales is not None
             and isinstance(target, HeadKVCache)
+            and target.format is KVCacheFormat.FP4
+        ):
+            raise NotImplementedError(
+                f"layer {self.layer_id} has per-tensor KV-cache scales "
+                f"{self.fp8_kv_scales}, which an FP4 cache does not apply"
+            )
+        if (
+            self.fp8_kv_scales is not None
+            and isinstance(target, HeadKVCache)
             and target.format is KVCacheFormat.FP8
         ):
             # Every reader of this cache must apply the scales it was written at.
@@ -479,6 +530,11 @@ class PagedAttention(nn.Module):
             # The DECODE dispatch would skip the PD cache step a catch-up round records.
             record_kv_cache=not ctx.forward_mode.is_decode_or_idle(),
         )
+
+    def uses_fp8_latent_cache(self, ctx: ForwardContext, slots: torch.Tensor) -> bool:
+        """Whether this layer writes tensorwise FP8 latent rows."""
+        target = ctx.token_to_kv_pool.kv_write_target(self.layer_id, slots, None)
+        return isinstance(target, LatentKVCache) and target.format is KVCacheFormat.FP8
 
     def latent_prologue(
         self,

@@ -26,16 +26,25 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.sampling import (
+    SELECTED_LOGPROBS_BLOCK,
+)
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
+from tokenspeed_kernel.ops.sampling import (
+    vocab_shard_logprobs_supports,
+)
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.triton import (
     _QRITA_PERCENTILE_TO_STD_TABLE,
     TOP_K_DISABLED,
     block_verify_coins_from_pools,
+    chain_verify_draft_probs,
+    gather_and_expand_scalars,
     gumbel_sample_from_pools,
     gumbel_sample_from_pools_compact,
     gumbel_sample_from_pools_generic,
@@ -45,6 +54,8 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_top_p_parallel_from_pools,
     gumbel_scratch_shape,
     selected_token_logprobs,
+    target_probs_from_pools,
+    tree_verify_coins,
     verify_chain_row_decisions,
     verify_chain_target_sampled,
     verify_rows_no_filter_from_pools,
@@ -53,7 +64,11 @@ from tokenspeed_kernel.ops.sampling.triton import (
     verify_rows_top_k_top_p_from_pools,
     verify_tree,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 
+from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
+    TreeRejectionSampler,
+)
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import (
     CUDA_GRAPH_VARIANT_DEFAULT,
@@ -61,7 +76,6 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, _TOP_K_DISABLED
 from tokenspeed.runtime.sampling.tree_verify import accepted_path_rows
@@ -103,6 +117,13 @@ _SAMPLE_ROUTE_GUMBEL_NO_FILTER = 1
 _SAMPLE_ROUTE_GUMBEL_TOP_K = 2
 _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P = 3
 _SAMPLE_ROUTE_GUMBEL_TOP_P = 4
+# The routes whose target distribution p' is exact (no-filter, finite top-k
+# with any top-p): the rejection rules against a draft q run on these only.
+_EXACT_TARGET_ROUTES = (
+    _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
+    _SAMPLE_ROUTE_GUMBEL_TOP_K,
+    _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
+)
 CUDA_GRAPH_VARIANT_TRITON_NO_FILTER = "triton_no_filter"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K = "triton_top_k"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P = "triton_top_k_top_p"
@@ -199,15 +220,19 @@ class TritonSamplingBackend(SamplingBackend):
         # membership moves; a steady decode batch pays nothing here.
         self._route_cache: tuple[int, int] | None = None
         self._route_cache_epoch: int | None = None
+        # Set while _warm_sampling_variants re-enters sample / verify.
+        self._warming_sampling_variants = False
 
     def _init_vocab_shard_buffers(self, config: SamplingBackendConfig) -> None:
         """Scratch of the top-k routes' selection from vocabulary shards.
 
         Under TP the top-k routes read only each row's best ``top_k_pad``
         logits, so they select them per vocabulary shard and gather those
-        (``SampledVocabShard.top_k``) instead of the whole rows. Every
-        reader of whole rows must then be off: output logprobs and
-        cumulative probabilities read them, and NaN detection checks them.
+        (``SampledVocabShard.top_k``) instead of the whole rows. Output
+        logprobs (``torch`` order) gather each shard's denominator blocks
+        with them (``SampledVocabShard.token_logprobs``). Every other reader
+        of whole rows must then be off: cumulative probabilities and the
+        other logprob orders read them, and NaN detection checks them.
         """
         tp_size = 1 if config.tp_group is None else len(config.tp_group)
         self._vocab_shard_top_k: int | None = None
@@ -215,22 +240,49 @@ class TritonSamplingBackend(SamplingBackend):
         self._vocab_shard_landing: torch.Tensor | None = None
         self._vocab_shard_ids: torch.Tensor | None = None
         self._vocab_shard_values: torch.Tensor | None = None
+        # Shard logprobs: the rows' final logits of this shard and its halo
+        # (raw bytes, viewed as the shard logits' dtype), each row's index,
+        # and the gathered block sums.
+        self._vocab_shard_logprob_bytes: torch.Tensor | None = None
+        self._vocab_shard_rows: torch.Tensor | None = None
+        self._vocab_shard_partial_staged: torch.Tensor | None = None
+        self._vocab_shard_partial_landing: torch.Tensor | None = None
         if (
             tp_size <= 1
-            or config.enable_output_logprobs
+            or (config.enable_output_logprobs and config.logprob_order != "torch")
             or config.enable_output_cumulative_probs
             or config.enable_nan_detection
         ):
             return
         k = _TOP_K_TOP_P_PAD
         rows = max(config.max_bs * config.max_draft_tokens_per_req, config.max_bs, 1)
+        # A shard's halo is shorter than one denominator block.
+        halo = SELECTED_LOGPROBS_BLOCK if config.enable_output_logprobs else 0
         self._vocab_shard_top_k = k
         self._vocab_shard_staged = torch.empty(
-            (rows * 2 * k,), dtype=torch.float32, device=config.device
+            (rows * (2 * k + halo),), dtype=torch.float32, device=config.device
         )
         self._vocab_shard_landing = torch.empty(
-            (tp_size * rows * 2 * k,), dtype=torch.float32, device=config.device
+            (tp_size * rows * (2 * k + halo),),
+            dtype=torch.float32,
+            device=config.device,
         )
+        if config.enable_output_logprobs:
+            vocab = config.vocab_size
+            # At most the selected value and every block in one shard.
+            width = 1 + -(-vocab // SELECTED_LOGPROBS_BLOCK)
+            self._vocab_shard_logprob_bytes = torch.empty(
+                (rows * vocab * 4,), dtype=torch.uint8, device=config.device
+            )
+            self._vocab_shard_rows = torch.arange(
+                rows, dtype=torch.int32, device=config.device
+            )
+            self._vocab_shard_partial_staged = torch.empty(
+                (rows * width,), dtype=torch.float32, device=config.device
+            )
+            self._vocab_shard_partial_landing = torch.empty(
+                (tp_size * rows * width,), dtype=torch.float32, device=config.device
+            )
         self._vocab_shard_ids = torch.empty(
             (rows * k,), dtype=torch.int32, device=config.device
         )
@@ -240,6 +292,15 @@ class TritonSamplingBackend(SamplingBackend):
 
     def vocab_shard_top_k(self) -> int | None:
         return self._vocab_shard_top_k
+
+    def supports_vocab_shard(
+        self, dtype: torch.dtype, columns: int, tp_size: int
+    ) -> bool:
+        # Output logprobs also need the shard denominator's block layout.
+        return super().supports_vocab_shard(dtype, columns, tp_size) and (
+            not self.config.enable_output_logprobs
+            or vocab_shard_logprobs_supports(columns, self.config.vocab_size)
+        )
 
     def warmup_vocab_shard_sampling(
         self,
@@ -321,8 +382,10 @@ class TritonSamplingBackend(SamplingBackend):
 
     def _vocab_shard_candidates(
         self, shard: SampledVocabShard, vocab_mask: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Each row's sorted ``top_k_pad`` best (ids, logits) over the vocabulary.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Each row's sorted ``top_k_pad`` best (ids, logits) over the
+        vocabulary, and with output logprobs the rows' final logits for
+        :meth:`_write_vocab_shard_logprobs`.
 
         The list stage 1 and the stage-2 merge keep from the whole row, so
         the presorted kernels sample and verify bitwise as the
@@ -336,17 +399,63 @@ class TritonSamplingBackend(SamplingBackend):
         k = self._top_k_top_p_pad
         ids = self._vocab_shard_ids[: rows * k].view(rows, k)
         values = self._vocab_shard_values[: rows * k].view(rows, k)
+        logprob_values = None
+        width = 2 * k
+        if self.config.enable_output_logprobs:
+            assert self._vocab_shard_logprob_bytes is not None
+            vocab = self.config.vocab_size
+            logprob_values = self._vocab_shard_logprob_bytes.view(shard.logits.dtype)[
+                : rows * vocab
+            ].view(rows, vocab)
+            width += shard.logprob_halo(vocab)
         shard.top_k(
             k,
             None if vocab_mask is None else vocab_mask[:rows],
-            self._vocab_shard_staged[: rows * 2 * k].view(rows, 2 * k),
-            self._vocab_shard_landing[: shard.tp_size * rows * 2 * k].view(
-                shard.tp_size * rows, 2 * k
+            self._vocab_shard_staged[: rows * width].view(rows, width),
+            self._vocab_shard_landing[: shard.tp_size * rows * width].view(
+                shard.tp_size * rows, width
             ),
             ids,
             values,
+            logprob_values,
         )
-        return ids, values
+        return ids, values, logprob_values
+
+    def _write_vocab_shard_logprobs(
+        self,
+        logits_output: LogitsProcessorOutput,
+        values: torch.Tensor,
+        logprob_values: torch.Tensor | None,
+        rows: torch.Tensor | None,
+        tokens: torch.Tensor,
+    ) -> None:
+        """``_write_logprob_outputs`` on vocab shards: the logprob of each of
+        ``tokens`` in its row (``rows``, a tree's accepted path, or None for
+        row i), bit for bit the whole-row one."""
+        if not self.config.enable_output_logprobs:
+            return
+        assert logprob_values is not None
+        assert self._vocab_shard_rows is not None
+        assert self._vocab_shard_partial_staged is not None
+        assert self._vocab_shard_partial_landing is not None
+        shard = logits_output.vocab_shard
+        n = tokens.shape[0]
+        if rows is None:
+            rows = self._vocab_shard_rows[:n]
+        width = shard.logprob_width(self.config.vocab_size)
+        out = self._selected_logprob_out[:n]
+        shard.token_logprobs(
+            logprob_values,
+            values[:, 0],
+            rows,
+            tokens,
+            self._vocab_shard_partial_staged[: n * width].view(n, width),
+            self._vocab_shard_partial_landing[: shard.tp_size * n * width].view(
+                shard.tp_size * n, width
+            ),
+            out,
+        )
+        logits_output.next_token_logprobs = out
 
     @staticmethod
     def _whole_logits(logits_output: LogitsProcessorOutput) -> torch.Tensor:
@@ -501,8 +610,33 @@ class TritonSamplingBackend(SamplingBackend):
         self._row_token: torch.Tensor | None = None
         self._no_filter_verify_scores: torch.Tensor | None = None
         self._no_filter_verify_ids: torch.Tensor | None = None
+        # The dense rules (a chain's recorded draft_probs, a sampled draft
+        # tree's q): each verify row's target p', the tree's position-keyed
+        # uniforms, and the tree rejection sampler. Block verification builds
+        # its own target rows (block_target_probs), so a chain's p' buffer is
+        # held only under standard rejection.
+        self._target_probs: torch.Tensor | None = None
+        self._tree_coins: torch.Tensor | None = None
+        self._tree_final_coins: torch.Tensor | None = None
+        self._tree_sampler: TreeRejectionSampler | None = None
+        verify_rows = max(config.max_bs * config.max_draft_tokens_per_req, 1)
+        if (
+            config.enable_speculative_sampling and not self._block_verify
+        ) or config.sampled_draft_trees:
+            self._target_probs = torch.empty(
+                (verify_rows, vocab_size), dtype=torch.float32, device=config.device
+            )
+        if config.sampled_draft_trees:
+            self._tree_coins = torch.empty(
+                (config.max_bs, max(config.max_draft_tokens_per_req, 1)),
+                dtype=torch.float32,
+                device=config.device,
+            )
+            self._tree_final_coins = torch.empty(
+                (config.max_bs,), dtype=torch.float32, device=config.device
+            )
+            self._tree_sampler = TreeRejectionSampler(config.max_bs, config.device)
         if config.enable_speculative_sampling:
-            verify_rows = max(config.max_bs * config.max_draft_tokens_per_req, 1)
             self._row_accept = torch.empty(
                 (verify_rows,), dtype=torch.int32, device=config.device
             )
@@ -634,6 +768,11 @@ class TritonSamplingBackend(SamplingBackend):
         if finite_top_ks and max(finite_top_ks) <= _TOP_K_TOP_P_SMALL_PAD:
             return _TOP_K_TOP_P_SMALL_PAD
         return _TOP_K_TOP_P_PAD
+
+    def reads_sparse_draft_q(self) -> bool:
+        # Block verification reads the dense q the chain drafters record; every
+        # other triton verify (the tree and DFlash2 chain) reads the sparse one.
+        return not self._block_verify
 
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         return SpeculativeSamplingPools(
@@ -831,7 +970,9 @@ class TritonSamplingBackend(SamplingBackend):
         """``sample`` of the top-k routes on vocab-sharded logits."""
         shard = logits_output.vocab_shard
         assert shard is not None
-        ids, values = self._vocab_shard_candidates(shard, sampling_info.vocab_mask)
+        ids, values, logprob_values = self._vocab_shard_candidates(
+            shard, sampling_info.vocab_mask
+        )
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
         bs = ids.shape[0]
         req_pool_indices = self._req_pool_indices_for_kernels(
@@ -851,6 +992,9 @@ class TritonSamplingBackend(SamplingBackend):
             num_tokens_per_req=1,
         )
         self.maybe_broadcast(sampled)
+        self._write_vocab_shard_logprobs(
+            logits_output, values, logprob_values, None, sampled
+        )
         return sampled, self._ones_buf[:bs]
 
     def _sample_verify_targets(
@@ -1150,6 +1294,9 @@ class TritonSamplingBackend(SamplingBackend):
         block_verify_coins_from_pools(
             req_pool_indices, self._seed_pool, offsets_pool, coins, final_coins
         )
+        if self.config.enable_output_logprobs:
+            # The verifier writes the prefix and bonus; seed the unscored tail.
+            predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
         block_speculative_sampling(
             predicts=predict,
             accept_index=accept_index,
@@ -1162,6 +1309,130 @@ class TritonSamplingBackend(SamplingBackend):
             reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
         )
 
+    def _warm_sampling_variants(
+        self,
+        logits_output: LogitsProcessorOutput,
+        sampling_info: SamplingBatchInfo,
+        candidates: torch.Tensor,
+        *,
+        tree: TreeVerifyBatch | None,
+    ) -> None:
+        """Compile the eager top-k routes during the startup warm-up.
+
+        The warm decode and graph capture verify at 128 candidates only. An
+        eager step whose finite top_k all fit in 64 selects 64
+        (``_select_top_k_top_p_pad``), and the first token after a prefill is
+        a one-row ``sample``; both compile their own top-k kernels. Sampling
+        and verifying this step's logits at each count, with the same dtype
+        and window as serving, compiles them before serving starts.
+        """
+        logits = logits_output.next_token_logits
+        saved = (self._sample_route, self._top_k_top_p_pad)
+        self._warming_sampling_variants = True
+        try:
+            self._sample_route = _SAMPLE_ROUTE_GUMBEL_TOP_K
+            for pad in (_TOP_K_TOP_P_SMALL_PAD, _TOP_K_TOP_P_PAD):
+                self._top_k_top_p_pad = pad
+                self.sample(
+                    dataclasses.replace(logits_output, next_token_logits=logits[:1]),
+                    sampling_info[:1],
+                )
+                self.verify(logits_output, sampling_info, candidates, tree=tree)
+        finally:
+            self._sample_route, self._top_k_top_p_pad = saved
+            self._warming_sampling_variants = False
+
+    def _verify_target_probs(
+        self,
+        logits: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        num_tokens_per_req: int,
+    ) -> torch.Tensor:
+        """Each verify row's target p': the distribution this route samples
+        plain rows from (``target_probs_from_pools``)."""
+        if self._target_probs is None:
+            raise RuntimeError(
+                "verify received a draft distribution but the triton sampling "
+                "backend was built without enable_speculative_sampling or "
+                "sampled_draft_trees"
+            )
+        rows = logits.shape[0]
+        return target_probs_from_pools(
+            logits,
+            req_pool_indices,
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._topk_verify_candidate_ids[:rows],
+            self._topk_verify_candidate_logits[:rows],
+            self._target_probs[:rows],
+            top_k_filter=self._sample_route != _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
+            block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
+            top_k_pad=self._top_k_top_p_pad,
+            num_tokens_per_req=num_tokens_per_req,
+        )
+
+    def _verify_tree_with_draft_q(
+        self,
+        logits: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        offsets_pool: torch.Tensor,
+        candidates: torch.Tensor,
+        tree: TreeVerifyBatch,
+        *,
+        q_rows: torch.Tensor,
+        path: torch.Tensor,
+        predict: torch.Tensor,
+        accept_length: torch.Tensor,
+    ) -> None:
+        """Rejection-sampling verify of a sampled draft tree
+        (``TreeRejectionSampler``) against this route's p', with uniforms
+        keyed by the request's seed and each node's position. ``q_rows``
+        (int64 ``[bs]``) are the requests' rows of the draft q tables: the
+        tree kernels read them as int64, unlike the int32 pool indices the
+        pool kernels take."""
+        if (
+            self._tree_sampler is None
+            or self._tree_coins is None
+            or self._tree_final_coins is None
+        ):
+            raise RuntimeError(
+                "verify received a sampled draft tree but the triton sampling "
+                "backend was built without sampled_draft_trees"
+            )
+        bs, n = candidates.shape
+        target_probs = self._verify_target_probs(logits, req_pool_indices, n)
+        _, top_ks, _, _, _, _ = gather_and_expand_scalars(
+            req_pool_indices,
+            temperature=self._temperature_pool,
+            top_k=self._top_k_pool,
+            top_p=self._top_p_pool,
+            n=n,
+        )
+        coins = self._tree_coins[:bs, :n]
+        final_coins = self._tree_final_coins[:bs]
+        tree_verify_coins(
+            req_pool_indices,
+            self._seed_pool,
+            offsets_pool,
+            tree.depths,
+            coins,
+            final_coins,
+        )
+        self._tree_sampler(
+            target_probs,
+            logits,
+            candidates,
+            tree,
+            q_rows,
+            top_ks,
+            coins=coins,
+            final_coins=final_coins,
+            path=path,
+            predict=predict,
+            accept_length=accept_length,
+        )
+
     @nvtx_range("sampling:verify", color="yellow")
     def verify(
         self,
@@ -1171,6 +1442,14 @@ class TritonSamplingBackend(SamplingBackend):
         *,
         tree: TreeVerifyBatch | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            is_warming_up()
+            and not self._warming_sampling_variants
+            and logits_output.next_token_logits is not None
+        ):
+            self._warm_sampling_variants(
+                logits_output, sampling_info, candidates, tree=tree
+            )
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
 
@@ -1190,13 +1469,29 @@ class TritonSamplingBackend(SamplingBackend):
                 "block verification on this backend requires recorded draft "
                 "probabilities"
             )
-        logits = selected = None
-        if not block and self._selects_from_vocab_shard(logits_output):
+        # The dense rules read whole rows of p': a sampled draft tree's q
+        # (tree.draft_q), or, under standard rejection, a chain's recorded
+        # per-vocab q (draft_probs; the DFlash2 sparse q takes the row rule
+        # below instead).
+        exact_route = self._sample_route in _EXACT_TARGET_ROUTES
+        dense_tree = tree is not None and tree.draft_q is not None and exact_route
+        dense_chain = (
+            not block
+            and tree is None
+            and sampling_info.draft_probs is not None
+            and sampling_info.draft_q is None
+            and exact_route
+        )
+        logits = selected = logprob_values = None
+        if self._selects_from_vocab_shard(logits_output) and not (
+            block or dense_tree or dense_chain
+        ):
             # The top-k routes read each row's presorted best candidates only;
             # the shard selection applies the vocabulary mask itself.
-            selected = self._vocab_shard_candidates(
+            ids, values, logprob_values = self._vocab_shard_candidates(
                 logits_output.vocab_shard, sampling_info.vocab_mask
             )
+            selected = (ids, values)
         else:
             logits = nan_guard_logits(
                 self._whole_logits(logits_output), self.config.enable_nan_detection
@@ -1212,7 +1507,19 @@ class TritonSamplingBackend(SamplingBackend):
         req_pool_indices = self._req_pool_indices_for_kernels(
             sampling_info.req_pool_indices, bs
         )
-        if tree is not None:
+        if dense_tree:
+            self._verify_tree_with_draft_q(
+                logits,
+                req_pool_indices,
+                offsets_pool,
+                candidates,
+                tree,
+                q_rows=sampling_info.req_pool_indices[:bs],
+                path=accept_index,
+                predict=predict,
+                accept_length=accept_length,
+            )
+        elif tree is not None:
             target_sampled = self._sample_tree_targets(
                 logits, selected, req_pool_indices, offsets_pool, tree, bs
             )
@@ -1250,6 +1557,8 @@ class TritonSamplingBackend(SamplingBackend):
                 candidates,
                 sampling_info.draft_q,
             )
+            if self.config.enable_output_logprobs:
+                predict.copy_(row_token)
             verify_chain_row_decisions(
                 predicts=predict,
                 accept_index=accept_index,
@@ -1257,6 +1566,23 @@ class TritonSamplingBackend(SamplingBackend):
                 candidates=candidates,
                 row_accept=row_accept,
                 row_token=row_token,
+            )
+            accept_length += 1
+        elif dense_chain:
+            target_probs = self._verify_target_probs(
+                logits, req_pool_indices, num_tokens_per_req
+            )
+            chain_verify_draft_probs(
+                target_probs,
+                sampling_info.draft_probs,
+                candidates.to(torch.int32),
+                req_pool_indices,
+                self._seed_pool,
+                offsets_pool,
+                predict,
+                accept_index,
+                accept_length,
+                reject_threshold=self.config.spec_reject_draft_prob_threshold,
             )
             accept_length += 1
         else:
@@ -1284,7 +1610,7 @@ class TritonSamplingBackend(SamplingBackend):
                 accept_token_num=accept_length,
                 candidates=candidates,
                 target_sampled=target_sampled,
-                write_rejected_targets=False,
+                write_rejected_targets=self.config.enable_output_logprobs,
             )
             accept_length += 1
 
@@ -1292,16 +1618,16 @@ class TritonSamplingBackend(SamplingBackend):
         self.broadcast_verify_outputs()
 
         if self.config.enable_output_logprobs:
-            if tree is not None:
-                # predict is packed along the path; score it against the path's own rows.
-                logits = logits.index_select(0, accepted_path_rows(accept_index))
-            self._write_logprob_outputs(
-                logits_output,
-                logits,
-                predict,
-            )
+            # predict is packed along a tree's path; score it against the
+            # path's own rows.
+            path = None if tree is None else accepted_path_rows(accept_index)
+            if selected is not None:
+                self._write_vocab_shard_logprobs(
+                    logits_output, selected[1], logprob_values, path, predict
+                )
+            else:
+                if path is not None:
+                    logits = logits.index_select(0, path)
+                self._write_logprob_outputs(logits_output, logits, predict)
 
         return predict, accept_length
-
-
-register_backend("triton", TritonSamplingBackend)

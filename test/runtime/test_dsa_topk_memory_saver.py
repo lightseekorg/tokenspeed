@@ -1,0 +1,180 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""GPU release/resume checks for the DSA top-k's persistent workspace."""
+
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
+
+import pytest
+import torch
+
+register_cuda_ci(est_time=120, suite="runtime-1gpu")
+
+
+def _ordinary_bytes() -> int:
+    """Bytes held by ordinary Torch CUDA allocator segments on this device."""
+    return sum(
+        segment["total_size"]
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == torch.cuda.current_device()
+        and tuple(segment["segment_pool_id"]) == (0, 0)
+    )
+
+
+def _check_workspace_survives_release() -> None:
+    """Release and resume the GVR workspace the runtime's region allocates."""
+    import tokenspeed_kernel.workspace as workspace
+    from tokenspeed_kernel.ops.sampling import vocab_shard_topk
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # What ModelExecutor registers before warmup and capture.
+    workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    width, q_len_per_req, topk = 1 << 17, 1, 2048
+    with saver.named_region("executor_inputs"):
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        # Several rows of each length take GVR's multi-CTA plans, which use the
+        # workspace, and the single-CTA ones.
+        lengths = [width, 70_000, 9000, 3000] * 4
+        seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+        logits = torch.randn(len(lengths), width, device="cuda", generator=generator)
+        out = torch.empty(len(lengths), topk, dtype=torch.int32, device="cuda")
+        row_starts = torch.zeros_like(seq_lens)
+        prefill_out = torch.empty_like(out)
+        # Exercises GVR's shared workspace through the vocabulary selection path.
+        shard = torch.randn(
+            64, 25256, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        pairs = torch.empty((64, 32), device="cuda")
+        expected_ids = shard.argsort(dim=1, descending=True, stable=True)[:, :16].cpu()
+
+    if current_platform().arch_version in (
+        ArchVersion(10, 0),
+        ArchVersion(10, 3),
+        ArchVersion(10, 7),
+    ):
+        selected = select_kernel(
+            "sampling",
+            "vocab_shard_topk",
+            format_signature(logits=dense_tensor_format(shard.dtype)),
+            traits={
+                "n": shard.shape[1],
+                "k": 16,
+                "softcap": False,
+                "softcap_form": None,
+                "vocab_mask": False,
+                "values_out": False,
+                "halo_out": False,
+            },
+        )
+        assert selected.name == "cute_dsl_gvr_vocab_shard_topk"
+
+    def select_vocab() -> None:
+        vocab_shard_topk(
+            shard,
+            16,
+            None,
+            0,
+            pairs,
+            softcap=None,
+            softcap_form=None,
+            vocab_mask=None,
+            values_out=None,
+            halo_out=None,
+        )
+        assert torch.equal(pairs[:, 16:].long().cpu(), expected_ids)
+
+    # First touch comes from vocabulary selection before DSA is imported, so
+    # lazy workspace registration via add_state_region_setter is exercised too.
+    with kernel_warmup(enabled=True):
+        select_vocab()
+
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+
+    def select() -> torch.Tensor:
+        select_vocab()
+        # Rows [0, length) select the same keys as the decode rows.
+        cute_dsl.gvr_prefill_topk(
+            logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out
+        )
+        cute_dsl.gvr_decode_topk(
+            logits, seq_lens, q_len_per_req=q_len_per_req, max_seq_len=width, out=out
+        )
+        return torch.stack((prefill_out, out)).sort(dim=2).values.cpu()
+
+    # Warmup has no explicit CUDA ordinal; selection gets one from the logits.
+    # Both must use the same workspace in the memory saver's region.
+    with kernel_warmup(enabled=True):
+        cute_dsl.warmup_gvr_prefill_topk(
+            topk, logits.dtype, torch.device("cuda"), pdl=pdl_enabled()
+        )
+        expected = select()
+    for row, length in enumerate(lengths):
+        want = logits[row, :length].topk(topk).indices.sort().values.cpu()
+        assert torch.equal(expected[0, row], want.to(torch.int32)), row
+        assert torch.equal(expected[1, row], want.to(torch.int32)), row
+    for _ in range(3):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        saver.pause()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume()
+        # A workspace that lost its zeros miscounts the multi-CTA rows.
+        assert torch.equal(select(), expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_topk_workspace_survives_release() -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+
+    if not cute_dsl.has_gvr_topk():
+        pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7")
+    # Preload hooks must be installed before CUDA initializes in the child.
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_dsa_topk_memory_saver import "
+                "_check_workspace_survives_release; "
+                "_check_workspace_survives_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=600,
+        )

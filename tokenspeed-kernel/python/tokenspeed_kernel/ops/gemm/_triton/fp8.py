@@ -28,7 +28,7 @@ from typing import List, Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import Platform
+from tokenspeed_kernel.platform import Platform, current_platform
 
 
 def prepare_block_fp8_matmul_inputs(
@@ -536,7 +536,8 @@ def is_weak_contiguous(x: torch.Tensor):
     return is_transpose or is_not_transpose
 
 
-@triton.jit
+# M follows the batch: unspecialized, so a new row count compiles nothing.
+@triton.jit(do_not_specialize=["M"])
 def scaled_mm_kernel(
     a_ptr,
     b_ptr,
@@ -718,6 +719,11 @@ def triton_scaled_mm(
             tile_shape = (64, 64, 256)
         elif next_power_of_2_M <= 128:
             tile_shape = (64, 128, 128)
+        elif is_small_N and next_power_of_2_M <= 512 and current_platform().is_amd:
+            # Few output tiles: 64 x 64 keeps the CUs busy (a 2560 x 6144
+            # weight at 129-416 rows runs about twice as fast as with
+            # 128 x 128 tiles on MI355X).
+            tile_shape = (64, 64, 256)
         else:
             tile_shape = (128, 128, 128)
 

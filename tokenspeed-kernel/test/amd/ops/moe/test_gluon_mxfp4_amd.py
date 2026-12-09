@@ -43,6 +43,7 @@ from utils import (
     is_cdna4,
     is_cdna5,
     make_mxfp4_moe_weights,
+    make_mxfp4_scale_ladder,
     make_round_robin_topk,
 )
 
@@ -411,6 +412,7 @@ def test_dynamic_mxfp4_deferred_ep(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             do_finalize=False,
+            routing_staged=False,
         )
     else:
         route_output, _, expanded_idx = gluon_mxfp_precomputed_mxfp4_fused_moe(
@@ -1132,6 +1134,25 @@ def test_gfx1250_mxfp4_activation_quantize_matches_reference(
     assert scale.stride(0) % 16 == 0
     assert torch.equal(packed, expected_packed)
     assert torch.equal(scale, expected_scale)
+
+
+# Fewer than 128 rows and 128 and up use different block configurations.
+@pytest.mark.parametrize("rows", [11, 128])
+def test_gfx1250_mxfp4_activation_quantize_scale_bytes(rows: int) -> None:
+    if not is_cdna5():
+        pytest.skip("gfx1250 is required for the CDNA5 MXFP4 quantizer")
+
+    # Block maxima from 2**-20 to 2**10 plus an all-zero block (byte 0); most
+    # are below 4, where the scale exponent is negative before the bias.
+    x, expected_scale = make_mxfp4_scale_ladder(rows, 11)
+
+    packed, scale = launch_triton_quantize_mxfp4_activation_gfx1250(x)
+    torch.cuda.synchronize()
+
+    assert torch.equal(scale.cpu(), expected_scale)
+    step = torch.exp2(expected_scale.float() - 127.0).repeat_interleave(32, dim=-1)
+    error = (dequantize_mxfp4(packed, scale).cpu() - x.cpu().float()).abs()
+    assert (error <= 0.5 * step).all()
 
 
 def test_gfx1250_mxfp4_activation_quantize_reuses_binaries_across_rows() -> None:

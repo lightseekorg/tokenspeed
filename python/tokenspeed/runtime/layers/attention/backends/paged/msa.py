@@ -53,9 +53,6 @@ from tokenspeed.runtime.layers.attention.configs.msa import (
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     MSA_PAGE_SIZE,
 )
-from tokenspeed.runtime.layers.attention.registry import (
-    register_backend,
-)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -454,6 +451,12 @@ class MSAHybridAttnBackend(AttentionBackend):
             return self.sparse_router
         return self.full_router
 
+    def prefill_request_layout(self):
+        return self.full_router.prefill_request_layout()
+
+    def model_binding(self, layer_id, binding_type):
+        return self._router_for_layer(layer_id).model_binding(layer_id, binding_type)
+
     def child_backends(self) -> tuple[AttentionBackend, ...]:
         return (self.full_router, self.sparse_router)
 
@@ -582,11 +585,3 @@ class MSAHybridAttnBackend(AttentionBackend):
                 forward_mode=forward_mode,
                 **kwargs,
             )
-
-
-register_backend("msa_leaf", {AttentionArch.MSA}, MSAAttnBackend)
-register_backend(
-    "msa",
-    {AttentionArch.MSA},
-    MSAHybridAttnBackend,
-)

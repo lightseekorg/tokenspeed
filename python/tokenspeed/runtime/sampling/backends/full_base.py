@@ -35,6 +35,25 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
 
+def counts_for_sampling_rows(
+    committed: torch.Tensor, pool_indices: torch.Tensor, candidates: torch.Tensor | None
+) -> torch.Tensor:
+    """Gather counts per logits row and add the draft prefix preceding that row."""
+    counts = committed.index_select(0, pool_indices)
+    if candidates is None or candidates.shape[1] == 1:
+        return counts
+    bs, width = candidates.shape
+    positions = torch.arange(width, device=candidates.device)
+    drafts = candidates[:, 1:].long()
+    valid = (drafts >= 0) & (drafts < counts.shape[1])
+    weights = (positions[:, None] >= positions[None, 1:]) & valid[:, None, :]
+    indices = drafts.clamp(0, counts.shape[1] - 1)[:, None, :].expand_as(weights)
+    counts.view(bs, width, counts.shape[1]).scatter_add_(
+        2, indices, weights.to(counts.dtype)
+    )
+    return counts
+
+
 class FullSamplingBackendBase(PooledSamplingBackend):
     """Per-request penalties, token counts, and logit bias.
 
@@ -111,14 +130,14 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         logits: torch.Tensor,
         pool_indices: torch.Tensor,
         *,
-        num_tokens_per_req: int = 1,
+        candidates: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if num_tokens_per_req > 1:
+        if candidates is not None and candidates.shape[1] > 1:
             pool_indices = torch.repeat_interleave(
-                pool_indices, num_tokens_per_req, dim=0
+                pool_indices, candidates.shape[1], dim=0
             )
 
-        counts = self._counts.index_select(0, pool_indices)
+        counts = counts_for_sampling_rows(self._counts, pool_indices, candidates)
         active = counts > 0
         counts_f = counts.to(logits.dtype)
         active_f = active.to(logits.dtype)
@@ -146,12 +165,12 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         self,
         logits: torch.Tensor,
         sampling_info: SamplingBatchInfo,
-        num_tokens_per_req: int = 1,
+        candidates: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._apply_penalties_and_bias_for_indices(
             logits,
             sampling_info.req_pool_indices,
-            num_tokens_per_req=num_tokens_per_req,
+            candidates=candidates,
         )
 
     @nvtx_range("sampling:accum_counts", color="yellow")

@@ -129,7 +129,20 @@ class VerifyCase:
         )
 
 
-def make_case(*, tokens, head_dim, value_head_dim, vheads, state_dtype, replay, tree):
+def make_case(
+    *,
+    tokens,
+    head_dim,
+    value_head_dim,
+    vheads,
+    state_dtype,
+    replay,
+    tree,
+    defer_recurrent_state,
+    history_capacity=None,
+    enable_memory_saver=False,
+    preallocate_workspace=True,
+):
     width = 2 * _HEADS * head_dim + vheads * value_head_dim
     group = one_group(
         "linear_attention",
@@ -143,7 +156,12 @@ def make_case(*, tokens, head_dim, value_head_dim, vheads, state_dtype, replay, 
         attn_kind="state",
     )
     plan = pack((group,), prefix_granularity=64).bind(8)
-    arena = CacheArena(plan, "cuda", cache_group_specs=(group[0],))
+    arena = CacheArena(
+        plan,
+        "cuda",
+        cache_group_specs=(group[0],),
+        enable_memory_saver=enable_memory_saver,
+    )
     pool = HybridMHATokenToKVPool(
         arena=arena,
         dtype=torch.bfloat16,
@@ -164,19 +182,21 @@ def make_case(*, tokens, head_dim, value_head_dim, vheads, state_dtype, replay, 
     state.copy_(rand(state.shape, state.dtype) * 0.02)
     conv[0].zero_()
     state[0].zero_()
-    inputs = dict(
-        mixed_qkv=rand((_BATCH * tokens, width), torch.bfloat16),
-        a=rand((_BATCH * tokens, vheads), torch.bfloat16),
-        b=rand((_BATCH * tokens, vheads), torch.bfloat16),
-        conv_weights=rand((width, 4), torch.bfloat16) * 0.1,
-        A_log=rand((vheads,), torch.float32) * 0.1,
-        dt_bias=rand((vheads,), torch.float32) * 0.1,
-    )
+    with arena.memory_saver_adapter.named_region("attention_state"):
+        inputs = dict(
+            mixed_qkv=rand((_BATCH * tokens, width), torch.bfloat16),
+            a=rand((_BATCH * tokens, vheads), torch.bfloat16),
+            b=rand((_BATCH * tokens, vheads), torch.bfloat16),
+            conv_weights=rand((width, 4), torch.bfloat16) * 0.1,
+            A_log=rand((vheads,), torch.float32) * 0.1,
+            dt_bias=rand((vheads,), torch.float32) * 0.1,
+        )
     config, spec = _mamba_config_pair(
         torch,
         heads=_HEADS,
         head_dim=head_dim,
         spec_tokens=tokens,
+        max_bs=_BATCH,
         device="cuda",
         replay_ssm=replay,
         draft_tree=tree,
@@ -185,15 +205,19 @@ def make_case(*, tokens, head_dim, value_head_dim, vheads, state_dtype, replay, 
         config.component(LinearAttnConfig),
         num_v_heads=vheads,
         head_v_dim=value_head_dim,
+        gdn_history_capacity=history_capacity,
     )
     backend = GdnAttnBackend(
-        replace(config, components=(spec, linear)),
+        replace(config, components=(spec, linear), max_resident_requests=8),
         spec,
         writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=defer_recurrent_state,
     )
     backend.set_kv_pool(pool)
-    backend.init_cuda_graph_state(_BATCH)
-    backend.preallocate_verify_workspace(_BATCH, tokens)
+    with arena.memory_saver_adapter.named_region("attention_state"):
+        backend.init_cuda_graph_state(_BATCH)
+        if preallocate_workspace:
+            backend.preallocate_verify_workspace(_BATCH, tokens)
     parents = None
     if tree:
         parents = [
@@ -310,6 +334,7 @@ def test_replay_verifies_and_commits_the_accepted_path(
         state_dtype=state_dtype,
         replay=True,
         tree=tree,
+        defer_recurrent_state=False,
     )
     reference = make_case(
         tokens=tokens,
@@ -319,6 +344,7 @@ def test_replay_verifies_and_commits_the_accepted_path(
         state_dtype=torch.float32,
         replay=False,
         tree=tree,
+        defer_recurrent_state=False,
     )
     reference.state.copy_(case.state)
     for item in (case, reference):
@@ -362,6 +388,7 @@ def test_verify_falls_back_for_unsupported_or_state_writing_calls(
         state_dtype=state_dtype,
         replay=replay,
         tree=tree,
+        defer_recurrent_state=False,
     )
     case.refresh(actual_bs=1, read_pages=(1, 2), for_graph_replay=False)
     before = case.state.clone()
@@ -406,6 +433,7 @@ def test_replay_graph_refreshes_inputs_and_padding(tmp_path, state_dtype, tree):
         state_dtype=state_dtype,
         replay=True,
         tree=tree,
+        defer_recurrent_state=False,
     )
     reference = make_case(
         tokens=8,
@@ -415,6 +443,7 @@ def test_replay_graph_refreshes_inputs_and_padding(tmp_path, state_dtype, tree):
         state_dtype=torch.float32,
         replay=False,
         tree=tree,
+        defer_recurrent_state=False,
     )
     reference.state.copy_(case.state)
     case.refresh(actual_bs=_BATCH, read_pages=(1, 2), for_graph_replay=False)

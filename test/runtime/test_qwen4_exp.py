@@ -48,7 +48,11 @@ import tokenspeed.runtime.layers.attention.qsa.metadata as qsa_metadata_module
 import tokenspeed.runtime.layers.logits_processor as logits_module
 from tokenspeed.runtime.cache.transfer.layout import select_layer_fields
 from tokenspeed.runtime.configs.load_config import LoadConfig
-from tokenspeed.runtime.configs.model_config import AttentionArch, is_qwen4_exp
+from tokenspeed.runtime.configs.model_config import (
+    AttentionArch,
+    ModelConfig,
+    is_qwen4_exp,
+)
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
@@ -138,6 +142,7 @@ from tokenspeed.runtime.models.qwen4_exp import (
     _Qwen4ExpRMSNormGated,
     load_qwen4_exp_weights,
 )
+from tokenspeed.runtime.utils.server_args import prepare_server_args
 
 _requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"
@@ -210,6 +215,29 @@ def test_qwen4_exp_nextn_resolves_mtp_linear_exclusions() -> None:
         {"quant_method": "mxfp4", "ignored_layers": ["lm_head", *mtp_linear_modules]}
     )
     assert qwen4_exp_nextn._resolve_mtp_quant_config(quantized) is quantized
+
+
+def test_qwen4_exp_nextn_keeps_quark_fc_embedding_bf16() -> None:
+    # Quark's FP8-attention export quantizes the MTP layer (FP8 attention,
+    # MXFP4 experts) and lists fc_hidden but not fc_embedding as excluded.
+    target = Mxfp4Config(
+        quant_method="quark",
+        ignored_layers=["lm_head", "mtp.fc_hidden"],
+        fp8_layer_patterns=["re:.*self_attn\\..*"],
+    )
+
+    draft = qwen4_exp_nextn._resolve_mtp_quant_config(target)
+
+    assert draft is not target
+    assert draft.ignored_layers == ["lm_head", "mtp.fc_hidden", "mtp.fc_embedding"]
+    assert target.ignored_layers == ["lm_head", "mtp.fc_hidden"]
+    assert draft.fp8_override_route("mtp.layers.0.self_attn.qkv_proj") == "w8a8"
+    assert draft.fp8_override_route("mtp.fc_embedding") is None
+    # A config that already excludes it is used as is.
+    listed = Mxfp4Config(
+        quant_method="quark", ignored_layers=["mtp.fc_embedding", "mtp.fc_hidden"]
+    )
+    assert qwen4_exp_nextn._resolve_mtp_quant_config(listed) is listed
 
 
 def test_qwen4_exp_gdn_norm_uses_sigmoid_output_gate() -> None:
@@ -605,6 +633,7 @@ def _qsa_root(
         num_layers=4,
         num_lcm_blocks=7,
         kv_head_dim=8,
+        enable_memory_saver=False,
     )
     backend = Qwen4ExpBackend(config, router, None, QSAIndexerBackend(config, router))
     backend.set_cache_pool(pool)
@@ -1062,7 +1091,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
     )
     outputs = (
         torch.tensor([4, 5, 6, 7, 8, 9, 10, 11]),
-        torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]),
+        torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32),
         torch.arange(8, dtype=torch.int32),
         torch.arange(8, dtype=torch.int32),
         torch.tensor([1, 1, 1, 2, 2, 2, 2, 3], dtype=torch.int32),
@@ -1588,6 +1617,7 @@ def test_attention_dp_mtp_shares_target_head_layout(monkeypatch, rank, attn_tp):
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=False,
+        draft_moe_quantization="none",
     )
     # The GPU transformer and CUDA cache management are outside this test;
     # the head, logits processors and factory layout check are real classes.
@@ -1637,6 +1667,7 @@ def test_attention_dp_mtp_shares_vocab_sharded_head(
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=False,
+        draft_moe_quantization="none",
     )
     monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
@@ -1967,10 +1998,14 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("query_width", [None, 1, 4])
-def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None:
+@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
+def test_qsa_passes_logical_selection_to_kernel(
+    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
 
     from tokenspeed_kernel.numerics.torch.attention.qsa import (
+        torch_qsa_fp8_single_tile,
         torch_qsa_selected_attention,
     )
     from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
@@ -1981,19 +2016,21 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
 
     if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
         pytest.skip("PrimTS QSA requires SM100 or SM103")
+    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
     plan = make_mha_memory_plan(
         size=512,
         prefix_granularity=64,
         layer_num=1,
         kv_heads=1,
         head_dim=256,
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
     )
     _, pool = make_pool(
         MHATokenToKVPool,
         plan,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
         head_num=1,
         head_dim=256,
         layer_num=1,
@@ -2007,16 +2044,18 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         attn_tp_size=1,
     )
     config = replace(
-        _qsa_config(kernel_page_size=64, max_bs=2, spec=4),
+        _qsa_config(kernel_page_size=64, max_bs=2, spec=query_width or 4),
         device="cuda",
+        kv_cache_dtype=cache_dtype,
         context_len=512,
         components=(spec,),
     )
     router = attention_registry.create_paged_router(
         config, AttentionArch.MHA, backend_name="qsa"
     )
-    router.set_cache_pool(pool)
-    router.init_cuda_graph_state(2)
+    root = Qwen4ExpBackend(config, router, None, None)
+    root.set_cache_pool(pool)
+    root.init_cuda_graph_state(2)
     backend = router.leaves[FULL_ATTENTION]
     lengths = (3, 2) if query_width is None else (query_width, query_width)
     rows = sum(lengths)
@@ -2090,7 +2129,7 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         reset_draft_tags=None,
     )
     ctx = ForwardContext(
-        attn_backend=router,
+        attn_backend=root,
         token_to_kv_pool=pool,
         bs=2,
         num_extends=2 if query_width is None else 0,
@@ -2111,12 +2150,30 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         rotary_emb=None,
         qk_norm=None,
     )
+    layer.bind_cache_group(FULL_ATTENTION)
     k, v = pool.get_kv_buffer(0)
     torch.manual_seed(91)
-    k.copy_(torch.randn_like(k) * 0.25)
-    v.copy_(torch.randn_like(v) * 0.25)
+    k.copy_(torch.randn(k.shape, dtype=torch.bfloat16, device=k.device) * 0.25)
+    v.copy_(torch.randn(v.shape, dtype=torch.bfloat16, device=v.device) * 0.25)
     q = torch.randn(rows, 8, 256, dtype=torch.bfloat16, device="cuda")
-    expected = torch_qsa_selected_attention(q, k, v, slots, 1 / 16, 1.0, 1.0).flatten(1)
+    if fp8_query:
+        k_rows = torch.randn(rows, 256, dtype=torch.bfloat16, device=k.device) * 0.25
+        v_rows = torch.randn_like(k_rows) * 0.25
+        prepared = layer.prologue(q, k_rows, v_rows, logical, ctx).q.view_as(q)
+        assert prepared.dtype is torch.bfloat16
+        q = prepared
+        expected = torch_qsa_fp8_single_tile(
+            q.to(torch.float8_e4m3fn),
+            k.to(torch.bfloat16),
+            v.to(torch.bfloat16),
+            slots,
+            1 / 16,
+            1.0,
+        ).flatten(1)
+    else:
+        expected = torch_qsa_selected_attention(
+            q, k, v, slots, 1 / 16, 1.0, 1.0
+        ).flatten(1)
     with kernel_override(
         "attention", "qsa_sparse_attention", "flashinfer_prims_qsa_sparse_attention"
     ):
@@ -2131,13 +2188,13 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         MHATokenToKVPool,
         plan,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
         head_num=1,
         head_dim=256,
         layer_num=1,
         rank=0,
     )
-    router.set_cache_pool(replacement)
+    root.set_cache_pool(replacement)
     ctx.token_to_kv_pool = replacement
     del k, v, pool
     gc.collect()
@@ -2243,6 +2300,8 @@ def test_qwen4_exp_ple_in_forward_checkpoint_matches_a_forward_ending_there() ->
         checkpoints=InForwardStateCheckpoints(
             rows=torch.tensor([0]),
             offsets=torch.tensor([8]),
+            device_rows=torch.tensor([0]),
+            device_offsets=torch.tensor([8]),
             token_index=torch.tensor([8]),
             blocks_by_group={
                 QWEN4_EXP_PLE_CACHE_GROUP: torch.tensor([2], dtype=torch.int32)
@@ -3015,7 +3074,7 @@ def test_ngram_ids_flat_kernel_matches_legacy(
 
 
 @_requires_cuda
-def test_ple_page_gather_pair_matches_separate_reads() -> None:
+def test_ple_page_gather_pair_matches_cpu_reads() -> None:
     context = torch.empty((3, 4), dtype=torch.long, device="cuda")[:, :2]
     conv_storage = torch.empty((3, 32), dtype=torch.bfloat16, device="cuda")
     conv = conv_storage.as_strided((3, 4, 6), (32, 6, 1))
@@ -3026,10 +3085,11 @@ def test_ple_page_gather_pair_matches_separate_reads() -> None:
     actual_context, actual_conv = ple_page_gather_pair(
         context, conv, pages, context.stride(0), conv.stride(0), 99
     )
-    expected_context = Qwen4ExpPLELayer._read_pages(context, pages, 99)
-    expected_conv = Qwen4ExpPLELayer._read_pages(conv, pages)
-    torch.testing.assert_close(actual_context, expected_context)
-    torch.testing.assert_close(actual_conv, expected_conv)
+    cpu_pages = pages.cpu()
+    expected_context = Qwen4ExpPLELayer._read_pages(context.cpu(), cpu_pages, 99)
+    expected_conv = Qwen4ExpPLELayer._read_pages(conv.cpu(), cpu_pages)
+    torch.testing.assert_close(actual_context.cpu(), expected_context, atol=0, rtol=0)
+    torch.testing.assert_close(actual_conv.cpu(), expected_conv, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("lengths", _PLE_LENGTH_CASES)
@@ -3153,109 +3213,68 @@ def test_ple_conv_epilogue_folds_full_width_adds(dtype) -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="fused PLE conv requires CUDA"
 )
-@pytest.mark.parametrize("lengths", [[1], [4], [3, 1, 5], [0, 4, 2], [0, 0]])
-@pytest.mark.parametrize("enable_pdl", [False, True])
-@pytest.mark.parametrize("graph_replay", [False, True])
-def test_ple_conv_scatters_windows_into_verify_scratch(
-    lengths, enable_pdl, graph_replay, monkeypatch
-) -> None:
-    if enable_pdl and (torch.version.hip or torch.cuda.get_device_capability()[0] < 9):
-        pytest.skip("PDL requires NVIDIA SM90+")
-    monkeypatch.setattr("tokenspeed_kernel.ops.ple.pdl_enabled", lambda: enable_pdl)
-    channels = 8
-    dtype = torch.bfloat16
+@pytest.mark.parametrize("width,channels", [(4, 10240), (8, 32768)])
+def test_ple_conv_commits_compact_verify_scratch(width, channels) -> None:
+    from tokenspeed_kernel.ops.kvcache.triton import copy_state_rows_compact
+
+    batch, state = 8, 9
     stub, _, _ = _ple_stub(ngram_size=3, conv_kernel_size=4, channels=channels)
-    stub.conv1d = stub.conv1d.to("cuda", dtype)
-    state_len = stub.conv_state_len
-    bs, total = len(lengths), sum(lengths)
-    torch.manual_seed(5)
-    values = torch.randn(total, channels, dtype=dtype, device="cuda")
-    initial = torch.randn(bs, channels, state_len, dtype=dtype, device="cuda")
-    req, col, lengths_t, _, _, tot, _ = Qwen4ExpPLELayer._batch_indices(
+    stub.conv1d = stub.conv1d.to("cuda", torch.bfloat16)
+    lengths = [width] * batch
+    req, col, lengths_t, starts, _, total, _ = Qwen4ExpPLELayer._batch_indices(
         lengths, torch.device("cuda")
     )
-
-    packed = stub._conv_sequences_cuda(
-        values, initial, req, col, lengths_t, tot, bs, True
+    opts = {"device": "cuda", "dtype": torch.bfloat16}
+    values = torch.randn(total, channels, **opts)
+    initial = torch.randn(batch, channels, state, **opts)
+    args = (values, initial, req, col, lengths_t, total, batch, True)
+    add_terms = (torch.randn_like(values), torch.randn_like(values))
+    reference, _, windows = stub._conv_sequences_cuda(
+        *args, starts=starts, add_terms=add_terms
     )
-    # Scratch is one (width + 1) row block per request, plus a spare block to
-    # prove the kernel stays inside the rows it owns.
-    stride = max(lengths) + 1
-    scratch = torch.zeros(
-        (bs + 1) * stride, channels, state_len, dtype=dtype, device="cuda"
+    windows = torch.cat(
+        (initial[:, None], windows.view(batch, width, channels, state)), dim=1
     )
-    scattered = stub._conv_sequences_cuda(
-        values,
-        initial,
-        req,
-        col,
-        lengths_t,
-        tot,
-        bs,
-        True,
-        windows_out=scratch,
-        windows_block_rows=stride,
-    )
-    if graph_replay:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            scattered = stub._conv_sequences_cuda(
-                values,
-                initial,
-                req,
-                col,
-                lengths_t,
-                tot,
-                bs,
-                True,
-                windows_out=scratch,
-                windows_block_rows=stride,
-            )
-        scratch.zero_()
-        graph.replay()
+    scratch = torch.empty_like(windows).flatten(0, 1)
+    output = torch.empty_like(initial)
+    requests = torch.arange(batch, device="cuda")
+    src_rows = requests * (width + 1)
+    src, dst = [
+        torch.tensor([t.data_ptr()], device="cuda", dtype=torch.uint64)
+        for t in (scratch, output)
+    ]
+    strides = torch.tensor([output.stride(0)], device="cuda", dtype=torch.int64)
 
-    # Same conv results, with carried and token windows landing in their
-    # rollback rows and nothing else in the scratch disturbed.
-    assert torch.equal(scattered[0], packed[0])
-    assert scattered[1].shape == (0, channels, state_len)
-    assert scattered[2] is scratch
-    initial_rows = torch.arange(bs, device="cuda") * stride
-    assert torch.equal(scratch[initial_rows], initial)
-    token_rows = req * stride + 1 + col
-    assert torch.equal(scratch[token_rows], packed[2])
-    untouched = torch.ones(scratch.shape[0], dtype=torch.bool, device="cuda")
-    untouched[initial_rows] = False
-    untouched[token_rows] = False
-    assert not scratch[untouched].any()
-
-    # A scratch the kernel cannot address by row must be refused, not repacked
-    # into a copy whose writes would be dropped.
-    with pytest.raises(ValueError):
-        stub._conv_sequences_cuda(
-            values,
-            initial,
-            req,
-            col,
-            lengths_t,
-            tot,
-            bs,
-            False,
+    def run():
+        conv, _, _ = stub._conv_sequences_cuda(
+            *args,
+            starts=starts,
+            add_terms=add_terms,
             windows_out=scratch,
-            windows_block_rows=stride,
+            windows_block_rows=width + 1,
         )
-    with pytest.raises(ValueError):
-        stub._conv_sequences_cuda(
-            values,
-            initial,
-            req,
-            col,
-            lengths_t,
-            tot,
-            bs,
-            True,
-            windows_out=scratch.transpose(1, 2),
-            windows_block_rows=stride,
+        copy_state_rows_compact(
+            src,
+            dst,
+            src_rows,
+            requests,
+            row_bytes=output.stride(0) * output.element_size(),
+            dst_row_strides=strides,
+            scratch=scratch,
+            verify_width=width,
         )
+        return conv
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        conv = run()
+    for offset in range(width + 1):
+        accepted = (requests + offset) % (width + 1)
+        src_rows.copy_(requests * (width + 1) + accepted)
+        graph.replay()
+        torch.testing.assert_close(conv, reference, atol=0, rtol=0)
+        torch.testing.assert_close(output, windows[requests, accepted], atol=0, rtol=0)
 
 
 @pytest.mark.skipif(
@@ -3290,7 +3309,7 @@ def test_ple_conv_accepts_precomputed_starts() -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="fused PLE page access requires CUDA"
 )
-def test_ple_page_access_skips_null_pages_and_page_padding() -> None:
+def test_ple_page_scatter_skips_null_pages_and_page_padding() -> None:
     pages, channels, state = 6, 4, 3
     row_numel = channels * state
     # The plan may pad a page past the row it holds, so the field view is
@@ -3301,13 +3320,6 @@ def test_ple_page_access_skips_null_pages_and_page_padding() -> None:
     base = torch.randn(pages * (row_numel + pad), dtype=torch.bfloat16, device="cuda")
     field = base.as_strided((pages, channels, state), (row_numel + pad, state, 1))
     page_ids = torch.tensor([2, 0, 4], dtype=torch.int32, device="cuda")
-
-    read = Qwen4ExpPLELayer._read_pages(field, page_ids, 1.5)
-
-    # Page id 0 is the null page and reads as the default instead.
-    assert torch.equal(read[0], field[2])
-    assert torch.equal(read[2], field[4])
-    assert torch.equal(read[1], torch.full_like(read[1], 1.5))
 
     values = torch.randn(3, channels, state, dtype=torch.bfloat16, device="cuda")
     before = base.clone()
@@ -3327,14 +3339,17 @@ def test_ple_page_access_skips_null_pages_and_page_padding() -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="fused PLE page access requires CUDA"
 )
-def test_ple_page_read_keeps_int64_default_exact() -> None:
+def test_ple_page_gather_pair_keeps_int64_default_exact() -> None:
     context = torch.zeros(4, 2, dtype=torch.int64, device="cuda")
     context[3] = torch.tensor([11, 12], device="cuda")
+    conv = torch.zeros(4, 2, 4, dtype=torch.bfloat16, device="cuda")
     page_ids = torch.tensor([3, 0], dtype=torch.int32, device="cuda")
     # Past fp32's exactly-representable range: the fill must stay integral.
     eos = 2**33 + 1
 
-    read = Qwen4ExpPLELayer._read_pages(context, page_ids, eos)
+    read, _ = ple_page_gather_pair(
+        context, conv, page_ids, context.stride(0), conv.stride(0), eos
+    )
 
     assert read.dtype == torch.int64
     assert torch.equal(read[0], context[3])
@@ -3476,12 +3491,15 @@ def _ple_checkpoint_loader_stub(
     torch.nn.Module.__init__(ple)
     ple.lookup = PLELookup.__new__(PLELookup)
     torch.nn.Module.__init__(ple.lookup)
+    ple.lookup.shared_table = None
+    ple.lookup.peer_ptrs = None
     ple.lookup.table_group = (0,)
     ple.lookup.head_dim = 4
     ple.lookup.embed_store_dtype = (
         torch.float8_e4m3fn if store_dtype == torch.float8_e4m3fn else None
     )
     ple.lookup._checkpoint_weight_scale = 1.0
+    ple.lookup._host_cache = None
     ple.lookup.offload_embedding = offload
     ple.lookup._compute_device = torch.device("cpu")
 
@@ -3534,6 +3552,7 @@ def test_ple_offload_loader_records_scalar_scale_without_row_buffer() -> None:
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         weights,
+        quant_config=None,
         include_visual=False,
     )
 
@@ -3578,6 +3597,7 @@ def test_ple_online_fp8_checkpoint_prescan(tmp_path, draft, offload):
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(num_experts=None, split_ngram_parts=2)
     model.mapping = Mapping(rank=0, world_size=1)
+    model.quant_config = None
     model.model = torch.nn.Module()
     model.model.ple = ple
 
@@ -3648,6 +3668,7 @@ def test_ple_prequantized_checkpoint_scale_is_applied(
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         weights,
+        quant_config=None,
         include_visual=False,
     )
 
@@ -3726,6 +3747,48 @@ def _tiny_ple_config(**overrides) -> Qwen4ExpTextConfig:
     return Qwen4ExpTextConfig(**kwargs)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ple_hot_cache_cli_reaches_model_config(tmp_path, enabled):
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+
+    _tiny_ple_config(
+        architectures=["Qwen4ExpForCausalLM"], ple_offload_embedding=True
+    ).save_pretrained(tmp_path)
+    argv = ["--model", str(tmp_path)]
+    if enabled:
+        argv.append("--enable-ple-hot-cache")
+    args = prepare_server_args(argv)
+    config = load_model_config(args, args.model, draft_of=None)
+
+    assert config.hf_text_config.enable_ple_hot_cache is enabled
+    assert config.hf_text_config.ple_offload_embedding is True
+    if enabled:
+        draft_path = tmp_path / "draft"
+        _tiny_ple_config(
+            architectures=["Qwen4ExpForCausalLM"],
+            ple_layer_ids=[],
+        ).save_pretrained(draft_path)
+        draft_config = load_model_config(args, str(draft_path), draft_of=config)
+        assert draft_config.hf_text_config.enable_ple_hot_cache is False
+
+
+@pytest.mark.parametrize("qwen4_exp", [False, True], ids=["llama", "qwen4-without-ple"])
+def test_ple_hot_cache_cli_rejects_targets_without_ple(tmp_path, qwen4_exp):
+    from transformers import LlamaConfig
+
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+
+    config = (
+        _tiny_ple_config(architectures=["Qwen4ExpForCausalLM"], ple_layer_ids=[])
+        if qwen4_exp
+        else LlamaConfig(architectures=["LlamaForCausalLM"])
+    )
+    config.save_pretrained(tmp_path)
+    args = prepare_server_args(["--model", str(tmp_path), "--enable-ple-hot-cache"])
+    with pytest.raises(ValueError, match="requires a Qwen4 target model with PLE"):
+        load_model_config(args, args.model, draft_of=None)
+
+
 @pytest.mark.parametrize(
     ("checkpoint", "ple_embed_dtype", "expect_fp8"),
     [
@@ -3759,6 +3822,50 @@ def test_ple_table_storage_follows_checkpoint(
 
     expected = torch.float8_e4m3fn if expect_fp8 else torch.get_default_dtype()
     assert layer.ple_embedding.lookup.ngram_embedding.weight.dtype == expected
+
+
+@pytest.mark.parametrize("layout", [None, "attn_tp_sharded", "shared", "peer_sharded"])
+def test_ple_sharding_from_server_args(tmp_path, layout):
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        text_config=_tiny_ple_config(ple_offload_embedding=False).to_dict(),
+    ).save_pretrained(tmp_path)
+    argv = [
+        "--model",
+        str(tmp_path),
+        "--world-size",
+        "8",
+        "--attn-tp-size",
+        "2",
+        "--data-parallel-size",
+        "4",
+    ]
+    if layout:
+        argv.extend(["--ple-table-layout", layout])
+    args = prepare_server_args(argv)
+    args.mapping.rank = 5
+    model = ModelConfig(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_override_args="{}",
+        server_args=args,
+        dtype="float32",
+    )
+    assert model.hf_text_config.ple_table_layout == (layout or "global_sharded")
+
+    def build():
+        return Qwen4ExpNGramEmbedding(
+            model.hf_text_config, args.mapping, 64, 0, None, "ple_embedding"
+        ).lookup
+
+    if layout in ("shared", "peer_sharded"):
+        with pytest.raises(ValueError, match="requires host offloading"):
+            build()
+    else:
+        assert build().table_group == (
+            (4, 5) if layout == "attn_tp_sharded" else tuple(range(8))
+        )
 
 
 def test_ple_table_rejects_unsupported_storage_dtype() -> None:
@@ -3834,6 +3941,7 @@ def test_ple_fp8_checkpoint_table_reads_like_dequantized_table(
             config,
             mapping,
             [scale, shard] if scale_first else [shard, scale],
+            quant_config=None,
             include_visual=False,
         )
 
@@ -3875,6 +3983,7 @@ def test_ple_unsplit_checkpoint_key_maps_to_lookup():
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         [("ple.ngram_embedding.weight", source)],
+        quant_config=None,
         include_visual=False,
     )
     assert loaded == {"ple.lookup.ngram_embedding.weight"}
@@ -3908,6 +4017,7 @@ def test_ple_ngram_reciprocals_are_derived_buffer() -> None:
         SimpleNamespace(num_experts=None, split_ngram_parts=1),
         SimpleNamespace(),
         [("ngram_heads_vocab_sizes", sizes)],
+        quant_config=None,
         include_visual=False,
     )
     expected = prepare_ngram_reciprocals(sizes.cpu().tolist(), device=sizes.device)
@@ -4018,7 +4128,7 @@ def test_ple_host_gather_shard_mask(store_fp8, scale_mode) -> None:
         else None
     )
     scalar = 0.5 if scale_mode == "scalar" else None
-    ple_host_gather(table, ids, out, 10, 14, scalar, scales)
+    ple_host_gather(table, ids, out, 10, 14, scalar, scales, table_shards=4)
     expected = torch.zeros_like(out)
     for output_row, local_row in [(1, 0), (2, 3)]:
         scale = (
@@ -4118,6 +4228,7 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_d
         rms_norm_eps=1e-6,
         num_hidden_layers=1,
         tie_word_embeddings=False,
+        draft_moe_quantization="none",
     )
     mapping = Mapping(
         rank=0,

@@ -136,6 +136,12 @@ class Qwen4ExpBackend(AttentionBackend):
         )
         return cls(config, attention_backend, ple, indexer)
 
+    def model_binding(self, layer_id, binding_type):
+        return self.attention_backend.model_binding(layer_id, binding_type)
+
+    def prefill_request_layout(self):
+        return self.attention_backend.prefill_request_layout()
+
     def child_backends(self) -> tuple[AttentionBackend, ...]:
         return (self.attention_backend,) + tuple(
             backend
@@ -236,6 +242,11 @@ class Qwen4ExpBackend(AttentionBackend):
     # Prefill graphs capture the attention child's GDN layers inline. PLE and
     # the QSA indexer keep their breaks over their own live metadata, and the
     # full-attention layers keep theirs (HybridLinearAttnBackend.forward).
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether the attention backend permits zero-token prefill slots."""
+        return self.attention_backend.prefill_graph_allows_empty_slots
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:

@@ -515,17 +515,11 @@ def poll(scratch, offsets, tag, plan: gl.constexpr):
 
 
 @gluon.jit
-def poll_waves(scratch, offsets, tag, spin, plan: gl.constexpr):
-    """:func:`poll` by the waves whose ``spin`` (one value per thread, in
-    :func:`lane_layout`) is non-zero. The other waves skip the loop, and
-    their payloads are undefined."""
-    return _payload(_poll_n(scratch, (offsets,), tag, spin, "agent", None, plan)[0])
-
-
-@gluon.jit
 def poll_many_waves(scratch, offsets, tag, spin, plan: gl.constexpr):
-    """:func:`poll_waves` of a tuple of at most four index tensors (any
-    layouts) in one round trip. Returns the tuple of their payloads."""
+    """:func:`poll` of a tuple of at most four index tensors (any layouts) in
+    one round trip, by the waves whose ``spin`` (one value per thread, in
+    :func:`lane_layout`) is non-zero. The other waves skip the loop, and
+    their payloads are undefined. Returns the tuple of their payloads."""
     return _poll_many_waves(scratch, offsets, tag, spin, "agent", None, plan)
 
 
@@ -539,13 +533,6 @@ def _poll_many_waves(
     for k in gl.static_range(len(offsets)):
         payloads += (_payload(pairs[k]),)
     return payloads
-
-
-@gluon.jit
-def poll_many(scratch, offsets, tag, plan: gl.constexpr):
-    """:func:`poll` of a tuple of index tensors (any layouts), four per round
-    trip. Returns the tuple of their payloads."""
-    return _poll_many(scratch, offsets, tag, "agent", None, plan)
 
 
 @gluon.jit
@@ -838,6 +825,26 @@ class Mailbox:
         )
 
     @gluon.jit
+    def raise_flags(self, region: gl.constexpr, indices, mask):
+        """:meth:`raise_flag` for several flags at once: the pairs
+        ``indices[i]`` (scalars) of ``region`` where ``mask[i]``."""
+        gl.static_assert(
+            not schedule.is_peer(self.plan, region),
+            "raise_flags is local: use raise_flag_peers",
+        )
+        _extern.release_wait_vmem()
+        gl.barrier()
+        lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
+        for i in gl.static_range(len(indices)):
+            _put(
+                self.scratch + self._base(region) + indices[i] + lanes * 0,
+                gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
+                self.tag,
+                (lanes == 0) & mask[i],
+                "gpu",
+            )
+
+    @gluon.jit
     def store_words_peer(self, region: gl.constexpr, peer, index, values, mask=None):
         """:meth:`store_words` into rank ``peer``'s copy of peer region
         ``region`` (``peer`` may be this rank), published with
@@ -878,6 +885,29 @@ class Mailbox:
             gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
             self.tag,
             lanes < W,
+            "sys",
+        )
+
+    @gluon.jit
+    def raise_flag_peer(self, region: gl.constexpr, peer, index):
+        """:meth:`raise_flag_peers` on rank ``peer``'s copy only, for a
+        producer whose :meth:`store_words_peer` went to that rank alone."""
+        gl.static_assert(
+            schedule.is_flag(self.plan, region),
+            "raise_flag_peer needs a peer region declared in Plan.flags",
+        )
+        self._check_world()
+        _extern.release_wait_vmem()
+        gl.barrier()
+        lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
+        ptrs = self.peers.translate(
+            self.scratch + self._base(region) + index + lanes * 0, peer
+        )
+        _put(
+            ptrs,
+            gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
+            self.tag,
+            lanes == 0,
             "sys",
         )
 
@@ -1048,8 +1078,6 @@ __all__ = [
     "lane_layout",
     "launch_tag",
     "poll",
-    "poll_many",
-    "poll_waves",
     "pre_poll",
     "put",
 ]

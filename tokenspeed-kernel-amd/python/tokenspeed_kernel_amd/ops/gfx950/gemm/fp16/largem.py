@@ -66,6 +66,20 @@ _PREFILL_SHAPES = frozenset(
         (7168, 4224),  # dense MLP down
         (3584, 7168),  # latent down
         (7168, 3584),  # latent up
+        # Qwen4-35B-A3B TP1 GDN in_proj and attention q|gate|k|v: 1-11%
+        # faster than hipBLASLt at every token count from 512 to 16384 where
+        # the CU rule below takes this kernel (cold-cache graph replay on
+        # MI350X). Its PLE key/value projection (10240 x 2048) lost 6% at
+        # 3072 tokens and stays off the list.
+        (12352, 2048),
+        (9216, 2048),
+        # Qwen4 attention o_proj (2048 x 4096): rows where the CU rule takes
+        # this kernel, 6145-8192 and 12545-16384 (audit harness: cold weights,
+        # graph replay, two placements, every 256th row): 0.90-0.93x
+        # hipBLASLt at 6145-6656 and 12545-13056, 0.87x at 16384, 1.00-1.01x
+        # at 7424-8192 and 14592-16128, 1.02-1.04x at 6912-7168 and
+        # 13568-14336 (hipBLASLt's pick jumps with M).
+        (2048, 4096),
     }
 )
 # Each workgroup computes one 256x256 output block and occupies a whole CU, so
@@ -607,10 +621,10 @@ def gluon_mm_a16w16_prefill_skip_rows_gfx950(
     )
 
 
-# M and the owners' tile count follow the token count and stay runtime arguments.
+# M and the owners' row count follow the token count and stay runtime arguments.
 @gluon.jit(
     launch_metadata=_dense16_mm_launch_metadata,
-    do_not_specialize=("M", "TILES_PER_OWNER"),
+    do_not_specialize=("M", "LOCAL_ROWS"),
 )
 def gluon_mm_a16w16_prefill_publish_rows_gfx950(
     a_ptr,
@@ -634,7 +648,7 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
     stride_bn,
     stride_cm,
     stride_cn,
-    TILES_PER_OWNER,
+    LOCAL_ROWS,
     RANK: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
@@ -644,12 +658,14 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
 ):
     """``gluon_mm_a16w16_prefill_gfx950`` publishing each row tile to its owner.
 
-    The rows form 8 consecutive owner ranges of ``TILES_PER_OWNER`` row tiles.
-    Workgroups take tile ``c`` of every owner before tile ``c + 1``, a row's
-    column tiles consecutively, so each round finishes whole row tiles. After
-    its write-through stores complete, a workgroup adds 1 to ``counters[c]`` on
-    the owner's symmetric heap (``heap_base_q``; ``counters`` is this rank's
-    copy). Every tile does the full GEMM's work for it, so the bits match.
+    The rows form 8 consecutive owner ranges of ``LOCAL_ROWS`` rows, each cut
+    into row tiles from its first row, so only an owner's last tile can be
+    partial. Workgroups take tile ``c`` of every owner before tile ``c + 1``, a
+    row's column tiles consecutively, so each round finishes whole row tiles.
+    After its write-through stores complete, a workgroup adds 1 to
+    ``counters[c]`` on the owner's symmetric heap (``heap_base_q``;
+    ``counters`` is this rank's copy). A row's output does not depend on the
+    tile holding it, so the bits match the full GEMM's.
     """
     pid = gl.program_id(0)
     num_pid_n = gl.cdiv(N, BLOCK_N)
@@ -657,15 +673,16 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
     pid_n = pid % num_pid_n
     owner = order_m % 8
     owner_tile = order_m // 8
-    pid_m = owner * TILES_PER_OWNER + owner_tile
-    row_base = pid_m * BLOCK_M
+    row_base = owner * LOCAL_ROWS + owner_tile * BLOCK_M
+    # A partial tile stops at its owner's last row, not the next owner's.
+    row_end = gl.minimum(row_base + BLOCK_M, (owner + 1) * LOCAL_ROWS)
     col_base = pid_n * BLOCK_N
     acc_tl, acc_bl, acc_tr, acc_br = largem_mfma_lds_tile(
         a_ptr,
         b_ptr,
         row_base,
         col_base,
-        M - 1 - row_base,
+        row_end - 1 - row_base,
         N - 1 - col_base,
         BLOCK_N // 2,
         stride_am,
@@ -687,7 +704,7 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
         acc_br,
         row_base,
         col_base,
-        M,
+        row_end,
         N,
         stride_cm,
         stride_cn,
@@ -935,10 +952,11 @@ def launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
 ) -> torch.Tensor | None:
     """Compute ``out = A @ B.T`` with the large-M GEMM's bits, publishing row tiles.
 
-    Rows split into 8 owner ranges of whole ``LARGEM_BLOCK_M`` tiles; owner
-    ``q``'s tile ``c`` adds one per column tile to ``counters[c]`` on heap
-    ``heap_bases[q]``, where ``counters`` is this rank's symmetric int32 copy.
-    Returns None (launching nothing) for unsupported operands.
+    Rows split into 8 equal owner ranges, each tiled by ``LARGEM_BLOCK_M`` rows
+    from its start; owner ``q``'s tile ``c`` adds one per column tile to
+    ``counters[c]`` on heap ``heap_bases[q]``, where ``counters`` is this rank's
+    symmetric int32 copy. Returns None (launching nothing) for unsupported
+    operands.
     """
     if (
         A.ndim != 2
@@ -955,16 +973,17 @@ def launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
         return None
     M, K = A.shape
     N, K_b = B.shape
-    tiles_per_owner = M // (8 * LARGEM_BLOCK_M)
+    local_rows = M // 8
+    tiles_per_owner = triton.cdiv(local_rows, LARGEM_BLOCK_M)
     if (
         K_b != K
         or not _supports_largem_shape(M, N, K)
-        or M % (8 * LARGEM_BLOCK_M)
+        or M % 8
         or counters.numel() < tiles_per_owner
     ):
         return None
     C = _resolve_largem_output(A, M, N, A.dtype, out)
-    grid_mn = triton.cdiv(M, LARGEM_BLOCK_M) * triton.cdiv(N, LARGEM_BLOCK_N)
+    grid_mn = 8 * tiles_per_owner * triton.cdiv(N, LARGEM_BLOCK_N)
     gluon_mm_a16w16_prefill_publish_rows_gfx950[(grid_mn,)](
         A,
         B,
@@ -980,7 +999,7 @@ def launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
         B.stride(0),
         C.stride(0),
         C.stride(1),
-        tiles_per_owner,
+        local_rows,
         RANK=rank,
         BLOCK_M=LARGEM_BLOCK_M,
         BLOCK_N=LARGEM_BLOCK_N,

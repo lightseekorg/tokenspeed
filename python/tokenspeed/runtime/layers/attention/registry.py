@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -86,6 +87,12 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.visualization import (
     format_cache_layout,
 )
+from tokenspeed.runtime.layers.attention.registration import (
+    _BACKEND_REGISTRY,
+    _LINEAR_ATTN_BACKENDS,
+    HYBRID_LINEAR_ATTN_BACKEND,
+    validate_attention_backend_name,
+)
 from tokenspeed.runtime.layers.attention.utils import (
     check_probe_cache_fits,
     profile_available_cache_memory_bytes,
@@ -97,6 +104,8 @@ logger = logging.getLogger(__name__)
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -133,6 +142,7 @@ class AttentionBuild:
     cache_fields_by_stage: tuple[tuple[str, ...], ...]
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
+    peer_state_abi: dict | None = None
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -263,36 +273,25 @@ def _cache_storage_report(
 
 # ---------- backend registry ----------
 
-# Maps backend_name -> (supported archs, backend class)
-_BACKEND_REGISTRY: dict[str, tuple[set[AttentionArch], type[AttentionBackend]]] = {}
-
 
 def register_backend(
-    name: str,
-    archs: set[AttentionArch],
-    cls: type[AttentionBackend],
+    name: str, archs: set[AttentionArch], cls: type[AttentionBackend]
 ) -> None:
-    _BACKEND_REGISTRY[name] = (archs, cls)
+    """Register an execution backend; plugins use the transactional public API."""
+    _BACKEND_REGISTRY[name] = (set(archs), cls)
 
 
-# The composite name the hybrid linear-attention wrapper runs under; it
-# selects the wrapper, never a registered leaf.
-HYBRID_LINEAR_ATTN_BACKEND = "hybrid_linear_attn"
-
-
-def validate_attention_backend_name(name: str | None, *, flag: str) -> None:
-    """Reject a launch backend name no in-tree or plugin backend registered.
-
-    Runs after plugin discovery, so plugin backends are accepted exactly like
-    in-tree ones.
-    """
-    if name is None or name == HYBRID_LINEAR_ATTN_BACKEND:
-        return
-    if name not in _BACKEND_REGISTRY:
-        raise ValueError(
-            f"Unknown {flag} {name!r}; available: "
-            f"{sorted([*_BACKEND_REGISTRY, HYBRID_LINEAR_ATTN_BACKEND])}"
-        )
+def _resolve_backend(name: str):
+    entry = _BACKEND_REGISTRY.get(name)
+    if entry is not None and isinstance(entry[1], ImportRef):
+        archs, reference = entry
+        cls = reference.resolve()
+        if not isinstance(cls, type):
+            raise TypeError(
+                f"Attention backend {name!r} implementation {reference} is not a class"
+            )
+        entry = _BACKEND_REGISTRY[name] = (archs, cls)
+    return entry
 
 
 _HYBRID_GDN_ARCHITECTURES = {
@@ -302,9 +301,7 @@ _HYBRID_GDN_ARCHITECTURES = {
     "Qwen3_5ForConditionalGenerationNextN",
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForCausalLMNextN",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForCausalLMNextN",
+    *QWEN4_ARCHITECTURES,
 }
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
@@ -339,6 +336,7 @@ _INKLING_ARCHITECTURES = {
     "InklingForConditionalGeneration",
     "InklingForConditionalGenerationNextN",
     "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
 }
 
 _DSPARK_DRAFT_ARCHITECTURES = frozenset({"DeepseekV41ForCausalLMDSpark"})
@@ -411,7 +409,7 @@ def _resolve_attn_side(
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
-            is_dspark=False,
+            is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -437,6 +435,11 @@ def _resolve_attn_side(
         is_dspark=is_dspark,
         model_profile=None,
     )
+
+
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
 
 
 def _check_pd_support(
@@ -611,13 +614,13 @@ def _get_backend_cls(
         if spec.paged_backend_cls is not None:
             return spec.paged_backend_cls
     if name is None:
-        entry = _BACKEND_REGISTRY.get(_get_default_backend_name(arch))
+        entry = _resolve_backend(_get_default_backend_name(arch))
         if entry is not None and arch in entry[0]:
             return entry[1]
         raise ValueError(
             f"No backend supports arch {arch}. Available: {list(_BACKEND_REGISTRY)}"
         )
-    entry = _BACKEND_REGISTRY.get(name)
+    entry = _resolve_backend(name)
     if entry is None:
         raise ValueError(
             f"Unknown attention backend: {name!r}. Available: {list(_BACKEND_REGISTRY)}"
@@ -912,6 +915,7 @@ def _kda_linear_attn_backend(
         config.component(SoftmaxAttnConfig),
         enable_prefill_graph=not server_args.disable_kda_prefill_graph,
         kda_backend=resolve_kda_backend(server_args.kda_backend.strip().lower()),
+        writes_state_checkpoints_in_forward=server_args.writes_state_checkpoints_in_forward,
     )
 
 
@@ -927,6 +931,11 @@ def _gdn_linear_attn_backend(
         config.component(SoftmaxAttnConfig),
         writes_state_checkpoints_in_forward=(
             server_args.writes_state_checkpoints_in_forward
+        ),
+        defer_recurrent_state=(
+            server_args.enable_deferred_gdn_state
+            and not server_args.decode_monokernel
+            and server_args.pipeline_parallel_size == 1
         ),
     )
 
@@ -945,13 +954,6 @@ def _mamba2_linear_attn_backend(
 # Linear-attention backends by name: ``factory(server_args, config)`` builds
 # the backend a hybrid model's linear layers run on. Plugins add entries via
 # ``tokenspeed.runtime.plugins.registry.register_linear_attention_backend``.
-_LINEAR_ATTN_BACKENDS: dict[
-    str, Callable[[ServerArgs, AttnConfig], AttentionBackend]
-] = {
-    "kda": _kda_linear_attn_backend,
-    "gdn": _gdn_linear_attn_backend,
-    "mamba2": _mamba2_linear_attn_backend,
-}
 
 
 def _create_hybrid_linear_attn_backend(
@@ -1097,7 +1099,7 @@ def _create_target_components(
             backend,
             text_config,
             config,
-            num_layers=text_config.num_hidden_layers,
+            num_layers=text_config.num_conv_layers,
             is_draft=False,
             enable_layerwise_cache_ready=(
                 server_args.disaggregation_mode == "prefill"
@@ -1263,7 +1265,10 @@ def _prepare_fixed_workspaces(
 
 # ---------- public API ----------
 def _narrow_spec_for_pp(
-    spec: CachePoolSpec, ownership: CacheLayerOwnership
+    spec: CachePoolSpec,
+    ownership: CacheLayerOwnership,
+    *,
+    device: torch.device | str | None = None,
 ) -> CachePoolSpec:
     """Chunk-pipeline stage: physically allocate only this stage's layers'
     planes. The logical geometry (parents, packing, page math) stays the
@@ -1281,7 +1286,7 @@ def _narrow_spec_for_pp(
         spec,
         memory_plan=memory_plan,
         storage_plan=plan_cache_storage(
-            memory_plan, spec.cache_group_specs, offload=offload
+            memory_plan, spec.cache_group_specs, offload=offload, device=device
         ),
     )
 
@@ -1344,8 +1349,9 @@ def _validate_unsharded_draft_storage(
 ) -> None:
     """A draft configured without KVP must not land in a page-sharded group.
 
-    Its K/V head rows cannot be transferred out of one by PD (ts-pd
-    layout/route.rs), and its attention reads every page as local.
+    Its attention reads every page as local. PD cannot transfer a GQA draft's
+    K/V head rows out of one (ts-pd layout/route.rs), and MLA DCP decode reads
+    no sliding window.
     """
     shard_counts = {
         group.group_id: group.shard_count for group in spec.cache_group_specs
@@ -1356,11 +1362,11 @@ def _validate_unsharded_draft_storage(
         if shard_counts[field.group_id] > 1:
             raise ValueError(
                 "--kv-parallel-size > 1 page-shards cache group "
-                f"{field.group_id!r}, which holds this draft's K/V head rows; "
-                "PD cannot transfer those from a page-sharded group. Launch "
-                "with --kv-parallel-size 1, or use a draft its recipe hosts "
-                "in an unsharded group (Kimi-K3: a GQA block draft whose every "
-                "layer slides)"
+                f"{field.group_id!r}, which holds the cache of a draft "
+                "configured without KVP (K/V head rows, or a sliding-window "
+                "MLA latent). Launch with --kv-parallel-size 1, or use a draft "
+                "its recipe hosts in an unsharded group (Kimi-K3: a block "
+                "draft whose every layer slides)"
             )
 
 
@@ -1607,7 +1613,7 @@ def create_attn_components(
     logical_plan = None
     if server_args.mapping.has_pp:
         logical_plan = spec.memory_plan
-        spec = _narrow_spec_for_pp(spec, layer_ownership)
+        spec = _narrow_spec_for_pp(spec, layer_ownership, device=config.device)
         target_spec = dataclasses.replace(target_spec, memory_plan=spec.memory_plan)
         if draft_view_spec is not None:
             draft_view_spec = dataclasses.replace(
@@ -1638,6 +1644,7 @@ def create_attn_components(
         spec,
         device=config.device,
         enable_memory_saver=enable_memory_saver,
+        backup_device_kv=server_args.backup_device_kv,
     )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,
@@ -1726,4 +1733,7 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        peer_state_abi=(
+            recipe.peer_state_abi if server_args.peer_prefix_port else None
+        ),
     )

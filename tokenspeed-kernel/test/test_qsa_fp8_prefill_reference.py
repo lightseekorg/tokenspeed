@@ -21,7 +21,7 @@
 """CPU regression for numerical-reference isolation."""
 
 import torch
-from qsa_fp8_prefill_reference import reference
+from tokenspeed_kernel.numerics.torch.attention.qsa import qsa_fp8_prefill_attention
 
 
 def test_fp8_reference_preserves_matmul_precision():
@@ -34,7 +34,7 @@ def test_fp8_reference_preserves_matmul_precision():
         v = torch.ones_like(k)
         slots = torch.full((1, 2051), -1, dtype=torch.int32)
         slots[0, 2048] = 1
-        reference(
+        qsa_fp8_prefill_attention(
             q,
             k,
             v,

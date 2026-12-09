@@ -20,7 +20,7 @@
 
 """A block drafter's prefill-round graphs.
 
-A DFlash drafter over an MLA draft records its prefill round's block draft per
+A DFlash drafter over an MLA or MHA draft records its prefill round's block draft per
 request count up to 16. These tests pin the plan the CUDA-graph memory
 projection prices, the capture order the probe pairs its readings with, which
 rounds replay, and that a replay drafts from the round's staged inputs. The
@@ -37,6 +37,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -89,6 +91,8 @@ def _drafter(
 ) -> DSpark:
     """A DSpark carrying only the state the block graphs read."""
     drafter = object.__new__(DSpark)
+    drafter._shares_dp_head = False
+    drafter._head_max_bs = max_bs
     drafter.draft_sampler = None
     drafter.attention_kind = attention_kind
     drafter.draft_model_runner = SimpleNamespace(
@@ -129,6 +133,7 @@ def _capture(drafter, plan, *, entries, num_warmup=1, stream=None, prepare=None)
             series: ladder_from_plan(graphs, entries) for series, graphs in plan.items()
         },
         stream=stream,
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
         num_warmup=num_warmup,
         target_hidden_width=0,
         target_hidden_dtype=torch.bfloat16,
@@ -141,18 +146,19 @@ def _capture(drafter, plan, *, entries, num_warmup=1, stream=None, prepare=None)
 # ----------------------------------------------------------------------
 
 
-def test_the_plan_takes_the_block_draft_at_every_request_count() -> None:
-    assert _drafter(max_bs=4).extend_graph_plan([16, 32]) == {
+@pytest.mark.parametrize("attention_kind", ["kimi_mla", "qwen_mha"])
+def test_the_plan_takes_the_block_draft_at_every_request_count(attention_kind) -> None:
+    drafter = _drafter(max_bs=4, attention_kind=attention_kind)
+    assert drafter.extend_graph_plan([16, 32]) == {
         EXTEND_DECODE_SERIES: [(4, 4), (3, 3), (2, 2), (1, 1)]
     }
-    plan = _drafter(max_bs=40).extend_graph_plan([16])
+    plan = _drafter(max_bs=40, attention_kind=attention_kind).extend_graph_plan([16])
     assert plan[EXTEND_DECODE_SERIES] == [(bs, bs) for bs in range(16, 0, -1)]
 
 
 @pytest.mark.parametrize(
     "setup",
     [
-        dict(attention_kind="qwen_mha"),
         dict(dp_size=2),
         dict(pp_size=2),
     ],
@@ -263,7 +269,9 @@ def test_a_replayed_round_stages_its_block_then_replays(
         DSpark, "_stage_block", lambda self, bs: events.append(("stage", bs))
     )
     monkeypatch.setattr(
-        DSpark, "draft", lambda self, current: events.append(("eager", current))
+        DSpark,
+        "draft",
+        lambda self, current, *, base_ctx: events.append(("eager", current)),
     )
     output_tokens = torch.tensor([11, 12, 13, 14, 15, 16], dtype=torch.int32)
 
@@ -302,8 +310,13 @@ def _toy_draft(self, current_tokens, prepared=False):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
-def test_a_replay_drafts_from_the_rounds_staged_inputs(monkeypatch) -> None:
-    drafter = _drafter(max_bs=2, device="cuda")
+@pytest.mark.parametrize(
+    "attention_kind, num_extends", [("kimi_mla", 0), ("qwen_mha", 2)]
+)
+def test_a_replay_drafts_from_the_rounds_staged_inputs(
+    monkeypatch, attention_kind, num_extends
+) -> None:
+    drafter = _drafter(max_bs=2, device="cuda", attention_kind=attention_kind)
     monkeypatch.setattr(DSpark, "_draft_native", _toy_draft)
 
     def prepare(tokens, bs):
@@ -333,8 +346,10 @@ def test_a_replay_drafts_from_the_rounds_staged_inputs(monkeypatch) -> None:
     assert torch.equal(drafter.next_tokens_buf, expected)
     (refresh,) = drafter.attn_backend.refreshes
     assert torch.equal(refresh["seq_lens"], lens + WIDTH)
-    assert refresh["num_extends"] == 0 and refresh["for_graph_replay"]
+    assert refresh["num_extends"] == num_extends and refresh["for_graph_replay"]
     assert refresh["forward_mode"] == ForwardMode.DECODE
+    # The breaks read the context the eager block draft builds.
+    assert graph.ctx.num_extends == num_extends
 
 
 if __name__ == "__main__":

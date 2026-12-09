@@ -23,10 +23,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
@@ -34,6 +36,9 @@ from tokenspeed_kernel.signature import (
     format_signature,
     tensor_format,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
@@ -120,6 +125,27 @@ class GdnChunkPrefillResult:
 
 
 @dataclass(frozen=True)
+class GdnPrefillStatePages:
+    """Recurrent-state pages read and written by a GDN prefill scan.
+
+    The index tensors are contiguous int32 or int64 vectors on the pool
+    device with one entry per sequence.
+    Repeated adjacent offsets denote an empty slot. With read and write
+    indices of ``-1``, the slot has no scan work and touches no state.
+
+    Args:
+        pool: K-last state pool ``[num_pages, num_v_heads, head_v_dim, head_dim]``.
+        read_indices: Device block ids in sequence order. ``-1`` starts from zero.
+        write_indices: Device block ids in sequence order. ``-1`` skips the write.
+            A page written by one sequence must not be read or written by another.
+    """
+
+    pool: torch.Tensor
+    read_indices: torch.Tensor
+    write_indices: torch.Tensor
+
+
+@dataclass(frozen=True)
 class GdnStateCheckpoints:
     """Recurrent states a chunk prefill stores from inside its scan.
 
@@ -132,9 +158,9 @@ class GdnStateCheckpoints:
     Args:
         every_n_tokens: Interval in tokens; a positive multiple of
             ``GDN_STATE_CHECKPOINT_GRANULARITY``, the scan's chunk size.
-        states: Caller-allocated K-last float32 buffer ``[total, num_v_heads,
-            head_v_dim, head_dim]`` with ``total = sum(len_i //
-            every_n_tokens)``; the kernel overwrites it.
+        states: Caller-allocated K-last buffer ``[total, num_v_heads,
+            head_v_dim, head_dim]`` with ``total = sum(len_i // every_n_tokens)``.
+            Uses float32 for dense state and the pool dtype for indexed state.
         cu_starts: ``[num_seqs + 1]`` int32 cumulative per-sequence counts on
             the device of ``states``.
     """
@@ -280,6 +306,59 @@ def gdn_chunk_prefill_stores_state_checkpoints(
     return True
 
 
+def gdn_chunk_prefill_supports_state_pages(
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    head_dim: int,
+    value_head_dim: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    qk_l2norm: bool,
+    state_checkpoints: bool,
+) -> bool:
+    """Check whether the selected scan can read and write the state pool.
+
+    Args:
+        dtype: Q/K/V dtype.
+        state_dtype: Recurrent-state pool dtype.
+        head_dim: Query and key head dimension.
+        value_head_dim: Value head dimension.
+        num_q_heads: Query and key head count.
+        num_v_heads: Value head count.
+        qk_l2norm: Whether to L2-normalize Q/K in the scan.
+        state_checkpoints: Whether the scan stores in-forward checkpoints.
+
+    Returns:
+        True when indexing the state pool preserves kernel selection.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    traits = _chunk_prefill_traits(
+        head_dim,
+        value_head_dim,
+        num_q_heads,
+        num_v_heads,
+        False,
+        qk_l2norm,
+        state_checkpoints,
+    )
+    try:
+        dense = select_kernel(
+            "attention", "gdn_chunk_prefill", signature, traits=traits
+        )
+        indexed = select_kernel(
+            "attention",
+            "gdn_chunk_prefill",
+            signature,
+            features=frozenset({"state_pages"}),
+            traits={**traits, "state_dtype": state_dtype},
+        )
+    except NoKernelFoundError:
+        return False
+    return dense.name == indexed.name
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -288,7 +367,7 @@ def gdn_chunk_prefill(
     beta: torch.Tensor,
     *,
     scale: float | None,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor | GdnPrefillStatePages,
     cu_seqlens: torch.Tensor,
     qk_l2norm: bool = False,
     output_final_state: bool = True,
@@ -306,10 +385,9 @@ def gdn_chunk_prefill(
         g: Log-space forget gate shaped ``[1, total_tokens, num_v_heads]``.
         beta: Beta gate shaped ``[1, total_tokens, num_v_heads]``.
         scale: Attention scale. ``None`` lets the implementation use its default.
-        initial_state: Recurrent state, K-last: ``[batch, num_v_heads,
-            head_v_dim, head_dim]``. This matches flashinfer's native GDN
-            decode/MTP layout (and the runtime's SSM state pool); backends
-            whose own math is FLA-native (e.g. Triton) transpose internally.
+        initial_state: Dense recurrent state, K-last ``[batch, num_v_heads,
+            head_v_dim, head_dim]``, or a pool and its per-sequence read and
+            write indices. Indexed state requires ``output_final_state=True``.
         cu_seqlens: Cumulative sequence lengths for variable-length prefill.
         qk_l2norm: Whether the selected kernel should L2-normalize Q/K.
         output_final_state: Whether to return the final recurrent state.
@@ -322,9 +400,8 @@ def gdn_chunk_prefill(
         solution: Optional kernel solution to force through normal selection.
 
     Returns:
-        ``GdnChunkPrefillResult`` with output, final state (K-last, same
-        layout as ``initial_state``), and optional backend-native recurrent
-        checkpoints (also K-last).
+        ``GdnChunkPrefillResult`` with output, final state (the updated pool
+        for indexed state), and optional backend-native recurrent checkpoints.
     """
     head_dim = q.shape[-1]
     value_head_dim = v.shape[-1]
@@ -343,11 +420,20 @@ def gdn_chunk_prefill(
         qk_l2norm,
         state_checkpoints is not None,
     )
+    features = None
+    if isinstance(initial_state, GdnPrefillStatePages):
+        if not output_final_state or output_h:
+            raise ValueError(
+                "indexed GDN prefill requires final state and does not return h"
+            )
+        features = frozenset({"state_pages"})
+        traits = {**traits, "state_dtype": initial_state.pool.dtype}
     signature = _attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "gdn_chunk_prefill",
         signature,
+        features=features,
         traits=traits,
         solution=solution,
         override=override,
@@ -610,6 +696,226 @@ def _chain_rows_dense(*tensors: torch.Tensor) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class GdnPendingReplay:
+    """Previous accepted prefixes consumed by the next layer's WY verify.
+
+    ``payload`` holds two contiguous batch banks, ``[2,L,B*T,width]``.
+    ``layer`` selects this layer; ``rows`` maps current requests to flattened
+    bank/row ids (-1 for committed state). ``steps`` and ``pages`` retain the
+    accepted lengths and live pages of those rows, independently of refresh.
+    A snapshot can supply ``steps`` as a contiguous ``[1,B]`` view of the
+    current batch's accepted lengths. Its ``rows`` already match the live pages
+    across all layers. Unmatched requests carry a negative row and zero length.
+    ``write_bank`` is a device scalar selecting the current payload destination.
+    Only BF16, K=V=128, four-token chains with in-place state are supported.
+    """
+
+    payload: torch.Tensor
+    layer: int
+    rows: torch.Tensor
+    steps: torch.Tensor
+    pages: torch.Tensor
+    write_bank: torch.Tensor
+
+
+@dataclass(frozen=True)
+class GdnConvolutionPendingReplay(GdnPendingReplay):
+    """Pending replay whose current Q/K/V come from banked convolution.
+
+    The checkpoint, accepted payload and snapshot metadata are readable
+    before convolution. WY waits for convolution to complete before reading
+    current Q/K/V.
+    """
+
+
+@dataclass(frozen=True)
+class GdnRetainedReplay:
+    """One layer's bounded accepted history and candidate record destination.
+
+    Records are FP32 ``[slots, capacity, H*K + HV*(V+1)]``, packed as
+    normalized keys, corrections, then log decays. Slots map this batch's
+    rows to the record arena. Previous rows index flattened metadata banks
+    in previous_lengths, or are -1 when verify starts from the dense page.
+    The caller makes room for the entire candidate window before verify.
+    """
+
+    records: torch.Tensor
+    slots: torch.Tensor
+    previous_rows: torch.Tensor
+    previous_lengths: torch.Tensor
+
+
+def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
+    batch, tokens, heads, key_dim = q.shape
+    value_heads, value_dim = v.shape[2:]
+    if (
+        not heads
+        or not value_heads
+        or value_heads % heads
+        or k.shape != q.shape
+        or v.shape[:2] != (batch, tokens)
+        or a.shape != (batch, tokens, value_heads)
+        or b.shape != a.shape
+        or state.shape[1:] != (value_heads, value_dim, key_dim)
+        or state.stride()[1:] != (value_dim * key_dim, key_dim, 1)
+        or indices.shape != (batch,)
+        or replay.records.ndim != 3
+        or replay.records.shape[1] < tokens
+        or replay.records.shape[2] != heads * key_dim + value_heads * (value_dim + 1)
+        or replay.slots.shape != (batch,)
+        or replay.previous_rows.shape != (batch,)
+        or replay.previous_lengths.ndim != 2
+        or replay.previous_lengths.shape[0] != 2
+        or replay.previous_lengths.shape[1] < batch
+    ):
+        raise ValueError(
+            "retained GDN verify requires compatible state and record geometry"
+        )
+    for tensor, dtype in (
+        (replay.records, torch.float32),
+        (replay.slots, torch.int64),
+        (replay.previous_rows, torch.int32),
+        (replay.previous_lengths, torch.int32),
+    ):
+        if (
+            tensor.dtype != dtype
+            or tensor.device != q.device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                "retained GDN records and metadata must be contiguous on the query device"
+            )
+
+
+def gdn_retained_replay_supported(
+    dtype: torch.dtype, *, state_dtype: torch.dtype, verify_width: int
+) -> bool:
+    """Check retained-replay kernel support for a chain verify window.
+
+    Args:
+        dtype: Data type of the query, key, and value tensors.
+        state_dtype: Data type of the recurrent state pool.
+        verify_width: Number of tokens per chain verify window.
+
+    Returns:
+        True if a registered retained-replay verify kernel matches.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        select_kernel(
+            "attention",
+            "gdn_decode_mtp_retained",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            traits={"state_dtype": state_dtype, "verify_tokens": verify_width},
+        )
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
+    batch, tokens, heads, dim = q.shape
+    vheads = v.shape[2]
+    width = heads * dim + vheads * v.shape[-1] + 2 * vheads
+    payload = pending.payload
+    if payload.ndim != 4 or pending.steps.ndim != 2:
+        raise ValueError(
+            "pending replay needs banked payloads and accepted-length rows"
+        )
+    capacity = payload.shape[2] // 4
+    layers = payload.shape[1]
+    if (
+        tokens != 4
+        or dim != 128
+        or v.shape[-1] != 128
+        or heads < 1
+        or vheads < heads
+        or vheads % heads
+        or batch > capacity
+        or not 0 <= pending.layer < layers
+        or payload.shape != (2, layers, capacity * 4, width)
+        or pending.steps.shape not in ((2, capacity), (1, batch))
+        or pending.pages.shape != (2, layers, capacity)
+        or pending.rows.shape != (batch,)
+        or pending.write_bank.shape != (1,)
+        or k.shape != q.shape
+        or v.shape[:2] != q.shape[:2]
+        or a.shape != (batch, 4, vheads)
+        or b.shape != a.shape
+        or state.ndim != 4
+        or state.shape[1:] != (vheads, 128, 128)
+        or indices.shape != (batch,)
+    ):
+        raise ValueError(
+            "pending replay requires matching batch banks and BF16 H/HV K128/V128 T4 geometry"
+        )
+    for tensor in (payload, q, k, v, state):
+        if tensor.dtype != torch.bfloat16 or tensor.device != q.device:
+            raise ValueError(
+                "pending replay activations, payload and state must be BF16 on one device"
+            )
+    for tensor in (pending.steps, pending.pages, pending.rows, pending.write_bank):
+        if (
+            tensor.dtype != torch.int32
+            or tensor.device != q.device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError("pending replay metadata must be contiguous device int32")
+    if not payload.is_contiguous():
+        raise ValueError("pending replay payload banks must be contiguous")
+    if any(t.device != q.device for t in (a, b, indices)):
+        raise ValueError(
+            "pending replay gates and state indices must share the query device"
+        )
+
+
+def gdn_pending_replay_supported(
+    dtype: torch.dtype, *, geometry: tuple[int, int, int, int], state_dtype: torch.dtype
+) -> bool:
+    """Return registry support for activation/state dtypes and (H, HV, K, V).
+
+    The contract is output-only four-token chain verify with in-place BF16
+    state. No payloads are allocated or device data read by this query.
+    """
+    heads, vheads, _, _ = geometry
+    if (
+        dtype != torch.bfloat16
+        or state_dtype != torch.bfloat16
+        or geometry[2:] != (128, 128)
+        or heads < 1
+        or vheads < heads
+        or vheads % heads
+        or vheads % 4
+    ):
+        return False
+    signature = _attention_format_signature(
+        q=torch.empty((), dtype=dtype),
+        k=torch.empty((), dtype=dtype),
+        v=torch.empty((), dtype=dtype),
+    )
+    try:
+        kernel = select_kernel(
+            "attention",
+            "gdn_decode_mtp",
+            signature,
+            traits={
+                "head_dim": 128,
+                "value_head_dim": 128,
+                "verify_tokens": 4,
+                "output_only": True,
+                "tree": False,
+                "varlen": False,
+                "pending_replay": True,
+            },
+        )
+    except NoKernelFoundError:
+        return False
+    return True in KernelRegistry.get().get_by_name(kernel.name).traits.get(
+        "pending_replay", ()
+    )
+
+
 def gdn_decode_mtp(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -628,7 +934,9 @@ def gdn_decode_mtp(
     output_state_indices: torch.Tensor | None = None,
     output_state: torch.Tensor | None = None,
     tree_ancestors: torch.Tensor | None,
+    pending_replay: GdnPendingReplay | GdnRetainedReplay | None,
     replay_payload: torch.Tensor | None = None,
+    output_norm: KdaOutputNorm | None = None,
     override: str | None = None,
     solution: str | None = None,
 ) -> torch.Tensor:
@@ -640,7 +948,9 @@ def gdn_decode_mtp(
         v: Value tensor shaped ``[B, T, num_v_heads, head_v_dim]``.
         A_log: Floating-point log decay parameter shaped ``[num_v_heads]``.
             Backends that require FP32 normalize it internally.
-        a: Input-dependent decay shaped ``[B, T, num_v_heads]``.
+        a: Input-dependent decay shaped ``[B, T, num_v_heads]``. Its rows may
+            be spaced wider (views into a projection row); every solution reads
+            a and b by stride.
         dt_bias: Floating-point decay bias shaped ``[num_v_heads]``. Backends
             that require FP32 normalize it internally.
         b: Update-gate (beta) input shaped ``[B, T, num_v_heads]``.
@@ -689,18 +999,29 @@ def gdn_decode_mtp(
             needs ``disable_state_update``, and an ``intermediate_states_buffer``
             is given exactly when ``gdn_tree_verify_needs_node_states(T)``.
             Kernel selection requires tree support; ``None`` is a chain.
+        pending_replay: Pass None for committed-state verify. Both replay descriptors
+            require an output-only chain verify with ``replay_payload=None``.
+            ``GdnPendingReplay`` replays accepted prefixes from payload banks.
+            ``GdnRetainedReplay`` reads accepted FP32 history records and writes
+            candidate records into the same arena. It requires ``output_norm=None``.
         replay_payload: Optional contiguous ``[B * T, num_q_heads * head_dim +
             num_v_heads * head_v_dim + 2 * num_v_heads]`` ReplaySSM payload, in
             the inputs' dtype, that a chunked ReplaySSM tree verify fills with
             each token's ``[k | v | a | b]`` as read. The CuTe DSL solution
             also fills this payload for a chain.
+        output_norm: The layer's gated output RMSNorm (``rmsnorm(o) * weight *
+            sigmoid(gate)`` per head over ``head_v_dim``, gate rows ``[B * T,
+            num_v_heads * head_v_dim]``) for the kernel to apply, or None for
+            the raw output. Only kernels declaring the ``output_norm`` trait
+            accept it (see ``gdn_verify_fuses_output_norm``).
         override: Optional kernel override name.
         solution: Optional kernel solution to force through normal selection.
 
     Returns:
-        Decode output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype).
-        Outputs for negative initial-state indices are undefined and must be
-        ignored, including on the FlashInfer FP32 path.
+        Decode output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype),
+        normed when ``output_norm`` is given. Outputs for negative
+        initial-state indices are undefined and must be ignored, including on
+        the FlashInfer FP32 path.
     """
     if output_state_indices is not None:
         if output_state_indices.shape != q.shape[:2]:
@@ -784,9 +1105,32 @@ def gdn_decode_mtp(
         )
         and _chain_rows_dense(q, k, v, a, b),
         "replay_payload": replay_payload is not None,
+        "pending_replay": pending_replay is not None,
+        "output_norm": output_norm is not None,
         "strided_state": not initial_state.is_contiguous()
         or (output_state is not None and not output_state.is_contiguous()),
     }
+    extra = {}
+    retained = isinstance(pending_replay, GdnRetainedReplay)
+    if pending_replay is not None:
+        if not output_only or tree_ancestors is not None:
+            raise ValueError("pending replay requires uniform output-only chain verify")
+        if replay_payload is not None:
+            raise ValueError(
+                "pending replay consumes payload banks written by convolution"
+            )
+        validate = _validate_retained_replay if retained else _validate_pending_replay
+        validate(pending_replay, q, k, v, a, b, initial_state, initial_state_indices)
+        extra["pending_replay"] = pending_replay
+    if output_norm is not None:
+        if output_norm.gate.shape != (
+            q.shape[0] * q.shape[1],
+            v.shape[2] * v.shape[3],
+        ) or output_norm.weight.shape != (v.shape[3],):
+            raise ValueError(
+                "output_norm needs [B * T, HV * V] gate rows and a [V] weight"
+            )
+        extra["output_norm"] = output_norm
     if solution != "flashinfer" and not output_only:
         # Only the legacy FlashInfer solution retains its old padding contract;
         # other named solutions must still accept the actual state dtype. A
@@ -797,14 +1141,33 @@ def gdn_decode_mtp(
         traits["separate_output_state"] = True
     if _qkv_rows_strided(q, k, v):
         traits["strided_qkv"] = True
+    op = "gdn_decode_mtp"
+    if retained:
+        if output_norm is not None:
+            raise ValueError("the retained GDN kernel returns unnormalized outputs")
+        op = "gdn_decode_mtp_retained"
+        traits = {"state_dtype": initial_state.dtype, "verify_tokens": q.shape[1]}
     kernel = select_kernel(
         "attention",
-        "gdn_decode_mtp",
+        op,
         signature,
         traits=traits,
         solution=solution,
         override=override,
     )
+    if (
+        pending_replay is not None
+        and not retained
+        and True
+        not in KernelRegistry.get()
+        .get_by_name(kernel.name)
+        .traits.get("pending_replay", ())
+    ):
+        raise ValueError("selected GDN verify kernel does not support pending replay")
+    if output_norm is not None and True not in KernelRegistry.get().get_by_name(
+        kernel.name
+    ).traits.get("output_norm", ()):
+        raise ValueError("selected GDN verify kernel does not apply an output norm")
     ShapeCapture.get().record(
         "attention",
         "gdn_decode_mtp",
@@ -829,6 +1192,15 @@ def gdn_decode_mtp(
         head_dim=head_dim,
         head_v_dim=v.shape[-1],
     ):
+        if not retained:
+            extra.update(
+                disable_state_update=disable_state_update,
+                intermediate_states_buffer=intermediate_states_buffer,
+                output_state_indices=output_state_indices,
+                output_state=output_state,
+                tree_ancestors=tree_ancestors,
+                replay_payload=replay_payload,
+            )
         return kernel(
             q=q,
             k=k,
@@ -840,13 +1212,8 @@ def gdn_decode_mtp(
             initial_state=initial_state,
             initial_state_indices=initial_state_indices,
             scale=scale,
-            disable_state_update=disable_state_update,
             use_qk_l2norm=use_qk_l2norm,
-            intermediate_states_buffer=intermediate_states_buffer,
-            output_state_indices=output_state_indices,
-            output_state=output_state,
-            tree_ancestors=tree_ancestors,
-            replay_payload=replay_payload,
+            **extra,
         )
 
 
@@ -1009,6 +1376,30 @@ def gdn_decode_supports(
         ``True`` when the default selection and the selection requiring
         ``trait`` pick the same kernel.
     """
+    return (
+        _gdn_decode_feature_kernel(
+            op,
+            dtype,
+            state_dtype=state_dtype,
+            traits=traits,
+            trait=trait,
+            solution=solution,
+        )
+        is not None
+    )
+
+
+def _gdn_decode_feature_kernel(
+    op: str,
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    traits: dict[str, int | bool],
+    trait: str,
+    solution: str | None,
+) -> str | None:
+    """The kernel both the default selection and the one requiring ``trait``
+    pick (see ``gdn_decode_supports``), or None when they differ."""
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = _attention_format_signature(q=probe, k=probe, v=probe)
     traits = dict(traits)
@@ -1038,6 +1429,8 @@ def gdn_decode_supports(
             ),
         )
         traits.setdefault("replay_payload", False)
+        traits.setdefault("pending_replay", False)
+        traits.setdefault("output_norm", False)
     try:
         default = select_kernel(
             "attention",
@@ -1054,8 +1447,42 @@ def gdn_decode_supports(
             solution=solution,
         )
     except NoKernelFoundError:
-        return False
-    return default.name == featured.name
+        return None
+    return default.name if default.name == featured.name else None
+
+
+def gdn_verify_fuses_output_norm(
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    traits: dict[str, int | bool],
+    solution: str | None,
+) -> bool:
+    """Whether the kernel ``gdn_decode_mtp`` selects by default for a verify
+    also applies the layer's gated output RMSNorm (its ``output_norm``).
+
+    Args:
+        dtype: q/k/v dtype.
+        state_dtype: Recurrent-state pool dtype.
+        traits: The verify call's traits, as for ``gdn_decode_supports``.
+        solution: The solution the caller forces, or ``None``.
+
+    Returns:
+        ``True`` when that kernel declares the ``output_norm`` trait and stays
+        selected with it.
+    """
+    kernel_name = _gdn_decode_feature_kernel(
+        "gdn_decode_mtp",
+        dtype,
+        state_dtype=state_dtype,
+        traits=traits,
+        trait="output_norm",
+        solution=solution,
+    )
+    # Undeclared traits do not filter kernels: check the declaration itself.
+    return kernel_name is not None and True in KernelRegistry.get().get_by_name(
+        kernel_name
+    ).traits.get("output_norm", ())
 
 
 def validate_replay_commit_args(
@@ -1107,6 +1534,168 @@ def validate_replay_commit_args(
     return True
 
 
+def gdn_pending_metadata(
+    *,
+    operation: str,
+    buffers: dict[str, torch.Tensor],
+    input_slots: torch.Tensor,
+    input_frontier: torch.Tensor,
+    input_stopped: torch.Tensor,
+    input_accepted: torch.Tensor,
+    input_reads: torch.Tensor,
+    input_writes: torch.Tensor,
+    batch: int,
+    requested: int,
+    verify_width: int,
+    history_capacity: int | None,
+) -> None:
+    """Dispatch stream-ordered pending ownership metadata.
+
+    ``buffers`` is the stable workspace allocated by GdnPendingState; each
+    operation writes only its defined metadata fields. ``batch`` and
+    ``requested`` are runtime counts.
+    No operation reads recurrent states or synchronizes with the host.
+
+    Args:
+        operation: One of begin, snapshot, dropouts, retire, accept_facts,
+            accept, materialize, select_slots, or discard_slots.
+        buffers: Stable device slot records, two batch metadata banks,
+            current row mappings and group indices; payload determines dtype.
+        input_slots: Current padded request slots for snapshot, or requested
+            unique slots for select_slots and discard_slots.
+        input_frontier: Slot-indexed logical cache lengths for snapshot/facts.
+        input_stopped: Slot-indexed stop flags for accept_facts.
+        input_accepted: Current batch's stop-truncated accepted lengths.
+        input_reads: Group-major state read indices for snapshot, or layer-major
+            accepted state read indices for accept.
+        input_writes: Layer-major accepted state destinations for accept.
+        batch: Current padded request count for snapshot/accept.
+        requested: Number of slots for select_slots or discard_slots.
+        verify_width: Tokens in the current verify window.
+        history_capacity: Retained record capacity, or None for one-round replay.
+
+    Returns:
+        None. Updates the workspace metadata on the current stream.
+    """
+    signature = _attention_format_signature(
+        q=buffers["payload"], k=buffers["payload"], v=buffers["payload"]
+    )
+    kernel = select_kernel("attention", "gdn_pending_metadata", signature)
+    kernel(
+        operation=operation,
+        buffers=buffers,
+        input_slots=input_slots,
+        input_frontier=input_frontier,
+        input_stopped=input_stopped,
+        input_accepted=input_accepted,
+        input_reads=input_reads,
+        input_writes=input_writes,
+        batch=batch,
+        requested=requested,
+        verify_width=verify_width,
+        history_capacity=history_capacity,
+    )
+
+
+def gdn_retained_commit(
+    records: torch.Tensor,
+    *,
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    state_addresses: torch.Tensor,
+    state_row_strides: torch.Tensor,
+    read_indices: torch.Tensor,
+    write_indices: torch.Tensor,
+    request_mask: torch.Tensor | None,
+    request_workspace: torch.Tensor,
+    geometry: tuple[int, int, int, int],
+    state_dtype: torch.dtype,
+) -> None:
+    """Materialize accepted GDN records across layers and requests.
+
+    Args:
+        records: Contiguous FP32 [layers, slots, capacity, width] records in
+            the format of GdnRetainedReplay.
+        slots: Per-request resident slot IDs.
+        lengths: Per-request accepted record counts.
+        state_addresses: One uint64 recurrent pool address per layer.
+        state_row_strides: One int64 pool page stride per layer, in elements.
+        read_indices: [layers, requests] source pages.
+        write_indices: [layers, requests] destination pages, nonpositive to skip.
+        request_mask: Device bool selection, or None for a precompacted selection.
+        request_workspace: Device int32 [requests + 1] selection storage with
+            the count at the end. When a mask is given it is compacted here.
+        geometry: Number of key heads, value heads, key dim and value dim.
+        state_dtype: Element dtype of the recurrent pools.
+
+    Returns:
+        None. Writes only the selected destination pages.
+    """
+    batch = slots.numel()
+    heads, value_heads, key_dim, value_dim = geometry
+    layers = records.shape[0]
+    width = heads * key_dim + value_heads * (value_dim + 1)
+    if (
+        records.ndim != 4
+        or records.shape[-1] != width
+        or slots.shape != (batch,)
+        or lengths.shape != (batch,)
+        or read_indices.shape != (layers, batch)
+        or write_indices.shape != (layers, batch)
+        or state_addresses.shape != (layers,)
+        or state_row_strides.shape != (layers,)
+        or request_workspace.shape != (batch + 1,)
+        or request_mask is not None
+        and request_mask.shape != (batch,)
+    ):
+        raise ValueError("incompatible GDN retained replay tables")
+    tensors = (
+        (records, torch.float32),
+        (slots, torch.int64),
+        (lengths, torch.int32),
+        (state_addresses, torch.uint64),
+        (state_row_strides, torch.int64),
+        (read_indices, torch.int32),
+        (write_indices, torch.int32),
+        (request_workspace, torch.int32),
+    )
+    if request_mask is not None:
+        tensors += ((request_mask, torch.bool),)
+    if any(
+        tensor.dtype != dtype
+        or tensor.device != records.device
+        or not tensor.is_contiguous()
+        for tensor, dtype in tensors
+    ):
+        raise ValueError(
+            "GDN retained replay needs contiguous tables on the records device"
+        )
+    if batch == 0:
+        return
+    signature = _attention_format_signature(q=records, k=records, v=records)
+    kernel = select_kernel("attention", "gdn_retained_commit", signature)
+    with kernel_scope(
+        "attention",
+        "gdn_retained_commit",
+        records.dtype,
+        kernel_name=kernel.name,
+        batch_size=batch,
+    ):
+        kernel(
+            records=records,
+            slots=slots,
+            lengths=lengths,
+            state_addresses=state_addresses,
+            state_row_strides=state_row_strides,
+            read_indices=read_indices,
+            write_indices=write_indices,
+            request_mask=request_mask,
+            request_workspace=request_workspace,
+            geometry=geometry,
+            state_dtype=state_dtype,
+        )
+
+
 def gdn_replay_commit(
     payload: torch.Tensor,
     parameters: torch.Tensor,
@@ -1116,6 +1705,9 @@ def gdn_replay_commit(
     read_indices: torch.Tensor,
     write_indices: torch.Tensor,
     accepted_length: torch.Tensor,
+    request_mask: torch.Tensor | None,
+    selected_requests: torch.Tensor | None,
+    request_workspace: torch.Tensor | None = None,
     draft_token_num: int,
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
@@ -1123,7 +1715,7 @@ def gdn_replay_commit(
     override: str | None = None,
     solution: str | None = None,
 ) -> None:
-    """Replay every GDN layer's accepted prefix in one kernel launch.
+    """Replay every GDN layer's accepted prefix in one batched commit.
 
     K/V/a/b share one layer-major allocation. Recurrent slabs may remain
     physically disjoint: ``state_addresses`` and ``state_row_strides`` expose
@@ -1142,6 +1734,13 @@ def gdn_replay_commit(
         read_indices: Committed-state pages shaped ``[L, B]``.
         write_indices: Accepted-state destination pages shaped ``[L, B]``.
         accepted_length: Accepted verified-token count per request, shaped ``[B]``.
+        request_mask: Optional contiguous device bool [B] selection. Unselected
+            CTAs skip before reading the state or payload.
+        selected_requests: Optional precompacted device int32 [B+1] selection.
+            The first count entries contain unique row indices and the last
+            entry contains the count. Specify at most one selection.
+        request_workspace: Optional device int32 [B+1] compaction scratch.
+            Omission allocates scratch for this call. Requires request_mask.
         draft_token_num: Number of verify positions per request (``T``).
         geometry: ``(num_k_heads, num_v_heads, head_k_dim, head_v_dim)``.
         state_dtype: Element dtype shared by all recurrent-state pools.
@@ -1165,6 +1764,33 @@ def gdn_replay_commit(
         state_dtype=state_dtype,
     ):
         return
+    if request_mask is not None and (
+        request_mask.shape != accepted_length.shape
+        or request_mask.dtype != torch.bool
+        or request_mask.device != payload.device
+        or not request_mask.is_contiguous()
+    ):
+        raise ValueError("request_mask must be contiguous device bool [B]")
+    if request_workspace is not None and (
+        request_mask is None
+        or request_workspace.shape != (accepted_length.numel() + 1,)
+        or request_workspace.dtype != torch.int32
+        or request_workspace.device != payload.device
+        or not request_workspace.is_contiguous()
+    ):
+        raise ValueError(
+            "request_workspace requires a mask and contiguous device int32 [B+1]"
+        )
+    if selected_requests is not None and (
+        request_mask is not None
+        or selected_requests.shape != (accepted_length.numel() + 1,)
+        or selected_requests.dtype != torch.int32
+        or selected_requests.device != payload.device
+        or not selected_requests.is_contiguous()
+    ):
+        raise ValueError(
+            "selected_requests requires no mask and contiguous device int32 [B+1]"
+        )
     num_layers = payload.shape[0]
     batch_size = accepted_length.numel()
     num_k_heads, num_v_heads, head_k_dim, head_v_dim = geometry
@@ -1198,6 +1824,9 @@ def gdn_replay_commit(
             read_indices=read_indices,
             write_indices=write_indices,
             accepted_length=accepted_length,
+            request_mask=request_mask,
+            request_workspace=request_workspace,
+            selected_requests=selected_requests,
             draft_token_num=draft_token_num,
             num_k_heads=num_k_heads,
             num_v_heads=num_v_heads,
@@ -1252,21 +1881,31 @@ __all__ = [
     "GDN_TREE_VERIFY_CHUNKED_MAX_NODES",
     "GdnCheckpointLayout",
     "GdnChunkPrefillResult",
+    "GdnPrefillStatePages",
     "GDN_STATE_CHECKPOINT_GRANULARITY",
     "GdnChainVerifyForm",
     "GdnStateCheckpoints",
+    "GdnConvolutionPendingReplay",
+    "GdnPendingReplay",
+    "GdnRetainedReplay",
     "gdn_chain_verify",
     "gdn_chain_verify_form",
     "gdn_chain_verify_supported",
     "gdn_chunk_prefill",
     "gdn_chunk_prefill_capturable",
     "gdn_chunk_prefill_stores_state_checkpoints",
+    "gdn_chunk_prefill_supports_state_pages",
     "gdn_decode_step",
     "gdn_decode_mtp",
     "gdn_decode_supports",
+    "gdn_pending_metadata",
+    "gdn_pending_replay_supported",
+    "gdn_retained_commit",
+    "gdn_retained_replay_supported",
     "gdn_replay_commit",
     "gdn_replay_commit_supported",
     "gdn_tree_verify_needs_node_states",
+    "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",
     "validate_replay_commit_setup",
 ]

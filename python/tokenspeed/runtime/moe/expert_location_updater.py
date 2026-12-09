@@ -59,7 +59,6 @@ import torch.distributed as dist
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
-from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.moe.expert_location import (
     ExpertLocationMetadata,
     ModelConfigForExpertLocation,
@@ -257,9 +256,9 @@ class ExpertLocationUpdater:
 def _all_to_all_ep(model: torch.nn.Module) -> bool:
     """Whether the model's MoE layers own all-to-all dispatch (uniform over layers)."""
     flags = {
-        module.supports_all_to_all_ep
+        flag
         for module in model.modules()
-        if isinstance(module, MoELayer)
+        if (flag := getattr(module, "supports_all_to_all_ep", None)) is not None
     }
     if len(flags) != 1:
         raise ValueError(
@@ -293,7 +292,7 @@ def build_expert_location_updater(
         process_group=pg_manager.get_device_process_group(mapping.moe.ep_group),
         peer_ranks=mapping.moe.ep_group,
         ep_rank=mapping.moe.ep_rank,
-        all_to_all_ep=_all_to_all_ep(model),
+        all_to_all_ep=placement.load_rows.local_rows or _all_to_all_ep(model),
         num_groups=ModelConfigForExpertLocation.from_model_config(
             model_config
         ).num_groups,

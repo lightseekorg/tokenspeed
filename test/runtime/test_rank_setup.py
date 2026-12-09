@@ -52,9 +52,11 @@ from test.runtime.cache_pool_test_utils import (  # noqa: E402
 )
 
 import tokenspeed.runtime.engine.rank_setup as rank_setup  # noqa: E402
+import tokenspeed.runtime.engine.scheduler_utils as scheduler_utils  # noqa: E402
 from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import (  # noqa: E402
+    DEFAULT_CHUNKED_PREFILL_SIZE,
     load_model_config,
     rank_process_title,
     scheduler_config_from_args,
@@ -81,6 +83,14 @@ def _specs(*, num_host_pages: int, num_snapshot_pages: int, max_retracted: int):
     )
 
 
+def _rank_chunk(args: ServerArgs) -> int:
+    """The chunk the rank resolves for a model without Gluon Petit: an explicit
+    --chunked-prefill-size, else the default."""
+    if args.chunked_prefill_size is None:
+        return DEFAULT_CHUNKED_PREFILL_SIZE
+    return args.chunked_prefill_size
+
+
 def _config(args: ServerArgs, specs):
     storage_config = None
     if args.kvstore_storage_backend is not None:
@@ -91,7 +101,7 @@ def _config(args: ServerArgs, specs):
         args,
         specs,
         storage_config=storage_config,
-        max_scheduled_tokens=args.chunked_prefill_size,
+        max_scheduled_tokens=_rank_chunk(args),
         max_batch_size=args.retraction_snapshot_max_requests or 8,
         max_resident_requests=args.retraction_snapshot_max_requests or 8,
         decode_input_tokens=1,
@@ -99,6 +109,9 @@ def _config(args: ServerArgs, specs):
         enable_kv_cache_events=False,
         prefix_replay_tokens=0,
         peer_config=None,
+        shared_l2_config=None,
+        num_disk_pages=0,
+        disk_config=None,
     )
 
 
@@ -113,6 +126,72 @@ def test_an_engine_without_l3_passes_no_prefetch_threshold():
     assert cfg.disable_l2_cache is False and cfg.num_host_pages == 17
     assert cfg.host_write_policy == ts.SchedulerConfig.HostWritePolicy.WriteThrough
     assert (cfg.num_snapshot_pages, cfg.max_retracted_requests) == (5, 8)
+
+
+def test_a_shared_l2_pools_write_limits_reach_the_scheduler_config():
+    args = ServerArgs(model="x", max_num_seqs=8)
+    # A pool requires --disable-kvstore.
+    args.enable_kvstore = False
+    specs = _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
+    without = _config(args, specs)
+    assert without.shared_l2_config is None and without.disable_l2_cache is True
+    # The rank joined a pool (--shared-l2-config).
+    args.shared_l2_config = json.dumps(
+        {
+            "owner_address": "tcp://127.0.0.1:1",
+            "device_names": [""],
+            "request_timeout_ms": 1000,
+            "join_timeout_s": 5,
+            "read_workers": 1,
+            "write_workers": 1,
+            "scheduler": {"max_writes_in_flight": 3, "max_keys_per_write": 16},
+        }
+    )
+    cfg = scheduler_config_from_args(
+        args,
+        specs,
+        storage_config=None,
+        num_disk_pages=0,
+        disk_config=None,
+        max_scheduled_tokens=_rank_chunk(args),
+        max_batch_size=8,
+        max_resident_requests=8,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+        enable_kv_cache_events=False,
+        prefix_replay_tokens=0,
+        peer_config=None,
+        shared_l2_config=ts.SharedL2Config(
+            max_writes_in_flight=3, max_keys_per_write=16
+        ),
+    )
+    limits = cfg.shared_l2_config
+    assert (limits.max_writes_in_flight, limits.max_keys_per_write) == (3, 16)
+    # The pool is the Host L2: the local one is off, the proxy tier stays.
+    assert cfg.disable_l2_cache is False and cfg.num_host_pages == 17
+
+
+def test_default_cache_policy_starts_and_schedules_without_host():
+    args = ServerArgs(model="x", max_num_seqs=8, disable_kvstore=True)
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=16,
+            total_pages=64,
+            attn_kind=ts.AttnKind.Full,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        )
+    ]
+    scheduler = ts.Scheduler(cfg)
+    request = ts.RequestSpec()
+    request.request_id = "default-policy"
+    request.tokens = list(range(32))
+    request.max_new_tokens = 1
+    scheduler.submit_requests([request])
+    plan = scheduler.next_execution_plan()
+    assert plan.forward[0].request_ids == [request.request_id]
+    assert plan.forward[0].input_lengths == [32]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -163,8 +242,107 @@ def test_short_prefill_flag_controls_real_scheduler_order(enabled, role, interva
     assert plan.forward[0].input_lengths == ([1, 63] if enabled else [64])
 
 
+@pytest.mark.parametrize(
+    "aging,expected",
+    [
+        (None, "Bypass"),
+        ("bypass", "Bypass"),
+        ("wait-rounds", "WaitRounds"),
+        ("none", "Disabled"),
+    ],
+)
+def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
+    flags = [] if aging is None else ["--short-prefill-aging", aging]
+    args = prepare_server_args(
+        ["--model", "x", "--prefill-scheduling-policy", "short-prefill-first", *flags]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging[expected]
+
+
+@pytest.mark.parametrize("aging", ["wait-rounds", "none"])
+def test_nondefault_aging_requires_short_prefill_ordering(aging):
+    with pytest.raises(
+        ValueError, match=f"{aging} requires short-prefill-first scheduling"
+    ):
+        prepare_server_args(["--model", "x", "--short-prefill-aging", aging])
+
+
+@pytest.mark.parametrize("role", ["null", "prefill"])
+@pytest.mark.parametrize(
+    "policy,request_ids,input_lengths",
+    [
+        ("fifo", ["long"], [64]),
+        ("short-prefill-first", ["short"], [64]),
+    ],
+)
+def test_explicit_prefill_scheduling_policy_controls_real_scheduler_plan(
+    role, policy, request_ids, input_lengths
+):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--chunked-prefill-size",
+            "64",
+            "--disaggregation-mode",
+            role,
+            "--prefill-scheduling-policy",
+            policy,
+        ]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=16,
+            total_pages=64,
+            attn_kind=ts.AttnKind.Full,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        )
+    ]
+    scheduler = ts.Scheduler(cfg)
+    requests = []
+    for request_id, tokens in [
+        ("long", list(range(128))),
+        ("short", list(range(200, 264))),
+    ]:
+        request = ts.RequestSpec()
+        request.request_id = request_id
+        request.tokens = tokens
+        request.max_new_tokens = 1
+        requests.append(request)
+    scheduler.submit_requests(requests)
+    if role == "prefill":
+        event = ts.ExecutionEvent()
+        for request in requests:
+            event.add_event(ts.PD.BootstrappedEvent(request.request_id))
+        scheduler.advance(event)
+    plan = scheduler.next_execution_plan()
+    forward = plan.forward[0]
+    assert forward.request_ids == request_ids
+    assert forward.input_lengths == input_lengths
+
+
+@pytest.mark.parametrize("policy", ["fifo", "short-prefill-first"])
+def test_config_builder_refuses_conflicting_prefill_selectors(policy):
+    args = ServerArgs(model="x", max_num_seqs=8, prefill_scheduling_policy=policy)
+    # A caller can change resolved args before building the rank config.
+    args.enable_short_prefill_first = True
+    with pytest.raises(
+        ValueError, match="--prefill-scheduling-policy.*--enable-short-prefill-first"
+    ):
+        _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+
+
 def test_make_config_requires_and_maps_the_host_write_policy():
     fields = dict(
+        prefix_cache_evict_policy="lru",
+        prefix_cache_gds_prefill_cost=None,
+        prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,
@@ -178,8 +356,12 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         host_group_packing=(),
         max_retracted_requests=0,
         storage_config=None,
+        num_disk_pages=0,
+        disk_config=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
     )
     # Keyword-only and required, with or without a Host tier.
     with pytest.raises(TypeError, match="host_write_policy"):
@@ -222,10 +404,72 @@ def test_the_prefill_decode_min_interval_reaches_the_scheduler():
     assert cfg.prefill_decode_min_interval == 2
 
 
+def test_the_prefill_round_cap_reaches_the_scheduler():
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--prefill-decode-interval",
+            "64",
+            "--max-consecutive-prefill-rounds",
+            "2",
+        ]
+    )
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.prefill_decode_interval == 64
+    assert cfg.max_consecutive_prefill_rounds == 2
+
+
+def test_the_prefill_interval_min_decoding_defaults_to_always_owed():
+    args = prepare_server_args(
+        ["--model", "x", "--max-num-seqs", "8", "--prefill-decode-interval", "4"]
+    )
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.prefill_interval_min_decoding == 0
+
+
+def test_the_prefill_interval_min_decoding_reaches_the_scheduler():
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--prefill-decode-interval",
+            "128",
+            "--max-consecutive-prefill-rounds",
+            "1",
+            "--prefill-interval-min-decoding",
+            "6",
+        ]
+    )
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert cfg.prefill_interval_min_decoding == 6
+    assert cfg.max_consecutive_prefill_rounds == 1
+
+
 @pytest.mark.parametrize(
     "flags,error",
     [
         (["--prefill-decode-interval", "-1"], "must be non-negative"),
+        (["--max-consecutive-prefill-rounds", "2"], "needs --prefill-decode-interval"),
+        (
+            [
+                "--prefill-decode-interval",
+                "64",
+                "--max-consecutive-prefill-rounds",
+                "-1",
+            ],
+            "--max-consecutive-prefill-rounds must be non-negative",
+        ),
         (
             ["--prefill-decode-interval", "64", "--disaggregation-mode", "prefill"],
             "needs --disaggregation-mode null",
@@ -249,6 +493,30 @@ def test_the_prefill_decode_min_interval_reaches_the_scheduler():
                 "64",
             ],
             "--prefill-decode-min-interval cannot be combined",
+        ),
+        (
+            [
+                "--prefill-decode-interval",
+                "64",
+                "--max-consecutive-prefill-rounds",
+                "1",
+                "--prefill-interval-min-decoding",
+                "-1",
+            ],
+            "--prefill-interval-min-decoding must be non-negative",
+        ),
+        (
+            ["--prefill-decode-interval", "64", "--prefill-interval-min-decoding", "8"],
+            "--prefill-interval-min-decoding needs --max-consecutive-prefill-rounds",
+        ),
+        (
+            [
+                "--prefill-decode-min-interval",
+                "2",
+                "--prefill-interval-min-decoding",
+                "8",
+            ],
+            "--prefill-interval-min-decoding needs --max-consecutive-prefill-rounds",
         ),
     ],
 )
@@ -373,8 +641,8 @@ def test_an_engine_with_l3_passes_its_prefetch_threshold():
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_pd_roles_configure_their_pools_as_resolved(role):
-    # The prefill role resolves to no pool and no forced retraction; the
-    # decode role keeps both.
+    # The prefill role resolves to no pool, no forced retraction and early
+    # admission; the decode role keeps both and has no admission policy.
     args = ServerArgs(
         model="x",
         max_num_seqs=8,
@@ -389,6 +657,23 @@ def test_pd_roles_configure_their_pools_as_resolved(role):
     )
     assert (cfg.num_snapshot_pages, cfg.max_retracted_requests) == pool
     assert cfg.debug_force_retraction_interval == (0 if role == "prefill" else 3)
+    assert cfg.decode_allocation_policy == (
+        ts.SchedulerConfig.DecodeAllocationPolicy.Early if role == "prefill" else None
+    )
+
+
+def test_deferred_allocation_reaches_the_prefill_scheduler():
+    args = ServerArgs(
+        model="x",
+        disaggregation_mode="prefill",
+        disaggregation_decode_allocation_policy="deferred",
+        disaggregation_layerwise_interval=0,
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert (
+        cfg.decode_allocation_policy
+        == ts.SchedulerConfig.DecodeAllocationPolicy.Deferred
+    )
 
 
 @pytest.mark.parametrize(
@@ -535,41 +820,23 @@ def test_a_decode_server_demotes_no_checkpoint():
     assert not cfg.demote_superseded_state_checkpoints
 
 
-def test_an_older_scheduler_wheel_starts_without_the_implied_policies(monkeypatch):
-    # tokenspeed-scheduler 0.1.49 has neither field, so setting them would
-    # raise AttributeError: a prefill server with in-forward checkpoints on
-    # starts without the demotion and the short prompt-end drop instead.
-    class OldSchedulerConfig:
-        state_checkpoint_in_forward = False
-
-    warnings = []
-    monkeypatch.setattr(rank_setup, "SchedulerConfig", OldSchedulerConfig)
-    monkeypatch.setattr(
-        rank_setup, "logger", SimpleNamespace(warning=lambda *a: warnings.append(a))
-    )
-    args = prepare_server_args(
-        [
-            "--model",
-            "x",
-            "--max-num-seqs",
-            "8",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-transfer-backend",
-            "mooncake",
-            "--enable-state-checkpoint-in-forward",
-        ]
+def test_gds_keeps_production_and_filters_without_superseded_hints():
+    args = ServerArgs(
+        model="x",
+        max_num_seqs=8,
+        disaggregation_mode="prefill",
+        disaggregation_transfer_backend="mooncake",
+        enable_state_checkpoint_in_forward=True,
+        prefix_cache_evict_policy="gds",
+        prefix_cache_gds_prefill_cost=[1, 0],
+        prefix_cache_gds_disk_read_cost=None,
     )
     cfg = _config(
         args, _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
     )
     assert cfg.state_checkpoint_in_forward
-    # Read as such a wheel would hold them: absent, or left at their default.
-    assert not getattr(cfg, "demote_superseded_state_checkpoints", False)
-    assert not getattr(cfg, "drop_short_prompt_end_checkpoints", False)
-    assert len(warnings) == 2
-    assert "SchedulerConfig.demote_superseded_state_checkpoints" in warnings[0][0]
-    assert "SchedulerConfig.drop_short_prompt_end_checkpoints" in warnings[1][0]
+    assert cfg.drop_short_prompt_end_checkpoints
+    assert not cfg.demote_superseded_state_checkpoints
 
 
 @pytest.mark.parametrize(
@@ -935,6 +1202,23 @@ def test_every_kv_group_lies_in_its_attention_tp_group(world, attn_tp, attn_dp, 
         assert set(mapping.attn.kvp_group) <= set(mapping.attn.tp_group)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
+    flags = ["--kvstore-evict-tail-checkpoints-first"] if enabled else []
+    args = prepare_server_args(
+        ["--model", "x", "--kvstore-write-policy", "write_back", *flags]
+    )
+    specs = _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
+    specs.cache_groups = [
+        ts.CacheGroupConfig("full", 16, 64, ts.AttnKind.Full),
+        ts.CacheGroupConfig("state", 0, 64, ts.AttnKind.State),
+    ]
+    specs.host_group_packing = (1, 1)
+    cfg = _config(args, specs)
+    assert cfg.evict_host_tail_checkpoints_first is enabled
+    ts.Scheduler(cfg)
+
+
 def test_an_unknown_host_write_policy_is_refused():
     # The command line offers the two policies; the dataclass checks the same.
     with pytest.raises(ValueError, match="--kvstore-write-policy must be one of"):
@@ -1046,6 +1330,10 @@ def test_the_prefill_chunk_yield_is_refused_where_it_cannot_run(flags, match):
 
 def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
     fields = dict(
+        prefix_cache_evict_policy="lru",
+        prefix_cache_gds_prefill_cost=None,
+        prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=32,
         max_scheduled_tokens=64,
         max_batch_size=8,
@@ -1059,9 +1347,13 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         host_group_packing=(),
         max_retracted_requests=0,
         storage_config=None,
+        num_disk_pages=0,
+        disk_config=None,
         host_write_policy="write_through",
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
     )
     assert make_config(**fields).prefill_chunk_yield_tokens == 0
     assert (
@@ -1209,3 +1501,23 @@ def test_prefill_page_budget_respects_reserved_workspace(explicit, workspace, ex
     cfg = _config(args, specs)
     assert cfg.max_kv_page_num == expected
     assert cfg.num_device_pages == specs.cache_geometry.num_device_pages
+
+
+@pytest.mark.parametrize("cap", [None, 1, 64, 2**31 - 1])
+def test_rank_setup_preserves_optional_forced_retraction_cap(cap):
+    args = ServerArgs(
+        model="fixture",
+        debug_force_retraction_interval=3,
+        debug_force_retraction_max_per_request=cap,
+    )
+    config = _config(
+        args, _specs(num_host_pages=0, num_snapshot_pages=17, max_retracted=8)
+    )
+    assert config.debug_force_retraction_max_per_request == cap
+    # Preserve raw optional semantics at the translation boundary too; the
+    # native validator rejects this invalid value, rather than seeing None.
+    args.debug_force_retraction_max_per_request = 0
+    config = _config(
+        args, _specs(num_host_pages=0, num_snapshot_pages=17, max_retracted=8)
+    )
+    assert config.debug_force_retraction_max_per_request == 0

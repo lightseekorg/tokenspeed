@@ -29,6 +29,7 @@ processor produces (gather, scale + softcap, then the in-place mask).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib.util
 import os
@@ -45,14 +46,22 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
+from tokenspeed_kernel._optional import has_optional_package  # noqa: E402
 from tokenspeed_kernel.ops.sampling import vocab_shard_topk  # noqa: E402
+from tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk import (  # noqa: E402
+    _encode_vocab_keys,
+    _pack_vocab_topk,
+    _refine_vocab_cutoff,
+)
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (  # noqa: E402
+    _top_k_top_p_candidates_stage1_kernel,
     _top_k_top_p_gumbel_stage2_kernel,
 )
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (  # noqa: E402
     _vocab_shard_topk_kernel,
     _vocab_topk_merge_kernel,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 
 from tokenspeed.runtime.grammar.base_grammar_backend import (  # noqa: E402
     get_apply_vocab_mask_func,
@@ -108,6 +117,7 @@ def _config() -> SamplingBackendConfig:
         tp_group=tuple(range(RANKS)),
         # One process stands in for the group: nothing to broadcast.
         enable_tp_sync=False,
+        enable_packed_verify=False,
     )
 
 
@@ -181,9 +191,11 @@ class _Group:
     def shard(self, rank: int) -> SampledVocabShard:
         return SampledVocabShard(
             logits=self.raw[:, rank * SHARD : (rank + 1) * SHARD],
+            columns=SHARD,
             vocab_start=rank * SHARD,
             logit_scale=SCALE,
             softcap=SOFTCAP,
+            softcap_form="sigmoid",
             tp_size=RANKS,
             tp_group=tuple(range(RANKS)),
             gather_full=lambda logits: self.whole.clone(),
@@ -200,7 +212,10 @@ class _Group:
                 peer * SHARD,
                 landing[peer * rows : (peer + 1) * rows],
                 softcap=SOFTCAP,
+                softcap_form="sigmoid",
                 vocab_mask=None if self.mask is None else self.mask[:rows],
+                values_out=None,
+                halo_out=None,
             )
 
 
@@ -326,7 +341,7 @@ def _kernel_test_utils():
 
 
 @requires_cuda
-@pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900)])
+@pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900), (False, 50512)])
 def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> None:
     """After the startup warmup, sample and verify compile nothing at either
     candidate count, with or without a grammar mask.
@@ -345,9 +360,11 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
     def shard_of(rows: int) -> SampledVocabShard:
         return SampledVocabShard(
             logits=raw[:rows, shard : 2 * shard],
+            columns=shard,
             vocab_start=shard,
             logit_scale=None,
             softcap=None,
+            softcap_form=None,
             tp_size=ranks,
             tp_group=tuple(range(ranks)),
             gather_full=lambda logits: raw[:rows].clone(),
@@ -363,7 +380,10 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
                 peer * shard,
                 landing[peer * rows : (peer + 1) * rows],
                 softcap=None,
+                softcap_form=None,
                 vocab_mask=None,
+                values_out=None,
+                halo_out=None,
             )
 
     monkeypatch.setattr(shard_module, "all_gather_single", all_gather_single)
@@ -371,13 +391,14 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
         dataclasses.replace(_config(), vocab_size=vocab, tp_group=tuple(range(ranks)))
     )
     q = DraftTreeQ.zeros(POOL + 1, N - 1, 16, N, "cuda") if with_q else None
-    backend.warmup_vocab_shard_sampling(
-        shard_of(N),
-        torch.zeros((1, N), dtype=torch.int32, device="cuda"),
-        draft_q=q,
-        with_vocab_mask=True,
-        draft_probs=None,
-    )
+    with kernel_warmup(enabled=True):
+        backend.warmup_vocab_shard_sampling(
+            shard_of(N),
+            torch.zeros((1, N), dtype=torch.int32, device="cuda"),
+            draft_q=q,
+            with_vocab_mask=True,
+            draft_probs=None,
+        )
     # Every token allowed.
     mask = torch.full(
         (BS * N, (vocab + 31) // 32), -1, dtype=torch.int32, device="cuda"
@@ -386,8 +407,17 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
         _vocab_shard_topk_kernel,
         _vocab_topk_merge_kernel,
         _top_k_top_p_gumbel_stage2_kernel,
+        _encode_vocab_keys,
+        _refine_vocab_cutoff,
+        _pack_vocab_topk,
     )
-    with _kernel_test_utils().assert_no_triton_compile(*kernels):
+    kernel_utils = _kernel_test_utils()
+    cute_check = (
+        kernel_utils.assert_no_cute_compile()
+        if has_optional_package("cutlass")
+        else contextlib.nullcontext()
+    )
+    with cute_check, kernel_utils.assert_no_triton_compile(*kernels):
         for step, top_k in enumerate(([5, 64, 1], [100, 3, 128])):
             for masked in (False, True):
                 # New requests each time, so the backend picks the count again.
@@ -429,3 +459,64 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
                     tree=None,
                 )
                 assert bool(((accept_length >= 1) & (accept_length <= N)).all())
+
+
+@requires_cuda
+def test_warm_verify_compiles_the_eager_full_logit_routes() -> None:
+    """After a verify in the startup warm-up, eager sample and verify on whole
+    logit rows compile nothing at either candidate count.
+
+    The warm decode and graph capture verify at 128 candidates; an eager step
+    whose top_k all fit in 64 selects 64, and the first token after a prefill
+    is a one-row sample. A vocabulary used by no other test keeps the
+    compiles this test checks its own.
+    """
+    vocab = 7001
+    backend = TritonSamplingBackend(
+        dataclasses.replace(
+            _config(),
+            vocab_size=vocab,
+            tp_group=None,
+            enable_speculative_sampling=False,
+        )
+    )
+    logits = (
+        torch.randn(BS * N, vocab, generator=torch.Generator().manual_seed(43)) * 3
+    ).to("cuda", torch.float32)
+    candidates = torch.zeros((BS, N), dtype=torch.int32, device="cuda")
+    req_pool_indices = _prepare(
+        backend, [128, 128, 128], [1.0, 1.0, 1.0], N, "w", admission_start=1
+    )
+    info = _info(req_pool_indices, None, None)
+    info.vocab_size = vocab
+    with kernel_warmup(enabled=True):
+        backend.verify(
+            LogitsProcessorOutput(next_token_logits=logits), info, candidates, tree=None
+        )
+    kernels = (_top_k_top_p_candidates_stage1_kernel, _top_k_top_p_gumbel_stage2_kernel)
+    with _kernel_test_utils().assert_no_triton_compile(*kernels):
+        for step, top_k in enumerate(([5, 64, 1], [100, 3, 128])):
+            rid = f"f{step}r"
+            # Fresh admissions each step, clear of the warm-up requests.
+            start = 1 + BS * (step + 1)
+            req_pool_indices = _prepare(
+                backend, top_k, [1.0, 1.0, 1.0], 1, rid, admission_start=start
+            )
+            info = _info(req_pool_indices, None, None)
+            info.vocab_size = vocab
+            sampled, _ = backend.sample(
+                LogitsProcessorOutput(next_token_logits=logits[:BS]), info
+            )
+            assert bool(((sampled >= 0) & (sampled < vocab)).all())
+            req_pool_indices = _prepare(
+                backend, top_k, [1.0, 1.0, 1.0], N, rid, admission_start=start
+            )
+            info = _info(req_pool_indices, None, None)
+            info.vocab_size = vocab
+            _, accept_length = backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits),
+                info,
+                candidates,
+                tree=None,
+            )
+            assert bool(((accept_length >= 1) & (accept_length <= N)).all())

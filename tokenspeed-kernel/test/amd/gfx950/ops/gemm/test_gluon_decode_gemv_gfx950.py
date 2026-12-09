@@ -91,13 +91,13 @@ def test_few_row_gemv_rows_match_the_single_row_gemv(n: int, k: int) -> None:
         gluon_rowcta_bf16_gemv_gfx950(x[row : row + 1], weight, expected[row : row + 1])
     for bucket in buckets:
         assert _select_mv(
-            bucket, n, k, True, torch.bfloat16, torch.bfloat16, False
+            bucket, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
         ).__name__ == ("gluon_rowcta_bf16_gemv_gfx950")
         assert torch.equal(mv(x[:bucket], weight), expected[:bucket])
     # Rows past the largest bucket keep the decode GEMM.
     past = 2 * buckets[-1]
     assert _select_mv(
-        past, n, k, True, torch.bfloat16, torch.bfloat16, False
+        past, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
     ).__name__ != ("gluon_rowcta_bf16_gemv_gfx950")
     rows = [m for m in range(2, total + 1) if 1 << (m - 1).bit_length() in buckets]
     for m in rows:
@@ -106,9 +106,10 @@ def test_few_row_gemv_rows_match_the_single_row_gemv(n: int, k: int) -> None:
 
 
 # Qwen3.8-27B TP1 decode projections and its EAGLE-4 draft layer: gate-up,
-# down, GDN in/out, attention QKV/o_proj, draft fc and down. Each mixes the
-# single-row GEMV, the few-row GEMV and the multi-row GEMV across these row
-# counts.
+# down, GDN in/out, attention QKV/o_proj, draft QKV, o_proj, gate-up and
+# down. Each mixes the single-row GEMV, the few-row GEMV, the multi-row GEMV
+# and hipBLASLt across these row counts. The draft fc (5120 x 15360) routes as
+# the MLP down projection does.
 @pytest.mark.parametrize(
     ("n", "k"),
     [
@@ -118,7 +119,8 @@ def test_few_row_gemv_rows_match_the_single_row_gemv(n: int, k: int) -> None:
         (5120, 6144),
         (14336, 5120),
         (15360, 10240),
-        (5120, 15360),
+        (32768, 5120),
+        (5120, 5120),
         (5120, 16384),
     ],
 )
@@ -130,7 +132,7 @@ def test_qwen38_decode_projections_match_reference(n: int, k: int) -> None:
         / k**0.5
     )
     expected = x.float() @ weight.float().T
-    for m in (1, 2, 3, 4, 8, 16):
+    for m in (1, 2, 3, 4, 5, 8, 12, 16):
         torch.testing.assert_close(
             mm(x[:m], weight).float(), expected[:m], atol=2e-2, rtol=1e-2
         )
@@ -173,7 +175,7 @@ def test_gated_gemv_matches_the_gate_norm_then_the_gemv() -> None:
 
 def test_decode_gemv_selects_gluon_on_gfx950() -> None:
     assert _select_mv(
-        1, 1024, 8192, True, torch.bfloat16, torch.bfloat16, False
+        1, 1024, 8192, True, torch.bfloat16, torch.bfloat16, False, True, True
     ).__name__ == ("gluon_rowcta_bf16_gemv_gfx950")
 
 
@@ -181,16 +183,16 @@ def test_mm_takes_the_rowcta_gemv_on_every_listed_single_row_shape() -> None:
     for n, k in sorted(_PREFERRED_SHAPES):
         x = torch.empty((1, k), dtype=torch.bfloat16, device="cuda")
         weight = torch.empty((n, k), dtype=torch.bfloat16, device="cuda")
-        assert _use_mv(x, weight), (n, k)
+        assert _use_mv(x, weight, None), (n, k)
         assert _select_mv(
-            1, n, k, True, torch.bfloat16, torch.bfloat16, False
+            1, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
         ).__name__ == ("gluon_rowcta_bf16_gemv_gfx950"), (n, k)
 
 
 def test_mm_keeps_its_own_path_for_an_unlisted_single_row() -> None:
     x = torch.empty((1, 1536), dtype=torch.bfloat16, device="cuda")
     weight = torch.empty((1536, 1536), dtype=torch.bfloat16, device="cuda")
-    assert not _use_mv(x, weight)
+    assert not _use_mv(x, weight, None)
 
 
 def test_mm_routes_a_listed_single_row_through_the_rowcta_gemv() -> None:
@@ -202,11 +204,43 @@ def test_mm_routes_a_listed_single_row_through_the_rowcta_gemv() -> None:
     assert torch.equal(mm(x, weight), expected)
 
 
+# Qwen4-35B-A3B TP1 single-row projections (draft steps of one request):
+# GDN in_proj, attention QKV, GDN out_proj / o_proj (the K = 4096 rule),
+# PLE key/value, MTP fc, QSA indexer, MoE router and the LM head.
+@pytest.mark.parametrize(
+    ("n", "k"),
+    [
+        (12352, 2048),
+        (9216, 2048),
+        (2048, 4096),
+        (10240, 2048),
+        (2048, 2048),
+        (640, 2048),
+        (256, 2048),
+        (248320, 2048),
+    ],
+)
+def test_mm_routes_qwen4_single_rows_through_the_rowcta_gemv(n: int, k: int) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(20261201 + n + k)
+    x = torch.randn((1, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+    weight = (
+        torch.randn((n, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+        / k**0.5
+    )
+    expected = torch.empty((1, n), dtype=torch.bfloat16, device="cuda")
+    gluon_rowcta_bf16_gemv_gfx950(x, weight, expected)
+    # One BF16 rounding of the FP32 sum.
+    torch.testing.assert_close(
+        expected.double(), x.double() @ weight.double().T, atol=1e-3, rtol=2**-8
+    )
+    assert torch.equal(mm(x, weight), expected)
+
+
 def test_qkvg_single_row_dispatch_and_graph_replay() -> None:
     torch.manual_seed(20261007)
     x = torch.randn((1, 8192), dtype=torch.bfloat16, device="cuda")
     weight = torch.randn((4608, 8192), dtype=torch.bfloat16, device="cuda") / 8192**0.5
-    assert _use_mv(x, weight)
+    assert _use_mv(x, weight, None)
     actual = mv(x, weight)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -229,7 +263,7 @@ def test_muse_decode_projection_replay_and_tail_cache(k: int) -> None:
         mv(x[:rows], weight, out=out[:rows])
     with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
         for rows in (3, 17, 32):
-            assert _use_mv(x[:rows], weight)
+            assert _use_mv(x[:rows], weight, None)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 mv(x[:rows], weight, out=out[:rows])

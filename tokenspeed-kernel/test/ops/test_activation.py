@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import pytest
 import tokenspeed_kernel.ops.activation.triton as activation_triton
@@ -14,11 +15,16 @@ from tokenspeed_kernel.numerics.torch.activation import (
     torch_situ_and_mul,
     torch_swiglu_oai,
 )
+from tokenspeed_kernel.numerics.torch.quantization import (
+    ue8m0_to_float,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.activation import silu_and_mul as dispatched_silu_and_mul
 from tokenspeed_kernel.ops.activation.triton import (
     _moe_finalize_gate_add_kernel,
     _relu2_kernel,
     fused_gate_sigmoid_mul_add,
+    moe_finalize_add_shared,
     moe_finalize_gate_add,
     relu2,
     sigmoid_mul,
@@ -27,8 +33,9 @@ from tokenspeed_kernel.ops.activation.triton import (
     swiglu_oai,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, assert_warmup_covers
 
 platform = current_platform()
 torch.manual_seed(42)
@@ -532,9 +539,59 @@ def test_moe_finalize_gate_add_matches_finalize_then_gate(
     )
 
     assert out.shape == (num_tokens, hidden_dim) and out.dtype == torch.bfloat16
-    # The kernel contracts each weighted add into an FMA; the reference rounds
-    # the product first, so a bf16 result may move by one ulp.
+    # The kernel issues each weighted add as an FMA; the reference rounds the
+    # product first, so a bf16 result may move by one ulp.
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 17, 600])
+def test_moe_finalize_gate_add_token_order_matches_identity_map(
+    num_tokens: int, device: str
+) -> None:
+    gemm2_out, _, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        num_tokens, 2560, 10, 0, torch.float32, device
+    )
+    identity = torch.arange(num_tokens * 10, device=device, dtype=torch.int32)
+    mapped = moe_finalize_gate_add(
+        gemm2_out, identity, weights, hidden, gate_weight, shared
+    )
+    # None: row token * top_k + k holds route k of the token.
+    token_order = moe_finalize_gate_add(
+        gemm2_out, None, weights, hidden, gate_weight, shared
+    )
+    torch.testing.assert_close(token_order, mapped, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("token_order", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens,hidden_dim,top_k,pad",
+    [(1, 2560, 10, 0), (17, 6144, 8, 0), (5, 3072, 8, 256)],
+)
+def test_moe_finalize_add_shared_is_the_gate_add_with_a_unit_gate(
+    num_tokens: int,
+    hidden_dim: int,
+    top_k: int,
+    pad: int,
+    token_order: bool,
+    with_shared: bool,
+    device: str,
+) -> None:
+    gemm2_out, permuted, weights, _, _, shared = _moe_finalize_inputs(
+        num_tokens, hidden_dim, top_k, pad, torch.float32, device
+    )
+    if token_order:
+        permuted = None
+    # sigmoid(hidden . gate) of a 2560+ sum rounds to 1.0 in FP32, so the gate
+    # add adds the shared output itself (a zero one leaves the routed sum).
+    ones = torch.ones(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+    gate = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
+    added = shared if with_shared else torch.zeros_like(shared)
+    expected = moe_finalize_gate_add(gemm2_out, permuted, weights, ones, gate, added)
+    actual = moe_finalize_add_shared(
+        gemm2_out, permuted, weights, shared if with_shared else None, hidden_dim
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_moe_finalize_gate_add_empty(device: str) -> None:
@@ -576,17 +633,100 @@ def test_moe_finalize_gate_add_compiles_once_across_batch_sizes(device: str) -> 
         spare = gemm2_out.new_zeros(spare_rows, gemm2_out.shape[1])
         moe_finalize_gate_add(torch.cat([gemm2_out, spare]), *args)
 
-    run(3, 0)
-    with assert_no_triton_compile(_moe_finalize_gate_add_kernel):
-        for num_tokens, spare_rows in ((1, 0), (1, 100), (16, 7), (37, 0), (300, 64)):
-            run(num_tokens, spare_rows)
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            run(3, 0)
+
+    # Decode sizes keep column programs; prefill sizes take one program per row.
+    assert_warmup_covers(
+        (_moe_finalize_gate_add_kernel,),
+        warm,
+        lambda case: run(*case),
+        ((1, 0), (1, 100), (16, 7), (37, 0), (300, 64), (600, 0), (4096, 13)),
+    )
 
 
-def test_moe_finalize_gate_add_reads_gemm2_rows_past_int32_offsets(
+class _GridRecorder:
+    def __init__(self, kernel: Any) -> None:
+        self.kernel = kernel
+        self.grids: list[tuple[int, ...]] = []
+
+    def __getitem__(self, grid: tuple[int, ...]) -> Any:
+        self.grids.append(tuple(grid))
+        return self.kernel[grid]
+
+
+def _force_finalize_layout(monkeypatch: pytest.MonkeyPatch, rows: bool) -> None:
+    monkeypatch.setattr(
+        activation_triton, "_FINALIZE_ROW_PROGRAM_MIN_COLUMNS", 0 if rows else 2**31
+    )
+    monkeypatch.setattr(
+        activation_triton, "_FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM", 0
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [3, 600])
+@pytest.mark.parametrize(
+    "hidden_dim,top_k,pad",
+    [(2048, 10, 0), (2560, 10, 0), (3072, 8, 256), (4096, 8, 0), (7168, 8, 0)],
+)
+def test_moe_finalize_gate_add_row_programs_match_column_programs(
+    num_tokens: int,
+    hidden_dim: int,
+    top_k: int,
+    pad: int,
     device: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One program per row writes the same bits as 1024-column programs."""
+    inputs = _moe_finalize_inputs(
+        num_tokens, hidden_dim, top_k, pad, torch.bfloat16, device
+    )
+    recorder = _GridRecorder(_moe_finalize_gate_add_kernel)
+    monkeypatch.setattr(activation_triton, "_moe_finalize_gate_add_kernel", recorder)
+    _force_finalize_layout(monkeypatch, rows=True)
+    rows = moe_finalize_gate_add(*inputs)
+    _force_finalize_layout(monkeypatch, rows=False)
+    columns = moe_finalize_gate_add(*inputs)
+
+    assert recorder.grids == [
+        (num_tokens, 1),
+        (num_tokens, (hidden_dim + 1023) // 1024),
+    ]
+    assert torch.count_nonzero(rows) > 0
+    assert torch.equal(rows, columns)
+
+
+@pytest.mark.parametrize("hidden_dim", [1024, 2048, 2560, 4096, 7168])
+def test_moe_finalize_gate_add_rows_take_one_program_once_columns_fill_the_gpu(
+    hidden_dim: int, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _GridRecorder(_moe_finalize_gate_add_kernel)
+    monkeypatch.setattr(activation_triton, "_moe_finalize_gate_add_kernel", recorder)
+    columns = (hidden_dim + 1023) // 1024
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    floor = activation_triton._FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM * sms
+    # The last token count whose column grid stays below the floor, and the next one.
+    below = (floor - 1) // columns
+    for num_tokens in (1, below, below + 1):
+        moe_finalize_gate_add(
+            *_moe_finalize_inputs(num_tokens, hidden_dim, 8, 0, torch.bfloat16, device)
+        )
+    row_programs = columns >= activation_triton._FINALIZE_ROW_PROGRAM_MIN_COLUMNS
+    expected = [(1, columns), (below, columns)]
+    expected.append((below + 1, 1 if row_programs else columns))
+    assert recorder.grids == expected
+
+
+@pytest.mark.parametrize("rows", [False, True])
+def test_moe_finalize_gate_add_reads_gemm2_rows_past_int32_offsets(
+    rows: bool,
+    device: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Routes to gemm2_out rows past 2^31 elements finalize like the same rows
     in a small pool."""
+    _force_finalize_layout(monkeypatch, rows)
     num_tokens, hidden_dim, top_k = 2, 2560, 10
     near, permuted, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
         num_tokens, hidden_dim, top_k, 0, torch.bfloat16, device
@@ -656,13 +796,6 @@ def test_situ_and_mul_preallocated_out(device: str) -> None:
 # --- fused_swiglu_fp8_ue8m0 tests ---
 
 
-def _unpack_ue8m0(packed: torch.Tensor, num_groups: int) -> torch.Tensor:
-    bytes_ = torch.stack(
-        [(packed >> (8 * i)) & 0xFF for i in range(4)], dim=-1
-    ).flatten(-2)[..., :num_groups]
-    return torch.exp2(bytes_.float() - 127.0)
-
-
 @pytest.mark.skipif(not platform.is_nvidia, reason="requires float8_e4m3fn CUDA")
 @pytest.mark.parametrize("shape", [(1, 1024), (7, 1024), (128, 3584), (333, 1280)])
 @pytest.mark.parametrize("limit,alpha,beta", [(0.0, 1.0, 0.0), (7.0, 1.702, 1.0)])
@@ -682,7 +815,7 @@ def test_fused_swiglu_fp8_ue8m0_matches_reference(
 
     ref_q, ref_scale = torch_fused_swiglu_fp8_ue8m0(gate_up, limit, alpha, beta)
     num_groups = out.shape[1] // 128
-    got_scale = _unpack_ue8m0(packed_scale, num_groups)
+    got_scale = ue8m0_to_float(unpack_ue8m0_words(packed_scale, num_groups))
 
     torch.testing.assert_close(got_scale, ref_scale, rtol=0, atol=0)
     dequant = out.float().view(out.shape[0], num_groups, 128) * got_scale[..., None]

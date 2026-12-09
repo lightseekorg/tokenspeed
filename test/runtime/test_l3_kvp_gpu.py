@@ -113,6 +113,8 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
 
     executor = HostCacheExecutor(
         Pool(),
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
         l2_tier=True,
         host_ratio=1,
         host_size_gb=0,
@@ -126,6 +128,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         # These owner processes run sequentially without a process group.
         nprocs_per_node=1,
         world_cpu_group=None,
+        block_alignment=1,
     )
     config = json.loads(os.environ["MOONCAKE_GPU_TEST_CONFIG"])
     assert config["global_segment_size"] == 0 and config["protocol"] == "rdma"

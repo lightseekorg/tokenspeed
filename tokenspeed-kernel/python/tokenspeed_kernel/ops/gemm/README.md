@@ -3,6 +3,19 @@
 TRT-LLM's DeepSeek V3 fused-A projection and cuBLASLt NVFP4 GEMM provider are
 built into tokenspeed-kernel's CUDA extension, adapted from TensorRT-LLM.
 
+## BF16 projection-add3
+
+`kimi3_latent_projection_add3` selects `cute_dsl` automatically for Blackwell
+BF16 inputs with the TMA-required alignment. Explicit `solution="cute_dsl"`
+selects the same implementation. `thirdparty/cute_dsl/linear_add3.py` launches
+a CUTLASS-based projection with two residual additions, using the MLA GEMM+gate
+pipeline as its foundation.
+The projection rounds to BF16 before FP32 residual additions and the BF16 store.
+The launcher selects tiles and residual loads from the row count and GEMM aspect
+ratio. Startup kernel warmup compiles and loads the finite configurations for
+each model weight; row counts and strides remain runtime arguments. The launcher
+honors the process PDL setting.
+
 ## Blackwell block-FP8 automatic selection
 
 For standard FP32-scaled 128x128 block-FP8 GEMM on SM10x, automatic selection
@@ -43,20 +56,33 @@ therefore remains eligible for optimized GEMM; prequantized strided FP8 operands
 still require a compatible fallback.
 The same applies to UE8M0 group-32 online quantization when the dense input
 has unit inner stride; that quantizer supports row strides and emits contiguous
-FP8 values.
+FP8 values. A kernel with the `a16_activations` feature takes the 16-bit rows
+instead and `mm` skips the quantizer: on gfx950 the FP32-scaled block GEMM
+(`gluon_mm_fp8_blockscale_gfx950`) quantizes them itself, bitwise as the
+token-group quantizer does, in its decode kernel at the shapes where that
+measured faster (AMD ops README).
 
 Output and scale constraints differ by backend. CuTe-DSL and DeepGEMM require
 a contiguous output; CuTe-DSL also requires 16-byte alignment. Triton writes
 using output strides; FlashInfer can copy a temporary result into a strided or
 unaligned output. The common `mm` API still requires
 the output's innermost stride to be one. DeepGEMM also requires contiguous
-weight scales; FlashInfer and CuTe-DSL normalize their scale layouts internally.
+weight scales; FlashInfer normalizes its scale layouts internally.
 For 128x128 block FP8, both CuTe-DSL and FlashInfer require 16-byte-aligned A/B
 pointers. A contiguous offset view that breaks this alignment falls back to
 Triton. CuTe-DSL selection also requires aligned scale pointers; an unaligned
 scale view falls back to FlashInfer where its M range permits, or Triton.
 This scale check is conservative even when a layout copy would align the view.
 Online quantization supplies freshly allocated, aligned activations and scales.
+
+Activation-scale storage is part of selection. CuTe-DSL reads MN-major scales
+(`stride(0) == 1`) in place and FlashInfer reads K-major ones; each registration
+declares this as `a_scales_layout`, and `mm` derives the trait from `A_scales`.
+A one-row or one-column tensor fits both. Callers that quantize first ask
+`mm_activation_scale_layout` which layout the selected kernel reads, so neither
+the quantizer nor the GEMM copies scales into another layout. Online
+quantization writes K-major scales and transposes them explicitly when the
+selected kernel reads MN-major.
 
 ## Dense FP32 output
 
@@ -76,6 +102,30 @@ than one row only for measured shapes, through its `mnk_problem_filter`.
 
 On CDNA4, ordinary GEMM dispatch admits the measured single-row
 `[1,8192] @ [4608,8192].T` projection alongside the existing multirow cases.
+The gfx950 skinny GEMM, `gluon_mm_a16w16_skinny_gfx950`, is an `mv` kernel
+too: its `mnk_problem_filter` admits only the weight shapes and row counts it
+was measured on, and a row's bits there do not depend on the other rows of the
+batch. It needs 16-byte-aligned operands and output and declares the
+`operands_aligned_16` and `out_aligned_16` traits, which `mv` and `mm`'s `mv`
+branch supply: an offset view selects what it would without this kernel.
+Supplying them reads tensor addresses only on a platform that registers a
+kernel declaring them; other CUDA platforms and CPU read none.
+Like every `mv` kernel it is selected by the row count alone, in any forward.
+Startup kernel warmup compiles its binaries from any `mm` call that meets
+such a weight (`warm_gluon_mm_a16w16_skinny`, beside the TGV warm hook), so
+the row counts it takes need not run before serving; outside warmup the
+hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
+`gluon_mm_a16w16_pipelined_gfx950`, is an `mv` kernel of the same kind (row
+ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
+it ranks ahead of the decode GEMM and behind the GEMVs.
+`warm_gluon_mm_a16w16_decode`
+does the same for the gfx950 decode GEMM: it compiles every config the weight
+has, measured or derived from its shape, whose row buckets a startup may not
+all reach. Both hooks
+fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
+other way than through a direct `mv`, a `plan`, `solution`, or `override`, or
+a GEMM outside `mm` compiles the missed binaries at their first launch,
+unless it runs a row count that selects them. The AMD ops README records the kernel's contract.
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
 
@@ -117,59 +167,74 @@ tile instead of cuBLASLt when all of these hold:
   (`BF16_GEMM_MAX_M`), `mm` takes FlashInfer's joint BF16
   GEMM (`flashinfer_bf16_gemm`) instead, in which FlashInfer's tuner chooses
   among its TGV and CuTe DSL tactics (CuTe DSL only on SM107; above).
-- `TGV_DECODE_MIN_K <= K <=` the architecture's `max_k` in `TGV_DECODE_WINDOWS`
-  (2048 <= K <= 3072 on SM100 and SM103, up to 6144 on SM107; below)
-- This rank's weight takes at most the window's `max_weight_bytes` (16 MiB on
-  SM100 and SM103, 32 MiB on SM107).
-- On SM107, the weight has at least the window's `min_n` rows (512, the fewest
-  measured; below).
-- One of the pinned tiles covers the GEMM in one wave, or, on SM107, with at
-  most half as many CTAs as SMs (below).
+- `K >= TGV_DECODE_MIN_K` (2048), and this rank's weight fits in L2.
+- `select_tgv_decode_tile` finds a tile for the GEMM (below).
 - PDL is enabled (`pdl_enabled()`, which the server's `--disable-pdl` turns
   off).
 - The operands meet the joint BF16 contract (`flashinfer_joint_bf16_supported`):
   contiguous, 32-byte aligned, K a multiple of 8 (of 128 on SM107, where the
-  joint path pins CuTe DSL).
+  joint path pins CuTe DSL), and, on SM107, N <= 8192 or a weight of at most
+  96 MiB.
 - Serving has not started (`is_serving()`).
+
+`kimi3_qkvfab_projection`, K3's KDA input projection, sends the rows its own
+dispatch leaves to cuBLASLt through the same route.
 
 Under PDL, TGV loads weight tiles while the producer kernel still runs and
 waits only before loading activations; cuBLASLt starts loading after the
 producer finishes. FlashInfer's tactic profiling times each GEMM alone and
-cannot see that overlap, so `select_tgv_decode_tile` chooses the tile itself:
-of the 2-CTA tiles of 128 weight rows by 16, 32, or 64 activation rows, each
-with the most stages that fit in shared memory, the first whose grid has at
-most one CTA per SM. SM107's larger shared memory fits more stages (18, 16 and
-13 against 12, 11 and 9), and there the first tile whose grid has at most one
-CTA per two SMs wins. A GEMM for which none fits keeps cuBLASLt, and so does
-every GEMM without PDL, which has no overlap to gain. The choice depends only
-on the architecture, M, N, K, the weight size, the SM count, and the PDL
-setting.
+cannot see that overlap, so `select_tgv_decode_tile` chooses the tile itself.
+The choice depends only on M, N, K, the weight size, the SM count, the shared
+memory each TGV CTA launches with, the L2 size and the PDL setting:
 
-The K window is measured, not derived: on GB300, in a captured PDL chain of an
-RMSNorm and this GEMM on a weight cold in L2, TGV beat cuBLASLt on most shapes
-with K in the window, by up to 1.30x. Outside it TGV lost on many shapes, down
-to 0.73x cuBLASLt's speed, mainly at K of 512 to 1024 and at K >= 4096 with
-few weight rows; at K = 1536 it also lost on some shapes (down to 0.92x).
+- The tiles are 2-CTA tiles of 128 weight rows by 16, 32, 64 or 128
+  activation rows (`tgv_decode_tiles`), each with as many stages as the
+  shared memory holds: 12, 11, 9 and 7 in 227 KiB (SM100, SM103), and 18,
+  16, 13 and 10 in 327 KiB (SM107). A stage holds 128 K-columns of the CTA's
+  64 weight rows and of half the activation rows.
+- TGV has no split-K and gives each CTA a whole SM. While the producer runs,
+  each CTA stages the first `stages * 128` columns of its weight rows. When
+  the deepest tile stages at least half of K (K <= 3072 on SM100 and SM103,
+  K <= 4608 on SM107), the first of the 16-, 32- and 64-row tiles whose grid
+  fits in one wave and holds at most `TGV_DECODE_STAGED_BYTES` (36 MiB) of
+  pipelines wins: up to one wave on SM100 and SM103, 112 CTAs on a 212-SM
+  GPU.
+- Otherwise most of K streams after the producer, each weight tile's K on
+  one CTA. Weights of fewer than `TGV_DECODE_MIN_ROWS_PER_SM` (10) rows per
+  SM keep cuBLASLt. Others take the first of the four tiles within the same
+  pipeline bound; weights of at least twice as many rows may take the
+  one-wave tile whose grid has the fewest CTAs.
 
-SM107's window comes from the same chain on a 212-SM VR200, over M = 48 to 512,
-N = 512 to 8192 and K = 1536 to 8192. Below 512 weight rows TGV lost up to 26%
-at K = 5120 to 6144, so SM107 routes only measured row counts. With the SM107
-tiles and grids of at most half the SMs, TGV took 4.4% less time than cuBLASLt
-summed over the 96 shapes, up to 1.7x faster (2560 x 6144 at 96 rows), and lost
-at most 8% (1280 x 2560 at 192 rows). Grids of up to one wave instead lost up
-to 22% at many rows, and at K = 8192 with 512 weight rows TGV lost up to 28%.
-In the decode steps of a quantized model that keeps such projections in BF16,
-the routed GEMMs took 3.7% of the step less time at 64 rows and 1.9% at 128
-rows.
+A GEMM for which none fits keeps cuBLASLt, and so does every GEMM without
+PDL, which has no overlap to gain.
 
-The weight limit and the K window are bounds on shape, not a list of layers.
-On a quantized checkpoint, the BF16 GEMMs that reach them are the small
-projections the checkpoint leaves unquantized; the route was measured end to
-end only in such a model's decode graphs. On a BF16 checkpoint they also admit
-dense projection shards under tensor parallelism, not measured in a model: at
-TP4, a model with hidden size 3072 and 8 KV heads of 128 has a 7.5 MiB fused
-QKV shard (K = 3072), routed up to M = 448 on 148 SMs, while its output
-projection shard (K = 768) keeps cuBLASLt.
+The bounds are measured in a captured PDL chain of an RMSNorm and the GEMM on
+a weight cold in L2. On GB300, TGV beat cuBLASLt on most shapes with
+2048 <= K <= 3072 and weights up to 16 MiB, by up to 1.30x. It lost on many
+shapes at K of 512 to 1024, on some at K = 1536 (down to 0.92x), and at
+K >= 4096 with few weight rows, down to 0.73x at K = 7168 with 160 rows.
+There the rule routes the same GEMMs to the same tiles as the window it
+replaced; it adds weights above 16 MiB, and K above 3072 for weights of at
+least 10 rows per SM, which GB300 has not measured.
+
+On a 212-SM GPU the chain covered 92 weights, N = 64 to 12288 and K = 512 to
+8192, at M = 48 to 512. Over these 736 GEMMs the rule took 5.6% less time
+than cuBLASLt, against 1.9% for the window it replaced (K <= 6144, at most
+32 MiB and at least 512 rows, grids of half the SMs). Grids beyond the
+pipeline bound lost up to 26% when K was half staged (512 x 2560 at 384
+rows). Weights of fewer than 10 rows per SM lost up to 30% at K >= 6144,
+and a weight larger than L2 (12288 x 7168) lost too. K3.1's KDA input
+projection shard at TP8 (6288 x 7168, 86 MiB) takes the 64-row tile up to 64
+rows and the 128-row tile from 65 to 256 rows: 12.6 against 15.6 us at 128
+rows, 14.7 against 16.7 at 192 and 15.2 against 17.9 at 256. At 384 and 512
+rows no tile fits in one wave, and cuBLASLt, faster there, stays.
+
+These are bounds on shape, not a list of layers. On a quantized checkpoint,
+the BF16 GEMMs that reach them are the projections the checkpoint leaves
+unquantized. On a BF16 checkpoint they also admit dense projection shards
+under tensor parallelism: at TP4, a model with hidden size 3072 and 8 KV
+heads of 128 has a 7.5 MiB fused QKV shard (K = 3072), routed up to M = 448
+on 148 SMs, while its output projection shard (K = 768) keeps cuBLASLt.
 
 The serving gate has a different reason than the joint path's, which
 compiles once per row count. TGV compiles once per tile, but the route was
@@ -183,7 +248,7 @@ A TGV tactic id is a position in FlashInfer's tactic table, so
 `resolve_tgv_tactics` finds the tiles by shape. If the installed FlashInfer
 lacks one of them or its TGV launcher, a warning is logged once and these
 GEMMs keep cuBLASLt. TGV compiles once per tile, PDL setting, and operand
-layout, never per shape. `kernel_warmup` compiles the three tiles at startup.
+layout, never per shape. `kernel_warmup` compiles the four tiles at startup.
 Pipeline parallelism skips kernel warmup; there, the eager passes before each
 graph capture compile the tiles that graph uses. Either way, no tile compiles
 per row count, during capture, or while serving.
@@ -208,20 +273,32 @@ either kind (rocBLAS ones are named `Gemm_Rocblas_*`).
 
 `hipblaslt.py` is the runtime entry point; the loader, the stack check and the
 tuning tool are in `_hipblaslt/tuning.py`. Tuned files are committed in
-`_hipblaslt/configs/`, one per GPU, named like the Triton kernel configs after
-`torch.cuda.get_device_name()` with spaces replaced by underscores, such as
-`device_name=AMD_Instinct_MI355X.csv`. Serving loads the file of its GPU
-automatically, through `hipblaslt.py`, once per process and before graph
-capture, and replays it read-only through PyTorch TunableOp. GEMMs the file
-does not list keep the default solution. Serving never rewrites the file, and
-tunes only with the opt-in switch below. A GPU without a file keeps the
-defaults.
+`_hipblaslt/configs/`, one per GPU architecture:
+`gcn_arch=`*`architecture`*`.csv` serves every GPU whose `gcnArchName` equals
+the file's `GCN_ARCH_NAME` stamp. A file has one section per software stack:
+the `Validator` rows TunableOp writes (PyTorch, HIP, hipBLASLt and rocBLAS
+builds, and the architecture), then the GEMM rows tuned on that stack, so the
+ROCm 7.2 and TheRock builds each keep their own rows. TunableOp checks
+solutions against the stamp, and the file is chosen by the architecture stamp
+alone, never by `torch.cuda.get_device_name()`, which some drivers report as a
+generic `AMD Radeon Graphics`. Every GPU model of an architecture
+loads the same solution rows. A row may change result
+bits against the default solution, within BF16 rounding, but it must be
+correct on every GPU model of the architecture and not slower than the
+default on any of them.
 
-A results file is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS
-versions and the GPU architecture stamped in its `Validator` rows. On any
-mismatch the whole file is ignored with one warning and every GEMM keeps the
-default. Regenerate the file after changing the stack, on an idle GPU of the
-serving type, for each weight shape `N x K` and each row count to cover
+Serving loads its GPU's architecture file (`find_hipblaslt_tuned_file`)
+automatically, through `hipblaslt.py`, once per process and before graph
+capture, and replays the section of the running stack read-only through
+PyTorch TunableOp. GEMMs the section does not list keep the default solution. Serving never rewrites the file, and
+tunes only with the opt-in switch below. An architecture without a file logs a
+warning that its GEMMs run untuned and keeps the defaults.
+
+A section is valid only for the PyTorch, HIP, hipBLASLt and rocBLAS versions
+and the GPU architecture stamped in its `Validator` rows. When no section
+matches the running stack, the file is ignored with one warning and every GEMM
+keeps the default. Tune a section for each serving stack, on an idle GPU of
+the serving type, for each weight shape `N x K` and each row count to cover
 (captured verify or decode token counts):
 
 ```bash
@@ -230,12 +307,15 @@ python -m tokenspeed_kernel.ops.gemm._hipblaslt.tuning --dtype bfloat16 \
     --rows 64,128,192,256,384,512
 ```
 
-Without `--out`, the tool writes this GPU's file in `_hipblaslt/configs/`. If
-the file exists with the running stack's stamp, its GEMMs are kept and only
-new ones are timed, so one file can cover several models; on another stack
-the tool stops, and the file must be deleted to re-tune. Tuning rotates
-weight copies through `--cold-bytes`, so each timing reads the weight from
-HBM as a serving step does. Another solution can sum K in another order, so
+Without `--out`, the tool writes the architecture file of the GPU it runs on
+in `_hipblaslt/configs/`. If the file has a section with the running stack's
+stamp, its GEMMs are kept and only new ones are timed; otherwise the tool adds
+a section. Sections of other stacks are kept as they are; delete a section to
+re-tune its GEMMs. Before committing new rows,
+check each on every GPU model of the architecture: drop a row that is slower
+than the default on any of them. Tuning rotates weight copies through
+`--cold-bytes`, so each timing reads the weight from HBM as a serving step
+does. Another solution can sum K in another order, so
 results differ from the default within BF16 rounding.
 
 To cover GEMMs the file does not list without regenerating it, such as a new
@@ -244,8 +324,9 @@ During kernel warmup, before graph capture, serving then runs one eager
 decode step per captured batch size inside `hipblaslt_online_tuning()`:
 TunableOp times every solution of each GEMM it has no entry for, with the
 same rotating cold-weight buffer as the tool (512 MiB), and keeps the
-fastest. GEMMs the file lists are not re-timed, and a file from another stack
-is still ignored, so then every GEMM of those steps is tuned. Tuning stops
+fastest. GEMMs the loaded section lists are not re-timed, and a file with no section
+for the running stack is still ignored, so then every GEMM of those steps is
+tuned. Tuning stops
 before capture; the picks stay in the process and nothing is written, the
 committed file included. The cost is startup time on every start and every
 rank, and picks may differ between starts and ranks within BF16 rounding;
@@ -258,6 +339,21 @@ channel and dynamically quantize activations per token. This scale format is
 distinct from block scaling. Native FP8 matrix arithmetic uses FP32
 accumulators but need not match sequential FP32 arithmetic.
 The small-row Triton and PyTorch rowwise GEMMs support NVIDIA SM100 and newer.
+
+`mm(x, w.t(), B_scales=s, quant="fp8")` with 16-bit `x` quantizes the rows
+per token (`quantize_fp8(granularity="token")`) and then runs the selected
+FP8 GEMM, which receives the `a_online_fp8` trait. A kernel with the
+`a16_activations` feature takes the 16-bit rows instead and multiplies them
+as they are. On gfx950 that is the FP8-weight decode GEMV
+(`gluon_mm_fp8_channel_gemv_gfx950`) at the decode rows where it measured
+faster: there the weight read sets the time, so quantizing the activations
+would only add a launch and a rounding. The result is the weight-only FP8
+product (more precise than the W8A8 one, not bit-identical to it); a decode
+row and a prefill row of the same token can therefore differ in the last
+bits, as they already can between any two GEMMs. Past those rows, the skinny
+FP8 GEMM, the Triton row-wise GEMM or, for prefill rows of the measured
+shapes, the Gluon per-channel GEMM (`gluon_mm_fp8_channel_gfx950`) run on the
+quantized rows. The AMD ops README documents these kernels and their shapes.
 
 ## Startup tuning coverage
 
@@ -313,9 +409,34 @@ BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight
 scales) reads directly, so no quantization kernel runs between the two.
 
-DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
+On Ascend 950, DeepGEMM-Ascend reads the grouped and dense weight scales as
+int16 views of the canonical UE8M0 bytes. After inverse RoPE, CANN quantizes
+32-channel activation blocks. The grouped FP8 einsum writes E4M3 output and
+int16 scales directly to the dense FP8 GEMM. The dense projection returns
+BF16. The two projections share the scale layout through
+`prepare_fp8_projection(..., upstream_scales=...)`. This path exercises the
+one-token and maximum-token shapes at warmup. Standalone V4.1 dense
+projections use the same registered operation. A BF16 input is quantized
+in 32-channel groups, while a prequantized input passes its existing scale
+bytes. Main and index Q can share one GEMM when both consume the same
+normalized query rows. The combined operand stores the two canonical
+checkpoint weights and scales in adjacent rows.
+
+On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
+
+## MXFP8 (1x32 UE8M0) startup warmup
+
+`flashinfer_mm_mxfp8` uses FlashInfer's CuTe DSL runner, which compiles each
+tactic, and its cluster probe, on first execution. When startup loads a
+persisted autotune cache or runs without autotuning, only the warmup batch's
+row count runs. During `kernel_warmup(enabled=True)`, each new
+`(device, N, K, dtype, out_dtype)` shape also runs FlashInfer's hybrid token
+buckets up to `max(M, get_autotune_max_num_tokens())` under lookup-only
+`autotune(tune_mode=False, ...)`. Every cached or default serving tactic then
+compiles before serving starts, without profiling; its scratch rows are freed
+when the call returns.
 
 ## Small-N BF16 Split-K policy
 
@@ -334,3 +455,87 @@ The ordinary `mm` wrapper applies bias. The kernel preserves a supplied output
 and rejects unsupported scale arguments. Its cached callable uses runtime row
 counts, so changing M does not add specializations. The provider is optional;
 builds without this FlashInfer module retain the existing registered kernels.
+
+## Cluster split-K projection
+
+On SM107, `cute_dsl_splitk_projection` serves two Kimi K3 MoE front
+projections at decode widths above the K3 decode chain: the routed latent
+shard, written straight into the multicast mailbox's strided rows, and the
+shared-expert gate/up. It runs the K3 decode chain's vendored cluster split-K
+with every TMA descriptor a kernel parameter, so it keeps no device state. Each
+cluster reduces its K slices through DSMEM and stores once, every BF16 pair as
+one 32-bit word, so the mailbox's 32-bit Lamport poll never sees half a word.
+`splitk_projection_tactic` derives the tactic from the shape and the GPU: four
+token tiles (rows per tile rounded up to 16), one 64-row weight tile per CTA,
+the deepest K split in {4, 2, 1} whose grid fits half the SMs (the two
+projections run beside each other on two streams), and the deepest pipeline
+the shared memory holds. On that budget the shared gate/up's 24 weight tiles
+run unsplit (whole-K); only the latent's 7 tiles split K.
+
+Each caller passes the rows at which the split-K beat cuBLASLt's pick. The
+latent serves 65 to 192 rows: there cuBLASLt runs a split-K GEMM plus a
+`splitKreduce` kernel that writes the multicast mailbox, 7.0 + 5.0 us against
+6.4 us at 128 rows in a TP8 profile of the served model (one rank, SM107), and
+the two projections started together on one GPU took 12.0 us against 15.3 us
+at 192 rows. At 256 rows the latent alone was faster in situ (10.6 us against
+7.0 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's
+whole-K shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
+rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
+runs it whole-K.
+
+Other rows keep cuBLASLt, and weights wider than 1536 rows were not measured.
+
+Once serving, a tactic startup did not compile is declined, so no batch shape
+compiles on the forward thread.
+
+Each output is the FP32 sum of the same products in another order, rounded once
+to BF16.
+
+The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
+another summation order changes the choice on near-ties (7 of 268,800 tokens
+with real router weights).
+
+## Weight-only block FP8 with BF16 activations
+
+`plan_w8a16_fp8_block_mm` binds the `gemm/w8a16_fp8_block_mm` operation
+once for a layer's input/output dimensions and numerical envelope. Its leaf
+accepts contiguous E4M3 `[N, K]` codes, FP32 `[ceil(N/128), ceil(K/128)]`
+scales and BF16 `[M, K]` input rows, and writes BF16 `[M, N]` output.
+It must compute with weights rounded as `BF16(FP32(code) * scale)` and
+preserve the selected envelope, without quantizing activations or retaining
+a decoded weight copy. A fused provider may use a different reduction order
+from a dense BF16 GEMM; bitwise equality across providers is not required.
+A provider declaring `batch_invariant` must preserve each row's result when
+the batch changes.
+
+The leaf calling convention is positional: `leaf(x_contiguous, codes, scales,
+out)`. All four tensors are contiguous with 16-byte-aligned base pointers;
+`out` is a preallocated BF16 `[M, N]` tensor that the leaf must write in place.
+Its return value is ignored. The wrapper skips the leaf for `M == 0` and
+returns an empty output. Optional bias
+is added in place by the wrapper after the projection and is never passed to
+the leaf; the wrapper returns the same output storage.
+
+The `operands_aligned_16`, `scales_aligned_16` and `out_aligned_16` traits
+guarantee base-pointer alignment only. A provider requiring aligned row starts
+must constrain the static `n`/`k` traits so its row byte widths, including
+`4 * ceil(K / 128)` for scales, satisfy that requirement.
+
+The fixed plan includes operand, scale and output base-pointer alignment. For
+fused dispatch, canonical codes and scales must already have 16-byte-aligned
+base pointers. The runtime validates this when processing loaded weights so
+misaligned storage fails before serving. Loading and dispatch share
+`validate_w8a16_fused_weight_alignment` from this kernel module.
+The wrapper also rejects unaligned
+weight views instead of copying the full weight on every forward. It normalizes
+only activation rows into aligned contiguous storage and validates the actual
+pointers before dispatch.
+Already aligned contiguous inputs pass through without a copy. The composite
+decoder keeps accepting unaligned weight views.
+
+Providers declare hardware, alignment and batch-invariance requirements in
+the registry. When no fused leaf supports the layer, the planner retains
+the existing block decoder plus planned BF16 GEMM, including partial blocks.
+This compatibility choice does not depend on the serving batch size; an
+explicit unavailable kernel override still fails. Both paths read canonical
+codes and scales on every forward, including after in-place weight updates.

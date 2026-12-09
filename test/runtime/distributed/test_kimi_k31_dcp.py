@@ -29,20 +29,24 @@ step exchanges candidates and partials over NCCL.
 import sys
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 _TEST_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_TEST_DIR))  # ``ci_system``
 sys.path.insert(0, str(_TEST_DIR.parent))  # ``test.runtime.*``
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=240, suite="runtime-2gpu")
+register_cuda_ci(est_time=240, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _HEADS = 12
+# A rank may still compile a cold kernel for minutes while its peer waits.
+_GROUP_TIMEOUT_S = 600
 
 
 def _rank_heads(attention, rank: int) -> None:
@@ -123,7 +127,8 @@ def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 def _prepare_value_tail():
     """Prepare the KVP group's decode exchange with the fused value tail.
 
-    As the device setup does; returns a patch that counts the tail's calls.
+    As the device setup does; returns the tail and a patch that counts its
+    projecting calls.
     """
     from unittest import mock
 
@@ -141,9 +146,14 @@ def _prepare_value_tail():
     process_group_manager.register_process_group(
         "gloo", group, dist.new_group(backend="gloo")
     )
-    comm.prepare_decode_exchange(group, 120, value_heads=_HEADS, decode_rows=64)
-    return mock.patch.object(
-        DcpValueTail, "__call__", autospec=True, side_effect=DcpValueTail.__call__
+    comm.prepare_decode_exchange(
+        group, _GROUP_TIMEOUT_S, value_heads=_HEADS, decode_rows=64, float_words=True
+    )
+    return (
+        comm._VALUE_TAILS[group],
+        mock.patch.object(
+            DcpValueTail, "__call__", autospec=True, side_effect=DcpValueTail.__call__
+        ),
     )
 
 
@@ -202,11 +212,20 @@ def _selection_case(
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
-        with _prepare_value_tail() as tail_calls:
+        tail, projecting = _prepare_value_tail()
+        torch.cuda.synchronize()
+        before = int(tail.mailbox.ctrl[0])
+        with projecting as tail_calls:
             *outputs, (slots, counts) = _prefill_then_decode_twice(
                 *sharded, hidden, **run
             )
-        assert tail_calls.call_count
+        torch.cuda.synchronize()
+        launches = int(tail.mailbox.ctrl[0]) - before
+        # A projecting tail fuses an owned top-k; else it merges, then projection runs.
+        if tail.project and sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa):
+            assert tail_calls.call_count
+        else:
+            assert launches and not tail_calls.call_count
     else:
         *outputs, (slots, counts) = _prefill_then_decode_twice(*sharded, hidden, **run)
     *expected, (expected_slots, expected_counts) = _prefill_then_decode_twice(
@@ -227,6 +246,73 @@ def _selection_case(
     # gfx950 scores KVP candidates with the Triton leaf and one rank with Gluon's.
     if current_platform().is_amd:
         return
+    assert torch.equal(counts, expected_counts)
+    for row in range(spec_width):
+        live = int(counts[row])
+        assert sorted(slots[row, :live].tolist()) == sorted(
+            expected_slots[row, :live].tolist()
+        )
+    for got, reference in zip(outputs, expected, strict=True):
+        _assert_close_to_reference(got, reference.float(), fraction)
+
+
+def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
+    """An owned top-k's decode query is absorbed beside the indexer.
+
+    The absorption runs on the fork's stream beside the top-k on main, which
+    joins it before reading a rider. The round selects and attends as on one
+    stream, eagerly and replayed from a CUDA graph.
+    """
+    from test.runtime.test_kimi_k31 import (
+        _assert_close_to_reference,
+        _prefill_then_decode_twice,
+    )
+
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    hidden = torch.randn(
+        1200 + 2 * spec_width,
+        256,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device="cuda").manual_seed(7),
+    )
+    blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
+    run = dict(prompt=1200, spec_width=spec_width, blocks=blocks)
+    attention, *rest = _sharded_layer(
+        rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
+    )
+    expected = _prefill_then_decode_twice(attention, *rest, hidden, **run)
+    aux = torch.cuda.Stream()
+    fork = attention.decode_topk_fork = StreamFork(aux)
+    absorb = attention.forward_absorb_qkv_proj
+    select = attention._compute_decode_topk_indices
+    absorbed, selected = [], []
+
+    def record_absorb(*args, **kwargs):
+        absorbed.append(torch.cuda.current_stream())
+        return absorb(*args, **kwargs)
+
+    def record_select(*args, **kwargs):
+        rider = kwargs["query_rider"] is not None
+        selected.append((torch.cuda.current_stream(), rider, kwargs["rider_ready"]))
+        return select(*args, **kwargs)
+
+    # The prefill rewrites what the first round's decode read.
+    with patch.object(
+        attention, "forward_absorb_qkv_proj", record_absorb
+    ), patch.object(attention, "_compute_decode_topk_indices", record_select):
+        *outputs, (slots, counts) = _prefill_then_decode_twice(
+            attention, *rest, hidden, **run
+        )
+    # The eager step and the capture each absorb on the fork's stream.
+    assert absorbed.count(aux) == 2
+    assert len(selected) == 2
+    for stream, rider, ready in selected:
+        assert stream != aux
+        assert ready == (fork.join if rider else None)
+    *expected, (expected_slots, expected_counts) = expected
+    # The KVP selection's order, and with it the rounding, varies run to run.
     assert torch.equal(counts, expected_counts)
     for row in range(spec_width):
         live = int(counts[row])
@@ -264,9 +350,7 @@ def _prefix_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     _assert_close_to_reference(resumed, expected.float(), fraction)
 
 
-def _worker(
-    rank: int, rendezvous: str, case, kv_cache_dtype, spec_width, fraction, *extra
-):
+def _setup(rank: int, world_size: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     # Runtime imports may initialize CUDA, so select the rank's device first.
@@ -283,12 +367,16 @@ def _worker(
         "nccl",
         init_method=rendezvous,
         rank=rank,
-        world_size=2,
+        world_size=world_size,
         device_id=torch.device("cuda", rank),
-        timeout=timedelta(seconds=120),
+        timeout=timedelta(seconds=_GROUP_TIMEOUT_S),
     )
     mapping = Mapping(
-        rank=rank, world_size=2, attn_tp_size=2, attn_dp_size=1, attn_kvp_size=2
+        rank=rank,
+        world_size=world_size,
+        attn_tp_size=world_size,
+        attn_dp_size=1,
+        attn_kvp_size=world_size,
     )
     process_group_manager.register_process_group(
         "nccl", mapping.world_group, dist.group.WORLD
@@ -299,27 +387,15 @@ def _worker(
     # The dense delegate sizes its prefix chunks from the launch's chunk size.
     global_server_args_dict.update(mapping=mapping, chunked_prefill_size=8192)
     initialize_comm_backend(use_pynccl=False)
-    case(rank, kv_cache_dtype, spec_width, fraction, *extra)
-    # Clean runs only: after a failure a pending collective would make teardown wait.
-    dist.destroy_process_group()
 
 
-def _spawn(tmp_path, case, kv_cache_dtype, spec_width, fraction, *extra):
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two GPUs")
-    mp.spawn(
-        _worker,
-        args=(
-            f"file://{tmp_path / 'rendezvous'}",
-            case,
-            kv_cache_dtype,
-            spec_width,
-            fraction,
-            *extra,
-        ),
-        nprocs=2,
-        join=True,
-    )
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=600)
+    yield workers
+    workers.close()
 
 
 # One-GPU test tolerances: BF16 activations and probabilities; FP8 rows and queries.
@@ -332,37 +408,45 @@ _DTYPES = [
 
 @pytest.mark.parametrize("kv_cache_dtype, spec_width, fraction", _DTYPES)
 def test_kvp2_attention_matches_dense_mla_and_replays_in_a_decode_graph(
-    tmp_path, kv_cache_dtype, spec_width, fraction
+    ranks, kv_cache_dtype, spec_width, fraction
 ):
-    _spawn(tmp_path, _dense_case, kv_cache_dtype, spec_width, fraction)
+    ranks.run(2, _dense_case, kv_cache_dtype, spec_width, fraction)
 
 
 @pytest.mark.parametrize("fused_query", [False, True])
 @pytest.mark.parametrize("kv_cache_dtype, spec_width, fraction", _DTYPES)
 def test_kvp2_selects_and_attends_like_one_rank_holding_the_history(
-    tmp_path, kv_cache_dtype, spec_width, fraction, fused_query
+    ranks, kv_cache_dtype, spec_width, fraction, fused_query
 ):
-    _spawn(
-        tmp_path,
-        _selection_case,
-        kv_cache_dtype,
-        spec_width,
-        fraction,
-        fused_query,
-        False,
+    ranks.run(
+        2, _selection_case, kv_cache_dtype, spec_width, fraction, fused_query, False
     )
 
 
 @pytest.mark.parametrize("kv_cache_dtype, spec_width, fraction", _DTYPES)
 def test_kvp2_value_tail_merges_and_projects_like_one_rank(
-    tmp_path, kv_cache_dtype, spec_width, fraction
+    ranks, kv_cache_dtype, spec_width, fraction
 ):
     if torch.cuda.is_available() and torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
+        (10, 7),
     ):
-        pytest.skip("the fused decode value tail runs on SM100 and SM103")
-    _spawn(tmp_path, _selection_case, kv_cache_dtype, spec_width, fraction, False, True)
+        pytest.skip("the fused decode value tail runs on SM100, SM103 and SM107")
+    ranks.run(2, _selection_case, kv_cache_dtype, spec_width, fraction, False, True)
+    # The group keeps its decode exchange and value tail for its lifetime.
+    ranks.close()
+
+
+@pytest.mark.parametrize("kv_cache_dtype, spec_width, fraction", _DTYPES)
+def test_kvp2_absorbs_the_decode_query_beside_the_indexer(
+    ranks, kv_cache_dtype, spec_width, fraction
+):
+    from tokenspeed_kernel.platform import current_platform
+
+    if torch.cuda.is_available() and not current_platform().is_nvidia:
+        pytest.skip("only NVIDIA decode rounds fork the top-k")
+    ranks.run(2, _overlap_case, kv_cache_dtype, spec_width, fraction)
 
 
 @pytest.mark.parametrize(
@@ -371,6 +455,6 @@ def test_kvp2_value_tail_merges_and_projects_like_one_rank(
     [(torch.bfloat16, 1e-2), (torch.float8_e4m3fn, 3e-2)],
 )
 def test_kvp2_extend_over_a_cached_prefix_matches_one_prefill(
-    tmp_path, kv_cache_dtype, fraction
+    ranks, kv_cache_dtype, fraction
 ):
-    _spawn(tmp_path, _prefix_case, kv_cache_dtype, 1, fraction)
+    ranks.run(2, _prefix_case, kv_cache_dtype, 1, fraction)

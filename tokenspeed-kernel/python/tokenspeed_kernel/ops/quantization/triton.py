@@ -21,6 +21,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.compile_monitor import is_serving
 from tokenspeed_kernel.ops._triton_ptx import rcp_approx_ftz_f32
+from tokenspeed_kernel.ops.quantization._triton_fp8_rows import fp8_row_codes
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -831,6 +832,90 @@ def triton_quantize_fp8_per_token_portable(
     return values.reshape(shape), scales.reshape(*shape[:-1], 1)
 
 
+@triton.jit
+def triton_quantize_fp8_per_token_amax_div_kernel(
+    x_ptr, codes_ptr, scales_ptr, k, BLOCK: tl.constexpr
+):
+    # One program per row; the row is one block (k <= BLOCK).
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < k
+    values = tl.load(x_ptr + row * k + offsets, mask=mask, other=0.0).to(tl.float32)
+    codes, scale = fp8_row_codes(values, mask)
+    tl.store(codes_ptr + row * k + offsets, codes, mask=mask)
+    tl.store(scales_ptr + row, scale)
+
+
+@register_kernel(
+    "quantization",
+    "fp8_with_scale",
+    name="triton_quantize_fp8_per_token_amax_div",
+    solution="triton",
+    features={"token_fp8_amax_div"},
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
+    traits={
+        "granularity": frozenset({"token"}),
+        "scale_encoding": frozenset({"float32"}),
+    },
+    # Below the shared token quantizer: only callers asking for this recipe
+    # (required_features={"token_fp8_amax_div"}) select it.
+    priority=Priority.PORTABLE,
+)
+def triton_quantize_fp8_per_token_amax_div(
+    x: torch.Tensor,
+    *,
+    granularity: str,
+    group_size: int | None,
+    scale_encoding: str,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The small-M FP8 GEMMs' quantize step, not a general token recipe.
+
+    The scale is ``max(row amax / 448, 1e-12)`` and the codes are
+    ``x / scale`` rounded once to nearest even, both by IEEE FP32 division
+    (``_triton_fp8_rows.fp8_row_codes``), the row code the weight conversion
+    and the layer boundary's FP8 copy share bit for bit; the shared token
+    quantizer multiplies by a rounded reciprocal instead, so it could not
+    match them. ``x`` must be finite; a row holding an infinite or NaN
+    element gets an unspecified scale and codes.
+
+    Args:
+        x: ``[M, K]`` BF16 or FP16 activations, contiguous.
+        granularity: Must be ``"token"``.
+        group_size: Must be None.
+        scale_encoding: Must be ``"float32"``.
+        enable_pdl: Must be False.
+
+    Returns:
+        FP8 E4M3 ``[M, K]`` codes and FP32 ``[M, 1]`` dequant scales.
+    """
+    if (
+        granularity != "token"
+        or group_size is not None
+        or scale_encoding != "float32"
+        or enable_pdl
+        or x.dim() != 2
+        or not x.is_contiguous()
+    ):
+        raise ValueError(
+            "the amax-division FP8 token quantizer takes a contiguous 2-D x, "
+            "token granularity, float32 scales and no PDL"
+        )
+    m, k = x.shape
+    codes = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+    if m:
+        triton_quantize_fp8_per_token_amax_div_kernel[(m,)](
+            x, codes, scales, k, triton.next_power_of_2(k), num_warps=8
+        )
+    return codes, scales
+
+
 # The widest SwiGLU half (intermediate size) one program holds: a row per
 # program, for the per-token amax of the FP8 output.
 _SILU_AND_MUL_FP8_MAX_INTERMEDIATE_SIZE = 16384
@@ -1079,7 +1164,9 @@ def _mxfp4_quantize_block(x):
     amax = amax.to(tl.float32, bitcast=True)
     scale_e8m0_unbiased = tl.log2(amax).floor() - 2
     scale_e8m0_unbiased = tl.clamp(scale_e8m0_unbiased, min=-127, max=127)
-    scale_byte = scale_e8m0_unbiased.to(tl.uint8) + 127
+    # Add the bias before narrowing: the unbiased exponent is negative for
+    # small blocks, and converting a negative float to uint8 is undefined.
+    scale_byte = (scale_e8m0_unbiased + 127).to(tl.uint8)
     qx = x * tl.exp2(-scale_e8m0_unbiased)
     qx = qx.to(tl.uint32, bitcast=True)
 
@@ -1570,6 +1657,7 @@ def _rmsnorm_fp8_group32_ue8m0(
     BLOCK: tl.constexpr,
     LAYOUT: tl.constexpr,
     PADDED_GROUPS: tl.constexpr,
+    RETURN_NORMALIZED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     # Padding-only programs wait too: the scale buffer may reuse memory the
@@ -1585,8 +1673,9 @@ def _rmsnorm_fp8_group32_ue8m0(
         x = tl.load(X + row * X0 + col, col < K, 0).to(tl.float32)
         w = tl.load(W + col, col < K, 0).to(tl.float32)
         inv = tl.rsqrt(tl.sum(x * x, 0) / K + EPS)
-        normalized = (x * inv * w).to(N.dtype.element_ty)
-        tl.store(N + row * K + col, normalized, col < K)
+        normalized = (x * inv * w).to(X.dtype.element_ty)
+        if RETURN_NORMALIZED:
+            tl.store(N + row * K + col, normalized, col < K)
         values = tl.reshape(normalized.to(tl.float32), (BLOCK // 32, 32))
         raw = tl.maximum(tl.max(tl.abs(values), 1), 1e-4) * (1.0 / 448.0)
         bits = raw.to(tl.int32, bitcast=True)
@@ -1713,12 +1802,18 @@ def triton_rmsnorm_fp8_group32_ue8m0(
     eps: float,
     *,
     scale_layout: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return BF16 normalized rows, E4M3 codes and group-32 UE8M0 scales.
+    return_normalized: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Normalize BF16 rows, quantize to FP8, and emit group-32 UE8M0 scales.
 
     The scales follow ``scale_layout``: ``"canonical"`` uint8 ``[M, K/32]``,
     ``"swizzled"`` the 1-D F8_128x4 bytes ``mm(prepacked_scales=True)`` reads,
     or ``"packed"`` int32 ``[M, K/128]`` words that ``fp8_projection`` reads.
+    When ``return_normalized`` is ``False``, the BF16 normalized tensor is
+    neither allocated nor stored, and ``None`` is returned in its slot.
+
+    Returns:
+        Tuple of normalized BF16 rows (or ``None``), E4M3 codes, and scales.
     """
     if scale_layout not in ("canonical", "swizzled", "packed"):
         raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
@@ -1739,7 +1834,11 @@ def triton_rmsnorm_fp8_group32_ue8m0(
     if scale_layout == "packed" and x.shape[1] % 128:
         raise ValueError("Packed group-32 scales need K divisible by 128")
     m, k = x.shape
-    normalized = torch.empty_like(x, memory_format=torch.contiguous_format)
+    normalized = (
+        torch.empty_like(x, memory_format=torch.contiguous_format)
+        if return_normalized
+        else None
+    )
     quantized = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     # Only the swizzled layout pads its row count; the kernel's padding-only
     # programs zero the bytes the GEMM reads past M and past K/32.
@@ -1760,10 +1859,10 @@ def triton_rmsnorm_fp8_group32_ue8m0(
         scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
     if m:
         enable_pdl = pdl_enabled()
-        _rmsnorm_fp8_group32_ue8m0[(rows,)](
+        kernel_launcher(_rmsnorm_fp8_group32_ue8m0, (rows,))(
             x,
             weight,
-            normalized,
+            normalized if normalized is not None else x,
             quantized,
             scales,
             m,
@@ -1774,12 +1873,19 @@ def triton_rmsnorm_fp8_group32_ue8m0(
             triton.next_power_of_2(k),
             scale_layout,
             triton.next_power_of_2(triton.cdiv(k, 128) * 4),
+            return_normalized,
             enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return normalized, quantized, scales
+
+
+register_triton_warmup(
+    _rmsnorm_fp8_group32_ue8m0,
+    variants=({"RETURN_NORMALIZED": (False, True)},),
+)
 
 
 @triton.jit(do_not_specialize=["X0"])
@@ -1967,3 +2073,55 @@ register_triton_warmup(
     _fp8_group32_ue8m0_quantize_swizzled,
     variants=({"GROUPS": (4, 16, 32, 64)},),
 )
+
+
+@triton.jit
+def _dequantize_fp8_block(
+    q,
+    scales,
+    out,
+    size,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SN: tl.constexpr,
+    SK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    col = index % K
+    row = index // K % N
+    expert = index // (N * K)
+    code = tl.load(q + index, index < size, other=0.0).to(tl.float32)
+    scale = tl.load(
+        scales + (expert * SN + row // 128) * SK + col // 128, index < size, other=0.0
+    )
+    tl.store(out + index, (code * scale).to(tl.bfloat16), index < size)
+
+
+@register_kernel(
+    "quantization",
+    "dequantize_fp8_block",
+    name="triton_dequantize_fp8_block",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures("x", "dense", (torch.float8_e4m3fn,)),
+    features={"batch_invariant", "cuda_graph"},
+    priority=Priority.REFERENCE,
+)
+def triton_dequantize_fp8_block(codes, scales):
+    """Decode E4M3 block weights through an FP32 product into temporary BF16."""
+    out = torch.empty(codes.shape, dtype=torch.bfloat16, device=codes.device)
+    n, k = codes.shape[-2:]
+    if out.numel():
+        _dequantize_fp8_block[(triton.cdiv(out.numel(), 1024),)](
+            codes,
+            scales,
+            out,
+            out.numel(),
+            n,
+            k,
+            (n + 127) // 128,
+            (k + 127) // 128,
+            1024,
+        )
+    return out

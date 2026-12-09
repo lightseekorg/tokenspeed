@@ -38,7 +38,8 @@ namespace tokenspeed::test {
 namespace {
 
 using Node = BoundaryTree::Node;
-using CheckpointBoundaryCounts = std::array<std::int32_t, 2>;  // checkpoint_boundaries_in_subtree by CacheTier
+using CheckpointBoundaryCounts =
+    std::array<std::int32_t, kNumCacheTiers>;  // checkpoint_boundaries_in_subtree by CacheTier
 
 constexpr std::int32_t kP = 4;
 constexpr BoundaryTree::EntryKind kDeviceKv{.tier = CacheTier::kDevice, .state = false, .closed = true};
@@ -57,6 +58,7 @@ BoundaryTree::Config TreeConfig(std::int32_t closed_blocks_per_page, bool queue_
         .num_state_groups = 1,
         .has_prefix_closed_groups = true,
         .has_host_tier = true,
+        .has_disk_tier = false,
         .queue_dead_candidates = queue_dead_candidates,
     };
 }
@@ -136,6 +138,29 @@ TEST(BoundaryTreeTest, APublicationLinksPagesUnderTheirParentsAndTheTailUnderIts
     EXPECT_EQ(tree.Size(), 3u) << "the first publication still holds the tail";
     publication.reset();
     EXPECT_EQ(tree.Size(), 0u);
+}
+
+TEST(BoundaryTreeTest, UntrackedDiskRoutesLeaveNoPendingChanges) {
+    auto config = TreeConfig(1, false);
+    config.has_disk_tier = true;
+    BoundaryTree tree{config, nullptr};
+    auto publication = Publish(tree, {"root", "child"}, 0, std::nullopt);
+    auto root = tree.HoldEntry(ContentHash{"root"}, kHostKv);
+    auto child = tree.HoldEntry(ContentHash{"child"}, {.tier = CacheTier::kDisk, .state = true, .closed = false});
+    publication.reset();
+
+    // Seed a route summary to exercise removal of a counted child.
+    child.node().routes.disk_route = true;
+    root.node().routes.disk_children = 1;
+    child.reset();
+    EXPECT_EQ(tree.Find(ContentHash{"child"}), nullptr);
+    EXPECT_EQ(root.node().routes.disk_children, 0u);
+    root.reset();
+
+    const auto changes = tree.TakeRouteChanges();
+    EXPECT_TRUE(changes.subtrees.empty());
+    EXPECT_TRUE(changes.endpoints.empty());
+    EXPECT_TRUE(changes.parents.empty());
 }
 
 TEST(BoundaryTreeTest, NodesAndKeysStayStableAcrossIndexGrowthDeletionAndSlotReuse) {

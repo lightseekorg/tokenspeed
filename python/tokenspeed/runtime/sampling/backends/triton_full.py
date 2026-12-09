@@ -63,7 +63,7 @@ from tokenspeed.runtime.sampling.backends.triton import (
     _TOP_P_PARALLEL_VERIFY_ATTEMPTS,
     TritonSamplingBackend,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.utils import nan_guard_logits
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -84,6 +84,10 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
     # verify() here adds penalties and logit processors with no tree path yet.
     supports_tree_verify = False
 
+    def reads_sparse_draft_q(self) -> bool:
+        # Its verify is a target-sampled exact match and reads no recorded q.
+        return False
+
     def _init_vocab_shard_buffers(self, config: SamplingBackendConfig) -> None:
         """No vocab-shard selection: sample() and verify() here apply penalties
         and logit bias to whole rows, so the logits processor must gather them."""
@@ -103,6 +107,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             )
 
         pool_rows = config.max_req_pool_size + 1
+        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._prefill_state = PrefillSamplingState(self._sample_count_weights)
         self._counts = torch.zeros(
             (pool_rows, config.vocab_size),
             dtype=torch.int32,
@@ -247,19 +253,12 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         ]
 
     @nvtx_range("sampling:penalties", color="yellow")
-    def _apply_penalties_and_bias(
+    def _apply_token_penalties_and_bias(
         self,
         logits: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        *,
         candidates: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Penalize each row as plain decoding would at its position.
-
-        ``candidates`` is a chain verify's ``[bs, N]`` int32 draft chain: row
-        ``j`` of a request also counts its draft tokens ``1..j``. ``None`` for
-        ``sample``, one row per request.
-        """
         return apply_penalties_logit_bias_inplace(
             logits,
             req_pool_indices,
@@ -268,8 +267,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             self._freq_pen_pool,
             self._pres_pen_pool,
             self._rep_pen_pool,
-            candidates=candidates,
             num_tokens_per_req=1 if candidates is None else candidates.shape[1],
+            candidates=candidates,
         )
 
     @nvtx_range("sampling:accum_counts", color="yellow")
@@ -479,7 +478,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         req_pool_indices = self._req_pool_indices_for_kernels(
             sampling_info.req_pool_indices, logits.shape[0]
         )
-        logits = self._apply_penalties_and_bias(
+        logits = self._apply_token_penalties_and_bias(
             logits, req_pool_indices, candidates=None
         )
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
@@ -499,10 +498,11 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 sampled,
             )
 
+        row0 = sampling_info.batch_row_offset
         self._accumulate_counts(
             req_pool_indices,
             sampled,
-            torch.ones_like(sampled, dtype=torch.int32),
+            self._sample_count_weights[row0 : row0 + sampled.numel()],
         )
 
         return sampled, self._ones_buf[: logits.shape[0]]
@@ -548,9 +548,10 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         req_pool_indices = self._req_pool_indices_for_kernels(
             sampling_info.req_pool_indices, bs
         )
-        chain = candidates.to(torch.int32)
-        logits = self._apply_penalties_and_bias(
-            logits, req_pool_indices, candidates=chain
+        logits = self._apply_token_penalties_and_bias(
+            logits,
+            req_pool_indices,
+            candidates=candidates,
         )
 
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
@@ -565,7 +566,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             predicts=predict,
             accept_index=accept_index,
             accept_token_num=accept_length,
-            candidates=chain,
+            candidates=candidates.to(torch.int32),
             target_sampled=target_sampled,
             write_rejected_targets=False,
         )
@@ -592,10 +593,9 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             self._write_logprob_outputs(
                 logits_output,
                 logits_for_logprobs,
-                predict,
+                # Accepted rows use the TP-agreed token. Rejected tails in
+                # predict are unwritten, but the scorer needs a valid ID per row.
+                torch.where(valid.reshape(-1), predict, target_sampled),
             )
 
         return predict, accept_length
-
-
-register_backend("triton_full", TritonFullSamplingBackend)

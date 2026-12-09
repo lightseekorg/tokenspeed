@@ -88,6 +88,35 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
 
     family = "qwen4_exp"
 
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if self.attn_config.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            self._validate_fp4_kv()
+
+    def _validate_fp4_kv(self) -> None:
+        """FP4 KV reads through the QSA sparse kernel on every side that stores it."""
+        if not self._qsa_target_layers:
+            raise ValueError(
+                "--kv-cache-dtype nvfp4 requires Qwen4-Exp QSA attention layers"
+            )
+        if self.attn_config.kv_cache_quant_method != "none":
+            raise ValueError("FP4 KV cache does not support a KV quant method")
+        if self.server_args.decode_monokernel:
+            raise ValueError(
+                "--decode-monokernel reads dense KV rows; an FP4 KV cache "
+                "requires the ordinary QSA attention path"
+            )
+        if (
+            self.draft_attn_config is not None
+            and self.num_draft_layers
+            and self.draft_attn_config.kv_cache_dtype is torch.float4_e2m1fn_x2
+            and getattr(self._draft_text_config, "indexer_n_heads", None) is None
+        ):
+            raise ValueError(
+                "an FP4 KV draft requires its own QSA indexer; keep the draft "
+                "cache BF16 or use a QSA draft"
+            )
+
     @cached_property
     def _text_config(self):
         return self.model_config.hf_text_config
@@ -119,17 +148,21 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     @cached_property
     def _flat_kv(self) -> bool:
         """Whether the cache groups share one physical plane per stage."""
-        enabled = bool(self.server_args.qwen4_exp_flat_kv)
-        if (
-            enabled
-            and self.draft_attn_config is not None
-            and self.draft_attn_config.kv_cache_mxfp8
-        ):
+        if not self.server_args.qwen4_exp_flat_kv:
+            return False
+        draft_config = self.draft_attn_config
+        if draft_config is not None and draft_config.kv_cache_mxfp8:
             raise NotImplementedError(
                 "Qwen4-Exp FlatKV does not support MXFP8 draft scale addressing; "
                 "pass --no-qwen4-exp-flat-kv to use the plane-based layout"
             )
-        return enabled
+        return True
+
+    @property
+    @override
+    def _fp4_inline_scales(self) -> bool:
+        # Each FlatKV atom must contain the payload and scales at the same ID.
+        return self._flat_kv
 
     @cached_property
     @override
@@ -251,25 +284,57 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
 
     @override
     def parent_id_limit(self, layout: CacheLayout) -> int:
-        """Keep every target and draft atom write slot inside signed int32."""
+        """Bound physical page IDs and QSA sparse readers' int32 token slots."""
         limit = super().parent_id_limit(layout)
         if not self._flat_kv:
             return limit
+        from tokenspeed.runtime.layers.attention.backends.paged.mha import (
+            MHAAttnBackend,
+        )
+        from tokenspeed.runtime.layers.attention.backends.paged.qsa import (
+            QSAAttnBackend,
+        )
+
         specs = {spec.group_id: spec for spec in self._group_specs}
         packing = dict(layout.group_packing)
+        qsa_layers = {layer for layer, _ in self._qsa_layers}
         for field in layout.fields:
             spec = specs[field.group_id]
             if spec.attn_kind != "full_history":
+                # These tables retain raw scheduler IDs, bounded by the base recipe.
                 continue
-            # The last slot is block * stride / payload * block_tokens
-            # + block_tokens - 1, independent of the kernel page size.
-            # Include each view's payload and the final page's token span.
-            block_tokens = spec.block_granularity
+            kernel_page_size = spec.block_granularity
+            if spec.group_id == FULL_ATTENTION:
+                layer = cache_field_layer_id(field.field_id)
+                config = (
+                    self.attn_config
+                    if layer < self.num_target_layers
+                    else self.draft_attn_config
+                )
+                backend = QSAAttnBackend if layer in qsa_layers else MHAAttnBackend
+                kernel_page_size = backend.resolve_kernel_page_size(
+                    config, spec.block_granularity
+                )
+                if layer in qsa_layers:
+                    # QSA selected-slot rows and TMA use int32 read addresses.
+                    # This does not constrain a non-QSA side's int64 writes.
+                    limit = min(
+                        limit,
+                        ((1 << 31) - spec.block_granularity)
+                        * field.payload_bytes
+                        // (
+                            packing[field.group_id]
+                            * spec.shard_count
+                            * field.page_stride_bytes
+                            * spec.block_granularity
+                        ),
+                    )
+            ratio = spec.block_granularity // kernel_page_size
+            atom_pages = field.page_stride_bytes // (field.payload_bytes // ratio)
             limit = min(
                 limit,
-                ((1 << 31) - block_tokens)
-                * field.payload_bytes
-                // (packing[field.group_id] * field.page_stride_bytes * block_tokens),
+                ((1 << 31) - ratio)
+                // (packing[field.group_id] * spec.shard_count * atom_pages),
             )
         return limit
 
@@ -395,9 +460,10 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         """The QSA BF16 prefill scratch this engine reserves, or None.
 
         ``--enable-qsa-prefill-bf16-scratch`` reserves it for the target's
-        QSA layers over an FP8 cache, sized by the prefill chunk. The decode
-        role, whose prompts arrive by transfer, runs no prefill and reserves
-        nothing.
+        QSA layers over an FP8 cache, sized by the prefill chunk; where large
+        prefill calls read the FP8 cache directly (SM107), only the output is
+        reserved. The decode role, whose prompts arrive by transfer, runs no
+        prefill and reserves nothing.
         """
         server_args = self.server_args
         if (
@@ -406,6 +472,8 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         ):
             return None
         # Imported here: the QSA package imports the attention backends.
+        from tokenspeed_kernel.ops.attention.qsa import qsa_prefill_reads_fp8_cache
+
         from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
             MIN_ROWS,
             plan_qsa_bf16_scratch,
@@ -428,14 +496,17 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                 f"--chunked-prefill-size to at least {MIN_ROWS}"
             )
         spec = config.component(SoftmaxAttnConfig)
+        kv_heads = max(spec.num_kv_heads // spec.attn_tp_size, 1)
+        q_heads = spec.num_attention_heads // spec.attn_tp_size
         return plan_qsa_bf16_scratch(
             context_len=config.context_len,
             max_rows=chunk,
             # The full-attention group's block span, which its leaf runs at.
             page_size=config.kernel_page_size or self.prefix_granularity,
-            kv_heads=max(spec.num_kv_heads // spec.attn_tp_size, 1),
+            kv_heads=kv_heads,
             head_dim=spec.head_dim,
-            q_heads=spec.num_attention_heads // spec.attn_tp_size,
+            q_heads=q_heads,
+            reads_fp8_cache=qsa_prefill_reads_fp8_cache(q_heads, kv_heads),
         )
 
     @override
@@ -457,7 +528,8 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             field.field_id.endswith(".conv") for field in self._ple_fields()
         )
         # Source and destination int64 row ids, shared by every batch size.
-        ple_commit_bytes = 2 * self.attn_config.max_bs * num_ple_layers * 8
+        # Each layer also keeps an int64 destination element stride.
+        ple_commit_bytes = num_ple_layers * (2 * self.attn_config.max_bs + 1) * 8
         return (
             super().workspace_bytes()
             + ple_commit_bytes
@@ -470,7 +542,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
 
         Mirrors ``QSAVerifyState.preallocate_verify_workspace``: one
         layer-major key buffer (model dtype) plus the three shared tensors
-        (int64 positions, int64 logical positions, int32 recent locations),
+        (int64 positions, int64 logical positions, int64 recent locations),
         sized once for the verify batch bound and the single verify width,
         plus two uint64 cache addresses per layer for the batched commit.
         """
@@ -482,7 +554,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         index_dim = layers[0][1]
         dtype_bytes = torch.empty((), dtype=self.attn_config.dtype).element_size()
         key_bytes = len(layers) * capacity * width * index_dim * dtype_bytes
-        shared_bytes = capacity * width * ((3 + 1) * 8 + 4)
+        shared_bytes = capacity * width * (3 + 1 + 1) * 8
         address_bytes = len(layers) * 2 * 8
         return key_bytes + shared_bytes + address_bytes
 

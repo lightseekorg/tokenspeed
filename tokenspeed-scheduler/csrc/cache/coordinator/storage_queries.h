@@ -41,8 +41,14 @@
 namespace tokenspeed {
 
 struct StorageReservation {
+    // The boundary the reservation resumes the prompt at; 0 when empty.
+    std::int32_t num_tokens{0};
     std::vector<CacheKey> keys;
+    // Each key's block index in its group's request table, parallel to
+    // `keys` (holes before a sliding window included).
+    std::vector<std::int32_t> logical_blocks;
     std::vector<CacheBlockRef> blocks;
+    std::vector<CacheBlockRef> sources;
     ContentHash tail_prior;
     std::optional<TailPublication> tail;
 };
@@ -52,6 +58,19 @@ struct StorageQuery {
     // found key's tokens as an L3 hit.
     std::vector<std::int32_t> key_tokens;
     std::int32_t max_tokens{0};
+};
+
+// The same reservation must fit on every reader rank. Warm pins last through
+// destination allocation, while only the newly allocated bytes follow the lease.
+struct HostLandingBudget {
+    std::int64_t limit;
+    std::span<const std::int64_t> block_bytes;
+    std::vector<std::int64_t> held;
+    std::vector<std::int64_t> requested;
+    std::vector<std::int64_t> destinations;
+    bool retry{false};
+
+    bool Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, bool destination);
 };
 
 class StorageQueries {
@@ -80,8 +99,27 @@ public:
     // (warm Host hits counted). Empty when no boundary fits.
     StorageReservation ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t max_blocks);
+    // Longest boundary that `hits` (with Device and Host) can resume under the
+    // Host-suffix rule, without allocating blocks or spending Host credits.
+    std::int32_t ResumableStorageTokens(const PromptPrefix& prompt, std::span<const CacheKey> hits) const;
+    // Reserve only a complete peer landing. A transient shortage sets retry;
+    // an illegal boundary or a suffix exceeding the absolute limit does not.
+    StorageReservation ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                                 HostLandingBudget& budget);
+    StorageReservation ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                         std::size_t max_blocks);
+    // Peer sharing with a Disk tier (docs/rfcs/0006-disk-tier.md): what a
+    // holder lists when `disk_hits`, keys its Disk holds, extend its local
+    // hit -- the longest boundary the Device, the Host and the Disk resume
+    // together under the Host-suffix rule, each page from the fastest tier
+    // holding it, at the slots PrefixProber::ListPrefix uses. Reads only;
+    // num_tokens is 0 when the Disk adds nothing to the Device's hit.
+    PrefixProber::PrefixListing ListWithDisk(const PromptPrefix& prompt, std::span<const CacheKey> disk_hits) const;
 
 private:
+    StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
+                                            std::size_t max_blocks, HostLandingBudget* budget,
+                                            const BlockPool* source_pool);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);
     // floor_tokens is the tier's floor, where a token-spanned group's hits

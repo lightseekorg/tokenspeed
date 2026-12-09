@@ -22,46 +22,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
+
+from tokenspeed_kernel.import_ref import ImportRef
 
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41 import (
-    DeepseekV41Recipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.dots3_note import (
-    Dots3NoteRecipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.glm53_flash import (
-    Glm53FlashRecipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.inkling import (
-    InklingRecipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.kimi_k3 import (
-    KimiK3Recipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.mamba2 import (
-    Mamba2Recipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
-    OrdinaryRecipe,
-)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import CacheMemoryPlan
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
-    Qwen4ExpRecipe,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen35 import (
-    QwenGDNRecipe,
-)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     CacheStoragePlan,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.registration import _RECIPES
 
 # A cache family names one registered recipe and pool factory. The in-tree
 # families are mha, mla, dsa, msa, qwen_gdn, qwen4_exp, mamba2, inkling,
@@ -164,20 +138,6 @@ class CacheSetup:
 # CacheRecipe.setup(); the class only fills in that family's seams, and the
 # four ordinary families differ by nothing but the family label. Plugins add
 # families via ``tokenspeed.runtime.plugins.registry.register_cache_recipe``.
-_RECIPES: dict[CacheModelFamily, Callable[..., CacheRecipe]] = {
-    "mha": partial(OrdinaryRecipe, family="mha"),
-    "mla": partial(OrdinaryRecipe, family="mla"),
-    "dsa": partial(OrdinaryRecipe, family="dsa"),
-    "msa": partial(OrdinaryRecipe, family="msa"),
-    "qwen_gdn": QwenGDNRecipe,
-    "qwen4_exp": Qwen4ExpRecipe,
-    "mamba2": Mamba2Recipe,
-    "inkling": InklingRecipe,
-    "kimi_k3": KimiK3Recipe,
-    "glm53_flash": Glm53FlashRecipe,
-    "deepseek_v41": DeepseekV41Recipe,
-    "dots3_note": Dots3NoteRecipe,
-}
 
 
 def prepare_cache_setup(
@@ -213,4 +173,19 @@ def cache_recipe(family: CacheModelFamily, **kwargs) -> CacheRecipe:
     recipe = _RECIPES.get(family)
     if recipe is None:
         raise ValueError(f"unsupported cache model family: {family}")
+    if isinstance(recipe, ImportRef):
+        resolved = recipe.resolve()
+        if isinstance(resolved, type):
+            try:
+                declared = resolved.family
+            except AttributeError:
+                raise ValueError(
+                    f"recipe {resolved.__name__} must declare family = {family!r}"
+                ) from None
+            if declared != family:
+                raise ValueError(
+                    f"recipe {resolved.__name__} declares family {declared!r}, "
+                    f"registered as {family!r}"
+                )
+        _RECIPES[family] = recipe = resolved
     return recipe(**kwargs)

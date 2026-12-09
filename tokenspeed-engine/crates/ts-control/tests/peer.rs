@@ -30,21 +30,26 @@ use std::{
 
 use parking_lot::Mutex;
 use pyo3::{prelude::*, types::PyDict};
+use ts_control::peer::read::PageReader;
 use ts_control::peer::{
-    geometry::{DeviceField, RankGeometry},
+    geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
     landing::Timeouts,
-    net::{Inbound, PeerNet},
+    net::PeerNet,
+    push::{PagePusher, PushItem},
     read::Arena,
-    wire::Request,
-    Peer, PeerListener, PeerSettings,
+    registered::{Member, Replica as RegisteredLayout},
+    v1::Message,
+    Peer, PeerListener, PeerSettings, PeerTransfers,
 };
 use ts_scheduler::{ForwardEvent, ForwardEventKind, PeerFetchView, RequestSpec, Scheduler};
 
 const PAGE: i32 = 16;
 const PAGE_BYTES: u64 = 64;
 const PAGES: u64 = 64;
-const HOLDER_BASE: u64 = 0;
+const HOLDER_BASE: u64 = 4096;
 const READER_BASE: u64 = 100_000;
+/// A Host-landing reader's Host pool: one page per block.
+const READER_HOST_BASE: u64 = 150_000;
 
 fn interpreter() {
     static START: Once = Once::new();
@@ -73,9 +78,19 @@ fn interpreter() {
     });
 }
 
-/// A replica's scheduler in `role` (`Fused` or `P`).
-fn scheduler(name: &str, incarnation: u64, role: &str) -> Scheduler {
+fn scheduler(
+    name: &str,
+    incarnation: u64,
+    role: &str,
+    timeout_us: i64,
+    pages: u64,
+    soft_pin_us: i64,
+) -> Scheduler {
     interpreter();
+    let host = format!(
+        "cfg.disable_l2_cache = False\ncfg.num_host_pages = {pages}\ncfg.host_group_packing = [1]\ncfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
+    );
+    let credits = pages - 1;
     Python::attach(|py| {
         let code = format!(
             r#"
@@ -83,18 +98,20 @@ import tokenspeed_scheduler as ts
 cfg = ts.SchedulerConfig()
 cfg.role = ts.SchedulerConfig.Role.{role}
 cfg.prefix_granularity = {PAGE}
-cfg.max_scheduled_tokens = 512
+cfg.max_scheduled_tokens = max(512, {pages} * {PAGE})
 cfg.max_batch_size = 8
 cfg.max_resident_requests = 8
-cfg.num_device_pages = {PAGES}
+cfg.num_device_pages = {pages}
 cfg.num_snapshot_pages = 1
-cfg.disable_l2_cache = True
+{host}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity={PAGE},
-                                        total_pages={PAGES}, attn_kind=ts.AttnKind.Full,
+                                        total_pages={pages}, attn_kind=ts.AttnKind.Full,
                                         transfer_policy=ts.CacheTransferPolicy.FullSuffix)]
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
-                                soft_pin_us=1_000_000, hard_pin_us=1_000_000,
-                                lookup_timeout_us=1_000_000, min_fetch_tokens={PAGE})
+                                soft_pin_us={soft_pin_us}, hard_pin_us=1_000_000,
+                                lookup_timeout_us={timeout_us}, min_fetch_tokens={PAGE},
+                                landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={credits} * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1,
+                                host_ready_timeout_us=1_000_000, versioned_shards=True)
 result = ts.Scheduler(cfg)
 "#
         );
@@ -116,20 +133,67 @@ fn geometry(base: u64) -> RankGeometry {
             bytes: PAGE_BYTES,
         }],
         host: None,
+        push: None,
     }
 }
 
-fn settings(name: &str, weight_version: &str) -> PeerSettings {
-    PeerSettings {
-        name: name.to_owned(),
-        incarnation: 1,
-        deployment_id: "deployment".into(),
-        weight_version: weight_version.to_owned(),
-        timeouts: Timeouts {
-            answer_us: 1_000_000,
-            quarantine_us: 10_000,
+/// A Host-landing reader's geometry: its Device fields and a Host pool of
+/// one-page blocks at `host_base`.
+fn geometry_with_host(base: u64, host_base: u64) -> RankGeometry {
+    RankGeometry {
+        host: Some(HostPool {
+            address: host_base,
+            groups: vec![HostGroup {
+                parent_bytes: PAGE_BYTES,
+                packing: 1,
+                block_bytes: PAGE_BYTES,
+                field_offsets: vec![("layer.0.kv".into(), 0)],
+            }],
+        }),
+        ..geometry(base)
+    }
+}
+
+/// A replica whose holders never push: none of them has a Disk tier.
+struct NoPushes;
+
+impl PagePusher for NoPushes {
+    fn push(
+        &self,
+        _: (u64, u64),
+        _: &str,
+        _: &str,
+        _: Duration,
+        _: Vec<PushItem>,
+    ) -> Result<(), String> {
+        Err("no holder pushes".into())
+    }
+}
+
+struct FixtureSettings {
+    pages: u64,
+    soft_pin_us: i64,
+    peer: PeerSettings,
+}
+
+fn settings(name: &str, weight_version: &str) -> FixtureSettings {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
+    FixtureSettings {
+        pages: PAGES,
+        soft_pin_us: 1_000_000,
+        peer: PeerSettings {
+            name: name.to_owned(),
+            incarnation: NEXT_INCARNATION.fetch_add(1, Ordering::Relaxed),
+            deployment_id: "deployment".into(),
+            weight_version: weight_version.to_owned(),
+            timeouts: Timeouts {
+                answer_us: 1_000_000,
+                quarantine_us: 10_000,
+                push_us: 1_000_000,
+            },
+            record_lifetime: Duration::from_secs(5),
         },
-        record_lifetime: Duration::from_secs(5),
     }
 }
 
@@ -154,21 +218,101 @@ impl Replica {
     }
 
     fn with_listener(
-        settings: PeerSettings,
+        settings: FixtureSettings,
         listener: PeerListener,
         base: u64,
         arena: &Arena,
         role: &str,
     ) -> Self {
-        let scheduler = Arc::new(Mutex::new(scheduler(&settings.name, 1, role)));
-        let name = settings.name.clone();
-        let peer = Peer::start(
+        Self::with_landing(
             settings,
+            listener,
+            geometry_with_host(base, base + 50_000),
+            arena,
+            role,
+        )
+    }
+
+    /// A Fused replica landing into Host, its pool at `host_base`.
+    fn start_host_landing(weight_version: &str, base: u64, host_base: u64, arena: &Arena) -> Self {
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", listener.port());
+        Self::with_landing(
+            settings(&name, weight_version),
+            listener,
+            geometry_with_host(base, host_base),
+            arena,
+            "Fused",
+        )
+    }
+
+    fn with_landing(
+        settings: FixtureSettings,
+        listener: PeerListener,
+        geometry: RankGeometry,
+        arena: &Arena,
+        role: &str,
+    ) -> Self {
+        Self::with_reader(settings, listener, geometry, Arc::new(arena.clone()), role)
+    }
+
+    fn with_reader(
+        settings: FixtureSettings,
+        listener: PeerListener,
+        geometry: RankGeometry,
+        reader: Arc<dyn PageReader>,
+        role: &str,
+    ) -> Self {
+        let scheduler = Arc::new(Mutex::new(scheduler(
+            &settings.peer.name,
+            settings.peer.incarnation,
+            role,
+            settings.peer.timeouts.answer_us,
+            settings.pages,
+            settings.soft_pin_us,
+        )));
+        let name = settings.peer.name.clone();
+        let contract = serde_json::json!({
+            "plan": {"prefix_granularity": PAGE, "lcm_block_bytes": PAGE_BYTES, "num_lcm_blocks": settings.pages-1,
+                "groups": [{"group_id":"full_attention","cache_blocks_per_lcm_block":1,"page_count":settings.pages}],
+                "planes": [{"plane_id":"kv","bytes_per_lcm_block":PAGE_BYTES,"arena_offset_bytes":0}],
+                "fields": [{"group_id":"full_attention","field_id":"layer.0.kv","plane_id":"kv",
+                    "shape":[PAGE,4],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":PAGE_BYTES}],
+                "resident_block_bytes":null},
+            "group_specs":[{"group_id":"full_attention","attn_kind":"full_history","rows_per_page":PAGE,
+                "entry_stride_tokens":1,"sliding_window_tokens":null,"replayable":false,
+                "transfer_policy":"full_suffix","shard_count":1}],
+            "transfer_schema":{"fields":[]},"field_addresses":null
+        });
+        let base = geometry.device[0].address;
+        let mut regions = vec![(base, settings.pages * PAGE_BYTES)];
+        if let Some(host) = &geometry.host {
+            regions.push((host.address, settings.pages * PAGE_BYTES));
+        }
+        let member = Member {
+            geometry,
+            bounds: vec![settings.pages as i64],
+            disk_bounds: vec![],
+            regions,
+        };
+        let layout = RegisteredLayout::register(
+            [*settings.peer.weight_version.as_bytes().last().unwrap(); 32],
+            contract.to_string().as_bytes(),
+            &[member.encode(0)],
+            true,
+        )
+        .unwrap();
+        let peer = Peer::start(
+            settings.peer,
             0,
-            vec![geometry(base)],
+            Arc::new(layout),
             Some(listener),
             scheduler.clone(),
-            Arc::new(arena.clone()),
+            PeerTransfers {
+                reader,
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
         )
         .unwrap();
         Self {
@@ -206,7 +350,10 @@ impl Replica {
     /// `round`, and whether its plan went to the data plane.
     fn round_with_device(&mut self) -> (Vec<(String, i32)>, Vec<PeerFetchView>, bool) {
         let report = self.peer.report();
-        let round = self.peer.agree(&[report]).unwrap();
+        let round = self
+            .peer
+            .agree_with_scheduler(&[report], &mut self.scheduler.lock())
+            .unwrap();
         self.decisions.extend(round.decisions);
         self.landed.extend(round.landed);
         let mut scheduler = self.scheduler.lock();
@@ -256,6 +403,7 @@ fn event(kind: ForwardEventKind, request_id: &str, tokens: Vec<i32>) -> ForwardE
 
 fn spec(request_id: &str, tokens: Vec<i32>, holder: &str) -> RequestSpec {
     RequestSpec {
+        admission_id: 0,
         request_id: request_id.to_owned(),
         session_id: String::new(),
         cache_group_id: String::new(),
@@ -315,30 +463,6 @@ fn rounds_until_prefill(
 }
 
 #[test]
-fn a_listener_keeps_its_port_reserved_through_peer_startup() {
-    let arena = Arena::new(200_000);
-    let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
-    let port = listener.port();
-    let name = format!("127.0.0.1:{port}");
-    assert_eq!(
-        std::net::TcpListener::bind(&name).unwrap_err().kind(),
-        std::io::ErrorKind::AddrInUse
-    );
-    let replica = Replica::with_listener(
-        settings(&name, "v1"),
-        listener,
-        HOLDER_BASE,
-        &arena,
-        "Fused",
-    );
-    assert_eq!(replica.peer.port(), Some(port));
-    assert_eq!(
-        std::net::TcpListener::bind(&name).unwrap_err().kind(),
-        std::io::ErrorKind::AddrInUse
-    );
-}
-
-#[test]
 fn a_reader_lands_the_holders_prefix_byte_for_byte_and_computes_the_rest() {
     let arena = Arena::new(200_000);
     let mut holder = Replica::start("v1", HOLDER_BASE, &arena);
@@ -356,36 +480,50 @@ fn a_reader_lands_the_holders_prefix_byte_for_byte_and_computes_the_rest() {
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
 
-    assert_eq!(landings.len(), 1, "one landing");
-    let landing = &landings[0];
-    assert_eq!(landing.begin_tokens, 0);
-    assert_eq!(
-        prefix, landing.end_tokens,
-        "it computes on from the landed boundary"
-    );
-    assert!(landing.end_tokens >= 5 * PAGE);
-    // Every destination holds one of the holder's pages, byte for byte.
-    for destination in &landing.destinations {
-        let page = arena.read_bytes(
-            READER_BASE + destination.block_id as u64 * PAGE_BYTES,
-            PAGE_BYTES as usize,
-        );
-        assert!(
-            page[0] != 0 && page.iter().all(|&byte| byte == page[0]),
-            "slot {}",
-            destination.slot
-        );
-    }
+    assert!(landings.is_empty());
+    assert!(prefix >= 5 * PAGE);
+    let copied = (0..PAGES)
+        .map(|i| arena.read_bytes(READER_HOST_BASE + i * PAGE_BYTES, PAGE_BYTES as usize))
+        .filter(|p| p[0] != 0 && p.iter().all(|&b| b == p[0]))
+        .count();
+    assert_eq!(copied, (prefix / PAGE) as usize);
     // The holder applied the release at its next head.
     holder.round();
     let stats = holder.scheduler.lock().peer_stats();
     assert_eq!((stats.leases, stats.pinned_blocks), (0, 0));
     assert_eq!(
         reader.scheduler.lock().peer_stats().landed_tokens,
-        landing.end_tokens as u64
+        prefix as u64
     );
     assert_eq!(reader.landed, vec![("r".into(), 0, prefix)]);
-    assert!(reader.decisions.contains(&("r".into(), "admission")));
+}
+
+#[test]
+fn a_reader_landing_into_host_admits_the_prefix_as_a_host_hit() {
+    let arena = Arena::new(200_000);
+    let mut holder = Replica::start("v1", HOLDER_BASE, &arena);
+    let mut reader = Replica::start_host_landing("v1", READER_BASE, READER_HOST_BASE, &arena);
+    let tokens: Vec<i32> = (1..=6 * PAGE).collect();
+    holder_computes(&mut holder, &tokens, &arena);
+
+    let mut longer = tokens.clone();
+    longer.extend(1000..1000 + PAGE);
+    reader
+        .scheduler
+        .lock()
+        .submit_requests(&[spec("r", longer, &holder.name)])
+        .unwrap();
+    let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
+
+    // Host destinations are reserved before admission, outside the Device plan.
+    assert!(landings.is_empty());
+    assert!(prefix >= 5 * PAGE);
+    assert_eq!(reader.landed, vec![("r".into(), 0, prefix)]);
+    let copied = (0..PAGES)
+        .map(|i| arena.read_bytes(READER_HOST_BASE + i * PAGE_BYTES, PAGE_BYTES as usize))
+        .filter(|p| p[0] != 0 && p.iter().all(|b| *b == p[0]))
+        .count();
+    assert_eq!(copied, (prefix / PAGE) as usize);
 }
 
 /// A prefill replica reads a prefix too, and its landing's plan goes to the
@@ -417,10 +555,9 @@ fn a_prefill_replica_lands_a_prefix_from_a_plan_with_no_other_device_work() {
             landing_plans.push(needs_device);
         }
         if let Some((_, prefix)) = rows.into_iter().find(|(rid, _)| rid == "r") {
-            assert_eq!(
-                landing_plans,
-                [true],
-                "one landing, from a plan the data plane runs"
+            assert!(
+                landing_plans.is_empty(),
+                "background Host reads need no Device plan"
             );
             assert!(
                 prefix >= 5 * PAGE,
@@ -431,6 +568,51 @@ fn a_prefill_replica_lands_a_prefix_from_a_plan_with_no_other_device_work() {
         std::thread::sleep(Duration::from_millis(2));
     }
     panic!("the prefill replica never prefilled r; landing plans {landing_plans:?}");
+}
+
+#[test]
+fn a_reader_cannot_pin_device_pages_during_replay_retirement() {
+    let arena = Arena::new(200_000);
+    let mut holder = Replica::start("v1", HOLDER_BASE, &arena);
+    let mut reader = Replica::start("v1", READER_BASE, &arena);
+    let tokens: Vec<i32> = (1..=6 * PAGE).collect();
+    holder_computes(&mut holder, &tokens, &arena);
+
+    let mut longer = tokens;
+    longer.extend(1000..1000 + PAGE);
+    holder.peer.block_device_pins(true);
+    reader
+        .scheduler
+        .lock()
+        .submit_requests(&[spec("blocked", longer.clone(), &holder.name)])
+        .unwrap();
+    let (prefix, fetches) = rounds_until_prefill(&mut reader, Some(&mut holder), "blocked");
+    assert_eq!(prefix, 0);
+    assert!(fetches.is_empty());
+    assert_eq!(reader.scheduler.lock().peer_stats().landed_tokens, 0);
+    assert!(arena
+        .read_bytes(READER_HOST_BASE, (PAGES * PAGE_BYTES) as usize)
+        .iter()
+        .all(|&b| b == 0));
+    reader.advance(&[
+        event(ForwardEventKind::ExtendResult, "blocked", vec![7]),
+        event(ForwardEventKind::Abort, "blocked", Vec::new()),
+    ]);
+    holder.peer.block_device_pins(false);
+    // Local prefill populated the first reader. A cold reader exercises another remote PIN.
+    let mut reader = Replica::start("v1", READER_BASE, &arena);
+    reader
+        .scheduler
+        .lock()
+        .submit_requests(&[spec("ready", longer, &holder.name)])
+        .unwrap();
+    let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "ready");
+    assert!(landings.is_empty());
+    assert!(prefix >= 5 * PAGE);
+    assert_eq!(
+        prefix as u64,
+        reader.scheduler.lock().peer_stats().landed_tokens
+    );
 }
 
 #[test]
@@ -489,14 +671,12 @@ fn a_lost_layout_query_does_not_disable_later_landings() {
         let (prefix, landings) = loop {
             assert!(start.elapsed() < Duration::from_secs(10));
             for frames in received.try_iter() {
-                let Inbound::Request(message) = Inbound::decode(&frames).unwrap() else {
-                    panic!("the proxy only receives requests");
-                };
+                let message = Message::decode(frames.last().unwrap(), false).unwrap();
                 // Drop one real message, then restore the network path.
-                if matches!(message, Request::Layout { .. }) && !dropped_layout {
+                if matches!(message, Message::LayoutReq(..)) && !dropped_layout {
                     dropped_layout = true;
                 } else {
-                    proxy.request(&holder_endpoint, &message).unwrap();
+                    proxy.versioned(&holder_endpoint, &message).unwrap();
                 }
             }
             holder.round();
@@ -559,34 +739,13 @@ fn a_holder_of_another_namespace_is_never_read() {
 }
 
 #[test]
-fn a_reader_that_moved_to_the_holders_weights_reads_them() {
-    let arena = Arena::new(200_000);
-    let mut holder = Replica::start("v2", HOLDER_BASE, &arena);
-    let mut reader = Replica::start("v1", READER_BASE, &arena);
-    let tokens: Vec<i32> = (1..=6 * PAGE).collect();
-    holder_computes(&mut holder, &tokens, &arena);
-    reader.peer.set_weight_version("v2");
-
-    let mut longer = tokens.clone();
-    longer.extend(1000..1000 + PAGE);
-    reader
-        .scheduler
-        .lock()
-        .submit_requests(&[spec("r", longer, &holder.name)])
-        .unwrap();
-    let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
-    assert_eq!(landings.len(), 1, "one landing");
-    assert_eq!(prefix, landings[0].end_tokens);
-}
-
-#[test]
 fn a_holder_that_moved_to_new_weights_is_no_longer_read() {
     let arena = Arena::new(200_000);
     let mut holder = Replica::start("v1", HOLDER_BASE, &arena);
     let mut reader = Replica::start("v1", READER_BASE, &arena);
     let tokens: Vec<i32> = (1..=6 * PAGE).collect();
     holder_computes(&mut holder, &tokens, &arena);
-    holder.peer.set_weight_version("v2");
+    holder.peer.invalidate();
 
     let mut longer = tokens.clone();
     longer.extend(1000..1000 + PAGE);
@@ -597,4 +756,81 @@ fn a_holder_that_moved_to_new_weights_is_no_longer_read() {
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
     assert_eq!((prefix, landings.len()), (0, 0));
+}
+
+#[test]
+fn registered_discovery_routes_to_each_dp_replica_through_the_node_port() {
+    use ts_collective::{Listener, Mesh};
+    let listeners = [(); 2].map(|_| Listener::bind("127.0.0.1").unwrap());
+    let addresses = listeners
+        .each_ref()
+        .map(|l| format!("127.0.0.1:{}", l.port().unwrap()));
+    let mut bound = std::thread::scope(|scope| {
+        let threads = listeners
+            .into_iter()
+            .enumerate()
+            .map(|(rank, listener)| {
+                let addresses = &addresses;
+                scope.spawn(move || {
+                    let mut mesh =
+                        Mesh::connect(rank, listener, addresses, Duration::from_secs(5)).unwrap();
+                    PeerListener::bind_node(&mut mesh, 7, &[(0, 0), (1, 1)], "127.0.0.1", 0)
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let port = bound[0].port();
+    let public = format!("127.0.0.1:{port}");
+    let arena = Arena::new(200_000);
+    let sibling = Replica::with_listener(
+        settings(&format!("{public}/1"), "v1"),
+        bound.pop().unwrap(),
+        READER_BASE,
+        &arena,
+        "Fused",
+    );
+    let leader = Replica::with_listener(
+        settings(&public, "v1"),
+        bound.pop().unwrap(),
+        HOLDER_BASE,
+        &arena,
+        "Fused",
+    );
+    let _busy = leader.scheduler.lock();
+    let (tx, replies) = mpsc::channel();
+    let client = ts_pd::Sockets::start_at("127.0.0.1", 0, tx).unwrap();
+    let address = format!("127.0.0.1:{}", client.port());
+    for (rank, expected) in [(0u32, leader.name), (1, sibling.name)] {
+        let frame = Message::LayoutReq(17, address.clone()).encode();
+        let mut obsolete = frame.clone();
+        obsolete[1] -= 1;
+        for payload in [obsolete, frame] {
+            client
+                .send(
+                    "127.0.0.1",
+                    port,
+                    vec![
+                        bytes::Bytes::copy_from_slice(&rank.to_be_bytes()),
+                        bytes::Bytes::from_static(b"q"),
+                        payload.into(),
+                    ],
+                )
+                .unwrap();
+        }
+        let reply = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Some(Message::LayoutReply(17, generation, ..)) = Message::decode(&reply[1], true)
+        else {
+            panic!("expected a registered layout")
+        };
+        assert_eq!(generation.name, expected);
+    }
+    assert!(matches!(
+        replies.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }

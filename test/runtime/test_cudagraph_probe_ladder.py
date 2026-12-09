@@ -53,6 +53,9 @@ from tokenspeed.runtime.execution.prefill_graph import (  # noqa: E402
     PrefillGraph,
 )
 from tokenspeed.runtime.layers.attention import registry  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 WIDTH = cudagraph_memory.PROBE_ENTRIES_PER_LADDER
 
@@ -100,6 +103,7 @@ def _decode_runner(capture_bs, variants=None):
 def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=None):
     """A PrefillGraph with only what the capture loops read."""
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.disable = False
     graph.capture_buckets = list(buckets)
     graph.decoder_buckets = list(decoder_buckets or ())
@@ -124,6 +128,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda *_a: True,
         prepare_prefill_metadata=lambda *_a, **_k: True,
         init_prefill_graph_state=lambda **kwargs: graph.reset_backend.append(kwargs),
@@ -362,7 +367,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
     monkeypatch.setattr(
         prefill_graph,
         "BreakableCapture",
-        lambda pool, stream, handoff_storage: _Recorder("capture", pool, stream),
+        lambda pool, stream, **_options: _Recorder("capture", pool, stream),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
     monkeypatch.setattr(torch.cuda, "stream", on_stream)
@@ -374,6 +379,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         return torch.zeros(1), None
 
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.num_warmup = 2
     graph._pool = None
     graph._handoff_storage = {}
@@ -441,6 +447,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
 def test_every_capture_lands_its_output_in_one_shared_buffer() -> None:
     """Outputs are leading rows of one buffer set sized for the widest graph."""
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.capture_buckets, graph.decoder_buckets = [4, 8], []
     graph._narrowing = None
     graph._outputs = None
@@ -482,7 +489,7 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     given = []
 
     class _Capture:
-        def __init__(self, pool, stream, handoff_storage):
+        def __init__(self, pool, stream, handoff_storage, **_options):
             given.append(handoff_storage)
             self.pool = pool or "pool"
             self.stream = SimpleNamespace(wait_stream=lambda _stream: None)
@@ -501,6 +508,7 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.num_warmup, graph._pool, graph._ctx = 1, None, None
     graph.capture_buckets, graph.decoder_buckets = [64, 128], [8, 16]
     graph._outputs = None
@@ -533,10 +541,20 @@ def test_a_rebind_hands_back_views_of_the_rebuilt_pool(monkeypatch) -> None:
     monkeypatch.setattr(
         scheduler_utils, "scheduler_cache_geometry_from_pool", lambda p: ("geometry", p)
     )
-    monkeypatch.setattr(
-        scheduler_utils, "pool_to_cache_groups", lambda p: ("groups", p)
+    groups = {
+        pool: [SimpleNamespace(group_id=f"{pool} state", deferred_decode_state=False)]
+        for pool in ("probe", "real")
+    }
+    monkeypatch.setattr(scheduler_utils, "pool_to_cache_groups", groups.__getitem__)
+    # The views mark the State groups whose decode state the rebuilt backend
+    # defers, as the scheduler's retraction folds need.
+    rebuilt = SimpleNamespace(
+        token_to_kv_pool="real",
+        draft_token_to_kv_pool="draft",
+        attn_backend=SimpleNamespace(
+            deferred_decode_state_groups=lambda: frozenset({"real state"})
+        ),
     )
-    rebuilt = SimpleNamespace(token_to_kv_pool="real", draft_token_to_kv_pool="draft")
     seen = []
     args = SimpleNamespace(
         attention_backend="hybrid_linear_attn", drafter_attention_backend=None
@@ -578,8 +596,10 @@ def test_a_rebind_hands_back_views_of_the_rebuilt_pool(monkeypatch) -> None:
         token_to_kv_pool="real",
         draft_token_to_kv_pool="draft",
         cache_geometry=("geometry", "real"),
-        cache_groups=("groups", "real"),
+        cache_groups=groups["real"],
     )
+    assert [group.deferred_decode_state for group in views.cache_groups] == [True]
+    assert not groups["probe"][0].deferred_decode_state
 
 
 @pytest.mark.parametrize("side", ["target", "draft"])

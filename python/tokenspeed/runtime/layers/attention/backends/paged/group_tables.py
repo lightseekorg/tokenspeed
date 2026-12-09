@@ -100,6 +100,8 @@ class GroupTableSpec:
 
 # Groups one packed fill serves; a router with more launches once per group.
 _PACKED_MAX_GROUPS = 8
+# The type of the decode and extend write slots GroupTableStacks computes (router K/V).
+GROUP_WRITE_SLOT_DTYPE = torch.int64
 
 
 @triton.jit
@@ -276,7 +278,7 @@ class GroupTableStacks:
     Attributes:
         tables: ``[G, max_bs, stack_max_num_pages]`` int32 kernel page
             tables, group-major in ``group_ids`` order.
-        decode_locs: ``[G, max_bs * max_tokens_per_req]`` int32 decode write
+        decode_locs: ``[G, max_bs * max_tokens_per_req]`` int64 decode write
             slots (token-major per request) refreshed by
             :meth:`compute_decode_locations`; the router publishes per-bs
             views of it, so it is address-stable for the graph's lifetime.
@@ -315,12 +317,16 @@ class GroupTableStacks:
             (g, self.max_bs, stack_max_num_pages), dtype=torch.int32, device=device
         )
         self.decode_locs = torch.zeros(
-            (g, self.max_bs * self.max_tokens_per_req), dtype=torch.int32, device=device
+            (g, self.max_bs * self.max_tokens_per_req),
+            dtype=GROUP_WRITE_SLOT_DTYPE,
+            device=device,
         )
         # Extend spans up to this many tokens live here, tail at the dummy slot 0,
         # so a prefill graph's padded prologue can record and replay the address.
         self.extend_locs = torch.zeros(
-            (g, max(int(max_extend_tokens), 0)), dtype=torch.int32, device=device
+            (g, max(int(max_extend_tokens), 0)),
+            dtype=GROUP_WRITE_SLOT_DTYPE,
+            device=device,
         )
         self._extend_total = 0
         self._extend_span: torch.Tensor | None = None
@@ -597,11 +603,7 @@ class GroupTableStacks:
             out = self.extend_locs[:, :total_tokens]
             self.extend_locs[:, total_tokens:].zero_()
         else:
-            out = torch.empty(
-                (len(self.group_ids), total_tokens),
-                dtype=torch.int32,
-                device=self.tables.device,
-            )
+            out = self.extend_locs.new_empty((len(self.group_ids), total_tokens))
         locs = extend_write_locations(
             self.tables,
             self.page_sizes,
@@ -636,7 +638,7 @@ class GroupTableStacks:
         index = self._index[group_id]
         if rows <= self.extend_locs.shape[1]:
             return self.extend_locs[index, :rows]
-        padded = torch.zeros(rows, dtype=torch.int32, device=self.tables.device)
+        padded = self.extend_locs.new_zeros(rows)
         padded[: self._extend_total] = self._extend_span[index]
         if self._decode_tail is not None:
             padded[self._extend_total : total] = self._decode_tail[index]

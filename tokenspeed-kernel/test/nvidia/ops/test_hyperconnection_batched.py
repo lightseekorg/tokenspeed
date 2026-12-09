@@ -25,6 +25,7 @@ from unittest import mock
 
 import pytest
 import torch
+import utils
 from tokenspeed_kernel.numerics.torch.residual import torch_hyperconnection_mix
 from tokenspeed_kernel.ops.residual import cute_fused, gated_residual_mix
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
@@ -52,6 +53,18 @@ def _reset_caches(monkeypatch):
         monkeypatch.setattr(cute_fused, name, {})
 
 
+def _keep_split_k(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide single-CTA residency so SM107 keeps the split-K tactics."""
+    capacity_hint = cute_fused._cluster_capacity_hint
+    monkeypatch.setattr(
+        cute_fused,
+        "_cluster_capacity_hint",
+        lambda index, stream, split_k: (
+            0 if split_k == 1 else capacity_hint(index, stream, split_k)
+        ),
+    )
+
+
 def inputs(rows, dtype, has_inject):
     generator = torch.Generator(device="cuda").manual_seed(1729 + rows)
     return tuple(
@@ -71,12 +84,16 @@ def reference(values, scale):
 
 def check(result, expected, dtype):
     tolerance = 0.04 if dtype == torch.bfloat16 else 0.008
+    check_within(result, expected, tolerance, tolerance)
+
+
+def check_within(result, expected, atol, rtol):
     for actual, wanted in zip(result, expected):
         if wanted is None:
             assert actual is None
         else:
             torch.testing.assert_close(
-                actual.cpu().double(), wanted, rtol=tolerance, atol=tolerance
+                actual.cpu().double(), wanted, rtol=rtol, atol=atol
             )
 
 
@@ -95,16 +112,15 @@ def mix(values, scale, independent):
 
 
 # The boundary graph test below covers bf16 with PDL on, including the Triton rows.
+# Keep one interior point and both sides of the automatic selection limit here.
 @pytest.mark.parametrize(
     ("rows", "expected_kernel"),
     [
         (17, "cute_fused_hyperconnection_mix"),
-        (32, "cute_fused_hyperconnection_mix"),
-        (64, "cute_fused_hyperconnection_mix"),
-        (128, "cute_fused_hyperconnection_mix"),
-        (255, "cute_fused_hyperconnection_mix"),
         (256, "cute_fused_hyperconnection_mix"),
-        (257, "triton_hyperconnection_mix"),
+        (257, "cute_fused_hyperconnection_mix"),
+        (448, "cute_fused_hyperconnection_mix"),
+        (449, "triton_hyperconnection_mix"),
         (1024, "triton_hyperconnection_mix"),
     ],
 )
@@ -131,8 +147,73 @@ def test_batched_default_dispatch_respects_row_limit(
         override=None,
         solution=None,
     )
+    if rows > 256 and current_platform().arch_version != ArchVersion(10, 7):
+        expected_kernel = "triton_hyperconnection_mix"
     assert capture._records[-1].kernel_name == expected_kernel
     check(result, reference(values, 0.25), dtype)
+
+
+def test_other_geometry_keeps_original_row_limit():
+    rows, hc_count, hidden_size, lowrank = 257, 4, 2048, 256
+    generator = torch.Generator(device="cuda").manual_seed(2718)
+    values = tuple(
+        torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
+        * scale
+        for shape, scale in (
+            ((rows, 8192), 1.0),
+            ((260, 8192), 0.01),
+            ((8192, 256), 0.01),
+        )
+    )
+    capture = ShapeCapture.get()
+    capture.enabled = True
+    capture.clear()
+    result = gated_residual_mix(
+        *values,
+        hc_count,
+        hidden_size,
+        lowrank,
+        projection_rows=260,
+        projection_scale=0.25,
+        weights_independent=True,
+        override=None,
+        solution=None,
+    )
+    assert capture._records[-1].kernel_name == "triton_hyperconnection_mix"
+    expected = torch_hyperconnection_mix(
+        *(value.cpu() for value in values), 4, 2048, 256, 260, 0.25, True
+    )
+    check(result, expected, torch.bfloat16)
+
+
+@pytest.mark.parametrize("rows", range(257, 450))
+@pytest.mark.parametrize("has_inject", [False, True])
+def test_sm107_default_dispatch_is_continuous(rows, has_inject):
+    if current_platform().arch_version != ArchVersion(10, 7):
+        pytest.skip("requires the measured SM107 dispatch range")
+    values = inputs(rows, torch.bfloat16, has_inject)
+    pdl_enabled(True)
+    capture = ShapeCapture.get()
+    capture.enabled = True
+    capture.clear()
+    result = gated_residual_mix(
+        *values,
+        4,
+        2560,
+        320,
+        projection_rows=324 if has_inject else 320,
+        projection_scale=0.25,
+        weights_independent=True,
+        override=None,
+        solution=None,
+    )
+    expected_kernel = (
+        "cute_fused_hyperconnection_mix"
+        if rows <= 448
+        else "triton_hyperconnection_mix"
+    )
+    assert capture._records[-1].kernel_name == expected_kernel
+    check(result, reference(values, 0.25), torch.bfloat16)
 
 
 @pytest.mark.parametrize(
@@ -143,7 +224,12 @@ def test_batched_default_dispatch_respects_row_limit(
         (64, "cute_fused_hyperconnection_mix"),
         (65, "cute_fused_hyperconnection_mix"),
         (256, "cute_fused_hyperconnection_mix"),
-        (257, "triton_hyperconnection_mix"),
+        (257, "cute_fused_hyperconnection_mix"),
+        (289, "cute_fused_hyperconnection_mix"),
+        (352, "cute_fused_hyperconnection_mix"),
+        (448, "cute_fused_hyperconnection_mix"),
+        (449, "triton_hyperconnection_mix"),
+        (512, "triton_hyperconnection_mix"),
         (1024, "triton_hyperconnection_mix"),
     ],
 )
@@ -176,6 +262,8 @@ def test_default_dispatch_boundary_graph_replays(rows, expected_kernel, dtype):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         outputs = [run() for _ in range(3)]
+    if rows > 256 and current_platform().arch_version != ArchVersion(10, 7):
+        expected_kernel = "triton_hyperconnection_mix"
     assert all(record.kernel_name == expected_kernel for record in capture._records)
     for factor in (0.75, -0.5):
         values[0].mul_(factor)
@@ -187,8 +275,68 @@ def test_default_dispatch_boundary_graph_replays(rows, expected_kernel, dtype):
 
 
 @pytest.mark.parametrize(
+    ("rows", "has_inject", "dtype"),
+    [
+        (289, True, torch.bfloat16),
+        (352, True, torch.bfloat16),
+        (447, False, torch.bfloat16),
+        (449, True, torch.bfloat16),
+        (288, True, torch.float16),
+    ],
+)
+def test_default_dispatch_matches_eager_and_graph(rows, has_inject, dtype):
+    from utils import assert_no_cute_compile
+
+    values = inputs(rows, dtype, has_inject)
+    capture = ShapeCapture.get()
+    capture.enabled = True
+
+    def run():
+        return gated_residual_mix(
+            *values,
+            4,
+            2560,
+            320,
+            projection_rows=324 if has_inject else 320,
+            projection_scale=0.25,
+            weights_independent=True,
+            override=None,
+            solution=None,
+        )
+
+    pdl_enabled(True)
+    run()
+    expected_fused = rows <= 256 or (
+        current_platform().arch_version == ArchVersion(10, 7) and rows <= 448
+    )
+    selected = capture._records[-1].kernel_name
+    assert selected == (
+        "cute_fused_hyperconnection_mix"
+        if expected_fused
+        else "triton_hyperconnection_mix"
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        assert capture._records[-1].kernel_name == selected
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_cute_compile(), torch.cuda.graph(graph, stream=stream):
+        outputs = run()
+    assert capture._records[-1].kernel_name == selected
+    values[0].mul_(-0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    check(outputs, reference(values, 0.25), dtype)
+    run()
+    assert capture._records[-1].kernel_name == selected
+
+
+@pytest.mark.parametrize(
     "rows",
     [
+        16,
         17,
         24,
         31,
@@ -224,10 +372,13 @@ def test_default_dispatch_boundary_graph_replays(rows, expected_kernel, dtype):
 )
 def test_batched_fp64_and_changed_input_graph(rows):
     dtype = torch.bfloat16
+    # SM107 S16 rows: a lost split-K slice of the gate moves outputs by ~0.004.
+    s16 = current_platform().arch_version == ArchVersion(10, 7) and 17 <= rows <= 64
+    atol, rtol = (0.002, 0.01) if s16 else (0.04, 0.04)
     values = inputs(rows, dtype, True)
     pdl_enabled(True)
     result = mix(values, 0.25, True)
-    check(result, reference(values, 0.25), dtype)
+    check_within(result, reference(values, 0.25), atol, rtol)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -243,13 +394,112 @@ def test_batched_fp64_and_changed_input_graph(rows):
         torch.cuda.synchronize()
         expected = reference(values, 0.25)
         for output in outputs:
-            check(output, expected, dtype)
+            check_within(output, expected, atol, rtol)
         for output in outputs[1:]:
             for actual, first in zip(output, outputs[0]):
                 assert torch.equal(actual, first)
 
 
-@pytest.mark.parametrize("rows", [17, 32, 33, 64, 97, 193, 224, 225, 256, 385, 1024])
+# SM107 streaming bounds on 212 SMs: one vs two token tiles, last one-round tile.
+@pytest.mark.parametrize(
+    ("rows", "has_inject", "streams"),
+    [
+        (64, True, False),
+        (65, True, True),
+        (256, True, True),
+        (257, True, False),
+        (64, False, False),
+        (65, False, True),
+        (320, False, True),
+        (321, False, False),
+    ],
+)
+def test_sm107_streaming_bounds_keep_fp64_error(rows, has_inject, streams, monkeypatch):
+    if current_platform().arch_version != ArchVersion(10, 7):
+        pytest.skip("requires the SM107 streaming tactic")
+    index = torch.cuda.current_device()
+    stream = int(torch.cuda.current_stream().cuda_stream)
+    if cute_fused._cluster_capacity_hint(index, stream, 1) != 212:
+        pytest.skip("row bounds assume 212 resident single CTAs")
+    _reset_caches(monkeypatch)
+    values = inputs(rows, torch.bfloat16, has_inject)
+    expected = reference(values, 0.25)
+    pdl_enabled(True)
+    selected = mix(values, 0.25, True)
+    kernel = list(cute_fused._PLANS.values())[-1][0]
+    assert (kernel.reduction_groups, kernel.counter_activation_ready) == (
+        (16, True) if streams else (1, False)
+    )
+    _keep_split_k(monkeypatch)
+    split = mix(values, 0.25, True)
+    assert list(cute_fused._PLANS.values())[-1][0].reduction_groups == 1
+    for result in (selected, split):
+        check_within(result, expected, 0.002, 0.01)
+
+
+@pytest.mark.parametrize("projection_rows", [324, 320])
+def test_sm107_streaming_graph_replays_match_eager_bitwise(
+    monkeypatch: pytest.MonkeyPatch, projection_rows: int
+) -> None:
+    if current_platform().arch_version != ArchVersion(10, 7):
+        pytest.skip("requires the SM107 streaming tactic")
+    _reset_caches(monkeypatch)
+    pdl_enabled(True)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        streams = [
+            cute_fused._streams_in_one_round(rows, 4, 2560, 320, projection_rows)
+            for rows in (65, 128, 256)
+        ]
+    if not all(streams):
+        pytest.skip("requires one resident round of streaming tiles")
+    generator = torch.Generator(device="cuda").manual_seed(2718)
+
+    def randn(rows: int, columns: int, scale: float) -> torch.Tensor:
+        return scale * torch.randn(
+            (rows, columns), dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+
+    # Up weights near 0.1 move gates off 0.5, so stale activations change outputs.
+    weights = (randn(projection_rows, 10240, 0.01), randn(10240, 320, 0.1))
+    pairs = [[randn(rows, 10240, 1.0) for _ in range(2)] for rows in (65, 128, 256) * 4]
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        eager = [[mix((x, *weights), 0.25, True) for x in pair] for pair in pairs]
+    stream.synchronize()
+    assert all(
+        kernel.counter_activation_ready for kernel, _ in cute_fused._PLANS.values()
+    )
+    for pair, results in zip(pairs[:3], eager):
+        for x, result in zip(pair, results):
+            check(result, reference((x, *weights), 0.25), torch.bfloat16)
+    staged = [pair[0].clone() for pair in pairs]
+    static = [pair[0].clone() for pair in pairs]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        outputs = []
+        for source, x in zip(staged, static):
+            # Each input is written right before its call, as the model's norm does.
+            x.copy_(source)
+            outputs.append(mix((x, *weights), 0.25, True))
+    mismatches = torch.zeros((), dtype=torch.int64, device="cuda")
+    with torch.cuda.stream(stream):
+        # A broken READY wait corrupts about one replay in 500 at 324 rows.
+        for replay in range(8000):
+            # Alternating inputs leave the other input's activations in the workspace.
+            for source, pair in zip(staged, pairs):
+                source.copy_(pair[replay % 2])
+            graph.replay()
+            for output, results in zip(outputs, eager):
+                for actual, wanted in zip(output, results[replay % 2]):
+                    if wanted is not None:
+                        mismatches += (actual != wanted).any()
+    stream.synchronize()
+    assert mismatches.item() == 0
+
+
+# Keep distinct tactics and full/tail tiles; 225 repeats the 193-row tail plan.
+@pytest.mark.parametrize("rows", [17, 32, 33, 64, 97, 193, 224, 256, 385, 1024])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 @pytest.mark.parametrize("has_inject", [False, True])
 def test_fp16_optional_inject_and_pdl(rows, enable_pdl, has_inject):
@@ -388,6 +638,8 @@ def test_serialized_stream_graphs_share_plans_and_workspaces(monkeypatch):
         mix(values[0], 0.25, True)
     streams[0].synchronize()
     plans = dict(cute_fused._PLANS)
+    if current_platform().arch_version == ArchVersion(10, 7):
+        assert any(kernel.counter_activation_ready for kernel, _ in plans.values())
     workspaces = dict(cute_fused._WORKSPACES)
 
     streams[1].wait_stream(torch.cuda.current_stream())
@@ -428,9 +680,14 @@ def test_serialized_stream_graphs_share_plans_and_workspaces(monkeypatch):
                 output = mix(stream_values, 0.25, True)
             stream.synchronize()
             states.append((stream, stream_values, graph, output))
-    for storage, _, epochs in cute_fused._WORKSPACES.values():
+    generation = 2**32 - 1
+    for key, (storage, _, epochs) in cute_fused._WORKSPACES.items():
+        workers, _, grid_clusters, _, _, groups, split_k, projection_tiles = key[3:]
+        flags = 2 * workers * grid_clusters
         storage.fill_(0x7FC1)
-        epochs.fill_(2**32 - 1)
+        epochs[:flags].fill_(generation)
+        # Every projection step adds 2 * groups * split_k arrivals to each counter.
+        epochs[flags:].fill_(generation * projection_tiles * 2 * groups * split_k)
     torch.cuda.synchronize()
     for factor in (-0.75, 1.25, -0.5):
         for stream, stream_values, graph, output in reversed(states):
@@ -502,6 +759,13 @@ def test_mid_batch_replay_with_limited_cluster_capacity(
         return min(real_capacity(compiled, kernel, device, stream), 36)
 
     monkeypatch.setattr(cute_fused, "_capacity", limited_capacity)
+    capacity_hint = cute_fused._cluster_capacity_hint
+    # Tactic selection sees the same smaller context.
+    monkeypatch.setattr(
+        cute_fused,
+        "_cluster_capacity_hint",
+        lambda index, stream, split_k: min(capacity_hint(index, stream, split_k), 36),
+    )
     values = [
         inputs(rows, dtype, has_inject) for rows in (193, 224, 225, 207, 223, 239)
     ]
@@ -650,6 +914,7 @@ def test_dynamic_rows_reuse_plan_in_eager_and_capture(row_counts, dtype, monkeyp
     workspaces = dict(cute_fused._WORKSPACES)
     graph = torch.cuda.CUDAGraph()
     with (
+        utils.assert_no_cute_compile(),
         mock.patch.object(
             cute_fused.cute_ext,
             "compile",
@@ -684,12 +949,14 @@ def test_dynamic_rows_reuse_plan_in_eager_and_capture(row_counts, dtype, monkeyp
     )
 
 
-def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch):
+@pytest.mark.parametrize("has_inject", [False, True])
+def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch, has_inject):
     from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     _reset_caches(monkeypatch)
     monkeypatch.setattr(cute_fused, "_WARMED", set())
-    values = inputs(256, torch.bfloat16, True)
+    max_rows = cute_fused._automatic_token_limit(4, 2560, 320)
+    values = inputs(max_rows, torch.bfloat16, has_inject)
     pdl_enabled(True)
 
     def forward(rows):
@@ -700,7 +967,7 @@ def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch):
             4,
             2560,
             320,
-            projection_rows=324,
+            projection_rows=values[1].shape[0],
             projection_scale=0.25,
             weights_independent=True,
             override=None,
@@ -714,9 +981,17 @@ def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch):
             forward(1)
     stream.synchronize()
     plans = dict(cute_fused._PLANS)
-    row_counts = (13, 16, 23, 32, 33, 64, 95, 96, 97, 128, 191, 192, 193, 224, 255, 256)
+    if has_inject and current_platform().arch_version == ArchVersion(10, 7):
+        assert any(kernel.counter_activation_ready for kernel, _ in plans.values())
+    with torch.cuda.stream(stream), utils.assert_no_cute_compile():
+        for rows in range(1, max_rows + 1):
+            forward(rows)
+    stream.synchronize()
+    row_counts = [13, 16, 23, 32, 33, 64, 95, 96, 97, 128, 191, 192, 193, 224, 255, 256]
+    if max_rows > 256:
+        row_counts += [257, 288, 289, 320, 352, 447, 448]
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with utils.assert_no_cute_compile(), torch.cuda.graph(graph, stream=stream):
         outputs = [forward(rows) for rows in row_counts]
     for factor in (0.75, -0.5):
         values[0].mul_(factor)
@@ -724,7 +999,10 @@ def test_startup_warms_full_tail_tiles_and_rounds(monkeypatch):
         torch.cuda.synchronize()
         expected = reference(values, 0.25)
         for rows, actual in zip(row_counts, outputs):
-            check(actual, tuple(value[:rows] for value in expected), torch.bfloat16)
+            expected_rows = tuple(
+                None if value is None else value[:rows] for value in expected
+            )
+            check(actual, expected_rows, torch.bfloat16)
     assert cute_fused._PLANS == plans
 
 
@@ -837,6 +1115,8 @@ def test_startup_skips_global_nonfused_override(monkeypatch, override_source):
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty:UserWarning")
 def test_dynamic_rows_reuse_round_bucket_and_workspace(dtype, enable_pdl, monkeypatch):
     _reset_caches(monkeypatch)
+    # Round buckets belong to the split-K tactics; streaming runs in one round.
+    _keep_split_k(monkeypatch)
     pdl_enabled(enable_pdl)
     first = inputs(193, dtype, True)
     stream = torch.cuda.Stream()
@@ -923,7 +1203,7 @@ def test_prefill_up_mix_dynamic_graph(dtype, enable_pdl, has_inject):
     from tokenspeed_kernel.ops.residual.cute_dsl import supports_up_mix
 
     if not supports_up_mix(torch.device("cuda")):
-        pytest.skip("requires SM107 and CuTe DSL")
+        pytest.skip("requires SM100/SM103/SM107 and CuTe DSL")
     pdl_enabled(enable_pdl)
     x, projection, up = inputs(16385, dtype, has_inject)
     logical_rows = projection.shape[0]
@@ -1002,7 +1282,7 @@ def test_prefill_up_mix_fallback_contract():
     from tokenspeed_kernel.ops.residual.cute_dsl import supports_up_mix
 
     if not supports_up_mix(torch.device("cuda")):
-        pytest.skip("requires SM107 and CuTe DSL")
+        pytest.skip("requires SM100/SM103/SM107 and CuTe DSL")
     value, projection, up = inputs(4097, torch.bfloat16, True)
     packed = prepare_gated_residual_up_weight(up, 4, 2560, 320)
     storage = torch.empty(packed.numel() + 1, dtype=packed.dtype, device=packed.device)
@@ -1051,3 +1331,98 @@ def test_prefill_up_mix_fallback_contract():
             packed_up_weight=prepared,
         )
         torch.testing.assert_close(actual, expected, rtol=0.005, atol=0.002)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize("has_inject", [False, True])
+@torch.inference_mode()
+def test_prefill_up_mix_hc4_h2048_r256_dynamic_graph(dtype, enable_pdl, has_inject):
+    from tokenspeed_kernel.ops.residual import (
+        pad_gated_residual_projection_weight,
+        prepare_gated_residual_up_weight,
+        select_gated_residual_mix_kernel,
+    )
+    from tokenspeed_kernel.ops.residual.cute_dsl import (
+        supports_up_mix,
+        supports_up_mix_shape,
+    )
+
+    if not supports_up_mix(torch.device("cuda")):
+        pytest.skip("requires SM100/SM103/SM107 and CuTe DSL")
+    assert not supports_up_mix_shape(4, 2048, 320)
+    assert not supports_up_mix_shape(4, 2560, 256)
+    pdl_enabled(enable_pdl)
+    hc_count, hidden_size, lowrank = 4, 2048, 256
+    logical_rows = lowrank + (hc_count if has_inject else 0)
+    torch.manual_seed(42)
+    x = torch.randn((8193, hc_count * hidden_size), device="cuda", dtype=dtype)
+    projection = torch.randn(
+        (logical_rows, hc_count * hidden_size), device="cuda", dtype=dtype
+    ) * (1.0 / (hc_count * hidden_size) ** 0.5)
+    up = torch.randn((hc_count * hidden_size, lowrank), device="cuda", dtype=dtype) * (
+        1.0 / lowrank**0.5
+    )
+    projection = pad_gated_residual_projection_weight(
+        projection, projection_rows=logical_rows
+    )
+    packed = prepare_gated_residual_up_weight(up, hc_count, hidden_size, lowrank)
+    assert packed is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def invoke(value, override):
+        return gated_residual_mix(
+            value,
+            projection,
+            up,
+            hc_count,
+            hidden_size,
+            lowrank,
+            projection_rows=logical_rows,
+            weights_independent=True,
+            projection_scale=0.25,
+            packed_up_weight=packed,
+            override=override,
+        )
+
+    with torch.cuda.stream(stream):
+        invoke(x[:2048], None)
+    stream.synchronize()
+    for rows in (2047, 2048, 4096, 8192, 8193):
+        value = x[:rows]
+        kernel, _ = select_gated_residual_mix_kernel(
+            value,
+            projection,
+            up,
+            hc_count,
+            hidden_size,
+            lowrank,
+            weights_independent=True,
+            packed_up_weight=packed,
+            override=None,
+            solution=None,
+        )
+        expected_name = (
+            "triton_hyperconnection_mix"
+            if rows < 2048
+            else "cute_dsl_prefill_hyperconnection_mix"
+        )
+        assert kernel.name == expected_name
+        if rows < 2048:
+            invoke(value, None)
+            continue
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = invoke(value, None)
+        value.normal_()
+        graph.replay()
+        expected = invoke(value, "triton_hyperconnection_mix")
+        torch.cuda.synchronize()
+        for actual, wanted in zip(outputs, expected):
+            if wanted is None:
+                assert actual is None
+            else:
+                assert torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, wanted, rtol=0.005, atol=0.002)
+        graph.reset()

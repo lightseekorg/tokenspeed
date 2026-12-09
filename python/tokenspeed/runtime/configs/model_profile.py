@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from tokenspeed.runtime.configs.numerics import NUMERICS_ENVELOPES
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.load_config import LoadConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -39,8 +40,10 @@ if TYPE_CHECKING:
 class ModelProfile:
     """Model-owned answers to the questions architecture tables used to answer.
 
-    A registered model class exposes ``model_profile(hf_config)`` as a
-    classmethod returning one of these. ``ModelConfig`` resolves it once, and
+    A model registration publishes a lightweight profile factory returning one
+    of these; concrete classes may supply their ``model_profile(hf_config)``
+    classmethod. Reading a profile does not require importing a referenced
+    execution class. ``ModelConfig`` resolves it once, and
     every resolver that would otherwise match the architecture name against a
     table reads the profile instead. Required facts are explicit. Optional
     history lookback defaults to the complete history, preserving readers
@@ -92,12 +95,18 @@ class ModelProfile:
             component afterwards. The factory owns validation of its cache
             format and execution constraints; its errors are not retried
             through the architecture's generator.
+        create_runtime_config: Optional access to a model's launch configuration.
+            The result is separate from HF metadata and passed as runtime_config
+            to the model entry. Plugins can return shared immutable server args.
+        create_model_kwargs: Optional constructor inputs from the actual model
+            and loading configurations. Use this for per-model owners such as
+            checkpoint loaders; these inputs never enter shared server args.
     """
 
     configure_attention: Callable[[ModelConfig, ServerArgs], None]
     cache_family: str | None
     linear_attention: str | None
-    default_attention_backend: str | None
+    default_attention_backend: str | Callable[[ServerArgs], str | None] | None
     request_token_history: bool
     is_multimodal: bool
     tokenizer_kwargs: Mapping[str, object]
@@ -107,8 +116,20 @@ class ModelProfile:
         Callable[[ServerArgs, ModelConfig, bool], AttnConfig] | None
     )
     request_token_history_lookback: int | None = None
+    create_runtime_config: Callable[[ModelConfig, ServerArgs], object] | None = None
+    create_model_kwargs: Callable[[ModelConfig, LoadConfig], dict] | None = None
 
     def __post_init__(self) -> None:
+        if self.create_model_kwargs is not None and not callable(
+            self.create_model_kwargs
+        ):
+            raise TypeError("ModelProfile.create_model_kwargs must be callable or None")
+        if self.create_runtime_config is not None and not callable(
+            self.create_runtime_config
+        ):
+            raise TypeError(
+                "ModelProfile.create_runtime_config must be callable or None"
+            )
         if self.create_attention_config is not None and not callable(
             self.create_attention_config
         ):

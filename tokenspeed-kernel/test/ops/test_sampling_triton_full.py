@@ -20,15 +20,17 @@
 
 from __future__ import annotations
 
+from test.utils import assert_no_triton_compile
 from types import SimpleNamespace
 
 import pytest
-import tokenspeed_kernel.ops.sampling.triton.penalties as penalties
 import torch
 from tokenspeed_kernel.ops.sampling.triton import (
     accumulate_counts_inplace,
     apply_penalties_logit_bias_inplace,
+    penalties,
     selected_token_logprobs,
+    verify,
     verify_chain_target_sampled,
 )
 
@@ -87,10 +89,44 @@ def test_verify_chain_target_sampled_prefix_compare(device: str) -> None:
         )
 
 
-def _penalty_case(device: str, n: int):
+def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> None:
+    width = 8
+    storage = torch.arange(width + 1, dtype=torch.int32, device=device)
+    targets = storage[2:].clone()
+    targets = torch.cat((targets, targets[-1:]))
+    predicts = torch.zeros_like(targets)
+    indices = torch.full_like(targets, -1).view(1, width)
+    length = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def run(window):
+        verify_chain_target_sampled(
+            predicts,
+            indices,
+            length,
+            window.view(1, width),
+            targets,
+            write_rejected_targets=False,
+        )
+
+    kernel = verify._verify_chain_target_sampled_kernel
+    kernel.device_caches.clear()
+    run(storage[:-1])
+    assert length.item() == 0
+    with assert_no_triton_compile(kernel):
+        run(storage[1:])
+    assert length.item() == width - 1
+    torch.testing.assert_close(predicts, targets)
+
+
+@pytest.mark.parametrize("with_chain", [False, True])
+def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
+    device: str,
+    with_chain: bool,
+) -> None:
     torch.manual_seed(1234)
-    bs, vocab_size, pool_rows = 2, 257, 5
-    logits = torch.randn((bs * n, vocab_size), dtype=torch.float32, device=device)
+    bs, n, vocab_size, pool_rows = 2, 3, 257, 5
+    rows = bs * n
+    logits = torch.randn((rows, vocab_size), dtype=torch.float32, device=device)
     req_pool_indices = torch.tensor([1, 3], dtype=torch.int32, device=device)
     counts = torch.zeros((pool_rows, vocab_size), dtype=torch.int32, device=device)
     counts[1, torch.tensor([3, 17, 17, 88], device=device)] = torch.tensor(
@@ -111,99 +147,80 @@ def _penalty_case(device: str, n: int):
     )
     pres = torch.tensor([0.0, 0.2, 0.0, 0.5, 0.0], dtype=torch.bfloat16, device=device)
     rep = torch.tensor([1.0, 1.2, 1.0, 1.5, 1.0], dtype=torch.bfloat16, device=device)
-    # Anchors in column zero; drafts repeat a token, reuse one already counted,
-    # and bring new ones.
-    chains = torch.tensor(
-        [[7, 40, 40, 17, 200], [9, 101, 6, 250, 6]], dtype=torch.int32, device=device
-    )
-    return (
-        logits,
+
+    ref = logits.clone()
+    expanded_pool = torch.repeat_interleave(req_pool_indices.long(), n, dim=0)
+    counts_sel = counts.index_select(0, expanded_pool)
+    candidates = None
+    if with_chain:
+        candidates = torch.tensor([[5, 17], [17, 5], [17, 99]], device=device).T
+        for request in range(bs):
+            for pos in range(n):
+                for token in candidates[request, 1 : pos + 1]:
+                    counts_sel[request * n + pos, token] += 1
+    active = counts_sel > 0
+    counts_f = counts_sel.to(ref.dtype)
+    active_f = active.to(ref.dtype)
+    rep_sel = rep.index_select(0, expanded_pool).to(ref.dtype).unsqueeze(-1)
+    freq_sel = freq.index_select(0, expanded_pool).to(ref.dtype).unsqueeze(-1)
+    pres_sel = pres.index_select(0, expanded_pool).to(ref.dtype).unsqueeze(-1)
+    scales = torch.where(active, rep_sel.expand_as(ref), torch.ones_like(ref))
+    ref = torch.where(ref > 0, ref / scales, ref * scales)
+    ref = ref - freq_sel * counts_f - pres_sel * active_f
+    ref = ref + logit_bias.index_select(0, expanded_pool).to(ref.dtype)
+
+    out = logits.clone()
+    returned = apply_penalties_logit_bias_inplace(
+        out,
         req_pool_indices,
         counts,
         logit_bias,
         freq,
         pres,
         rep,
-        chains[:, :n].contiguous(),
-    )
-
-
-def _penalty_reference(
-    logits, req_pool_indices, counts, logit_bias, freq, pres, rep, chains
-):
-    """Plain decoding's penalties at each verify row: the request's counts plus
-    the draft tokens before the row, one row at a time."""
-    n = chains.shape[1]
-    ref = logits.clone()
-    for row in range(ref.shape[0]):
-        req, depth = divmod(row, n)
-        pool = int(req_pool_indices[req])
-        row_counts = counts[pool].clone()
-        for token in chains[req, 1 : depth + 1].tolist():
-            row_counts[token] += 1
-        active = row_counts > 0
-        vals = ref[row]
-        scale = torch.where(active, rep[pool].float(), torch.ones_like(vals))
-        vals = torch.where(vals > 0, vals / scale, vals * scale)
-        vals = (
-            vals
-            - freq[pool].float() * row_counts.float()
-            - pres[pool].float() * active.float()
-        )
-        ref[row] = vals + logit_bias[pool].float()
-    return ref
-
-
-@pytest.mark.parametrize("n", [1, 2, 5])
-def test_each_verify_row_is_penalized_as_plain_decoding_at_its_position(
-    device: str, n: int
-) -> None:
-    logits, pool, counts, bias, freq, pres, rep, chains = _penalty_case(device, n)
-    ref = _penalty_reference(logits, pool, counts, bias, freq, pres, rep, chains)
-
-    out = logits.clone()
-    returned = apply_penalties_logit_bias_inplace(
-        out,
-        pool,
-        counts,
-        bias,
-        freq,
-        pres,
-        rep,
-        candidates=chains,
         num_tokens_per_req=n,
+        candidates=candidates,
     )
 
     assert returned.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out, ref, rtol=0, atol=1e-5)
 
 
-def test_one_row_per_request_reads_only_the_decode_counts(device: str) -> None:
-    logits, pool, counts, bias, freq, pres, rep, chains = _penalty_case(device, 1)
-    ref = _penalty_reference(logits, pool, counts, bias, freq, pres, rep, chains)
+def test_penalty_kernel_reuses_compile_after_one_token_offset(device: str) -> None:
+    width, vocab = 8, 32
+    storage = torch.arange(width + 1, dtype=torch.int32, device=device)
+    aligned = storage[:-1].view(1, width)
+    shifted = storage[1:].view(1, width)
+    logits = torch.zeros((width, vocab), device=device)
+    pool = torch.zeros(1, dtype=torch.int32, device=device)
+    counts = torch.zeros((1, vocab), dtype=torch.int32, device=device)
+    bias = torch.zeros_like(counts, dtype=torch.bfloat16)
+    one = torch.ones(1, dtype=torch.bfloat16, device=device)
+    zero = torch.zeros_like(one)
 
-    out = logits.clone()
-    apply_penalties_logit_bias_inplace(
-        out, pool, counts, bias, freq, pres, rep, candidates=None, num_tokens_per_req=1
-    )
-
-    torch.testing.assert_close(out, ref, rtol=0, atol=1e-5)
-
-
-def test_a_chain_without_its_candidates_is_refused(device: str) -> None:
-    logits, pool, counts, bias, freq, pres, rep, _ = _penalty_case(device, 3)
-    with pytest.raises(ValueError, match="candidates are required"):
+    def run(candidates: torch.Tensor) -> None:
         apply_penalties_logit_bias_inplace(
             logits,
             pool,
             counts,
             bias,
-            freq,
-            pres,
-            rep,
-            candidates=None,
-            num_tokens_per_req=3,
+            one,
+            zero,
+            one,
+            num_tokens_per_req=width,
+            candidates=candidates,
         )
+
+    kernel = penalties._apply_penalties_logit_bias_inplace_kernel
+    kernel.device_caches.clear()
+    run(aligned)
+    logits.zero_()
+    with assert_no_triton_compile(kernel):
+        run(shifted)
+    # The last row sees shifted draft IDs 2 through width, excluding the anchor.
+    expected = torch.zeros_like(logits[-1])
+    expected[2 : width + 1] = -1
+    torch.testing.assert_close(logits[-1], expected)
 
 
 def test_accumulate_counts_inplace_matches_index_put_reference(device: str) -> None:

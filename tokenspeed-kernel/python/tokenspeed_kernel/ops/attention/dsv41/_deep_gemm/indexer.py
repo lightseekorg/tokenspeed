@@ -27,7 +27,32 @@ from functools import lru_cache
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexGeometry, IndexMetadata
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+
+def _cache_row_bytes(cache_2d: torch.Tensor, page_size: int) -> int:
+    if cache_2d.ndim != 2 or cache_2d.dtype != torch.uint8:
+        raise ValueError(
+            "index_k_cache must be a 2-D uint8 page matrix, got "
+            f"{tuple(cache_2d.shape)} {cache_2d.dtype}"
+        )
+    if page_size <= 0 or cache_2d.shape[1] % page_size != 0:
+        raise ValueError(
+            "index-K cache row size must be divisible by page_size, got "
+            f"shape={tuple(cache_2d.shape)}, page_size={page_size}"
+        )
+    return cache_2d.shape[1] // page_size
+
+
+def _mxfp4_cache_view(cache_2d: torch.Tensor, page_size: int) -> torch.Tensor:
+    row_bytes = _cache_row_bytes(cache_2d, page_size)
+    return torch.as_strided(
+        cache_2d,
+        (cache_2d.shape[0], page_size, 1, row_bytes),
+        (cache_2d.stride(0), row_bytes, row_bytes, 1),
+    )
 
 
 @triton.jit(
@@ -51,7 +76,10 @@ def _clean_logits_block_max(
     PAGE: tl.constexpr,
     PAGED: tl.constexpr,
     BLOCKS: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), CAP)
@@ -76,6 +104,8 @@ def _clean_logits_block_max(
     tl.store(S + row * STRIDE + block, maxima, block < STRIDE)
     if tile == 0:
         tl.store(E + row, tl.cdiv(end, 8))
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def clean_logits_and_block_max(
@@ -114,6 +144,7 @@ def clean_logits_and_block_max(
         # Alignment can extend block scores beyond the final logits tile.
         # Those programs initialize the entire native-prefetch padding to -inf.
         tiles = max(triton.cdiv(capacity, 1024), triton.cdiv(stride, 128))
+        enable_pdl = pdl_enabled()
         _clean_logits_block_max[(values.shape[0], tiles)](
             values,
             lengths,
@@ -132,7 +163,9 @@ def clean_logits_and_block_max(
             page_size,
             table is not None,
             128,
+            enable_pdl=enable_pdl,
             num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     elif values.shape[0]:
         ends.zero_()
@@ -142,21 +175,36 @@ def clean_logits_and_block_max(
 @triton.jit(
     do_not_specialize=["C0", "T0", "N", "NP"],
 )
-def _gather_index_pages(C, T, V, F, C0, T0, N, NP, P: tl.constexpr, B: tl.constexpr):
+def _gather_index_pages(
+    C,
+    T,
+    V,
+    F,
+    C0,
+    T0,
+    N,
+    NP,
+    P: tl.constexpr,
+    B: tl.constexpr,
+    CR: tl.constexpr,
+    CB: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     page = tl.load(T + (row // P) * T0, row < N, other=-1).to(tl.int64)
     valid = (row < N) & (page >= 0) & (page < NP)
     offset = row % P
     d = tl.arange(0, 64)
+    byte = offset[:, None] * 64 + d[None, :]
     data = tl.load(
-        C + page[:, None] * C0 + offset[:, None] * 64 + d[None, :],
+        C + page[:, None] * C0 + (byte // 68) * CR + (byte % 68) * CB,
         valid[:, None],
         other=0,
     )
     tl.store(V + row[:, None] * 64 + d[None, :], data, (row < N)[:, None])
     b = tl.arange(0, 4)
+    byte = P * 64 + offset[:, None] * 4 + b[None, :]
     sf = tl.load(
-        C + page[:, None] * C0 + P * 64 + offset[:, None] * 4 + b[None, :],
+        C + page[:, None] * C0 + (byte // 68) * CR + (byte % 68) * CB,
         valid[:, None],
         other=127,
     ).to(tl.uint32)
@@ -170,7 +218,8 @@ def gather_index_pages(
     """Gather validated FP4 pages into uint8 [rows,64] and int32 [rows] scales.
 
     The caller supplies uint8 [pages,4352] cache with contiguous page bytes
-    and an integer [logical_pages] table on the same GPU; page_size is 64.
+    or a strided [pages,64,68] field and an integer [logical_pages] table on
+    the same device. page_size is 64.
     Page zero is valid. Invalid pages yield zero payload and 127 scale bytes.
     Each call reads current cache bytes, including padded or strided pages.
     """
@@ -189,6 +238,8 @@ def gather_index_pages(
             cache.shape[0],
             page_size,
             32,
+            cache.stride(1) if cache.ndim == 3 else 68,
+            cache.stride(-1),
             num_warps=4,
         )
     return data, scales
@@ -442,7 +493,7 @@ def _sparse_geometry(
         ends = torch.empty(tokens, dtype=torch.int32, device=cache.device)
         sparse = torch.empty_like(normalized)
         context = torch.empty_like(ends)
-        _normalize_candidate_blocks[(tokens,)](
+        kernel_launcher(_normalize_candidate_blocks, (tokens,))(
             candidates,
             visible,
             page_table,
@@ -492,3 +543,11 @@ def _sparse_geometry(
     else:
         normalized, ends, schedule, *_ = geometry.acquire()
     return normalized, ends, schedule, blocks
+
+
+# Candidate budgets up to 2048 bucket via next_power_of_2(blocks).
+_NORMALIZE_BLOCKS = tuple(1 << bit for bit in range(12))
+register_triton_warmup(
+    _normalize_candidate_blocks,
+    variants=({"BLOCK": _NORMALIZE_BLOCKS},),
+)

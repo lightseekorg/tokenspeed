@@ -127,9 +127,12 @@ def _mha_decode_sliding_split():
         out_ptr="*bf16",
         sink_ptr="*fp8e4nv",
         counters_ptr="*i32",
+        gate_ptr="*bf16",
+        gate_stride="i32",
     )
     constexprs = dict(
-        _ATTENTION, NUM_KV_SPLITS=8, WINDOW_LEFT=2047, HAS_SINK=False
+        _ATTENTION, NUM_KV_SPLITS=8, WINDOW_LEFT=2047, HAS_SINK=False, GATE_EPS=1e-6,
+        HAS_GATE=True, UNIFORM_ROWS=False,
     )  # fmt: skip
     return _compile_gfx950(fn, types, constexprs, 4, options=_sched_options())
 
@@ -140,7 +143,13 @@ def _mha_decode_split():
         gluon_mha_decode_gfx950 as fn,
     )
 
-    constexprs = dict(_ATTENTION, NUM_KV_SPLITS=8, IS_SLIDING=False, WINDOW_LEFT=-1)
+    constexprs = dict(
+        _ATTENTION,
+        NUM_KV_SPLITS=8,
+        IS_SLIDING=False,
+        WINDOW_LEFT=-1,
+        UNIFORM_ROWS=False,
+    )
     return _compile_gfx950(fn, _ATTENTION_POINTERS, constexprs, 4, (), _sched_options())
 
 
@@ -276,7 +285,10 @@ def _routed_lamport():
     return _compile_gfx950(fn, types, constexprs, 1)
 
 
-def _residual_rmsnorm():
+def _residual_rmsnorm(moe_combine_fp8: bool):
+    # The plain all-reduce + RMSNorm passes placeholders for the unread MoE
+    # and FP8 operands, as its launcher does; the other variant finalizes a
+    # MoE layer's deferred routes and also writes the FP8 group codes.
     from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
     from tokenspeed_kernel.ops.communication._iris.residual_rmsnorm import (
         iris_lamport_residual_rmsnorm as fn,
@@ -293,6 +305,10 @@ def _residual_rmsnorm():
         "gather_ptr": "*bf16",
         "heaps": ("i64",) * 8,
         "rows": "i32",
+        "route_weights_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
+        "shared_ptr": "*bf16",
+        "fp8_out_ptr": "*fp8e4nv" if moe_combine_fp8 else "*bf16",
+        "fp8_scales_ptr": "*fp32" if moe_combine_fp8 else "*bf16",
     }
     constexprs = dict(
         RANK=5,
@@ -304,6 +320,10 @@ def _residual_rmsnorm():
         NUM_WARPS=16,
         PEER_SIGNAL_STORE_CACHE=policy.peer_signal_store,
         WAIT_STORES=policy.wait_stores,
+        MOE_COMBINE=moe_combine_fp8,
+        TOP_K=8 if moe_combine_fp8 else 1,
+        HAS_SHARED=moe_combine_fp8,
+        FP8_OUT=moe_combine_fp8,
     )
     return _compile_gfx950(fn, types, constexprs, 16, unspecialized=("rows",))
 
@@ -576,17 +596,43 @@ def _dsa_persistent_topk():
         "lens_out": "*i32",
         "logits_stride": "i32",
         "block_table_cols": "i32",
+        "groups_per_row": "i32",
     }
     constexprs = dict(
         out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
-        GROUPS_PER_ROW=4, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
+        EMIT_POSITIONS=False, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
     )  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,
         types,
         constexprs,
         sparse_mla._PERSISTENT_NUM_WARPS,
+        unspecialized=sparse_mla._dsa_persistent_radix_topk_kernel.do_not_specialize,
         options=_sched_options(),
+    )
+
+
+def _dsa_prefill_union_build():
+    # The union of two rows' top-2048 selections (16 heads a rank).
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import union_prefill
+
+    types = {
+        "topk_slots": "*i32",
+        "topk_lens": "*i32",
+        "union_entries": "*i32",
+        "union_lens": "*i32",
+        "stride_topk_t": "i32",
+        "num_rows": "i32",
+    }
+    constexprs, options = union_prefill._union_build_config(2, 2048)
+    num_warps = options.pop("num_warps")
+    return _compile_gfx950(
+        union_prefill.gluon_dsa_prefill_union_build_gfx950,
+        types,
+        constexprs,
+        num_warps,
+        ("num_rows",),
+        options,
     )
 
 
@@ -815,7 +861,8 @@ VARIANTS = {
     "sliding_tail-rows16": lambda: _sliding_tail(16),
     "attntail_lamport": _attntail_lamport,
     "routed_lamport": _routed_lamport,
-    "residual_rmsnorm": _residual_rmsnorm,
+    "residual_rmsnorm": lambda: _residual_rmsnorm(False),
+    "residual_rmsnorm-moe_combine_fp8": lambda: _residual_rmsnorm(True),
     "rows_gemv-rows4": lambda: _rows_gemv(4),
     "moetail_fused-rows8": _moetail_fused,
     "moetail_columns-rows16": _moetail_columns,
@@ -825,6 +872,7 @@ VARIANTS = {
     "mha_extend_warp_pipelined": _mha_extend_warp_pipelined,
     "mla_prefill_8wave": _mla_prefill_8wave,
     "dsa_persistent_topk": _dsa_persistent_topk,
+    "dsa_prefill_union_build": _dsa_prefill_union_build,
     "kimi_k3_moe_tail-rows8": _kimi_k3_moe_tail,
     # The target layer: decode (1 row), one verify (8) and two (16).
     "muse_layer-rows1-sliding": lambda: _layer(1, 1, False),
@@ -919,6 +967,13 @@ INLINE_ASM = {
         "a shared-memory allocation's LDS address, for the extern library's"
         " masked accesses that add no workgroup barrier",
         "a Gluon op that exposes a shared-memory allocation's address",
+    ),
+    # The DSA union build's hash table (an empty type bridge).
+    "_lds_address": (
+        _AMD + "attention.dsa.union_prefill:_lds_address",
+        "a shared-memory allocation's LDS address, for the extern library's"
+        " LDS atomics",
+        "Gluon shared-memory atomics, or an op that exposes the address",
     ),
 }
 # Inline asm that existed before this gate, which the kernels above compile in.

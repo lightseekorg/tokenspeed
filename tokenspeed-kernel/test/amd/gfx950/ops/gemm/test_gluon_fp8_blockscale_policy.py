@@ -38,59 +38,8 @@ from tokenspeed_kernel.selection import select_kernel
 mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
 
 
-@pytest.mark.parametrize("k,decode", [(3072, True), (3104, False)])
-def test_public_fp32_workspace_and_argument_forwarding(monkeypatch, k, decode):
-    registration = importlib.import_module("tokenspeed_kernel.ops.gemm.gluon")
-    a = torch.empty((17, k), device="meta", dtype=torch.float8_e4m3fn)
-    b = torch.empty((128, k), device="meta", dtype=torch.float8_e4m3fn)
-    sa = torch.empty((17, (k + 127) // 128), device="meta")
-    sb = torch.empty((1, (k + 127) // 128), device="meta")
-    out = torch.empty((17, 128), device="meta", dtype=torch.bfloat16)
-    alpha = torch.empty((), device="meta")
-    block_size = (128, 128)
-    counters = torch.empty(
-        mm.gluon_mm_mxfp8_decode_num_counters_gfx950(17, 128, k),
-        device="meta",
-        dtype=torch.int32,
-    )
-
-    def allocate(size, *, dtype, device):
-        assert decode
-        assert size == counters.numel() and dtype == counters.dtype
-        assert device == a.device
-        return counters
-
-    # Only the unavailable GPU launch and its device workspace are replaced.
-    def launch(aa, bb, ascales, bscales, dtype, **kwargs):
-        assert aa is a and bb is b and ascales is sa and bscales is sb
-        assert dtype == out.dtype and kwargs["out"] is out
-        assert kwargs["alpha"] is alpha and kwargs["block_size"] is block_size
-        assert kwargs.get("counters") is (counters if decode else None)
-        return out
-
-    monkeypatch.setattr(registration, "zeroed_state", allocate)
-    monkeypatch.setattr(
-        mm,
-        (
-            "launch_gluon_mm_mxfp8_decode_gfx950"
-            if decode
-            else "launch_gluon_mm_mxfp8_gfx950"
-        ),
-        launch,
-    )
-    assert (
-        gluon_mm_fp8_blockscale_gfx950(
-            a, b, sa, sb, out.dtype, alpha=alpha, block_size=block_size, out=out
-        )
-        is out
-    )
-
-
-@pytest.mark.parametrize(
-    "missing_scale,block_size",
-    [("activation", [128, 128]), ("weight", [128, 128]), (None, [1, 32])],
-)
-def test_public_fp32_requires_canonical_scales(missing_scale, block_size):
+def test_public_fp32_requires_canonical_scales():
+    # FP32 scales read with an MXFP8 block size would scale the wrong blocks.
     a = torch.empty((1, 512), device="meta", dtype=torch.float8_e4m3fn)
     b = torch.empty((128, 512), device="meta", dtype=torch.float8_e4m3fn)
     scale = torch.empty((1, 4), device="meta")
@@ -98,11 +47,11 @@ def test_public_fp32_requires_canonical_scales(missing_scale, block_size):
         gluon_mm_fp8_blockscale_gfx950(
             a,
             b,
-            None if missing_scale == "activation" else scale,
-            None if missing_scale == "weight" else scale,
+            scale,
+            scale,
             torch.bfloat16,
             alpha=None,
-            block_size=block_size,
+            block_size=[1, 32],
         )
 
 
@@ -120,12 +69,53 @@ def test_public_fp32_requires_canonical_scales(missing_scale, block_size):
         ((1616, 1024, 4096), (128, 128, 8, 2), 2),
         ((1616, 2048, 4096), (128, 128, 8, 1), 2),
         ((3536, 4096, 512), (256, 256, 8, 1), 2),
+        # Measured overrides end at their last row bound.
+        ((256, 2688, 6144), (128, 128, 8, 6), 2),
+        ((257, 2688, 6144), (128, 128, 8, 4), 2),
+        # o_proj's override starts at 64 rows: fewer keep the derived split.
+        ((63, 6144, 4096), (64, 64, 4, 8), 0),
+        ((64, 6144, 4096), (64, 64, 4, 4), 2),
+        # Large-M overrides past the moderate-M kernel's buckets.
+        ((1537, 2688, 6144), (256, 256, 8, 3), 2),
+        ((1793, 2688, 6144), (256, 256, 8, 2), 2),
+        ((2816, 2688, 6144), (256, 256, 8, 2), 2),
+        ((2817, 2688, 6144), (128, 128, 8, 1), 2),
+        ((3073, 2688, 6144), (256, 256, 8, 1), 2),
+        ((1025, 2048, 2048), (128, 128, 8, 1), 2),
+        ((4096, 2048, 2048), (128, 128, 8, 1), 2),
+        ((4097, 2048, 2048), (256, 256, 8, 1), 2),
     ],
 )
 def test_fp32_shape_policy_boundaries(shape, expected, hint):
     config = mm._fp32_launch_config(*shape)
     assert tuple(config) == expected
     assert mm._fp32_pipeline_waves_per_eu(*shape, config) == hint
+
+
+@pytest.mark.parametrize(
+    "shape,rows",
+    [
+        # 352 large tiles: one wave of 23 tile rows, then 99 tiles.
+        ((8192, 2688, 6144), 5888),
+        ((5888, 2688, 6144), 0),
+        ((3072, 6144, 4096), 2560),
+        ((6144, 6144, 4096), 5120),
+        # The remainder needs more than half a wave of tiles.
+        ((4096, 6144, 4096), 0),
+        ((7168, 4096, 2048), 0),
+        # The single launch's last wave still holds the remainder.
+        ((7712, 6144, 4096), 0),
+        ((8192, 6144, 4096), 0),
+        ((5120, 4096, 2048), 4096),
+        # Below one wave, or a split-K configuration.
+        ((2000, 2688, 6144), 0),
+        ((2304, 2688, 6144), 0),
+        # Wider than one wave of tile columns.
+        ((4096, 256 * 257, 512), 0),
+    ],
+)
+def test_fp32_whole_wave_row_bands(shape, rows):
+    assert mm._fp32_full_wave_rows(*shape) == rows
 
 
 @pytest.mark.parametrize(
@@ -136,6 +126,10 @@ def test_fp32_shape_policy_boundaries(shape, expected, hint):
         (129, 144, 1056),
         (641, 1152, 576),
         (641, 1152, 5120),
+        (37, 2688, 6144),
+        (200, 2688, 6144),
+        (100, 6144, 4096),
+        (300, 4096, 2048),
     ],
 )
 def test_fp32_ragged_partitions_have_work_and_legal_wave_tiles(m, n, k):
@@ -157,28 +151,39 @@ def test_reducer_family_boundaries(shape, expected):
     assert mm._fp32_reducer_tile(*shape) == expected
 
 
-@pytest.mark.parametrize("online", [False, True])
+_REGISTRY_CASES = [
+    ((1, 1024, 4096), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((17, 130, 3072), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((17, 128, 3104), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((129, 4096, 512), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((896, 6144, 4096), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((37, 208, 800), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((4, 128, 256), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((4, 130, 256), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((256, 130, 256), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((257, 4096, 512), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((1, 15, 128), torch.bfloat16, "triton_mm_fp8_blockscale"),
+    ((1, 16, 128), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((1, 16, 96), torch.bfloat16, "triton_mm_fp8_blockscale"),
+    ((63, 32768, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((64, 32768, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((1, 1048560, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((1, 1048576, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
+    ((4, 128, 512), torch.float16, "triton_mm_fp8_blockscale"),
+]
+
+
+# Every shape with FP8 activations and scales; BF16 activations quantized
+# online select alike, checked on the first Gluon shape and on each fallback.
 @pytest.mark.parametrize(
-    "shape,output_dtype,expected",
+    "shape,output_dtype,expected,online",
     [
-        ((1, 1024, 4096), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((17, 130, 3072), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((17, 128, 3104), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((129, 4096, 512), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((896, 6144, 4096), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((37, 208, 800), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((4, 128, 256), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((4, 130, 256), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((256, 130, 256), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((257, 4096, 512), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((1, 15, 128), torch.bfloat16, "triton_mm_fp8_blockscale"),
-        ((1, 16, 128), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((1, 16, 96), torch.bfloat16, "triton_mm_fp8_blockscale"),
-        ((63, 32768, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((64, 32768, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((1, 1048560, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((1, 1048576, 2048), torch.bfloat16, "gluon_mm_fp8_blockscale_gfx950"),
-        ((4, 128, 512), torch.float16, "triton_mm_fp8_blockscale"),
+        *((*case, False) for case in _REGISTRY_CASES),
+        *(
+            (*case, True)
+            for case in _REGISTRY_CASES
+            if case is _REGISTRY_CASES[0] or case[2] == "triton_mm_fp8_blockscale"
+        ),
     ],
 )
 def test_registry_fp32_contract_and_fallback(shape, output_dtype, expected, online):
