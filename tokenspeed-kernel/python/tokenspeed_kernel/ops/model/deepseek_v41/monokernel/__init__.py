@@ -419,7 +419,7 @@ def deepseek_v41_front_decode(
     step: torch.Tensor,
     layer_index: int,
     x: torch.Tensor | None,
-    index_out: tuple | None,
+    index_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
     select: IndexSelection | None,
     compress: CompressorWrite | None,
     entry: tuple | None,

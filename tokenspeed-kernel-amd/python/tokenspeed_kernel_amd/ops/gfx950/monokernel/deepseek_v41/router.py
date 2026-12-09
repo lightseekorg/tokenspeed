@@ -45,7 +45,6 @@ from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     dims,
-    moe_input,
     seam,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
