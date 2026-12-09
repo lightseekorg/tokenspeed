@@ -148,6 +148,51 @@ def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
     assert torch.count_nonzero(out[[1, 4]]).item() == 0
 
 
+@pytest.mark.parametrize("heads", [64, 128])
+def test_compact_workspace_with_absent_rows_matches_gather_softmax(heads):
+    """The DSpark window workspace (width 133, not a whole 32-row tile) with -1
+    rows inside the width runs the gfx950 sparse prefill kernel."""
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 compact-workspace route")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    torch.manual_seed(44)
+    device = torch.device("cuda:0")
+    requests, verify, width = 9, 5, 133
+    tokens = requests * verify
+    q = torch.randn((tokens, heads, 512), dtype=torch.bfloat16, device=device)
+    kv = torch.randn((requests * width, 1, 512), dtype=torch.bfloat16, device=device)
+    rows = torch.arange(requests * width, dtype=torch.int32, device=device)
+    rows = rows.view(requests, width)
+    rows.masked_fill_(torch.rand((requests, width), device=device) < 0.3, -1)
+    rows[0] = -1
+    indices = rows[:, None, :].expand(-1, verify, -1).reshape(tokens, width)
+    sink = torch.linspace(-2, 2, heads, dtype=torch.float32, device=device)
+    out = selected.launch_gluon_dsv41_selected_attention_gfx950(
+        q,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        sink,
+        512**-0.5,
+        None,
+        256,
+        None,
+        kv,
+        indices,
+    )
+    gathered = kv[indices.clamp_min(0).long(), 0].float()
+    logits = torch.bmm(q.float(), gathered.transpose(1, 2)) * 512**-0.5
+    logits.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+    logits = torch.cat((logits, sink[None, :, None].expand(tokens, -1, 1)), dim=-1)
+    expected = torch.bmm(logits.softmax(dim=-1)[..., :-1], gathered).bfloat16()
+    torch.testing.assert_close(out, expected, rtol=0.02, atol=0.004)
+    assert torch.count_nonzero(out[:verify]).item() == 0
+
+
 def _arena_cache(rows, fmt, page_pad):
     """Page-planar cache view with an arena-style padded page stride."""
     width = {"swa": 528, "global": 288}[fmt]
