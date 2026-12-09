@@ -334,6 +334,9 @@ if current_platform().is_amd:
                 use position 0.
             cache: FP32 ``[P, R]`` table for positions below ``P``: cosine
                 then sine halves.
+
+        Returns:
+            ``values`` itself, with its RoPE tail rotated in place.
         """
         return launch_gluon_dsv41_rope_inplace_gfx950(
             values, positions, cache, None, 1.0
@@ -365,6 +368,9 @@ if current_platform().is_amd:
             weights: ``[T, H]`` per-head weights (``H`` is 1 for 2-D
                 ``values``), multiplied in place by ``weight_scale``.
             weight_scale: Scalar factor applied to every weight.
+
+        Returns:
+            ``values`` itself, with its RoPE tail rotated in place.
         """
         return launch_gluon_dsv41_rope_inplace_gfx950(
             values, positions, cache, weights, weight_scale

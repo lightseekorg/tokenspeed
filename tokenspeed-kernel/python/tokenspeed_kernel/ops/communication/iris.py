@@ -203,7 +203,10 @@ def create_iris_row_shards(
         device: The calling rank's GPU, where it allocates its shards.
 
     Returns:
-        ``(context, shards, bases, offsets)``; see ``iris_mxfp8_row_gather``.
+        ``(context, shards, bases, offsets)``: the Iris heap context; this
+        rank's uint8 row allocations, one per shape; every rank's heap base
+        address; and each shard's byte offset within a heap. Pass ``bases``
+        and a shard's offset to ``iris_mxfp8_row_gather``.
     """
     from tokenspeed_kernel.ops.communication._iris.row_gather import (
         create_row_shards,
