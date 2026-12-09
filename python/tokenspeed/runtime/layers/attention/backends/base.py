@@ -658,6 +658,13 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Whether unused request slots can have zero scan tokens."""
         return False
 
+    def prefill_graph_promotes(self, bucket: int, candidate: int) -> bool:
+        """Whether a forward whose unused request slots leave no room in
+        ``bucket``'s inline variants replays the larger ``candidate``
+        bucket's instead of ``bucket``'s ordinary graph. Must read no
+        forward context: the answer is per bucket pair."""
+        return True
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:
