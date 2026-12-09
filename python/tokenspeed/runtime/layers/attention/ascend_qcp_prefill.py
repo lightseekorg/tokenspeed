@@ -450,7 +450,12 @@ class AscendQCPPrefill:
         )
 
     def stage_layer_history_send(self, kv_cache, index_cache):
-        """Stage owner-local history rows into send buffers without collectives."""
+        """Stage owner-local history rows into send buffers without collectives.
+
+        With ``degree > 1``, the returned ``StagedHistory`` views the transport's
+        shared ``_gather_send`` buffer; finish ``exchange_layer_kv`` before any
+        indexed ``gather_current`` (or pass ``current_index=None``).
+        """
         return self.runtime.stage_history_send(
             kv_cache,
             index_cache,

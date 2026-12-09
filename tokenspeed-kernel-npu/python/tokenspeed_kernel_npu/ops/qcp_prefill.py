@@ -35,7 +35,14 @@ from tokenspeed_kernel_npu.ops._qcp_prefill_transport import (
 
 
 class StagedHistory(NamedTuple):
-    """Staged history send/receive views passed from stage_history_send to exchange_history."""
+    """Staged history send/receive views passed from stage_history_send to exchange_history.
+
+    When ``degree > 1``, ``send_kv`` and ``send_index`` view ``_gather_send``
+    (via ``_history_send_kv`` / ``_history_send_index``), which is shared with
+    indexed ``gather_current`` (``index is not None``). Callers must finish
+    ``exchange_history`` before running indexed ``gather_current``, or pass
+    ``index=None`` (zero-copy single-plane KV) which never writes ``_gather_send``.
+    """
 
     kv: torch.Tensor
     index: torch.Tensor | None
@@ -143,7 +150,12 @@ class AscendQCPPrefillTransport:
         history_slots,
         history_counts,
     ):
-        """Copy owner-local history rows into send buffers without running collectives."""
+        """Copy owner-local history rows into send buffers without running collectives.
+
+        With ``degree > 1``, staged send views alias ``_gather_send``; callers
+        must not overlap indexed ``gather_current`` (``index is not None``)
+        with an in-flight ``exchange_history``.
+        """
         if (
             len(history_counts) != self.degree
             or min(history_counts) < 0

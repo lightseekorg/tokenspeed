@@ -230,8 +230,10 @@ def test_gather_current_without_index_bypasses_pack_current(
     def fake_gather(*, output, input, output_split_sizes, group):
         seen["ptr"] = input.data_ptr()
         seen["splits"] = list(output_split_sizes)
-        output[:16].zero_()
-        output[16:].copy_(input)
+        start = output_split_sizes[0]
+        output[:start].zero_()
+        if output_split_sizes[1]:
+            output[start : start + output_split_sizes[1]].copy_(input)
 
     monkeypatch.setattr(
         collectives, "all_gather_into_tensor_uneven", fake_gather, raising=False
@@ -241,6 +243,33 @@ def test_gather_current_without_index_bypasses_pack_current(
     assert seen["splits"] == [16, 16]
     assert runtime.peak_buffer_bytes == 32 * 576 * 2
     exact(out[16:], cur)
+
+    # Zero-local-row rank sends an empty (0, 576) tensor directly without packing.
+    empty_cur = torch.empty((0, 576), dtype=torch.bfloat16)
+    seen.clear()
+    out_empty = runtime.gather_current(empty_cur, None, row_counts=(16, 0))
+    assert seen["ptr"] == empty_cur.data_ptr()
+    assert seen["splits"] == [16, 0]
+    assert out_empty.shape == (16, 576)
+
+    # Multi-rank stage_history_send -> exchange_history runs the collective from send_kv.
+    seen.clear()
+    staged2 = runtime.stage_history_send(
+        cache,
+        None,
+        total_rows=16,
+        has_history=True,
+        history_slots=torch.arange(128, 144),
+        history_counts=(16, 16),
+    )
+    assert isinstance(staged2, qcp_mod.StagedHistory)
+    assert seen == {}
+    kv_ex2, idx_ex2 = runtime.exchange_history(staged2)
+    assert idx_ex2 is None
+    assert seen["ptr"] == staged2.send_kv.data_ptr()
+    assert seen["splits"] == [16, 16]
+    exact(kv_ex2[128 + 16 : 128 + 32], cache[128:144])
+
     with pytest.raises(ValueError, match="contiguous BF16"):
         runtime.gather_current(cur.float(), None, row_counts=(16, 16))
 
