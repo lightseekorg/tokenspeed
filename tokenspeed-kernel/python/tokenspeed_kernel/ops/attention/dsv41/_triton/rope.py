@@ -211,7 +211,9 @@ def triton_dsv41_index_key_norm_rope(
     return out
 
 
-@triton.jit
+# A weight row stride varies with its producer: a fused projection passes a
+# strided column slice.
+@triton.jit(do_not_specialize=["W0"], do_not_specialize_on_alignment=["W"])
 def _index_query_rope_weights(
     Q,
     W,
@@ -221,7 +223,7 @@ def _index_query_rope_weights(
     Q0: tl.constexpr,
     Q1: tl.constexpr,
     Q2: tl.constexpr,
-    W0: tl.constexpr,
+    W0,
     W1: tl.constexpr,
     P0: tl.constexpr,
     CS0: tl.constexpr,
@@ -450,7 +452,7 @@ def triton_dsv41_index_key_norm_rope_scatter(
 
 @triton.jit(
     do_not_specialize=["N", "Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0"],
-    do_not_specialize_on_alignment=["POS"],
+    do_not_specialize_on_alignment=["POS", "W"],
 )
 def _index_query_rope_quant(
     Q,
@@ -580,7 +582,7 @@ def triton_dsv41_index_query_rope_quant(
     count = query.shape[0] * query.shape[1]
     if count:
         enable_pdl = pdl_enabled()
-        _index_query_rope_quant[(triton.cdiv(count, 4),)](
+        kernel_launcher(_index_query_rope_quant, (triton.cdiv(count, 4),))(
             query,
             head_weights,
             positions,
@@ -609,6 +611,12 @@ def triton_dsv41_index_query_rope_quant(
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     return (data, scales), weights
+
+
+register_triton_warmup(
+    _index_query_rope_quant,
+    variants=({"DENSE_WEIGHTS": (False, True)},),
+)
 
 
 @triton.jit(

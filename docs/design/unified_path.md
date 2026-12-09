@@ -928,7 +928,12 @@ FP8 `o_proj` rows, `output_fp8`). Sequential
 breaks may reuse handoffs after their previous results are consumed, and captures
 that never replay concurrently may share those storage slots across token buckets.
 Tensor inputs keep their weak storage aliases and context arguments are rebound
-to the live forward context, independently of the output structure.
+to the live forward context, independently of the output structure. A
+non-contiguous leaf keeps its strides: its handoff is an `as_strided` view over
+a zero-initialized flat buffer sized for the leaf's span. MN-major leaves whose
+column stride is the row count rounded up (such as 4-row-aligned scales) share
+one slot across token buckets, so widest-first captures reuse the widest
+bucket's buffer.
 
 ### One output layout per forward
 
