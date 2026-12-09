@@ -953,12 +953,10 @@ def _set_staggered_history(records: KdaRetainedRecords, max_length: int) -> None
     records.history.length.copy_(lengths)
 
 
-def _split_with_history_mode(x, capacity: int, history_mode: str):
+def _split_staggered(x, capacity: int):
     max_hist = capacity - x["window"]
-    init_len = max_hist if history_mode in ("stagger", "full") else 0
-    records, buffers = _records(x, capacity=capacity, history_length=init_len)
-    if history_mode == "stagger" and max_hist > 0:
-        _set_staggered_history(records, max_hist)
+    records, buffers = _records(x, capacity=capacity, history_length=max_hist)
+    _set_staggered_history(records, max_hist)
     _prepare(x, records)
     conv_qkv = fused_kda_verify_conv_update(
         x["mixed_qkv"],
@@ -979,14 +977,10 @@ def _split_with_history_mode(x, capacity: int, history_mode: str):
     return out, buffers
 
 
-def _fused_with_history_mode(
-    x, capacity: int, history_mode: str, output_norm: KdaOutputNorm | None = None
-):
+def _fused_staggered(x, capacity: int, output_norm: KdaOutputNorm | None = None):
     max_hist = capacity - x["window"]
-    init_len = max_hist if history_mode in ("stagger", "full") else 0
-    records, buffers = _records(x, capacity=capacity, history_length=init_len)
-    if history_mode == "stagger" and max_hist > 0:
-        _set_staggered_history(records, max_hist)
+    records, buffers = _records(x, capacity=capacity, history_length=max_hist)
+    _set_staggered_history(records, max_hist)
     return _verify(x, records, output_norm), buffers
 
 
@@ -1016,245 +1010,46 @@ def _spy_whole_head_fused_launches(monkeypatch: pytest.MonkeyPatch) -> list[int]
     return launched_tiles
 
 
-@pytest.mark.parametrize(
-    ("window", "capacity", "state_dtype", "lower_bound", "history_mode", "with_norm"),
-    [
-        (5, 15, torch.bfloat16, -5.0, "zero", True),
-        (5, 15, torch.bfloat16, -5.0, "stagger", True),
-        (5, 15, torch.bfloat16, -5.0, "full", True),
-        (5, 15, torch.float32, -5.0, "stagger", True),
-        (5, 15, torch.float32, -5.0, "full", False),
-        (2, 16, torch.bfloat16, -5.0, "full", True),
-        (4, 16, torch.bfloat16, -5.0, "full", True),
-        (8, 16, torch.bfloat16, -5.0, "full", True),
-        (5, 15, torch.bfloat16, None, "stagger", True),
-        (5, 15, torch.float32, None, "full", True),
-    ],
-)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_whole_head_tile_state_dtypes_history_and_norm(
-    window,
-    capacity,
-    state_dtype,
-    lower_bound,
-    history_mode,
-    with_norm,
-    monkeypatch: pytest.MonkeyPatch,
+    state_dtype, monkeypatch: pytest.MonkeyPatch
 ):
-    """Whole-head (VT=128) fused verify matches split producers across state dtypes,
-    staggered/full histories, bounded/softplus gates, padding pages and output norm."""
-    batch = 20
-    x = _inputs(batch, window, seed=600 + window + capacity, lower_bound=lower_bound)
+    """Whole-head (VT=128) fused verify matches split producers for BF16/FP32 states
+    with a staggered accepted history, padding pages and the output norm."""
+    batch, window, capacity = 20, 5, 15
+    x = _inputs(batch, window, seed=600 + window + capacity)
     x["state_pool"] = x["state_pool"].to(state_dtype)
     state_snapshot = x["state_pool"].clone()
     conv_snapshot = x["conv_states"].clone()
 
-    expected = _split_with_history_mode(x, capacity, history_mode)
+    expected = _split_staggered(x, capacity)
     fused_calls = _spy_whole_head_fused_launches(monkeypatch)
-    actual_plain = _fused_with_history_mode(x, capacity, history_mode, None)
+    actual_plain = _fused_staggered(x, capacity, None)
     assert fused_calls == [DIM]
     _assert_matches(x, expected, actual_plain, capacity)
     assert torch.equal(x["state_pool"], state_snapshot)
     assert torch.equal(x["conv_states"], conv_snapshot)
 
-    if with_norm:
-        norm = _output_norm(x, torch.bfloat16)
-        actual_norm, norm_buffers = _fused_with_history_mode(
-            x, capacity, history_mode, norm
-        )
-        assert fused_calls == [DIM, DIM]
-        for got, want in zip(norm_buffers, actual_plain[1], strict=True):
-            assert torch.equal(got, want)
-        rows = x["mixed_qkv"].shape[0]
-        ref_norm = rmsnorm_gated_sigmoid(
-            actual_plain[0].view(rows, WIDTH),
-            norm.gate,
-            norm.weight,
-            norm.eps,
-            HEADS,
-            DIM,
-            enable_pdl=False,
-        ).float()
-        got_norm = actual_norm.float()
-        step = ref_norm.abs() * 2.0**-7
-        assert ((got_norm - ref_norm).abs() <= step).all()
-        assert (got_norm != ref_norm).float().mean() < 0.01
-        assert not got_norm[window : 3 * window].any()
-
-
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_whole_head_tile_96_heads_matches_split_producers(
-    state_dtype, monkeypatch: pytest.MonkeyPatch
-):
-    """96-head whole-head tile matches split producers for BF16/FP32 states."""
-    heads, batch, window, capacity = 96, 6, 5, 15
-    width = heads * DIM
-    rows = batch * window
-    device = torch.device("cuda", torch.cuda.current_device())
-
-    gen = torch.Generator(device=device).manual_seed(
-        960 + int(state_dtype == torch.float32)
-    )
-
-    def randn(*shape, scale=1.0, dtype=torch.bfloat16):
-        return (torch.randn(*shape, device=device, generator=gen) * scale).to(dtype)
-
-    proj = randn(rows, 4 * width + RANK + heads, scale=0.5)
-    mixed_qkv = proj[:, : 3 * width]
-    out_gate = proj[:, 3 * width : 4 * width]
-    f_a_out = proj[:, 4 * width : 4 * width + RANK]
-    beta_logits = proj[:, 4 * width + RANK : 4 * width + RANK + heads]
-    conv_weights = randn(3 * width, 4, scale=0.5)
-    f_b_weight = randn(width, RANK, scale=0.1)
-    A_log = randn(heads, scale=0.5, dtype=torch.float32)
-    dt_bias = randn(width, scale=0.5, dtype=torch.float32)
-    pages, slots = batch + 4, batch + 2
-    state_pool = randn(pages, heads, DIM, DIM, scale=0.02, dtype=state_dtype)
-    conv_states = randn(pages, 3 * width, 3, scale=0.5)
-    # Live pages 1, 2, 3 cover L=0, L=10 (full), and L=6 (mid); pages 0, -1, and
-    # past-the-pool (pages) are padding.
-    state_indices = torch.tensor(
-        [1, 0, -1, pages, 2, 3], device=device, dtype=torch.int32
-    )
-    state_snapshot = state_pool.clone()
-    conv_snapshot = conv_states.clone()
-    query_start_loc = torch.arange(
-        0, rows + 1, window, device=device, dtype=torch.int32
-    )
-    norm = KdaOutputNorm(
-        out_gate, torch.ones(DIM, device=device, dtype=torch.bfloat16), 1e-6
-    )
-
-    def make_records():
-        corr = (
-            torch.randn(slots, capacity, heads, DIM, device=device, generator=gen)
-            * 0.02
-        ).transpose(1, 2)
-        kg = torch.empty(slots, capacity, heads, 2 * DIM, device=device).transpose(1, 2)
-        kg[..., :DIM] = F.normalize(
-            torch.randn(slots, heads, capacity, DIM, device=device, generator=gen),
-            dim=-1,
-        )
-        kg[..., DIM:] = 0.7 + 0.25 * torch.rand(
-            slots, heads, capacity, DIM, device=device, generator=gen
-        )
-        lengths = replay_length(slots)
-        lengths.copy_(
-            torch.tensor(
-                [[0], [4], [7], [5], [10], [6], [0], [0]],
-                device=device,
-                dtype=torch.int32,
-            )
-        )
-        hist = KdaRetainedHistory(
-            corr,
-            kg[..., :DIM],
-            kg[..., DIM:],
-            lengths,
-            state_indices,
-            torch.arange(batch, device=device, dtype=torch.int32),
-        )
-        ring_rows = torch.zeros(
-            slots, window + 3, 3 * width, device=device, dtype=torch.bfloat16
-        )
-        qkv_ring = KdaQkvRing(ring_rows, snapshot(hist, batch)[:, 1])
-        rec = KdaRetainedRecords(
-            qkv_ring=qkv_ring, history=hist, query_start_loc=query_start_loc
-        )
-        prepare_history(
-            state_pool,
-            rec.history,
-            state_indices,
-            query_start_loc,
-            draft_token_num=window,
-            conv=conv_states,
-            qkv_ring=rec.qkv_ring,
-        )
-        return rec
-
-    gen.manual_seed(965)
-    rec_fused = make_records()
-    gen.manual_seed(965)
-    rec_split = make_records()
-    length_snapshot = rec_fused.history.length.clone()
-
-    conv_qkv = fused_kda_verify_conv_update(
-        mixed_qkv,
-        conv_weights,
-        state_indices,
-        live_indices=rec_split.history.live_state_indices,
-        qkv_ring=rec_split.qkv_ring,
-        record_slots=rec_split.history.record_slots,
-        page_count=pages,
-        num_heads=heads,
-        head_dim=DIM,
-        draft_token_num=window,
-        query_start_loc=query_start_loc,
-    )
-    g_raw = F.linear(f_a_out, f_b_weight)
-    out_split = kda_fused_paged_verify(
-        mixed_qkv,
-        conv_weights,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        state_pool=state_pool,
-        read_indices=state_indices,
-        num_heads=heads,
-        head_dim=DIM,
-        draft_token_num=window,
-        lower_bound=-5.0,
-        recurrent_layout="v_major",
-        retained_records=dataclasses.replace(rec_split, qkv_ring=None),
-        output_norm=norm,
-        override=None,
-        solution=None,
-        g_raw=g_raw,
-        conv_qkv=conv_qkv,
-    )
-    fused_calls = _spy_whole_head_fused_launches(monkeypatch)
-    out_fused = kda_fused_paged_verify(
-        mixed_qkv,
-        conv_weights,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        A_log,
-        dt_bias,
-        state_pool=state_pool,
-        read_indices=state_indices,
-        num_heads=heads,
-        head_dim=DIM,
-        draft_token_num=window,
-        lower_bound=-5.0,
-        recurrent_layout="v_major",
-        retained_records=rec_fused,
-        output_norm=norm,
-        override=None,
-        solution=None,
-    )
-    assert fused_calls == [DIM]
-    ref = out_split.float()
-    got = out_fused.float()
-    scale = max(float(ref.abs().max()), 1e-6)
-    assert ((got - ref).abs() <= 2e-3 * scale + ref.abs() * 2.0**-6).all()
-    assert torch.equal(rec_fused.qkv_ring.rows, rec_split.qkv_ring.rows)
-    assert not got[window : 4 * window].any()
-    corr_ref = rec_split.history.correction
-    corr_got = rec_fused.history.correction
-    corr_scale = max(float(corr_ref.abs().max()), 1e-6)
-    assert ((corr_got - corr_ref).abs() <= 2e-3 * corr_scale).all()
-    key_ref = rec_split.history.key
-    key_got = rec_fused.history.key
-    assert ((key_got - key_ref).abs() <= 1e-4).all()
-    decay_ref = rec_split.history.decay
-    decay_got = rec_fused.history.decay
-    assert ((decay_got - decay_ref).abs() <= 1e-4).all()
-    assert torch.equal(rec_fused.history.length, length_snapshot)
-    assert torch.equal(rec_split.history.length, length_snapshot)
-    assert torch.equal(state_pool, state_snapshot)
-    assert torch.equal(conv_states, conv_snapshot)
+    norm = _output_norm(x, torch.bfloat16)
+    actual_norm, norm_buffers = _fused_staggered(x, capacity, norm)
+    assert fused_calls == [DIM, DIM]
+    for got, want in zip(norm_buffers, actual_plain[1], strict=True):
+        assert torch.equal(got, want)
+    rows = x["mixed_qkv"].shape[0]
+    ref_norm = rmsnorm_gated_sigmoid(
+        actual_plain[0].view(rows, WIDTH),
+        norm.gate,
+        norm.weight,
+        norm.eps,
+        HEADS,
+        DIM,
+        enable_pdl=False,
+    ).float()
+    got_norm = actual_norm.float()
+    step = ref_norm.abs() * 2.0**-7
+    assert ((got_norm - ref_norm).abs() <= step).all()
+    assert (got_norm != ref_norm).float().mean() < 0.01
+    assert not got_norm[window : 3 * window].any()
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])

@@ -294,12 +294,15 @@ def _shfl_idx_f32(value: Float32, src_lane: Int32, *, loc=None, ip=None) -> Floa
 
 
 @dsl_user_op
-def _tmem_alloc(smem_addr: Int32, cols: int, *, loc=None, ip=None):
-    """Allocate ``cols`` Blackwell TMEM columns (CTA group 1) into SMEM."""
+def _tmem_alloc(smem_addr: Int32, *, loc=None, ip=None):
+    """Allocate the CTA's Blackwell TMEM columns (CTA group 1).
+
+    ``tcgen05.alloc`` writes the allocated TMEM address to ``smem_addr``.
+    """
     _asm(
         None,
         [Int32(smem_addr)],
-        f"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], {cols};",
+        f"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], {TMEM_COLUMNS};",
         "r,~{memory}",
         True,
         loc,
@@ -322,12 +325,12 @@ def _tmem_relinquish_alloc_permit(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def _tmem_dealloc(tmem_addr: Int32, cols: int, *, loc=None, ip=None):
-    """Deallocate ``cols`` Blackwell TMEM columns (CTA group 1)."""
+def _tmem_dealloc(tmem_addr: Int32, *, loc=None, ip=None):
+    """Deallocate the CTA's Blackwell TMEM columns (CTA group 1)."""
     _asm(
         None,
         [Int32(tmem_addr)],
-        f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {cols};",
+        f"tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, {TMEM_COLUMNS};",
         "r,~{memory}",
         True,
         loc,
@@ -615,8 +618,9 @@ class RecoverSsmVerify:
         )
         self.padded_columns = _round_up(2 * window, 4)
         self.column_vectors = self.padded_columns // 4
-        # Factored rows come in multiples of 16 for tile_times_columns; TMEM
-        # only stores the 2 * window active factored rows.
+        # tile_times_columns works on multiples of 16 rows, so the factored
+        # rows round up to one; the TMEM path does not use it and keeps only
+        # the 2 * window active rows.
         self.extra_rows = (
             (2 * window if self.use_tmem else _round_up(2 * window, 16))
             if factored
@@ -845,7 +849,7 @@ class RecoverSsmVerify:
         tmem_warp = Int32(0)
         if const_expr(self.use_tmem):
             if warp == 0:
-                _tmem_alloc(shared.tmem_addr, TMEM_COLUMNS)
+                _tmem_alloc(shared.tmem_addr)
                 _tmem_relinquish_alloc_permit()
             cute.arch.barrier()
             tmem_base = shared.tmem[0]
@@ -923,10 +927,11 @@ class RecoverSsmVerify:
                 lane,
             )
             if const_expr(self.use_tmem):
-                if const_expr(not self.early_history_loads):
-                    self._prefetch_records(
-                        retained, slot, head, value_start, count, warp, lane
-                    )
+                # early_history_loads excludes the TMEM path, so the records
+                # are always prefetched here.
+                self._prefetch_records(
+                    retained, slot, head, value_start, count, warp, lane
+                )
                 gate_scale = _exp(_load(a_log, head).to(Float32))
                 gate_bias = Float32(0.0)
                 if tidx < K:
@@ -1047,7 +1052,7 @@ class RecoverSsmVerify:
             cute.arch.barrier()
             if warp == 0:
                 _tmem_fence_after_sync()
-                _tmem_dealloc(tmem_base, TMEM_COLUMNS)
+                _tmem_dealloc(tmem_base)
 
     @cute.jit
     def _project_window(
@@ -1074,8 +1079,11 @@ class RecoverSsmVerify:
     ):
         """Phases 1 and 2 on the token rows in shared memory.
 
-        Leaves P's partials in the tile and the coefficients in the sums table
-        for ``_solve_window``. ``record_start`` counts the (slot, head)'s
+        Returns this thread's decay steps, filled only with
+        ``defer_window_records``, and with ``use_tmem`` its value row's
+        projections in registers; otherwise P's partials stay in the tile.
+        The coefficients land in the sums table either way, for
+        ``_solve_window``. ``record_start`` counts the (slot, head)'s
         accepted records. P is S_L @ M for S_L, the base advanced over them,
         without forming S_L: the base rows scaled by the records' total decay
         give part of it and the history rows the rest (``_store_history_rows``).
@@ -1240,29 +1248,17 @@ class RecoverSsmVerify:
                 cute.arch.barrier()
             else:
                 cute.arch.barrier()
-            if const_expr(split_value):
-                if records_keys != 0:
-                    self._store_key_records(
-                        shared,
-                        retained,
-                        record_slot,
-                        record_head,
-                        record_start,
-                        records_keys,
-                        valid_tokens,
-                        tidx,
-                    )
-            else:
-                self._store_key_records(
-                    shared,
-                    retained,
-                    record_slot,
-                    record_head,
-                    record_start,
-                    records_keys,
-                    valid_tokens,
-                    tidx,
-                )
+            # A TMEM tile spans the whole head, so split_value is False.
+            self._store_key_records(
+                shared,
+                retained,
+                record_slot,
+                record_head,
+                record_start,
+                records_keys,
+                valid_tokens,
+                tidx,
+            )
             return decay_steps, projections
 
         if const_expr(has_history and not self.merge_history_pass):
@@ -1630,7 +1626,7 @@ class RecoverSsmVerify:
         """
         if const_expr(self.use_tmem):
             self._load_base_tile_tmem(
-                shared, retained, page, head, value_start, tidx, warp, lane, tmem_warp
+                shared, retained, page, head, value_start, warp, lane, tmem_warp
             )
             return
         K = self.key_dim
@@ -1679,7 +1675,6 @@ class RecoverSsmVerify:
         page: Int64,
         head: Int32,
         value_start: Int32,
-        tidx: Int32,
         warp: Int32,
         lane: Int32,
         tmem_warp: Int32,

@@ -77,7 +77,6 @@ from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
     FACTORED_DECAY,
     THREADS,
-    TMEM_COLUMNS,
     RecoverSsmVerify,
     _asm,
     _bulk_load,
@@ -544,7 +543,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
                 )
         if const_expr(self.use_tmem):
             if warp == 0:
-                _tmem_alloc(shared.tmem_addr, TMEM_COLUMNS)
+                _tmem_alloc(shared.tmem_addr)
                 _tmem_relinquish_alloc_permit()
         cute.arch.mbarrier_init_fence()
         if const_expr(self.cluster > 1):
@@ -864,7 +863,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             cute.arch.barrier()
             if warp == 0:
                 _tmem_fence_after_sync()
-                _tmem_dealloc(tmem_base, TMEM_COLUMNS)
+                _tmem_dealloc(tmem_base)
 
     @cute.jit
     def _copy_records(
@@ -1229,8 +1228,9 @@ class FusedVerifyWindow(RecoverSsmVerify):
         the four ranks from 16 s + 4 (l % 4) of each 16-rank step s for f_b keys l / 4
         and l / 4 + 8 (``gate_weights``) and for f_a token l / 4
         (``gate_inputs``), so A and B pair the same ranks. The FP32 sums round
-        to BF16 as the split GEMMs do. When ``use_tmem``, f_b fragments stream
-        per-step from L2 instead of holding 64 live registers across the prologue.
+        to BF16 as the split GEMMs do. When ``use_tmem``, f_b fragments are
+        loaded one 16-key half at a time (32 live registers) instead of holding
+        all 64 across the prologue.
         """
         K = self.key_dim
         W = self.window

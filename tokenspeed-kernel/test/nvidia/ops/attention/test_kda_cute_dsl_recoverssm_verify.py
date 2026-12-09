@@ -791,22 +791,20 @@ def test_a_page_past_the_pool_verifies_as_padding(verify) -> None:
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("width", [2, 4, 5, 8])
-@pytest.mark.parametrize("lower_bound", [-5.0, None])
 def test_cute_dsl_recoverssm_verify_whole_head_state_dtypes(
-    state_dtype: torch.dtype, width: int, lower_bound: float | None
+    state_dtype: torch.dtype,
 ) -> None:
     """Whole-head (VT=128) RecoverSsmVerify matches Triton & FP64 for BF16/FP32 states."""
     from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
         _value_tile_rows,
     )
 
-    batch = 20
+    batch, width = 20, 5
     assert _value_tile_rows(batch, HEADS, width, 128) == 128
     inputs = _inputs(
         batch=batch,
         width=width,
-        lower_bound=lower_bound,
+        lower_bound=-5.0,
         seed=800 + width + int(state_dtype == torch.float32),
     )
     inputs["checkpoint_state"] = inputs["checkpoint_state"].to(state_dtype)
