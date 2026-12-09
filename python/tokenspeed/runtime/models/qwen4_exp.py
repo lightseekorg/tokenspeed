@@ -621,7 +621,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             self._start_ple_prefetch(self.layers[0].ple, input_ids, ctx)
         residual = None
         # EAGLE3/DFLASH taps: the attention inputs of ``layers_to_capture``.
-        aux_hidden_states = [] if self.layers_to_capture else None
+        aux_hidden_states: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers):
             if layer_id + 1 < len(self.layers):
                 next_layer = self.layers[layer_id + 1]
@@ -681,7 +681,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         hidden_states, residuals = self.hyper_connection_mixer.mix(
             hidden_states, normalized=normalized
         )
-        if aux_hidden_states is not None:
+        if self.layers_to_capture:
             return hidden_states, aux_hidden_states
         # Without taps, the MTP draft reads the HC-width state.
         return hidden_states, [residuals[0]]

@@ -1253,7 +1253,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         input_embeds: torch.Tensor | None = None,
         pp_proxy_tensors=None,
         input_deepstack_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, None]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
         # Initialize hidden states
         if input_embeds is None:
             # Only skip embedding allreduce when the first layer's fused
@@ -1270,7 +1270,8 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states = input_embeds
             residual = None
 
-        aux_hidden_states = [] if self.layers_to_capture else None
+        # EAGLE3/DFLASH taps: the inputs of ``layers_to_capture``.
+        aux_hidden_states: list[torch.Tensor] = []
 
         # Pass through decoder layers
         for layer_idx in range(len(self.layers)):
@@ -1309,7 +1310,9 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states, residual, ctx, self.norm
         )
 
-        return hidden_states, aux_hidden_states
+        if self.layers_to_capture:
+            return hidden_states, aux_hidden_states
+        return hidden_states, None
 
 
 class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
