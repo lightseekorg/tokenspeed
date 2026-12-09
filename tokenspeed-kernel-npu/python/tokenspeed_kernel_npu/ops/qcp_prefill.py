@@ -27,7 +27,6 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 import torch_npu
-
 from tokenspeed_kernel_npu.ops._qcp_prefill_transport import (
     gather_history,
     pack_current,
