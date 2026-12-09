@@ -66,12 +66,14 @@ if is_cdna4():
 else:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_selection import (  # isort: skip
         _select_owned_from_gathered_kernel,
+        _select_owned_warp_picks_kernel,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (  # isort: skip
         gluon_dsa_row_bounded_logical_topk_gfx1250 as row_bounded_logical_topk,
     )
 
 gfx950_only = pytest.mark.skipif(not is_cdna4(), reason="a GFX950 Gluon kernel")
+gfx1250_only = pytest.mark.skipif(is_cdna4(), reason="a GFX1250 Gluon kernel")
 
 
 def _assert_row_topk(logits, offsets, counts, lengths, row, topk):
@@ -288,6 +290,41 @@ def test_owned_selection_is_each_ranks_share_of_the_merge(
     assert (total[2] == 0).all()
 
 
+# Eight ranks of top-2048 load their scores in 16-byte runs on gfx1250 only
+# where every rank's chunk starts on a 16-byte boundary; others read words.
+@pytest.mark.parametrize("rows,q_len", [(64, 4), (288, 6)])
+def test_owned_selection_reads_rank_strides_off_16_bytes(rows, q_len):
+    degree, topk = 8, 2048
+    table, virtual_blocks, positions, scores = _owned_candidates(
+        degree, rows, q_len, topk, seed=rows + 33
+    )
+    expected = _merged_then_compacted(
+        table, virtual_blocks, positions, scores, q_len, topk
+    )
+    gathered = torch.full(
+        (degree, rows * topk + 33), torch.nan, device="cuda", dtype=torch.float32
+    )
+    gathered[:, : rows * topk] = scores.view(degree, -1)
+    gathered = gathered[:, : rows * topk].view(degree, rows, topk)
+    assert gathered.stride(0) % 4
+    requests = (torch.arange(rows, device="cuda") // q_len).int()
+
+    for rank, (slots, counts) in enumerate(expected):
+        local_slots, local_counts = dsa_select_owned_candidates(
+            gathered,
+            positions[rank].contiguous(),
+            _local_pages(table, virtual_blocks, degree, rank),
+            requests,
+            rank=rank,
+            topk=topk,
+            page_size=_PAGE,
+            solution="gluon",
+        )
+
+        torch.testing.assert_close(local_slots, slots, atol=0, rtol=0)
+        torch.testing.assert_close(local_counts, counts, atol=0, rtol=0)
+
+
 def test_owned_selection_reads_positions_past_int32_offsets():
     # This rank's candidate positions in rows an int32 stride apart, the last
     # row (one with candidates) past 2**31 elements, selected into the
@@ -346,6 +383,29 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
 
     select(1)
     with assert_no_triton_compile(_select_owned_from_gathered_kernel):
+        for rows in (3, 8, 37, 64):
+            select(rows)
+
+
+@gfx1250_only
+def test_owned_selection_warp_picks_launch_one_specialization_across_rows():
+    def select(rows):
+        table, virtual_blocks, positions, scores = _owned_candidates(
+            8, rows, 1, 2048, seed=rows
+        )
+        dsa_select_owned_candidates(
+            scores,
+            positions[3].contiguous(),
+            _local_pages(table, virtual_blocks, 8, 3),
+            torch.arange(rows, device="cuda", dtype=torch.int32),
+            rank=3,
+            topk=2048,
+            page_size=_PAGE,
+            solution="gluon",
+        )
+
+    select(1)
+    with assert_no_triton_compile(_select_owned_warp_picks_kernel):
         for rows in (3, 8, 37, 64):
             select(rows)
 

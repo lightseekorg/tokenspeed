@@ -49,6 +49,10 @@ _ROW_PER_CU_NUM_WARPS = 32
 # share a CU: 288 rows 28.8 -> 23.2 us, 4096 rows 252 -> 202 us on MI455X.
 # Up to a row per CU the few spills that costs measured up to 0.6 us slower.
 _SHARED_CU_WAVES_PER_EU = 8
+# K3.1's KVP8 top-2048 rows (eight ranks of 2048 candidates) take the
+# warp-picked passes and 16-byte loads: 288 rows 19.6-23.3 -> 15.1-18.0 us,
+# 48-96 rows 10.6-13.8 -> 9.4-11.7 us on MI455X.
+_WARP_PICK_SHAPES = frozenset({(8, 2048)})
 
 
 @functools.cache
@@ -193,6 +197,174 @@ def _select_owned_from_gathered_kernel(
     gl.store(counts + row, count)
 
 
+@gluon.jit
+def _add_pair(a_low, a_high, b_low, b_high):
+    return a_low + b_low, a_high + b_high
+
+
+@gluon.jit(do_not_specialize=("rank", "rank_stride", "position_stride", "table_stride"))
+def _select_owned_warp_picks_kernel(
+    scores,
+    positions,
+    local_page_table,
+    query_requests,
+    slots,
+    counts,
+    rank,
+    rank_stride,
+    position_stride,
+    table_stride,
+    WIDTH: gl.constexpr,
+    DEGREE: gl.constexpr,
+    PAGE: gl.constexpr,
+    RADIX_BITS: gl.constexpr,
+    REPLICAS: gl.constexpr,
+    VECTOR_LOADS: gl.constexpr,
+):
+    # _select_owned_from_gathered_kernel's selection, bit for bit, with fewer
+    # block syncs: after a pass's atomics and replica reduce, the bucket
+    # counts go to LDS once and every warp scans them itself, so a pass
+    # waits on two barriers. Two histograms alternate, each zeroed during
+    # the pass before its next use, behind barriers the passes take anyway.
+    row = gl.program_id(0)
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    LANES: gl.constexpr = 32 * NUM_WARPS
+    COLUMNS: gl.constexpr = DEGREE * WIDTH
+    ELEMS: gl.constexpr = COLUMNS // LANES
+    all_layout: gl.constexpr = _vector_layout(NUM_WARPS, ELEMS)
+    rank_layout: gl.constexpr = _vector_layout(NUM_WARPS, WIDTH // LANES)
+    BUCKETS: gl.constexpr = 1 << RADIX_BITS
+    SLOTS: gl.constexpr = BUCKETS * REPLICAS
+    slot_layout: gl.constexpr = _vector_layout(NUM_WARPS, (SLOTS + LANES - 1) // LANES)
+    count_layout: gl.constexpr = gl.BlockedLayout(
+        [BUCKETS // 32], [32], [NUM_WARPS], [0]
+    )
+    histogram_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[SLOTS, 1]], [SLOTS], [0]
+    )
+    histogram_a = gl.allocate_shared_memory(gl.int32, [SLOTS], histogram_layout)
+    histogram_b = gl.allocate_shared_memory(gl.int32, [SLOTS], histogram_layout)
+    bucket_counts = gl.allocate_shared_memory(
+        gl.int32,
+        [BUCKETS],
+        gl.PaddedSharedLayout.with_identity_for([[BUCKETS, 1]], [BUCKETS], [0]),
+    )
+    slot_zeros = gl.zeros([SLOTS], gl.int32, layout=slot_layout)
+    histogram_a.store(slot_zeros)
+    histogram_b.store(slot_zeros)
+    column = gl.arange(0, COLUMNS, layout=all_layout)
+    source = column // WIDTH
+    replica = (column // ELEMS) & (REPLICAS - 1)
+    offsets = source * rank_stride + row * WIDTH + column % WIDTH
+    if VECTOR_LOADS:
+        # gfx1250 buffer loads split a lane's run into words; global loads
+        # keep 16-byte accesses (the rank stride is a multiple of four).
+        values = gl.load(scores + gl.max_contiguous(gl.multiple_of(offsets, 4), ELEMS))
+    else:
+        values = gl.amd.cdna5.buffer_load(ptr=scores, offsets=offsets)
+    values = gl.where(values == values, values, -float("inf"))
+    live = values != -float("inf")
+    keys = _fp32_to_topk_key(values)
+    ones = gl.full([COLUMNS], 1, gl.int32, layout=all_layout)
+    buckets = gl.arange(0, BUCKETS, layout=count_layout)
+    prefix = gl.full([], 0, gl.uint32)
+    remaining = gl.full([], WIDTH, gl.int32)
+    live_count = gl.full([], 0, gl.int32)
+    PASSES: gl.constexpr = 32 // RADIX_BITS
+    for pass_index in gl.static_range(PASSES):
+        if pass_index % 2 == 0:
+            histogram = histogram_a
+            spare = histogram_b
+        else:
+            histogram = histogram_b
+            spare = histogram_a
+        shift = 32 - RADIX_BITS * (pass_index + 1)
+        bucket = ((keys >> shift) & (BUCKETS - 1)).to(gl.int32)
+        counting = live
+        if pass_index > 0:
+            counting = live & ((keys >> (shift + RADIX_BITS)) == prefix)
+        histogram.atomic_scatter_add(
+            ones, bucket * REPLICAS + replica, axis=0, mask=counting
+        )
+        counted = gl.sum(
+            histogram.load(slot_layout).reshape([BUCKETS, REPLICAS]), axis=1
+        )
+        if pass_index >= 1 and pass_index + 1 < PASSES:
+            spare.store(slot_zeros)
+        bucket_counts.store(counted)
+        counted = bucket_counts.load(count_layout)
+        if pass_index == 0:
+            live_count = gl.sum(counted, axis=0)
+            remaining = gl.minimum(live_count, WIDTH)
+        cumulative = gl.cumsum(counted, 0)
+        before = cumulative - counted
+        chosen = (before < remaining) & (cumulative >= remaining)
+        picked = gl.sum(
+            gl.where(
+                chosen, buckets.to(gl.uint32) | (before.to(gl.uint32) << RADIX_BITS), 0
+            ),
+            axis=0,
+        )
+        prefix = (prefix << RADIX_BITS) | (picked & (BUCKETS - 1))
+        remaining -= (picked >> RADIX_BITS).to(gl.int32)
+    threshold = gl.where(prefix < 0x80000000, prefix ^ 0x7FFFFFFF, prefix).to(
+        gl.float32, bitcast=True
+    )
+    threshold = gl.where(live_count > 0, threshold, float("inf"))
+
+    tie = (values == threshold) & live
+    packed, own_ties = gl.reduce(
+        (
+            (values > threshold).to(gl.int32)
+            | ((tie & (source < rank)).to(gl.int32) << 16),
+            (tie & (source == rank)).to(gl.int32),
+        ),
+        0,
+        _add_pair,
+    )
+    quota = WIDTH - (packed & 0xFFFF)
+    local = gl.arange(0, WIDTH, layout=rank_layout)
+    if VECTOR_LOADS:
+        own = gl.load(
+            scores
+            + row.to(gl.int64) * WIDTH
+            + rank * rank_stride
+            + gl.max_contiguous(gl.multiple_of(local, 4), WIDTH // LANES)
+        )
+        own = gl.where(own == own, own, -float("inf"))
+    else:
+        own = _rank_scores(scores + row.to(gl.int64) * WIDTH, rank, rank_stride, local)
+    own_live = own != -float("inf")
+    keep = (own > threshold) & own_live
+    if own_ties != 0:
+        own_tie = (own == threshold) & own_live
+        tie_rank = (packed >> 16) + gl.cumsum(own_tie.to(gl.int32), 0) - 1
+        keep = keep | (own_tie & (tie_rank < quota))
+    position = gl.load(
+        positions + row.to(gl.int64) * position_stride + local, mask=keep, other=0
+    )
+    request = gl.load(query_requests + row).to(gl.int64)
+    page = gl.load(
+        local_page_table + request * table_stride + position // PAGE,
+        mask=keep,
+        other=-1,
+    )
+    keep = keep & (page >= 0)
+    slot = gl.cumsum(keep.to(gl.int32), 0) - 1
+    gl.store(
+        slots + row.to(gl.int64) * WIDTH + slot,
+        page * PAGE + position % PAGE,
+        mask=keep,
+    )
+    count = gl.sum(keep.to(gl.int32), axis=0)
+    gl.store(
+        slots + row.to(gl.int64) * WIDTH + local,
+        gl.full([WIDTH], -1, gl.int32, layout=rank_layout),
+        mask=local >= count,
+    )
+    gl.store(counts + row, count)
+
+
 def gathered_owned_selection_supported(
     *, ranks: int, rows: int, topk: int, rank_stride: int
 ) -> bool:
@@ -290,7 +462,7 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
             if not shared_cu and width >= _WARP_SIZE * _ROW_PER_CU_NUM_WARPS
             else _NUM_WARPS
         )
-        _select_owned_from_gathered_kernel[(rows,)](
+        args = (
             scores,
             positions,
             local_page_table,
@@ -301,6 +473,8 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
             scores.stride(0),
             positions.stride(0),
             local_page_table.stride(0),
+        )
+        meta = dict(
             WIDTH=width,
             DEGREE=degree,
             PAGE=page_size,
@@ -309,4 +483,10 @@ def gluon_dsa_select_owned_from_gathered_gfx1250(
             num_warps=num_warps,
             waves_per_eu=_SHARED_CU_WAVES_PER_EU if shared_cu else 0,
         )
+        if (degree, width) in _WARP_PICK_SHAPES:
+            _select_owned_warp_picks_kernel[(rows,)](
+                *args, VECTOR_LOADS=scores.stride(0) % 4 == 0, **meta
+            )
+        else:
+            _select_owned_from_gathered_kernel[(rows,)](*args, **meta)
     return out, lens_out
