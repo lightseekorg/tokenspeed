@@ -48,7 +48,6 @@ from tokenspeed_kernel.ops.model.qwen3_5.monokernel import (
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.models.monokernel import (
-    NO_KERNEL,
     MonokernelLayer,
     MonokernelState,
     NoMonokernel,
@@ -67,6 +66,7 @@ NOT_DENSE = "not a dense MLP"
 ATTENTION_TP = "attention tensor parallelism"
 NOT_SPLIT_IN_PROJ = "split in_proj_qkvz / in_proj_ba"
 NOT_ROTARY = "a rotary cache that is not FP32 with 64 dims"
+NOT_SERVED = "no monokernel for this platform and these projection shapes"
 
 
 class Qwen3_5MonokernelState(MonokernelState):
@@ -116,7 +116,7 @@ def _pack(tensors: dict, reasons: list[str], prepare) -> FusedDecodeLayer:
         raise NoMonokernel(*reasons)
     fused = prepare(max_rows=MAX_ROWS, tensors=tensors)
     if fused is None:
-        raise NoMonokernel(NO_KERNEL)
+        raise NoMonokernel(NOT_SERVED)
     return fused
 
 

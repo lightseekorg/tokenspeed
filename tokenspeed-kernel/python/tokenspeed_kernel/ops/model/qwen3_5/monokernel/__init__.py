@@ -84,7 +84,10 @@ def _prepare(kind: str, max_rows: int, tensors, override) -> FusedDecodeLayer | 
         if override is not None:
             raise
         return None
-    weights, scratch_pairs, workspace_bytes, first = prepare(tensors=tensors)
+    packed = prepare(tensors=tensors)
+    if packed is None:
+        return None
+    weights, scratch_pairs, workspace_bytes, first = packed
     return FusedDecodeLayer(decode, weights, scratch_pairs, workspace_bytes, first)
 
 
@@ -104,7 +107,8 @@ def prepare_qwen3_5_delta_layer(
         override: Optional registered kernel name to force.
 
     Returns:
-        The packed layer, or None when no monokernel serves ``max_rows`` here.
+        The packed layer, or None when no monokernel serves ``max_rows`` and
+        these projection shapes here.
     """
     return _prepare("qwen3_5_delta_layer", max_rows, tensors, override)
 

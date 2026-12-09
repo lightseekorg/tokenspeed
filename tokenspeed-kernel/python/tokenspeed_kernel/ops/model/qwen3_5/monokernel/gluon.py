@@ -50,9 +50,25 @@ if _qwen3_5_layer is not None:
         weight, scale = pair
         return weight.view(torch.int32), scale
 
+    _L = _qwen3_5_layer
+    # [N, K] of each MXFP4 projection: the kernels are compiled for these.
+    _GEMV_SHAPES = {
+        "in_proj_qkvzba": (int(_L.gdn.PROJ), int(_L.HIDDEN)),
+        "qkv_proj": (int(_L.attention.PROJ), int(_L.HIDDEN)),
+        "out_proj": (int(_L.HIDDEN), int(_L.VALUE)),
+        "o_proj": (int(_L.HIDDEN), int(_L.VALUE)),
+        "gate_up_proj": (2 * int(_L.INTERMEDIATE), int(_L.HIDDEN)),
+        "down_proj": (int(_L.HIDDEN), int(_L.INTERMEDIATE)),
+    }
+
     def _pack(t: dict[str, Any], gemvs: tuple[str, ...], extras: tuple[str, ...]):
         """The launcher's weights, the scratch and workspace sizes, and the
-        weights of the first GEMV."""
+        weights of the first GEMV, or None when a projection does not have
+        the shape the kernels are compiled for."""
+        for name in gemvs:
+            n, k = _GEMV_SHAPES[name]
+            if t[name][0].shape != (n, k // 2):
+                return None
         weights = {
             "gemvs": tuple(_gemv(t[name]) for name in gemvs),
             "norms": (t["input_norm"], t["post_attention_norm"]),

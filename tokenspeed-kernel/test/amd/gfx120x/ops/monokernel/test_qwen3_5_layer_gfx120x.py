@@ -33,6 +33,9 @@ from tokenspeed_kernel.ops.activation.triton import silu_and_mul  # noqa: E402
 from tokenspeed_kernel.ops.attention.gdn import gdn_decode_step  # noqa: E402
 from tokenspeed_kernel.ops.conv import causal_conv1d_update  # noqa: E402
 from tokenspeed_kernel.ops.layernorm import gated_rmsnorm, gemma_rmsnorm  # noqa: E402
+from tokenspeed_kernel.ops.model.qwen3_5.monokernel import (  # noqa: E402
+    prepare_qwen3_5_delta_layer,
+)
 from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx120x.gemm import (  # noqa: E402
     launch_gluon_mm_mxfp4_decode_gfx120x,
@@ -46,6 +49,14 @@ def _mxfp4(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return (
         torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda"),
         torch.randint(118, 124, (n, k // 32), dtype=torch.uint8, device="cuda"),
+    )
+
+
+def _empty_mxfp4(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """A zero ``[n, k]`` MXFP4 weight in checkpoint order."""
+    return (
+        torch.zeros((n, k // 2), dtype=torch.uint8),
+        torch.zeros((n, k // 32), dtype=torch.uint8),
     )
 
 
@@ -154,3 +165,24 @@ def test_delta_layer_matches_regular_path(rows: int) -> None:
     torch.testing.assert_close(
         out, expected, rtol=2e-2, atol=2e-2 * expected.abs().max().item()
     )
+
+
+@pytest.mark.parametrize("hidden", [H, 4096])
+def test_prepare_serves_only_the_shapes_the_kernels_are_compiled_for(hidden) -> None:
+    """A dense layer of another width has no monokernel: its launch would
+    read the weights with the compiled sizes."""
+    intermediate = I if hidden == H else 12288
+    tensors = {
+        "input_norm": torch.zeros(hidden, dtype=torch.bfloat16),
+        "post_attention_norm": torch.zeros(hidden, dtype=torch.bfloat16),
+        "in_proj_qkvzba": _empty_mxfp4(P, hidden),
+        "out_proj": _empty_mxfp4(hidden, 6144),
+        "gate_up_proj": _empty_mxfp4(2 * intermediate, hidden),
+        "down_proj": _empty_mxfp4(hidden, intermediate),
+        "conv_w": torch.zeros((10240, 4), dtype=torch.bfloat16),
+        "a_log": torch.zeros(HV),
+        "dt_bias": torch.zeros(HV),
+        "norm_w": torch.zeros(128, dtype=torch.bfloat16),
+    }
+    fused = prepare_qwen3_5_delta_layer(max_rows=layer.MAX_ROWS, tensors=tensors)
+    assert (fused is not None) == (hidden == H)
