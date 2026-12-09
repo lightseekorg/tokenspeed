@@ -161,6 +161,38 @@ def test_capacity_refresh_pads_unused_request_slots_with_one_scan_row(live):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("live", [1, 2, 3])
+def test_capacity_layout_counts_live_requests_only_when_asked(live):
+    """A layout built to count its live requests holds their number on the
+    device, refreshed in place; any other layout carries no count."""
+    counted = prepare_capacity_prefill_metadata(
+        _live_metadata([100] * 4, "cuda"),
+        512,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+        count_live=True,
+    )
+    assert counted.live_sequences.tolist() == [4]
+    prepare_capacity_prefill_metadata(
+        _live_metadata([129, 130, 131][:live], "cuda"),
+        512,
+        counted,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    assert counted.live_sequences.tolist() == [live]
+    uncounted = prepare_capacity_prefill_metadata(
+        _live_metadata([100] * 4, "cuda"),
+        512,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    assert uncounted.live_sequences is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_capacity_scrub_zeroes_rows_past_the_live_total():
     """The padded rows are zeroed by a device-side bound, never a Python int
     the capture would freeze."""

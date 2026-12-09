@@ -117,9 +117,14 @@ class CapacityPrefillMetadata(MambaForwardMetadata):
     counts refreshed in place, and ``scan_checkpoint_rows`` (scratch row 0 for
     an unused slot). Without one, the capacity layout stores no checkpoint and
     they stay ``None``.
+
+    ``live_sequences``, in a layout built to count them, is a device int32
+    ``[1]`` count of the live request slots, refreshed with the lengths; the
+    slots after them are padding. Other layouts leave it ``None``.
     """
 
     capacity: PrefillCapacity
+    live_sequences: torch.Tensor | None = None
 
     @property
     def prefill_token_extent(self) -> int:
@@ -188,7 +193,7 @@ def _zero_rows_from(tensor: torch.Tensor, live_total: torch.Tensor) -> None:
     )
 
 
-def _capacity_metadata(source, bucket, checkpoints):
+def _capacity_metadata(source, bucket, checkpoints, *, count_live=False):
     """Create an isolated execution snapshot without allocating request state.
 
     Eager and captured forwards share the shape. Startup capture retains the
@@ -216,6 +221,16 @@ def _capacity_metadata(source, bucket, checkpoints):
             for field in fields(MambaForwardMetadata)
         },
         capacity=capacity,
+        live_sequences=(
+            torch.full(
+                (1,),
+                capacity.num_sequences,
+                dtype=torch.int32,
+                device=cloned.query_start_loc.device,
+            )
+            if count_live
+            else None
+        ),
     )
     # Bound total packed work plus one partial block per request. Stable maps
     # are shared across layers and refreshed before replay on its consumer stream.
@@ -366,7 +381,13 @@ def _clone_metadata(value):
 
 
 def prepare_capacity_prefill_metadata(
-    source, token_capacity, target, *, checkpoints, allow_empty_slots: bool
+    source,
+    token_capacity,
+    target,
+    *,
+    checkpoints,
+    allow_empty_slots: bool,
+    count_live: bool = False,
 ):
     """Prepare one execution shape, optionally refreshing retained storage.
 
@@ -379,11 +400,16 @@ def prepare_capacity_prefill_metadata(
     ``checkpoints`` is the backend's ``CapacityCheckpointLayout``, or None when
     its capacity layout stores no in-forward State checkpoint (a source with
     checkpoints is then refused); a retained target was built with the same.
-    No request state is allocated here. Returns the metadata consumed by every
-    recurrent layer, without a temporary backend binding or an execution-mode flag.
+    ``count_live`` gives fresh metadata a device count of its live request
+    slots (``live_sequences``); a retained target refreshes the count it was
+    built with. No request state is allocated here. Returns the metadata
+    consumed by every recurrent layer, without a temporary backend binding or
+    an execution-mode flag.
     """
     if target is None:
-        return _capacity_metadata(source, token_capacity, checkpoints)
+        return _capacity_metadata(
+            source, token_capacity, checkpoints, count_live=count_live
+        )
     if target.capacity.token_capacity != token_capacity:
         raise ValueError("prefill metadata token capacity changed")
     retained = target.scan_state_checkpoints
@@ -445,6 +471,8 @@ def _refresh_capacity_metadata(target, source, *, allow_empty_slots: bool):
         target.req_pool_indices[actual_bs:].zero_()
     target.extend_seq_lens_cpu[:actual_bs].copy_(source.extend_seq_lens_cpu)
     target.extend_seq_lens_cpu[actual_bs:].fill_(0 if allow_empty_slots else 1)
+    if target.live_sequences is not None:
+        target.live_sequences.fill_(actual_bs)
     refresh_causal_conv1d_capacity_metadata(
         target.query_start_loc,
         target.conv_prefill_metadata,
@@ -483,6 +511,8 @@ class CapacityPrefillBackend(MambaAttnBackend):
 
     # Whether eager forwards of uncaptured shapes also run the capacity layout.
     _capacity_layout_when_uncaptured: bool
+    # Whether the capacity layout counts its live requests on the device.
+    _capacity_counts_live_requests = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
         super().__init__(config, spec)
@@ -605,6 +635,7 @@ class CapacityPrefillBackend(MambaAttnBackend):
                 retained,
                 checkpoints=self._checkpoint_layout(token_capacity),
                 allow_empty_slots=self.prefill_graph_allows_empty_slots,
+                count_live=self._capacity_counts_live_requests,
             )
             if retained is None:
                 target.prefill_scan_plan = self._build_prefill_scan_plan(

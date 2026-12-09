@@ -20,7 +20,9 @@
 
 """Explicit planning bounds for capacity-based KDA prefill."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import torch
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,10 @@ class KdaPrefillCapacity:
     Args:
         token_capacity: Number of rows physically present in Q/K/V.
         num_sequences: Number of real sequence slots in the captured graph.
+        live_sequences: Optional device int32 ``[1]`` count of the leading
+            slots that are live requests; the slots after them are request
+            padding. Kernels that plan per launch may plan over the live
+            slots alone. None: every slot is live.
 
     Each sequence may use up to token_capacity rows, but their combined live
     lengths must fit token_capacity. Compact native planning bounds total
@@ -39,6 +45,7 @@ class KdaPrefillCapacity:
 
     token_capacity: int
     num_sequences: int
+    live_sequences: torch.Tensor | None = field(default=None, compare=False, hash=False)
 
     def __post_init__(self):
         if self.token_capacity <= 0 or self.num_sequences <= 0:

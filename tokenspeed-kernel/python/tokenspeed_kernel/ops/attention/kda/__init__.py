@@ -585,6 +585,28 @@ def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
     return spec is not None and True in spec.traits.get("prefill_plan", ())
 
 
+def kda_prefill_supports_capacity(dtype: torch.dtype, *, solution: str | None) -> bool:
+    """Whether the prefill kernel selected for ``solution`` takes a ``capacity``.
+
+    This initialization-time probe selects as ``kda_paged_prefill`` does for
+    ``dtype`` activations, without allocating or launching. When it holds, a
+    caller may run the scan on a bucket-shaped capacity layout, which a
+    prefill graph can capture.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get("prefill_capacity", ())
+
+
 def kda_paged_prefill_fuses_conv(
     dtype: torch.dtype, *, override: str | None = None, solution: str | None = None
 ) -> bool:
@@ -1175,6 +1197,7 @@ __all__ = [
     "kda_recurrent_layout",
     "kda_paged_prefill",
     "kda_paged_prefill_fuses_conv",
+    "kda_prefill_supports_capacity",
     "kda_fused_paged_verify",
     "kda_fused_paged_verify_uses_split_producers",
     "kda_verify_conv_update",
