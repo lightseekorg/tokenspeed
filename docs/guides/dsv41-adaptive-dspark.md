@@ -172,8 +172,6 @@ correctness and performance on the intended workload and hardware.
 
 ## Capture and startup overhead
 
-The drafter owns the captured verify graphs and releases them on teardown.
-
 For an eligible local batch size `B` and verify width `W`, adaptive capacities
 span `B` to `B*W` in steps of `min(B,16)`, including full capacity. For
 example, `B=256` and `W=6` add 80 shortened graphs per sampling variant in
