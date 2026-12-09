@@ -305,6 +305,36 @@ fn pending_prefill_tokens_use_the_queued_prompts_observed_cache_hit() {
 }
 
 #[test]
+fn cached_work_admission_rechecks_residency_after_submission() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    scheduler
+        .submit_requests(&[spec("seed", (0..32).collect())])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "seed", vec![42]),
+            event(ForwardEventKind::Finish, "seed", Vec::new()),
+        ])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+
+    scheduler
+        .submit_requests(&[spec("hot", (0..128).collect())])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 96);
+    assert!(scheduler.clear_cache());
+
+    let plan = scheduler.next_execution_plan(true, false);
+    let batch = &plan.forward_batches()[0];
+    assert_eq!(batch.request_ids, ["hot"]);
+    assert_eq!(batch.extend_prefix_lens, [0]);
+    assert_eq!(batch.input_lengths, [128]);
+}
+
+#[test]
 fn cached_work_l1_estimates_respect_prefix_bounds_while_slots_are_full() {
     interpreter();
     for (replay, limit, disabled, expected) in [

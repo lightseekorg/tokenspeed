@@ -587,12 +587,18 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             if (!shared_l2_proxy_ && config_.role != Role::kD) {
                 const std::int32_t max_tokens = cacheablePrefixTokens(*request);
                 if (max_tokens > 0) {
+                    auto* admission = request->AdmissionResourcesPtr();
+                    const std::int32_t candidate_prefix_pages =
+                        std::max((request->PrefillSize() - 1) / config_.prefix_granularity, 0);
+                    admission->prefix_keys =
+                        coordinator_.Prober().PreparePrefixKeys(request->PromptPrefixHashes(candidate_prefix_pages));
                     const PromptPrefix prompt{
                         .prefix_hashes = request->PromptPrefixHashes(max_tokens / config_.prefix_granularity),
                         .tokens = request->TokenSlice(0, max_tokens),
-                        .max_tokens = max_tokens};
+                        .max_tokens = max_tokens,
+                        .prepared_keys = admission->prefix_keys};
                     const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
-                    request->AdmissionResourcesPtr()->cached_prefix_tokens =
+                    admission->cached_prefix_tokens =
                         std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
                 }
             }
