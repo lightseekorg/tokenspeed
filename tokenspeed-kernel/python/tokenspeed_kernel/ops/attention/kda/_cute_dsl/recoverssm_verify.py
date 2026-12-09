@@ -392,6 +392,9 @@ class _Shared(NamedTuple):
     weight_barrier: object
     norm_barrier: object
     records_barrier: object | None
+    # Subclasses with ``tensor_product``: the MMAs' mbarriers and the TMEM address.
+    mma_barriers: object | None = None
+    tmem_holder: object | None = None
 
 
 class RecoverSsmVerify:
@@ -439,6 +442,8 @@ class RecoverSsmVerify:
         self.factored = factored
         self.padded_columns = _round_up(2 * window, 4)
         self.column_vectors = self.padded_columns // 4
+        # Words of M per key (a ``tensor_product`` subclass keeps its MMAs' B operands there).
+        self.column_words = self.padded_columns
         # Factored rows come in multiples of 16 so every lane group owns whole rows.
         self.extra_rows = _round_up(2 * window, 16) if factored else 0
         self.tile_rows = value_tile_rows + self.extra_rows
@@ -486,6 +491,8 @@ class RecoverSsmVerify:
         # into shared memory (``copy_records``); word offsets of the three
         # [history_rows, ...] parts of that region and its size.
         self.copy_records = False
+        # Subclasses may multiply the base rows on tensor cores (``tensor_product``).
+        self.tensor_product = False
         self.record_keys = 0
         self.record_decays = 0
         self.record_us = 0
@@ -759,7 +766,7 @@ class RecoverSsmVerify:
 
             # Phase 3, one thread per value channel.
             if tidx < VT:
-                corrections, outputs = self._solve_window(shared, tidx)
+                corrections, outputs = self._solve_window(shared, tidx, None)
                 out_row = out + (
                     token_start * out_token_stride
                     + head * self.value_dim
@@ -1150,12 +1157,14 @@ class RecoverSsmVerify:
     def _allocate_shared(self) -> _Shared:
         smem = cutlass.memory.SmemAllocator()
         tile = smem.allocate_tensor(
-            Float32, cute.make_layout((self.tile_words,)), byte_alignment=128
+            Float32,
+            cute.make_layout((self.tile_words,)),
+            byte_alignment=1024 if self.tensor_product else 128,
         )
         columns = smem.allocate_tensor(
             Float32,
-            cute.make_layout((self.key_dim * self.padded_columns,)),
-            byte_alignment=128,
+            cute.make_layout((self.key_dim * self.column_words,)),
+            byte_alignment=1024 if self.tensor_product else 128,
         )
         sums = smem.allocate_tensor(
             Float32, cute.make_layout((self.sums.words,)), byte_alignment=16
@@ -1186,6 +1195,10 @@ class RecoverSsmVerify:
                 Float32, cute.make_layout((self.record_words,)), byte_alignment=128
             )
         barriers = smem.allocate_array(Int64, num_elems=5 if self.copy_records else 4)
+        mma_barriers = tmem_holder = None
+        if const_expr(self.tensor_product):
+            mma_barriers = smem.allocate_array(Int64, num_elems=2)
+            tmem_holder = smem.allocate_array(Int32, num_elems=1)
         return _Shared(
             tile=tile,
             tile_addr=Int32(tile.iterator.toint()),
@@ -1204,6 +1217,8 @@ class RecoverSsmVerify:
             weight_barrier=barriers + 2,
             norm_barrier=barriers + 3,
             records_barrier=barriers + 4 if self.copy_records else None,
+            mma_barriers=mma_barriers,
+            tmem_holder=tmem_holder,
         )
 
     @cute.jit
@@ -2064,20 +2079,24 @@ class RecoverSsmVerify:
                     sums[table.query_scale + t] = query_scale_t
 
     @cute.jit
-    def _solve_window(self, shared: _Shared, channel: Int32):
-        """Corrections c_t and outputs out_t of one value channel, by forward substitution."""
+    def _solve_window(self, shared: _Shared, channel: Int32, projections):
+        """Corrections c_t and outputs out_t of one value channel, by forward substitution.
+
+        ``projections`` is the channel's P row when the caller has it; None sums it from the partials.
+        """
         W = self.window
         table = self.sums
-        # P[channel, :]: the checkpoint seen through every decayed key and query.
-        projections = [Float32(0.0) for _ in range(self.padded_columns)]
-        for split in cutlass.range_constexpr(KEY_SPLITS):
-            for vector in cutlass.range_constexpr(self.column_vectors):
-                offset = self._partial_offset(split, channel, 4 * vector)
-                partial = _lds_f32x4(shared.tile_addr + offset * 4)
-                for r in cutlass.range_constexpr(4):
-                    projections[4 * vector + r] = (
-                        projections[4 * vector + r] + partial[r]
-                    )
+        if const_expr(projections is None):
+            # P[channel, :]: the checkpoint seen through every decayed key and query.
+            projections = [Float32(0.0) for _ in range(self.padded_columns)]
+            for split in cutlass.range_constexpr(KEY_SPLITS):
+                for vector in cutlass.range_constexpr(self.column_vectors):
+                    offset = self._partial_offset(split, channel, 4 * vector)
+                    partial = _lds_f32x4(shared.tile_addr + offset * 4)
+                    for r in cutlass.range_constexpr(4):
+                        projections[4 * vector + r] = (
+                            projections[4 * vector + r] + partial[r]
+                        )
         # Every load precedes the solve so the dependent chain runs without stalls.
         values = []
         key_scales = []

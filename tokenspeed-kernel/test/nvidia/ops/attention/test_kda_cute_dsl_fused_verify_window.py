@@ -269,6 +269,26 @@ def _gate_input_step(x, decays_ref):
     return torch.where(written, torch.nan_to_num(step, nan=0.0, posinf=0.0), 0.0)
 
 
+def _takes_tensor_cores(x, capacity):
+    """Whether the fused window multiplies this batch's tile on tensor cores."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    batch, window = x["state_indices"].numel(), x["window"]
+    rows = window_kernel._window_value_tile_rows(batch, HEADS, window, device)
+    factored = (
+        x["lower_bound"] is not None
+        and window * abs(x["lower_bound"]) <= recoverssm_kernel.FACTORED_DECAY
+    )
+    return window_kernel._multiplies_on_tensor_cores(
+        rows,
+        batch * HEADS * (DIM // rows),
+        window,
+        capacity,
+        factored,
+        x["state_pool"].dtype,
+        device,
+    )
+
+
 def _assert_matches(x, expected, actual, capacity):
     out_ref, (corr_ref, kg_ref, kept_ref) = expected
     out, (corr, kg, kept) = actual
@@ -296,10 +316,14 @@ def _assert_matches(x, expected, actual, capacity):
     written = corr_ref != CORRECTION_FILL
     assert torch.equal(written, corr != CORRECTION_FILL)
     scale = corr_ref[written].abs().max() if written.any() else 1.0
-    assert ((corr - corr_ref).abs() <= 1e-4 * scale).all()
+    # A tensor-core product rounds the checkpoint and M to TF32's 10 mantissa bits.
+    tensor_cores = _takes_tensor_cores(x, capacity)
+    assert (
+        (corr - corr_ref).abs() <= (2.0**-10 if tensor_cores else 1e-4) * scale
+    ).all()
     out_ref, out = out_ref.float(), out.float()
-    scale = out_ref.abs().max()
-    assert ((out - out_ref).abs() <= 1e-3 * scale + out_ref.abs() * 2.0**-7).all()
+    scale = out_ref.abs().max() * (2.0**-8 if tensor_cores else 1e-3)
+    assert ((out - out_ref).abs() <= scale + out_ref.abs() * 2.0**-7).all()
 
 
 @pytest.mark.parametrize("batch", [1, 2, 3, 5, 9, 16, 17, 40])
@@ -459,18 +483,25 @@ def _compile_buckets(window, *, packed):
     """Batches of 1 to 64 requests by the kernel they compile on the test device.
 
     A compile is keyed by the value tile rows, whether the grid holds one to
-    two CTAs per SM (the shared-memory floor) and whether it copies records:
-    packed records with room beside the window copy on 64-row grids of at
-    most one CTA per SM; ``_fused``'s interleaved records never copy.
+    two CTAs per SM (the shared-memory floor), whether it multiplies on tensor
+    cores and whether it copies records: packed records with room beside the
+    window copy on 64-row grids of at most one CTA per SM; ``_fused``'s
+    interleaved records never copy.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(device).multi_processor_count
+    capacity = 20 if packed else window
     buckets = {}
     for batch in range(1, 65):
         rows = window_kernel._window_value_tile_rows(batch, HEADS, window, device)
         ctas = batch * HEADS * (DIM // rows)
         copies = packed and rows == 64 and ctas <= sms
-        buckets.setdefault((rows, sms < ctas <= 2 * sms, copies), []).append(batch)
+        tensor_cores = window_kernel._multiplies_on_tensor_cores(
+            rows, ctas, window, capacity, True, torch.float32, device
+        )
+        buckets.setdefault(
+            (rows, sms < ctas <= 2 * sms, tensor_cores, copies), []
+        ).append(batch)
     return buckets
 
 
@@ -519,6 +550,73 @@ def test_grids_of_one_to_two_ctas_per_sm_spread_over_all_sms():
     assert 2 * (floor + 1024) <= capacity < 3 * (floor + 1024)
     for ctas in (sms, 2 * sms + 1):
         assert window_kernel._smem_floor(ctas, torch.device("cuda", 0)) == 0
+
+
+@pytest.mark.parametrize(
+    ("sms", "version"), [(212, ArchVersion(10, 7)), (148, ArchVersion(10, 3))]
+)
+def test_tensor_cores_take_whole_head_grids_of_more_ctas_than_sms(
+    sms, version, monkeypatch
+):
+    if not current_platform().is_blackwell:
+        pytest.skip("requires tcgen05")
+    _on_device(monkeypatch, sms, version)
+    device = torch.device("cuda", torch.cuda.current_device())
+    multiplies = window_kernel._multiplies_on_tensor_cores
+    for batch in range(1, 65):
+        rows = window_kernel._window_value_tile_rows(batch, HEADS, 8, device)
+        ctas = batch * HEADS * (DIM // rows)
+        assert multiplies(rows, ctas, 8, 16, True, torch.float32, device) == (
+            rows == DIM and ctas > sms
+        )
+    # Windows under 4, unbounded gates, BF16 checkpoints and history past a warp's lanes keep CUDA cores.
+    ctas = 2 * sms
+    assert multiplies(DIM, ctas, 4, 16, True, torch.float32, device)
+    assert not multiplies(DIM, ctas, 3, 16, True, torch.float32, device)
+    assert not multiplies(DIM, ctas, 8, 16, False, torch.float32, device)
+    assert not multiplies(DIM, ctas, 8, 16, True, torch.bfloat16, device)
+    assert not multiplies(DIM, ctas, 8, 25, True, torch.float32, device)
+
+
+@pytest.mark.parametrize("batch", [18, 40, 64])
+@pytest.mark.parametrize("history_length", [0, 5, 12])
+def test_tensor_core_product_matches_cuda_cores(batch, history_length, monkeypatch):
+    """Grids of more whole-head CTAs than SMs multiply on tensor cores in TF32.
+
+    Against the CUDA-core product of the same launch: ring rows, decays and
+    padding outputs are identical, normalized keys move by the FP32 rounding of
+    their norms, and corrections and outputs by the TF32 rounding of the
+    checkpoint and M.
+    """
+    x = _inputs(batch, 8, seed=300 + batch + history_length)
+    if not _takes_tensor_cores(x, 20):
+        pytest.skip("requires tcgen05 and more whole-head CTAs than SMs")
+    pool = x["state_pool"].clone()
+    norm = _output_norm(x, torch.bfloat16)
+    tensor = _fused_packed(x, 20, history_length, norm)
+    monkeypatch.setattr(window_kernel, "_multiplies_on_tensor_cores", lambda *_: False)
+    cuda = _fused_packed(x, 20, history_length, norm)
+    _assert_same_bytes(x["state_pool"], pool)
+    out, (records, lengths, ring) = tensor
+    out_ref, (records_ref, lengths_ref, ring_ref) = cuda
+    assert torch.equal(ring, ring_ref)
+    assert torch.equal(lengths, lengths_ref)
+    corr, key, decay = records.unbind(1)
+    corr_ref, key_ref, decay_ref = records_ref.unbind(1)
+    assert torch.equal(decay, decay_ref)
+    torch.testing.assert_close(key, key_ref, atol=1e-7, rtol=2e-6)
+    written = corr_ref != CORRECTION_FILL
+    assert torch.equal(written, corr != CORRECTION_FILL)
+    assert torch.equal(corr[~written], corr_ref[~written])
+    scale = corr_ref[written].abs().max()
+    assert ((corr - corr_ref).abs() <= 2.0**-10 * scale).all()
+    # Requests 1 and 2 are padding.
+    assert not out[8:24].any()
+    # The norm rounds the core output to BF16 and its result again: two BF16 steps.
+    out, out_ref = out.float(), out_ref.float()
+    scale = out_ref.abs().max()
+    assert ((out - out_ref).abs() <= 2.0**-9 * scale + out_ref.abs() * 2.0**-6).all()
+    assert (out != out_ref).float().mean() < 0.2
 
 
 def _output_norm(x, weight_dtype):
