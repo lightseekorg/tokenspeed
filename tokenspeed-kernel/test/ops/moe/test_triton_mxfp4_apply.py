@@ -95,6 +95,7 @@ def test_triton_mxfp4_moe_matches_torch(
         torch.empty((4, 4), device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     x_packed, x_scale = kernel_quantize_mxfp4(
@@ -208,6 +209,7 @@ def test_triton_mxfp4_moe_defers_local_ep_routes() -> None:
         shared_weight=None,
         shared_out=None,
         x_quantized=None,
+        routing_staged=False,
     )
 
     assert aux is None

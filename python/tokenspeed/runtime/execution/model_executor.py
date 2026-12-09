@@ -28,13 +28,17 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_autotune_enabled,
     hipblaslt_online_tuning,
     load_hipblaslt_tuned_solutions,
 )
-from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata import (
+    advance_accepted_frontier,
+    expand_block_table_rows,
+)
 from tokenspeed_kernel.ops.metadata.ngram import commit_ngram_inputs
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.tuning import (
@@ -1493,6 +1497,7 @@ class ModelExecutor:
                             batch_sizes=tuple(self.forward_step.capture_bs),
                             graph_phase=False,
                         )
+                self._warmup_runtime_and_scheduler_kernels()
                 if self._samples_from_vocab_shard:
                     self._warmup_vocab_shard_sampling()
         finally:
@@ -1534,6 +1539,105 @@ class ModelExecutor:
             del logits_output
         if self.drafter is not None:
             self.drafter.warmup_extend(num_tokens)
+
+    def _warmup_runtime_and_scheduler_kernels(self) -> None:
+        """Warm the kernels the dummy forwards never reach.
+
+        They call the model directly, so input preparation, cache-block
+        copies, stop conditions, sampling offsets and n-gram commits first
+        run on a served batch; so do the prefill cache reads and selections
+        the backend's dummy extends skip. Every launch addresses padding rows,
+        the null page or scratch, leaving request and cache state as they are.
+        """
+        if torch.device(self.device).type == "cpu":
+            return
+        if not self.config.decode_only_attention:
+            # A decode-only role never runs an extend.
+            self.attn_backend.warmup_prefill_kernels()
+            if self.draft_attn_backend not in (None, self.attn_backend):
+                self.draft_attn_backend.warmup_prefill_kernels()
+
+        seen_arenas: set[int] = set()
+        for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
+            if pool is None:
+                continue
+            arena = pool.arena
+            if id(arena) in seen_arenas:
+                continue
+            seen_arenas.add(id(arena))
+            page_counts = _cache_arena_attr(pool, "cache_group_page_counts", None)
+            if not page_counts:
+                continue
+            # Local page 0 is every group's null page and never holds a live
+            # block: copy page 1 onto it, then zero it again.
+            copy_pairs = {
+                spec.group_id: np.array([[1, 0]], dtype=np.int32)
+                for spec in arena.cache_group_specs
+                if page_counts.get(spec.group_id, 0) >= 2
+            }
+            if copy_pairs:
+                arena.copy_blocks(copy_pairs)
+            zero_pages = {
+                spec.group_id: np.array([0], dtype=np.int32)
+                for spec in arena.cache_group_specs
+                if page_counts.get(spec.group_id, 0) >= 1
+            }
+            if zero_pages:
+                arena.zero_blocks(zero_pages)
+
+        ib = self.input_buffers
+        device = torch.device(self.device)
+        ib.warmup_kernels(self.runtime_states.valid_cache_lengths)
+        expand_block_table_rows(
+            torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+        )
+
+        padding_index = ib.state_write_padding_pool_index
+        padding_slots = torch.full(
+            (1,), padding_index, dtype=torch.int64, device=device
+        )
+        decode_widths = {1}
+        if self.drafter is not None:
+            decode_widths.add(self.drafter.spec_num_tokens)
+        ones_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+        ends_scratch = torch.zeros((1,), dtype=torch.int32, device=device)
+        for decode_width in sorted(decode_widths):
+            # A padding row leaves every slot's stop state and frontier alone.
+            self.runtime_states.apply_stop_conditions(
+                padding_slots,
+                torch.zeros((decode_width,), dtype=torch.int32, device=device),
+                ones_i32.clone(),
+                ones_i32,
+                ones_i32,
+                ends_scratch,
+                num_extends=0,
+                num_prefill_outputs=0,
+                decode_width=decode_width,
+                padding_index=padding_index,
+            )
+
+        self.sampling_backend.warmup_sampling_offsets(
+            self.runtime_states.valid_cache_lengths
+        )
+
+        tail = self.runtime_states.ngram_accepted_tokens
+        if tail is not None:
+            commit_ngram_inputs(
+                padding_slots,
+                ones_i32,
+                ones_i32,
+                ib.input_ids_buf,
+                ib.ngram_previous_tokens_buf,
+                ib.ngram_token_mask_buf,
+                ib.ngram_prefix_buf[:1],
+                tail,
+                self.runtime_states.ngram_needs_seed,
+                self.runtime_states.valid_cache_lengths,
+                0,
+                padding_index,
+            )
 
     def _warmup_vocab_shard_sampling(self) -> None:
         """Compile the sampler's selection from vocabulary shards before serving.
@@ -1618,6 +1722,7 @@ class ModelExecutor:
                     topk_weights=topk_weights,
                     topk_ids=topk_ids.to(torch.int32),
                     num_tokens_global=num_tokens,
+                    routing_staged=False,
                 )
             else:
                 kernel_moe_apply(
@@ -1626,6 +1731,7 @@ class ModelExecutor:
                     layer,
                     scores.to(torch.float32),
                     num_tokens_global=num_tokens,
+                    routing_staged=False,
                 )
             logger.info(
                 f"Kernel warmup covered draft experts {layer.prefix!s} "

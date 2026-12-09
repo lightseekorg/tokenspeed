@@ -53,6 +53,15 @@ logger = logging.getLogger(__file__)
 _LAMPORT_MAX_ROWS = 16
 _platform = current_platform()
 IRIS_ALL_REDUCE_MAX_BYTES = 512 << 10
+# Largest BF16 all-reduce payload, by group size, that a generic CDNA4 state
+# serves (iris_all_reduce_max_bytes). On MI355X ([rows, 4096] BF16, graph
+# replay and back-to-back eager launches) the TP4 and TP8 staged and producer
+# pulls beat RCCL at every payload from 512 KiB to 64 MiB: by 10-35% up to
+# 4 MiB and 3-12% from 16 MiB. The window stops at 16 MiB, where a group's
+# state (about 72 MiB of symmetric heap with its staging) still fits the
+# heap's minimum size beside the other collectives. TP2 stages through the
+# one-shot, which loses to RCCL past 1.5 MiB, so it keeps the default.
+_CDNA4_ALL_REDUCE_MAX_BYTES = {4: 16 << 20, 8: 16 << 20}
 _PACKED_WORD_BYTES = 8
 _TWO_SHOT_WORLD_SIZES = (4, 8)
 _PRODUCER_TWO_SHOT_MIN_BYTES = {4: 160 << 10, 8: 96 << 10}
@@ -253,6 +262,26 @@ def iris_maps_world() -> bool | None:
     from tokenspeed_kernel.ops.communication._iris import maps_world
 
     return maps_world()
+
+
+def iris_all_reduce_max_bytes(world_size: int) -> int:
+    """Largest payload a generic all-reduce state serves for a group.
+
+    It bounds both the staged and the producer-direct payload of the state a
+    runtime creates for a group no model prepared; larger payloads take RCCL.
+    CDNA4 TP4 and TP8 groups get the measured window of
+    ``_CDNA4_ALL_REDUCE_MAX_BYTES``; other devices and group sizes keep
+    ``IRIS_ALL_REDUCE_MAX_BYTES``.
+
+    Args:
+        world_size: Number of ranks in the all-reduce group.
+
+    Returns:
+        The window in bytes.
+    """
+    if _platform.is_cdna4:
+        return _CDNA4_ALL_REDUCE_MAX_BYTES.get(world_size, IRIS_ALL_REDUCE_MAX_BYTES)
+    return IRIS_ALL_REDUCE_MAX_BYTES
 
 
 def producer_direct_all_reduce_can_run(

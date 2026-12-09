@@ -287,7 +287,7 @@ def test_dsa_generator_builds_request_local_selected_slots() -> None:
     causal_lens = torch.tensor([2048, 2049, 2050, 2051, 2048], dtype=torch.int32)
     req_ids = torch.tensor([0, 0, 0, 0, 1], dtype=torch.int32)
 
-    slots, valid_lens = dsa_generator._selected_slots(
+    slots, valid_lens = dsa_generator._strided_selected_slots(
         causal_lens,
         req_ids,
         config=_config(),
@@ -362,7 +362,7 @@ def test_full_glm53_selected_slots_are_single_tokens_of_each_history() -> None:
     causal_lens = torch.tensor([100, 2048, 5000, 3000], dtype=torch.int32)
     req_ids = torch.tensor([0, 0, 0, 1], dtype=torch.int32)
 
-    slots, valid_lens = dsa_generator._selected_slots(
+    slots, valid_lens = dsa_generator._strided_selected_slots(
         causal_lens, req_ids, config=config, region_slots=8192, device="cpu"
     )
 
@@ -377,6 +377,165 @@ def test_full_glm53_selected_slots_are_single_tokens_of_each_history() -> None:
     assert torch.all((offsets < causal_lens.to(torch.int64).unsqueeze(1))[valid])
 
 
+def _overlapping_positions(causal_lens: torch.Tensor, seed: int) -> torch.Tensor:
+    return dsa_generator._overlapping_positions(
+        causal_lens, topk=2048, generator=torch.Generator().manual_seed(seed)
+    )
+
+
+def _keys_per_row(positions: torch.Tensor, rows: int) -> float:
+    """Distinct keys of each group of ``rows`` consecutive rows, per row."""
+    groups = positions[: positions.shape[0] // rows * rows].view(-1, rows, 2048)
+    distinct = [torch.unique(group).numel() for group in groups]
+    return sum(distinct) / len(distinct) / 2048
+
+
+def test_overlapping_selections_share_most_keys_with_neighbouring_rows() -> None:
+    # An appended turn over a 131K-token prefix, as the GLM-5.3 cases run.
+    positions = _overlapping_positions(torch.arange(131073, 131073 + 256), seed=1)
+
+    # GLM-5.3's indexer on real text: the union of 2 consecutive rows'
+    # top-2048 is 1.09-1.14 times one row, of 4 rows 1.18-1.29 times.
+    assert 1.05 < _keys_per_row(positions, 2) < 1.15
+    assert 1.15 < _keys_per_row(positions, 4) < 1.3
+    # Any two neighbours share keys, not only those of an aligned group.
+    assert 1.05 < _keys_per_row(positions[1:], 2) < 1.15
+    # Distant rows drift apart.
+    near = torch.isin(positions[0], positions[1]).sum()
+    far = torch.isin(positions[0], positions[-1]).sum()
+    assert far < near - 200
+
+
+def test_overlapping_selections_are_distinct_causal_keys_in_order() -> None:
+    # A cold prefill crossing the top-k width: rows that see at most 2048
+    # keys select all of them.
+    causal_lens = torch.arange(2040, 2040 + 64)
+    positions = _overlapping_positions(causal_lens, seed=2)
+
+    live = positions >= 0
+    assert live.sum(dim=1).tolist() == causal_lens.clamp(max=2048).tolist()
+    assert torch.equal(
+        positions[:9], torch.arange(2048).expand(9, -1).where(live[:9], -1)
+    )
+    # Each row's keys are distinct, ascending and causal, sinks included.
+    assert torch.all((positions[:, 1:] > positions[:, :-1]) | ~live[:, 1:])
+    assert torch.all(positions.max(dim=1).values < causal_lens)
+    assert torch.all(positions[:, :16] == torch.arange(16))
+
+
+def test_overlapping_selections_follow_the_seed() -> None:
+    causal_lens = torch.arange(8193, 8193 + 32)
+
+    first = _overlapping_positions(causal_lens, seed=3)
+
+    assert torch.equal(first, _overlapping_positions(causal_lens, seed=3))
+    assert not torch.equal(first, _overlapping_positions(causal_lens, seed=4))
+
+
+def test_overlapping_slots_map_each_request_through_its_pages() -> None:
+    config = dsa_generator._resolve_config(
+        _request(parameters=_FULL_GLM53_CONFIG),
+        dsa_generator._SPARSE_ATTENTION_MODEL_PROFILES,
+    )
+    metadata = dsa_generator._prefill_metadata(2, 4096, 64, config=config, device="cpu")
+    causal_lens, req_ids = metadata["causal_lens"], metadata["req_ids"]
+    # 65 pages of 64 tokens hold each request's 4160 tokens.
+    page_table = torch.arange(130).flip(0).view(2, 65)
+
+    slots, lens = dsa_generator._overlapping_selected_slots(
+        causal_lens,
+        req_ids,
+        page_table,
+        config=config,
+        generator=torch.Generator().manual_seed(5),
+    )
+
+    # The requests draw their selections in order from one generator.
+    generator = torch.Generator().manual_seed(5)
+    for request in range(2):
+        positions = dsa_generator._overlapping_positions(
+            causal_lens[req_ids == request], topk=2048, generator=generator
+        )
+        pages = page_table[request][positions // 64]
+        expected = pages * 64 + positions % 64
+        assert torch.equal(slots[req_ids == request].to(torch.int64), expected)
+    assert slots.dtype == torch.int32
+    assert lens.tolist() == [2048] * 128
+
+
+@pytest.mark.parametrize("selection", ["overlapping", "strided"])
+def test_sparse_selection_keeps_each_request_on_its_own_pool_pages(
+    selection: str,
+) -> None:
+    config = dsa_generator._resolve_config(
+        _request(parameters=_FULL_GLM53_CONFIG),
+        dsa_generator._SPARSE_ATTENTION_MODEL_PROFILES,
+    )
+    metadata = dsa_generator._prefill_metadata(
+        2, 4032, 128, config=config, device="cpu"
+    )
+    causal_lens, req_ids = metadata["causal_lens"], metadata["req_ids"]
+
+    selected = dsa_generator._sparse_selection(
+        selection,
+        causal_lens,
+        req_ids,
+        batch=2,
+        sequence_length=4160,
+        config=config,
+        generator=torch.Generator().manual_seed(7),
+    )
+
+    # Two requests of 65 pages of 64 tokens.
+    assert selected.kv_pool_slots == 2 * 65 * 64
+    assert selected.lens.tolist() == [2048] * 256
+    live = selected.slots >= 0
+    assert torch.all(live.sum(dim=1) == 2048)
+    assert torch.all(selected.slots < selected.kv_pool_slots)
+    pages = [
+        set((selected.slots[req_ids == r] // 64).flatten().tolist()) for r in (0, 1)
+    ]
+    assert not pages[0] & pages[1]
+
+
+def test_shuffled_page_table_scatters_every_pool_page_once() -> None:
+    config = dsa_generator._resolve_config(
+        _request(parameters=_FULL_GLM53_CONFIG),
+        dsa_generator._SPARSE_ATTENTION_MODEL_PROFILES,
+    )
+
+    table = dsa_generator._shuffled_page_table(
+        3, 1000, config=config, generator=torch.Generator().manual_seed(6)
+    )
+
+    assert table.shape == (3, 16)
+    assert torch.equal(torch.sort(table.flatten()).values, torch.arange(48))
+    assert not torch.equal(table.flatten(), torch.arange(48))
+
+
+@pytest.mark.parametrize(
+    ("config", "selection", "message"),
+    [
+        (_FULL_GLM53_CONFIG, "random", "Implemented DSA selection"),
+        # KPool selections pick pools of keys plus a tail.
+        (_GLM53_CONFIG, "overlapping", "pool_size 1"),
+    ],
+)
+def test_dsa_prefill_rejects_unimplemented_selections(
+    config, selection, message
+) -> None:
+    shape = {
+        "batch": 1,
+        "prefix_tokens": 4096,
+        "query_tokens_per_sequence": 64,
+        "selection": selection,
+    }
+    with pytest.raises(BenchmarkCaseError, match=message):
+        dsa_generator.prepare_dsa_prefill(
+            _request("dsa_prefill", {**config, **shape}), None
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize(
     ("mode", "prepare", "shape", "tokens"),
@@ -387,11 +546,19 @@ def test_full_glm53_selected_slots_are_single_tokens_of_each_history() -> None:
             {"batch": 2, "q_len_per_req": 4, "sequence_length": 8192},
             8,
         ),
-        (
-            "dsa_prefill",
-            dsa_generator.prepare_dsa_prefill,
-            {"batch": 1, "prefix_tokens": 4096, "query_tokens_per_sequence": 256},
-            256,
+        *(
+            (
+                "dsa_prefill",
+                dsa_generator.prepare_dsa_prefill,
+                {
+                    "batch": 2,
+                    "prefix_tokens": 4096,
+                    "query_tokens_per_sequence": 128,
+                    "selection": selection,
+                },
+                256,
+            )
+            for selection in ("overlapping", "strided")
         ),
     ],
 )

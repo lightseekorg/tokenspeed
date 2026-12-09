@@ -119,8 +119,9 @@ hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
 ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
 it ranks ahead of the decode GEMM and behind the GEMVs.
 `warm_gluon_mm_a16w16_decode`
-does the same for the gfx950 decode GEMM: it compiles every config measured
-for the weight, whose row buckets a startup may not all reach. Both hooks
+does the same for the gfx950 decode GEMM: it compiles every config the weight
+has, measured or derived from its shape, whose row buckets a startup may not
+all reach. Both hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
 other way than through a direct `mv`, a `plan`, `solution`, or `override`, or
 a GEMM outside `mm` compiles the missed binaries at their first launch,
@@ -424,6 +425,18 @@ checkpoint weights and scales in adjacent rows.
 On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
+
+## MXFP8 (1x32 UE8M0) startup warmup
+
+`flashinfer_mm_mxfp8` uses FlashInfer's CuTe DSL runner, which compiles each
+tactic, and its cluster probe, on first execution. When startup loads a
+persisted autotune cache or runs without autotuning, only the warmup batch's
+row count runs. During `kernel_warmup(enabled=True)`, each new
+`(device, N, K, dtype, out_dtype)` shape also runs FlashInfer's hybrid token
+buckets up to `max(M, get_autotune_max_num_tokens())` under lookup-only
+`autotune(tune_mode=False, ...)`. Every cached or default serving tactic then
+compiles before serving starts, without profiling; its scratch rows are freed
+when the call returns.
 
 ## Small-N BF16 Split-K policy
 

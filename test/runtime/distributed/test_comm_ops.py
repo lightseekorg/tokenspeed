@@ -1036,7 +1036,8 @@ class _RowGatherBackend:
         self.world = world
         self.payloads: list[torch.Tensor] = []
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         assert tensor.dtype == torch.bfloat16
         assert tensor.numel() % 8 == 0, "payload is not 16-byte aligned"
         self.payloads.append(tensor)

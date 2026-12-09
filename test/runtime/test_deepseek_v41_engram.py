@@ -721,6 +721,154 @@ def test_cuda_host_table_feeds_wkv_its_mxfp8_rows(alloc):
         )
 
 
+def _mxfp8_quant():
+    return Mxfp8Config.from_config(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+        }
+    )
+
+
+def _unpack_scale_words(words: torch.Tensor) -> torch.Tensor:
+    """Packed int32 [T, K / 128] scale words as canonical uint8 [T, K / 32]."""
+    words = words.cpu()
+    lanes = [(words >> (8 * lane)) & 0xFF for lane in range(4)]
+    return torch.stack(lanes, dim=-1).flatten(1).to(torch.uint8)
+
+
+def test_engram_rows_follow_the_scale_layout_wkv_reads():
+    """Verify wkv scale-layout selection and prefetched-row guards.
+
+    Checks that wkv reads packed scale words once DeepGEMM's projection holds
+    int32 weight scales and K spans whole words (while int16 projection scales
+    keep canonical), and that non-MXFP8 lookups reject prefetched rows.
+    """
+    wide_config = _config()
+    wide_config.engram_head_dim = 64
+    models = [
+        DeepseekV41Engram(
+            config,
+            1,
+            _mapping(0, 1, 1),
+            v41_mxfp8_config(_mxfp8_quant()),
+            "model.layers.1.engram",
+            "cpu",
+            _SHARED_MMAP,
+        )
+        for config in (_config(), wide_config)
+    ]
+    narrow, wide = models
+    for model in models:
+        assert model.wkv_scale_layout() == "canonical"
+        # Non-int32 projection scales (e.g. int16) keep canonical layout.
+        model.wkv.quant_method.projection_weight_scales = torch.zeros(
+            1, dtype=torch.int16
+        )
+        assert model.wkv_scale_layout() == "canonical"
+        # DeepGEMM projection keeps int32 packed weight scales.
+        model.wkv.quant_method.projection_weight_scales = torch.zeros(
+            1, dtype=torch.int32
+        )
+    assert narrow.wkv.weight.shape[1] == 192 and wide.wkv.weight.shape[1] == 384
+    assert narrow.wkv_scale_layout() == "canonical"
+    assert wide.wkv_scale_layout() == "packed"
+    ids = torch.zeros(2, wide.n_hash_cols, dtype=torch.int64)
+    hidden = torch.zeros(2, 4, 32, dtype=torch.bfloat16)
+    mask = torch.ones(2, dtype=torch.bool)
+    # CPU IDs take the BF16 lookup.
+    assert not wide.serves_mxfp8_rows(ids)
+    rows = (
+        torch.zeros(2, 384, dtype=torch.float8_e4m3fn),
+        torch.zeros(2, 3, dtype=torch.int32),
+    )
+    with pytest.raises(ValueError, match="MXFP8 lookup"):
+        wide(hidden, ids, mask, query_shard=None, prefetched=rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_engram_rows_carry_the_scale_layout_wkv_reads():
+    """Verify packed-scale Engram gather, side-stream prefetch, and graphs.
+
+    With DeepGEMM's projection serving wkv, checks that the gather writes its
+    packed scale words directly matching canonical codes/exponents, stays
+    within GEMM rounding of the BF16 lookup, matches side-stream prefetched
+    rows, and replays identically from a CUDA graph.
+    """
+    config = _config()
+    config.hidden_size = 128  # wkv N = 640, whole DeepGEMM N tiles.
+    config.engram_head_dim = 64  # wkv K = 6 * 64 = 384, whole packed words.
+    torch.manual_seed(13)
+    codes, scales = _weights(72, 64)
+    weight = (torch.randn(640, 384) * 4).to(torch.float8_e4m3fn)
+    models = []
+    for host_table in (False, True):
+        model = DeepseekV41Engram(
+            config,
+            1,
+            _mapping(0, 1, 1),
+            v41_mxfp8_config(_mxfp8_quant()),
+            "model.layers.1.engram",
+            "cuda:0",
+            _SHARED_MMAP if host_table else None,
+        )
+        model.embed.weight_loader(model.embed.weight, codes)
+        model.embed.weight_loader(model.embed.scale, scales)
+        model.wkv.weight.weight_loader(
+            model.wkv.weight, weight, shard_id=None, begin_size=None
+        )
+        model.wkv.weight_scale_inv.weight_loader(
+            model.wkv.weight_scale_inv, torch.full((20, 12), 121, dtype=torch.uint8)
+        )
+        model.wkv.quant_method.process_weights_after_loading(model.wkv)
+        models.append(model)
+    gpu, host = models
+    if host.wkv_scale_layout() != "packed":
+        pytest.skip("DeepGEMM's projection does not serve wkv on this GPU")
+    hashes = torch.randint(0, 72, (5, 2, 6), device="cuda:0")
+    hashes[1, 0, 2], hashes[3, 0, 5] = -1, 72
+    ids = hashes[:, 0]
+    hidden = torch.randn(5, 4, 128, dtype=torch.bfloat16, device="cuda:0")
+    mask = torch.tensor([True, True, False, True, True], device="cuda:0")
+    assert host.serves_mxfp8_rows(ids)
+
+    packed_codes, packed_scales = host.mxfp8_rows(ids)
+    canonical_codes, canonical_scales = host.embed.mxfp8_rows(
+        ids, scale_layout="canonical"
+    )
+    assert packed_scales.dtype == torch.int32 and packed_scales.stride() == (1, 8)
+    assert torch.equal(
+        packed_codes.view(torch.uint8), canonical_codes.view(torch.uint8)
+    )
+    assert torch.equal(_unpack_scale_words(packed_scales), canonical_scales.cpu())
+
+    actual = host(hidden, ids, mask, query_shard=None)
+    # The BF16 lookup reaches a different GEMM, so only rounding may differ.
+    torch.testing.assert_close(
+        actual, gpu(hidden, ids, mask, query_shard=None), rtol=0.02, atol=0.02
+    )
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        rows = host.mxfp8_rows(ids)
+    torch.cuda.current_stream().wait_stream(side)
+    for tensor in rows:
+        tensor.record_stream(torch.cuda.current_stream())
+    assert torch.equal(
+        host(hidden, ids, mask, query_shard=None, prefetched=rows), actual
+    )
+
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = host(hidden, ids, mask, query_shard=None)
+    hashes.copy_(torch.randint(0, 72, (5, 2, 6), device="cuda:0"))
+    graph.replay()
+    assert torch.equal(captured, host(hidden, ids, mask, query_shard=None))
+
+
 def test_host_table_prepare_mxfp8_rows_canonicalizes_in_place(monkeypatch):
     """Verify in-place MXFP8 canonicalization, BF16 guard, and reload reset.
 
@@ -1164,6 +1312,23 @@ def test_engram_host_table_server_arg():
     )
     with pytest.raises(SystemExit):
         parser.parse_args(["--model", "x", "--engram-host-table-alloc", "thp"])
+
+
+def test_engram_group_server_args_take_tcp_stores_and_runai_streamer():
+    """Groups accept tcp:// stores and runai_streamer; bad values fail early."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    group = {"model": "x", "engram_group_size": 2}
+    for store in ("/shared/run-42/engram", "tcp://10.0.0.1:29600"):
+        for load_format in ("auto", "safetensors", "runai_streamer", "dummy"):
+            args = ServerArgs(
+                **group, engram_group_store=store, load_format=load_format
+            )
+            assert (args.engram_group_store, args.load_format) == (store, load_format)
+    with pytest.raises(ValueError, match="HOST:PORT"):
+        ServerArgs(**group, engram_group_store="tcp://10.0.0.1")
+    with pytest.raises(ValueError, match="runai_streamer or dummy loading"):
+        ServerArgs(**group, engram_group_store="tcp://10.0.0.1:29600", load_format="pt")
 
 
 def test_resolve_engram_host_alloc_follows_the_cli(monkeypatch):
@@ -2159,8 +2324,12 @@ def test_torchrun_ranks_share_a_cumem_host_table(monkeypatch):
             rtol=0,
             atol=0,
         )
-        expected = host_gather.mxfp8_row_gather(packed.to(device), ids, None, None)
-        for actual, reference in zip(table.mxfp8_rows(ids), expected, strict=True):
+        expected = host_gather.mxfp8_row_gather(
+            packed.to(device), ids, None, None, scale_layout="canonical"
+        )
+        for actual, reference in zip(
+            table.mxfp8_rows(ids, scale_layout="canonical"), expected, strict=True
+        ):
             assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
         dist.barrier()
     finally:

@@ -25,7 +25,7 @@ import logging
 
 import torch
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
-from tokenspeed_kernel.ops.moe import EplbDispatch, moe_topk
+from tokenspeed_kernel.ops.moe import EplbDispatch, MegaMoEStagingBuffers, moe_topk
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
@@ -450,6 +450,16 @@ class DeepseekV4MoE(nn.Module):
     def _renormalize_routing_weights(self) -> bool:
         return self.config.norm_topk_prob
 
+    def mega_moe_staging_buffers(self, num_tokens: int) -> MegaMoEStagingBuffers | None:
+        """MegaMoE's input views for a ``num_tokens``-row forward, or None.
+
+        The producer that writes the FP8 codes also writes the fused shared
+        expert's scales, so direct staging needs that expert in the launch.
+        """
+        if not self.use_mega_moe or not self.shared_expert_fused or num_tokens <= 0:
+            return None
+        return self.experts.mega_moe_staging_buffers(num_tokens)
+
     def _compute_topk_output(
         self,
         hidden_states: torch.Tensor,
@@ -466,6 +476,20 @@ class DeepseekV4MoE(nn.Module):
             input_ids=routing_input_ids,
         )
 
+    def _compute_staged_topk_output(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        routing_out: tuple[torch.Tensor, torch.Tensor],
+    ) -> TopKOutput | None:
+        """The top-k a fused router wrote into ``routing_out``, or None.
+
+        ``routing_out`` is MegaMoE's ``(topk_weights, topk_idx)`` views
+        (``MegaMoEStagingBuffers.routing_out``). V4 routes through separate
+        logits and top-k, so nothing fills them; V4.1 overrides this.
+        """
+        return None
+
     def _forward_routed_experts(
         self,
         hidden_states: torch.Tensor,
@@ -473,7 +497,15 @@ class DeepseekV4MoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         do_finalize: bool,
+        *,
+        x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        routing_staged: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the routed experts with optional pre-staged MegaMoE inputs.
+
+        See ``forward_mega_moe`` for the ``x_quantized`` and ``routing_staged``
+        staging contract.
+        """
         routing_prepared = None
         if self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
@@ -491,6 +523,8 @@ class DeepseekV4MoE(nn.Module):
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=do_finalize,
             routing_prepared=routing_prepared,
+            x_quantized=x_quantized,
+            routing_staged=routing_staged,
         )
 
     def _forward_shared_experts(
@@ -519,9 +553,37 @@ class DeepseekV4MoE(nn.Module):
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
         comm_manager: CommManager,
+        staging: MegaMoEStagingBuffers | None,
     ) -> torch.Tensor:
+        """MegaMoE over ``hidden_states``, the shared expert included.
+
+        ``staging`` holds this forward's ``mega_moe_staging_buffers`` when
+        the producer of ``hidden_states`` already wrote their FP8 codes and
+        scales there. A fused router then writes the routing there too,
+        unless an expert placement maps the router's logical ids afterwards:
+        EPLB staging and static dispatch map and count them as without
+        staging.
+        """
+        if staging is not None and not self.shared_expert_fused:
+            raise ValueError("Pre-staged MegaMoE inputs require a fused shared expert")
+        routing_out = (
+            staging.routing_out
+            if staging is not None
+            and self.eplb_routing is None
+            and self.static_dispatch is None
+            else None
+        )
         with nvtx_range("moe_select_experts"):
-            topk_output = self._compute_topk_output(hidden_states, input_ids)
+            topk_output = (
+                None
+                if routing_out is None
+                else self._compute_staged_topk_output(
+                    hidden_states, input_ids, routing_out
+                )
+            )
+            routing_staged = topk_output is not None
+            if topk_output is None:
+                topk_output = self._compute_topk_output(hidden_states, input_ids)
         if self.shared_expert_fused:
             # The routed output already includes the shared expert.
             with nvtx_range("moe_mega_experts"):
@@ -531,6 +593,8 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=True,
+                    x_quantized=None if staging is None else staging.x_quantized,
+                    routing_staged=routing_staged,
                 )
         shared = None
         with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
@@ -541,6 +605,8 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=True,
+                    x_quantized=None,
+                    routing_staged=False,
                 )
             with fork.branch():
                 shared = self._forward_shared_experts(
@@ -602,6 +668,8 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=not deferred_finalize,
+                    x_quantized=None,
+                    routing_staged=False,
                 )
             with fork.branch():
                 shared = self._forward_shared_experts(hidden_states)
@@ -631,7 +699,9 @@ class DeepseekV4MoE(nn.Module):
         ctx: ForwardContext | None = None,
         comm_manager: CommManager | None = None,
         out: torch.Tensor | None = None,
+        staging: MegaMoEStagingBuffers | None = None,
     ) -> torch.Tensor:
+        """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")
@@ -642,7 +712,10 @@ class DeepseekV4MoE(nn.Module):
                 max_num_tokens_per_gpu,
                 ctx,
                 comm_manager,
+                staging,
             )
+        if staging is not None:
+            raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
             hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out
         )

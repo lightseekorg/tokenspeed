@@ -1195,6 +1195,18 @@ def _decode_graph_rows() -> set[int]:
     return {batch * per_request for batch in ladder}
 
 
+def _decode_live_rows(ctx: ForwardContext) -> torch.Tensor | None:
+    """A decode forward's live token rows as a [1] INT32 device count, else None.
+
+    It is the KDA layers' last query offset, which every decode metadata refresh
+    rewrites in place (a padded graph replay counts only its live requests), so a
+    captured graph reads each replay's count.
+    """
+    if not ctx.forward_mode.is_decode():
+        return None
+    return ctx.attn_backend.linear_attn_backend.forward_metadata.query_start_loc[-1:]
+
+
 def _moe_tail_shape(
     config: KimiLinearConfig, mapping: Mapping, weight_dtype: str
 ) -> KimiK3MoeTailShape | None:
@@ -3278,6 +3290,7 @@ class KimiLinearMoE(nn.Module):
             do_finalize=do_finalize,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            routing_staged=False,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
         return routed
@@ -4055,8 +4068,11 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
+            # Consumers (next layer's AttnRes mix + attn_reduce, capture taps,
+            # final output norm, or the per-stage clone at PPStageState handoff)
+            # finish before the next layer reuses comm_buff.
             output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices
+                output, self.mapping.attn.tp_group, replica_slices, safe=False
             )
         return output
 
@@ -4072,6 +4088,7 @@ class KimiLinearMoE(nn.Module):
         next_mix: _AttnResMixSpec | None = None,
         attention_gather=None,
         attention_mix: _AttentionPremix | _AttentionBankPremix | None = None,
+        live_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Routed + shared experts, accumulated onto ``prefix_sum``.
 
@@ -4089,7 +4106,9 @@ class KimiLinearMoE(nn.Module):
         the attention mix's pending gather of ``hidden_states`` (this rank's
         rows are final), joined before any other rows are read. The AMD
         gathered tail may also apply ``attention_mix`` to the returned
-        residual, setting its ``out``.
+        residual, setting its ``out``. ``live_rows`` (``_decode_live_rows``)
+        bounds the leading rows that take experts; the rest, a padded graph's
+        filler, route to none. None routes every row.
         """
         if prefix_is_sharded and (
             not moe_takes_owned_rows(self.mapping)
@@ -4103,6 +4122,7 @@ class KimiLinearMoE(nn.Module):
         if self.mapping.attn.dp_size > 1 and self.mapping.moe.tp_ep_size > 1:
             if ctx is None:
                 raise ValueError("Kimi-K3 attention DP requires a ForwardContext.")
+            # These two paths route every row; live_rows bounds only the paths below.
             return self._forward_attn_dp(hidden_states, prefix_sum, ctx)
 
         if self.execution_plan.use_native:
@@ -4130,7 +4150,7 @@ class KimiLinearMoE(nn.Module):
             and not prefix_is_sharded
             and num_tokens in self.decode_moe.owner.batches
         ):
-            return self.decode_moe.run(hidden_states, prefix_sum)
+            return self.decode_moe.run(hidden_states, prefix_sum, live_rows)
 
         routing_output_format = self._routing_output_format(ctx)
         if self.comm is None:
@@ -4165,6 +4185,7 @@ class KimiLinearMoE(nn.Module):
                     hidden_states,
                     router_logits,
                     output_format=routing_output_format,
+                    num_token_non_padded=live_rows,
                 )
                 fork.record_checkpoint()
                 if shared_partial is None:
@@ -4872,6 +4893,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 prefix_is_sharded=prefix_is_sharded,
                 next_mix=stream.next_mix if stream is not None else None,
                 attention_gather=attention_gather,
+                live_rows=_decode_live_rows(ctx),
                 **({} if bank is None else {"attention_mix": bank}),
             )
             if bank is not None:
@@ -5293,6 +5315,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 ctx=ctx,
                 prefix_is_sharded=False,
+                live_rows=_decode_live_rows(ctx),
                 **({} if premix is None else {"attention_mix": premix}),
             )
             if next_mix is not None:
@@ -5775,7 +5798,8 @@ class KimiLinearModel(nn.Module):
             valid_blocks = ceil_div(self.pp_end_layer, self.config.attn_res_block_size)
             return (
                 PPStageState(
-                    hidden_states=prefix_sum,
+                    # Detach from reusable collective comm_buff before PP send.
+                    hidden_states=prefix_sum.clone(),
                     block_residual=block_residual[:valid_blocks],
                     projected_context=projected_context,
                 ),
@@ -5909,6 +5933,7 @@ class KimiLinearModel(nn.Module):
             if layer_idx + 1 in self.eagle3_layers_to_capture:
                 aux_hidden_states.append(prefix.clone())
 
+        live_rows = _decode_live_rows(ctx)
         delta, ring = hidden_states, False
         for layer_idx in range(self.pp_start_layer, self.pp_end_layer):
             layer = self.layers[layer_idx]
@@ -5921,7 +5946,7 @@ class KimiLinearModel(nn.Module):
             )
             x = chain.leave(local, prefix, blocks, feed_in)
             if layer.is_moe_layer:
-                layer.block_sparse_moe.decode_moe.publish(x)
+                layer.block_sparse_moe.decode_moe.publish(x, live_rows)
                 ring = True
             else:
                 delta, ring = layer.dense_mlp(x), False
@@ -6276,7 +6301,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         ):
             return False
         from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-            BATCHES,
+            MAX_ROWS,
             attention_supports,
             supports,
         )
@@ -6307,7 +6332,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             for moe in moes
         ):
             return False
-        batches = tuple(sorted(_decode_graph_rows() & set(BATCHES)))
+        batches = tuple(sorted(r for r in _decode_graph_rows() if r <= MAX_ROWS))
         if not batches:
             return False
         from tokenspeed.runtime.distributed.process_group_manager import (
