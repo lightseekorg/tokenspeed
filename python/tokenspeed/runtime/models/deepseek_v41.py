@@ -3898,6 +3898,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=False,
             quantize_fp8=False,
+            fp8_staging=None,
         )
         captured = residual.mean(dim=1) if capture_input else None
         if mixes is None:
