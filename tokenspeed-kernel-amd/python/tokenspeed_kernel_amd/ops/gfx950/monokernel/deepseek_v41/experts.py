@@ -425,7 +425,7 @@ def _up_stage_slots(
                     K_PACKED,
                     KP,
                     KS,
-                    False,
+                    True,
                 ),
             )
         lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -465,7 +465,7 @@ def _up_stage_slots(
                         K_PACKED,
                         KP,
                         KS,
-                        False,
+                        True,
                     ),
                 )
             a = a_smem.slice(kt * M, M, 0).load(dot_a)

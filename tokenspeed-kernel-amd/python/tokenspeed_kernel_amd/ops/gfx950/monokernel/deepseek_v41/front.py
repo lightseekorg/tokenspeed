@@ -27,10 +27,11 @@ step's SWA rows, as TokenSpeed's gfx950 decode path computes them
 
 * qkv, ``5 x (1792 / 64)`` tasks: ``wq_a_wkv`` for 64 of its ``[q | kv]``
   columns over one of the regular decode GEMM's 5 K splits (1024 values) for
-  every row (``shared.py``'s scaled E4M3 chain). Puts
-  the split's FP32 partials (``qkvp``).
-* qn, a task a row: the q columns' splits added in split order and rounded
-  to BF16 (the GEMM's output), the q norm, and its group-32 E4M3 codes and
+  every row (``shared.py``'s scaled E4M3 chain). Puts the split's FP32
+  partials (``qkvp``).
+* qn, a task a row: the q columns' splits (polled as they land) added in
+  split order and rounded to BF16 (the GEMM's output), the q norm, and its
+  group-32 E4M3 codes and
   UE8M0 exponents, as words under the row's flag (``qw``, ``qflag``) and to
   global memory (the indexer's input).
 * kv, a task a row: the kv columns' splits, then ``swa_rope_insert``'s row:
@@ -94,8 +95,6 @@ def qw_words() -> int:
 def regions() -> tuple[tuple[str, int], ...]:
     return (
         ("qkvp", int(SPLITS) * int(QKV)),  # FP32 [split][q | kv column]
-        ("qkvw", int(QKV) // 4),  # words: BF16 [q | kv column]
-        ("qkvf", int(QKV) // int(QKV_COLUMNS)),  # a flag a column tile (row 0's)
         ("qw", -(-qw_words() // 2)),  # words
         ("qflag", 1),
     )
@@ -113,10 +112,10 @@ def stages(
             int(SPLITS) * int(QKV) // int(QKV_COLUMNS),
             qkv,
             reads=("exf",) if entry else (),
-            writes=("qkvp", "qkvw", "qkvf"),
+            writes=("qkvp",),
         ),
-        Stage("qn", rows, qn, reads=("qkvw", "qkvf"), writes=("qw", "qflag")),
-        Stage("kv", rows, kv, reads=("qkvw", "qkvf")),
+        Stage("qn", rows, qn, reads=("qkvp",), writes=("qw", "qflag")),
+        Stage("kv", rows, kv, reads=("qkvp",)),
         Stage(
             "wqb",
             local_heads(world) * int(HEAD_DIM) // int(COLUMNS),
@@ -201,9 +200,8 @@ def _stage_rows(
 @gluon.jit
 def qkv_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.constexpr):
     """Task ``task`` of qkv: split ``task % 5`` of columns ``64 (task // 5)
-    ..`` of ``[q | kv]`` for every row. Split 0's task adds the other
-    splits' partials in split order and publishes the BF16 sums (the GEMM's
-    output) under the column tile's flag."""
+    ..`` of ``[q | kv]`` for every row, as FP32 partials (qn and kv add the
+    splits: no split waits on another)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
@@ -237,65 +235,48 @@ def qkv_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.con
             a_smem, s_smem, wts, gl.zeros([16, QKV_COLUMNS], gl.float32, mfma)
         )
         out_rows = t * 16 + cm
-        if s == 0:
-            regions: gl.constexpr = ("qkvp",) * (SPLITS - 1)
-            indices = ()
-            for k in gl.static_range(1, SPLITS):
-                indices += (mb.row_offset(out_rows) + k * QKV + cn,)
-            got = mb.poll_many(regions, indices)
-            for k in gl.static_range(SPLITS - 1):
-                acc += got[k].to(gl.float32, bitcast=True)
-            even, odd = _pairs(acc.to(gl.bfloat16).to(gl.float32))
-            pl: gl.constexpr = _pair_layout(NW)
-            wr = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, pl))[:, None]
-            wc = gl.arange(0, QKV_COLUMNS // 2, gl.SliceLayout(0, pl))[None, :]
-            lo = even.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int32)
-            hi = odd.to(gl.bfloat16).to(gl.uint16, bitcast=True).to(gl.int32)
-            mb.store_words(
-                "qkvw",
-                2 * mb.row_offset(wr) + cb * (QKV_COLUMNS // 2) + wc,
-                lo | (hi << 16),
-                mask=wr < R,
-            )
-        else:
-            mb.put(
-                "qkvp",
-                mb.row_offset(out_rows) + s * QKV + cn,
-                acc,
-                mask=out_rows < R,
-            )
-    if s == 0:
-        mb.raise_flag("qkvf", cb)
+        mb.put(
+            "qkvp",
+            mb.row_offset(out_rows) + s * QKV + cn,
+            acc,
+            mask=out_rows < R,
+        )
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
 def _qkv_row(mb, row, col0, N: gl.constexpr):
-    """Row ``row``'s ``N`` columns of ``[q | kv]`` from ``col0`` (BF16, the
-    GEMM's output), once their column tiles' flags are up, as FP32
-    ``[GP, 32]`` in :func:`moe_input._group_layout`: groups past the
-    ``N / 32`` (to a power of two ``GP``) are zero."""
+    """Row ``row``'s ``N`` columns of ``[q | kv]`` from ``col0``: the qkv
+    splits' partials, polled as they land, added in split order and rounded
+    to BF16 (the GEMM's output), as FP32 ``[GP, 32]`` in
+    :func:`moe_input._group_layout`: groups past the ``N / 32`` (to a power
+    of two ``GP``) are zero."""
     G: gl.constexpr = N // 32
     GP: gl.constexpr = triton.next_power_of_2(G)
-    T: gl.constexpr = N // QKV_COLUMNS
-    TP: gl.constexpr = triton.next_power_of_2(T)
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    f = gl.arange(0, TP, lanes)
-    mb.poll_flags("qkvf", col0 // QKV_COLUMNS + gl.minimum(f, T - 1))
-    gl.barrier()
-    wl: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [gl.num_warps(), 1], [1, 0])
-    wg = gl.arange(0, GP, gl.SliceLayout(1, wl))[:, None]
-    wj = gl.arange(0, 16, gl.SliceLayout(0, wl))[None, :]
-    words = mb.load_words(
-        "qkvw", 2 * mb.row_offset(row) + col0 // 2 + gl.minimum(wg, G - 1) * 16 + wj
+    # A pair a column a thread at most (no copies): GP / 16 columns.
+    pl: gl.constexpr = _poll_layout(GP, gl.num_warps())
+    g = gl.arange(0, GP, gl.SliceLayout(1, pl))[:, None]
+    j = gl.arange(0, 32, gl.SliceLayout(0, pl))[None, :]
+    at = mb.row_offset(row) + col0 + gl.minimum(g, G - 1) * 32 + j
+    regions: gl.constexpr = ("qkvp",) * SPLITS
+    indices = ()
+    for k in gl.static_range(SPLITS):
+        indices += (at + k * QKV,)
+    got = mb.poll_many(regions, indices)
+    x = got[0].to(gl.float32, bitcast=True)
+    for k in gl.static_range(1, SPLITS):
+        x += got[k].to(gl.float32, bitcast=True)
+    x = gl.where(g < G, x.to(gl.bfloat16).to(gl.float32), 0.0)
+    return gl.convert_layout(x, moe_input._group_layout(gl.num_warps()))
+
+
+@gluon.constexpr_function
+def _poll_layout(gp, num_warps):
+    """``[gp, 32]`` (``gp`` 16 to 128) over the CTA without copies."""
+    per = max(int(gp) // 16, 1)
+    return gl.BlockedLayout(
+        [1, per], [64 // (32 // per), 32 // per], [num_warps, 1], [1, 0]
     )
-    lo = (words << 16).to(gl.float32, bitcast=True)
-    hi = (words & -65536).to(gl.float32, bitcast=True)
-    x = gl.convert_layout(
-        gl.reshape(gl.join(lo, hi), [GP, 32]), moe_input._group_layout(gl.num_warps())
-    )
-    g = gl.arange(0, GP, gl.SliceLayout(1, x.type.layout))[:, None]
-    return gl.where(g < G, x, 0.0)
 
 
 @gluon.jit

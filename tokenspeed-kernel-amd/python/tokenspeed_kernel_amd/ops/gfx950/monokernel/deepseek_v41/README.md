@@ -143,9 +143,9 @@ The front's stages, in plan order (`layer.FRONT_BASES`):
 | `ent` | `entry.py` | 160 (a front from the streams) | `seam`'s collapse without a fold or post: the input `y` with the incoming pre mix, its partial sums with the layer's mixes. |
 | `exa` | `entry.py` | 40 (a front from the streams) | `xa` on `ent`'s partials: the attention input as BF16 and group-32 E4M3, written through. |
 | `emx` | `entry.py` | 1 a row (a front from the streams) | `mix` on `ent`'s partials: the attention sublayer's mixes. |
-| `qkv` | `front.py` | 140 | 64 of `wq_a_wkv`'s `[q \| kv]` columns over one of the regular GEMM's 5 K splits; split 0's task adds the splits in order and publishes the BF16 sums. |
-| `qn` | `front.py` | 1 a row | The q norm and its group-32 E4M3 codes (the `wq_b` input, also an output). |
-| `kv` | `front.py` | 1 a row | The kv norm, the RoPE of dims 448.. and the group-32 E4M3 SWA record at the row's slot. |
+| `qkv` | `front.py` | 140 | 64 of `wq_a_wkv`'s `[q \| kv]` columns over one of the regular GEMM's 5 K splits, as FP32 partials. |
+| `qn` | `front.py` | 1 a row | The q columns' splits added in order (the BF16 GEMM output), the q norm and its group-32 E4M3 codes (the `wq_b` input, also an output). |
+| `kv` | `front.py` | 1 a row | The kv columns' splits added in order, the kv norm, the RoPE of dims 448.. and the group-32 E4M3 SWA record at the row's slot. |
 | `wqb` | `front.py` | heads x 16 (256 at TP4, two rounds at TP2) | 32 query columns, rounded to BF16, then the RoPE of each head's dims 448... |
 | `iqw` | `front.py` | 32 (an index source) | A head's `weights_proj` column of every row, rounded to BF16, scaled and rounded again: the scorer's FP32 head weight. |
 | `iqb` | `front.py` | 128 (an index source) | 32 columns of the indexer's `wq_b` (a quarter head), rounded to BF16, the RoPE of the head's dims 64.., then their MXFP4 group as the scorer packs it. |
