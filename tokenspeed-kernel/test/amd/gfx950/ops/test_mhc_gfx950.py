@@ -24,15 +24,21 @@ import pytest
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_pre
+from tokenspeed_kernel.ops.quantization.triton import _fp8_token_group_quantize_kernel
 from tokenspeed_kernel.ops.residual import mhc_pre as kernel_mhc_pre
+from tokenspeed_kernel.ops.residual import try_mhc_pre_quantize_fp8
 from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required for the mHC test", allow_module_level=True)
 
 
-@pytest.mark.parametrize("num_tokens", [8, 16, 32, 64])
-@pytest.mark.parametrize("hidden_size", [4096, 7168])
+# Token counts are a runtime argument: counts on and off multiples of 16, and
+# 64 tokens, which at hidden 4096 take the wider reduction block.
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size"),
+    [(8, 4096), (16, 4096), (64, 4096), (8, 7168), (64, 7168)],
+)
 def test_gluon_mhc_pre_multitoken_matches_reference(
     num_tokens: int, hidden_size: int
 ) -> None:
@@ -114,6 +120,165 @@ def test_glm5_next_mhc_pre_graph_shape_replays_changed_input() -> None:
         )
 
 
+def _decode_args(
+    num_tokens: int, hidden_size: int
+) -> tuple[tuple[object, ...], torch.Tensor]:
+    """GLM-5.3-Flash-like mHC operands: unit-scale streams, a small mixing
+    projection, and an RMSNorm weight near one."""
+    generator = torch.Generator(device="cuda").manual_seed(7 * num_tokens + hidden_size)
+    residual = torch.randn(
+        num_tokens,
+        4,
+        hidden_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    fn = (
+        torch.randn(
+            24,
+            4 * hidden_size,
+            device="cuda",
+            dtype=torch.float32,
+            generator=generator,
+        )
+        * 0.01
+    )
+    hc_scale = torch.tensor([0.7, 1.1, 0.5], device="cuda", dtype=torch.float32)
+    hc_base = (
+        torch.randn(24, device="cuda", dtype=torch.float32, generator=generator) * 0.01
+    )
+    norm_weight = (
+        torch.rand(hidden_size, device="cuda", generator=generator) + 0.5
+    ).to(torch.bfloat16)
+    return (residual, fn, hc_scale, hc_base, 1e-5, 1e-6, 20), norm_weight
+
+
+def _assert_decode_outputs_close(actual, expected) -> None:
+    """The layer input within two BF16 ulps (the projection's FP32 summation
+    order can move the stream collapse and the normalized value each across a
+    rounding boundary), the coefficients within FP32 rounding."""
+    layer, post, comb = actual
+    expected_layer, expected_post, expected_comb = expected
+    torch.testing.assert_close(
+        layer.float(), expected_layer.float(), rtol=2**-6, atol=1e-3
+    )
+    torch.testing.assert_close(post, expected_post, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(comb, expected_comb, rtol=1e-5, atol=1e-6)
+
+
+# Token counts on and off the projection's 64-row blocks up to the 256-row
+# bound, at GLM-5.3-Flash's hidden size and a non-power-of-two one.
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size"),
+    [(1, 4096), (4, 4096), (33, 4096), (96, 4096), (256, 4096), (24, 7168)],
+)
+def test_gluon_mhc_pre_decode_matches_reference(
+    num_tokens: int, hidden_size: int, normalize: bool
+) -> None:
+    args, norm_weight = _decode_args(num_tokens, hidden_size)
+    norm = (norm_weight, 1e-5) if normalize else (None, None)
+
+    actual = kernel_mhc_pre(*args, norm_weight=norm[0], norm_eps=norm[1])
+
+    _assert_decode_outputs_close(actual, torch_mhc_pre(*args, *norm))
+
+
+def _group_fp8_reference(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The Triton token-group quantizer's reciprocal form at 128 columns, the
+    form the block-FP8 GEMMs read (``GroupFp8Rows``); ``quantize_fp8`` itself
+    runs it only for very large inputs."""
+    tokens, hidden_size = rows.shape
+    codes = torch.empty_like(rows, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(
+        tokens, hidden_size // 128, device=rows.device, dtype=torch.float32
+    )
+    groups = tokens * hidden_size // 128
+    _fp8_token_group_quantize_kernel[(groups,)](
+        rows,
+        codes,
+        scales,
+        groups,
+        128,
+        1e-10,
+        -448.0,
+        448.0,
+        BLOCK=128,
+        GROUPS_PER_PROGRAM=1,
+        USE_RECIPROCAL=True,
+        num_warps=1,
+    )
+    return codes, scales
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size"), [(8, 4096), (96, 4096), (256, 4096), (24, 7168)]
+)
+def test_gluon_mhc_pre_decode_fp8_codes_match_group_quantizer(
+    num_tokens: int, hidden_size: int
+) -> None:
+    args, norm_weight = _decode_args(num_tokens, hidden_size)
+
+    layer, post, comb, codes, scales = try_mhc_pre_quantize_fp8(
+        *args, norm_weight, 1e-5
+    )
+
+    _assert_decode_outputs_close(
+        (layer, post, comb), torch_mhc_pre(*args, norm_weight, 1e-5)
+    )
+    expected_codes, expected_scales = _group_fp8_reference(layer)
+    assert torch.equal(scales, expected_scales)
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+
+
+def test_mhc_pre_quantize_fp8_serves_only_decode_batches() -> None:
+    args, norm_weight = _decode_args(257, 4096)
+
+    assert try_mhc_pre_quantize_fp8(*args, norm_weight, 1e-5) is None
+
+
+def test_gluon_mhc_pre_decode_graph_replays_changed_inputs() -> None:
+    args, norm_weight = _decode_args(16, 4096)
+    residual, fn, scale, bias, *_ = args
+    try_mhc_pre_quantize_fp8(*args, norm_weight, 1e-5)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = try_mhc_pre_quantize_fp8(*args, norm_weight, 1e-5)
+    residual.copy_(torch.randn_like(residual))
+    fn.mul_(0.75)
+    scale.mul_(1.2)
+    bias.add_(0.1)
+    norm_weight.mul_(0.8)
+
+    graph.replay()
+
+    _assert_decode_outputs_close(actual[:3], torch_mhc_pre(*args, norm_weight, 1e-5))
+    expected_codes, expected_scales = _group_fp8_reference(actual[0])
+    assert torch.equal(actual[4], expected_scales)
+    assert torch.equal(actual[3].view(torch.uint8), expected_codes.view(torch.uint8))
+
+
+def test_gluon_mhc_pre_decode_token_count_does_not_recompile() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950 import mhc
+
+    args, norm_weight = _decode_args(256, 4096)
+    residual, *rest = args
+
+    def launch(num_tokens: int) -> None:
+        mhc.launch_gluon_mhc_pre_decode_gfx950(
+            residual[:num_tokens], *rest, norm_weight, 1e-5, quantize=True
+        )
+
+    launch(4)
+    launch(16)
+    with assert_no_triton_compile(
+        mhc.gluon_mhc_mixes_project_gfx950, mhc.gluon_mhc_pre_decode_gfx950
+    ):
+        for num_tokens in (1, 8, 24, 33, 64, 96, 129, 200, 256):
+            launch(num_tokens)
+
+
 def _prefill_args(num_tokens: int, hidden_size: int) -> tuple[object, ...]:
     generator = torch.Generator(device="cuda").manual_seed(num_tokens + hidden_size)
     residual = torch.randn(
@@ -139,11 +304,13 @@ def _prefill_args(num_tokens: int, hidden_size: int) -> tuple[object, ...]:
     return residual, fn, hc_scale, hc_base, 1e-6, 1e-6, 20
 
 
+# A ragged last token block on each split count (8, 4, 2 and 1 splits) and
+# the largest token count of eight splits.
 @pytest.mark.parametrize(
     ("num_tokens", "hidden_size"),
     [
         (tokens, hidden)
-        for tokens in (257, 1024, 1025, 2048, 2049, 4096, 4097, 8192, 8193)
+        for tokens in (257, 2048, 2049, 4097, 8193)
         for hidden in (4096, 7168)
     ],
 )
@@ -216,9 +383,16 @@ def test_gluon_mhc_prefill_token_count_does_not_recompile() -> None:
             launch(num_tokens)
 
 
-@pytest.mark.parametrize("hidden_size", [4096, 7168])
-@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("strided_weight", [False, True])
+# Each pair of hidden size, weight dtype and weight stride.
+@pytest.mark.parametrize(
+    ("hidden_size", "weight_dtype", "strided_weight"),
+    [
+        (4096, torch.bfloat16, False),
+        (4096, torch.float32, True),
+        (7168, torch.bfloat16, True),
+        (7168, torch.float32, False),
+    ],
+)
 def test_gluon_mhc_prefill_output_normalization(
     hidden_size, weight_dtype, strided_weight
 ) -> None:

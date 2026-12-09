@@ -173,6 +173,8 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert len(op.request_ids) == 2
     _fill(ib, runtime, op)
     assert ib.all_extends_mid_chunk is False
+    assert list(op.execution_slot_fresh) == [True, False]
+    assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
 def test_tokens_and_extend_facts_land_intact(buffers):
@@ -228,6 +230,11 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     """A graph replays padded rows too; their state writes land on the sink
     row, whatever a previous, larger batch left in the buffer."""
     ib, runtime = buffers
+    pad = ib.execution_slot_padding
+    assert pad == MAX_BS + 1
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0
+
     scheduler = _scheduler(token_budget=32, mixed=False)
     for rid in ("a", "b"):
         _submit(scheduler, rid, [300, 301, 302, 303])
@@ -240,3 +247,15 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     rows = ib.state_write_req_pool_indices_buf.tolist()
     assert rows[:2] == list(op.request_pool_indices)
     assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+    assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [pad] * (
+        MAX_BS - 2
+    )
+    assert ib.req_pool_indices_buf.tolist() == list(op.request_pool_indices) + [0] * (
+        MAX_BS - 2
+    )
+    assert ib.fresh_execution_slots().numel() == 0
+
+    ib.fill_dummy_decode_buffers(batch_size=1, total_tokens=1)
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0

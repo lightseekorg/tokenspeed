@@ -29,6 +29,7 @@ from typing import Any
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.dsa import (
+    MXFP4_INDEX_QUERY_FORMAT,
     dsa_decode_topk,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
@@ -37,7 +38,27 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     workspace_topk_to_global_slots,
 )
+from tokenspeed_kernel.ops.attention.dsv41.triton import mla_query_absorb_folds
+from tokenspeed_kernel.ops.attention.mla import (
+    mla_absorb_prologue,
+    mla_absorb_prologue_folds,
+    select_mla_query_fp8_kernel,
+)
+from tokenspeed_kernel.ops.attention.prologue import mla_prologue_kernel
+from tokenspeed_kernel.ops.attention.prologue.checks import check_mla_request
+from tokenspeed_kernel.ops.attention.prologue.types import (
+    KVCacheFormat,
+    LatentKVCache,
+    RopeStyle,
+    Rotary,
+)
+from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
+from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
+from tokenspeed_kernel.ops.metadata import expand_k_row_requests
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -48,6 +69,7 @@ from tokenspeed.runtime.distributed.comm_ops import all_gather_single
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
+    scrub_padding_tail,
     slice_to_real_tokens,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -68,12 +90,20 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
+from tokenspeed.runtime.layers.dense.fp8 import (
+    GroupFp8Rows,
+    apply_on_rows,
+    takes_group_fp8_rows,
+)
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.quantization.utils import block_dequant
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.utils import get_layer_id
@@ -151,6 +181,40 @@ def _prefill_query_requests(
     ).to(torch.int32)
 
 
+def scorers_take_quantized_index_queries(
+    *,
+    index_heads: int,
+    head_dim: int,
+    topk: int,
+    index_k_format: str,
+    logits_dtype: torch.dtype,
+) -> bool:
+    """Whether both paged top-k scorers (prefill and decode) of an
+    ``index_k_format`` plane are registered for quantized index queries, with
+    BF16 head weights and ``logits_dtype`` logits, on this platform: mxfp4
+    over an mxfp4 plane, else FP8 E4M3."""
+    if index_k_format == "mxfp4":
+        q_format = MXFP4_INDEX_QUERY_FORMAT
+    else:
+        q_format = dense_tensor_format(torch.float8_e4m3fn)
+    signature = format_signature(
+        q=q_format, weights=dense_tensor_format(torch.bfloat16)
+    )
+    traits = {
+        "logits_dtype": logits_dtype,
+        "index_heads": index_heads,
+        "head_dim": head_dim,
+        "topk": topk,
+        "index_k_format": index_k_format,
+    }
+    try:
+        for mode in ("dsa_prefill_topk", "dsa_decode_topk"):
+            select_kernel("attention", mode, signature, traits=traits)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
 @dataclass
 class GlmDsaIndexerOutput:
     query: torch.Tensor
@@ -158,10 +222,16 @@ class GlmDsaIndexerOutput:
     weights: torch.Tensor
     # When set, key is pre-norm and the index-K write applies this LayerNorm.
     key_norm: LayerNorm | None = None
+    # When set (with key_norm), key and query are pre-RoPE: the index-K write
+    # rotates the normalized keys and the query rows in its launch.
+    key_rope: Rotary | None = None
     # When set, query holds input rows and ranks project only their top-k share.
     query_proj: Callable[[torch.Tensor], torch.Tensor] | None = None
     # When set, the decode rows' E4M3 query and FP32 weights folding its scales and the score scale.
     quantized_query: tuple[torch.Tensor, torch.Tensor] | None = None
+    # The decode rows' index queries the index-K write quantized, with their
+    # per-(token, head) scales: mxfp4 codes and scale words, or E4M3 and FP32.
+    scaled_query: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def query_rows(self, start: int, end: int) -> torch.Tensor:
         rows = self.query[start:end]
@@ -178,11 +248,19 @@ class GlmDsaPrefillTopK:
     kv_seq_lens: torch.Tensor
     max_seq_len: int
     kv_workspace_slots: torch.Tensor
+    # The selection as global KV slots (-1 where empty), mapped once for every
+    # layer that shares this top-k.
+    topk_slots: torch.Tensor
     row_starts: torch.Tensor | None = None
     row_ends: torch.Tensor | None = None
     candidate_lens_cpu: torch.Tensor | None = None
     # DCP index metadata for owned-width tiles, reused by later indexer layers.
     dcp_index: DCPIndexMetadata | None = None
+    # Each row's request, and the page table and page size kv_workspace_slots
+    # was built from, which the slot conversion reads instead.
+    row_requests: torch.Tensor | None = None
+    slot_page_table: torch.Tensor | None = None
+    slot_page_size: int = 0
 
 
 @dataclass
@@ -320,13 +398,20 @@ class GlmDsaIndexer(nn.Module):
     def set_wk_weights_proj_loaded(self, loaded: bool = True) -> None:
         self._wk_weights_proj_loaded = bool(loaded)
 
-    def forward(
+    def _project(
         self,
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> GlmDsaIndexerOutput:
-        index_q = self.wq_b(q_lora)[0]
+        q_lora_fp8: GroupFp8Rows | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The pre-RoPE query, the pre-norm key and the raw head weights.
+
+        ``q_lora_fp8`` is ``q_lora`` as its producer quantized it, or None."""
+        index_q = apply_on_rows(
+            self.wq_b,
+            q_lora,
+            (q_lora_fp8 if takes_group_fp8_rows(self.wq_b, q_lora.shape[0]) else None),
+        )
         index_q = index_q.view(-1, self.index_n_heads, self.index_head_dim)
         if self._wk_weights_proj_loaded:
             key_weights = self.wk_weights_proj(hidden_states)[0]
@@ -337,6 +422,37 @@ class GlmDsaIndexer(nn.Module):
         else:
             index_k = self.wk(hidden_states)[0]
             weights = self.weights_proj(hidden_states)[0]
+        return index_q, index_k, weights
+
+    def forward_unrotated(
+        self,
+        hidden_states: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        q_lora_fp8: GroupFp8Rows | None = None,
+    ) -> GlmDsaIndexerOutput:
+        """The indexer output whose key LayerNorm and key and query RoPE are
+        left to one fused index-K write (``key_norm`` and ``key_rope`` set):
+        the separate LayerNorm, RoPE and quantize launches of :meth:`forward`
+        become part of the write's. ``q_lora_fp8``: ``q_lora`` as its
+        producer quantized it, if it did."""
+        index_q, index_k, weights = self._project(hidden_states, q_lora, q_lora_fp8)
+        return GlmDsaIndexerOutput(
+            query=index_q,
+            key=index_k,
+            weights=weights,
+            key_norm=self.k_norm,
+            key_rope=self.rotary_emb.as_rotary(positions),
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        q_lora_fp8: GroupFp8Rows | None = None,
+    ) -> GlmDsaIndexerOutput:
+        index_q, index_k, weights = self._project(hidden_states, q_lora, q_lora_fp8)
         index_k = self.k_norm(index_k)
 
         q_rope, k_rope = self.rotary_emb(
@@ -370,8 +486,9 @@ class GlmDsaSparseAttentionMixin:
     ``_decode_topk_indices_buffer`` / ``_decode_topk_lens_buffer`` /
     ``_retired_decode_workspaces``, ``prefill_topk_tp_split``, and
     ``decode_topk_fork``: a :class:`StreamFork` whose open scope runs a
-    decode round's top-k beside the query absorption (``StreamFork(None)``
-    keeps it on the main stream).
+    decode round's top-k beside the query absorption, or, for an owned
+    top-k, the absorption beside the indexer and the top-k
+    (``StreamFork(None)`` keeps both on the main stream).
 
     ``prefill_topk_tp_split`` lets a host whose indexer is replicated on every
     attention-TP rank divide the prefill top-k rows among those ranks: each
@@ -382,7 +499,8 @@ class GlmDsaSparseAttentionMixin:
     ``index_query_fp8`` (default off) makes the paged top-k scorers of an
     ``fp8_scaled`` plane take FP8 E4M3 index queries with per-(token, head)
     scales (:meth:`_scorer_index_query`); a host sets it only where the
-    platform registers such scorers.
+    platform registers such scorers. With ``index_k_write_rotates`` a decode
+    round quantizes them in the index-K write's launch (``scaled_query``).
 
     ``index_query_mxfp4`` (default off) makes them take mxfp4 index queries
     instead, as the scorers of an ``mxfp4`` plane require.
@@ -406,6 +524,17 @@ class GlmDsaSparseAttentionMixin:
     projected itself (``index_key_weights``) gives its indexer
     ``from_key_weights(q_lora, key_weights)``, which returns the indexer
     output over them without projecting the attention input.
+
+    ``index_k_write_rotates`` (default off) takes the indexer output of
+    ``forward_unrotated`` on an ``fp8_scaled`` plane and leaves the key
+    LayerNorm and the key and query RoPE to the index-K write's launch; other
+    planes take the indexer's own. A host sets it only where its indexer has
+    ``forward_unrotated``.
+
+    ``group_value_weight`` (default None) holds every KVP rank's
+    ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
+    before graph capture where the group's decode value tail projects before
+    it merges.
     """
 
     index_query_fp8: bool = False
@@ -413,6 +542,8 @@ class GlmDsaSparseAttentionMixin:
     owned_decode_topk: bool = False
     decode_topk_solution: str | None = None
     index_k_write_quantizes_query: bool = False
+    index_k_write_rotates: bool = False
+    group_value_weight: torch.Tensor | None = None
 
     def _scorer_index_query(
         self, q: torch.Tensor, index_k_cache: torch.Tensor
@@ -443,11 +574,7 @@ class GlmDsaSparseAttentionMixin:
         """
         if self.index_query_mxfp4:
             return dsa_quantize_index_query_mxfp4(q)
-        if (
-            not self.index_query_fp8
-            or index_k_cache.dtype != torch.uint8
-            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
-        ):
+        if not self._quantizes_fp8_index_query() or index_k_cache.dtype != torch.uint8:
             return q, None
         tokens, heads, head_dim = q.shape
         q_fp8, q_scales = quantize_fp8(
@@ -456,6 +583,14 @@ class GlmDsaSparseAttentionMixin:
             group_size=head_dim,
         )
         return q_fp8.view(tokens, heads, head_dim), q_scales
+
+    def _quantizes_fp8_index_query(self) -> bool:
+        """Whether the scorers of an ``fp8_scaled`` plane take FP8 E4M3 index
+        queries: ``index_query_fp8``, outside the bitwise envelopes."""
+        return (
+            self.index_query_fp8
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        )
 
     def _get_decode_topk_workspace(
         self,
@@ -629,11 +764,15 @@ class GlmDsaSparseAttentionMixin:
         *,
         logical_num_tokens: int | None = None,
         query_rider: torch.Tensor | None = None,
+        rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK | None:
         """The decode rows' top-k. ``query_rider`` (the backend's
         ``dcp_decode_query_rider``) rides an owned top-k's score gather,
         every rank's rows coming back as ``gathered_query``; a top-k
-        selected otherwise leaves the query to its core's own gather."""
+        selected otherwise leaves the query to its core's own gather.
+        ``rider_ready`` orders the current stream after the rider's producer
+        once the scores are enqueued, or is None when the rider is ordered or
+        absent."""
         metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         if metadata is None or metadata.page_table is None:
             return None
@@ -674,6 +813,7 @@ class GlmDsaSparseAttentionMixin:
             num_decode_tokens=decode_window.num_tokens,
             topk=topk,
             query_rider=query_rider,
+            rider_ready=rider_ready,
         )
 
     def _compute_decode_topk_indices_portable(
@@ -689,6 +829,7 @@ class GlmDsaSparseAttentionMixin:
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
+        rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         quantized = indexer_output.quantized_query
         if quantized is None:
@@ -744,7 +885,16 @@ class GlmDsaSparseAttentionMixin:
                 "the KV-parallel decode top-k quantizes its own index queries"
             )
         softmax_scale = self.indexer.weights_softmax_scale
-        if quantized is None:
+        if quantized is None and indexer_output.scaled_query is not None:
+            if (
+                decode_start != 0
+                or q.shape[0] != indexer_output.scaled_query[0].shape[0]
+            ):
+                raise RuntimeError(
+                    "the index-K write quantized rows outside the decode window"
+                )
+            q, q_scales = indexer_output.scaled_query
+        elif quantized is None:
             q, q_scales = self._scorer_index_query(q, index_k_cache)
         else:
             # Unit query scales: the weights carry them and the score scale.
@@ -762,14 +912,13 @@ class GlmDsaSparseAttentionMixin:
                 capturing=capturing,
             )
             if dcp_index is None:
-                requests = (
-                    torch.arange(q.shape[0], device=q.device, dtype=torch.int32)
-                    // q_len_per_req
-                )
-                causal_lens = (
-                    seq_lens[requests.long()]
-                    - (q_len_per_req - 1)
-                    + torch.arange(q.shape[0], device=q.device) % q_len_per_req
+                requests = torch.empty(q.shape[0], device=q.device, dtype=torch.int32)
+                causal_lens = torch.empty_like(requests)
+                expand_k_row_requests(
+                    seq_lens,
+                    k=q_len_per_req,
+                    requests_out=requests,
+                    ends_out=causal_lens,
                 )
                 dcp_index = build_dcp_index_metadata(
                     q,
@@ -781,6 +930,7 @@ class GlmDsaSparseAttentionMixin:
                     placement=placement,
                     page_size=page_size,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    logits_dtype=self.indexer_logits_dtype,
                 )
             if (
                 self.owned_decode_topk
@@ -804,6 +954,7 @@ class GlmDsaSparseAttentionMixin:
                     initial_tokens=0,
                     local_tokens=0,
                     rider=query_rider,
+                    rider_ready=rider_ready,
                     q_scales=q_scales,
                     query_group_size=q_len_per_req,
                     out=topk_slice,
@@ -829,6 +980,7 @@ class GlmDsaSparseAttentionMixin:
                     q_scales=q_scales,
                     query_group_size=q_len_per_req,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
+                    logits_dtype=self.indexer_logits_dtype,
                 )
                 local_topk_to_global_slots(
                     local_topk_offsets=offsets,
@@ -860,6 +1012,7 @@ class GlmDsaSparseAttentionMixin:
                 slot_order=global_server_args_dict["dsa_slot_order"],
                 index_k_format=ctx.token_to_kv_pool.index_k_format,
                 solution=self.decode_topk_solution,
+                logits_dtype=self.indexer_logits_dtype,
             )
         return GlmDsaDecodeTopK(
             topk_indices=topk_indices,
@@ -947,6 +1100,7 @@ class GlmDsaSparseAttentionMixin:
                 num_prefill_tokens=num_prefill_tokens,
                 topk=self.index_topk,
                 dcp_index=cached.dcp_index,
+                row_requests=cached.row_requests,
             )
 
         chunk_meta = ctx.attn_backend.chunked_prefill_metadata
@@ -994,8 +1148,15 @@ class GlmDsaSparseAttentionMixin:
         torch.cumsum(seq_lens_cpu, dim=0, out=seq_cu_cpu[1:])
         row_starts_cpu = seq_cu_cpu.index_select(0, token_req_cpu)
         row_ends_cpu = row_starts_cpu + candidate_lens_cpu
-        seq_lens, row_starts, row_ends, kv_seq_lens = _int32_to_device(
-            (seq_lens_cpu, row_starts_cpu, row_ends_cpu, candidate_lens_cpu), device
+        seq_lens, row_starts, row_ends, kv_seq_lens, row_requests = _int32_to_device(
+            (
+                seq_lens_cpu,
+                row_starts_cpu,
+                row_ends_cpu,
+                candidate_lens_cpu,
+                token_req_cpu,
+            ),
+            device,
         )
         page_size = ctx.token_to_kv_pool.index_k_page_size
         max_pages = (max_seq_len + page_size - 1) // page_size
@@ -1026,6 +1187,7 @@ class GlmDsaSparseAttentionMixin:
             num_prefill_tokens=num_prefill_tokens,
             topk=self.index_topk,
             dcp_index=None,
+            row_requests=row_requests,
         )
 
     def _select_prefill_topk_rows(
@@ -1084,6 +1246,7 @@ class GlmDsaSparseAttentionMixin:
                 out=out,
                 lens_out=lens_out,
                 index_k_format=index_k_format,
+                logits_dtype=self.indexer_logits_dtype,
             )
 
         num_rows = q.shape[0]
@@ -1159,9 +1322,11 @@ class GlmDsaSparseAttentionMixin:
         num_prefill_tokens: int,
         topk: int,
         dcp_index: DCPIndexMetadata | None,
+        row_requests: torch.Tensor | None,
     ) -> GlmDsaPrefillTopK:
         """Prefill top-k of the round's rows. ``dcp_index`` is this forward's
-        previous indexer layer's DCP index metadata, or ``None``."""
+        previous indexer layer's DCP index metadata, or ``None``;
+        ``row_requests`` each row's request, if known."""
         q = indexer_output.query[:num_prefill_tokens].contiguous()
         # Raw BF16 weights view (may be column-split and noncompact); the top-k
         # scorer consumes the row/head strides and upcasts weights in-kernel.
@@ -1176,8 +1341,11 @@ class GlmDsaSparseAttentionMixin:
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         history = None if placement is None else ctx.attn_backend.history_prefill_plan()
         owned_index = None
+        slot_page_table = page_table
+        slot_page_size = ctx.token_to_kv_pool.index_k_page_size
         if history is not None:
             kv_workspace_slots = history.slots
+            slot_page_table, slot_page_size = history.page_table, history.page_size
             workspace_indices, topk_lens = self._select_history_prefill_topk_rows(
                 ctx,
                 history,
@@ -1236,6 +1404,7 @@ class GlmDsaSparseAttentionMixin:
                 row_owner=row_owner,
                 q_scales=q_scales,
                 index_k_format=ctx.token_to_kv_pool.index_k_format,
+                logits_dtype=self.indexer_logits_dtype,
             )
             workspace_indices = torch.where(
                 offsets >= 0, offsets + global_starts.unsqueeze(1), -1
@@ -1263,10 +1432,21 @@ class GlmDsaSparseAttentionMixin:
             kv_seq_lens=kv_seq_lens,
             max_seq_len=max_seq_len,
             kv_workspace_slots=kv_workspace_slots,
+            topk_slots=workspace_topk_to_global_slots(
+                workspace_indices=workspace_indices,
+                kv_workspace_slots=kv_workspace_slots,
+                page_table=None if row_requests is None else slot_page_table,
+                page_size=slot_page_size,
+                row_starts=row_starts,
+                row_requests=row_requests,
+            ),
             row_starts=row_starts,
             row_ends=row_ends,
             candidate_lens_cpu=candidate_lens_cpu,
             dcp_index=owned_index,
+            row_requests=row_requests,
+            slot_page_table=None if row_requests is None else slot_page_table,
+            slot_page_size=slot_page_size,
         )
 
     def _select_history_prefill_topk_rows(
@@ -1362,7 +1542,214 @@ class GlmDsaSparseAttentionMixin:
             page_size=ctx.token_to_kv_pool.index_k_page_size,
             columns=columns,
             index_k_format=ctx.token_to_kv_pool.index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
         )
+
+    def _index_launch_prologue(
+        self,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict, bool] | None:
+        """``forward_absorb_qkv_proj``'s prologue as a write the index-K
+        launch makes: the attention query it fills, the launch's
+        ``mla_rope`` / ``mla_absorb`` arguments, and whether the query is
+        absorbed by the time the launch has run; None where the prologue runs
+        on its own (an exchange, a query shard, RoPE, or another prologue
+        solution).
+
+        The rows are this rank's own, every one written, and NoPE, so the
+        prologue is ``triton_mla_prologue``'s unrotated
+        ``apply_rope_mla_set_kv_buffer_triton`` call. The launch also absorbs
+        the query where ``mla_query_absorb_folds`` holds; otherwise an FP8
+        cache's query is absorbed here first, and a native one afterwards by
+        :meth:`absorb_query`.
+        """
+        mqa = self.attn_mqa
+        num_tokens = q.shape[0]
+        if (
+            num_tokens == 0
+            or mqa.rotary_emb is not None
+            or self.head_tp_exchanges(ctx)
+            or ctx.query_shard is not None
+        ):
+            return None
+        cache = mqa._local_target(out_cache_loc[:num_tokens], ctx)
+        if not isinstance(cache, LatentKVCache) or cache.format not in (
+            KVCacheFormat.NATIVE,
+            KVCacheFormat.FP8,
+        ):
+            return None
+        kernel = mla_prologue_kernel(
+            q.dtype,
+            num_tokens,
+            self.num_local_heads,
+            expanded=None,
+            rotary=None,
+            cache=cache,
+            solution=None,
+            override=None,
+        )
+        if kernel != "triton_mla_prologue":
+            return None
+        rank = self.kv_lora_rank
+        fp8 = cache.format is KVCacheFormat.FP8
+        q_nope, q_pe = q.view(-1, self.num_local_heads, self.qk_head_dim).split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+        shape = (num_tokens, self.num_local_heads, rank + self.qk_rope_head_dim)
+        projected = None
+        if fp8 and self.absorption_kernel_plan is None:
+            weight = self.w_kc.transpose(1, 2)
+            projection = select_mla_query_fp8_kernel(q, weight, self.qk_rope_head_dim)
+            if projection is not None:
+                projected = projection(q, weight, self.qk_rope_head_dim)
+        if projected is None:
+            query = torch.empty(
+                shape, dtype=torch.float8_e4m3fn if fp8 else q.dtype, device=q.device
+            )
+        else:
+            query, q_pe = projected
+        mla_absorb = None
+        if projected is not None:
+            prologue_query = query
+            nope_source, rope_out = None, query[..., rank:]
+        elif self.absorption_kernel_plan is None and mla_query_absorb_folds(
+            q_nope, self.w_kc
+        ):
+            # The check reads the layout of the BF16 query mla_prologue takes,
+            # which this launch never materializes.
+            prologue_query = torch.empty(shape, dtype=q.dtype, device="meta")
+            mla_absorb = (q_nope, self.w_kc, query[..., :rank])
+            nope_source, rope_out = None, query[..., rank:]
+        elif fp8:
+            prologue_query, q_pe = self.absorb_query(q, None)
+            nope_source, rope_out = prologue_query[..., :rank], query
+        else:
+            prologue_query = query
+            nope_source, rope_out = None, query[..., rank:]
+        check_mla_request(prologue_query, q_pe, latent_cache, None, None, cache)
+        latent = latent_cache.unsqueeze(1)
+        launch = mla_rope_set_kv_buffer_args(
+            # NoPE never reads positions; the launch only takes their length.
+            positions=cache.slots,
+            q_rope=q_pe,
+            k_rope=latent[..., rank:],
+            cos_sin_cache=None,
+            is_neox=False,
+            fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
+                k_nope=latent[..., :rank],
+                kv_buffer=cache.kv_cache.squeeze(-2),
+                cache_loc=cache.slots,
+                q_nope=nope_source,
+                sanitize=cache.sanitize,
+                write_mask=cache.write_mask,
+            ),
+            q_rope_out=rope_out,
+        )
+        write = {"mla_rope": launch, "mla_absorb": mla_absorb}
+        return query, write, fp8 or mla_absorb is not None
+
+    def _absorbing_prologue(
+        self,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """``forward_absorb_qkv_proj`` of a decode round's or prefill
+        chunk's own rows through ``mla_absorb_prologue``: the query
+        absorption, written straight into the attention query, then
+        ``triton_mla_prologue``'s RoPE and latent write, whose bytes it
+        keeps. None where the rows take the separate launches: an exchange or
+        a query shard, bitwise numerics (an ``absorption_kernel_plan``),
+        another prologue solution, or rows ``mla_absorb_prologue_folds``
+        refuses.
+        """
+        mqa = self.attn_mqa
+        num_tokens = q.shape[0]
+        if (
+            num_tokens == 0
+            or self.absorption_kernel_plan is not None
+            or self.head_tp_exchanges(ctx)
+            or ctx.query_shard is not None
+        ):
+            return None
+        cache = mqa._local_target(out_cache_loc[:num_tokens], ctx)
+        if not isinstance(cache, LatentKVCache) or cache.format not in (
+            KVCacheFormat.NATIVE,
+            KVCacheFormat.FP8,
+        ):
+            return None
+        rotary = None if mqa.rotary_emb is None else mqa.rotary_emb.as_rotary(positions)
+        if rotary is not None and rotary.mrope is not None:
+            return None
+        kernel = mla_prologue_kernel(
+            q.dtype,
+            num_tokens,
+            self.num_local_heads,
+            expanded=None,
+            rotary=rotary,
+            cache=cache,
+            solution=None,
+            override=None,
+        )
+        q_nope, q_pe = q.view(-1, self.num_local_heads, self.qk_head_dim).split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+        if kernel != "triton_mla_prologue" or not mla_absorb_prologue_folds(
+            q_nope,
+            self.w_kc,
+            rotary=rotary is not None,
+            solution=None,
+            override=None,
+        ):
+            return None
+        rank = self.kv_lora_rank
+        shape = (num_tokens, self.num_local_heads, rank + self.qk_rope_head_dim)
+        fp8 = cache.format is KVCacheFormat.FP8
+        query = torch.empty(
+            shape, dtype=torch.float8_e4m3fn if fp8 else q.dtype, device=q.device
+        )
+        # The check reads the layout of the BF16 query the prologue takes,
+        # which this launch never materializes.
+        check_mla_request(
+            torch.empty(shape, dtype=q.dtype, device="meta"),
+            q_pe,
+            latent_cache,
+            None,
+            rotary,
+            cache,
+        )
+        latent = latent_cache.unsqueeze(1)
+        launch = mla_rope_set_kv_buffer_args(
+            # NoPE never reads positions; the launch only takes their length.
+            positions=cache.slots if rotary is None else rotary.positions,
+            q_rope=q_pe,
+            k_rope=latent[..., rank:],
+            cos_sin_cache=None if rotary is None else rotary.cos_sin_cache,
+            is_neox=rotary is not None and rotary.style is RopeStyle.NEOX,
+            fused_mla_set_kv_buffer_arg=FusedMLASetKVBufferArg(
+                k_nope=latent[..., :rank],
+                kv_buffer=cache.kv_cache.squeeze(-2),
+                cache_loc=cache.slots,
+                q_nope=None,
+                sanitize=cache.sanitize,
+                write_mask=cache.write_mask,
+            ),
+            q_rope_out=query[..., rank:],
+        )
+        mla_absorb_prologue(
+            launch,
+            q_nope,
+            self.w_kc,
+            query[..., :rank],
+            solution=None,
+            override=None,
+        )
+        return query
 
     def forward_dsa_core(
         self,
@@ -1377,6 +1764,8 @@ class GlmDsaSparseAttentionMixin:
         index_query: torch.Tensor | None = None,
         index_key_weights: torch.Tensor | None = None,
         written_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        q_norm_fp8: GroupFp8Rows | None = None,
+        output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
         """DSA sparse MLA after the a-projections.
 
@@ -1394,7 +1783,7 @@ class GlmDsaSparseAttentionMixin:
             ctx: The forward context; ``ctx.attn_backend`` is the DSA router.
             comm_manager: The layer's attention communication.
             output_gate: Optional raw ``[T, num_local_heads * v_head_dim]``
-                sigmoid gate the value projection applies; decode rounds only.
+                sigmoid gate the value projection applies.
             projected_q: Optional ``q_b_proj(q_norm)`` rows a caller projected
                 ahead; None projects them here.
             index_query: Optional ``[T, index_heads, index_head_dim]`` index
@@ -1409,17 +1798,24 @@ class GlmDsaSparseAttentionMixin:
                 ``[T, index_heads]`` (``quantize_index_query_weights``' outputs)
                 from a launch that also wrote the round's index keys
                 (``index_k_layernorm_fp8_scatter``'s bytes); the core then skips
-                its index-K write. Every row must decode, without KV
-                placement, under ``index_k_write_quantizes_query``, and the
-                keys must be the caller's ``index_key_weights``. None writes
-                the keys here.
+                its index-K write. Every row must decode, under
+                ``index_k_write_quantizes_query``, and the keys must be the
+                caller's ``index_key_weights``. Under KV placement the launch
+                wrote only this rank's keys and the KV-parallel top-k
+                quantizes its own index queries. None writes the keys here.
+            q_norm_fp8: ``q_norm`` as its producer quantized it
+                (``takes_group_fp8_rows`` of ``q_b_proj``), or None; ``q_b_proj``
+                and the indexer's ``wq_b`` then skip their quantization.
+            output_fp8: Buffers for the returned rows quantized per 128
+                columns (``GroupFp8Rows``), for ``o_proj``: the prefill rows'
+                value projection and a decode round's write them, and a
+                padded replay zeroes their padding rows. None leaves them to
+                ``o_proj``.
 
         Returns:
             ``[T, num_local_heads * v_head_dim]`` attention output before
             ``o_proj`` (gated when ``output_gate`` is given).
         """
-        if output_gate is not None and ctx.num_extends > 0:
-            raise ValueError("the DSA value projection gates decode rounds only")
         if written_index_query is not None and (
             ctx.num_extends > 0
             or not self.index_k_write_quantizes_query
@@ -1461,6 +1857,14 @@ class GlmDsaSparseAttentionMixin:
                 index_query,
                 index_key_weights,
             )
+            if q_norm_fp8 is not None:
+                q_norm_fp8 = q_norm_fp8.head(valid_rows)
+            if output_fp8 is not None:
+                # o_proj reads every bucket row of these after the break, whose
+                # tail scrub covers only the returned BF16 rows: zero the
+                # padding rows' codes and scales, which nothing writes here.
+                scrub_padding_tail(valid_rows, output_fp8.codes, output_fp8.scales)
+                output_fp8 = output_fp8.head(valid_rows)
             num_attn_tokens = valid_rows
         decode_window = self._resolve_decode_window(
             ctx,
@@ -1524,8 +1928,8 @@ class GlmDsaSparseAttentionMixin:
                 forward_mode=ForwardMode.DECODE,
             )
         # An owned decode top-k's score gather can carry the absorbed query
-        # to a records core, which then skips its own gather.
-        q = decode_query = query_rider = gathered_query = None
+        # to the sparse decode, which then skips its own gather.
+        q = decode_query = query_rider = gathered_query = folded_prologue = None
         if (
             should_compute_indexer
             and num_prefill_tokens == 0
@@ -1533,15 +1937,35 @@ class GlmDsaSparseAttentionMixin:
             and self.owned_decode_topk
             and backend.takes_owned_decode_topk(self.attn_mqa)
         ):
-            q = self.q_b_proj(q_norm)[0] if projected_q is None else projected_q
-            decode_query = self.forward_absorb_qkv_proj(
-                q[decode_start:decode_end],
-                latent_cache[decode_start:decode_end],
-                positions[decode_start:decode_end],
-                decode_ctx,
-                decode_locs,
-            )
-            query_rider = backend.dcp_decode_query_rider(self.attn_mqa, decode_query)
+            q = projected_q
+            if q is None and not self.dcp_gather_projects_query(
+                q_norm[decode_start:decode_end], decode_ctx
+            ):
+                q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
+            # Absorbed on the fork's stream, beside the indexer on main.
+            with self.decode_topk_fork.branch_after_main():
+                gathered = self.dcp_gathered_decode_query(
+                    None if q is None else q[decode_start:decode_end],
+                    latent_cache[decode_start:decode_end],
+                    decode_ctx,
+                    decode_locs,
+                    q_norm=q_norm[decode_start:decode_end],
+                )
+                if gathered is not None:
+                    decode_query, gathered_query = gathered
+                else:
+                    if q is None:
+                        q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
+                    decode_query = self.forward_absorb_qkv_proj(
+                        q[decode_start:decode_end],
+                        latent_cache[decode_start:decode_end],
+                        positions[decode_start:decode_end],
+                        decode_ctx,
+                        decode_locs,
+                    )
+                    query_rider = backend.dcp_decode_query_rider(
+                        self.attn_mqa, decode_query
+                    )
         if should_compute_indexer:
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
@@ -1549,7 +1973,19 @@ class GlmDsaSparseAttentionMixin:
                     (hidden_states,) = slice_to_real_tokens(
                         num_attn_tokens, hidden_states
                     )
-                indexer_output = self.indexer(hidden_states, q_norm, positions)
+                # The rotating write takes only fp8_scaled planes; a plugin's
+                # bf16 plane keeps the indexer's own LayerNorm and RoPE.
+                if (
+                    self.index_k_write_rotates
+                    and ctx.token_to_kv_pool.index_k_format == "fp8_scaled"
+                ):
+                    indexer_output = self.indexer.forward_unrotated(
+                        hidden_states, q_norm, positions, q_norm_fp8
+                    )
+                else:
+                    indexer_output = self.indexer(
+                        hidden_states, q_norm, positions, q_norm_fp8
+                    )
             else:
                 indexer_output = self.indexer.from_key_weights(
                     q_norm, index_key_weights
@@ -1559,18 +1995,14 @@ class GlmDsaSparseAttentionMixin:
                     indexer_output, query=index_query, query_proj=None
                 )
             placement = backend.cache_placement(self.attn_mqa)
-            index_slots, index_mask = resolve_write_slots(
-                out_cache_loc, placement, shared_topk
-            )
             if written_index_query is not None:
-                if num_prefill_tokens > 0 or placement is not None:
-                    raise RuntimeError(
-                        "a written index query needs a decode round without KV "
-                        "placement"
+                if num_prefill_tokens > 0:
+                    raise RuntimeError("a written index query needs a decode round")
+                # The KV-parallel top-k quantizes its own index queries.
+                if placement is None:
+                    indexer_output = replace(
+                        indexer_output, quantized_query=written_index_query
                     )
-                indexer_output = replace(
-                    indexer_output, quantized_query=written_index_query
-                )
             # Decode rounds only (every row decodes); the KV-parallel top-k
             # quantizes its own index queries.
             elif (
@@ -1578,6 +2010,9 @@ class GlmDsaSparseAttentionMixin:
                 and num_prefill_tokens == 0
                 and placement is None
             ):
+                index_slots, index_mask = resolve_write_slots(
+                    out_cache_loc, placement, shared_topk
+                )
                 quantized = ctx.token_to_kv_pool.set_index_k_buffer_and_quantize_query(
                     self.attn_mqa.layer_id,
                     index_slots,
@@ -1589,7 +2024,88 @@ class GlmDsaSparseAttentionMixin:
                     softmax_scale=self.indexer.weights_softmax_scale,
                 )
                 indexer_output = replace(indexer_output, quantized_query=quantized)
+            elif (
+                self.index_query_mxfp4
+                and num_prefill_tokens == 0
+                and placement is None
+                and indexer_output.key_norm is not None
+                and ctx.token_to_kv_pool.index_k_format == "mxfp4"
+            ):
+                # A decode round packs its mxfp4 index queries in the write's
+                # launch, which also makes the MLA prologue's absorption and
+                # write when the query was projected ahead.
+                index_slots, index_mask = resolve_write_slots(
+                    out_cache_loc, placement, shared_topk
+                )
+                if (
+                    projected_q is not None
+                    and decode_query is None
+                    and decode_ctx is not None
+                    and decode_start == 0
+                    and decode_end == num_attn_tokens
+                ):
+                    folded_prologue = self._index_launch_prologue(
+                        projected_q, latent_cache, decode_ctx, decode_locs
+                    )
+                packed = ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
+                    self.attn_mqa.layer_id,
+                    index_slots,
+                    indexer_output.key,
+                    write_mask=index_mask,
+                    key_norm=indexer_output.key_norm,
+                    query=indexer_output.query_rows(0, num_attn_tokens),
+                    **({} if folded_prologue is None else folded_prologue[1]),
+                )
+                indexer_output = replace(indexer_output, scaled_query=packed)
+            elif indexer_output.key_rope is not None:
+                # The key LayerNorm and the key and query RoPE ride the write.
+                index_slots, index_mask = resolve_write_slots(
+                    out_cache_loc, placement, shared_topk
+                )
+                if (
+                    self._quantizes_fp8_index_query()
+                    and num_prefill_tokens == 0
+                    and placement is None
+                ):
+                    # A decode round's FP8 index query is quantized there too;
+                    # the decode top-k reads only scaled_query.
+                    scaled_query = ctx.token_to_kv_pool.set_index_k_buffer_rotate_and_quantize_query(
+                        self.attn_mqa.layer_id,
+                        index_slots,
+                        indexer_output.key,
+                        write_mask=index_mask,
+                        key_norm=indexer_output.key_norm,
+                        rotary=indexer_output.key_rope,
+                        query=indexer_output.query,
+                    )
+                    indexer_output = replace(
+                        indexer_output,
+                        scaled_query=scaled_query,
+                        key_norm=None,
+                        key_rope=None,
+                    )
+                else:
+                    rotated_query = (
+                        ctx.token_to_kv_pool.set_index_k_buffer_and_rotate_query(
+                            self.attn_mqa.layer_id,
+                            index_slots,
+                            indexer_output.key,
+                            write_mask=index_mask,
+                            key_norm=indexer_output.key_norm,
+                            rotary=indexer_output.key_rope,
+                            query=indexer_output.query,
+                        )
+                    )
+                    indexer_output = replace(
+                        indexer_output,
+                        query=rotated_query,
+                        key_norm=None,
+                        key_rope=None,
+                    )
             else:
+                index_slots, index_mask = resolve_write_slots(
+                    out_cache_loc, placement, shared_topk
+                )
                 ctx.token_to_kv_pool.set_index_k_buffer(
                     self.attn_mqa.layer_id,
                     index_slots,
@@ -1604,25 +2120,42 @@ class GlmDsaSparseAttentionMixin:
                     num_prefill_tokens,
                 )
             if ctx.num_extends < ctx.bs:
-                # After the index-K write; decode joins before attention reads it.
-                with self.decode_topk_fork.branch_after_main():
+                if decode_query is None:
+                    # After the index-K write; joined before attention reads it.
+                    with self.decode_topk_fork.branch_after_main():
+                        decode_topk = self._compute_decode_topk_indices(
+                            indexer_output, ctx, query_rider=None, rider_ready=None
+                        )
+                else:
+                    # Beside the absorption; a rider joins it after scoring.
                     decode_topk = self._compute_decode_topk_indices(
                         indexer_output,
                         ctx,
                         query_rider=query_rider,
+                        rider_ready=(
+                            None if query_rider is None else self.decode_topk_fork.join
+                        ),
                     )
                 if decode_topk is not None and decode_topk.gathered_query is not None:
                     gathered_query = decode_topk.gathered_query
                     decode_topk = replace(decode_topk, gathered_query=None)
+                elif decode_topk is None or decode_topk.owned_placement is None:
+                    # A gathered query serves an owned top-k's decode only;
+                    # any other gathers the local query heads itself.
+                    gathered_query = None
                 shared_topk.decode = decode_topk
 
-        if q is None:
-            q = self.q_b_proj(q_norm)[0] if projected_q is None else projected_q
+        if q is None and decode_query is None:
+            q = (
+                apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
+                if projected_q is None
+                else projected_q
+            )
         attn_output = torch.empty(
-            q.size(0),
+            num_attn_tokens,
             self.num_local_heads * self.v_head_dim,
-            dtype=q.dtype,
-            device=q.device,
+            dtype=q_norm.dtype,
+            device=q_norm.device,
         )
 
         if ctx.num_extends > 0:
@@ -1644,6 +2177,12 @@ class GlmDsaSparseAttentionMixin:
                 prefill_locs,
                 attn_output[:num_prefill_tokens],
                 prefill_topk=shared_topk.prefill,
+                output_gate=(
+                    None if output_gate is None else output_gate[:num_prefill_tokens]
+                ),
+                output_fp8=(
+                    None if output_fp8 is None else output_fp8.head(num_prefill_tokens)
+                ),
             )
 
         if num_decode_tokens > 0:
@@ -1652,6 +2191,23 @@ class GlmDsaSparseAttentionMixin:
                     "GLM DSA sparse decode requires computed top-k indices."
                 )
             topk_owned = shared_topk.decode.owned_placement is not None
+            if decode_query is None and folded_prologue is not None:
+                decode_query, _, absorbed = folded_prologue
+                if not absorbed:
+                    self.absorb_query(
+                        q.view(-1, self.num_local_heads, self.qk_head_dim)[
+                            ..., : self.qk_nope_head_dim
+                        ],
+                        decode_query,
+                    )
+            elif decode_query is None:
+                decode_query = self._absorbing_prologue(
+                    q[decode_start:decode_end],
+                    latent_cache[decode_start:decode_end],
+                    positions[decode_start:decode_end],
+                    decode_ctx,
+                    decode_locs,
+                )
             if decode_query is None:
                 decode_query = self.forward_absorb_qkv_proj(
                     q[decode_start:decode_end],
@@ -1684,6 +2240,14 @@ class GlmDsaSparseAttentionMixin:
                 ),
                 topk_owned=topk_owned,
                 gathered_query=gathered_query,
+                output_fp8=(
+                    None
+                    if output_fp8 is None
+                    else GroupFp8Rows(
+                        output_fp8.codes[decode_start:decode_end],
+                        output_fp8.scales[decode_start:decode_end],
+                    )
+                ),
             )
 
         return attn_output
@@ -1699,15 +2263,30 @@ class GlmDsaSparseAttentionMixin:
         *,
         prefill_topk: GlmDsaPrefillTopK,
         cache_num_tokens: int | None = None,
+        output_gate: torch.Tensor | None = None,
+        output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        Q = self.forward_absorb_qkv_proj(
-            q,
-            latent_cache,
-            positions,
-            ctx,
-            out_cache_loc,
-            cache_num_tokens=cache_num_tokens,
+        """The sparse prefill of an extend's rows into ``output``: the
+        absorbing prologue (or the separate absorption and prologue), the
+        sparse core and the value projection, which writes ``output_fp8``
+        (``o_proj``'s E4M3 rows and scales) instead of ``output`` when given.
+        """
+        # A chunk that commits every row it runs takes the decode rounds'
+        # absorbing prologue; a partial write keeps the separate launches.
+        Q = (
+            self._absorbing_prologue(q, latent_cache, positions, ctx, out_cache_loc)
+            if cache_num_tokens in (None, q.shape[0])
+            else None
         )
+        if Q is None:
+            Q = self.forward_absorb_qkv_proj(
+                q,
+                latent_cache,
+                positions,
+                ctx,
+                out_cache_loc,
+                cache_num_tokens=cache_num_tokens,
+            )
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
         return self.sparse_prefill_attn_v_proj(
@@ -1715,12 +2294,11 @@ class GlmDsaSparseAttentionMixin:
             ctx,
             output,
             kv_seq_lens=prefill_topk.kv_seq_lens,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=prefill_topk.workspace_indices,
-                kv_workspace_slots=prefill_topk.kv_workspace_slots,
-            ),
+            topk_slots=prefill_topk.topk_slots,
             topk_lens=prefill_topk.topk_lens,
             max_seq_len=prefill_topk.max_seq_len,
+            output_gate=output_gate,
+            output_fp8=output_fp8,
         )
 
     def forward_absorb(
@@ -1761,15 +2339,43 @@ class GlmDsaSparseAttentionMixin:
         output_gate: torch.Tensor | None = None,
         topk_owned: bool = False,
         gathered_query: torch.Tensor | None = None,
+        output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        # Other backends than an owned top-k's keep their signature.
+        """The decode attention and its value projection into ``output``.
+
+        ``output_fp8``: buffers for ``output`` quantized per 128 columns
+        (``GroupFp8Rows``, for ``o_proj``), filled by the merged projection's
+        epilogue, or by the token-group quantizer after an unmerged one.
+        """
+        # Backends that neither take an owned top-k nor project decode values
+        # keep their signature.
         owned = {"topk_owned": True} if topk_owned else {}
         if gathered_query is not None:
             owned["gathered_query"] = gathered_query
-        value_weight = self.owned_decode_value_weight() if topk_owned else None
+        value_weight = self.owned_decode_value_weight()
+        if value_weight is not None and not (
+            topk_owned
+            or (
+                topk_indices is not None
+                and ctx.attn_backend.projects_decode_values(
+                    self.attn_mqa,
+                    tokens=Q.shape[0],
+                    topk=topk_indices.shape[-1],
+                    q_len_per_req=Q.shape[0] // max(ctx.bs, 1),
+                    value_head_dim=value_weight.shape[2],
+                    gated=output_gate is not None,
+                )
+            )
+        ):
+            value_weight = None
         if value_weight is not None:
             owned["value_projection"] = ValueProjection(
-                weight=value_weight, gate=output_gate, out=output
+                weight=value_weight,
+                gate=output_gate,
+                out=output,
+                group_weight=self.group_value_weight,
+                fp8_out=None if output_fp8 is None else output_fp8.codes,
+                fp8_scales_out=None if output_fp8 is None else output_fp8.scales,
             )
         attn_output = self.attn_mqa(
             Q,
@@ -1785,13 +2391,42 @@ class GlmDsaSparseAttentionMixin:
             return output
         attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
         self.project_latent_values(attn_output, output, output_gate)
+        if output_fp8 is not None and output.shape[0] > 0:
+            # The reciprocal form the merged projection's epilogue writes.
+            fp8_group_quantize_into(output, output_fp8.codes, output_fp8.scales)
         return output
 
     def owned_decode_value_weight(self) -> torch.Tensor | None:
-        """The ``w_vc`` an owned decode top-k's KVP combine projects with, or None.
+        """The ``w_vc`` a decode projects with as it merges, or None: an owned
+        top-k's KVP combine, or a backend that ``projects_decode_values``.
 
-        With a weight the combine projects as it merges (``ValueProjection``);
-        without one the values project after it.
+        With a weight the merge projects (``ValueProjection``); without one the
+        values project after it.
+        """
+        return None
+
+    def dcp_gather_projects_query(
+        self, q_norm: torch.Tensor, ctx: ForwardContext
+    ) -> bool:
+        """Whether ``dcp_gathered_decode_query`` projects these decode rows'
+        ``q_b_proj`` from ``q_norm`` itself, so the caller need not."""
+        return False
+
+    def dcp_gathered_decode_query(
+        self,
+        q: torch.Tensor | None,
+        latent_cache: torch.Tensor,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+        q_norm: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """An owned decode top-k's query, gathered in one launch: the
+        absorption and latent prologue of ``forward_absorb_qkv_proj`` over
+        these decode rows with every KVP rank's heads gathered as the score
+        gather's rider would land them. ``q`` is None where
+        ``dcp_gather_projects_query`` admitted the rows, which then project
+        from ``q_norm``. Returns ``(decode_query, gathered_query)``, or None
+        where the rows take the unfused path.
         """
         return None
 
@@ -1818,6 +2453,13 @@ class GlmDsaSparseAttentionMixin:
 class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
     _RAGGED_PREFILL_BACKENDS = ("trtllm_mla", "tokenspeed_mla", "dsa")
     rope_is_neox_style = False
+
+    def owned_decode_value_weight(self) -> torch.Tensor | None:
+        """The absorbed ``w_vc``: a backend that ``projects_decode_values``
+        merges the decode's key splits straight into the value projection
+        (one launch for the split reduction and ``w_vc``), and an owned
+        top-k's KVP combine projects as it merges."""
+        return self.w_vc
 
     def __init__(
         self,
@@ -1872,9 +2514,16 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
             self.kv_a_layernorm,
         )
         self.index_topk = config.index_topk
+        self.indexer_logits_dtype = {
+            "float32": torch.float32,
+            "bfloat16": torch.bfloat16,
+        }[global_server_args_dict["indexer_logits_dtype"]]
         self.is_nextn = is_nextn
-        # Every rank selects every prefill row (validated configuration).
-        self.prefill_topk_tp_split = False
+        # The indexer is replicated (ReplicatedLinear) and every rank holds the
+        # whole index-K plane, so each attention-TP rank selects its share of
+        # a prefill's rows and the ranks all-gather the selection: the
+        # long-prefix prefill indexer's cost divides by the TP size.
+        self.prefill_topk_tp_split = True
         # NextN may reuse the prior draft's top-k; shared layers lack indexer weights.
         self.skip_indexer_topk = (
             True if is_nextn else _glm_dsa_skip_indexer_topk(config, layer_id)
@@ -1893,12 +2542,33 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                 quant_config=quant_config,
                 prefix=add_prefix("indexer", prefix),
             )
+        # On an fp8_scaled plane, GLM's own, the key LayerNorm and the key
+        # and query RoPE ride the index-K write's launch.
+        self.index_k_write_rotates = self.indexer is not None
+        # FP8 E4M3 index queries, as DeepSeek-V3.2's indexer quantizes its
+        # query, where the platform registers both paged top-k scorers for
+        # them; elsewhere the BF16 query goes to the top-k leaf, which may
+        # quantize it itself (NVIDIA's do).
+        self.index_query_fp8 = (
+            self.indexer is not None
+            and scorers_take_quantized_index_queries(
+                index_heads=self.indexer.index_n_heads,
+                head_dim=self.indexer.index_head_dim,
+                topk=self.indexer.index_topk,
+                index_k_format="fp8_scaled",
+                logits_dtype=self.indexer_logits_dtype,
+            )
+        )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
         self._retired_decode_workspaces: list[torch.Tensor] = []
         self.decode_topk_fork = StreamFork(None)
 
-    @break_point
+    def input_takes_group_fp8_rows(self, rows: int) -> bool:
+        """The fused q_a/kv_a projection takes the input norm's quantized rows
+        where ``takes_group_fp8_rows`` selects producer quantization."""
+        return takes_group_fp8_rows(self.fused_qkv_a_proj_with_mqa, rows)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1906,23 +2576,41 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         ctx: ForwardContext,
         comm_manager: CommManager,
         block_scale: torch.Tensor | None = None,
+        hidden_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        """GLM-5 DSA attention, one COARSE breakable-graph break point.
+        """GLM-5 DSA attention with a NARROW prefill-graph break.
 
-        Like DeepSeek V4.1 it does cache-group writes, a data-dependent indexer
-        -> top-k stage and the FlashMLA sparse kernel (plus pre-attn
-        collectives), none capturable. Under a prefill-graph capture the whole
-        attention runs eager (reading the live ``ctx``) while the layer's
-        norms + MoE stay graphed; direct call otherwise (see ``break_point``).
+        ``hidden_fp8``: ``hidden_states`` as the input norm quantized them,
+        or None; see
+        :meth:`input_takes_group_fp8_rows`. The indexer still reads the BF16
+        rows.
+
+        The token-shaped projections (the fused q_a/kv_a projection and its
+        pre-attention communication, the q/kv LayerNorms, ``q_b_proj`` and
+        ``o_proj``) stay in the captured prefill graph. Every DSA operation
+        -- the indexer and its index-K write, the data-dependent top-k, the
+        MLA prologue's cache write and the sparse cores -- runs in the eager
+        break :meth:`_sparse_attention`, which narrows a padded replay to its
+        live rows (the contract ``ModelConfig.dsa_padded_prefill_replay``
+        declares); direct calls otherwise (see ``break_point``).
         """
         # Empty (idle / DP-idle) batch: explicit skip, like the sibling MLP/MoE forwards.
         if hidden_states.shape[0] == 0:
             return hidden_states
-        qkv = self.fused_qkv_a_proj_with_mqa(
-            hidden_states,
-            block_scale,
-            torch.bfloat16,
-        )
+        if hidden_fp8 is not None and block_scale is not None:
+            raise ValueError(
+                "hidden_fp8 and block_scale are exclusive quantized inputs"
+            )
+        if hidden_fp8 is not None:
+            qkv = self.fused_qkv_a_proj_with_mqa(
+                hidden_fp8.codes, hidden_fp8.scales, torch.bfloat16
+            )
+        else:
+            qkv = self.fused_qkv_a_proj_with_mqa(
+                hidden_states,
+                block_scale,
+                torch.bfloat16,
+            )
         # Drop the FP8 block-scale padding columns of the fused QKV-A output, if any.
         _qkv_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
         if qkv.shape[-1] != _qkv_width:
@@ -1935,16 +2623,94 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         )
         kv_a = latent_cache[..., : self.kv_lora_rank]
         q_norm = torch.empty_like(q_a)
-        if q_a.size(0) > 0:
-            self.fused_qk_layernorm(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
-
-        attn_output = self.forward_dsa_core(
-            positions, hidden_states, q_norm, latent_cache, ctx, comm_manager
+        # The q latent's norm quantizes it once for q_b_proj and wq_b.
+        q_norm_fp8 = (
+            GroupFp8Rows.empty(q_a.shape[0], self.q_lora_rank, q_a.device)
+            if takes_group_fp8_rows(self.q_b_proj, q_a.shape[0])
+            else None
         )
+        if q_a.size(0) > 0:
+            self.fused_qk_layernorm(
+                input_q_a=q_a,
+                input_kv_a=kv_a,
+                output_q_a=q_norm,
+                group_fp8_out_q_a=(
+                    None
+                    if q_norm_fp8 is None
+                    else (q_norm_fp8.codes, q_norm_fp8.scales)
+                ),
+            )
+
+        # Token-shaped, so it may run before the eager break.
+        projected_q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
+        # The value projection also quantizes o_proj's input.
+        output_fp8 = (
+            GroupFp8Rows.empty(
+                q_a.shape[0], self.num_local_heads * self.v_head_dim, q_a.device
+            )
+            if takes_group_fp8_rows(self.o_proj, q_a.shape[0])
+            else None
+        )
+        attn_output = self._sparse_attention(
+            positions,
+            hidden_states,
+            q_norm,
+            latent_cache,
+            ctx,
+            comm_manager,
+            projected_q,
+            q_norm_fp8,
+            output_fp8,
+        )
+        if output_fp8 is not None:
+            output_fp8 = output_fp8.head(attn_output.shape[0])
         if ctx.draft_narrowing is not None:
             attn_output = attn_output.index_select(0, ctx.gather_ids)
+            if output_fp8 is not None:
+                output_fp8 = GroupFp8Rows(
+                    output_fp8.codes.index_select(0, ctx.gather_ids),
+                    output_fp8.scales.index_select(0, ctx.gather_ids),
+                )
+        if output_fp8 is not None:
+            # A row-parallel linear: E4M3 rows with their scales give BF16.
+            return self.o_proj(output_fp8.codes, output_fp8.scales)[0]
         output, _ = self.o_proj(attn_output)
         return output
+
+    @break_point
+    def _sparse_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        q_norm: torch.Tensor,
+        latent_cache: torch.Tensor,
+        ctx: ForwardContext,
+        comm_manager: CommManager,
+        projected_q: torch.Tensor,
+        q_norm_fp8: GroupFp8Rows | None,
+        output_fp8: GroupFp8Rows | None,
+    ) -> torch.Tensor:
+        """The eager break: the indexer and its index-K write, the top-k, the
+        MLA prologue and the sparse cores (``forward_dsa_core``).
+
+        The cache writes and the data-dependent top-k read the live ``ctx``,
+        so every DSA operation stays here, and ``forward_dsa_core`` narrows a
+        padded prefill-graph replay to its live rows. Anything moved out of
+        the break must be token-shaped and read no backend metadata.
+        ``output_fp8`` is token-shaped: the prefill rows' value projection
+        and a decode round's fill it.
+        """
+        return self.forward_dsa_core(
+            positions,
+            hidden_states,
+            q_norm,
+            latent_cache,
+            ctx,
+            comm_manager,
+            projected_q=projected_q,
+            q_norm_fp8=q_norm_fp8,
+            output_fp8=output_fp8,
+        )
 
 
 class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
@@ -1955,6 +2721,9 @@ class GlmMoeDsaDecoderLayer(DeepseekV3DecoderLayer):
     @property
     def dense_batch_invariant(self) -> bool:
         return False
+
+    def attention_takes_group_fp8_rows(self, rows: int) -> bool:
+        return self.self_attn.input_takes_group_fp8_rows(rows)
 
     def attention_kwargs(self, prefix: str) -> dict:
         return {**super().attention_kwargs(prefix), "is_nextn": self.is_nextn}
@@ -2162,6 +2931,11 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
         super().end_weight_update()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
         params_dict = dict(self.named_parameters())
         modules_dict = dict(self.named_modules())
         pending_fp8_wk = self._pending_fp8_wk

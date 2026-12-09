@@ -83,7 +83,23 @@ std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>> Feed(const KvEventBa
 
 constexpr auto kD = KvEventMedium::kDevice;
 constexpr auto kH = KvEventMedium::kHost;
+constexpr auto kK = KvEventMedium::kDisk;
+constexpr std::array<bool, kNumKvEventMedia> kOnDisk{false, false, true};
 }  // namespace
+
+TEST(KvEventPrefixView, ADiskChainContinuesAPrefixFromAnyMedium) {
+    KvEventPrefixView view;
+    // Device, then Host, then Disk: a router continues one prefix down them.
+    const std::array chain{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnHost), Resident(3, 2, kOnDisk)};
+    EXPECT_EQ(Feed(view.ApplyMutations(chain)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                    {true, kD, 1}, {true, kH, 2}, {true, kK, 3}}));
+    // A Disk boundary whose parent is out nowhere is not out either.
+    const std::array orphan{Resident(5, 4, kOnDisk)};
+    EXPECT_TRUE(view.ApplyMutations(orphan).Empty());
+    const std::array middle_gone{Gone(2)};
+    EXPECT_EQ(Feed(view.ApplyMutations(middle_gone)),
+              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kK, 3}, {false, kH, 2}}));
+}
 
 TEST(KvEventPrefixView, AHostBoundaryUnderADeviceParentIsOutOnTheHost) {
     KvEventPrefixView view;
@@ -139,6 +155,45 @@ TEST(KvEventPrefixView, AWriteBackMovesABoundaryFromOneStreamToTheOther) {
     EXPECT_THROW(view.ApplyMutations(std::array{KvEventMutation{4, Descriptor(4, std::nullopt), {}}}),
                  std::invalid_argument)
         << "a stored boundary names where it is resident";
+}
+
+TEST(KvEventPrefixView, SparseMutationsEmitOnlyFinalVisibilityChanges) {
+    KvEventPrefixView view;
+    const std::array initial{Resident(1, std::nullopt, kOnDevice), Resident(2, 1, kOnDevice)};
+    ASSERT_EQ(view.ApplyMutations(initial).Size(), 2u);
+    // The new leaf can be visited before the root's withdrawal reaches it
+    // through the unchanged middle page.
+    const std::array withdraw{Gone(1), Resident(3, 2, kOnHost), Resident(3, 2, kOnDisk)};
+    EXPECT_EQ(Feed(view.ApplyMutations(withdraw)),
+              (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{{false, kD, 2}, {false, kD, 1}}));
+    const std::array restore{Resident(1, std::nullopt, kOnDevice)};
+    EXPECT_EQ(Feed(view.ApplyMutations(restore)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                      {true, kD, 1}, {true, kD, 2}, {true, kK, 3}}));
+}
+
+TEST(KvEventPrefixView, EmptyBatchAndSameRoundParentAndMultipleChildrenUpdateWithoutFullSubtreeWalk) {
+    KvEventPrefixView view;
+    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+    constexpr std::array<bool, kNumKvEventMedia> kHostAndDisk{false, true, true};
+    const std::array initial{
+        Resident(1, std::nullopt, kOnHost),
+        Resident(2, 1, kOnHost),
+        Resident(3, 1, kOnHost),
+        Resident(4, 2, kOnHost),
+    };
+    ASSERT_EQ(view.ApplyMutations(initial).Size(), 4u);
+
+    // Parent 1 mutates from Host -> Host+Disk (device/any visibility unchanged,
+    // so propagate_all is false), while sibling children 2 and 3 also mutate in
+    // the same batch and grandchild 4 stays untouched.
+    const std::array batch{
+        Resident(1, std::nullopt, kHostAndDisk),
+        Resident(2, 1, kHostAndDisk),
+        Resident(3, 1, kOnDisk),
+    };
+    EXPECT_EQ(Feed(view.ApplyMutations(batch)), (std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>{
+                                                    {false, kH, 3}, {true, kK, 1}, {true, kK, 2}, {true, kK, 3}}));
+    EXPECT_TRUE(view.ApplyMutations({}).Empty());
 }
 
 TEST(KvEventPrefixView, TheMediumSurvivesTheBatchColumns) {

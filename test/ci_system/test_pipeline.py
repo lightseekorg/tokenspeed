@@ -720,7 +720,6 @@ def test_slurm_runner_override_keeps_task_env_and_uses_gb300_hardware(
     [
         ("eval", None, {}, "error"),
         ("perf", None, {}, "error"),
-        ("server_smoke", None, {}, "error"),
         ("eval", None, {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
         ("eval", "off", {}, "error"),
         ("perf", "off", {"TOKENSPEED_JIT_COMPILE_CHECK": "warn"}, "warn"),
@@ -791,7 +790,6 @@ def _task_run_env(monkeypatch, tmp_path, task):
     [
         ("eval", None, "error"),
         ("perf", None, "error"),
-        ("server_smoke", None, "error"),
         ("eval", "warn", "error"),
         ("ut", None, None),
         ("ut", "warn", "warn"),
@@ -1299,14 +1297,14 @@ def test_scan_filters_task_yaml_only_changes(
 @pytest.mark.parametrize(
     ("changed", "expected"),
     [
-        ("tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/mla.json\n", ["bench"]),
+        ("tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/dsa.json\n", ["bench"]),
         (
-            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/mla.json\n"
+            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/dsa.json\n"
             "test/ci/ut.yaml\n",
             ["bench", "ut"],
         ),
         (
-            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/mla.json\n"
+            "tokenspeed-kernel/benchmarks/amd/gfx950/kimi_k3/dsa.json\n"
             "tokenspeed-kernel/python/tokenspeed_kernel/benchmark/harness.py\n",
             ["bench", "ut"],
         ),
@@ -1442,6 +1440,119 @@ def test_scan_full_tests_request_skips_every_narrowing(tmp_path, capsys, monkeyp
     ] == [("kernel", None), ("other", None)]
 
 
+_RUN_SUITE = (
+    "python3 test/runtime/run_ci_suite.py --device cuda --max-parallel-files 1 --suite"
+)
+_RUNTIME_FILES = {
+    "test/runtime/test_long.py": 'register_cuda_ci(est_time=100, suite="runtime-1gpu")\n',
+    "test/runtime/test_short.py": 'register_cuda_ci(est_time=10, suite="runtime-1gpu")\n',
+    "test/runtime/test_pair.py": (
+        'register_cuda_ci(est_time=10, suite="runtime-2gpu", '
+        'disabled_on_runners=["h100-*"])\n'
+    ),
+    "test/runtime/test_pair_anywhere.py": (
+        'register_cuda_ci(est_time=10, suite="runtime-2gpu")\n'
+    ),
+    "test/runtime/helper.py": "",
+}
+# name: (runner labels, ut commands, changed_paths)
+_SUITE_TASKS = {
+    "part-i": (
+        ["h100-1gpu"],
+        [f"{_RUN_SUITE} runtime-1gpu --auto-partition-id 0 --auto-partition-size 2"],
+        True,
+    ),
+    "part-ii": (
+        ["h100-1gpu"],
+        [f"{_RUN_SUITE} runtime-1gpu --auto-partition-id 1 --auto-partition-size 2"],
+        True,
+    ),
+    "pair": (["h100-2gpu", "gb200-2gpu"], [f"{_RUN_SUITE} runtime-2gpu"], True),
+    # The scan cannot tell what the second command runs.
+    "cli": (
+        ["h100-1gpu"],
+        [f"{_RUN_SUITE} runtime-2gpu", "python3 -m pytest test/cli"],
+        True,
+    ),
+    "chained": (["h100-1gpu"], [f"{_RUN_SUITE} runtime-2gpu && echo done"], True),
+    # Without the changed paths the task runs the whole suite.
+    "unnarrowed": (["h100-1gpu"], [f"{_RUN_SUITE} runtime-2gpu"], False),
+}
+
+
+def _write_suite_repo(tmp_path: Path, tasks: dict) -> list[str]:
+    """Write the runtime test files and ``tasks``; return the scan arguments."""
+    for name, text in _RUNTIME_FILES.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    for name, (labels, commands, changed_paths) in tasks.items():
+        extra = "changed_paths: true\n" if changed_paths else ""
+        extra += "ut:\n  commands:\n"
+        extra += "".join(f"    - {command}\n" for command in commands)
+        _write_task_yaml(root, f"{name}.yaml", _default_body(name, labels, extra))
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", "per-commit"]
+    return argv + ["--changed-files", str(tmp_path / "changed.txt")]
+
+
+@pytest.mark.parametrize(
+    ("changed", "dropped"),
+    [
+        # No runtime test can see a kernel test or Markdown.
+        (
+            "tokenspeed-kernel/test/ops/test_x.py\nREADME.md\n",
+            {
+                ("part-i", "h100-1gpu"),
+                ("part-ii", "h100-1gpu"),
+                ("pair", "h100-2gpu"),
+                ("pair", "gb200-2gpu"),
+            },
+        ),
+        # The partitions split the files the changes reach: one fills the first.
+        (
+            "test/runtime/test_short.py\n",
+            {("part-ii", "h100-1gpu"), ("pair", "h100-2gpu"), ("pair", "gb200-2gpu")},
+        ),
+        # The changed file is disabled on the H100 runner.
+        (
+            "test/runtime/test_pair.py\n",
+            {("part-i", "h100-1gpu"), ("part-ii", "h100-1gpu"), ("pair", "h100-2gpu")},
+        ),
+        # A helper or a runtime source can reach any test.
+        ("test/runtime/helper.py\n", set()),
+        ("python/tokenspeed/runtime/engine.py\n", set()),
+    ],
+)
+def test_scan_drops_runtime_suite_tasks_that_run_no_test(
+    changed, dropped, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    argv = _write_suite_repo(tmp_path, _SUITE_TASKS)
+    (tmp_path / "changed.txt").write_text(changed)
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    every = {
+        (name, label)
+        for name, (labels, _, _) in _SUITE_TASKS.items()
+        for label in labels
+    }
+    assert {(e["name"], e["runner"]) for e in matrix["include"]} == every - dropped
+
+
+def test_scan_rejects_runtime_suite_arguments_the_task_would_reject(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    command = f"{_RUN_SUITE} runtime-1gpu --auto-partition-id 2 --auto-partition-size 2"
+    argv = _write_suite_repo(tmp_path, {"bad": (["h100-1gpu"], [command], True)})
+    (tmp_path / "changed.txt").write_text("test/runtime/test_short.py\n")
+    with pytest.raises(SystemExit):
+        pipeline.main(argv)
+
+
 def test_validate_task_rejects_a_non_boolean_changed_paths(tmp_path):
     body = _default_body("ut-a", ["b300-1gpu"], extra="changed_paths: yes please\n")
     path = _write_task_yaml(tmp_path, "bad.yaml", body)
@@ -1512,6 +1623,39 @@ def test_scan_drops_model_tasks_for_other_models_changes(
     assert pipeline.main(argv) == 0
     matrix = json.loads(capsys.readouterr().out)
     assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("task_type", "stage", "valid"),
+    [
+        ("eval", "model-test", True),
+        ("eval", "unit-test", False),
+        ("ut", "model-test", False),
+    ],
+)
+def test_task_type_must_match_its_workflow_stage(tmp_path, task_type, stage, valid):
+    body = _default_body("task", ["amd-mi355-1gpu"]).replace(
+        "type: ut", f"type: {task_type}"
+    )
+    body = body.replace("workflow_stage: unit-test", f"workflow_stage: {stage}")
+    path = _write_task_yaml(tmp_path, "task.yaml", body)
+    if valid:
+        assert pipeline.normalize_task(path, tmp_path)["workflow_stage"] == stage
+    else:
+        with pytest.raises(ValueError, match="incompatible with workflow_stage"):
+            pipeline.normalize_task(path, tmp_path)
+
+
+def test_eval_task_without_a_server_runs_only_its_command():
+    task = {
+        "type": "eval",
+        "install": ["install deps"],
+        "eval": {"command": "check serving"},
+    }
+    assert pipeline.get_stage_commands(task) == [
+        ("install", ["install deps"]),
+        ("eval", ["check serving"]),
+    ]
 
 
 def _model_task_body(name: str, extra: str) -> str:
@@ -1815,7 +1959,15 @@ def test_execute_task_retries_eval_after_command_failure(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("group", "expected"),
     [
-        ("npu", ["tokenspeed-npu-arm64"]),
+        (
+            "npu",
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+        ),
         ("amd-mi350", ["amd-mi35x-1gpu-test"]),
         ("amd-mi450", ["amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
         ("amd", ["amd-mi35x-1gpu-test", "amd-mi450-1gpu", "amd-mi45x-cpu-test"]),
@@ -1834,7 +1986,10 @@ def test_build_matrix_keeps_npu_separate_from_gpu_groups(
         _default_body(
             "ut-vendors",
             [
-                "tokenspeed-npu-arm64",
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
                 "amd-mi35x-1gpu-test",
                 "amd-mi450-1gpu",
                 "amd-mi45x-cpu-test",
@@ -2416,3 +2571,18 @@ def test_stale_torch_extension_cleanup_fails_if_lock_survives(tmp_path, monkeypa
 def test_jit_cache_env_keeps_explicit_overrides():
     env = {"RUNNER_NAME": "gb200-1gpu-0", "TRITON_CACHE_DIR": "/mnt/triton"}
     assert "TRITON_CACHE_DIR" not in get_jit_cache_env(env)
+
+
+def test_npu_model_task_can_plan_eval(capsys):
+    repo_root = Path(__file__).resolve().parents[2]
+    result = pipeline.execute_task(
+        config="test/ci/eval/qwen3-0.6b-evalscope-gsm8k-npu.yaml",
+        runner="tokenspeed-npu-arm64-1npu",
+        work_dir=str(repo_root),
+        dry_run=True,
+        print_plan=True,
+        result_json=None,
+    )
+    assert result == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["stages"] == ["install", "server", "eval.install", "eval"]

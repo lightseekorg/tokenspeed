@@ -302,6 +302,7 @@ def test_mxfp8_launch_metadata_reports_flops_and_tensor_bytes(
             "SPLITS": splits,
             "c_ptr": output,
             "FP32_SCALES": False,
+            "CHANNEL_SCALES": False,
         },
     )
 

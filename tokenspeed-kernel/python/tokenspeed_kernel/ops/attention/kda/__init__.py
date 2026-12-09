@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
+from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel import selection as _selection
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.kda._prefill_capacity import KdaPrefillCapacity
@@ -31,6 +34,7 @@ from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
     NoKernelFoundError,
+    SelectedKernel,
     select_kernel,
 )
 from tokenspeed_kernel.signature import (
@@ -39,8 +43,20 @@ from tokenspeed_kernel.signature import (
     format_signature,
     tensor_format,
 )
+from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
+    KdaPrefillPlan,
+    build_kda_prefill_plan,
+    refresh_kda_prefill_plan,
+)
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
+
+# A prefill scan that stores in-forward State checkpoints stores them at chunk
+# ends, so its intervals are multiples of this many tokens.
+KDA_STATE_CHECKPOINT_GRANULARITY = 64
 
 # One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
 MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
@@ -110,8 +126,31 @@ class KdaPrefillResult:
 
 
 @dataclass(frozen=True)
+class KdaPrefillConv:
+    """The causal convolution (with SiLU) a prefill applies to q, k and v first.
+
+    Attributes:
+        weight: ``[3 * heads * key_dim, width]`` taps over the packed
+            ``[q | k | v]`` channels, without bias.
+        states: Channel-major ``[blocks, 3 * heads * key_dim, >= width - 1]``
+            windows: the inputs just before each block's sequence, oldest
+            first. Each sequence's block receives its last inputs.
+        blocks: ``[num_sequences]`` window block of each sequence; negative
+            for none, which reads zeros and writes nothing.
+        has_history: ``[num_sequences]`` bool, whether a sequence resumes from
+            its block's window rather than from zeros.
+    """
+
+    weight: torch.Tensor
+    states: torch.Tensor
+    blocks: torch.Tensor
+    has_history: torch.Tensor
+
+
+@dataclass(frozen=True)
 class KdaOutputNorm:
-    """The gated RMSNorm a KDA layer applies to its attention output.
+    """The gated RMSNorm a KDA (or sigmoid-gated GDN) layer applies to its
+    attention output.
 
     ``out = rmsnorm(core) * weight * sigmoid(gate)`` per head over ``head_dim``,
     in FP32 on the BF16 core output, rounded once to the output dtype.
@@ -161,57 +200,229 @@ def apply_kda_output_norm(
     )
 
 
-@dataclass(frozen=True)
-class KdaReplayRecords:
-    """Current-round recovery destinations and record metadata.
-
-    correction and key_gate use slot/head/ring-position/channel order.
-    key_gate holds activation-dtype unnormalized K and raw gate.
-    Correction is always FP32.
-    metadata is INT64 [batch, 3]: physical slot, generation, absolute start.
-    stamps is INT64 [slots, capacity, 2]: absolute position and generation.
-    Position i maps to i % capacity. PR1 allocates one slot per batch row
-    and assigns a new generation on each metadata refresh.
-    query_start_loc maps packed tokens to request rows.
-    original_qkv is an optional destination for live pre-convolution rows in
-    packed input order. None leaves retention to the caller. A destination
-    must use separate storage from the projection inputs.
-    """
-
-    original_qkv: torch.Tensor | None
-    correction: torch.Tensor
-    metadata: torch.Tensor
-    stamps: torch.Tensor
-    key_gate: torch.Tensor
-    query_start_loc: torch.Tensor
-
-
-def kda_replay_payload_specs(
-    dtype: torch.dtype,
-    *,
-    conv_channels: int,
+def check_kda_output_norm(
+    output_norm: KdaOutputNorm | None,
+    tokens: int,
     num_heads: int,
     head_dim: int,
-) -> tuple[tuple[int, torch.dtype], ...]:
-    """Describe the common per-token records workspace for both vendors.
+    *,
+    device: torch.device | None = None,
+) -> None:
+    """Validate ``output_norm`` gate and weight shapes/dtypes for ``[tokens, num_heads, head_dim]`` output."""
+    if output_norm is None:
+        return
+    gate, weight = output_norm.gate, output_norm.weight
+    if (
+        gate.shape != (tokens, num_heads * head_dim)
+        or gate.stride(-1) != 1
+        or weight.shape != (head_dim,)
+        or weight.stride(0) != 1
+        or not gate.is_floating_point()
+        or not weight.is_floating_point()
+        or (device is not None and (gate.device != device or weight.device != device))
+    ):
+        raise ValueError(
+            "the KDA output norm needs a [tokens, num_heads * head_dim] gate "
+            "with unit inner stride and a dense [head_dim] weight"
+        )
 
-    Args:
-        dtype: Activation storage type for original QKV, K, and raw gate.
-        conv_channels: Width of the original QKV input to convolution.
-        num_heads: Local recurrent head count.
-        head_dim: Recurrent key/value dimension.
 
-    Returns:
-        Four (channels, dtype) entries: original QKV, FP32 U, activation-dtype
-        K/raw-g, and an empty reserved buffer. Callers prepend layer/token
-        capacities; the same specification drives allocation and budgeting.
+@dataclass(frozen=True)
+class KdaRetainedHistory:
+    """Per-request verify records and accepted lengths, outside the cache pages.
+
+    correction is FP32 [slot, head, capacity, value]. key and decay are
+    FP32 [slot, head, capacity, key] and hold normalized K and multiplicative
+    decay. length is INT32 [slot, 1] and counts the records a slot has
+    accepted since the dense base of its request's page; every layer of a
+    request shares one count. A verify applies a count only within
+    [0, capacity - window], and none otherwise: the prepare ahead of it folded
+    those records into the live page. record_slots maps
+    each request row to its resident record slot; slot zero is valid.
+    live_state_indices maps each request row to its private physical page.
+    Cache pages hold only dense checkpoints: the owner folds a slot's
+    accepted records into its page before another reader sees that page.
+    The index vectors and storage tensors may be strided views.
+
+    Construction validates storage metadata, which must stay fixed for the
+    object's lifetime. Tensor contents may be refreshed in place.
     """
-    return (
-        (conv_channels, dtype),
-        (num_heads * head_dim, torch.float32),
-        (2 * num_heads * head_dim, dtype),
-        (0, dtype),
-    )
+
+    correction: torch.Tensor
+    key: torch.Tensor
+    decay: torch.Tensor
+    length: torch.Tensor
+    live_state_indices: torch.Tensor
+    record_slots: torch.Tensor
+
+    def __post_init__(self) -> None:
+        if self.correction.ndim != 4:
+            raise ValueError(
+                "retained correction must be [slot, head, capacity, value]"
+            )
+        slots, heads, capacity, _ = self.correction.shape
+        if (
+            capacity <= 0
+            or self.key.ndim != 4
+            or self.key.shape[:3] != (slots, heads, capacity)
+            or self.decay.shape != self.key.shape
+        ):
+            raise ValueError("retained records must share slot/head/capacity geometry")
+        if any(
+            x.dtype != torch.float32 for x in (self.correction, self.key, self.decay)
+        ):
+            raise ValueError("retained correction, key, and decay must be FP32")
+        if self.length.shape != (slots, 1) or self.length.dtype != torch.int32:
+            raise ValueError("retained length must be INT32 [slot, 1]")
+        indices = (self.live_state_indices, self.record_slots)
+        if (
+            self.live_state_indices.ndim != 1
+            or self.record_slots.shape != self.live_state_indices.shape
+            or any(x.dtype not in (torch.int32, torch.int64) for x in indices)
+        ):
+            raise ValueError(
+                "retained live indices and record slots must be matching integer vectors"
+            )
+        if any(
+            x.device != self.correction.device
+            for x in (self.key, self.decay, self.length, *indices)
+        ):
+            raise ValueError("retained history fields must be on the same device")
+
+    @cached_property
+    def packed_record_width(self) -> int | None:
+        """Return the common FP32 row width if every head can use a 16-byte bulk copy."""
+        width = self.correction.shape[-1]
+        for field in (self.correction, self.key, self.decay):
+            slot_stride, head_stride, record_stride, channel_stride = field.stride()
+            if (
+                field.shape[-1] != width
+                or record_stride != width
+                or channel_stride != 1
+                or slot_stride % 4
+                or head_stride % 4
+                or field.data_ptr() % 16
+            ):
+                return None
+        return width
+
+
+# Retained commit descriptor ABI: UINT64 [layers, 13].
+# Each layer's row contains 3 pointers, 1 page count, and 9 strides:
+#   0: pre-convolution ring pointer (the layer's rows of record slot 0)
+#   1: convolution state pointer
+#   2: page count (the convolution and recurrent pools hold the same pages)
+#   3: ring row stride
+#   4: convolution page stride
+#   5: convolution channel stride
+#   6: convolution tap stride
+#   7: v-major recurrent state pointer
+#   8: recurrent page stride
+#   9: recurrent head stride
+#  10: recurrent value stride
+#  11: recurrent key stride
+#  12: ring record-slot stride
+# All strides count elements. Per-layer values support different arena layouts.
+# The ring holds window + 3 rows per record slot and layer, in the convolution
+# state's dtype with unit channel stride (KdaQkvRing).
+# A request's accepted count and ring state are not a layer's: every layer
+# shares them, and the prepare, materialize and commit take them as a tensor.
+# Verify already stores U/K/decay records and its candidates' ring rows; the
+# commit reads them only for a request that ended, to fold its accepted
+# records and write the ring's last three inputs into its live page. The same
+# launch publishes every carried request's count and ring state. The prepare
+# ahead of a verify forward reads the page count, recurrent-state and (to
+# seed a ring) convolution and ring columns.
+KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS = 13
+
+
+def _elements_are_disjoint(tensor: torch.Tensor) -> bool:
+    """Return whether every index tuple in ``tensor`` maps to a distinct storage offset."""
+    reach = 0
+    for size, stride in sorted(
+        (
+            (size, stride)
+            for size, stride in zip(tensor.shape, tensor.stride())
+            if size > 1
+        ),
+        key=lambda dim: dim[1],
+    ):
+        if stride <= reach:
+            return False
+        reach += (size - 1) * stride
+    return True
+
+
+@dataclass(frozen=True)
+class KdaQkvRing:
+    """Per-layer pre-convolution ring ``[record_slots, window + 3, channels]`` and INT32
+    per-request ``heads`` (prepare-snapshotted ring row of each request's first candidate).
+    Rejects expanded or overlapping row/slot strides.
+    """
+
+    rows: torch.Tensor
+    heads: torch.Tensor
+
+    def __post_init__(self) -> None:
+        if (
+            self.rows.ndim != 3
+            or self.rows.shape[1] <= 3
+            or self.rows.stride(-1) != 1
+            or self.rows.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            raise ValueError(
+                "pre-convolution ring must be [record slots, window + 3, channels] "
+                "with unit channel stride"
+            )
+        if not _elements_are_disjoint(self.rows):
+            # A verify reads some rows of a slot while it writes others, and
+            # requests of different slots write concurrently.
+            raise ValueError(
+                "pre-convolution ring rows and slots must not share memory"
+            )
+        if self.heads.ndim != 1 or self.heads.dtype != torch.int32:
+            raise ValueError("pre-convolution ring heads must be an INT32 vector")
+        if self.heads.device != self.rows.device:
+            raise ValueError("pre-convolution ring fields must share a device")
+
+    @property
+    def window(self) -> int:
+        """The verify window the ring keeps candidates for."""
+        return self.rows.shape[1] - 3
+
+
+def _split_verify_beta(
+    beta_logits: torch.Tensor | None, tokens: int, num_heads: int
+) -> torch.Tensor:
+    """Validate ``beta_logits`` covers ``tokens`` rows of ``num_heads`` and return the slice."""
+    if (
+        beta_logits is not None
+        and beta_logits.ndim == 2
+        and beta_logits.shape[1] == num_heads
+        # An exact-size buffer is its own leading rows.
+        and beta_logits.shape[0] != tokens
+    ):
+        beta_logits = beta_logits[:tokens]
+    try:
+        view = None if beta_logits is None else beta_logits.view(1, -1, num_heads)
+    except RuntimeError:
+        view = None
+    if view is None or view.shape != (1, tokens, num_heads) or view.stride(2) != 1:
+        raise ValueError(
+            "the split KDA verify's beta must hold num_heads logits for every token"
+        )
+    return view
+
+
+@dataclass(frozen=True)
+class KdaRetainedRecords:
+    """Per-layer retained decode operands: optional ``qkv_ring`` (``None`` when split
+    conv already ran), ``history``, and packed ``query_start_loc``.
+    """
+
+    qkv_ring: KdaQkvRing | None
+    history: KdaRetainedHistory
+    query_start_loc: torch.Tensor
 
 
 def kda_recurrent_layout() -> str:
@@ -244,6 +455,10 @@ def kda_paged_prefill(
     override: str | None = None,
     solution: str | None = None,
     recurrent_layout: str | None = None,
+    plan: KdaPrefillPlan | None,
+    plan_layer: int,
+    conv: KdaPrefillConv | None = None,
+    state_checkpoints: GdnStateCheckpoints | None = None,
 ) -> KdaPrefillResult:
     """Run packed KDA prefill through capability-based kernel selection.
 
@@ -260,12 +475,26 @@ def kda_paged_prefill(
             host planning, without a synchronizing D2H per layer. Backends
             with device planning consume cu_seqlens directly.
         capacity: Explicit graph planning bounds, or None for exact
-            live-length planning. Live boundaries retain their normal meaning.
+            live-length planning. Live boundaries retain their normal meaning;
+            input rows past the final live boundary must be zero.
         lower_bound: Optional safe lower bound for log decay.
         override: Optional exact kernel name.
         solution: Optional registered solution name.
         recurrent_layout: Layout of the backend-owned recurrent state; the
             platform default when omitted.
+        plan: Launch schedules built once from ``cu_seqlens`` and shared by
+            the batch's layers, for kernels with the ``prefill_plan`` trait,
+            or None for a call that plans alone.
+        plan_layer: This launch's row in ``plan``; distinct per launch, 0
+            without a plan.
+        conv: Optional causal convolution to apply to q, k and v first, which
+            are then views of the packed pre-convolution rows. Only kernels
+            for which ``kda_paged_prefill_fuses_conv`` holds accept it.
+        state_checkpoints: States to store from inside the scan, in the
+            caller's ``recurrent_layout``, as ``GdnStateCheckpoints``
+            describes, or None. Only kernels for which
+            ``kda_paged_prefill_stores_state_checkpoints`` holds accept it;
+            its interval is a multiple of ``KDA_STATE_CHECKPOINT_GRANULARITY``.
 
     Returns:
         Packed output and FP32 final state, in the caller's
@@ -296,9 +525,7 @@ def kda_paged_prefill(
             "KDA cu_seqlens_cpu must be a host int64 tensor with one entry "
             f"per cu_seqlens boundary; got {type(cu_seqlens_cpu).__name__}"
         )
-    if solution == "fla":
-        solution = "triton"
-    capacity_kwargs = {}
+    kernel_kwargs = {}
     if capacity is not None:
         capacity.validate(cu_seqlens_cpu, q.shape[1])
     kernel = select_kernel(
@@ -315,10 +542,28 @@ def kda_paged_prefill(
     if capacity is not None and not supports_capacity:
         raise ValueError("Selected KDA kernel does not support planning capacity")
     if supports_capacity:
-        capacity_kwargs["capacity"] = capacity
+        kernel_kwargs["capacity"] = capacity
+    if spec is not None and True in spec.traits.get("prefill_plan", ()):
+        kernel_kwargs["plan"] = plan
+        kernel_kwargs["plan_layer"] = plan_layer
+    elif plan is not None:
+        raise ValueError("Selected KDA kernel does not take a prefill plan")
+    if conv is not None:
+        if spec is None or True not in spec.traits.get("prefill_conv", ()):
+            raise ValueError("Selected KDA kernel does not apply a prefill conv")
+        kernel_kwargs["conv"] = conv
+    stores_checkpoints = spec is not None and True in spec.traits.get(
+        "state_checkpoints", ()
+    )
+    if stores_checkpoints:
+        kernel_kwargs["state_checkpoints"] = state_checkpoints
+    elif state_checkpoints is not None:
+        raise ValueError("Selected KDA kernel does not store state checkpoints")
     supported = None if spec is None else spec.traits.get("recurrent_layout")
     # Kernels that declare no layout consume the caller's state as it is.
     relayout = supported is not None and recurrent_layout not in supported
+    if relayout and state_checkpoints is not None:
+        raise ValueError("KDA state checkpoints need the kernel's own state layout")
     if relayout:
         initial_state = initial_state.transpose(-1, -2).contiguous()
     result = kernel(
@@ -333,7 +578,7 @@ def kda_paged_prefill(
         cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu,
         lower_bound=lower_bound,
-        **capacity_kwargs,
+        **kernel_kwargs,
     )
     if relayout:
         # Hand the final state back in the caller's layout (a view; no copy).
@@ -341,311 +586,288 @@ def kda_paged_prefill(
     return result
 
 
-def kda_paged_decode(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g_raw: torch.Tensor,
+def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
+    """Whether the prefill kernel selected for ``solution`` reads a shared plan.
+
+    This initialization-time probe selects as ``kda_paged_prefill`` does for
+    ``dtype`` activations, without allocating or launching. When it holds, a
+    caller that scans one batch in several layers builds the plan once
+    (``build_kda_prefill_plan``) and passes each launch its own ``plan_layer``.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get("prefill_plan", ())
+
+
+def kda_paged_prefill_fuses_conv(
+    dtype: torch.dtype, *, override: str | None = None, solution: str | None = None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects accepts ``conv``.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        override/solution: As passed to ``kda_paged_prefill``.
+
+    Returns:
+        True when that kernel applies a ``KdaPrefillConv`` to its inputs, so
+        the caller may skip the separate convolution.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+            override=override,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get("prefill_conv", ())
+
+
+def _kda_paged_prefill_has_trait(
+    dtype: torch.dtype, trait: str, *, solution: str | None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects declares ``trait``."""
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get(trait, ())
+
+
+def kda_paged_prefill_supports_capacity(
+    dtype: torch.dtype, *, solution: str | None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects takes ``capacity``.
+
+    Such a kernel plans its launch from the capacity alone and reads the live
+    bounds on device, so a CUDA graph can capture it once per capacity.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        solution: As passed to ``kda_paged_prefill``.
+    """
+    return _kda_paged_prefill_has_trait(dtype, "prefill_capacity", solution=solution)
+
+
+def kda_paged_prefill_stores_state_checkpoints(
+    dtype: torch.dtype, *, solution: str | None, interval_granularity: int
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects stores checkpoints at these intervals.
+
+    That is, whether it takes ``state_checkpoints`` (stores states from inside
+    its scan) at intervals that are multiples of ``interval_granularity``.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        solution: As passed to ``kda_paged_prefill``.
+        interval_granularity: Every interval the caller asks for is a multiple
+            of it; the scan stores only at multiples of
+            ``KDA_STATE_CHECKPOINT_GRANULARITY``.
+    """
+    if (
+        interval_granularity <= 0
+        or interval_granularity % KDA_STATE_CHECKPOINT_GRANULARITY
+    ):
+        return False
+    return _kda_paged_prefill_has_trait(dtype, "state_checkpoints", solution=solution)
+
+
+_FUSES_PRODUCERS_OP = ("attention", "kda_fused_paged_verify")
+
+
+def kda_fused_paged_verify(
+    mixed_qkv: torch.Tensor,
+    conv_weights: torch.Tensor,
+    f_a_out: torch.Tensor | None,
+    f_b_weight: torch.Tensor | None,
     beta_logits: torch.Tensor,
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     *,
     state_pool: torch.Tensor,
     read_indices: torch.Tensor,
-    write_indices: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    lower_bound: float | None = -5.0,
-    override: str | None = None,
-    solution: str | None = None,
-    recurrent_layout: str | None = None,
+    num_heads: int,
+    head_dim: int,
+    draft_token_num: int,
+    retained_records: KdaRetainedRecords,
+    output_norm: KdaOutputNorm | None,
+    recurrent_layout: str,
+    lower_bound: float | None,
+    override: str | None,
+    solution: str | None,
+    g_raw: torch.Tensor | None = None,
+    conv_qkv: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run post-convolution KDA decode against an indexed state pool.
-
-    Args:
-        q/k/g_raw: Packed tensors ``[1, batch, heads, key_dim]``.
-        v: Packed values ``[1, batch, heads, value_dim]``.
-        beta_logits: Raw beta logits ``[1, batch, heads]``.
-        A_log/dt_bias: FP32 gate parameters.
-        state_pool: Backend-owned recurrent-state pool.
-        read_indices/write_indices: Independent source/destination rows.
-        cu_seqlens: Device boundaries ``[batch + 1]``.
-        lower_bound: Optional safe lower bound for log decay.
-        override: Optional exact kernel name.
-        solution: Optional registered solution name.
-        recurrent_layout: Layout of the state pool; the platform default
-            when omitted.
-
-    Returns:
-        KDA output with the same shape as ``v``.
+    """Fused KDA speculative verify over paged state (and optional retained history/ring).
+    When ``retained_records`` is given, reads history from ``qkv_ring`` and writes
+    candidates without modifying cache pages or replay state.
     """
-    recurrent_layout = recurrent_layout or kda_recurrent_layout()
-    if q.ndim != 4 or q.shape[0] != 1:
-        raise ValueError("KDA decode q must be [1, batch, heads, key_dim]")
-    if k.shape != q.shape or g_raw.shape != q.shape:
-        raise ValueError("KDA decode q, k, and g_raw must have identical shapes")
-    if v.ndim != 4 or v.shape[:3] != q.shape[:3]:
-        raise ValueError("KDA decode v must match q through the head dimension")
-    if beta_logits.shape != q.shape[:-1]:
-        raise ValueError("KDA beta logits must be [1, total_tokens, heads]")
-    num_sequences = read_indices.numel()
-    if read_indices.ndim != 1 or write_indices.shape != (num_sequences,):
-        raise ValueError("KDA decode requires one read/write index per sequence")
-    if cu_seqlens.numel() != num_sequences + 1:
-        raise ValueError("KDA decode cu_seqlens must contain one boundary per sequence")
-
+    if (
+        head_dim <= 0
+        or num_heads <= 0
+        or conv_weights.shape[-1] != 4
+        or recurrent_layout != "v_major"
+        or draft_token_num <= 0
+    ):
+        raise ValueError("Unsupported retained KDA verify geometry")
+    if retained_records is None:
+        raise ValueError("Retained KDA verify requires retained records")
+    if draft_token_num > retained_records.history.correction.shape[2]:
+        raise ValueError("Retained KDA candidate window exceeds history capacity")
+    if conv_qkv is not None and g_raw is None:
+        raise ValueError("Precomputed convolution requires a projected raw gate")
+    qkv_ring = retained_records.qkv_ring
+    if (conv_qkv is None) != (qkv_ring is not None):
+        raise ValueError(
+            "KDA verify takes the pre-convolution ring exactly when it convolves"
+        )
+    if qkv_ring is not None and (
+        qkv_ring.window != draft_token_num
+        or qkv_ring.heads.shape != (read_indices.shape[0],)
+        or qkv_ring.rows.shape[0] != retained_records.history.correction.shape[0]
+        or qkv_ring.rows.shape[2] != mixed_qkv.shape[-1]
+    ):
+        raise ValueError(
+            "pre-convolution ring must hold window + 3 rows of the input channels "
+            "per record slot and one head per request"
+        )
+    if g_raw is None and (f_a_out is None or f_b_weight is None):
+        raise ValueError(
+            "KDA verify requires a raw gate or both gate projection inputs"
+        )
     kernel = select_kernel(
         "attention",
-        "kda_paged_decode",
-        _attention_format_signature(q=q, k=k, v=v),
+        "kda_fused_paged_verify",
+        _attention_format_signature(q=mixed_qkv, k=mixed_qkv, v=mixed_qkv),
         traits={
-            "indexed_state": True,
+            "num_heads": num_heads,
+            "head_dim": head_dim,
+            "conv_kernel_size": conv_weights.shape[-1],
+            "paged_state": True,
             "recurrent_layout": recurrent_layout,
-            "single_token": q.shape[1] == num_sequences,
+            **({"split_producers": True} if conv_qkv is not None else {}),
+            "retained_history": True,
+            "spec_query_len": draft_token_num,
+            "batch_size": read_indices.shape[0],
         },
         solution=solution,
         override=override,
     )
-    return kernel(
-        q=q,
-        k=k,
-        v=v,
-        g_raw=g_raw,
-        beta_logits=beta_logits,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        state_pool=state_pool,
-        read_indices=read_indices,
-        write_indices=write_indices,
-        cu_seqlens=cu_seqlens,
-        lower_bound=lower_bound,
-    )
-
-
-def try_kda_fused_paged_decode(
-    mixed_qkv: torch.Tensor,
-    conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
-    f_a_out: torch.Tensor,
-    f_b_weight: torch.Tensor,
-    beta_logits: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    *,
-    state_pool: torch.Tensor,
-    read_indices: torch.Tensor,
-    write_indices: torch.Tensor,
-    num_heads: int,
-    head_dim: int,
-    cu_seqlens: torch.Tensor,
-    lower_bound: float | None = -5.0,
-    recurrent_layout: str | None = None,
-    override: str | None = None,
-    solution: str | None = None,
-) -> torch.Tensor | None:
-    """Run a registered convolution/gate/recurrent fusion, returning raw output.
-
-    Returns None when the current platform has no matching implementation.
-    Output normalization, gating and quantization belong to the caller.
-    """
-    recurrent_layout = recurrent_layout or kda_recurrent_layout()
-    signature = _attention_format_signature(
-        q=mixed_qkv,
-        k=mixed_qkv,
-        v=mixed_qkv,
-    )
-    traits = {
-        "num_heads": num_heads,
-        "head_dim": head_dim,
-        "conv_kernel_size": conv_weights.shape[-1],
-        "paged_state": True,
-        "recurrent_layout": recurrent_layout,
-    }
-    try:
-        kernel = select_kernel(
-            "attention",
-            "kda_fused_paged_decode",
-            signature,
-            traits=traits,
-            solution=solution,
-            override=override,
-        )
-    except NoKernelFoundError:
-        if override is not None or solution is not None:
-            raise
-        return None
-
-    return kernel(
-        mixed_qkv=mixed_qkv,
-        conv_weights=conv_weights,
-        conv_states=conv_states,
-        f_a_out=f_a_out,
-        f_b_weight=f_b_weight,
-        beta_logits=beta_logits,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        state_pool=state_pool,
-        read_indices=read_indices,
-        write_indices=write_indices,
-        num_heads=num_heads,
-        head_dim=head_dim,
-        cu_seqlens=cu_seqlens,
-        lower_bound=lower_bound,
-    )
-
-
-def try_kda_fused_paged_verify(
-    mixed_qkv: torch.Tensor,
-    conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
-    conv_scratch: torch.Tensor,
-    f_a_out: torch.Tensor,
-    f_b_weight: torch.Tensor,
-    beta_logits: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    *,
-    state_pool: torch.Tensor,
-    state_scratch: torch.Tensor | None,
-    read_indices: torch.Tensor,
-    write_indices: torch.Tensor,
-    num_heads: int,
-    head_dim: int,
-    draft_token_num: int,
-    lower_bound: float | None = -5.0,
-    recurrent_layout: str | None = None,
-    override: str | None = None,
-    solution: str | None = None,
-    store_states: bool = True,
-    replay_records: KdaReplayRecords | None,
-    output_norm: KdaOutputNorm | None,
-    g_raw: torch.Tensor | None = None,
-    conv_qkv: torch.Tensor | None = None,
-) -> torch.Tensor | None:
-    """Run a registered pre-convolution KDA target-verify fusion when available.
-
-    Mirrors ``try_kda_fused_paged_decode`` for the speculative verify batch:
-    per-position conv windows and recurrent states land in the verify
-    scratches for partial-accept commit. ``store_states`` selects the
-    rollback-tape variant and ``recurrent_layout`` defaults to the
-    platform's state layout; which producer arrangement runs is the
-    registry's choice. ``replay_records`` holds FP32 corrections,
-    activation-dtype unnormalized keys and raw gates, and query boundaries
-    for same-round recovery. Commit recomputes key normalization and gate decay.
-    A raw gate may be supplied to fused-convolution verification; supplying
-    ``conv_qkv`` additionally selects split producers. With ``output_norm``
-    the result is the layer's gated-RMSNormed ``[tokens, heads * head_dim]``
-    output; kernels apply it in their epilogue where they can.
-    Returns ``None`` only when no implementation
-    supports the current platform.
-    """
-    recurrent_layout = recurrent_layout or kda_recurrent_layout()
-    if conv_qkv is not None and g_raw is None:
-        raise ValueError("precomputed convolution requires a projected raw gate")
-    split_producers = conv_qkv is not None
-    signature = _attention_format_signature(
-        q=mixed_qkv,
-        k=mixed_qkv,
-        v=mixed_qkv,
-    )
-    try:
-        kernel = select_kernel(
-            "attention",
-            "kda_fused_paged_verify",
-            signature,
-            traits={
-                "num_heads": num_heads,
-                "head_dim": head_dim,
-                "paged_state": True,
-                "recurrent_layout": recurrent_layout,
-                "replay_records": replay_records is not None,
-                "spec_query_len": draft_token_num,
-                "batch_size": read_indices.shape[0],
-                "split_producers": split_producers,
-                "store_states": store_states,
-            },
-            solution=solution,
-            override=override,
-        )
-    except NoKernelFoundError:
-        return None
-    kwargs = {}
+    registered = KernelRegistry.get().get_by_name(kernel.name)
+    if registered is None or True not in registered.traits.get("retained_history", ()):
+        raise ValueError("Selected KDA kernel does not support retained history")
+    producers = {}
+    if conv_qkv is not None:
+        producers["conv_qkv"] = conv_qkv
     if g_raw is not None:
-        kwargs["g_raw"] = g_raw
-    if split_producers:
-        kwargs["conv_qkv"] = conv_qkv
-    if split_producers or replay_records is not None:
-        kwargs["replay_records"] = replay_records
+        producers["g_raw"] = g_raw
     return kernel(
         mixed_qkv=mixed_qkv,
         conv_weights=conv_weights,
-        conv_states=conv_states,
-        conv_scratch=conv_scratch,
         f_a_out=f_a_out,
         f_b_weight=f_b_weight,
         beta_logits=beta_logits,
         A_log=A_log,
         dt_bias=dt_bias,
         state_pool=state_pool,
-        state_scratch=state_scratch,
         read_indices=read_indices,
-        write_indices=write_indices,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
+        retained_records=retained_records,
         output_norm=output_norm,
-        **kwargs,
+        **producers,
     )
 
 
 def kda_fused_paged_verify_uses_split_producers(
     dtype: torch.dtype,
     *,
-    store_states: bool,
     recurrent_layout: str,
     num_heads: int,
     head_dim: int,
 ) -> bool:
-    """Whether serving can pair split-producer verify with batched recovery.
+    """Return whether retained verify uses separate convolution/gate producers.
 
-    Args:
-        dtype: Activation dtype used to resolve the registered kernel.
-        store_states: Whether verify materializes per-position rollback state.
-        recurrent_layout: Committed recurrent-state layout.
-        num_heads: Per-rank KDA head count.
-        head_dim: KDA head width.
-
-    Returns:
-        True when the selected implementation accepts precomputed convolution
-        and gate tensors and its dtype has a batched recovery kernel. Direct
-        kernel callers can exercise verify before serving recovery is available.
+    dtype and fixed model geometry select the retained verify/commit pair.
+    This initialization-time query allocates no GPU storage.
     """
+    if not kda_retained_supported(
+        dtype,
+        recurrent_layout=recurrent_layout,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        conv_kernel_size=4,
+    ):
+        return False
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    kernel = select_kernel(
+        "attention",
+        "kda_fused_paged_verify",
+        _attention_format_signature(q=probe, k=probe, v=probe),
+        traits={
+            "paged_state": True,
+            "recurrent_layout": recurrent_layout,
+            "num_heads": num_heads,
+            "head_dim": head_dim,
+            "retained_history": True,
+        },
+    )
+    registered = KernelRegistry.get().get_by_name(kernel.name)
+    return registered.traits.get("split_producers") == frozenset({True})
+
+
+def _fuses_producers_query(
+    dtype: torch.dtype,
+    recurrent_layout: str,
+    num_heads: int,
+    head_dim: int,
+    draft_token_num: int,
+    batch_size: int,
+) -> tuple[object, dict[str, object]]:
+    """The format signature and traits ``kda_fused_paged_verify_fuses_producers`` selects with."""
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = _attention_format_signature(q=probe, k=probe, v=probe)
     traits = {
-        "paged_state": True,
-        "recurrent_layout": recurrent_layout,
-        "split_producers": True,
-        "store_states": store_states,
         "num_heads": num_heads,
         "head_dim": head_dim,
+        "paged_state": True,
+        "recurrent_layout": recurrent_layout,
+        "retained_history": True,
+        "spec_query_len": draft_token_num,
+        "batch_size": batch_size,
     }
-    try:
-        kernel = select_kernel(
-            "attention", "kda_fused_paged_verify", signature, traits=traits
-        )
-    except NoKernelFoundError:
-        return False
+    return signature, traits
+
+
+def _selected_fuses_producers(kernel: SelectedKernel) -> bool:
+    """Whether ``kernel`` is a record verify that runs its producers inline."""
     registered = KernelRegistry.get().get_by_name(kernel.name)
-    if registered is None or registered.traits.get("split_producers") != frozenset(
-        {True}
-    ):
-        return False
-    # The backend and workspace recipe must make the same records decision.
-    # Otherwise verify can produce records that commit cannot consume.
     return (
-        resolve_kda_batched_replay_commit(dtype, num_heads=num_heads, head_dim=head_dim)
-        is not None
+        registered is not None
+        and registered.traits.get("split_producers") == frozenset({False})
+        and registered.traits.get("retained_history") == frozenset({True})
     )
 
 
@@ -673,63 +895,115 @@ def kda_fused_paged_verify_fuses_producers(
         projection and convolution itself, so the caller passes neither
         ``g_raw`` nor ``conv_qkv``. Records and commit are the same either way.
     """
-    probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
-    traits = {
-        "num_heads": num_heads,
-        "head_dim": head_dim,
-        "paged_state": True,
-        "recurrent_layout": recurrent_layout,
-        "replay_records": True,
-        "spec_query_len": draft_token_num,
-        "batch_size": batch_size,
-        "store_states": False,
-    }
+    signature, traits = _fuses_producers_query(
+        dtype, recurrent_layout, num_heads, head_dim, draft_token_num, batch_size
+    )
     try:
-        kernel = select_kernel(
-            "attention", "kda_fused_paged_verify", signature, traits=traits
-        )
+        kernel = select_kernel(*_FUSES_PRODUCERS_OP, signature, traits=traits)
     except NoKernelFoundError:
         return False
-    registered = KernelRegistry.get().get_by_name(kernel.name)
-    return (
-        registered is not None
-        and registered.traits.get("split_producers") == frozenset({False})
-        and registered.traits.get("replay_records") == frozenset({True})
-    )
+    return _selected_fuses_producers(kernel)
+
+
+class _HashedKey(tuple):
+    """A selection-cache key that computes its hash once; it equals the plain key."""
+
+    def __new__(cls, key: tuple) -> _HashedKey:
+        self = super().__new__(cls, key)
+        self._hash = tuple.__hash__(self)
+        return self
+
+    def __hash__(self) -> int:
+        return self._hash
+
+
+class KdaFusesProducersMemo:
+    """Per-backend cache for ``kda_fused_paged_verify_fuses_producers``, keyed on the
+    selector's cache epoch and environment overrides so overrides, registry changes,
+    and in-place trait edits stay coherent.
+    """
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple, tuple[object, tuple, SelectedKernel]] = {}
+
+    def __call__(
+        self,
+        dtype: torch.dtype,
+        *,
+        recurrent_layout: str,
+        num_heads: int,
+        head_dim: int,
+        draft_token_num: int,
+        batch_size: int,
+    ) -> bool:
+        if _selection.resolve_kernel_override(*_FUSES_PRODUCERS_OP, None):
+            return kda_fused_paged_verify_fuses_producers(
+                dtype,
+                recurrent_layout=recurrent_layout,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                draft_token_num=draft_token_num,
+                batch_size=batch_size,
+            )
+        geometry = (
+            dtype,
+            recurrent_layout,
+            num_heads,
+            head_dim,
+            draft_token_num,
+            batch_size,
+        )
+        platform = _selection.current_platform()
+        registry = KernelRegistry.get()
+        entry = self._entries.get(geometry)
+        if (
+            entry is not None
+            and entry[0] is platform
+            and registry.cache_get(entry[1]) is entry[2]
+        ):
+            # Read live: a registration's traits dictionary may be edited in place.
+            return _selected_fuses_producers(entry[2])
+        signature, traits = _fuses_producers_query(
+            dtype, recurrent_layout, num_heads, head_dim, draft_token_num, batch_size
+        )
+        try:
+            kernel = select_kernel(*_FUSES_PRODUCERS_OP, signature, traits=traits)
+        except NoKernelFoundError:
+            self._entries.pop(geometry, None)
+            return False
+        fuses = _selected_fuses_producers(kernel)
+        key = _HashedKey(
+            _selection._make_cache_key(
+                *_FUSES_PRODUCERS_OP, signature, platform.arch, None, traits
+            )
+        )
+        if registry.cache_get(key) is kernel:
+            self._entries[geometry] = (platform, key, kernel)
+        else:
+            self._entries.pop(geometry, None)
+        return fuses
 
 
 def kda_verify_conv_update(
     mixed_qkv: torch.Tensor,
     conv_weights: torch.Tensor,
-    conv_states: torch.Tensor,
     read_indices: torch.Tensor,
     *,
+    live_indices: torch.Tensor,
+    qkv_ring: KdaQkvRing,
+    record_slots: torch.Tensor,
+    page_count: int,
     num_heads: int,
     head_dim: int,
     draft_token_num: int,
+    query_start_loc: torch.Tensor,
     bias: torch.Tensor | None = None,
-    original_qkv: torch.Tensor | None = None,
     recurrent_layout: str,
 ) -> torch.Tensor:
-    """Materialize the convolution producer used by split KDA verification.
-
-    Args:
-        mixed_qkv: Packed raw QKV projection rows.
-        conv_weights: Fused four-tap QKV convolution weights.
-        conv_states: Committed convolution-state pool.
-        read_indices: Committed page index for each request.
-        bias: Optional per-channel bias before SiLU; None adds zero.
-        original_qkv: Optional separate destination for pre-convolution QKV.
-            The producer retains each input row for accepted-history commit.
-            None leaves retention to the caller.
-        num_heads: Per-rank KDA head count.
-        head_dim: KDA head width.
-        draft_token_num: Verify positions per request.
-        recurrent_layout: Committed recurrent-state layout.
-
-    Returns:
-        Convolved and SiLU-activated QKV rows.
+    """Split verify convolution producer: reads 3 taps from ``qkv_ring``, computes
+    causal depthwise conv1d + SiLU, and writes raw candidate rows back to the ring.
     """
     signature = _attention_format_signature(
         q=mixed_qkv,
@@ -749,120 +1023,197 @@ def kda_verify_conv_update(
     return kernel(
         mixed_qkv=mixed_qkv,
         conv_weights=conv_weights,
-        conv_states=conv_states,
         read_indices=read_indices,
+        live_indices=live_indices,
+        qkv_ring=qkv_ring,
+        record_slots=record_slots,
+        page_count=page_count,
         num_heads=num_heads,
         head_dim=head_dim,
         draft_token_num=draft_token_num,
+        query_start_loc=query_start_loc,
         bias=bias,
-        original_qkv=original_qkv,
     )
 
 
-def resolve_kda_batched_replay_commit(
-    dtype: torch.dtype = torch.bfloat16,
+def kda_materialize_retained_state(
+    recurrent: torch.Tensor,
     *,
-    num_heads: int | None = None,
-    head_dim: int | None = None,
-    spec_query_len: int | None = None,
-    state_dtype: torch.dtype | None = None,
-):
-    """Resolve the all-layer replay kernel once, or return ``None``.
-
-    NVIDIA records recovery accepts BF16 and FP16 activations, with history
-    stored in the bound pool dtype. Other vendors use their registered dtypes.
-    Kernels bounded to a window or a state dtype are selected only when the
-    caller states them. Otherwise the commit every caller can take is selected.
-
-    Args:
-        dtype: Activation dtype used by the replay payload.
-        num_heads: Local KDA head count, when known.
-        head_dim: KDA head dimension, when known.
-        spec_query_len: The verify window the commit replays, when known.
-        state_dtype: Element type of the recurrent-state pools, when known.
+    history: KdaRetainedHistory,
+    source_indices: torch.Tensor,
+    recurrent_layout: str,
+    conv_pool: torch.Tensor,
+    qkv_ring: torch.Tensor,
+    retained_slot_state: torch.Tensor,
+) -> None:
+    """Apply accepted retained records to gathered ``recurrent`` state in place and
+    copy seeded ring taps into live ``conv_pool`` pages. Leaves ``retained_slot_state`` unchanged.
     """
-    if dtype not in (torch.bfloat16, torch.float16):
+    from tokenspeed_kernel.ops.attention.kda._retained import materialize
+
+    materialize(
+        recurrent,
+        history=history,
+        source_indices=source_indices,
+        recurrent_layout=recurrent_layout,
+        conv_pool=conv_pool,
+        qkv_ring=qkv_ring,
+        retained_slot_state=retained_slot_state,
+    )
+
+
+def kda_reset_retained_length(
+    retained_slot_state: torch.Tensor,
+    *,
+    write_indices: torch.Tensor,
+    record_slots: torch.Tensor,
+    page_count: int,
+) -> None:
+    """Clear INT32 ``[record_slots, 2]`` ``retained_slot_state`` to ``(0, 0)`` for rows with
+    valid ``write_indices`` in ``(0, page_count)``.
+    """
+    from tokenspeed_kernel.ops.attention.kda._retained import reset_length
+
+    reset_length(
+        retained_slot_state,
+        write_indices=write_indices,
+        record_slots=record_slots,
+        page_count=page_count,
+    )
+
+
+def resolve_kda_batched_retained_commit(
+    dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
+):
+    """Resolve the single-launch cross-layer retained commit kernel: publishes
+    ``retained_slot_state`` from ``prepared_round_state`` and materializes records + ring taps
+    into live pages for ended requests.
+    """
+    return _resolve_batched_retained(
+        "kda_retained_commit",
+        dtype,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        recurrent_layout=recurrent_layout,
+    )
+
+
+def resolve_kda_batched_retained_prepare(
+    dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
+):
+    """Resolve the cross-layer retained prepare kernel: folds overflowing counts, copies
+    moved dense bases, seeds unseeded rings from source pages, and writes ``prepared_round_state``.
+    """
+    return _resolve_batched_retained(
+        "kda_retained_prepare",
+        dtype,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        recurrent_layout=recurrent_layout,
+    )
+
+
+def resolve_kda_batched_retained_materialize(
+    dtype: torch.dtype, *, num_heads: int, head_dim: int, recurrent_layout: str
+):
+    """Resolve the cross-layer retraction fold kernel: folds accepted records and copies
+    seeded ring taps into listed live pages over CSR group slices.
+    """
+    return _resolve_batched_retained(
+        "kda_retained_materialize",
+        dtype,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        recurrent_layout=recurrent_layout,
+    )
+
+
+def _resolve_batched_retained(
+    op: str,
+    dtype: torch.dtype,
+    *,
+    num_heads: int,
+    head_dim: int,
+    recurrent_layout: str,
+):
+    platform = current_platform()
+    if (
+        num_heads <= 0
+        or head_dim <= 0
+        or recurrent_layout != "v_major"
+        or not (platform.is_nvidia or platform.is_cdna4 or platform.is_cdna5)
+    ):
         return None
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
-    traits = {"batched_layers": True, "flat_state": True}
-    if num_heads is not None:
-        traits["num_heads"] = num_heads
-    if head_dim is not None:
-        traits["head_dim"] = head_dim
-    if spec_query_len is not None:
-        traits["spec_query_len"] = spec_query_len
-    if state_dtype is not None:
-        traits["state_dtype"] = state_dtype
     try:
-        return select_kernel("attention", "kda_replay_commit", signature, traits=traits)
+        kernel = select_kernel(
+            "attention",
+            op,
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            traits={
+                "batched_layers": True,
+                "retained_history": True,
+                "num_heads": num_heads,
+                "head_dim": head_dim,
+                "recurrent_layout": recurrent_layout,
+            },
+        )
     except NoKernelFoundError:
         return None
+    registered = KernelRegistry.get().get_by_name(kernel.name)
+    if registered is None or True not in registered.traits.get("retained_history", ()):
+        return None
+    return kernel
 
 
-def kda_replay_commit_supported(
-    dtype: torch.dtype = torch.bfloat16,
+def kda_retained_supported(
+    dtype: torch.dtype,
     *,
-    solution: str | None = None,
-    recurrent_layout: str | None = None,
-    num_heads: int | None = None,
-    head_dim: int | None = None,
+    recurrent_layout: str,
+    num_heads: int,
+    head_dim: int,
+    conv_kernel_size: int,
 ) -> bool:
-    """Whether this platform can run the KDA speculative replay path.
+    """Whether retained verify and the all-layer prepare and commit are available.
 
-    Lets a caller decide up front whether it can skip allocating a
-    per-draft-position state scratch, before any verify batch has run. The
-    deferred commit path needs a batched commit kernel and its matching
-    no-store verify producer. NVIDIA and AMD both consume correction records.
-
-    Args:
-        dtype: activation dtype the verify batch will use.
-        solution: restrict to one registered solution, as in ``select_kernel``.
-        recurrent_layout: Layout of the committed state; the platform default
-            when omitted. It must match what the caller stores, or the probe
-            answers for kernels the backend will not select.
-        num_heads: Local KDA head count, when known.
-        head_dim: KDA head dimension, when known.
-
-    Returns:
-        ``True`` when both kernels are registered for the current platform.
+    This initialization-time probe uses model geometry and activation dtype;
+    it does not allocate GPU storage or execute kernels. Layout, convolution
+    width and every capability declaration must match before serving can omit
+    per-round raw correction/key-gate workspace.
     """
-    recurrent_layout = recurrent_layout or kda_recurrent_layout()
+    geometry = {
+        "num_heads": num_heads,
+        "head_dim": head_dim,
+        "recurrent_layout": recurrent_layout,
+    }
+    if (
+        conv_kernel_size != 4
+        or resolve_kda_batched_retained_prepare(dtype, **geometry) is None
+        or resolve_kda_batched_retained_materialize(dtype, **geometry) is None
+        or resolve_kda_batched_retained_commit(dtype, **geometry) is None
+    ):
+        return False
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
-    shape_traits = {}
-    if num_heads is not None:
-        shape_traits["num_heads"] = num_heads
-    if head_dim is not None:
-        shape_traits["head_dim"] = head_dim
     try:
-        select_kernel(
-            "attention",
-            "kda_replay_commit",
-            signature,
-            traits={
-                **shape_traits,
-                "flat_state": True,
-                "batched_layers": True,
-                "recurrent_layout": recurrent_layout,
-            },
-            solution=solution,
-        )
-        select_kernel(
+        kernel = select_kernel(
             "attention",
             "kda_fused_paged_verify",
-            signature,
+            _attention_format_signature(q=probe, k=probe, v=probe),
             traits={
-                **shape_traits,
                 "paged_state": True,
+                "retained_history": True,
                 "recurrent_layout": recurrent_layout,
-                "store_states": False,
+                "num_heads": num_heads,
+                "head_dim": head_dim,
+                "conv_kernel_size": conv_kernel_size,
             },
-            solution=solution,
         )
     except NoKernelFoundError:
         return False
-    return True
+    registered = KernelRegistry.get().get_by_name(kernel.name)
+    return registered is not None and True in registered.traits.get(
+        "retained_history", ()
+    )
 
 
 # Backend registration (side-effect imports)
@@ -880,17 +1231,33 @@ import tokenspeed_kernel.ops.attention.kda.gluon  # noqa: E402,F401
 
 __all__ = [
     "KdaOutputNorm",
+    "KdaPrefillConv",
+    "KdaPrefillPlan",
     "KdaPrefillResult",
     "apply_kda_output_norm",
-    "kda_replay_payload_specs",
+    "kda_fused_paged_verify_fuses_producers",
+    "KdaFusesProducersMemo",
+    "KdaRetainedHistory",
+    "KdaQkvRing",
+    "KdaRetainedRecords",
+    "check_kda_output_norm",
+    "KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS",
+    "kda_materialize_retained_state",
+    "kda_reset_retained_length",
+    "resolve_kda_batched_retained_commit",
+    "resolve_kda_batched_retained_materialize",
+    "resolve_kda_batched_retained_prepare",
+    "kda_retained_supported",
+    "build_kda_prefill_plan",
+    "kda_prefill_takes_plan",
+    "refresh_kda_prefill_plan",
     "kda_recurrent_layout",
     "kda_paged_prefill",
-    "kda_paged_decode",
-    "try_kda_fused_paged_decode",
-    "try_kda_fused_paged_verify",
-    "kda_fused_paged_verify_fuses_producers",
+    "kda_paged_prefill_fuses_conv",
+    "kda_paged_prefill_stores_state_checkpoints",
+    "kda_paged_prefill_supports_capacity",
+    "KDA_STATE_CHECKPOINT_GRANULARITY",
+    "kda_fused_paged_verify",
     "kda_fused_paged_verify_uses_split_producers",
     "kda_verify_conv_update",
-    "resolve_kda_batched_replay_commit",
-    "kda_replay_commit_supported",
 ]

@@ -50,12 +50,15 @@ from test.runtime.conftest import (  # noqa: E402
     KIMI_STATE_GROUPS,
     requires_cuda,
 )
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.scheduler_driver import make_extend_result_event  # noqa: E402
 from test.runtime.test_kimi_k3_kda import (  # noqa: E402
     _LOWER_BOUND,
     _assert_close,
     _KDAHarness,
+    _logical_checkpoint,
     _naive_kda_scan,
+    _stage_execution_slots,
     _stub_contract,
     _StubContractPool,
     _to_slab_layout,
@@ -185,8 +188,6 @@ class _ScheduledKDA:
         self.tokens: dict[str, list[int]] = {}
         self.computed: dict[str, int] = {}
         self.previous_tables: dict[str, list[int]] = {}
-        self.released = {group: set() for group in KIMI_STATE_GROUPS}
-        self.reused_outputs = {group: set() for group in KIMI_STATE_GROUPS}
 
     def submit(self, request_id: str, tokens: list[int], prompt_tokens: int):
         self.tokens[request_id] = tokens
@@ -202,7 +203,15 @@ class _ScheduledKDA:
         event.request_id = request_id
         self.scheduler.advance(ts.ExecutionEvent().add_event(event))
 
-    def step(self, request_id: str, streams: dict[int, dict[str, torch.Tensor]]):
+    def step(
+        self,
+        request_id: str,
+        streams: dict[int, dict[str, torch.Tensor]],
+        *,
+        ends: bool,
+    ):
+        """One scheduled forward; ``ends`` when this decode ends the request,
+        as the sampling epilogue would mark its slot before the commit."""
         plan = self.scheduler.next_execution_plan()
         batches = [batch for batch in plan.forward if batch.request_ids]
         assert len(batches) == 1
@@ -226,6 +235,14 @@ class _ScheduledKDA:
             list(batch.request_pool_indices), dtype=torch.int32, device="cuda"
         )
         seq_lens = torch.tensor([end], dtype=torch.int32, device="cuda")
+        # The plan's execution slots key the records, as the executor stages
+        # them, and a request's first forward on its slot clears the slot.
+        _stage_execution_slots(self.kernel.backend, batch.execution_slots)
+        if batch.execution_slot_fresh[0]:
+            self.kernel.backend.reset_execution_workspace(
+                torch.tensor(list(batch.execution_slots), device="cuda"),
+                stream=torch.cuda.current_stream(),
+            )
         if is_prefill:
             lengths_cpu = torch.tensor([end - begin], dtype=torch.int32)
             prefixes_cpu = torch.tensor([begin], dtype=torch.int32)
@@ -271,20 +288,34 @@ class _ScheduledKDA:
                 stream["beta_raw"][begin:end],
             )
             output = (
-                self.kernel.extend(*inputs, bs=1)
+                self.kernel.extend(*inputs, bs=1, forward_mode=ForwardMode.EXTEND)
                 if is_prefill
                 else self.kernel.decode(*inputs, bs=1)
             )
             outputs[layer] = output.clone()
         if not is_prefill:
+            slot = batch.request_pool_indices[0]
+            self.kernel.stopped[slot] = ends
             self.kernel.commit_decode(1)
         for layer, group in zip(_LAYERS, KIMI_STATE_GROUPS, strict=True):
             stream = streams[layer]
             state_block = tables[group][0][STATE_LIVE_SLOT]
             for component in _COMPONENTS:
-                states[layer, component] = self.pool.get_component(layer, component)[
-                    state_block
-                ].clone()
+                states[layer, component] = (
+                    _logical_checkpoint(
+                        self.kernel.backend,
+                        layer,
+                        state_block,
+                        batch.execution_slots[0],
+                    )
+                    if component == "recurrent_state"
+                    else kda_logical_conv(
+                        self.kernel.backend,
+                        layer,
+                        state_block,
+                        batch.execution_slots[0],
+                    )
+                )
             # Convolution stores raw projections, not the post-convolution
             # values. This independent check also detects a wrong read/write id.
             expected_conv = stream["mixed"][
@@ -297,13 +328,12 @@ class _ScheduledKDA:
             if request_id == "source" and is_prefill:
                 row = tables[group][0]
                 previous = self.previous_tables.get(group, [])
-                # Each chunk reads the previous chunk's block from slot 0 and
-                # writes a fresh slot 1; the block that left the row was the
-                # zeroed block the first chunk read or an interior chunk end
-                # nobody published.
-                self.released[group] |= set(previous) - set(row) - {0}
-                if state_block in self.released[group]:
-                    self.reused_outputs[group].add(state_block)
+                # Cold start leaves slot 0 null and allocates only slot 1;
+                # non-publishing intermediate chunks evolve slot 1 in place
+                # with slot 0 null.
+                assert row[STATE_INPUT_SLOT] == 0
+                if previous:
+                    assert row == previous
                 self.previous_tables[group] = row
 
         # Feedback follows actual GPU completion, as the execution-result
@@ -365,30 +395,33 @@ def test_scheduler_recycles_unpublished_state_without_changing_kda_or_resume():
 
     steps = 0
     while active.computed["source"] < _PROMPT_TOKENS:
-        actual = active.step("source", source_streams)
+        actual = active.step("source", source_streams, ends=False)
         _assert_steps_match(actual, reference.step(actual.begin, actual.end))
         steps += 1
         assert active.scheduler.empty_lcm_blocks() > 0
         if steps == 3:
-            # Packing is one block per parent. An interior chunk end is not a
-            # publication point, so the zeroed block the first chunk read and
-            # the first chunk's own block are back in the pool once the chunk
-            # after each has read what it needed.
+            # Packing is one block per parent. Cold-start prefill allocates
+            # only slot 1 and intermediate chunks evolve it in place, holding
+            # one State block per group throughout prefill.
             materialized = sum(
                 block > 0
                 for rows in actual.tables.values()
                 for row in rows
                 for block in row
             )
+            # The unaligned prompt holds one full-history copy-in block
+            # outside these tables until its first decode publishes the tail.
+            prompt_tail_copy_in = 1
             assert active.scheduler.empty_lcm_blocks() == (
-                _USABLE_BLOCKS - materialized
+                _USABLE_BLOCKS - materialized - prompt_tail_copy_in
             )
-            assert all(len(active.released[group]) == 2 for group in KIMI_STATE_GROUPS)
 
-    # The released parents cycle through the allocator and become real GPU
-    # output destinations again. Unpublished working state returns directly
-    # to the pool, keeping the entire prefill below capacity.
-    assert all(active.reused_outputs[group] for group in KIMI_STATE_GROUPS)
+    # Every prefill chunk evolved the single live block in place with slot 0 null.
+    assert all(
+        active.previous_tables[group][STATE_INPUT_SLOT] == 0
+        and active.previous_tables[group][STATE_LIVE_SLOT] > 0
+        for group in KIMI_STATE_GROUPS
+    )
 
     # The prompt-end state is the live block of the final chunk; the first
     # decode reads it from slot 0 and writes a fresh live block, so it stays
@@ -396,7 +429,9 @@ def test_scheduler_recycles_unpublished_state_without_changing_kda_or_resume():
     prompt_end_tables = actual.tables
     prompt_end = active.snapshot(prompt_end_tables, STATE_LIVE_SLOT)
     for index in range(4):
-        actual = active.step("source", source_streams)
+        # The fourth decode ends the request: its records fold into its live
+        # block, which the finish publishes.
+        actual = active.step("source", source_streams, ends=index == 3)
         for group in KIMI_STATE_GROUPS:
             row = actual.tables[group][0]
             if index == 0:
@@ -432,7 +467,7 @@ def test_scheduler_recycles_unpublished_state_without_changing_kda_or_resume():
     reference = _NumericalReference(active.kernel, resume_streams)
     reference.step(0, _PROMPT_TOKENS)
     active.submit("resume", resume_tokens, shared_tokens + 7)
-    actual = active.step("resume", resume_streams)
+    actual = active.step("resume", resume_streams, ends=False)
     assert actual.begin == _PROMPT_TOKENS
     for group in KIMI_STATE_GROUPS:
         assert (
@@ -441,9 +476,9 @@ def test_scheduler_recycles_unpublished_state_without_changing_kda_or_resume():
         )
     _assert_steps_match(actual, reference.step(actual.begin, actual.end))
     while active.computed["resume"] < shared_tokens + 7:
-        actual = active.step("resume", resume_streams)
+        actual = active.step("resume", resume_streams, ends=False)
         _assert_steps_match(actual, reference.step(actual.begin, actual.end))
-    actual = active.step("resume", resume_streams)
+    actual = active.step("resume", resume_streams, ends=False)
     _assert_steps_match(actual, reference.step(actual.begin, actual.end))
     for key, state in active.snapshot(prompt_end_tables, STATE_LIVE_SLOT).items():
         assert torch.equal(

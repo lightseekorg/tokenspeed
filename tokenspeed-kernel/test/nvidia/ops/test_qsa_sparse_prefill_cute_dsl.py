@@ -24,8 +24,10 @@ from dataclasses import replace
 
 import pytest
 import torch
-from qsa_fp8_prefill_reference import reference as fp8_reference
-from tokenspeed_kernel.numerics.torch.attention.qsa import torch_qsa_selected_attention
+from tokenspeed_kernel.numerics.torch.attention.qsa import (
+    qsa_fp8_prefill_attention,
+    torch_qsa_selected_attention,
+)
 from tokenspeed_kernel.ops.attention.qsa import (
     QSASparseMetadata,
     QSAWorkspace,
@@ -160,7 +162,7 @@ def _call(case, *, scales, override):
 
 def _reference(case, scales):
     q, k, v, slots, _ = case
-    return fp8_reference(
+    return qsa_fp8_prefill_attention(
         q,
         k,
         v,

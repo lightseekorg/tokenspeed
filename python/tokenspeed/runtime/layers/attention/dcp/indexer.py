@@ -20,11 +20,14 @@
 
 """Distributed sparse selection over sharded Index-K storage."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
     DSAIndexCandidatePages,
+    dsa_decode_index_candidates,
+    dsa_decode_index_candidates_supported,
     dsa_index_candidates,
     dsa_index_candidates_accepts_pages,
     dsa_merge_candidates,
@@ -36,31 +39,45 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     pack_index_candidates,
 )
 
+# Cache-placement ops are portable Triton with no registry entry to dispatch through.
+from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
+    virtual_pages_to_local_table,
+)
+
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
+    all_gather_float_words_single,
     all_gather_single,
     all_to_all_single,
+    gather_owned_topk,
+    supports_gather_owned_topk,
 )
-from tokenspeed.runtime.layers.attention.dcp.placement import (
-    CachePlacement,
-    resolve_cache_slots,
-)
+from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
 # Some leaves offset logits rows in int32: a tile's padded logits stay < 2**31.
 _MAX_TILE_LOGITS = 1 << 31
-_LOGITS_ROW_PADDING = 256
+# DeepGEMM rows align to both 384-token splits and 1024-byte stores.
+_LOGITS_ROW_ALIGNMENT_BYTES = 3072
 
 
 def _tile_rows(
-    rows: int, columns: int, page_size: int, max_logits_bytes: int | None
+    rows: int,
+    columns: int,
+    page_size: int,
+    max_logits_bytes: int | None,
+    *,
+    logits_dtype: torch.dtype,
 ) -> int:
     """Query rows per candidate tile: the logits budget, else every row,
     never more than 32-bit logits offsets allow."""
     width = columns * page_size
-    limit = max(1, _MAX_TILE_LOGITS // (width + _LOGITS_ROW_PADDING))
+    element_bytes = 2 if logits_dtype == torch.bfloat16 else 4
+    alignment = _LOGITS_ROW_ALIGNMENT_BYTES // element_bytes
+    padded_width = (width + alignment - 1) // alignment * alignment
+    limit = max(1, _MAX_TILE_LOGITS // padded_width)
     if max_logits_bytes is not None and max_logits_bytes > 0:
-        limit = min(limit, max(1, max_logits_bytes // (width * 4)))
+        limit = min(limit, max(1, max_logits_bytes // (width * element_bytes)))
     return min(rows, limit)
 
 
@@ -107,6 +124,7 @@ def _owned_tile_rows(
     max_logits_bytes: int | None,
     *,
     row_owner: bool,
+    logits_dtype: torch.dtype,
 ) -> int:
     """Query rows per candidate tile over pages planned ``columns`` wide.
 
@@ -115,7 +133,9 @@ def _owned_tile_rows(
     (``row_owner`` or not, see :func:`_exchange_rows`) fits, or to the
     table-width tile where that is larger: no exchange grows past the
     table-width plan's."""
-    tile_rows = _tile_rows(rows, columns, page_size, max_logits_bytes)
+    tile_rows = _tile_rows(
+        rows, columns, page_size, max_logits_bytes, logits_dtype=logits_dtype
+    )
     exchange_rows = _exchange_rows(
         rows, 1, degree, topk, max_logits_bytes, row_owner=row_owner
     )
@@ -197,9 +217,8 @@ def merge_index_candidates_row_owner(
     every rank's candidates with the kernel the all-gather path uses, and two
     all-gathers (positions, then counts) return every row's selection to
     every rank. A row's merge reads the same rank-major candidates as on the
-    all-gather path, so the selection is the same up to the order of equal
-    scores, which neither path prescribes. Every rank must call with the same
-    ``rows`` and record shape.
+    all-gather path, so the selection is the same. Every rank must call with
+    the same ``rows`` and record shape.
 
     Args:
         records: This rank's packed candidates
@@ -272,6 +291,7 @@ class DCPIndexMetadata:
     causal_lens: torch.Tensor
     pages: DSAIndexCandidatePages | None
     placement: CachePlacement
+    logits_dtype: torch.dtype
     columns: int | None = None
     index_k_format: str | None = None
 
@@ -284,8 +304,15 @@ _PAGES_BYTES_PER_COLUMN = 8
 def _local_index_table(
     page_table: torch.Tensor, placement: CachePlacement, page_size: int
 ) -> torch.Tensor:
-    slots, owned = resolve_cache_slots(page_table.long() * page_size, placement)
-    return torch.where(owned, slots // page_size, -1).to(torch.int32)
+    if placement.block_granularity % page_size:
+        raise ValueError("a KVP index table needs whole pages per cache block")
+    return virtual_pages_to_local_table(
+        page_table,
+        pages_per_block=placement.block_granularity // page_size,
+        virtual_block_count=placement.virtual_block_count,
+        degree=len(placement.group),
+        rank=placement.rank,
+    )
 
 
 def _owned_columns(
@@ -296,6 +323,7 @@ def _owned_columns(
     local_table: torch.Tensor,
     page_size: int,
     index_k_format: str | None,
+    logits_dtype: torch.dtype,
 ) -> int | None:
     """The owned width to tile by, or ``None`` for the table's width.
 
@@ -304,7 +332,12 @@ def _owned_columns(
     its logits by the whole table, so it keeps the table's width.
     """
     if columns is None or not dsa_index_candidates_accepts_pages(
-        q, weights, index_k_cache, page_size=page_size, index_k_format=index_k_format
+        q,
+        weights,
+        index_k_cache,
+        page_size=page_size,
+        index_k_format=index_k_format,
+        logits_dtype=logits_dtype,
     ):
         return None
     if columns <= 0:
@@ -320,6 +353,7 @@ def build_dcp_index_metadata(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
     columns: int | None = None,
@@ -339,9 +373,16 @@ def build_dcp_index_metadata(
     """
     local_table = _local_index_table(page_table, placement, page_size)
     query_requests = query_requests.contiguous()
-    causal_lens = causal_lens.contiguous()
+    causal_lens = causal_lens.to(torch.int32).contiguous()
     columns = _owned_columns(
-        columns, q, weights, index_k_cache, local_table, page_size, index_k_format
+        columns,
+        q,
+        weights,
+        index_k_cache,
+        local_table,
+        page_size,
+        index_k_format,
+        logits_dtype,
     )
     pages = None
     if (
@@ -358,6 +399,7 @@ def build_dcp_index_metadata(
             page_size=page_size,
             columns=columns,
             index_k_format=index_k_format,
+            logits_dtype=logits_dtype,
         )
     return DCPIndexMetadata(
         page_table,
@@ -366,6 +408,7 @@ def build_dcp_index_metadata(
         causal_lens,
         pages,
         placement,
+        logits_dtype,
         columns,
         index_k_format,
     )
@@ -379,6 +422,7 @@ def select_dsa_topk(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    logits_dtype: torch.dtype,
     placement: CachePlacement,
     page_size: int,
     topk: int,
@@ -397,7 +441,7 @@ def select_dsa_topk(
 
     Metadata has global positions throughout. Only cache addresses are local;
     global Top-K precedes the attention-side ownership mask and LSE reduction.
-    Query tiling targets logical FP32 logits for both prefill and decode;
+    Query tiling targets logical logits in the requested dtype;
     kernel padding and selection scratch require additional memory.
     A ``max_logits_bytes`` of ``None`` or ``0`` scores all rows in one tile,
     up to the 2**31 logits elements that 32-bit row offsets address, and
@@ -443,6 +487,7 @@ def select_dsa_topk(
             causal_lens,
             None,
             placement,
+            logits_dtype,
             _owned_columns(
                 columns,
                 q,
@@ -451,6 +496,7 @@ def select_dsa_topk(
                 local_table,
                 page_size,
                 index_k_format,
+                logits_dtype,
             ),
             index_k_format,
         )
@@ -461,6 +507,7 @@ def select_dsa_topk(
         or metadata.page_table.shape != page_table.shape
         or metadata.query_requests.shape != (q.shape[0],)
         or metadata.index_k_format != index_k_format
+        or metadata.logits_dtype != logits_dtype
     ):
         raise ValueError(
             "DCP index metadata was built for another placement, table or rows"
@@ -469,7 +516,9 @@ def select_dsa_topk(
     degree = len(placement.group)
     # One rank merges its rows alone either way.
     row_owner = row_owner and degree > 1
-    tile_rows = _tile_rows(rows, table_columns, page_size, max_logits_bytes)
+    tile_rows = _tile_rows(
+        rows, table_columns, page_size, max_logits_bytes, logits_dtype=logits_dtype
+    )
     if metadata.columns is not None:
         tile_rows = _owned_tile_rows(
             rows,
@@ -480,6 +529,7 @@ def select_dsa_topk(
             topk,
             max_logits_bytes,
             row_owner=row_owner,
+            logits_dtype=logits_dtype,
         )
     exchange_rows = _exchange_rows(
         rows, tile_rows, degree, topk, max_logits_bytes, row_owner=row_owner
@@ -564,6 +614,7 @@ def _tile_pages(
         page_size=page_size,
         columns=metadata.columns,
         index_k_format=metadata.index_k_format,
+        logits_dtype=metadata.logits_dtype,
     )
     if pages is None:
         raise RuntimeError(
@@ -612,6 +663,84 @@ def _score_rows(
             else 1
         ),
         index_k_format=metadata.index_k_format,
+        logits_dtype=metadata.logits_dtype,
+    )
+
+
+def _score_owned_rows(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    metadata: DCPIndexMetadata,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+    q_scales: torch.Tensor | None,
+    query_group_size: int,
+    scores_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score the owned top-k's decode rows into their local candidates.
+
+    The KVP decode candidates op serves them where it can (BF16 queries, no
+    mandatory windows, planned pages), else :func:`_score_rows` in one tile.
+    Host values only, the same on every rank.
+    """
+    rows = q.shape[0]
+    pages = _tile_pages(q, weights, index_k_cache, metadata, 0, rows, page_size)
+    # A plane without a stated format holds its dtype's; mxfp4 is always stated.
+    index_k_format = metadata.index_k_format or (
+        "bf16" if index_k_cache.dtype == torch.bfloat16 else "fp8_scaled"
+    )
+    if (
+        pages is not None
+        and metadata.logits_dtype == torch.float32
+        and q_scales is None
+        and q.dtype == torch.bfloat16
+        and initial_tokens == 0
+        and local_tokens == 0
+        and dsa_decode_index_candidates_supported(
+            requests=rows // query_group_size,
+            index_heads=q.shape[1],
+            head_dim=q.shape[2],
+            page_size=page_size,
+            topk=topk,
+            query_group_size=query_group_size,
+            index_k_format=index_k_format,
+            solution=None,
+        )
+    ):
+        return dsa_decode_index_candidates(
+            q,
+            weights,
+            index_k_cache,
+            pages,
+            row_lengths=metadata.causal_lens,
+            query_group_size=query_group_size,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            index_k_format=index_k_format,
+            solution=None,
+            scores_out=scores_out,
+        )
+    return _score_rows(
+        q,
+        weights,
+        index_k_cache,
+        metadata,
+        0,
+        rows,
+        page_size=page_size,
+        topk=topk,
+        softmax_scale=softmax_scale,
+        initial_tokens=initial_tokens,
+        local_tokens=local_tokens,
+        q_scales=q_scales,
+        query_group_size=query_group_size,
+        scores_out=scores_out,
     )
 
 
@@ -627,7 +756,10 @@ def owned_dsa_topk_fits(
     rank with the scores, serves ``metadata``'s rows in one tile. Host values
     only, the same on every rank."""
     columns = metadata.columns or metadata.local_page_table.shape[1]
-    if _tile_rows(rows, columns, page_size, None) < rows:
+    if (
+        _tile_rows(rows, columns, page_size, None, logits_dtype=metadata.logits_dtype)
+        < rows
+    ):
         return False
     return dsa_select_owned_candidates_supported(
         ranks=len(metadata.placement.group),
@@ -649,6 +781,7 @@ def select_owned_dsa_topk(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
+    rider_ready: Callable[[], None] | None,
     q_scales: torch.Tensor | None,
     query_group_size: int,
     out: torch.Tensor,
@@ -661,7 +794,9 @@ def select_owned_dsa_topk(
     Only the candidates' scores are gathered: every rank derives the same
     k-th score from all of them and keeps its own candidates through it, so
     positions never leave their rank. ``rider`` bytes of every row ride the
-    same all-gather, saving a later gather of the same rows.
+    same all-gather, saving a later gather of the same rows. Where the group's
+    backend merges the candidates itself (:func:`supports_gather_owned_topk`),
+    the rider rides that exchange, which moves only the scores near the k-th.
 
     Args:
         q: Index queries ``[rows, index_heads, head_dim]``, BF16, or FP8 E4M3
@@ -680,6 +815,9 @@ def select_owned_dsa_topk(
         local_tokens: Trailing tokens of each row's window always selected.
         rider: Contiguous uint8 ``[rows, width]`` of this rank, ``width`` a
             multiple of 4, or None.
+        rider_ready: Called once the scores are enqueued and before
+            ``rider`` is read, to order the current stream after the
+            rider's producer; None when ``rider`` is already ordered.
         q_scales: FP32 ``[rows, index_heads]`` scales of FP8 queries, int32
             UE8M0 scale words of mxfp4 ones, or None.
         query_group_size: Consecutive rows of one request's verify window,
@@ -710,6 +848,25 @@ def select_owned_dsa_topk(
             "multiple of 4"
         )
     group = metadata.placement.group
+    rider_bytes = 0 if rider is None else rider.shape[1]
+    if len(group) > 1 and supports_gather_owned_topk(rows, topk, group, rider_bytes):
+        return _merge_owned_dsa_topk(
+            q,
+            weights,
+            index_k_cache,
+            metadata,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            rider=rider,
+            rider_ready=rider_ready,
+            q_scales=q_scales,
+            query_group_size=query_group_size,
+            out=out,
+            lens_out=lens_out,
+        )
     score_bytes = rows * topk * 4
     if len(group) > 1:
         # Every rank's chunk is its scores, then its rider rows, written
@@ -718,17 +875,13 @@ def select_owned_dsa_topk(
             score_bytes + (0 if rider is None else rider.numel()), q, group
         )
         local = send[:score_bytes].view(torch.float32).view(rows, topk)
-        if rider is not None:
-            send[score_bytes:].view(rows, -1).copy_(rider)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=torch.float32)
-    positions, _ = _score_rows(
+    positions, _ = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
@@ -738,12 +891,18 @@ def select_owned_dsa_topk(
         query_group_size=query_group_size,
         scores_out=local,
     )
+    # The rider's producer may run beside the scoring until here.
+    if rider_ready is not None:
+        rider_ready()
+    if len(group) > 1 and rider is not None:
+        send[score_bytes:].view(rows, -1).copy_(rider)
     gathered_rider = None
     if len(group) > 1:
         gathered = torch.empty(
             (len(group), send.numel()), device=q.device, dtype=torch.uint8
         )
-        all_gather_single(gathered.flatten(), send, group)
+        # FP32 scores and the query's float words.
+        all_gather_float_words_single(gathered.flatten(), send, group)
         scores = (
             gathered[:, :score_bytes].view(torch.float32).view(len(group), rows, topk)
         )
@@ -765,6 +924,67 @@ def select_owned_dsa_topk(
         out=out,
         lens_out=lens_out,
     )
+    return out, lens_out, gathered_rider
+
+
+def _merge_owned_dsa_topk(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    metadata: DCPIndexMetadata,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+    rider: torch.Tensor | None,
+    rider_ready: Callable[[], None] | None,
+    q_scales: torch.Tensor | None,
+    query_group_size: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """:func:`select_owned_dsa_topk` through the group backend's merge of
+    every rank's local candidates (:func:`gather_owned_topk`)."""
+    group = metadata.placement.group
+    scores = torch.empty((q.shape[0], topk), device=q.device, dtype=torch.float32)
+    positions, _ = _score_owned_rows(
+        q,
+        weights,
+        index_k_cache,
+        metadata,
+        page_size=page_size,
+        topk=topk,
+        softmax_scale=softmax_scale,
+        initial_tokens=initial_tokens,
+        local_tokens=local_tokens,
+        q_scales=q_scales,
+        query_group_size=query_group_size,
+        scores_out=scores,
+    )
+    gathered_rider = None
+    if rider is not None:
+        # The rider's producer may run beside the scoring until here.
+        if rider_ready is not None:
+            rider_ready()
+        gathered_rider = torch.empty(
+            (len(group), *rider.shape), device=q.device, dtype=torch.uint8
+        )
+    gather_owned_topk(
+        scores,
+        positions,
+        metadata.local_page_table,
+        metadata.query_requests,
+        group,
+        page_size=page_size,
+        out=out,
+        lens_out=lens_out,
+        rider=rider,
+        gathered_rider=gathered_rider,
+    )
+    if rider is None and rider_ready is not None:
+        rider_ready()
     return out, lens_out, gathered_rider
 
 

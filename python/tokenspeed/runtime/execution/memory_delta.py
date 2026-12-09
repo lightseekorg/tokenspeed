@@ -26,17 +26,19 @@ import gc
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class DeviceMemoryModule(Protocol):
-    """The slice of a torch device module the observer reads free memory through."""
+    """The slice of a torch device module the observer reads memory through."""
 
     def synchronize(self, device: int) -> None: ...
 
     def empty_cache(self) -> None: ...
 
     def mem_get_info(self, device: int) -> tuple[int, int]: ...
+
+    def memory_snapshot(self) -> list[dict[str, Any]]: ...
 
 
 class MemoryDeltaObserver(Protocol):
@@ -49,11 +51,26 @@ class MemoryDeltaObserver(Protocol):
 
 @dataclass
 class DriverMemoryDeltaObserver:
-    """Measure regions against synchronized driver-reported free memory."""
+    """Measure regions against synchronized driver-reported free memory.
+
+    Beside each region's driver delta (``samples``), record how much the
+    caching allocator's default pool, the one outside every graph pool, grew
+    over it (``default_pool_samples``): blocks a region leaves live there
+    reach the driver reading too.
+    """
 
     device_module: DeviceMemoryModule
     gpu_id: int
     samples: dict[str, list[int]] = field(default_factory=dict)
+    default_pool_samples: dict[str, list[int]] = field(default_factory=dict)
+
+    def _default_pool_bytes(self) -> int:
+        """Bytes the allocator's default pool reserves on this device."""
+        return sum(
+            segment["total_size"]
+            for segment in self.device_module.memory_snapshot()
+            if segment["device"] == self.gpu_id and segment["segment_pool_id"] == (0, 0)
+        )
 
     @contextmanager
     def measure(self, series: str) -> Iterator[None]:
@@ -62,6 +79,7 @@ class DriverMemoryDeltaObserver:
         gc.collect()
         self.device_module.empty_cache()
         free_before = int(self.device_module.mem_get_info(self.gpu_id)[0])
+        default_pool_before = self._default_pool_bytes()
 
         yield
 
@@ -71,6 +89,9 @@ class DriverMemoryDeltaObserver:
         self.device_module.empty_cache()
         free_after = int(self.device_module.mem_get_info(self.gpu_id)[0])
         self.samples.setdefault(series, []).append(free_before - free_after)
+        self.default_pool_samples.setdefault(series, []).append(
+            self._default_pool_bytes() - default_pool_before
+        )
 
 
 @dataclass(frozen=True)

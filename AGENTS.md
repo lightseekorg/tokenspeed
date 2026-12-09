@@ -143,6 +143,8 @@ change.
 * `docs/design/unified_path.md` — the unified decode path: one
   refresh-in-place metadata contract for eager and CUDA-graph decode, the
   padding contract, buffer sizing, and what stays graph-only.
+* `docs/design/full-vocabulary-output.md` — opt-in binary head/tail rows,
+  accepted-token alignment, decode graph slices, and P/D first-token ownership.
 * `docs/design/attention-prologue.md` — the one entry between projections
   and core attention: QK norm, RoPE, quantization, and the KV write, the
   numerics contract every solution meets, and who writes the cache.
@@ -174,6 +176,12 @@ change.
 * `tokenspeed` runtime dependencies should stay vendor-neutral.
 * Runtime code should use `tokenspeed-kernel` as its only kernel package
   boundary.
+* For multi-silicon support (CUDA, ROCm, and NPU), keep
+  `python/tokenspeed/runtime/` hardware-agnostic and portable. Avoid `if`/`else`
+  branches based on device type wherever possible. Put device-specific
+  branching and implementations in `tokenspeed-kernel`,
+  `tokenspeed-kernel-amd`, and `tokenspeed-kernel-npu`, behind the common
+  kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware

@@ -1,5 +1,12 @@
 # Sampling kernels
 
+## Packed grammar masks on Ascend
+
+The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation
+tests each bit on the vector cores and fills disallowed logits with negative
+infinity. It uses only device operations during graph capture, so replay reads
+the current mask even when the preceding batch allowed every token.
+
 ## CUDA fused Top-K / Top-P
 
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
@@ -20,6 +27,17 @@ The same synchronization is required for eager execution and graph replay.
 `test/nvidia/ops/test_sampling_topk_sync.py` runs the real radix kernel with
 delayed global histogram atomics. It checks bucket counts, stable Top-K results
 and Top-P counter integrity for uniform and K+1 boundary inputs in both modes.
+
+The bucket counts also hold only while every radix pass reads the same input.
+With programmatic dependent launch (PDL), a kernel may start before the
+preceding kernel's stores are visible, and the softmax kernels signal launch
+completion while other threads of the block are still storing probabilities.
+Every kernel of the pipeline therefore calls `cudaGridDependencySynchronize()`
+before it touches global memory. A pass that histograms a row while softmax is
+still writing it counts values the later passes no longer see, which exceeds
+the output capacity in the same way as an undercount. `test/nvidia/ops/test_sampling_topk_pdl.py` runs the pipeline behind
+a producer that signals launch completion before it stores the probabilities,
+and checks the renormalized rows and the Top-P input pointers in both modes.
 
 ## Packed probability sampling (`packed_verify.py`)
 
@@ -136,6 +154,33 @@ path the only difference is the FP32 summation order of the bias, which can
 flip a BF16 rounding and so a near-tie. In-shard exact ties go to the lowest
 id; `distributed_argmax`'s per-thread scan does not guarantee that.
 
+## Sampled DSpark Markov step (`dspark_markov_softmax`, `dspark_probs_scatter_and_sample`)
+
+When `--enable-speculative-sampling` is active on V4.1 DSpark, each draft step
+draws stochastically (or takes the canonical one-hot `top_k == 1` argmax) and
+records normalized FP32 probabilities in `RuntimeStates.draft_probs`.
+
+* `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
+  FP32-accumulated bigram projection (`embedding @ projection.T`), addition to
+  `base_logits[:, step]`, per-row temperature scaling (`exp2`), and
+  normalization into a single preallocated `workspace.probs` buffer (writing
+  `1.0` at the lowest-index argmax for `top_k == 1`), optionally prefetched
+  from pool scalars on step 0. The projection uses
+  `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
+  FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
+  inputs.
+* Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
+  with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
+  `workspace.probs` using static scratch, leaving greedy and uncut rows
+  untouched.
+* `dspark_probs_scatter_and_sample` scatters normalized probabilities directly
+  into `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for
+  tables above `2**31` elements), scans per-block masses, draws tokens using
+  the same `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
+  `CDF > u * mass` rule as `packed_verify.py` (with lowest-index argmax
+  fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
+  bigram embedding into `workspace.markov_embed`.
+
 ## Synthetic verify outputs (`write_synthetic_verify_outputs`)
 
 A benchmark run with a synthetic acceptance length `L` replaces each verify
@@ -145,3 +190,117 @@ and `L - 1` accepted drafts. The target token is either given per row or read
 from the row's target predictions at column `L - 1`, and `L` past the verify
 width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
+
+For sampled verification, `sample_synthetic_targets` reads each request's
+target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
+sampling reduces candidates per vocabulary block, then selects the winner.
+Its two launches use temporary block-sized scratch rather than a full CDF;
+the ordinary verifier still runs before the synthetic output override.
+
+## Vocabulary-parallel top-k
+
+`VocabParallelTopK` and ordinary sampling share the `vocab_shard_topk` entry.
+Dispatch uses the requested mask, softcap and additional outputs. On
+SM 10.0, 10.3 and 10.7, uncapped, unmasked pair output with at least 8192 shard
+columns and `9 <= k <= 2048` uses GVR at any row count for BF16, FP16 and FP32;
+narrower shards, `k <= 8`, and `k > 2048` stay on Triton. The lower cutoffs
+(`n >= 8192`, `k >= 9`) are measured SM 10.0 / SM 10.3 performance choices,
+while `k <= 2048` matches the validated GVR envelope. Hopper (SM 9.0) and
+other architectures use the portable Triton implementation. GVR's underlying
+prefill engine also has SM90 plans, but its vocabulary adapter has not been
+validated on Hopper and is registered for SM 10.0, 10.3 and 10.7.
+
+Candidate buffers and selection sizes derive from `k`. Each tile selects a
+power-of-two candidate count, at least four for GVR's output alignment and
+no larger than the padded tile width; the final kernel writes exactly `k`
+pairs. Non-power-of-two `k` uses the same path.
+
+Each GVR tile holds up to 32768 columns for 16-bit logits
+and 28672 for FP32. For 16-bit inputs
+the selection key encodes the scaled score, rounded to the logits dtype, and
+the reversed local column index. For FP32 inputs GVR selects on the upper 24
+bits of the ordered score. If it selected only part of the cutoff bin, the
+remaining eight bits and the token ID determine which members survive.
+When a block keeps every lane, the correction merges its candidates
+incrementally instead of compiling one tile-wide sorting network.
+
+The final kernel merges tile winners and writes descending scores and global
+token IDs into the FP32 rows that the tensor-parallel all-gather consumes.
+Lower token IDs win ties.
+
+The fixed shard width and process PDL setting determine the GVR prefill plans.
+Each GVR call prepares all three row tiers for that setting once, so startup
+warmup compiles them regardless of the dummy batch size and later eager batches
+and CUDA graph replay reuse them. Captured graphs retain their PDL setting.
+Masking, softcapping before selection and full-logit outputs use Triton. The
+ordinary sampler's 64/128-candidate selections use the same capability and
+static shape rules.
+
+## Full-vocabulary binary scores
+
+`full_vocab_sum` folds `[rows, blocks]` FP32 partials in block order, starting
+from block zero. Its Triton leaf parallelizes rows only. The block-sum-exp leaf,
+Torch logarithm and tail logsumexp retain their existing arithmetic.
+`full_vocab_head` combines the head gather and its explicit FP32 subtraction
+form in one launch, including negative cross-entropy's sign-bit flip for
+non-NaN results. Head and pack share that arithmetic, preserving Torch's NaN
+representation as well as signed zero.
+`full_vocab_pack` gathers the prediction row and writes the sampled ID, tail
+bits, head IDs, head bits and private sampled-score bits in one launch. Both
+helpers have Torch reference leaves; GPU dispatch uses the kernel registry.
+The fused head and pack leaves are selected on NVIDIA. AMD keeps the Torch
+leaves because its fused subtraction does not preserve Torch's exceptional
+NaN payload/sign bits. The full-vocabulary output contract is unchanged.
+
+Row counts and strides are runtime inputs; only vocabulary geometry, K and
+subtraction form specialize the helpers. No helper keeps persistent buffers.
+The full output/ownership contract is in
+[full-vocabulary output](../../../../../docs/design/full-vocabulary-output.md).
+
+
+### Selected full-vocabulary rows
+
+Optional SM90/Torch 2.9.0 leaves defer exact head/tail scoring until GPU acceptance
+and stop trimming are known. A fixed-size source-row mask preserves graph shapes;
+blocks skip inactive rows without downloading a row count. The normalizer remains
+available before sampling for scalar-logprob reuse. Raw logits are copied before
+the sampler can overwrite them.
+
+The CUDA Top-K keeps the matching Torch radix/gather/sort semantics. Tail head IDs
+are a bitset loaded by the matching ATen max and sum reduction trees; the exp
+transform is fused into sum loads. The final sum write applies CUDA `logf`, then
+separately rounded addition and subtraction, without changing the reduction tree.
+Its inputs are original logits; the full normalizer's `(row_max + log_z)`
+addition also runs in this write, preserving the reference expression's rounding.
+Head-bitset clearing and marking share a CTA. There is no probability-complement
+tail and no row compaction that changes the reduction's launch geometry. Full-row scoring can
+reuse Top-K's maximum, with a GPU first-index fallback for zero/non-finite values.
+The copied PyTorch selection code and its license live under `thirdparty/cuda`.
+See `docs/design/full-vocabulary-output.md` for the build command and bounds.
+
+`full_vocab_pack` also accepts an absent materialized head and computes its
+selected scores in the packing kernel. `FullVocabScores.logprobs` materializes
+a head for inspection; normal packing avoids that launch and allocation.
+Explicitly supplied head values still retain their original bits.
+
+
+## Packed chain verification (`sonic`)
+
+`sonic.verify` accepts an optional CSR `query_start_loc` (`[B + 1]`, int32/int64)
+alongside packed target logits `[rows, V]` and fixed-width `[B, g + 1]` /
+`[B, 1]` control tensors (`drafted`, `accepted`; exposed by
+`SonicSamplingBackend.verify` as `(predict, accept_lengths)`). Reduction,
+multistep bitpack/unpack, TP candidate sharding, and verification resolve
+`(batch_id, step_id)` from `query_start_loc` without host compaction:
+
+* Target logit rows `r >= query_start_loc[batch_size]` (graph padding tail) and
+  requests with `query_start_loc[b + 1] <= query_start_loc[b]` skip target reads;
+  empty requests write `accepted = -1` and zeroed `drafted` (which
+  `SonicSamplingBackend.verify` exposes as `accept_lengths = 0` and zeroed
+  `predict`).
+* Shortened request windows `1 <= c_b < g + 1` evaluate steps `0..c_b - 1`, keep
+  step `c_b - 1` as the bonus target step without drafting past
+  `candidates[b, c_b - 1]`, and zero unused trailing columns `drafted[b, c_b:]`.
+* Sampling metadata (`vocab_mask`, `draft_probs`, `top_p`, `min_p`, `top_k`,
+  `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
+  paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.

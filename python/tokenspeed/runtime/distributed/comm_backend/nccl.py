@@ -296,7 +296,10 @@ class NcclBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
+        _ = safe
         """NCCL token_all_gather with padding for uneven token distribution.
 
         Pads each rank's slice to max_tokens rows, all-gathers, then strips padding.

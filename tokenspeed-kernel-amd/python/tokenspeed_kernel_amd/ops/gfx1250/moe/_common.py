@@ -136,9 +136,6 @@ class StridedLayout:
     def name(self):
         return "STRIDED"
 
-    def swizzle_block_shape(self, block_shape):
-        return block_shape
-
     def order(self, rank: int) -> list[int]:
         """
         Returns the minor->major dimension order for a given tensor rank.

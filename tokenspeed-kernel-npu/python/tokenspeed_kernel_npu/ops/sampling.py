@@ -143,12 +143,121 @@ def verify_chain_greedy(
 
 min_p_renorm_prob = torch.ops.custom.npu_min_p_renorm
 
+_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_NATIVE_SCORE_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def _native_prepare_sampling_scores():
+    return getattr(torch.ops.custom, "npu_prepare_sampling_scores", None)
+
+
+def _torch_prepare_sampling_scores(
+    logits: torch.Tensor,
+    pool_indices: torch.Tensor,
+    counts: torch.Tensor,
+    logit_bias: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    candidates: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply pooled penalties, logit bias, and temperature scaling in FP32."""
+    scores = logits.float()
+    if scores.shape[0] == 0:
+        return scores
+    slots = pool_indices.long()
+    if candidates is not None and candidates.shape[1] > 1:
+        slots = torch.repeat_interleave(slots, candidates.shape[1], dim=0)
+    row_counts = counts.index_select(0, slots)
+    if candidates is not None and candidates.shape[1] > 1:
+        bs, width = candidates.shape
+        vocab = row_counts.shape[1]
+        positions = torch.arange(width, device=candidates.device)
+        drafts = candidates[:, 1:].long()
+        valid = (drafts >= 0) & (drafts < vocab)
+        weights = (positions[:, None] >= positions[None, 1:]) & valid[:, None, :]
+        indices = drafts.clamp(0, vocab - 1)[:, None, :].expand_as(weights)
+        row_counts.view(bs, width, vocab).scatter_add_(
+            2, indices, weights.to(row_counts.dtype)
+        )
+    active = row_counts > 0
+    rep = repetition_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    freq = frequency_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    pres = presence_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    scales = torch.where(active, rep.expand_as(scores), torch.ones_like(scores))
+    scores = torch.where(scores > 0, scores / scales, scores * scales)
+    scores = (
+        scores
+        - freq * row_counts.to(scores.dtype)
+        - pres * active.to(scores.dtype)
+        + logit_bias.index_select(0, slots)
+    )
+    return scores / temperature.index_select(0, slots).float().unsqueeze(-1)
+
+
+def prepare_sampling_scores(
+    logits: torch.Tensor,
+    pool_indices: torch.Tensor,
+    counts: torch.Tensor,
+    logit_bias: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    candidates: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply pooled penalties, logit bias, and temperature scaling on Ascend.
+
+    Leaves input logits available for selected-token logprobs.
+
+    Uses ``torch.ops.custom.npu_prepare_sampling_scores`` when provided by
+    ``flash_ops`` for BF16/FP32 NPU logits, and falls back to the portable
+    FP32 Torch implementation otherwise.
+    """
+    if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
+        raise ValueError(
+            f"prepare_sampling_scores requires 2D float logits, "
+            f"got shape={tuple(logits.shape)} dtype={logits.dtype}"
+        )
+    if logits.shape[0] == 0:
+        return logits.float()
+    native_op = _native_prepare_sampling_scores()
+    if (
+        native_op is not None
+        and logits.device.type == "npu"
+        and logits.dtype in _NATIVE_SCORE_DTYPES
+    ):
+        return native_op(
+            logits,
+            pool_indices,
+            counts,
+            logit_bias,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            temperature,
+            candidates,
+        )
+    return _torch_prepare_sampling_scores(
+        logits,
+        pool_indices,
+        counts,
+        logit_bias,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        temperature,
+        candidates,
+    )
+
 
 __all__ = [
     "SamplingWorkspace",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
     "min_p_renorm_prob",
+    "prepare_sampling_scores",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

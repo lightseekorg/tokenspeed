@@ -56,6 +56,82 @@ void record_profile_span(const char* name, std::int64_t begin_ns, std::int64_t e
 
 }  // namespace
 
+namespace {
+
+class RustCacheEventSink final : public tokenspeed::CacheEventSink {
+public:
+    explicit RustCacheEventSink(rust::Box<CacheEventObserver> observer) : observer_(std::move(observer)) {}
+
+    void OnSlotAssigned(const tokenspeed::SlotOwnershipEvent& event) noexcept override {
+        RecordSlot(event, CacheObservationKind::SlotAssigned);
+    }
+
+    void OnSlotReleased(const tokenspeed::SlotOwnershipEvent& event) noexcept override {
+        RecordSlot(event, CacheObservationKind::SlotReleased);
+    }
+
+    void OnPrefixLoadScheduled(const tokenspeed::LoadBackOperation& operation) noexcept override {
+        const auto& metadata = operation.telemetry;
+        CacheObservation value{};
+        value.kind = CacheObservationKind::PrefixLoadScheduled;
+        value.slot = metadata.request_pool_index;
+        value.slot_generation = metadata.slot_generation;
+        value.admission_id = metadata.admission_id;
+        value.op_id = operation.op_id;
+        value.op_generation = metadata.op_generation;
+        Record(value, operation.request_id);
+    }
+
+    void OnRestoreScheduled(const tokenspeed::SnapshotRestoreOperation& operation) noexcept override {
+        const auto& metadata = operation.telemetry;
+        CacheObservation value{};
+        value.kind = CacheObservationKind::RestoreScheduled;
+        value.slot = operation.request_pool_index;
+        value.slot_generation = metadata.slot_generation;
+        value.admission_id = metadata.admission_id;
+        value.slot_previous_admission_id = metadata.slot_previous_admission_id;
+        value.op_id = operation.op_id;
+        value.op_generation = metadata.op_generation;
+        value.previous_slot = metadata.previous_slot;
+        value.previous_slot_generation = metadata.previous_slot_generation;
+        value.restore_sequence = metadata.restore_sequence;
+        value.committed_tokens = metadata.committed_tokens;
+        value.computed_tokens = metadata.computed_tokens;
+        value.prompt_tokens = metadata.prompt_tokens;
+        Record(value, operation.request_id);
+    }
+
+private:
+    void RecordSlot(const tokenspeed::SlotOwnershipEvent& event, CacheObservationKind kind) noexcept {
+        CacheObservation value{};
+        value.kind = kind;
+        value.slot = event.slot;
+        value.slot_generation = event.generation;
+        value.admission_id = event.admission_id;
+        value.slot_previous_admission_id = event.previous_admission_id;
+        Record(value, event.request_id);
+    }
+
+    void Record(CacheObservation value, std::string_view request_id) noexcept {
+        // Borrow bytes rather than manufacturing a Rust string: the receiver
+        // validates the bounded identity before interpreting it as UTF-8.
+        record_cache_observation(*observer_, value,
+            rust::Slice<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(request_id.data()), request_id.size()));
+    }
+
+    rust::Box<CacheEventObserver> observer_;
+};
+
+}  // namespace
+
+std::uint32_t cache_event_protocol_version() {
+    return tokenspeed::kCacheEventProtocolVersion;
+}
+
+void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<CacheEventObserver> observer) {
+    scheduler.SetCacheEventSink(std::make_shared<RustCacheEventSink>(std::move(observer)));
+}
+
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs) {
     std::vector<tokenspeed::RequestSpec> converted;
     {
@@ -65,6 +141,7 @@ void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const Request
         for (const RequestSpec& spec : specs) {
             converted.push_back(tokenspeed::RequestSpec{
                 .request_id = std::string(spec.request_id),
+                .admission_id = spec.admission_id,
                 .session_id = std::string(spec.session_id),
                 .cache_group_id = std::string(spec.cache_group_id),
                 .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
@@ -88,14 +165,36 @@ PeerLeaseView ToView(const tokenspeed::PeerLeaseId& lease) {
     return PeerLeaseView{.reader = rust::String(lease.reader), .id = lease.id};
 }
 
+PeerTier ToView(tokenspeed::CacheTier tier) {
+    switch (tier) {
+        case tokenspeed::CacheTier::kDevice:
+            return PeerTier::Device;
+        case tokenspeed::CacheTier::kHost:
+            return PeerTier::Host;
+        case tokenspeed::CacheTier::kDisk:
+            return PeerTier::Disk;
+    }
+    throw std::invalid_argument("an unknown cache tier");
+}
+
+tokenspeed::CacheTier FromView(PeerTier tier) {
+    switch (tier) {
+        case PeerTier::Device:
+            return tokenspeed::CacheTier::kDevice;
+        case PeerTier::Host:
+            return tokenspeed::CacheTier::kHost;
+        case PeerTier::Disk:
+            return tokenspeed::CacheTier::kDisk;
+    }
+    throw std::invalid_argument("an unknown peer page tier");
+}
+
 rust::Vec<PeerPageView> ToView(const std::vector<tokenspeed::PeerPage>& pages) {
     rust::Vec<PeerPageView> out;
     out.reserve(pages.size());
     for (const tokenspeed::PeerPage& page : pages) {
-        out.push_back(PeerPageView{.group_id = page.group_id,
-                                   .slot = page.slot,
-                                   .host = page.tier == tokenspeed::CacheTier::kHost,
-                                   .block_id = page.block_id});
+        out.push_back(PeerPageView{
+            .group_id = page.group_id, .slot = page.slot, .tier = ToView(page.tier), .block_id = page.block_id});
     }
     return out;
 }
@@ -114,10 +213,8 @@ std::vector<tokenspeed::PeerPage> FromView(rust::Slice<const PeerPageView> pages
     std::vector<tokenspeed::PeerPage> out;
     out.reserve(pages.size());
     for (const PeerPageView& page : pages) {
-        out.push_back(tokenspeed::PeerPage{.group_id = page.group_id,
-                                           .slot = page.slot,
-                                           .tier = page.host ? tokenspeed::CacheTier::kHost : tokenspeed::CacheTier::kDevice,
-                                           .block_id = page.block_id});
+        out.push_back(tokenspeed::PeerPage{
+            .group_id = page.group_id, .slot = page.slot, .tier = FromView(page.tier), .block_id = page.block_id});
     }
     return out;
 }
@@ -159,9 +256,14 @@ rust::Vec<rust::String> ToRustStrings(const std::vector<std::string>& values) {
 }  // namespace
 
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
-    // The agreed clock first, then the events in the order they arrived.
+    // Advance peer_now_us_ first (without expiring) so holder events answered
+    // against the pre-tick state (Lookup, Pin, Release) stamp against now_us
+    // and promote/release before PeerExports::Expire sweeps stale leases.
+    // Expire then runs before reader events (LookupAnswered, FetchDone) so
+    // coordinated lookup waits past their deadline still time out before stale
+    // answers are delivered, while FetchDone stamps against now_us.
     tokenspeed::ExecutionEvent execution_event;
-    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us});
+    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us, .expire = false});
     for (const PeerEventView& event : events) {
         switch (event.kind) {
             case PeerEventKind::Lookup:
@@ -174,28 +276,56 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
                     .pages = FromView(rust::Slice<const PeerPageView>(event.pages.data(), event.pages.size()))});
                 break;
             case PeerEventKind::Release:
-                execution_event.With(tokenspeed::cache::PeerRelease{.lease = FromView(event.lease), .demote = event.demote});
+                execution_event.With(
+                    tokenspeed::cache::PeerRelease{.lease = FromView(event.lease), .demote = event.demote});
                 break;
             case PeerEventKind::LookupAnswered:
-                execution_event.With(
-                    tokenspeed::cache::PeerLookupAnswered{.lease = FromView(event.lease), .num_tokens = event.num_tokens});
+            case PeerEventKind::FetchDone:
+            case PeerEventKind::FetchFrozen:
+            case PeerEventKind::TargetRetired:
                 break;
+        }
+    }
+    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us, .expire = true});
+    for (const PeerEventView& event : events) {
+        switch (event.kind) {
+            case PeerEventKind::Lookup:
+            case PeerEventKind::Pin:
+            case PeerEventKind::Release:
+                break;
+            case PeerEventKind::LookupAnswered:
+                execution_event.With(tokenspeed::cache::PeerLookupAnswered{
+                    .lease = FromView(event.lease),
+                    .num_tokens = event.num_tokens,
+                    .checkpoint = {event.checkpoint.begin(), event.checkpoint.end()}});
+                break;
+            case PeerEventKind::TargetRetired:
+                execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
+                break;
+            case PeerEventKind::FetchFrozen:
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
-                                                                      .num_tokens = event.num_tokens});
+                                                                      .num_tokens = event.num_tokens,
+                                                                      .lease = FromView(event.lease),
+                                                                      .frozen = event.kind == PeerEventKind::FetchFrozen});
                 break;
         }
     }
     scheduler.Advance(execution_event);
 }
 
-PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup) {
-    return ToView(scheduler.AnswerPeerLookup(LookupFromView(lookup)));
+PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup,
+                                  std::size_t pending_new_leases, bool include_disk) {
+    return ToView(scheduler.AnswerPeerLookup(LookupFromView(lookup), pending_new_leases, include_disk));
 }
 
 bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup, std::int32_t num_tokens,
                       rust::Slice<const PeerPageView> pages) {
     return scheduler.PeerPagesMatch(LookupFromView(lookup), num_tokens, FromView(pages));
+}
+
+bool peer_lease_can_pin(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease) {
+    return scheduler.PeerLeaseCanPin(FromView(lease));
 }
 
 bool peer_lease_held(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease) {
@@ -215,7 +345,8 @@ rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler) {
                                      .holder = rust::String(lookup.holder),
                                      .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
                                      .tokens = ToRustVec(lookup.tokens),
-                                     .max_tokens = lookup.max_tokens});
+                                     .max_tokens = lookup.max_tokens,
+                                     .local_tokens = lookup.local_tokens});
     }
     return out;
 }
@@ -234,8 +365,12 @@ PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler) {
                          .pinned_blocks = stats.pinned_blocks,
                          .looking_requests = stats.looking_requests,
                          .landing_requests = stats.landing_requests,
+                         .frozen_targets = stats.frozen_targets,
+                         .frozen_blocks = stats.frozen_blocks,
                          .landed_tokens = stats.landed_tokens,
-                         .failed_landings = stats.failed_landings};
+                         .failed_landings = stats.failed_landings,
+                         .unused_host_landings = stats.unused_host_landings,
+                         .frozen_landings = stats.frozen_landings};
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler, bool allow_prefill,
@@ -305,9 +440,14 @@ void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> e
 
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
-                  rust::Slice<const StorageDoneView> done, rust::Slice<const CacheEvent> cache_events) {
+                  rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
+                  bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
+                  rust::Slice<const CacheEvent> cache_events) {
+    if (disk_degraded) scheduler.DisableDisk();
+    for (auto op_id : disk_quarantined) scheduler.QuarantineDiskOperation(op_id);
     // One batch, in the order the Python hooks built it: the storage clock,
-    // the cancellations, the storage completions, then the Host copies' ACKs.
+    // the cancellations, the storage and Disk completions, then the Host
+    // copies' ACKs.
     tokenspeed::ExecutionEvent execution_event;
     for (const StorageTickView& tick : ticks) {
         execution_event.With(tokenspeed::cache::StorageTick{
@@ -339,6 +479,13 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
                                                          completion.object_failures.end()),
         });
     }
+    for (const DiskDoneView& completion : disk_done) {
+        execution_event.With(tokenspeed::cache::DiskDone{
+            .op_id = completion.op_id,
+            .success = completion.success,
+            .failed_rows = std::vector<std::size_t>(completion.failed_rows.begin(), completion.failed_rows.end()),
+        });
+    }
     for (const CacheEvent& event : cache_events) {
         switch (event.kind) {
             case CacheEventKind::WriteBackDone:
@@ -352,6 +499,12 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
                 break;
             case CacheEventKind::RestoreDone:
                 execution_event.With(tokenspeed::cache::RestoreDone{.op_id = event.op_id});
+                break;
+            case CacheEventKind::StateCommitDone:
+                execution_event.With(tokenspeed::cache::StateCommitDone{.op_id = event.op_id});
+                break;
+            case CacheEventKind::SharedL2WriteDone:
+                execution_event.With(tokenspeed::cache::SharedL2WriteDone{.op_id = event.op_id});
                 break;
             default:
                 throw std::invalid_argument("unknown cache event kind");
@@ -419,8 +572,13 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
         .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .host_total_blocks = scheduler.HostPoolTotalBlocks(),
+        .host_free_blocks = scheduler.HostPoolFreeBlocks(),
+        .host_cached_entries = scheduler.HostPoolCachedBlocks(),
     };
 }
+
+std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
 
@@ -451,7 +609,8 @@ std::unique_ptr<tokenspeed::KvEventBatch> make_kv_event_batch(rust::Slice<const 
     auto batch = std::make_unique<tokenspeed::KvEventBatch>();
     for (const auto& event : events) {
         const std::span<const std::uint64_t> hashes{event.block_hashes.data(), event.block_hashes.size()};
-        const auto medium = event.host ? tokenspeed::KvEventMedium::kHost : tokenspeed::KvEventMedium::kDevice;
+        if (event.medium >= tokenspeed::kNumKvEventMedia) throw std::invalid_argument("an unknown KV event medium");
+        const auto medium = static_cast<tokenspeed::KvEventMedium>(event.medium);
         if (event.stored) {
             batch->Store(hashes, event.has_parent ? std::optional{event.parent_block_hash} : std::nullopt,
                          {event.token_ids.data(), event.token_ids.size()}, event.block_size, medium);
@@ -514,13 +673,31 @@ bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::St
     return scheduler.CanAbortBeforeAdmission(std::string(request_id));
 }
 
+bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return scheduler.DefersDecodeState(); }
+
+bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler) { return scheduler.DiskHasQuarantined(); }
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
+bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }
+bool storage_progress_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageProgressPending(); }
+std::size_t storage_blocking_quarantined(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.StorageBlockingQuarantined();
+}
+bool storage_non_storage_clearable(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.StorageNonStorageClearable();
+}
+bool can_prepare_storage_clear(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.CanPrepareStorageClear();
+}
 
 StorageStatsView storage_stats(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::StorageStats stats = scheduler.GetStorageStats();
     return StorageStatsView{
         .operations = stats.operations,
         .held_blocks = stats.held_blocks,
+        .retained_operations = stats.retained_operations,
+        .retained_host_blocks = stats.retained_host_blocks,
+        .retained_capacity_exhausted = stats.retained_capacity_exhausted,
+        .retained_capacity_warnings = stats.retained_capacity_warnings,
         .quarantined = stats.quarantined,
         .negative_keys = stats.negative_keys,
         .backup_candidates = stats.backup_candidates,
@@ -538,19 +715,109 @@ StorageStatsView storage_stats(const tokenspeed::Scheduler& scheduler) {
     };
 }
 
+DiskStatsView disk_stats(const tokenspeed::Scheduler& scheduler) {
+    const tokenspeed::DiskStats stats = scheduler.GetDiskStats();
+    return DiskStatsView{
+        .operations = stats.operations,
+        .held_host_blocks = stats.held_host_blocks,
+        .queued_cleanings = stats.queued_cleanings,
+        .waiting_requests = stats.waiting_requests,
+        .ready_requests = stats.ready_requests,
+        .disk_blocks = stats.disk_blocks,
+        .free_disk_parents = stats.free_disk_parents,
+        .written_blocks = stats.written_blocks,
+        .read_blocks = stats.read_blocks,
+        .failed_reads = stats.failed_reads,
+        .failed_writes = stats.failed_writes,
+        .dropped_cleanings = stats.dropped_cleanings,
+        .wait_timeouts = stats.wait_timeouts,
+        .ready_expirations = stats.ready_expirations,
+    };
+}
+
+rust::Vec<CacheReleaseView> cache_release_stats(const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<CacheReleaseView> result;
+    for (const auto& stats : scheduler.GetCacheReleaseStats()) {
+        result.push_back({stats.group_id, stats.tier == tokenspeed::CacheTier::kHost, stats.child_slots, stats.parents});
+    }
+    return result;
+}
+
+GdsStatsView gds_stats(const tokenspeed::Scheduler& scheduler) {
+    const auto stats = scheduler.GetHostCacheStats().gds_evictions;
+    return GdsStatsView{
+        .evicted_units = stats.evicted_units,
+        .retention_rejections = stats.retention_rejections,
+        .demoted_units = stats.demoted_units,
+        .mixed_tier_units = stats.mixed_tier_units,
+        .orphan_blocks = stats.orphan_blocks,
+        .fallback_blocks = stats.fallback_blocks,
+        .fallback_units = stats.fallback_units,
+        .watermark = stats.watermark,
+        .logical_evictions = stats.logical_evictions,
+        .logical_rejections = stats.logical_rejections,
+        .device_copies_released = stats.device_copies_released,
+        .host_copies_reserved = stats.host_copies_reserved,
+        .host_copy_rejections = stats.host_copy_rejections,
+        .host_clean_copies_released = stats.host_clean_copies_released,
+        .disk_recoverable_units = stats.disk_recoverable_units,
+        .disk_route_losses = stats.disk_route_losses,
+        .checkpoint_planned = stats.checkpoint_planned,
+        .checkpoint_allocated = stats.checkpoint_allocated,
+        .checkpoint_materialized = stats.checkpoint_materialized,
+        .checkpoint_published = stats.checkpoint_published,
+        .checkpoint_cancelled = stats.checkpoint_cancelled,
+        .checkpoint_extra_blocks = stats.checkpoint_extra_blocks,
+        .checkpoint_chunk_end_fallbacks = stats.checkpoint_chunk_end_fallbacks,
+        .checkpoint_fresh_rejected = stats.checkpoint_fresh_rejected,
+        .checkpoint_rejected_extra_blocks = stats.checkpoint_rejected_extra_blocks,
+        .checkpoint_rejected_unmeasured = stats.checkpoint_rejected_unmeasured,
+        .committed_plans = stats.committed_plans,
+        .planning_nanoseconds = stats.planning_nanoseconds,
+        .ready_units = stats.ready_units,
+        .device_ready_units = stats.device_ready_units,
+        .pending_units = stats.pending_units,
+        .broken_units = stats.broken_units,
+        .dependency_points = stats.dependency_points,
+        .dependency_ranges = stats.dependency_ranges,
+        .dependency_leaves = stats.dependency_leaves,
+        .host_watermark = stats.host_watermark,
+    };
+}
+
 PrefixHitView prefix_hit_stats(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::HostCacheStats stats = scheduler.GetHostCacheStats();
     return PrefixHitView{
         .prompt_tokens = stats.prefix_hits.prompt_tokens,
         .device_hit_tokens = stats.prefix_hits.device_hit_tokens,
         .host_hit_tokens = stats.prefix_hits.host_hit_tokens,
+        .peer_hit_tokens = stats.prefix_hits.peer_hit_tokens,
+        .host_gain_tokens = stats.prefix_hits.host_gain_tokens,
+        .unresumable_kv_tokens = stats.prefix_hits.unresumable_kv_tokens,
         .l3_hit_tokens = stats.storage_query_hit_tokens,
     };
 }
 
 bool clear_cache(tokenspeed::Scheduler& scheduler) { return scheduler.ClearCache(); }
 
+void cancel_storage_backups(tokenspeed::Scheduler& scheduler) { scheduler.CancelStorageBackups(); }
+void cancel_storage_for_clear(tokenspeed::Scheduler& scheduler) { scheduler.CancelStorageForClear(); }
+
+bool can_clear_cache_retaining_storage(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.CanClearCacheRetainingStorage();
+}
+
+bool clear_cache_retaining_storage(tokenspeed::Scheduler& scheduler) {
+    return scheduler.ClearCacheRetainingStorage();
+}
+
+bool storage_has_retained_operations(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.StorageHasRetainedOperations();
+}
+
 bool clear_l1_cache(tokenspeed::Scheduler& scheduler) { return scheduler.ClearL1Cache(); }
+
+bool can_clear_l1_cache(const tokenspeed::Scheduler& scheduler) { return scheduler.CanClearL1Cache(); }
 
 bool can_clear_cache(const tokenspeed::Scheduler& scheduler) { return scheduler.CanClearCache(); }
 
@@ -560,14 +827,91 @@ std::int32_t max_single_request_tokens(const tokenspeed::Scheduler& scheduler) {
 
 namespace {
 
-ForwardBatchView batch_view(const tokenspeed::ForwardBatch& batch) {
-    rust::Vec<rust::String> request_ids;
-    request_ids.reserve(batch.request_ids.size());
-    for (const std::string& id : batch.request_ids) {
-        request_ids.push_back(rust::String(id));
+rust::Vec<StorageKeyView> to_rust(const std::vector<tokenspeed::CacheKey>& keys) {
+    rust::Vec<StorageKeyView> out;
+    out.reserve(keys.size());
+    for (const tokenspeed::CacheKey& key : keys) {
+        out.push_back(StorageKeyView{.group_id = key.group_id,
+                                     .content_hash = rust::String(key.content_hash.ToString()),
+                                     .page_offset = key.page_offset});
     }
+    return out;
+}
+
+std::vector<std::string> to_std(const rust::Vec<rust::String>& values) {
+    std::vector<std::string> out;
+    out.reserve(values.size());
+    for (const rust::String& value : values) {
+        out.emplace_back(value);
+    }
+    return out;
+}
+
+// Keys of the default namespace: a view carries no other.
+std::vector<tokenspeed::CacheKey> to_std(rust::Slice<const StorageKeyView> keys) {
+    std::vector<tokenspeed::CacheKey> out;
+    out.reserve(keys.size());
+    for (const StorageKeyView& key : keys) {
+        out.push_back(tokenspeed::CacheKey{.group_id = key.group_id,
+                                           .content_hash = tokenspeed::ContentHash{std::string(key.content_hash)},
+                                           .page_offset = key.page_offset});
+    }
+    return out;
+}
+
+// A view's tail. No tail is no tokens and no hash; one without the other is a
+// tail the scheduler and the pool refuse.
+std::optional<tokenspeed::TailPublication> to_tail(std::int32_t tail_tokens, const rust::String& tail_hash) {
+    if (tail_tokens == 0 && tail_hash.empty()) {
+        return std::nullopt;
+    }
+    return tokenspeed::TailPublication{.tail_tokens = tail_tokens,
+                                       .hash = tokenspeed::ContentHash{std::string(tail_hash)}};
+}
+
+}  // namespace
+
+rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+    rust::Vec<SharedL2LookupView> out;
+    for (const tokenspeed::SharedL2Lookup& lookup : scheduler.StartSharedL2Lookups()) {
+        out.push_back(SharedL2LookupView{.request_id = rust::String(lookup.request_id),
+                                         .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
+                                         .tokens = to_rust(lookup.tokens),
+                                         .max_tokens = lookup.max_tokens});
+    }
+    return out;
+}
+
+rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler,
+                                                          rust::Slice<const SharedL2AnswerView> answers) {
+    std::vector<tokenspeed::SharedL2Answer> converted;
+    converted.reserve(answers.size());
+    for (const SharedL2AnswerView& answer : answers) {
+        converted.push_back(tokenspeed::SharedL2Answer{
+            .request_id = std::string(answer.request_id),
+            .ticket = answer.ticket,
+            .num_tokens = answer.num_tokens,
+            .kv_tokens = answer.kv_tokens,
+            .tail = to_tail(answer.tail_tokens, answer.tail_hash),
+            .keys = to_std({answer.keys.data(), answer.keys.size()}),
+            .buckets = to_std({answer.buckets.data(), answer.buckets.size()}),
+            .pool_pages = to_std({answer.pool_pages.data(), answer.pool_pages.size()})});
+    }
+    rust::Vec<SharedL2ProxyBlockView> out;
+    for (const tokenspeed::SharedL2ProxyBlock& block : scheduler.ApplySharedL2Answers(converted)) {
+        out.push_back(SharedL2ProxyBlockView{.group_id = block.group_id,
+                                             .host_block = block.host_block,
+                                             .bucket = block.bucket,
+                                             .pool_page = block.pool_page});
+    }
+    return out;
+}
+
+namespace {
+
+ForwardBatchView batch_view(const tokenspeed::ForwardBatch& batch) {
     return ForwardBatchView{
-        .request_ids = std::move(request_ids),
+        .request_ids = ToRustStrings(batch.request_ids),
         .request_pool_indices = to_rust(batch.request_pool_indices),
         .input_lengths = to_rust(batch.input_lengths),
         .prefill_lengths = to_rust(batch.prefill_lengths),
@@ -579,10 +923,7 @@ ForwardBatchView batch_view(const tokenspeed::ForwardBatch& batch) {
 
 TransferBatchView transfer_view(const tokenspeed::ForwardBatch& batch) {
     TransferBatchView view;
-    view.request_ids.reserve(batch.request_ids.size());
-    for (const std::string& id : batch.request_ids) {
-        view.request_ids.push_back(rust::String(id));
-    }
+    view.request_ids = ToRustStrings(batch.request_ids);
     view.request_pool_indices = to_rust(batch.request_pool_indices);
     view.input_lengths = to_rust(batch.input_lengths);
     view.prefill_lengths = to_rust(batch.prefill_lengths);
@@ -656,10 +997,12 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
 }
 
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
-    // A peer landing's reads start from the fence the data plane reports for
-    // its plan, which may have no other device work: a prefill replica's
-    // landing prepays no decode room, so it zeroes nothing.
-    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() || !plan.peer_fetches.empty()) {
+    // The commit fence is acknowledged from the device, behind the commit, and
+    // a retraction whose image was refused may leave its state folds as the
+    // plan's only device work. Completed prefill remote decodes publish on the
+    // control thread off the forward queue, so they need no device execution.
+    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() ||
+        !plan.state_folds.empty()) {
         return true;
     }
     for (const auto& [group_id, pages] : plan.pages_to_zero) {
@@ -679,9 +1022,21 @@ bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
             }
             continue;
         }
-        // Storage operations run on the host's L3 executor, not the device.
+        // Storage and Disk operations run on the host's executors and shared
+        // L2 ops on its pool client, not the device.
         const auto* cache = std::get_if<tokenspeed::CacheOperation>(&operation);
-        if (cache == nullptr || !std::holds_alternative<tokenspeed::StorageOperation>(*cache)) {
+        if (cache == nullptr || (!std::holds_alternative<tokenspeed::StorageOperation>(*cache) &&
+                                 !std::holds_alternative<tokenspeed::DiskOperation>(*cache) &&
+                                 !std::holds_alternative<tokenspeed::SharedL2Operation>(*cache))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan) {
+    for (const auto& [group_id, pairs] : plan.pages_to_copy) {
+        if (!pairs.empty()) {
             return true;
         }
     }
@@ -731,8 +1086,8 @@ rust::Vec<CacheOpView> plan_cache_ops(const tokenspeed::ExecutionPlan& plan) {
     rust::Vec<CacheOpView> out;
     // One acknowledgment per op id, whatever the batch kind: an L2 batch
     // lists its ops, and a snapshot or restore batch has one op per request.
-    // Storage operations are the L3 executor's, completed through the
-    // storage agreement instead.
+    // Storage and Disk operations are the host executors', completed through
+    // their agreements instead.
     auto append = [&out](CacheOpKind kind, const std::vector<std::uint32_t>& op_ids) {
         for (std::uint32_t op_id : op_ids) {
             out.push_back(CacheOpView{.kind = kind, .op_id = op_id});
@@ -755,10 +1110,18 @@ rust::Vec<CacheOpView> plan_cache_ops(const tokenspeed::ExecutionPlan& plan) {
                 } else if constexpr (std::is_same_v<Batch, tokenspeed::SnapshotRestoreBatch>) {
                     append(CacheOpKind::SnapshotRestore, batch.op_ids);
                 } else {
-                    static_assert(std::is_same_v<Batch, tokenspeed::StorageOperation>, "a new cache batch kind");
+                    // Shared L2 ops are the pool client's: none is
+                    // acknowledged here.
+                    static_assert(std::is_same_v<Batch, tokenspeed::StorageOperation> ||
+                                      std::is_same_v<Batch, tokenspeed::DiskOperation> ||
+                                      std::is_same_v<Batch, tokenspeed::SharedL2Operation>,
+                                  "a new cache batch kind");
                 }
             },
             *cache);
+    }
+    if (plan.state_commit_fence) {
+        out.push_back(CacheOpView{.kind = CacheOpKind::StateCommit, .op_id = *plan.state_commit_fence});
     }
     return out;
 }
@@ -816,19 +1179,227 @@ rust::Vec<StorageOpView> plan_storage_ops(const tokenspeed::ExecutionPlan& plan)
     return out;
 }
 
+rust::Vec<DiskOpView> plan_disk_ops(const tokenspeed::ExecutionPlan& plan) {
+    rust::Vec<DiskOpView> out;
+    const auto copy = [](const auto& values) {
+        rust::Vec<std::decay_t<decltype(values[0])>> out;
+        out.reserve(values.size());
+        for (const auto value : values) {
+            out.push_back(value);
+        }
+        return out;
+    };
+    for (const tokenspeed::Operation& operation : plan.Operations()) {
+        const auto* cache = std::get_if<tokenspeed::CacheOperation>(&operation);
+        const auto* disk = cache == nullptr ? nullptr : std::get_if<tokenspeed::DiskOperation>(cache);
+        if (disk == nullptr) {
+            continue;
+        }
+        out.push_back(DiskOpView{
+            .kind = disk->kind == tokenspeed::DiskOpKind::kRead ? DiskOpKind::Read : DiskOpKind::Write,
+            .op_id = disk->op_id,
+            .group_ids = copy(disk->group_ids),
+            .host_blocks = copy(disk->host_blocks),
+            .disk_blocks = copy(disk->disk_blocks),
+        });
+    }
+    return out;
+}
+
+rust::Vec<SharedL2OpView> plan_shared_l2_ops(const tokenspeed::ExecutionPlan& plan) {
+    rust::Vec<SharedL2OpView> out;
+    for (const tokenspeed::Operation& operation : plan.Operations()) {
+        const auto* cache = std::get_if<tokenspeed::CacheOperation>(&operation);
+        if (cache == nullptr) {
+            continue;
+        }
+        const auto* shared_l2_operation = std::get_if<tokenspeed::SharedL2Operation>(cache);
+        if (shared_l2_operation == nullptr) {
+            continue;
+        }
+        std::visit(
+            [&out](const auto& op) {
+                using Op = std::decay_t<decltype(op)>;
+                SharedL2OpView view{};
+                if constexpr (std::is_same_v<Op, tokenspeed::SharedL2WriteOperation>) {
+                    view.kind = SharedL2OpKind::Write;
+                    view.op_id = op.op_id;
+                    view.keys = to_rust(op.keys);
+                    view.buckets = to_rust(op.buckets);
+                    view.device_blocks = to_rust(op.device_blocks);
+                    view.checkpoints.reserve(op.checkpoints.size());
+                    for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
+                        view.checkpoints.push_back(SharedL2CheckpointView{
+                            .tokens = to_rust(checkpoint.tokens),
+                            .prefix_hashes = ToRustStrings(checkpoint.prefix_hashes),
+                            .tail_tokens = checkpoint.tail ? checkpoint.tail->tail_tokens : 0,
+                            .tail_hash =
+                                rust::String(checkpoint.tail ? checkpoint.tail->hash.ToString() : std::string{}),
+                            .access_epoch = checkpoint.access_epoch,
+                        });
+                    }
+                } else if constexpr (std::is_same_v<Op, tokenspeed::SharedL2ReleaseOperation>) {
+                    view.kind = SharedL2OpKind::Release;
+                    view.ticket = op.ticket;
+                } else {
+                    static_assert(std::is_same_v<Op, tokenspeed::SharedL2TouchOperation>,
+                                  "a new shared L2 operation kind");
+                    view.kind = SharedL2OpKind::Touch;
+                    view.keys = to_rust(op.keys);
+                }
+                out.push_back(std::move(view));
+            },
+            *shared_l2_operation);
+    }
+    return out;
+}
+
+SharedL2AnswerView shared_l2_pool_lookup(tokenspeed::SharedL2Pool& pool, std::uint64_t client,
+                                         const SharedL2LookupView& lookup) {
+    const std::vector<std::string> prefix_hashes = to_std(lookup.prefix_hashes);
+    tokenspeed::PromptPrefix prompt;
+    prompt.prefix_hashes = prefix_hashes;
+    prompt.tokens = {lookup.tokens.data(), lookup.tokens.size()};
+    prompt.max_tokens = lookup.max_tokens;
+    const tokenspeed::SharedL2Pool::Hit hit = pool.Lookup(client, prompt);
+    std::vector<tokenspeed::CacheKey> keys;
+    std::vector<std::int32_t> buckets;
+    std::vector<std::int32_t> pool_pages;
+    keys.reserve(hit.pages.size());
+    buckets.reserve(hit.pages.size());
+    pool_pages.reserve(hit.pages.size());
+    for (const tokenspeed::SharedL2Pool::Page& page : hit.pages) {
+        keys.push_back(page.key);
+        buckets.push_back(page.bucket);
+        pool_pages.push_back(page.pool_page);
+    }
+    return SharedL2AnswerView{.request_id = lookup.request_id,
+                              .ticket = hit.ticket,
+                              .num_tokens = hit.num_tokens,
+                              .kv_tokens = hit.kv_tokens,
+                              .tail_tokens = hit.tail ? hit.tail->tail_tokens : 0,
+                              .tail_hash = rust::String(hit.tail ? hit.tail->hash.ToString() : std::string{}),
+                              .keys = to_rust(keys),
+                              .buckets = to_rust(buckets),
+                              .pool_pages = to_rust(pool_pages)};
+}
+
+void shared_l2_pool_release(tokenspeed::SharedL2Pool& pool, std::uint64_t client, std::uint64_t ticket) {
+    pool.Release(client, ticket);
+}
+
+SharedL2ReservationView shared_l2_pool_reserve(tokenspeed::SharedL2Pool& pool, std::uint64_t client,
+                                               rust::Slice<const StorageKeyView> keys,
+                                               rust::Slice<const std::int32_t> buckets) {
+    const tokenspeed::SharedL2Pool::Reservation reservation =
+        pool.Reserve(client, to_std(keys), {buckets.data(), buckets.size()});
+    return SharedL2ReservationView{.ticket = reservation.ticket, .pages = to_rust(reservation.pages)};
+}
+
+void shared_l2_pool_commit(tokenspeed::SharedL2Pool& pool, std::uint64_t client, std::uint64_t ticket,
+                           rust::Slice<const SharedL2CheckpointView> checkpoints) {
+    std::vector<tokenspeed::CheckpointTree::Checkpoint> converted;
+    converted.reserve(checkpoints.size());
+    for (const SharedL2CheckpointView& checkpoint : checkpoints) {
+        converted.push_back({.tokens = to_std({checkpoint.tokens.data(), checkpoint.tokens.size()}),
+                             .prefix_hashes = to_std(checkpoint.prefix_hashes),
+                             .tail = to_tail(checkpoint.tail_tokens, checkpoint.tail_hash),
+                             .access_epoch = checkpoint.access_epoch});
+    }
+    pool.Commit(client, ticket, converted);
+}
+
+void shared_l2_pool_touch(tokenspeed::SharedL2Pool& pool, rust::Slice<const StorageKeyView> keys) {
+    pool.Touch(to_std(keys));
+}
+
+void shared_l2_pool_disconnect(tokenspeed::SharedL2Pool& pool, std::uint64_t client) { pool.Disconnect(client); }
+
+bool shared_l2_pool_clear_cache(tokenspeed::SharedL2Pool& pool) { return pool.ClearCache(); }
+
+SharedL2PoolStatsView shared_l2_pool_stats(const tokenspeed::SharedL2Pool& pool) {
+    const tokenspeed::SharedL2Pool::Stats stats = pool.GetStats();
+    return SharedL2PoolStatsView{.num_lcm_blocks = stats.num_lcm_blocks,
+                                 .empty_lcm_blocks = stats.empty_lcm_blocks,
+                                 .cached_blocks = stats.cached_blocks,
+                                 .pinned_blocks = stats.pinned_blocks,
+                                 .reserved_blocks = stats.reserved_blocks,
+                                 .open_lookups = stats.open_lookups,
+                                 .evicted_blocks = stats.evicted_blocks,
+                                 .checkpoints = stats.checkpoints};
+}
+
 void set_profile_span_sink(bool installed) {
     tokenspeed::SetProfileSpanSink(installed ? &record_profile_span : nullptr);
+}
+
+static PeerFetchView FetchView(const tokenspeed::PeerFetchOperation& fetch) {
+    return PeerFetchView{.request_id = rust::String(fetch.request_id),
+                                    .lease = ToView(fetch.lease),
+                                    .holder = rust::String(fetch.holder),
+                                    .begin_tokens = fetch.begin_tokens,
+                                    .end_tokens = fetch.end_tokens,
+                                    .destinations = ToView(fetch.destinations),
+                                    .checkpoint = ToRustVec(fetch.checkpoint),
+                                    .prefix_hashes = ToRustStrings(fetch.prefix_hashes),
+                                    .tokens = ToRustVec(fetch.tokens)};
+}
+
+bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle) { return handle && handle->Release(); }
+
+std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease) {
+    return scheduler.PeerReleaseHandle(FromView(lease));
+}
+
+bool enable_async_host_peer(tokenspeed::Scheduler& scheduler) { return scheduler.EnableAsyncHostPeer(); }
+
+rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry) {
+    rust::Vec<PeerFetchView> out;
+    if (auto fetch = scheduler.ReservePeerHost(FromView(lease), tokens, retry)) out.push_back(FetchView(*fetch));
+    return out;
+}
+
+bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us) {
+    auto checkpoint = LookupFromView(event);
+    return scheduler.PinPeerOffer(checkpoint, tokenspeed::cache::PeerPin{
+        .lease = checkpoint.lease, .num_tokens = event.num_tokens,
+        .pages = FromView(rust::Slice<const PeerPageView>(event.pages.data(), event.pages.size()))}, now_us);
+}
+
+bool close_peer_offer(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int64_t now_us) {
+    return scheduler.ClosePeerOffer(FromView(lease), now_us);
+}
+
+bool apply_peer_export(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us) {
+    switch (event.kind) {
+        case PeerEventKind::Lookup: return scheduler.ApplyPeerExport(LookupFromView(event), now_us);
+        case PeerEventKind::Pin: {
+            std::optional<tokenspeed::cache::PeerLookup> checkpoint;
+            if (event.max_tokens > 0) checkpoint.emplace(LookupFromView(event));
+            scheduler.ApplyPeerExport(tokenspeed::cache::PeerPin{
+            .lease = FromView(event.lease), .num_tokens = event.num_tokens,
+            .pages = FromView(rust::Slice<const PeerPageView>(event.pages.data(), event.pages.size()))}, now_us, checkpoint ? &*checkpoint : nullptr);
+            return scheduler.PeerLeaseHeld(FromView(event.lease));
+        }
+        case PeerEventKind::Release: {
+            const bool held = scheduler.PeerLeaseHeld(FromView(event.lease));
+            scheduler.ApplyPeerExport(tokenspeed::cache::PeerRelease{
+            .lease = FromView(event.lease), .demote = event.demote}, now_us); return held;
+        }
+        default: throw std::invalid_argument("expected holder event");
+    }
+}
+
+rust::Vec<PeerLocalChoice> plan_peer_local_choices(const tokenspeed::ExecutionPlan& plan) {
+    rust::Vec<PeerLocalChoice> out;
+    for (const auto& [id, reason] : plan.peer_local_choices) out.push_back({rust::String(id), rust::String(reason)});
+    return out;
 }
 
 rust::Vec<PeerFetchView> plan_peer_fetches(const tokenspeed::ExecutionPlan& plan) {
     rust::Vec<PeerFetchView> out;
     for (const tokenspeed::PeerFetchOperation& fetch : plan.peer_fetches) {
-        out.push_back(PeerFetchView{.request_id = rust::String(fetch.request_id),
-                                    .lease = ToView(fetch.lease),
-                                    .holder = rust::String(fetch.holder),
-                                    .begin_tokens = fetch.begin_tokens,
-                                    .end_tokens = fetch.end_tokens,
-                                    .destinations = ToView(fetch.destinations)});
+        out.push_back(FetchView(fetch));
     }
     return out;
 }

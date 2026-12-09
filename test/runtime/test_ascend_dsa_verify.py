@@ -35,7 +35,8 @@ from tokenspeed_kernel.ops.attention.dsa.paged import (
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 
-from tokenspeed.runtime.layers.attention import ascend_qcp_prefill, backends
+from tokenspeed.runtime.configs.attention import AttentionArch
+from tokenspeed.runtime.layers.attention import ascend_qcp_prefill
 from tokenspeed.runtime.layers.attention.backends.paged import (
     ascend_dsa,
 )
@@ -51,7 +52,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     resolve_cache_slots,
 )
-from tokenspeed.runtime.layers.attention.registry import _BACKEND_REGISTRY
+from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
 
 
 def _unavailable(*args, **kwargs):
@@ -208,11 +209,9 @@ def test_ascend_backend_reuses_the_common_dsa_base():
     assert issubclass(ascend_dsa.AscendDSABackend, DSABackend)
 
 
-def test_both_dsa_modules_are_imported():
-    assert backends.ascend_dsa is ascend_dsa
-    assert backends.dsa.DSABackend is DSABackend
+def test_dsa_registration_resolves_the_platform_backend():
     expected = ascend_dsa.AscendDSABackend if current_platform().is_npu else DSABackend
-    assert _BACKEND_REGISTRY["dsa"][1] is expected
+    assert _get_backend_cls("dsa", AttentionArch.DSA) is expected
 
 
 @pytest.mark.skipif(not current_platform().is_npu, reason="Ascend RMSNorm kernel")

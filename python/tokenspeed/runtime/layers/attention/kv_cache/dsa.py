@@ -26,10 +26,16 @@ import torch
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     index_k_layernorm_fp8_scatter_and_quantize_query,
 )
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    index_k_layernorm_scatter_and_pack_query,
+)
+from tokenspeed_kernel.ops.attention.prologue.types import RopeStyle
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype
 from tokenspeed_kernel.ops.kvcache.triton import (
     index_k_block_split_scatter,
     index_k_layernorm_fp8_scatter,
+    index_k_layernorm_rope_fp8_scatter,
+    index_k_layernorm_rope_fp8_scatter_and_quantize_query,
     index_k_layernorm_scatter,
     quantize_index_k_rows,
 )
@@ -44,6 +50,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.mla import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.prologue.types import Rotary
+    from tokenspeed_kernel.ops.embedding.triton import MLARopeSetKVBufferLaunch
+
     from tokenspeed.runtime.layers.layernorm import LayerNorm
 
 _INDEX_K_FP8_GROUP_SIZE = 128
@@ -282,6 +291,118 @@ class DSATokenToKVPool(MLATokenToKVPool):
             write_mask=write_mask,
         )
 
+    def set_index_k_buffer_and_rotate_query(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        *,
+        write_mask: torch.Tensor | None,
+        key_norm: LayerNorm,
+        rotary: Rotary,
+        query: torch.Tensor,
+    ) -> torch.Tensor:
+        """Write pre-norm, pre-RoPE index keys and rotate the same rows'
+        queries in one launch.
+
+        The keys go through ``key_norm`` (FP32, rounded to their dtype), then
+        ``rotary`` on their leading ``rotary.rotary_dim`` lanes, then into the
+        uint8 (``fp8_scaled``) plane exactly as :meth:`set_index_k_buffer`
+        quantizes and scatters normalized keys; ``query`` is rotated in place
+        as ``apply_rope`` rotates it.
+
+        Args:
+            layer_id: The indexer layer whose plane to write.
+            loc: ``[rows]`` cache slots of the keys.
+            index_k: ``[rows, index_head_dim]`` pre-norm keys in the model dtype.
+            write_mask: Optional bool ``[rows]`` ownership mask of the keys;
+                every query row is rotated.
+            key_norm: The LayerNorm the keys still need.
+            rotary: The keys' and queries' RoPE (1-D positions of the rows).
+            query: ``[rows, heads, index_head_dim]`` pre-RoPE index queries.
+
+        Returns:
+            ``query``, rotated in place.
+        """
+        return index_k_layernorm_rope_fp8_scatter(
+            self._rotating_index_k_buffer(layer_id, index_k, rotary),
+            index_k.view(-1, self.index_head_dim),
+            key_norm.weight,
+            key_norm.bias,
+            loc,
+            eps=key_norm.variance_epsilon,
+            page_size=self.index_k_page_size,
+            group_size=_INDEX_K_FP8_GROUP_SIZE,
+            write_mask=write_mask,
+            positions=rotary.positions,
+            cos_sin_cache=rotary.cos_sin_cache,
+            is_neox=rotary.style == RopeStyle.NEOX,
+            query=query,
+            query_out=query,
+        )
+
+    def set_index_k_buffer_rotate_and_quantize_query(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        *,
+        write_mask: torch.Tensor | None,
+        key_norm: LayerNorm,
+        rotary: Rotary,
+        query: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`set_index_k_buffer_and_rotate_query` that hands back the
+        rotated queries quantized to FP8 E4M3, in the same launch.
+
+        The plane receives the same bytes. Each head of the rotated query is
+        quantized with one FP32 scale ``max(amax, 1e-10) / 448``, as the
+        Triton ``quantize_fp8(..., granularity="token_group",
+        group_size=index_head_dim)`` quantizes it on its division path.
+
+        Args:
+            As for :meth:`set_index_k_buffer_and_rotate_query`; ``query`` is
+            not modified.
+
+        Returns:
+            ``[rows, heads, index_head_dim]`` E4M3 queries and contiguous FP32
+            ``[rows, heads]`` scales.
+        """
+        return index_k_layernorm_rope_fp8_scatter_and_quantize_query(
+            self._rotating_index_k_buffer(layer_id, index_k, rotary),
+            index_k.view(-1, self.index_head_dim),
+            key_norm.weight,
+            key_norm.bias,
+            loc,
+            eps=key_norm.variance_epsilon,
+            page_size=self.index_k_page_size,
+            group_size=_INDEX_K_FP8_GROUP_SIZE,
+            write_mask=write_mask,
+            positions=rotary.positions,
+            cos_sin_cache=rotary.cos_sin_cache,
+            is_neox=rotary.style == RopeStyle.NEOX,
+            query=query,
+        )
+
+    def _rotating_index_k_buffer(
+        self, layer_id: int, index_k: torch.Tensor, rotary: Rotary
+    ) -> torch.Tensor:
+        """The layer's plane, once the rotating writes' inputs are checked."""
+        buf = self.get_index_k_buffer(layer_id)
+        if self.index_k_format != "fp8_scaled" or buf.dtype != torch.uint8:
+            raise ValueError(
+                "the rotating index-K write takes an fp8_scaled plane, got "
+                f"{self.index_k_format!r}"
+            )
+        if rotary.mrope is not None or rotary.positions.ndim != 1:
+            raise ValueError("the rotating index-K write takes 1-D RoPE positions")
+        if index_k.dtype != self.model_dtype:
+            raise ValueError(
+                f"the rotating index-K write takes {self.model_dtype} keys, got "
+                f"{index_k.dtype}"
+            )
+        return buf
+
     def set_index_k_buffer_and_quantize_query(
         self,
         layer_id: int,
@@ -338,4 +459,63 @@ class DSATokenToKVPool(MLATokenToKVPool):
             group_size=_INDEX_K_FP8_GROUP_SIZE,
             write_mask=write_mask,
             softmax_scale=softmax_scale,
+        )
+
+    def set_index_k_buffer_and_pack_query(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        *,
+        write_mask: torch.Tensor | None,
+        key_norm: LayerNorm,
+        query: torch.Tensor,
+        mla_rope: MLARopeSetKVBufferLaunch | None = None,
+        mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write pre-norm index keys into an mxfp4 plane and pack the same rows'
+        queries to mxfp4 in one launch.
+
+        The plane receives exactly the bytes ``set_index_k_buffer(...,
+        key_norm=key_norm)`` writes, and the query comes back exactly as
+        ``dsa_quantize_index_query_mxfp4`` returns it.
+
+        Args:
+            layer_id: The indexer layer whose plane to write.
+            loc: ``[rows]`` cache slots of the keys.
+            index_k: ``[rows, index_head_dim]`` pre-norm keys in the model dtype.
+            write_mask: Optional bool ``[rows]`` ownership mask of the keys.
+            key_norm: The LayerNorm the keys still need.
+            query: ``[rows, heads, index_head_dim]`` BF16 index queries.
+            mla_rope: Optional NoPE MLA query assembly and latent write of the
+                same rows for the launch to make too
+                (``mla_rope_set_kv_buffer_args``).
+            mla_absorb: Optional ``(q_nope, w_kc, out)`` MLA query absorption
+                for the launch to make too, with ``mla_rope``.
+
+        Returns:
+            uint8 ``[rows, heads, index_head_dim / 2]`` E2M1 codes and int32
+            ``[rows, heads]`` UE8M0 scale words.
+        """
+        if self.index_k_format != "mxfp4":
+            raise ValueError(
+                "the fused index-K write and query pack takes an mxfp4 plane"
+            )
+        if index_k.dtype != self.model_dtype:
+            raise ValueError(
+                f"the fused index-K write takes {self.model_dtype} keys, got "
+                f"{index_k.dtype}"
+            )
+        return index_k_layernorm_scatter_and_pack_query(
+            self.get_index_k_buffer(layer_id),
+            index_k.view(-1, self.index_head_dim),
+            key_norm.weight,
+            key_norm.bias,
+            loc,
+            query,
+            eps=key_norm.variance_epsilon,
+            page_size=self.index_k_page_size,
+            write_mask=write_mask,
+            mla_rope=mla_rope,
+            mla_absorb=mla_absorb,
         )

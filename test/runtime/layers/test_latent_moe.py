@@ -111,6 +111,7 @@ class _TopK(nn.Module):
 
 class _Experts(nn.Module):
     hidden_size = 2
+    supports_out = True
 
     def forward(
         self,
@@ -118,15 +119,18 @@ class _Experts(nn.Module):
         topk_output: StandardTopKOutput,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        out: torch.Tensor | None,
+        *,
+        routing_staged: bool,
     ) -> torch.Tensor:
+        assert not routing_staged
         assert topk_output.topk_ids.shape == (hidden_states.shape[0], 1)
         assert num_global_tokens == hidden_states.shape[0]
         assert max_num_tokens_per_gpu == hidden_states.shape[0]
         result = hidden_states + 1
-        output = getattr(self, "_situ_output_buffer", None)
-        if output is not None:
-            output.copy_(result)
-            return output
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
 
@@ -301,6 +305,23 @@ def test_kimi3_moe_execution_policy_honours_a_forced_cutedsl_backend() -> None:
         )
 
     assert plan.use_cutedsl
+    assert not plan.use_trtllm
+    assert not plan.use_marlin
+    assert not plan.use_native
+    assert not plan.owns_ep_communication
+
+
+def test_kimi3_moe_execution_policy_honours_a_forced_cake_backend() -> None:
+    """Asked for FlashInfer's Cake experts, the plan routes to them alone."""
+    with mock.patch.object(
+        latent_module, "native_latent_moe_available", return_value=False
+    ):
+        plan = Kimi3MoEExecutionPlan.build(
+            _plan_mapping(), MoeBackend.FLASHINFER_CAKE, alt_stream=None
+        )
+
+    assert plan.use_cake
+    assert not plan.use_cutedsl
     assert not plan.use_trtllm
     assert not plan.use_marlin
     assert not plan.use_native

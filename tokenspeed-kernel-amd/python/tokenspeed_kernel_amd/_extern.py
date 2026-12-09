@@ -89,6 +89,21 @@ def arithmetic_fence(value, _semantic):
     )
 
 
+@tl.core.extern
+def hw_rcp(value, _semantic):
+    """``v_rcp_f32`` of FP32 ``value`` (``llvm.amdgcn.rcp``): the approximate
+    reciprocal. Launch with :func:`extern_compile_options`."""
+    return _call(
+        "arith",
+        "rcp_f32",
+        [value],
+        (tl.float32,),
+        tl.float32,
+        is_pure=True,
+        _semantic=_semantic,
+    )
+
+
 # Instruction scheduling (_isched.ll).
 
 # Instruction classes of ``llvm.amdgcn.sched.group.barrier`` masks.
@@ -405,6 +420,41 @@ def shared_store_i64_masked(address, index, value, live, _semantic):
         "store_i64_masked",
         [address, index, value, live],
         (tl.int32, tl.int32, tl.int64, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_compare_swap_i32_masked(address, index, compare, value, live, _semantic):
+    """Atomically replace a 32-bit LDS element equal to ``compare`` with
+    ``value`` in live lanes; return the old element (0 in other lanes).
+    Workgroup scope, relaxed order. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "compare_swap_i32_masked",
+        [address, index, compare, value, live],
+        (tl.int32, tl.int32, tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_or_i32_masked(address, index, value, live, _semantic):
+    """Atomically OR ``value`` into a 32-bit LDS element in live lanes;
+    return the old element (0 in other lanes). Workgroup scope, relaxed
+    order. Launch with :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "or_i32_masked",
+        [address, index, value, live],
+        (tl.int32, tl.int32, tl.int32, tl.int32),
         tl.int32,
         is_pure=False,
         _semantic=_semantic,

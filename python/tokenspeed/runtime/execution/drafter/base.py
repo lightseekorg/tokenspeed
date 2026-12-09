@@ -39,8 +39,10 @@ from tokenspeed.runtime.execution.slot_state import (
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution._draft_overlap import DecodeGraphOverlap
@@ -58,6 +60,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
 
 # Extend-round graph series: the decode steps after step 0.
@@ -80,6 +85,7 @@ class DrafterExtendCapture:
     ladders: Mapping[str, CapturedLadder]
     # The capture stream the target's graphs used.
     stream: torch.cuda.Stream
+    memory_saver_adapter: TorchMemorySaverAdapter
     # Eager runs before each capture.
     num_warmup: int
     # Per-row width and dtype of the target's FULL hidden capture, the rows
@@ -123,6 +129,10 @@ class BaseDrafter:
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
 
+    # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
+    # instead of the dense ``RuntimeStates.draft_probs`` rows.
+    records_sparse_draft_q = False
+
     # Whether every sampled proposal comes from ``sample_draft_step`` over the
     # draft model's own head, which can then hand it this rank's vocabulary
     # shard (``keep_draft_logits_vocab_sharded``).
@@ -158,6 +168,15 @@ class BaseDrafter:
         # None keeps the argmax proposal.
         self.draft_sampler: DraftProposalSampler | None = None
         self.decode_overlap: DecodeGraphOverlap | None = None
+        self.memory_saver_adapter: TorchMemorySaverAdapter = (
+            TorchMemorySaverAdapter.create(enable=False, device="cpu")
+        )
+
+    def bind_memory_saver_adapter(
+        self, memory_saver_adapter: TorchMemorySaverAdapter
+    ) -> None:
+        """Bind the memory-saver adapter for persistent drafter buffers."""
+        self.memory_saver_adapter = memory_saver_adapter
 
     def set_cache_pool(self, token_to_kv_pool: CachePool | None) -> None:
         """Take a replacement pool; a drafter that caches views rebuilds them."""
@@ -170,6 +189,11 @@ class BaseDrafter:
         whose extend runs draft kernels runs them here, on every rank alike,
         inside ``kernel_warmup``. The default has none.
         """
+
+    def prepare_communication(self) -> None:
+        """Resolve communication state on every sampling rank, after the heads
+        and sampling configuration are wired and before any forward. The
+        default has none."""
 
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         """Take the verifier's per-request sampling pools for sampled drafting.
@@ -236,11 +260,15 @@ class BaseDrafter:
             ``sample_draft_step`` over a head spanning the target vocabulary,
             whose shard the processor can hand over.
         """
+        # First, before the draft model is read at all: a block drafter has no
+        # per-step shard to keep, and a DFLASH draft has no ``lm_head`` of its
+        # own to inspect (it projects through the target's).
+        if not self.drafts_from_vocab_shard:
+            return False
         model = self.draft_model_runner.model
         lm_head = model.lm_head
         if (
-            not self.drafts_from_vocab_shard
-            or self.draft_vocab_map() is not None
+            self.draft_vocab_map() is not None
             or not isinstance(lm_head, VocabParallelEmbedding)
             or int(lm_head.shard_indices.org_vocab_start_index) != vocab_start
         ):
@@ -358,6 +386,10 @@ class BaseDrafter:
 
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         """Select physical target extent for capture; None restores eager policy."""
+
+    def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
+        """Mark live target rows for ``bs`` requests in the packed graph."""
+        raise ValueError(f"{type(self).__name__} does not support packed verification")
 
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """Lend temporary input storage; restore it before sampling and commit.
@@ -542,6 +574,9 @@ class BaseDrafter:
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""
 
+    def finish_idle_forward(self, ctx: ForwardContext) -> None:
+        """Participate in draft collectives after an eager idle model forward."""
+
     def complete_round(self) -> None:
         """Finish a round left pending after replay or ``finish_round``."""
         if self.decode_overlap is not None:
@@ -591,6 +626,15 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+
+    @override
+    def on_target_weights_updated(self) -> None:
+        """Re-quantize the draft's FP8 copy of the shared head
+        (``--speculative-draft-lm-head-quantization``) in place."""
+        super().on_target_weights_updated()
+        lm_head = self.draft_model_runner.model.lm_head
+        if isinstance(lm_head, Fp8WeightOnlyLMHead):
+            lm_head.requantize()
 
     def __init__(
         self,

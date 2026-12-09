@@ -24,6 +24,8 @@
 With P ranks, each source row packs P Q/K/V/gate bundles of widths
 8192/P, 1024/P, 1024/P, 8192/P. Exchange [ceil(M/P), 18432] BF16 inputs
 for this rank's head features over all M rows, masking the last owner's tail.
+Without the gate, only each bundle's leading Q/K/V columns move: the token
+owner keeps its gate and applies it after the heads come back.
 """
 
 from tokenspeed_kernel._triton import gl, gluon
@@ -31,32 +33,43 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_peer_pointers,
     _iris_rendezvous,
 )
+from tokenspeed_kernel.ops.communication._iris.payload import load_int8_block16
 
 
 @gluon.jit(do_not_specialize=["rows"])
 def iris_a2a_transpose_qkvg(
     source,
+    source_scales,
     output,
     ready_flags,
     heaps,
     rows,
     RANK: gl.constexpr,
+    WIDTH: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    INT8_BLOCK16: gl.constexpr,
     WAIT_VMEM: gl.constexpr,
 ):
     """Exchange complete owned Q/K/V/gate rows for this rank's attention heads.
 
     source contains ceil(rows / WORLD_SIZE) BF16 rows, with one head bundle
-    per destination rank. Pull this rank's bundle from every row owner into
-    output [rows, 18432 / WORLD_SIZE], masking padding. ready_flags publish
+    per destination rank. Pull the leading WIDTH columns of this rank's bundle
+    from every row owner into output [rows, WIDTH], masking padding: the whole
+    bundle (18432 / WORLD_SIZE) or its Q/K/V without the gate
+    (10240 / WORLD_SIZE). ready_flags publish
     source writes and wait for peer reads before the next projection reuses source.
+    INT8_BLOCK16: source holds the rows' INT8 codes and source_scales their
+    block-16 scales (payload.py), decoded to BF16 on arrival; otherwise
+    source_scales is unused.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     BUNDLE_WIDTH: gl.constexpr = 18432 // WORLD_SIZE
     program = gl.program_id(0)
     peers = _iris_peer_pointers(source, heaps, RANK)
+    if INT8_BLOCK16:
+        scale_peers = _iris_peer_pointers(source_scales, heaps, RANK)
     epoch = (
         gl.atomic_add(
             ready_flags + program * WORLD_SIZE + RANK, 1, sem="relaxed", scope="gpu"
@@ -65,21 +78,31 @@ def iris_a2a_transpose_qkvg(
     )
     # hipBLAS writes the symmetric source through ordinary write-back caches.
     _iris_rendezvous(ready_flags, heaps, program, epoch, RANK, NUM_WARPS, True)
-    local_elements = gl.cdiv(rows, WORLD_SIZE) * BUNDLE_WIDTH
+    local_elements = gl.cdiv(rows, WORLD_SIZE) * WIDTH
     lanes = gl.arange(0, BLOCK, layout=gl.BlockedLayout([8], [64], [NUM_WARPS], [0]))
     for tile in range(program, gl.cdiv(local_elements, BLOCK), gl.num_programs(0)):
         offsets = tile * BLOCK + lanes
         source_offsets = (
-            (offsets // BUNDLE_WIDTH) * 18432
-            + RANK * BUNDLE_WIDTH
-            + offsets % BUNDLE_WIDTH
+            (offsets // WIDTH) * 18432 + RANK * BUNDLE_WIDTH + offsets % WIDTH
         )
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
-            mask = (offsets < local_elements) & (destination < rows * BUNDLE_WIDTH)
-            values = gl.amd.cdna4.buffer_load(
-                peers[(RANK + step) % WORLD_SIZE], source_offsets, mask, 0, cache=".cg"
-            )
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
+            if INT8_BLOCK16:
+                values = load_int8_block16(
+                    peers[(RANK + step) % WORLD_SIZE],
+                    scale_peers[(RANK + step) % WORLD_SIZE],
+                    source_offsets,
+                    mask,
+                )
+            else:
+                values = gl.amd.cdna4.buffer_load(
+                    peers[(RANK + step) % WORLD_SIZE],
+                    source_offsets,
+                    mask,
+                    0,
+                    cache=".cg",
+                )
             gl.amd.cdna4.buffer_store(values, output, destination, mask)
     # The output projection may immediately overwrite this buffer. Every reader
     # must finish before any rank returns to that producer on the main stream.
@@ -97,8 +120,77 @@ def iris_a2a_transpose_qkvg(
 
 
 @gluon.jit(do_not_specialize=["rows"])
+def iris_a2a_heads_to_owners(
+    source,
+    output,
+    ready_flags,
+    heaps,
+    rows,
+    RANK: gl.constexpr,
+    WIDTH: gl.constexpr,
+    FLAG_ROWS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    WAIT_VMEM: gl.constexpr,
+):
+    """Send every token owner its rows of each rank's attention heads.
+
+    source holds this rank's heads for all rows, [rows, WIDTH] BF16 in
+    symmetric memory, WIDTH the model's attention output width over
+    WORLD_SIZE. Owner RANK pulls its ceil(rows / WORLD_SIZE) rows from every
+    rank into output [ceil(rows / WORLD_SIZE), WIDTH * WORLD_SIZE], rank r's
+    heads at columns [r * WIDTH, (r + 1) * WIDTH),
+    the order of the full output projection's input. NUM_WARPS waves cover
+    one source row. Padding rows past rows are left unwritten. ready_flags
+    publish the source and hold its reuse until every peer has read it.
+    """
+    WORLD_SIZE: gl.constexpr = len(heaps)
+    program = gl.program_id(0)
+    peers = _iris_peer_pointers(source, heaps, RANK)
+    epoch = (
+        gl.atomic_add(
+            ready_flags + program * WORLD_SIZE + RANK, 1, sem="relaxed", scope="gpu"
+        )
+        + 1
+    )
+    # The source is written by ordinary write-back stores.
+    _iris_rendezvous(ready_flags, heaps, program, epoch, RANK, NUM_WARPS, True)
+    local_rows = gl.cdiv(rows, WORLD_SIZE)
+    first = gl.minimum(RANK * local_rows, rows)
+    owned = gl.minimum(rows - first, local_rows)
+    lanes = gl.arange(0, WIDTH, layout=gl.BlockedLayout([8], [64], [NUM_WARPS], [0]))
+    # One (row, source rank) pair a job. Row bases are int64, since row x
+    # width grows with the batch; lanes stay int32 within a row.
+    for job in range(program, owned * WORLD_SIZE, gl.num_programs(0)):
+        row = job // WORLD_SIZE
+        step = job - row * WORLD_SIZE
+        peer = peers[RANK]
+        for delta in gl.static_range(1, WORLD_SIZE):
+            peer = gl.where(step == delta, peers[(RANK + delta) % WORLD_SIZE], peer)
+        source_rank = (RANK + step) % WORLD_SIZE
+        source_row = peer + (first + row).to(gl.int64) * WIDTH
+        output_row = (
+            output + row.to(gl.int64) * (WIDTH * WORLD_SIZE) + source_rank * WIDTH
+        )
+        values = gl.amd.cdna4.buffer_load(source_row, lanes, cache=".cg")
+        gl.amd.cdna4.buffer_store(values, output_row, lanes)
+    # The source buffer is reused right after: every reader must finish first.
+    WAIT_VMEM()
+    gl.barrier()
+    _iris_rendezvous(
+        ready_flags + FLAG_ROWS * WORLD_SIZE,
+        heaps,
+        program,
+        epoch,
+        RANK,
+        NUM_WARPS,
+        False,
+    )
+
+
+@gluon.jit(do_not_specialize=["rows"])
 def iris_fused_a2a_transpose_qkvg_norm_rope(
     source,
+    source_scales,
     query,
     key,
     value,
@@ -111,18 +203,24 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
     RANK: gl.constexpr,
     FLAG_ROWS: gl.constexpr,
     ROPE: gl.constexpr,
+    GATE: gl.constexpr,
     EPS: gl.constexpr,
     Q_SCALE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    INT8_BLOCK16: gl.constexpr,
     WAIT_VMEM: gl.constexpr,
 ):
     """Exchange owned QKVG rows and normalize/rotate the received Q and K heads.
 
     Read this rank's heads from each source row. Apply head-width-64 RMSNorm,
     Q_SCALE to queries, and optional RoPE using positions and cos_sin_cache;
-    compute in FP32 and round once to BF16. Write query/key/value/gate outputs,
-    copying V and gate unchanged. ready_flags protect source reuse. The attention
-    prologue still owns the KV-cache write.
+    compute in FP32 and round once to BF16. Write query/key/value outputs and,
+    with GATE, the gate output, copying V and gate unchanged. Without GATE the
+    gate columns are not read (the token owner applies its own gate) and gate
+    is unused. ready_flags protect source reuse. The attention
+    prologue still owns the KV-cache write. INT8_BLOCK16: source holds INT8
+    codes and source_scales their block-16 scales (payload.py), decoded to BF16
+    on arrival; otherwise source_scales is unused.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     BUNDLE_WIDTH: gl.constexpr = 18432 // WORLD_SIZE
@@ -132,6 +230,8 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
     QK_HEADS: gl.constexpr = 144 // WORLD_SIZE
     program = gl.program_id(0)
     peers = _iris_peer_pointers(source, heaps, RANK)
+    if INT8_BLOCK16:
+        scale_peers = _iris_peer_pointers(source_scales, heaps, RANK)
     epoch = (
         gl.atomic_add(
             ready_flags + program * WORLD_SIZE + RANK, 1, sem="relaxed", scope="gpu"
@@ -156,11 +256,22 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
             peer = peers[0]
             for candidate in gl.static_range(1, WORLD_SIZE):
                 peer = gl.where(owner == candidate, peers[candidate], peer)
+            if INT8_BLOCK16:
+                scale_peer = scale_peers[0]
+                for candidate in gl.static_range(1, WORLD_SIZE):
+                    scale_peer = gl.where(
+                        owner == candidate, scale_peers[candidate], scale_peer
+                    )
             source_row = local_row * 18432 + RANK * BUNDLE_WIDTH
             offsets = source_row + heads[:, None] * 64 + channels[None, :]
-            raw = gl.amd.cdna4.buffer_load(
-                peer, offsets, heads[:, None] < QK_HEADS, 0, cache=".cg"
-            )
+            if INT8_BLOCK16:
+                raw = load_int8_block16(
+                    peer, scale_peer, offsets, heads[:, None] < QK_HEADS
+                )
+            else:
+                raw = gl.amd.cdna4.buffer_load(
+                    peer, offsets, heads[:, None] < QK_HEADS, 0, cache=".cg"
+                )
             fp32 = raw.to(gl.float32)
             inverse = gl.rsqrt(gl.sum(fp32 * fp32, 1) / 64 + EPS)
             normalized = fp32 * inverse[:, None]
@@ -190,22 +301,27 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
                 row * KV_WIDTH + (heads[:, None] - Q_HEADS) * 64 + channels[None, :],
                 (heads[:, None] >= Q_HEADS) & (heads[:, None] < QK_HEADS),
             )
-            tail = gl.amd.cdna4.buffer_load(
-                peer,
-                source_row + (Q_WIDTH + KV_WIDTH) + copy_lanes,
-                copy_lanes < (Q_WIDTH + KV_WIDTH),
-                0,
-                cache=".cg",
-            )
+            tail_offsets = source_row + (Q_WIDTH + KV_WIDTH) + copy_lanes
+            if GATE:
+                tail_mask = copy_lanes < (Q_WIDTH + KV_WIDTH)
+            else:
+                tail_mask = copy_lanes < KV_WIDTH
+            if INT8_BLOCK16:
+                tail = load_int8_block16(peer, scale_peer, tail_offsets, tail_mask)
+            else:
+                tail = gl.amd.cdna4.buffer_load(
+                    peer, tail_offsets, tail_mask, 0, cache=".cg"
+                )
             gl.amd.cdna4.buffer_store(
                 tail, value, row * KV_WIDTH + copy_lanes, copy_lanes < KV_WIDTH
             )
-            gl.amd.cdna4.buffer_store(
-                tail,
-                gate,
-                row * Q_WIDTH + copy_lanes - KV_WIDTH,
-                (copy_lanes >= KV_WIDTH) & (copy_lanes < (Q_WIDTH + KV_WIDTH)),
-            )
+            if GATE:
+                gl.amd.cdna4.buffer_store(
+                    tail,
+                    gate,
+                    row * Q_WIDTH + copy_lanes - KV_WIDTH,
+                    (copy_lanes >= KV_WIDTH) & (copy_lanes < (Q_WIDTH + KV_WIDTH)),
+                )
     # All QKVG reads finish before the output projection reuses the producer buffer.
     WAIT_VMEM()
     gl.barrier()

@@ -32,6 +32,7 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
@@ -61,7 +62,9 @@ def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
 
 def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
     counters = zeroed_state(
-        gluon_mm_mxfp8_decode_num_counters_gfx950(a.shape[0], b.shape[0], a.shape[1]),
+        gluon_mm_mxfp8_decode_num_counters_gfx950(
+            a.shape[0], b.shape[0], a.shape[1], fp32_scales=False
+        ),
         dtype=torch.int32,
         device=a.device,
     )
@@ -89,6 +92,9 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         (96, 5120, 576),
         (192, 8192, 1280),
         (256, 1536, 5120),
+        # The 512-row bucket, inside and at its top.
+        (384, 1152, 5120),
+        (512, 4096, 1280),
         # Ragged N and a K that is not a multiple of the K tile.
         (37, 1000, 800),
     ],
@@ -100,6 +106,18 @@ def test_matches_dequantized_reference(m: int, n: int, k: int) -> None:
     torch.testing.assert_close(
         actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
     )
+
+
+def test_rows_past_256_need_a_512_bucket() -> None:
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(384, 1152, 5120)
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(512, 4096, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, 4096, 1280)
+    # (8192, 1280) has no 512 bucket.
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, 8192, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(257, 8192, 1280)
+    # FP32 block scales keep the decode kernel at 256 rows or fewer.
+    assert mm.is_fp32_blockscale_decode_problem(256, 4096, 1280)
+    assert not mm.is_fp32_blockscale_decode_problem(257, 4096, 1280)
 
 
 def test_writes_strided_out_deterministically() -> None:

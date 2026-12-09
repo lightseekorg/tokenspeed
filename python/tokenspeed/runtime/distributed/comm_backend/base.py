@@ -74,11 +74,29 @@ class CommBackend(ABC):
         """Broadcast in place when prepared; otherwise let the caller fall back."""
         return False
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        """Collectively prepare a one-hop ``broadcast_from_first_rank``.
+
+        Payloads of up to ``cap_bytes`` take it; False keeps the generic
+        broadcast.
+        """
+        return False
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         """Reduce 1-D int64 ``words`` with MAX over ``group`` in place when a
         model prepared the group's word MAX; False lets the caller run
         ``all_reduce`` MAX. Only group-wide facts decide, so every rank takes
         the same path."""
+        return False
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
+        ``max_rows`` words, unless one is prepared already.
+
+        Collective: every rank of the group calls it in the same order,
+        before graph capture. Returns whether the group's word MAX takes
+        ``max_rows`` words; False keeps ``all_reduce`` MAX.
+        """
         return False
 
     def prepare_shard_exchange(
@@ -90,15 +108,26 @@ class CommBackend(ABC):
         return False
 
     def prepare_small_exchange(
-        self, group: Group, cap_bytes: int, timeout_ns: int
+        self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
     ) -> bool:
         """Collectively prepare a one-hop exchange for small payloads.
 
         It serves ``all_gather_single``, ``all_gather`` and equal-split
-        ``all_to_all_single`` calls of up to ``cap_bytes`` per rank; False
-        keeps the generic collectives.
+        ``all_to_all_single`` calls of up to ``cap_bytes`` per rank, and
+        ``all_gather_float_words_single`` calls of up to ``float_cap_bytes``
+        (0 for none); False keeps the generic collectives.
         """
         return False
+
+    def all_gather_float_words_single(
+        self, output: torch.Tensor, input: torch.Tensor, group: Group
+    ) -> None:
+        """Run ``all_gather_single`` over float words.
+
+        The words are FP32, BF16 pairs, or E4M3 bytes; a NaN word may come
+        back with other NaN bits.
+        """
+        self.all_gather_single(output, input, group)
 
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool
@@ -173,6 +202,34 @@ class CommBackend(ABC):
         )
 
         return projection_gather_mm(tensor, rows, weight, out, workspace, self)
+
+    def projection_mm_reduce_scatter(
+        self,
+        tensor: torch.Tensor,
+        rows: int,
+        weight: torch.Tensor,
+        workspace: "ProjectionWorkspace",
+    ) -> torch.Tensor:
+        """Project all rows through a weight shard and reduce them into owner rows."""
+        from tokenspeed.runtime.distributed.comm_backend.projection import (
+            projection_mm_reduce_scatter,
+        )
+
+        return projection_mm_reduce_scatter(tensor, rows, weight, workspace, self)
+
+    def projection_mm_to_owners(
+        self,
+        tensor: torch.Tensor,
+        rows: int,
+        weight: torch.Tensor,
+        workspace: "ProjectionWorkspace",
+    ) -> torch.Tensor:
+        """Project all rows through an output shard and return owner rows complete."""
+        from tokenspeed.runtime.distributed.comm_backend.projection import (
+            projection_mm_to_owners,
+        )
+
+        return projection_mm_to_owners(tensor, rows, weight, workspace, self)
 
     def projection_all_to_all(
         self,
@@ -413,6 +470,53 @@ class CommBackend(ABC):
         """
         return None
 
+    def supports_gather_owned_topk(
+        self, rows: int, topk: int, group: Group, rider_bytes: int
+    ) -> bool:
+        """Whether the group can run :meth:`gather_owned_topk` on ``rows``
+        rows of ``topk`` local candidates, each with ``rider_bytes`` of rider.
+        Host values only, so every rank of ``group`` decides alike before it
+        scores."""
+        return False
+
+    def gather_owned_topk(
+        self,
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        group: Group,
+        *,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+        rider: torch.Tensor | None = None,
+        gathered_rider: torch.Tensor | None = None,
+    ) -> None:
+        """This rank's share of the global top-k over every rank of
+        ``group``'s local candidates, as local cache slots: bit for bit what
+        ``dsa_select_owned_candidates`` selects from the gathered ``scores``,
+        without gathering them; and every rank's ``rider`` rows, as an
+        all-gather lands them. Only where :meth:`supports_gather_owned_topk`.
+
+        Args:
+            scores: FP32 ``[rows, topk]`` local candidate scores, ``-inf``
+                for invalid ones.
+            positions: Int32 ``[rows, topk]`` logical positions of them.
+            local_page_table: Int32 ``[requests, pages]`` local pages of
+                this rank (``-1`` where not owned).
+            query_requests: Int32 ``[rows]`` request of every row.
+            group: Global ranks of the KVP group.
+            page_size: Tokens per page of ``local_page_table``.
+            out: Contiguous int32 ``[rows, topk]`` local slots, kept ones
+                first in candidate order, ``-1`` after.
+            lens_out: Int32 ``[rows]`` counts.
+            rider: Contiguous uint8 ``[rows, width]`` of this rank, or None.
+            gathered_rider: Contiguous uint8 ``[len(group), rows, width]``
+                for every rank's ``rider``, or None without one.
+        """
+        raise NotImplementedError("this backend does not gather owned top-k")
+
     @abstractmethod
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
@@ -468,6 +572,8 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor: ...
 
     @abstractmethod

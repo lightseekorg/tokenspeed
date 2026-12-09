@@ -46,6 +46,7 @@ import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnCheckpointLayout,
     GdnChunkPrefillResult,
+    GdnPrefillStatePages,
     GdnStateCheckpoints,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.l2norm import l2norm_fwd
@@ -120,6 +121,11 @@ if is_available():
         "gdn_chunk_prefill",
         name="flashinfer_gdn_chunk_prefill",
         solution="flashinfer",
+        features=(
+            frozenset({"state_pages"})
+            if _flashinfer_gdn.prefill_supports_state_pages()
+            else frozenset()
+        ),
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 0),
             max_arch_version=ArchVersion(10, 7),
@@ -134,6 +140,7 @@ if is_available():
             "output_h": frozenset({False, True}),
             "qk_l2norm": frozenset({False, True}),
             "state_checkpoints": frozenset({False, True}),
+            "state_dtype": frozenset({torch.bfloat16, torch.float32}),
         },
     )
     def flashinfer_gdn_chunk_prefill(
@@ -144,7 +151,7 @@ if is_available():
         beta: torch.Tensor,
         *,
         scale: float | None,
-        initial_state: torch.Tensor,
+        initial_state: torch.Tensor | GdnPrefillStatePages,
         cu_seqlens: torch.Tensor,
         qk_l2norm: bool = False,
         output_final_state: bool = True,
@@ -154,12 +161,11 @@ if is_available():
         """Run one chunked GDN prefill on Hopper, Blackwell or Rubin.
 
         q, k, v are [B, T, H, D] (B==1) or [T, H, D]; q/k already L2-normalized.
-        g, beta are [B, T, H] or [T, H]; g in log space. initial_state is the
-        K-last [N, H, V, K] recurrent state (flashinfer-native; matches the
-        runtime's SSM state pool layout, so no transpose is needed here).
+        g, beta are [B, T, H] or [T, H]; g in log space. initial_state contains
+        K-last [N, H, V, K] states, optionally indexed by read and write pages.
 
         Default returns ``(out, final_state)``: out [B, T, Hv, D] in q.dtype,
-        final_state [N, H, V, K] (K-last, same layout as initial_state).
+        final_state [N, H, V, K] (K-last), or the updated indexed state pool.
 
         When ``output_h=True`` returns
         ``(out, final_state, fi_checkpoints, checkpoint_cu_starts)`` where:
@@ -174,9 +180,9 @@ if is_available():
         The caller indexes directly with flashinfer-native offsets rather than
         rebuilding the FLA h tensor.
 
-        ``state_checkpoints`` hands the kernel a caller-owned float32 buffer
-        and its cumulative counts instead (``GdnStateCheckpoints``): no host
-        synchronization, any interval that is a multiple of 64.
+        ``state_checkpoints`` supplies a caller-owned buffer in the scan's
+        state dtype and its cumulative counts, at any interval that is a
+        multiple of 64.
         """
         batched = q.dim() == 4
         q3 = q.squeeze(0) if batched else q
@@ -193,9 +199,16 @@ if is_available():
         if scale is None:
             scale = head_dim**-0.5
 
-        # initial_state is already K-last [N, H, V, K] (flashinfer-native);
-        # only a dtype cast + contiguity are needed, no transpose.
-        fi_initial_state = initial_state.float().contiguous()
+        state_page_args = {}
+        if isinstance(initial_state, GdnPrefillStatePages):
+            fi_initial_state = initial_state.pool
+            state_page_args = {
+                "state_indices": initial_state.read_indices,
+                "output_state": initial_state.pool,
+                "output_state_indices": initial_state.write_indices,
+            }
+        else:
+            fi_initial_state = initial_state.float().contiguous()
 
         checkpoint_every_n_tokens = CHUNK_SIZE if output_h else 0
         checkpoint_states = None
@@ -211,8 +224,10 @@ if is_available():
                     "state checkpoint interval must be a positive multiple of "
                     f"{CHUNK_SIZE}, got {state_checkpoints.every_n_tokens}"
                 )
-            if state_checkpoints.states.dtype != torch.float32:
-                raise ValueError("state checkpoints are stored as float32")
+            if state_checkpoints.states.dtype != fi_initial_state.dtype:
+                raise ValueError(
+                    f"state checkpoints must use the scan state dtype {fi_initial_state.dtype}"
+                )
             checkpoint_every_n_tokens = state_checkpoints.every_n_tokens
             checkpoint_states = state_checkpoints.states
             checkpoint_cu_starts = state_checkpoints.cu_starts
@@ -262,6 +277,7 @@ if is_available():
             # default auto backend may otherwise bypass it through Cake GDN.
             backend="flashinfer",
             enable_pdl=pdl_enabled(),
+            **state_page_args,
         )
 
         out = out.to(q.dtype)

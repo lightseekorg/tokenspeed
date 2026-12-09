@@ -31,7 +31,8 @@ Dependency handling
 Dependencies are split by purpose:
 
 * requirements/<backend>.txt contains core build and runtime dependencies.
-* requirements/<backend>-thirdparty.txt contains external kernel packages.
+* requirements/<backend>-thirdparty.txt contains external packages built for
+  that backend, such as kernel libraries and Mooncake.
 
 Both files are combined into install_requires and recorded in wheel
 metadata. During a source or editable build, the native build step also
@@ -310,7 +311,6 @@ def _selected_install_requires() -> list[str]:
                 "nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl"
             ).replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
             for requirement in requirements
-            if not requirement.startswith("tokenspeed-cutedsl-kda==")
         ]
 
     deduped = []
@@ -391,6 +391,7 @@ PRECISE_MATH_GROUPS = frozenset(
 # The 4-tuple form lets a kernel append nvcc flags on top of the global set —
 # e.g., fused_topk_topp needs ``--expt-extended-lambda`` for CUB lambdas.
 KERNEL_GROUPS = [
+    ("ple_host_gather", [CUDA_CSRC_DIR / "ple_host_gather.cu"], []),
     (
         "rope",
         [
@@ -579,6 +580,7 @@ KERNEL_GROUPS = [
         "attn_res",
         [
             CUDA_CSRC_DIR / "attn_res" / "attn_res_fwd_online_v2.cu",
+            CUDA_CSRC_DIR / "attn_res" / "attn_res_fwd_token.cu",
             CUDA_CSRC_DIR / "attn_res_binding.cu",
         ],
         [],
@@ -1159,12 +1161,18 @@ setup(
         "tokenspeed_kernel.ops.gemm._hipblaslt": ["configs/*.csv"],
         "tokenspeed_kernel.thirdparty.cuda": [
             "objs/**/*.so",
+            "csrc/full_vocab_scoring.cu",
+            "csrc/full_vocab_scoring_topk.cuh",
+            "csrc/full_vocab_scoring_LICENSE",
             "csrc/kimi3_router.cu",
             # Vendored FlashInfer/Cake Kimi-K3 front programs, JIT-built like the router.
             "csrc/kimi3_latent_front/*.cu",
             "csrc/kimi3_latent_front/*.h",
+            # Vendored vLLM fused index scoring + top-k, JIT-built against DeepGEMM.
+            "csrc/fused_mqa_topk/*",
             # Vendored Lamport protocol and FFI headers for the optional JIT extension.
             "csrc/tvm_ffi_utils.h",
+            "csrc/pdl.cuh",
             "csrc/include/**/*.h",
             "csrc/include/**/*.cuh",
         ],

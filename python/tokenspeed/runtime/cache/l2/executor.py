@@ -49,19 +49,35 @@ so under KVP each rank copies exactly the blocks it owns.
 
 from __future__ import annotations
 
+import math
+import mmap
+import os
 import threading
+import time
 from collections.abc import Iterable, Sequence
 from enum import Enum
-from typing import NamedTuple
+from pathlib import Path
+from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 from tokenspeed_engine.scheduler import Cache
+from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
+    BlockTransferBatch,
     HostTransferWorkspace,
+    StagingBuffer,
     transfer_cache_blocks,
     wait_layer_ready,
 )
+from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.cache.host_allocation import (
+    HOST_BUFFER_ALIGNMENT_BYTES,
+    host_register_enabled,
+    pages_on_node,
+    registered_host_bytes,
+)
 from tokenspeed.runtime.cache.host_storage import (
     HostCacheStorage,
     compute_host_group_packing,
@@ -86,8 +102,18 @@ from tokenspeed.runtime.cache.transfer.lanes import (
     pinned_host_bytes,
 )
 from tokenspeed.runtime.cache.transfer.layout import combine_cache_transfer_layouts
+from tokenspeed.runtime.cache.transfer.observations import (
+    CompletedObservations,
+    CopyCounts,
+    ObservationBatch,
+    PendingCopyTiming,
+    TransferTiming,
+    count_owned_rows,
+    observe_copy,
+)
 from tokenspeed.runtime.cache.transfer.ops import (
     HostTier,
+    PrefixLoadOp,
     RestoreOp,
     SnapshotOp,
 )
@@ -95,11 +121,119 @@ from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter, SlotStateLayout
 from tokenspeed.runtime.utils import get_colorful_logger, get_device_module
+from tokenspeed.runtime.utils.pinned_host_observation import (
+    trace_pinned_host_allocation,
+)
 
 logger = get_colorful_logger(__name__)
 device_module = get_device_module()
 
 _HOST_MEM_HEADROOM_BYTES = 10 * (1024**3)
+
+
+def release_checkpoint_file_cache(
+    model_paths: Sequence[str], *, node_leader: bool, cpu_group
+) -> None:
+    """Offer this model's clean safetensors pages back before large pinned allocations."""
+    if cpu_group is not None:
+        torch.distributed.barrier(group=cpu_group)
+    if node_leader:
+        for directory in set(model_paths):
+            count = 0
+            try:
+                for shard in Path(directory).glob("*.safetensors"):
+                    with shard.open("rb") as file:
+                        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    count += 1
+            except (AttributeError, OSError) as error:
+                logger.warning(
+                    "Could not release checkpoint file cache for %s: %s",
+                    directory,
+                    error,
+                )
+            logger.info(
+                "Advised release of %d safetensors shards in %s", count, directory
+            )
+    if cpu_group is not None:
+        torch.distributed.barrier(group=cpu_group)
+
+
+_EMPTY_BLOCK_ARRAY = np.empty(0, dtype=np.int64)
+
+
+class _BlockTransferAccumulator:
+    """Zero-boxing per-group array accumulator for columnar cache transfers."""
+
+    __slots__ = ("_num_groups", "_device_chunks", "_host_chunks")
+
+    def __init__(self, num_groups: int) -> None:
+        self._num_groups = int(num_groups)
+        self._device_chunks: list[list[np.ndarray]] | None = None
+        self._host_chunks: list[list[np.ndarray]] | None = None
+
+    def append_pairs(
+        self,
+        device_groups: tuple[np.ndarray, ...],
+        host_groups: tuple[np.ndarray, ...],
+    ) -> None:
+        """Append per-group local block-ID arrays into the accumulator.
+
+        Args:
+            device_groups: Per-group 1-D ``int64`` device block-ID arrays.
+            host_groups: Per-group 1-D ``int64`` host block-ID arrays.
+        """
+        if self._device_chunks is None:
+            self._device_chunks = [[] for _ in range(self._num_groups)]
+            self._host_chunks = [[] for _ in range(self._num_groups)]
+        assert self._host_chunks is not None
+        for group, (device_ids, host_ids) in enumerate(zip(device_groups, host_groups)):
+            if device_ids.size:
+                self._device_chunks[group].append(device_ids)
+                self._host_chunks[group].append(host_ids)
+
+    def build(self) -> BlockTransferBatch:
+        """Materialize accumulated per-group chunks as a batch.
+
+        Returns:
+            A :class:`BlockTransferBatch` with concatenated arrays per group.
+        """
+        if self._device_chunks is None or self._host_chunks is None:
+            empty = (_EMPTY_BLOCK_ARRAY,) * self._num_groups
+            return BlockTransferBatch(
+                device_groups=empty,
+                host_groups=empty,
+                group_counts=(0,) * self._num_groups,
+                total_blocks=0,
+            )
+        device_out: list[np.ndarray] = []
+        host_out: list[np.ndarray] = []
+        counts: list[int] = []
+        total = 0
+        for d_list, h_list in zip(self._device_chunks, self._host_chunks):
+            if not d_list:
+                device_out.append(_EMPTY_BLOCK_ARRAY)
+                host_out.append(_EMPTY_BLOCK_ARRAY)
+                counts.append(0)
+            elif len(d_list) == 1:
+                d_arr = d_list[0]
+                device_out.append(d_arr)
+                host_out.append(h_list[0])
+                count = int(d_arr.size)
+                counts.append(count)
+                total += count
+            else:
+                d_arr = np.concatenate(d_list)
+                device_out.append(d_arr)
+                host_out.append(np.concatenate(h_list))
+                count = int(d_arr.size)
+                counts.append(count)
+                total += count
+        return BlockTransferBatch(
+            device_groups=tuple(device_out),
+            host_groups=tuple(host_out),
+            group_counts=tuple(counts),
+            total_blocks=total,
+        )
 
 
 def _ordered_unique(values: Iterable[int]) -> list[int]:
@@ -116,10 +250,14 @@ class _AckKind(Enum):
 
 
 class _Ack(NamedTuple):
-    """The scheduler ACK kind and IDs of an in-flight Host copy."""
+    """The scheduler ACK and optional CPU observations of one in-flight copy."""
 
     kind: _AckKind
     op_ids: list[int]
+    observations: ObservationBatch = ObservationBatch()
+    timing: PendingCopyTiming | None = None
+    transfer_timing: TransferTiming | None = None
+    observed_ready_ns: int | None = None
 
 
 def _num_host_lcm_blocks(
@@ -151,9 +289,12 @@ def _min_over_ranks(value: int, cpu_group) -> int:
     return int(tensor.item())
 
 
-def allocate_blob_arena(rows: int, nbytes: int) -> torch.Tensor:
-    """The pinned ``[rows, nbytes]`` uint8 slot-state arena."""
-    return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
+def allocate_blob_arena(
+    rows: int, nbytes: int, *, numa_node: int | None
+) -> torch.Tensor:
+    """The pinned ``[rows, nbytes]`` uint8 slot-state arena, its pages on ``numa_node``."""
+    with pages_on_node(numa_node):
+        return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
 
 
 class HostCacheExecutor:
@@ -167,13 +308,18 @@ class HostCacheExecutor:
         l2_tier: bool,
         host_ratio: float,
         host_size_gb: float,
+        host_register_chunk_bytes: int,
+        host_register_serialize: bool,
+        host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
         io_backend: str,
+        block_alignment: int,
         attn_tp_rank: int,
         kvp_rank: int,
         nprocs_per_node: int,
         world_cpu_group,
+        cache_observation_capacity: int = 0,
     ):
         """
         Args:
@@ -188,8 +334,10 @@ class HostCacheExecutor:
                 ``host_size_gb`` is 0; capped to what fits in every rank's
                 share of its node's Host memory.
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
-                when positive and is never capped: one that does not fit is
-                refused.
+                when positive. Alignment may reduce whole blocks to avoid a
+                larger pinned bucket; one that exceeds Host memory is refused.
+            host_register_chunk_bytes: L2 registration chunk bytes; zero uses PyTorch.
+            host_register_serialize: Whether to serialize L2 registration across workers.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -201,6 +349,9 @@ class HostCacheExecutor:
                 row. May be None only without a pool.
             io_backend: ``"direct"`` (DMA ranges) or ``"kernel"`` (mapped-Host
                 Triton copies).
+            block_alignment: Every Host block's size, in both pools, is a
+                multiple of this (``cache/disk.py``'s
+                ``host_block_alignment``).
             attn_tp_rank: Attention-TP rank; rank 0 logs.
             kvp_rank: This rank in the KVP subgroup; selects the blocks it
                 owns of a sharded group (the identity for replicated groups).
@@ -209,7 +360,12 @@ class HostCacheExecutor:
                 of the Host memory the node has available.
             world_cpu_group: The gloo group of every rank, over which the Host
                 tier sizes are agreed and compared; None with a single rank.
+            cache_observation_capacity: Maximum completed CPU observations
+                retained between polls. Zero disables optional diagnostics;
+                overflow reports a loss without changing scheduler ACKs.
         """
+        self._cache_observations = CompletedObservations(cache_observation_capacity)
+        self._next_copy_batch_id: int = 0
         if io_backend not in ("direct", "kernel"):
             raise ValueError(f"unsupported KVStore IO backend {io_backend!r}")
         if not l2_tier and snapshot_pool.disabled:
@@ -233,7 +389,9 @@ class HostCacheExecutor:
             group_ids=scheduler_group_ids or None,
         )
         host_lcm_block_bytes = compute_host_lcm_block_bytes(
-            self.layout, group_specs=contract.group_specs
+            self.layout,
+            group_specs=contract.group_specs,
+            block_alignment=block_alignment,
         )
         shard_by_id = {
             spec.group_id: int(spec.shard_count) for spec in contract.group_specs
@@ -243,7 +401,9 @@ class HostCacheExecutor:
             for group, packing in zip(
                 self.layout.groups,
                 compute_host_group_packing(
-                    self.layout, group_specs=contract.group_specs
+                    self.layout,
+                    group_specs=contract.group_specs,
+                    block_alignment=block_alignment,
                 ),
                 strict=True,
             )
@@ -276,37 +436,98 @@ class HostCacheExecutor:
         self.max_retracted_requests = self.snapshot_sizing.max_retracted_requests
         snapshot_bytes = snapshot_lcm_blocks * host_lcm_block_bytes
         arena_bytes = (self.max_retracted_requests + 1) * self.blob_bytes
+        if host_headroom_bytes is None:
+            host_headroom_bytes = _HOST_MEM_HEADROOM_BYTES
+        if host_headroom_bytes < 0:
+            raise ValueError("Host memory headroom must be nonnegative")
         share_bytes, share_source = host_memory_share(
-            nprocs_per_node=nprocs_per_node, headroom_bytes=_HOST_MEM_HEADROOM_BYTES
+            nprocs_per_node=nprocs_per_node, headroom_bytes=host_headroom_bytes
+        )
+        chunked_registration = host_register_chunk_bytes > 0
+        if host_register_chunk_bytes < 0:
+            raise ValueError("Host registration chunk size must be nonnegative")
+        if chunked_registration and (not l2_tier or not current_platform().is_nvidia):
+            raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
+        if host_register_serialize and not chunked_registration:
+            raise ValueError("Serialized registration requires a positive chunk size")
+        align_host_buffer = l2_tier and (
+            chunked_registration
+            or block_alignment > 1
+            or (current_platform().is_nvidia and host_register_enabled())
+        )
+        alignment_padding = (
+            HOST_BUFFER_ALIGNMENT_BYTES - 1
+            if align_host_buffer and not chunked_registration
+            else 0
         )
         # Size each buffer using the effective pinned allocator configuration.
         pool_pinned_bytes = pinned_host_bytes(snapshot_bytes) + pinned_host_bytes(
             arena_bytes
         )
+        aligned_l2_blocks = host_lcm_blocks
+        if l2_tier and alignment_padding:
+            requested_l2_bytes = host_lcm_blocks * host_lcm_block_bytes
+            reservation = pinned_host_bytes(requested_l2_bytes)
+            padded_reservation = pinned_host_bytes(
+                requested_l2_bytes + alignment_padding
+            )
+            if padded_reservation > max(
+                reservation, requested_l2_bytes + alignment_padding
+            ):
+                aligned_blocks = (
+                    largest_pinned_fit(
+                        reservation,
+                        block_bytes=host_lcm_block_bytes,
+                        padding_bytes=alignment_padding,
+                    )
+                    // host_lcm_block_bytes
+                )
+                if 0 < aligned_blocks < host_lcm_blocks:
+                    aligned_l2_blocks = aligned_blocks
+                    if host_size_gb > 0:
+                        logger.warning(
+                            f"Reduced Host L2 from {host_lcm_blocks} to "
+                            f"{aligned_blocks} LCM blocks to keep alignment padding "
+                            f"within its {reservation / 1e9:.2f} GB pinned reservation"
+                        )
+                        host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        fitting_l2_blocks = _min_over_ranks(
-            largest_pinned_fit(
-                share_bytes - pool_pinned_bytes, block_bytes=host_lcm_block_bytes
+        if chunked_registration:
+            room = max(0, share_bytes - pool_pinned_bytes)
+            fitting_l2_blocks = (
+                room // mmap.PAGESIZE * mmap.PAGESIZE
+            ) // host_lcm_block_bytes
+        else:
+            fitting_l2_blocks = (
+                largest_pinned_fit(
+                    share_bytes - pool_pinned_bytes,
+                    block_bytes=host_lcm_block_bytes,
+                    padding_bytes=alignment_padding,
+                )
+                // host_lcm_block_bytes
             )
-            // host_lcm_block_bytes,
-            world_cpu_group,
-        )
+        if host_size_gb <= 0:
+            # PP stages can cross different buckets; agree on the ratio's count.
+            fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
+        fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
         if l2_tier and host_size_gb <= 0 and 0 < fitting_l2_blocks < host_lcm_blocks:
             # Only the ratio's size shrinks, to one size on every rank: the
             # mirrored schedulers share one Host page count. An explicit
-            # --kvstore-size that does not fit is refused below instead.
+            # --kvstore-size that does not fit is refused below instead,
+            # after accounting for alignment within its original reservation.
             logger.warning(
                 "Capped the compact Host L2 from "
                 f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
                 f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
-                "rank, the most every rank's share of its node holds: "
+                "rank, fitting alignment padding within the requested pinned "
+                "reservation and every rank's Host memory share: "
                 f"--kvstore-ratio {host_ratio} asks for more. The "
                 f"{nprocs_per_node} ranks of a node pin Host memory together, "
                 "under the pinned allocator settings; this rank's share "
                 f"is {share_bytes / 1e9:.2f} GB (the node's available Host "
                 f"memory, from {share_source}, over its ranks, less "
-                f"{_HOST_MEM_HEADROOM_BYTES / 1e9:.2f} GB headroom each)"
+                f"{host_headroom_bytes / 1e9:.2f} GB headroom each)"
             )
             host_lcm_blocks = fitting_l2_blocks
         # The ranks' mirrored schedulers share one page count per Host tier,
@@ -334,13 +555,31 @@ class HostCacheExecutor:
                     "--retraction-snapshot-ratio rather than "
                     "--retraction-snapshot-host-gb"
                 )
+        if chunked_registration:
+            unit = math.lcm(host_lcm_block_bytes, mmap.PAGESIZE)
+            effective_chunk_bytes = host_register_chunk_bytes // unit * unit
+            # PP stages can need different units. All ranks must reject a
+            # too-small limit before any peer allocates or joins later collectives.
+            if _min_over_ranks(effective_chunk_bytes, world_cpu_group) == 0:
+                raise ValueError(
+                    "Host registration chunk must fit a page-aligned group of "
+                    "LCM blocks on every rank: "
+                    f"limit={host_register_chunk_bytes} bytes, "
+                    f"this rank requires at least {unit} bytes"
+                )
+            host_register_chunk_bytes = effective_chunk_bytes
         validate_host_group_packing(
             self.host_group_packing,
             cpu_group=world_cpu_group,
         )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         # Both tiers count against the one check, at the sizes they pin.
-        l2_pinned_bytes = pinned_host_bytes(l2_bytes)
+        l2_allocation_bytes = l2_bytes + alignment_padding
+        l2_pinned_bytes = (
+            registered_host_bytes(l2_bytes)
+            if chunked_registration
+            else pinned_host_bytes(l2_allocation_bytes)
+        )
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
@@ -354,15 +593,27 @@ class HostCacheExecutor:
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
 
+        # A GPU's stores to the other node's pages are several times slower and stall its kernels.
+        host_node = (
+            host_memory.host_numa_node(torch.cuda.current_device())
+            if self.layout.buffers[0].device.type == "cuda"
+            else None
+        )
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
         if l2_tier:
-            self.host_storage = HostCacheStorage(
-                self.layout,
-                group_specs=contract.group_specs,
-                num_host_lcm_blocks=host_lcm_blocks,
-            )
+            with trace_pinned_host_allocation("prefix_l2", l2_bytes):
+                self.host_storage = HostCacheStorage(
+                    self.layout,
+                    group_specs=contract.group_specs,
+                    num_host_lcm_blocks=host_lcm_blocks,
+                    block_alignment=block_alignment,
+                    align_host_buffer=align_host_buffer,
+                    register_chunk_bytes=host_register_chunk_bytes,
+                    register_serialize=host_register_serialize,
+                    numa_node=host_node,
+                )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
             self.block_owners = BlockOwnerTranslation.for_host_pool(
@@ -382,11 +633,17 @@ class HostCacheExecutor:
         self._snapshot_geometry = None
         self.blob_arena: torch.Tensor | None = None
         if snapshot_lcm_blocks:
-            self.snapshot_storage = HostCacheStorage(
-                self.layout,
-                group_specs=contract.group_specs,
-                num_host_lcm_blocks=snapshot_lcm_blocks,
-            )
+            with trace_pinned_host_allocation("retraction_snapshot", snapshot_bytes):
+                self.snapshot_storage = HostCacheStorage(
+                    self.layout,
+                    group_specs=contract.group_specs,
+                    num_host_lcm_blocks=snapshot_lcm_blocks,
+                    block_alignment=block_alignment,
+                    align_host_buffer=False,
+                    register_chunk_bytes=0,
+                    register_serialize=False,
+                    numa_node=host_node,
+                )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,
                 contract,
@@ -396,13 +653,17 @@ class HostCacheExecutor:
             )
             # One row per retracted request, indexed by the op's snapshot_slot.
             # The scheduler numbers slots from 1, like request-pool indices.
-            self.blob_arena = allocate_blob_arena(
-                self.max_retracted_requests + 1, self.blob_bytes
-            )
+            with trace_pinned_host_allocation("snapshot_slot_state", arena_bytes):
+                self.blob_arena = allocate_blob_arena(
+                    self.max_retracted_requests + 1,
+                    self.blob_bytes,
+                    numa_node=host_node,
+                )
         if l2_tier:
             logger.info(
                 f"Allocated {l2_bytes / 1000000000.0:.2f} GB compact Host L2 ("
-                f"{host_lcm_blocks!s} LCM blocks, {host_lcm_block_bytes!s} bytes/block)",
+                f"{host_lcm_blocks!s} LCM blocks, {host_lcm_block_bytes!s} bytes/block, "
+                f"NUMA node {host_node!s})",
             )
         if attn_tp_rank == 0:
             logger.info(
@@ -437,14 +698,18 @@ class HostCacheExecutor:
         # completion, so the plan's copies, zeroing, load-backs, restores and
         # forwards stay behind it; a pinned op (an ordinary publication under
         # write-through, whose sources the scheduler holds until the ACK)
-        # fences nothing and never holds up the round. An L2
-        # load's consumers are fenced per layer by the tracker events; a
-        # restore's by its ACK.
+        # does not fence page zeroing or ordinary forwards. An L2 load's
+        # consumers are fenced per layer by the tracker events; a restore's by
+        # its ACK. When cooperative all-SM kernels (MegaMoE, Gluon Petit)
+        # cannot share compute units with SM-occupying transfer kernels,
+        # ``fence_pending_transfers`` orders the default stream behind any
+        # unretired kernel-IO write, load, or restore right before forward
+        # launch; pure DMA transfers use copy engines only and stay overlapped.
         self.write_stream = new_cache_stream(None)
         self.load_stream = new_cache_stream(load_stream_priority())
         # Both streams consume these immutable tables; the kernel backend
         # publishes them to the Device once. One geometry per Host buffer.
-        with self._memory_saver_adapter.named_region("workspace"):
+        with self._memory_saver_adapter.named_region("cache_transfer"):
             if l2_tier:
                 self._transfer_geometry = build_transfer_geometry(
                     self.layout, self.host_storage, io_backend=io_backend
@@ -456,12 +721,49 @@ class HostCacheExecutor:
         # One staging lane per submission kind a round may make, so none
         # waits on another's pinned metadata tables: the stream-ordered and
         # pinned L2 write-backs, the snapshot store, and the restore's two
-        # tiers.
-        self._ordered_write_lane = HostTransferLane(self._memory_saver_adapter)
-        self._pinned_write_lane = HostTransferLane(self._memory_saver_adapter)
-        self._snapshot_write_lane = HostTransferLane(self._memory_saver_adapter)
-        self._restore_l2_lane = HostTransferLane(self._memory_saver_adapter)
-        self._restore_pool_lane = HostTransferLane(self._memory_saver_adapter)
+        # tiers. On Ascend NPU, lanes sharing one transfer stream also share one
+        # discardable HBM staging buffer under ``kv_cache`` so colocated RL
+        # sleep frees it without CPU backup.
+        self._write_staging: StagingBuffer | None = None
+        self._load_staging: StagingBuffer | None = None
+        device = self.layout.buffers[0].device
+        if device.type == "npu" and io_backend == "kernel":
+
+            def _allocate_npu_staging(
+                nbytes: int, target_device: torch.device
+            ) -> torch.Tensor:
+                with self._memory_saver_adapter.region(
+                    tag="kv_cache", enable_cpu_backup=False
+                ):
+                    return torch.empty(nbytes, dtype=torch.uint8, device=target_device)
+
+            self._write_staging = StagingBuffer(allocator=_allocate_npu_staging)
+            self._load_staging = StagingBuffer(allocator=_allocate_npu_staging)
+        write_lane_kwargs = (
+            {"staging_buffer": self._write_staging}
+            if self._write_staging is not None
+            else {}
+        )
+        load_lane_kwargs = (
+            {"staging_buffer": self._load_staging}
+            if self._load_staging is not None
+            else {}
+        )
+        self._ordered_write_lane = HostTransferLane(
+            self._memory_saver_adapter, **write_lane_kwargs
+        )
+        self._pinned_write_lane = HostTransferLane(
+            self._memory_saver_adapter, **write_lane_kwargs
+        )
+        self._snapshot_write_lane = HostTransferLane(
+            self._memory_saver_adapter, **write_lane_kwargs
+        )
+        self._restore_l2_lane = HostTransferLane(
+            self._memory_saver_adapter, **load_lane_kwargs
+        )
+        self._restore_pool_lane = HostTransferLane(
+            self._memory_saver_adapter, **load_lane_kwargs
+        )
         # A tracker waits for an event set's previous final-layer event before
         # reusing its index. Aligning workspaces to those indices keeps each
         # load's pinned and Device block-ID tables immutable until all
@@ -477,6 +779,9 @@ class HostCacheExecutor:
             self._load_workspaces = tuple(
                 HostTransferWorkspace() for _ in range(load_workspace_count)
             )
+            if self._load_staging is not None:
+                for workspace in self._load_workspaces:
+                    workspace.bind_staging_buffer(self._load_staging)
 
         # Submission runs on the forward thread and polling on the control
         # plane (event queries only). Every copy of every kind -- L2
@@ -488,12 +793,17 @@ class HostCacheExecutor:
         self._completions = CompletionQueue()
         self._ack_lock = threading.Lock()
         self._load_poisoned = False
-        self._ready_load_acks: list[int] = []
+        self._ready_load_acks: list[_Ack] = []
+        self._unretired_write_event: Any = None
+        self._unretired_load_event: Any = None
+        self._l2_uses_kernel_transfers: bool = False
+        self._snapshot_uses_kernel_transfers: bool = False
 
         # Resolve each buffer binding on its eventual copy stream at startup,
         # so the first serving transfer only uploads its per-operation rows.
-        for storage, write_workspaces, load_workspaces in (
+        for is_l2, storage, write_workspaces, load_workspaces in (
             (
+                True,
                 self.host_storage,
                 (
                     self._ordered_write_lane.workspace,
@@ -502,6 +812,7 @@ class HostCacheExecutor:
                 (self._restore_l2_lane.workspace, *self._load_workspaces),
             ),
             (
+                False,
                 self.snapshot_storage,
                 (self._snapshot_write_lane.workspace,),
                 (self._restore_pool_lane.workspace,),
@@ -515,27 +826,56 @@ class HostCacheExecutor:
             ):
                 with (
                     device_module.stream(stream),
-                    self._memory_saver_adapter.named_region("workspace"),
+                    self._memory_saver_adapter.named_region("cache_transfer"),
                 ):
                     for workspace in workspaces:
-                        workspace.prepare_backend(
+                        mode = workspace.prepare_backend(
                             self.layout.buffers,
                             storage.host_buffer,
                             backend=self.transfer_backend,
                         )
+                        uses_kernels = self.transfer_backend != "dma" and bool(
+                            mode.uses_device_tables
+                        )
+                        if is_l2:
+                            self._l2_uses_kernel_transfers = (
+                                self._l2_uses_kernel_transfers or uses_kernels
+                            )
+                        else:
+                            self._snapshot_uses_kernel_transfers = (
+                                self._snapshot_uses_kernel_transfers or uses_kernels
+                            )
         self.write_stream.synchronize()
         self.load_stream.synchronize()
 
-        if snapshot_lcm_blocks and io_backend == "kernel":
+        if self._write_staging is not None and self._load_staging is not None:
+            min_staging_bytes = max(
+                (
+                    block_bytes
+                    for storage in (self.host_storage, self.snapshot_storage)
+                    if storage is not None
+                    for block_bytes in storage.host_cache_block_bytes
+                ),
+                default=1,
+            )
+            self._write_staging.acquire(min_staging_bytes, device)
+            self._load_staging.acquire(min_staging_bytes, device)
+
+        if (
+            l2_tier or snapshot_lcm_blocks or device.type == "npu"
+        ) and io_backend == "kernel":
             self._warmup_restore_transfers()
 
     def _warmup_restore_transfers(self) -> None:
-        """Warm each Host tier's unflagged H2D restore, preserving Device bytes."""
+        """Warm each Host tier's unflagged and layer-ready transfers cleanly."""
         # Host blocks must still be unassigned for this scratch round trip.
-        # Use one group so compact Host-parent writes cannot overlap.
-        group_index = next(
+        # Warm one field-bearing group at a time so compact Host-parent writes
+        # never overlap while every group's alignment variant compiles at init.
+        group_indices = [
             i for i, group in enumerate(self.layout.groups) if group.fields
-        )
+        ]
+        if not group_indices or self.layout.num_lcm_blocks < 1:
+            return
         for storage, geometry, lane in (
             (self.host_storage, self._transfer_geometry, self._restore_l2_lane),
             (
@@ -544,7 +884,7 @@ class HostCacheExecutor:
                 self._restore_pool_lane,
             ),
         ):
-            if storage is None:
+            if storage is None or storage.num_host_lcm_blocks < 1:
                 continue
             launch = dict(
                 device_buffers=self.layout.buffers,
@@ -554,9 +894,67 @@ class HostCacheExecutor:
                 prerequisite_stream=device_module.current_stream(),
                 backend=self.transfer_backend,
             )
-            lane.start_d2h([(group_index, 1, 1)], **launch)
-            lane.start_h2d([(group_index, 1, 1)], **launch)
-            self.load_stream.synchronize()
+            warmed_layer_ready = False
+            for group_index in group_indices:
+                lane.start_d2h([(group_index, 1, 1)], **launch)
+                lane.start_h2d([(group_index, 1, 1)], **launch)
+                self.load_stream.synchronize()
+                if (
+                    not warmed_layer_ready
+                    and storage is self.host_storage
+                    and self._load_workspaces
+                    and geometry.layer_slices
+                ):
+                    warmed_layer_ready = True
+                    self._warmup_l2_layer_ready(group_index, storage, geometry)
+
+    def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
+        """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
+        workspace = self._load_workspaces[0]
+        device = self.layout.buffers[0].device
+        num_blocks, _ = workspace.load_block_transfers(
+            [(group_index, 1, 1)], geometry=geometry
+        )
+        with (
+            device_module.stream(self.load_stream),
+            self._memory_saver_adapter.named_region("cache_transfer"),
+        ):
+            mode = workspace.prepare_backend(
+                self.layout.buffers,
+                storage.host_buffer,
+                backend=self.transfer_backend,
+            )
+            if mode.layer_ready:
+                if mode.uses_device_tables:
+                    workspace.commit_block_transfers(
+                        num_blocks, device, non_blocking=False
+                    )
+                flags = workspace.prepare_layer_ready(
+                    len(geometry.layer_slices), device
+                )
+                transfer_cache_blocks(
+                    "h2d",
+                    self.layout.buffers,
+                    storage.host_buffer,
+                    geometry,
+                    workspace,
+                    self.load_stream,
+                    num_blocks=num_blocks,
+                    geometry_offset=0,
+                    num_geometry_rows=geometry.num_field_rows,
+                    backend=self.transfer_backend,
+                    layer_ready_flags=flags,
+                    grid_cap=None,
+                )
+                self.load_stream.synchronize()
+                # transfer_cache_blocks released every layer slot to 1, so this
+                # returns after one load.
+                wait_layer_ready(flags, 0)
+                if flags.numel() > 1:
+                    # Warm the non-16-byte-aligned slice class (4-byte offset)
+                    # used by multi-tracker consumer views.
+                    wait_layer_ready(flags[1:], 0)
+                device_module.current_stream().synchronize()
 
     def submit_write_backs(
         self, cache_ops: Sequence, *, prerequisite_stream, fence_stream
@@ -568,7 +966,9 @@ class HostCacheExecutor:
         stream the forwards wrote the source pages on -- so it reads their
         final bytes. The scheduler marks each L2 op ``source_pinned``: a
         pinned op's sources stay cached and unevictable until the ACK, so its
-        copy rides the write stream and nobody waits on it; an unpinned op's
+        copy rides the write stream without fencing the plan's zeroing or
+        ordinary forwards (cooperative all-SM forwards fence pending kernel-IO
+        writes later via ``fence_pending_transfers``); an unpinned op's
         sources may already be granted to another request in this very plan,
         so it goes first and ``fence_stream`` waits on its completion -- the
         plan's copies, zeroing, load-backs, restores and forwards are ordered
@@ -589,10 +989,11 @@ class HostCacheExecutor:
                 -- the one the plan's Device-to-Device copies and page zeroing
                 run on next.
         """
+        num_groups = len(self.layout.groups)
         ordered_op_ids: list[int] = []
-        ordered_transfers: list[tuple[int, int, int]] = []
+        ordered_transfers = _BlockTransferAccumulator(num_groups)
         pinned_op_ids: list[int] = []
-        pinned_transfers: list[tuple[int, int, int]] = []
+        pinned_transfers = _BlockTransferAccumulator(num_groups)
         snapshot_ops: list[SnapshotOp] = []
         snapshot_transfers: list[tuple[int, int, int]] = []
         # The whole plan is validated and translated before the first launch:
@@ -611,11 +1012,12 @@ class HostCacheExecutor:
                 snapshot_ops.append(operation)
                 self._append_snapshot_store(operation, transfers=snapshot_transfers)
         self._check_distinct(snapshot_ops)
+        ordered_batch = ordered_transfers.build() if ordered_op_ids else ()
         fence = None
         try:
             fence = self._start_writing(
                 ordered_op_ids,
-                ordered_transfers,
+                ordered_batch,
                 lane=self._ordered_write_lane,
                 prerequisite_stream=prerequisite_stream,
             )
@@ -635,15 +1037,55 @@ class HostCacheExecutor:
             tail = device_module.Event()
             tail.record(self.write_stream)
             fence_stream.wait_event(tail)
+            self._unretired_write_event = None
             raise
         if fence is not None:
             fence_stream.wait_event(fence)
-        self._start_writing(
-            pinned_op_ids,
-            pinned_transfers,
-            lane=self._pinned_write_lane,
-            prerequisite_stream=prerequisite_stream,
-        )
+            self._unretired_write_event = None
+        pinned_batch = pinned_transfers.build() if pinned_op_ids else ()
+        try:
+            pinned_finish = self._start_writing(
+                pinned_op_ids,
+                pinned_batch,
+                lane=self._pinned_write_lane,
+                prerequisite_stream=prerequisite_stream,
+            )
+        except BaseException:
+            # Pinned sources stay valid, so zeroing needs no immediate fence,
+            # but any partially enqueued D2H kernel must still be fenced before
+            # the next cooperative all-SM forward.
+            if pinned_batch and self._l2_uses_kernel_transfers:
+                tail = device_module.Event()
+                tail.record(self.write_stream)
+                self._unretired_write_event = tail
+            raise
+        if (
+            pinned_finish is not None
+            and pinned_batch
+            and self._l2_uses_kernel_transfers
+        ):
+            self._unretired_write_event = pinned_finish
+
+    def fence_pending_transfers(self, fence_stream) -> None:
+        """Order ``fence_stream`` behind any unfenced kernel-IO write or load.
+
+        Pure DMA transfers use copy engines rather than SMs, so they do not
+        record unretired events and stay overlapped. ``fence_stream`` must be
+        the same default stream passed to ``submit_write_backs``, since
+        stream-ordered writes fenced onto it also retire earlier write-stream
+        events.
+
+        Args:
+            fence_stream: Default stream to wait on pending kernel-IO write
+                and load completion events before launching a cooperative
+                all-SM forward.
+        """
+        if self._unretired_write_event is not None:
+            fence_stream.wait_event(self._unretired_write_event)
+            self._unretired_write_event = None
+        if self._unretired_load_event is not None:
+            fence_stream.wait_event(self._unretired_load_event)
+            self._unretired_load_event = None
 
     def submit_load_backs(self, cache_ops: Sequence, *, prerequisite_stream) -> None:
         """Launch the plan's H2D loads; runs after the plan's page zeroing.
@@ -672,70 +1114,219 @@ class HostCacheExecutor:
                 the store fence and the forwards in flight, so no earlier
                 write to a destination lands after its copy.
         """
+        num_groups = len(self.layout.groups)
         op_ids: list[int] = []
-        transfers: list[tuple[int, int, int]] = []
+        transfers = _BlockTransferAccumulator(num_groups)
         restore_ops: list[RestoreOp] = []
+        load_observations = []
+        restore_observations = []
         restore_rows: dict[HostTier, list[tuple[int, int, int]]] = {
             HostTier.L2: [],
             HostTier.SNAPSHOT_POOL: [],
         }
         for operation in cache_ops:
             if isinstance(operation, Cache.LoadBackOp):
-                self._append_transfers(
-                    operation.op_ids,
+                batch_op_ids = operation.op_ids
+                self._append_columnar_batch(
+                    batch_op_ids,
                     operation.group_ids,
                     operation.src_pages,
                     operation.dst_pages,
                     collected_op_ids=op_ids,
-                    transfers=transfers,
+                    accumulator=transfers,
                     source_is_device=False,
                     tier=HostTier.L2,
                 )
+                if self._cache_observations.enabled:
+                    # An unobserved wire batch has no trustworthy admission
+                    # identity. Keep its ACK and report missing evidence.
+                    load_observations.append(
+                        ObservationBatch(dropped=len(batch_op_ids))
+                    )
+            elif isinstance(operation, PrefixLoadOp):
+                op_acc = (
+                    _BlockTransferAccumulator(num_groups)
+                    if self._cache_observations.enabled
+                    else None
+                )
+                d_groups, h_groups = self._translate_columnar_op(
+                    operation.op_id,
+                    [row.group_id for row in operation.transfers],
+                    [row.source_page for row in operation.transfers],
+                    [row.destination_page for row in operation.transfers],
+                    source_is_device=False,
+                    tier=HostTier.L2,
+                )
+                op_ids.append(int(operation.op_id))
+                transfers.append_pairs(d_groups, h_groups)
+                if op_acc is not None:
+                    op_acc.append_pairs(d_groups, h_groups)
+                    load_observations.append(
+                        observe_copy(
+                            kind="prefix_load",
+                            op_id=operation.op_id,
+                            request_id=operation.request_id,
+                            request_pool_index=operation.telemetry.request_pool_index,
+                            telemetry=operation.telemetry,
+                            l2=count_owned_rows(op_acc.build(), self.layout.groups),
+                            pool=CopyCounts(0, 0),
+                            slot_state_image_bytes=0,
+                        )
+                    )
             elif isinstance(operation, RestoreOp):
                 restore_ops.append(operation)
-                self._append_restore(operation, rows_by_tier=restore_rows)
+                restore_observations.append(
+                    self._append_restore(operation, rows_by_tier=restore_rows)
+                )
         self._check_distinct(restore_ops)
         # Loads first: the forward reads them layer by layer behind the
         # layerwise fences, while a restore is read by nothing this round, so
         # it rides the same stream behind them instead of delaying them.
         load_index = self._start_loading(
-            op_ids, transfers, prerequisite_stream=prerequisite_stream
+            op_ids,
+            transfers.build() if op_ids else (),
+            prerequisite_stream=prerequisite_stream,
+            observations=ObservationBatch(
+                tuple(
+                    record for batch in load_observations for record in batch.records
+                ),
+                sum(batch.dropped for batch in load_observations),
+            ),
         )
         for tracker, _ in self._load_trackers:
             tracker.set_consumers(load_index if load_index is not None else -1)
         if restore_ops:
             self._start_restore(
-                restore_ops, restore_rows, prerequisite_stream=prerequisite_stream
+                restore_ops,
+                restore_rows,
+                prerequisite_stream=prerequisite_stream,
+                observations=ObservationBatch(
+                    tuple(
+                        record
+                        for batch in restore_observations
+                        for record in batch.records
+                    ),
+                    sum(batch.dropped for batch in restore_observations),
+                ),
             )
+
+    def _translate_columnar_op(
+        self,
+        op_id: int,
+        groups: Sequence[int],
+        sources: Sequence[int],
+        destinations: Sequence[int],
+        *,
+        source_is_device: bool,
+        tier: HostTier,
+    ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+        """Translate one op's transfer rows into this rank's per-group arrays.
+
+        Returns:
+            ``(device_groups, host_groups)`` of local block IDs per group.
+
+        Raises:
+            ValueError: If the op carries no rows or ragged row vectors.
+        """
+        # An op with no rows at all is a malformed plan: the scheduler
+        # would hold a ticket for a copy nobody performs.
+        if len(groups) == 0:
+            raise ValueError(f"cache operation {op_id} carries no transfers")
+        if not (len(groups) == len(sources) == len(destinations)):
+            raise ValueError(f"ragged cache operation {op_id}")
+        device_blocks, host_blocks = (
+            (sources, destinations) if source_is_device else (destinations, sources)
+        )
+        return self._owners(tier).owned_group_pairs(groups, device_blocks, host_blocks)
+
+    def _append_columnar_batch(
+        self,
+        operation_ids: Sequence[int],
+        group_ids: Sequence[Sequence[int]],
+        src_blocks: Sequence[Sequence[int]],
+        dst_blocks: Sequence[Sequence[int]],
+        *,
+        collected_op_ids: list[int],
+        accumulator: _BlockTransferAccumulator,
+        source_is_device: bool,
+        tier: HostTier,
+    ) -> None:
+        """Translate a batch of ops and append their rows to ``accumulator``.
+
+        Each op's ID is appended to ``collected_op_ids`` in op order.
+
+        Raises:
+            ValueError: If the batch's per-op vectors differ in length.
+        """
+        if not (
+            len(operation_ids) == len(group_ids) == len(src_blocks) == len(dst_blocks)
+        ):
+            raise ValueError("ragged cache operation batch")
+        for op_id, groups, sources, destinations in zip(
+            operation_ids, group_ids, src_blocks, dst_blocks
+        ):
+            d_groups, h_groups = self._translate_columnar_op(
+                op_id,
+                groups,
+                sources,
+                destinations,
+                source_is_device=source_is_device,
+                tier=tier,
+            )
+            collected_op_ids.append(int(op_id))
+            accumulator.append_pairs(d_groups, h_groups)
 
     def _append_write_backs(
         self,
         operation,
         *,
         ordered_op_ids: list[int],
-        ordered_transfers: list[tuple[int, int, int]],
+        ordered_transfers: _BlockTransferAccumulator,
         pinned_op_ids: list[int],
-        pinned_transfers: list[tuple[int, int, int]],
+        pinned_transfers: _BlockTransferAccumulator,
     ) -> None:
+        """Route each op of ``operation`` to the ordered or pinned write lane.
+
+        Translates every op's rows to this rank's local block IDs and appends
+        them, with the op ID, to the pinned lane's lists when its source is
+        pinned and to the ordered lane's lists otherwise.
+
+        Raises:
+            ValueError: If the op vectors of ``operation`` differ in length.
+        """
+        # Read nanobind vector attributes once outside the loop so multi-op
+        # batches never repeatedly marshal C++ std::vector fields to Python.
         source_pinned = operation.source_pinned
-        if len(source_pinned) != len(operation.op_ids):
+        op_ids = operation.op_ids
+        group_ids = operation.group_ids
+        src_pages = operation.src_pages
+        dst_pages = operation.dst_pages
+        if not (
+            len(source_pinned)
+            == len(op_ids)
+            == len(group_ids)
+            == len(src_pages)
+            == len(dst_pages)
+        ):
             raise ValueError("ragged cache operation batch")
-        for index, pinned in enumerate(source_pinned):
-            op_ids, transfers = (
+        for op_id, groups, sources, destinations, pinned in zip(
+            op_ids, group_ids, src_pages, dst_pages, source_pinned
+        ):
+            d_groups, h_groups = self._translate_columnar_op(
+                op_id,
+                groups,
+                sources,
+                destinations,
+                source_is_device=True,
+                tier=HostTier.L2,
+            )
+            target_op_ids, target_acc = (
                 (pinned_op_ids, pinned_transfers)
                 if pinned
                 else (ordered_op_ids, ordered_transfers)
             )
-            self._append_transfers(
-                operation.op_ids[index : index + 1],
-                operation.group_ids[index : index + 1],
-                operation.src_pages[index : index + 1],
-                operation.dst_pages[index : index + 1],
-                collected_op_ids=op_ids,
-                transfers=transfers,
-                source_is_device=True,
-                tier=HostTier.L2,
-            )
+            target_op_ids.append(int(op_id))
+            target_acc.append_pairs(d_groups, h_groups)
 
     def _owners(self, tier: HostTier) -> BlockOwnerTranslation:
         """The ownership translation of one Host tier; raises without the tier."""
@@ -859,10 +1450,14 @@ class HostCacheExecutor:
 
     def _append_restore(
         self, op: RestoreOp, *, rows_by_tier: dict[HostTier, list[tuple[int, int, int]]]
-    ) -> None:
+    ) -> ObservationBatch:
         """A restore's rows, split by the Host tier each one reads. Empty
         transfers are legal, mirroring the store: the image is its slot state
         alone."""
+        starts = {
+            tier: len(rows_by_tier[tier])
+            for tier in (HostTier.L2, HostTier.SNAPSHOT_POOL)
+        }
         self._check_snapshot_op(op)
         if len(op.source_tier) != len(op.transfers):
             raise ValueError(f"ragged cache operation {op.op_id}")
@@ -886,6 +1481,24 @@ class HostCacheExecutor:
                 tier=tier,
             )
 
+        if not self._cache_observations.enabled:
+            return ObservationBatch()
+        return observe_copy(
+            kind="snapshot_restore",
+            op_id=op.op_id,
+            request_id=op.request_id,
+            request_pool_index=op.request_pool_index,
+            telemetry=op.telemetry,
+            l2=count_owned_rows(
+                rows_by_tier[HostTier.L2][starts[HostTier.L2] :], self.layout.groups
+            ),
+            pool=count_owned_rows(
+                rows_by_tier[HostTier.SNAPSHOT_POOL][starts[HostTier.SNAPSHOT_POOL] :],
+                self.layout.groups,
+            ),
+            slot_state_image_bytes=self.blob_bytes,
+        )
+
     @staticmethod
     def _check_distinct(ops: Sequence[SnapshotOp | RestoreOp]) -> None:
         """One plan names each snapshot op id and each arena row at most once.
@@ -898,6 +1511,40 @@ class HostCacheExecutor:
         slots = [int(op.snapshot_slot) for op in ops]
         if len(set(slots)) != len(slots):
             raise ValueError(f"duplicate snapshot slot in one plan: {slots}")
+
+    def _transfer_timing(
+        self, phase: str, operation_count: int, l2_rows: Sequence, pool_rows: Sequence
+    ) -> TransferTiming | None:
+        """Capture copy payload and submission time only for opt-in cache tracing."""
+        if not self._cache_observations.enabled:
+            return None
+        return TransferTiming(
+            phase,
+            operation_count,
+            time.perf_counter_ns(),
+            count_owned_rows(l2_rows, self.layout.groups),
+            count_owned_rows(pool_rows, self.layout.groups),
+        )
+
+    @staticmethod
+    def _observe_ready(ack: _Ack) -> _Ack:
+        if ack.transfer_timing is None:
+            return ack
+        return ack._replace(observed_ready_ns=time.perf_counter_ns())
+
+    def _complete_observations(self, ack: _Ack) -> None:
+        """Publish bounded CPU observations after the copy event was observed ready."""
+        observed = (
+            ack.timing.complete(ack.observations)
+            if ack.timing is not None
+            else ack.observations
+        )
+        self._cache_observations.extend(observed)
+        if ack.transfer_timing is not None:
+            assert ack.observed_ready_ns is not None
+            self._cache_observations.extend(
+                ObservationBatch((ack.transfer_timing.complete(ack.observed_ready_ns),))
+            )
 
     def _start_snapshot_store(
         self,
@@ -919,6 +1566,9 @@ class HostCacheExecutor:
                 f"[snapshot] store started: operations={len(ops):d} blocks="
                 f"{len(transfers):d}",
             )
+        transfer_timing = self._transfer_timing(
+            "snapshot_store", len(ops), (), transfers
+        )
         self.write_stream.wait_stream(prerequisite_stream)
         if transfers:
             self._snapshot_write_lane.start_d2h(
@@ -948,6 +1598,7 @@ class HostCacheExecutor:
             _Ack(
                 kind=_AckKind.SNAPSHOT,
                 op_ids=[int(op.op_id) for op in ops],
+                transfer_timing=transfer_timing,
             ),
         )
         return finish
@@ -958,6 +1609,7 @@ class HostCacheExecutor:
         rows_by_tier: dict[HostTier, Sequence[tuple[int, int, int]]],
         *,
         prerequisite_stream,
+        observations: ObservationBatch = ObservationBatch(),
     ) -> None:
         """Copy both tiers' rows and the slot state into the restored requests.
 
@@ -982,55 +1634,76 @@ class HostCacheExecutor:
             )
         # Behind the plan's zeroing, store fence and forwards in flight on the
         # stream the caller named.
+        may_launch_kernel = (
+            (bool(l2_rows) and self._l2_uses_kernel_transfers)
+            or (bool(pool_rows) and self._snapshot_uses_kernel_transfers)
+            or self.blob_bytes > 0
+        )
+        transfer_timing = self._transfer_timing(
+            "snapshot_restore", len(ops), l2_rows, pool_rows
+        )
         self.load_stream.wait_stream(prerequisite_stream)
-        if l2_rows:
-            self._restore_l2_lane.start_h2d(
-                l2_rows,
-                device_buffers=self.layout.buffers,
-                host_buffer=self.host_storage.host_buffer,
-                geometry=self._transfer_geometry,
-                stream=self.load_stream,
-                prerequisite_stream=None,
-                backend=self.transfer_backend,
-            )
-        if pool_rows:
-            self._restore_pool_lane.start_h2d(
-                pool_rows,
-                device_buffers=self.layout.buffers,
-                host_buffer=self.snapshot_storage.host_buffer,
-                geometry=self._snapshot_geometry,
-                stream=self.load_stream,
-                prerequisite_stream=None,
-                backend=self.transfer_backend,
-            )
-        for op in ops:
-            self._slot_state.import_(
-                int(op.request_pool_index),
-                self.blob_arena[int(op.snapshot_slot)],
-                self.load_stream,
-                admission_id=op.admission_id,
-            )
-        finish = device_module.Event()
-        finish.record(self.load_stream)
+        try:
+            if l2_rows:
+                self._restore_l2_lane.start_h2d(
+                    l2_rows,
+                    device_buffers=self.layout.buffers,
+                    host_buffer=self.host_storage.host_buffer,
+                    geometry=self._transfer_geometry,
+                    stream=self.load_stream,
+                    prerequisite_stream=None,
+                    backend=self.transfer_backend,
+                )
+            if pool_rows:
+                self._restore_pool_lane.start_h2d(
+                    pool_rows,
+                    device_buffers=self.layout.buffers,
+                    host_buffer=self.snapshot_storage.host_buffer,
+                    geometry=self._snapshot_geometry,
+                    stream=self.load_stream,
+                    prerequisite_stream=None,
+                    backend=self.transfer_backend,
+                )
+            for op in ops:
+                self._slot_state.import_(
+                    int(op.request_pool_index),
+                    self.blob_arena[int(op.snapshot_slot)],
+                    self.load_stream,
+                    admission_id=op.admission_id,
+                )
+            finish = device_module.Event()
+            finish.record(self.load_stream)
+        except BaseException:
+            if may_launch_kernel:
+                tail = device_module.Event()
+                tail.record(self.load_stream)
+                self._unretired_load_event = tail
+            raise
         self._completions.push(
             finish,
             _Ack(
                 kind=_AckKind.RESTORE,
                 op_ids=[int(op.op_id) for op in ops],
+                observations=observations,
+                transfer_timing=transfer_timing,
             ),
         )
+        if may_launch_kernel:
+            self._unretired_load_event = finish
 
     def _start_writing(
         self,
         op_ids: Sequence[int],
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         lane: HostTransferLane,
         prerequisite_stream,
     ):
-        """Launch one D2H batch on the write stream; return its completion event.
+        """Launch one D2H batch on the write stream.
 
-        Returns None when the lane has no ops this round.
+        Returns:
+            The batch's completion event, or None when the lane has no ops
+            this round.
         """
         if not op_ids:
             return None
@@ -1040,6 +1713,9 @@ class HostCacheExecutor:
                 f"[L2] writeback started: operations={len(op_ids):d} blocks="
                 f"{len(transfers):d} pinned={lane is self._pinned_write_lane!s}",
             )
+        transfer_timing = self._transfer_timing(
+            "write_back", len(op_ids), transfers, ()
+        )
         finish = lane.start_d2h(
             transfers,
             device_buffers=self.layout.buffers,
@@ -1054,6 +1730,7 @@ class HostCacheExecutor:
             _Ack(
                 kind=_AckKind.WRITE_BACK,
                 op_ids=op_ids,
+                transfer_timing=transfer_timing,
             ),
         )
         return finish
@@ -1061,9 +1738,10 @@ class HostCacheExecutor:
     def _start_loading(
         self,
         op_ids: Sequence[int],
-        transfers: Sequence[tuple[int, int, int]],
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
         *,
         prerequisite_stream,
+        observations: ObservationBatch = ObservationBatch(),
     ) -> int | None:
         if self._load_poisoned:
             raise RuntimeError(
@@ -1074,13 +1752,23 @@ class HostCacheExecutor:
         if get_is_capture_mode():
             raise RuntimeError("Host cache load must run outside CUDA Graph capture")
         op_ids = _ordered_unique(op_ids)
+        transfer_timing = self._transfer_timing(
+            "prefix_load", len(op_ids), transfers, ()
+        )
         if not transfers:
             # Every row belongs to other KVP ranks: nothing to copy, no layer
             # fence to arm (the trackers see no load this round), and the op
             # is acknowledged from an empty copy -- the hooks' replica
             # intersection completes it once the owners have copied theirs.
             with self._ack_lock:
-                self._ready_load_acks.extend(op_ids)
+                self._ready_load_acks.append(
+                    _Ack(
+                        _AckKind.LOAD_BACK,
+                        list(op_ids),
+                        observations,
+                        transfer_timing=transfer_timing,
+                    )
+                )
             return None
         if self.attn_tp_rank == 0:
             logger.info(
@@ -1097,6 +1785,7 @@ class HostCacheExecutor:
         load_index = None
         finish = None
         flags = None
+        used_kernel = False
         active_trackers = []
         try:
             for tracker, consumer_count in self._load_trackers:
@@ -1124,12 +1813,15 @@ class HostCacheExecutor:
             # Resolve the transport before choosing the consumer wait protocol.
             with (
                 device_module.stream(self.load_stream),
-                self._memory_saver_adapter.named_region("workspace"),
+                self._memory_saver_adapter.named_region("cache_transfer"),
             ):
                 mode = workspace.prepare_backend(
                     self.layout.buffers,
                     self.host_storage.host_buffer,
                     backend=self.transfer_backend,
+                )
+                used_kernel = self.transfer_backend != "dma" and bool(
+                    mode.uses_device_tables
                 )
                 if mode.uses_device_tables:
                     workspace.commit_block_transfers(
@@ -1141,6 +1833,18 @@ class HostCacheExecutor:
                     flags = workspace.prepare_layer_ready(len(layer_slices), device)
                     for load_events, _ in active_trackers:
                         load_events.layer_ready_init_event.record(self.load_stream)
+            timing = None
+            if self._cache_observations.enabled:
+                self._next_copy_batch_id += 1
+                timing = PendingCopyTiming(
+                    batch_id=self._next_copy_batch_id,
+                    backend=mode.backend,
+                    groups=self.layout.groups,
+                    rows=transfers,
+                    device_kind=device.type,
+                    device_module=device_module,
+                    stream=self.load_stream,
+                )
             if mode.layer_ready:
                 flag_offset = 0
                 for load_events, consumer_count in active_trackers:
@@ -1197,17 +1901,49 @@ class HostCacheExecutor:
                         flat_layer_index += 1
             if finish is None:
                 raise RuntimeError("cache transfer layout has no layer consumers")
+            if timing is not None and timing.finish is not None:
+                timing.finish.record(self.load_stream)
+                finish = timing.finish
             self._completions.push(
                 finish,
-                _Ack(kind=_AckKind.LOAD_BACK, op_ids=op_ids),
+                _Ack(
+                    kind=_AckKind.LOAD_BACK,
+                    op_ids=op_ids,
+                    observations=observations,
+                    transfer_timing=transfer_timing,
+                    timing=timing,
+                ),
             )
+            if used_kernel:
+                self._unretired_load_event = finish
             return load_index
         except BaseException as original_error:
-            self._retire_failed_load(active_trackers, flags, original_error)
+            self._retire_failed_load(
+                active_trackers,
+                flags,
+                original_error,
+                fence_load_stream=used_kernel or flags is not None,
+            )
             raise
 
-    def _retire_failed_load(self, active_trackers, flags, original_error) -> None:
-        """Retire submitted GPU readers without publishing a success ACK."""
+    def _retire_failed_load(
+        self,
+        active_trackers,
+        flags,
+        original_error,
+        *,
+        fence_load_stream: bool,
+    ) -> None:
+        """Retire submitted GPU readers without publishing a success ACK.
+
+        Args:
+            active_trackers: Advanced ``(load_events, consumer_count)`` pairs
+                whose consumer waits must be retired on failure.
+            flags: Optional per-layer ready flags tensor to release, or None.
+            original_error: Exception raised during load submission.
+            fence_load_stream: Whether ``load_stream`` may have enqueued GPU
+                kernels that must fence before the next cooperative forward.
+        """
         if not active_trackers:
             return
         try:
@@ -1218,11 +1954,14 @@ class HostCacheExecutor:
             retirement.record(self.load_stream)
             for load_events, _ in active_trackers:
                 load_events.set_completion(retirement)
+            if fence_load_stream:
+                self._unretired_load_event = retirement
             return
         except BaseException as retirement_error:
             # If event publication fails, only stream completion permits reuse.
             try:
                 self.load_stream.synchronize()
+                self._unretired_load_event = None
             except BaseException as sync_error:
                 self._load_poisoned = True
                 add_note = getattr(original_error, "add_note", None)
@@ -1240,9 +1979,12 @@ class HostCacheExecutor:
         """The completed ops' ACKs, both tiers; event queries only, never blocks."""
         results: list = []
         with self._ack_lock:
-            results.extend(self._load_done(op_id) for op_id in self._ready_load_acks)
+            ready = [self._observe_ready(ack) for ack in self._ready_load_acks]
+            for ack in ready:
+                results.extend(self._load_done(op_id) for op_id in ack.op_ids)
+                self._complete_observations(ack)
             self._ready_load_acks.clear()
-        for ack in self._completions.pop_ready():
+        for ack in self._completions.pop_ready(on_ready=self._observe_ready):
             if ack.kind is _AckKind.WRITE_BACK:
                 results.extend(self._write_done(op_id) for op_id in ack.op_ids)
             elif ack.kind is _AckKind.LOAD_BACK:
@@ -1251,7 +1993,19 @@ class HostCacheExecutor:
                 results.extend(self._snapshot_done(op_id) for op_id in ack.op_ids)
             else:
                 results.extend(self._restore_done(op_id) for op_id in ack.op_ids)
+            if self._cache_observations.enabled:
+                with self._ack_lock:
+                    self._complete_observations(ack)
         return results
+
+    def poll_cache_observations(self) -> tuple[list[dict], int]:
+        """Drain bounded CPU completion metadata and losses after the ACK poll.
+
+        No device query, wait, serialization, or request-state lookup occurs
+        here. The host adds engine/rank context and exports records off-loop.
+        """
+        with self._ack_lock:
+            return self._cache_observations.drain()
 
     @staticmethod
     def _write_done(op_id: int):
@@ -1279,6 +2033,9 @@ class HostCacheExecutor:
         # The fences and start events live on streams the callers named per
         # submission; the whole device covers them and the transfer streams.
         device_module.synchronize()
+        self._unretired_write_event = None
+        self._unretired_load_event = None
         self._completions.drop_all()
         with self._ack_lock:
             self._ready_load_acks.clear()
+            self._cache_observations.clear()

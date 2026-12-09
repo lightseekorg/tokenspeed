@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from collections.abc import Sequence
@@ -33,12 +34,14 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
     index_k_scale_ue8m0,
     index_k_scale_word,
 )
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
+    _e2m1_encode,
     _mxfp4_index_rows,
     _ue8m0_word,
 )
@@ -47,16 +50,27 @@ from tokenspeed_kernel.platform import current_platform, pdl_enabled
 _PER_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_GRID_CAP", "64"))
 _ALL_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_ALL_LAYER_GRID_CAP", "32"))
 _HOST_CACHE_GRID_CAP = int(os.environ.get("TOKENSPEED_HOST_CACHE_GRID_CAP", "64"))
+_NPU_HOST_CACHE_GRID_CAP = int(
+    os.environ.get("TOKENSPEED_NPU_HOST_CACHE_GRID_CAP", "32")
+)
 HOST_CACHE_TRANSFER_CHUNK_BYTES = 4096
+STAGED_TRANSFER_WORD_CHUNK_BYTES = 16384
+STAGED_TRANSFER_BYTE_CHUNK_BYTES = 4096
 
 
 logger = logging.getLogger(__name__)
 
 _is_nvidia = current_platform().is_nvidia
+_is_npu = current_platform().is_npu
 
 
 def _use_pdl(enable_pdl: bool | None) -> bool:
     return bool((pdl_enabled() if enable_pdl is None else enable_pdl) and _is_nvidia)
+
+
+@functools.lru_cache(maxsize=16)
+def _npu_vector_core_count(device_index: int) -> int:
+    return int(torch.npu.get_device_properties(device_index).vector_core_num)
 
 
 __all__ = [
@@ -65,18 +79,21 @@ __all__ = [
     "compact_window_rows",
     "copy_page_fields",
     "copy_state_rows",
+    "copy_state_rows_compact",
     "dequant_gather_kv_mxfp8",
     "fused_fp8_set_kv_buffer",
     "get_mla_kv_buffer_triton",
     "index_k_block_split_scatter",
     "mla_latent_norm_rope_scatter",
     "quantize_mxfp8_rows",
+    "quantize_store_kv_fp4",
     "quantize_store_kv_mxfp8",
     "set_mla_kv_buffer_triton",
     "state_verify_commit_rows",
     "store_kv_cache",
     "store_sf_interleaved",
     "store_state_rows",
+    "stage_cache_blocks",
     "transfer_cache_blocks",
     "wait_layer_ready",
     "transfer_kv_all_layer",
@@ -243,7 +260,10 @@ def _signal_layer_ready(count_ptr, flag_ptr, nprogs):
     _arrive_and_signal_layer(count_ptr, flag_ptr, nprogs - 1)
 
 
-@triton.jit
+# A transfer's geometry rows and their offset follow the cache group it copies,
+# so they change between transfers: specializing on them (value 1, a multiple
+# of 16) would compile again mid-serve.
+@triton.jit(do_not_specialize=["num_geometry_rows", "geometry_offset"])
 def _transfer_cache_blocks_kernel(
     buffer_addresses_ptr,
     geometry_ptr,
@@ -315,7 +335,9 @@ def _ld_acquire_i32(ptr):
     )
 
 
-@triton.jit
+# Layer index changes across every consumer layer; specializing on it
+# compiles one spin kernel per layer during serving.
+@triton.jit(do_not_specialize=["layer_index"])
 def _wait_layer_ready_kernel(flag_ptr, layer_index):
     pending = _ld_acquire_i32(flag_ptr + layer_index)
     while pending == 0:
@@ -421,6 +443,239 @@ def transfer_cache_blocks(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "geometry_offset",
+        "num_geometry_rows",
+        "target_group",
+        "chunk_start",
+        "chunk_blocks",
+        "span_base",
+        "staged_block_bytes",
+    ]
+)
+def _staged_copy_geometry_slice_kernel(
+    device_addresses_ptr,
+    geometry_ptr,
+    block_pairs_ptr,
+    staging_ptr,
+    geometry_offset,
+    num_geometry_rows,
+    target_group,
+    chunk_start,
+    chunk_blocks,
+    span_base,
+    staged_block_bytes,
+    DIRECTION: tl.constexpr,
+    USE_WORDS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Gather or scatter one group's chunk between Device pools and HBM staging."""
+    pid = tl.program_id(0).to(tl.int64)
+    nprogs = tl.num_programs(0).to(tl.int64)
+    target_group_i64 = target_group.to(tl.int64)
+    chunk_start_i64 = chunk_start.to(tl.int64)
+    chunk_blocks_i64 = chunk_blocks.to(tl.int64)
+    span_base_i64 = span_base.to(tl.int64)
+    staged_block_bytes_i64 = staged_block_bytes.to(tl.int64)
+    block_size_i64 = tl.full((), BLOCK_SIZE, tl.int64)
+    word_block_i64 = tl.full((), BLOCK_SIZE // 4, tl.int64)
+
+    for row_delta in tl.range(0, num_geometry_rows):
+        row_offset = (geometry_offset.to(tl.int64) + row_delta.to(tl.int64)) * 8
+        group_index = tl.load(geometry_ptr + row_offset)
+        if group_index == target_group_i64:
+            device_buffer_index = tl.load(geometry_ptr + row_offset + 1)
+            device_zero = tl.load(geometry_ptr + row_offset + 2)
+            device_stride = tl.load(geometry_ptr + row_offset + 3)
+            host_field_offset = tl.load(geometry_ptr + row_offset + 5)
+            payload_bytes = tl.load(geometry_ptr + row_offset + 7)
+
+            num_chunks = (payload_bytes + block_size_i64 - 1) // block_size_i64
+            group_work_items = chunk_blocks_i64 * num_chunks
+            device_address = tl.load(device_addresses_ptr + device_buffer_index)
+            field_staging_offset = host_field_offset - span_base_i64
+
+            if USE_WORDS:
+                word_lane = tl.arange(0, BLOCK_SIZE // 4)
+                word_count = payload_bytes // 4
+                device_words = tl.cast(device_address, tl.pointer_type(tl.int32))
+                for work_id in tl.range(pid, group_work_items, nprogs):
+                    local_block = work_id // num_chunks
+                    chunk_index = work_id % num_chunks
+                    pair_index = chunk_start_i64 + local_block
+                    device_block_id = tl.load(block_pairs_ptr + pair_index * 2)
+                    chunk_word_offset = chunk_index * word_block_i64
+                    device_word_base = (
+                        device_zero + device_block_id * device_stride
+                    ) // 4 + chunk_word_offset
+                    staging_word_base = (
+                        local_block * staged_block_bytes_i64 + field_staging_offset
+                    ) // 4 + chunk_word_offset
+                    tile_words = tl.minimum(
+                        word_count - chunk_word_offset, word_block_i64
+                    ).to(tl.int32)
+                    word_mask = word_lane < tile_words
+                    if DIRECTION == 0:
+                        values = tl.load(
+                            device_words + device_word_base + word_lane,
+                            mask=word_mask,
+                        )
+                        tl.store(
+                            staging_ptr + staging_word_base + word_lane,
+                            values,
+                            mask=word_mask,
+                        )
+                    else:
+                        values = tl.load(
+                            staging_ptr + staging_word_base + word_lane,
+                            mask=word_mask,
+                        )
+                        tl.store(
+                            device_words + device_word_base + word_lane,
+                            values,
+                            mask=word_mask,
+                        )
+            else:
+                byte_lane = tl.arange(0, BLOCK_SIZE)
+                device_bytes = tl.cast(device_address, tl.pointer_type(tl.uint8))
+                for work_id in tl.range(pid, group_work_items, nprogs):
+                    local_block = work_id // num_chunks
+                    chunk_index = work_id % num_chunks
+                    pair_index = chunk_start_i64 + local_block
+                    device_block_id = tl.load(block_pairs_ptr + pair_index * 2)
+                    chunk_byte_offset = chunk_index * block_size_i64
+                    device_byte_base = (
+                        device_zero
+                        + device_block_id * device_stride
+                        + chunk_byte_offset
+                    )
+                    staging_byte_base = (
+                        local_block * staged_block_bytes_i64
+                        + field_staging_offset
+                        + chunk_byte_offset
+                    )
+                    tile_bytes = tl.minimum(
+                        payload_bytes - chunk_byte_offset, block_size_i64
+                    ).to(tl.int32)
+                    byte_mask = byte_lane < tile_bytes
+                    if DIRECTION == 0:
+                        values = tl.load(
+                            device_bytes + device_byte_base + byte_lane,
+                            mask=byte_mask,
+                        )
+                        tl.store(
+                            staging_ptr + staging_byte_base + byte_lane,
+                            values,
+                            mask=byte_mask,
+                        )
+                    else:
+                        values = tl.load(
+                            staging_ptr + staging_byte_base + byte_lane,
+                            mask=byte_mask,
+                        )
+                        tl.store(
+                            device_bytes + device_byte_base + byte_lane,
+                            values,
+                            mask=byte_mask,
+                        )
+
+
+def stage_cache_blocks(
+    device_address_table: torch.Tensor,
+    geometry_table: torch.Tensor,
+    block_pairs: torch.Tensor,
+    staging_buffer: torch.Tensor,
+    direction: int,
+    *,
+    geometry_offset: int,
+    num_geometry_rows: int,
+    target_group: int,
+    chunk_start: int,
+    chunk_blocks: int,
+    span_base: int,
+    staged_block_bytes: int,
+    work_items: int,
+    use_words: bool,
+    grid_cap: int | None,
+) -> None:
+    """Gather or scatter one group's chunk into a contiguous HBM staging buffer.
+
+    Args:
+        device_address_table: Device uint64 base pointers of the cache buffers.
+        geometry_table: Static int64 field rows bound on the execution device.
+        block_pairs: Dynamic int64 ``(device_block_id, host_block_id)`` rows.
+        staging_buffer: Contiguous uint8 Device staging buffer (4-byte aligned
+            base when ``use_words=True``) holding
+            ``chunk_blocks * staged_block_bytes`` bytes.
+        direction: ``0`` to gather Device -> Staging (D2H) or ``1`` to scatter
+            Staging -> Device (H2D).
+        geometry_offset: First static field row in the requested geometry slice.
+        num_geometry_rows: Number of static field rows in the slice.
+        target_group: Cache group index copied by this launch.
+        chunk_start: Starting row index in ``block_pairs`` for this chunk.
+        chunk_blocks: Number of blocks in this chunk.
+        span_base: Minimum ``host_field_offset`` among ``target_group``'s rows
+            in the slice.
+        staged_block_bytes: Packed byte stride between consecutive blocks inside
+            ``staging_buffer``.
+        work_items: Maximum ``chunk_blocks * num_chunks`` across fields of
+            ``target_group`` in the slice.
+        use_words: Whether all field addresses, offsets, strides, and payload
+            lengths in this launch are 4-byte aligned. Selects the 16 KiB
+            ``int32`` fast path instead of the 4 KiB ``uint8`` fallback.
+        grid_cap: Max Triton programs, or None to use
+            ``TOKENSPEED_NPU_HOST_CACHE_GRID_CAP``.
+    """
+    if direction not in (0, 1):
+        raise ValueError("direction must be 0 (D2H gather) or 1 (H2D scatter)")
+    if chunk_blocks <= 0 or num_geometry_rows <= 0 or work_items <= 0:
+        return
+    if staging_buffer.dtype != torch.uint8 or not staging_buffer.is_contiguous():
+        raise ValueError("staging_buffer must be a contiguous uint8 tensor")
+    required_bytes = int(chunk_blocks) * int(staged_block_bytes)
+    if staging_buffer.numel() < required_bytes:
+        raise ValueError(
+            f"staging_buffer holds {staging_buffer.numel()} bytes, "
+            f"need at least {required_bytes}"
+        )
+    cap = _NPU_HOST_CACHE_GRID_CAP if grid_cap is None else int(grid_cap)
+    if cap <= 0:
+        raise ValueError("grid_cap must be positive")
+    if use_words:
+        if staging_buffer.data_ptr() % 4 != 0:
+            raise ValueError(
+                "staging_buffer base address must be 4-byte aligned when use_words=True"
+            )
+        aligned_len = (staging_buffer.numel() // 4) * 4
+        if aligned_len < required_bytes:
+            raise ValueError(
+                "staging_buffer must hold aligned 4-byte words for required_bytes"
+            )
+        staging_view = staging_buffer[:aligned_len].view(torch.int32)
+        block_size = STAGED_TRANSFER_WORD_CHUNK_BYTES
+    else:
+        staging_view = staging_buffer
+        block_size = STAGED_TRANSFER_BYTE_CHUNK_BYTES
+    grid = (max(1, min(cap, int(work_items))),)
+    _staged_copy_geometry_slice_kernel[grid](
+        device_address_table,
+        geometry_table,
+        block_pairs,
+        staging_view,
+        int(geometry_offset),
+        int(num_geometry_rows),
+        int(target_group),
+        int(chunk_start),
+        int(chunk_blocks),
+        int(span_base),
+        int(staged_block_bytes),
+        DIRECTION=direction,
+        USE_WORDS=bool(use_words),
+        BLOCK_SIZE=block_size,
+    )
+
+
 # -----------------------------------------------------------------------------
 # Cache Page Initialization
 # -----------------------------------------------------------------------------
@@ -500,6 +755,7 @@ def _zero_page_fields_kernel(
     num_ranges,
     BLOCK_SIZE: tl.constexpr,
 ):
+    zeros = tl.zeros((BLOCK_SIZE,), dtype=tl.uint8)
     for entry in range(tl.program_id(0), num_ranges, tl.num_programs(0)):
         page = tl.load(pages_ptr + entry // num_fields).to(tl.int64)
         field = fields_ptr + (entry % num_fields) * 3
@@ -511,7 +767,7 @@ def _zero_page_fields_kernel(
             byte_offsets = start + tl.arange(0, BLOCK_SIZE)
             tl.store(
                 backing_ptr + range_offset + byte_offsets,
-                0,
+                zeros,
                 mask=byte_offsets < range_size,
             )
 
@@ -557,20 +813,28 @@ def zero_page_fields(
     if num_ranges == 0:
         return
 
-    block_size = 1024
-    # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
-    # large ones wide enough to occupy the device.
-    tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
-    grid = (
-        num_ranges,
-        min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
-    )
-    # Ascend's launch limit applies to the flattened grid. Stride the ranges
-    # when long-context admission exceeds it; every requested page is cleared.
-    # With num_ranges >= 1, tiles_per_range <= 1024, so this cap always
-    # leaves at least one program in the first dimension.
     if backing.device.type == "npu":
-        grid = (min(grid[0], 65535 // grid[1]), grid[1])
+        # Wide 16 KB stores over an AIV-core-bounded grid avoid launching
+        # tens of thousands of small blocks on Ascend NPU.
+        block_size = 16384
+        npu_cores = _npu_vector_core_count(backing.device.index or 0)
+        if num_ranges >= npu_cores:
+            grid = (npu_cores, 1)
+        else:
+            tiles = min(
+                triton.cdiv(max_field_bytes, block_size),
+                max(1, npu_cores // num_ranges),
+            )
+            grid = (num_ranges, tiles)
+    else:
+        block_size = 1024
+        # Same CTA budget as zero_byte_ranges: bound short ranges, keep a few
+        # large ones wide enough to occupy the device.
+        tiles_per_range = max(32, triton.cdiv(1024, num_ranges))
+        grid = (
+            num_ranges,
+            min(tiles_per_range, triton.cdiv(max_field_bytes, block_size)),
+        )
     _zero_page_fields_kernel[grid](
         backing,
         pages,
@@ -681,7 +945,10 @@ def copy_page_fields(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_layer", "work_start"])
+@triton.jit(
+    do_not_specialize=["rows_per_layer", "work_start", "verify_width"],
+    do_not_specialize_on_alignment=["src_rows_ptr", "dst_rows_ptr"],
+)
 def _copy_state_rows_kernel(
     src_addresses_ptr,
     dst_addresses_ptr,
@@ -691,16 +958,18 @@ def _copy_state_rows_kernel(
     dst_rows_ptr,
     rows_per_layer,
     work_start,
-    ROW_I32: tl.constexpr,
-    BLOCK_I32: tl.constexpr,
+    compact_scratch,
+    verify_width,
+    ROW_ELEMENTS: tl.constexpr,
+    BLOCK_ELEMENTS: tl.constexpr,
+    COMPACT_STATE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    """Copy one state row between two slabs of one layer.
+    """Copy or reconstruct one state row between two slabs of one layer.
 
-    Row strides are per-layer (int32 units) so page-interleaved ``as_strided``
-    slab views and dense scratch tensors mix freely. A negative source row id
-    stores zeros instead (seed-invalid fill). A negative destination row id
-    skips the store entirely, which is how callers mask a null cache page.
+    Full rows use int32 strides. Compact scratch is dense and uses the state
+    dtype with per-layer destination strides in elements. A negative source
+    row id stores zeros. A negative destination row id skips the store.
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -710,19 +979,36 @@ def _copy_state_rows_kernel(
 
     src_address = tl.load(src_addresses_ptr + layer_index)
     dst_address = tl.load(dst_addresses_ptr + layer_index)
-    src_ptr = tl.cast(src_address, tl.pointer_type(tl.int32))
-    dst_ptr = tl.cast(dst_address, tl.pointer_type(tl.int32))
-    src_stride = tl.load(src_strides_ptr + layer_index)
     dst_stride = tl.load(dst_strides_ptr + layer_index)
 
     src_row = tl.load(src_rows_ptr + work_index).to(tl.int64)
     dst_row = tl.load(dst_rows_ptr + work_index).to(tl.int64)
 
-    offsets = chunk_index * BLOCK_I32 + tl.arange(0, BLOCK_I32)
-    mask = offsets < ROW_I32
+    offsets = chunk_index * BLOCK_ELEMENTS + tl.arange(0, BLOCK_ELEMENTS)
+    mask = offsets < ROW_ELEMENTS
+    src_mask = mask & (src_row >= 0)
+    if COMPACT_STATE:
+        src_ptr = tl.cast(src_address, compact_scratch.dtype)
+        dst_ptr = tl.cast(dst_address, compact_scratch.dtype)
+        request = src_row // (verify_width + 1)
+        accepted = src_row % (verify_width + 1)
+        channel = offsets // COMPACT_STATE
+        position = accepted + offsets % COMPACT_STATE
+        carried_or_input = tl.where(
+            position < COMPACT_STATE,
+            channel * COMPACT_STATE + position,
+            (1 + position - COMPACT_STATE) * ROW_ELEMENTS + channel,
+        )
+        source_offset = request * (verify_width + 1) * ROW_ELEMENTS + carried_or_input
+        src_mask &= dst_row >= 0
+    else:
+        src_ptr = tl.cast(src_address, tl.pointer_type(tl.int32))
+        dst_ptr = tl.cast(dst_address, tl.pointer_type(tl.int32))
+        src_stride = tl.load(src_strides_ptr + layer_index)
+        source_offset = src_row * src_stride + offsets.to(tl.int64)
     values = tl.load(
-        src_ptr + src_row * src_stride + offsets.to(tl.int64),
-        mask=mask & (src_row >= 0),
+        src_ptr + source_offset,
+        mask=src_mask,
         other=0,
     )
     tl.store(
@@ -732,6 +1018,31 @@ def _copy_state_rows_kernel(
     )
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+def _state_row_copy_geometry(
+    src_addresses: torch.Tensor,
+    dst_addresses: torch.Tensor,
+    src_rows: torch.Tensor,
+    dst_rows: torch.Tensor,
+    dst_row_strides: torch.Tensor,
+) -> tuple[int, int]:
+    total = src_rows.numel()
+    num_layers = src_addresses.numel()
+    if total == 0:
+        return total, num_layers
+    if num_layers == 0 or total % num_layers:
+        raise ValueError("src_rows must hold rows_per_layer ids per layer")
+    if src_addresses.dtype != torch.uint64 or dst_addresses.dtype != torch.uint64:
+        raise ValueError("slab address tables must have dtype torch.uint64")
+    row_id_dtypes = (torch.int32, torch.int64)
+    if src_rows.dtype not in row_id_dtypes or dst_rows.dtype not in row_id_dtypes:
+        raise ValueError("row id tensors must have dtype torch.int32 or torch.int64")
+    if dst_row_strides.dtype != torch.int64 or dst_row_strides.numel() != num_layers:
+        raise ValueError("row stride tables must be int64 with one entry per layer")
+    if dst_rows.numel() != total or dst_addresses.numel() != num_layers:
+        raise ValueError("source/destination table sizes must match")
+    return total, num_layers
 
 
 def copy_state_rows(
@@ -761,7 +1072,7 @@ def copy_state_rows(
         dst_rows: CUDA int32 or int64 tensor, same layout, destination row ids.
             A negative id suppresses that row's store, so a caller holding a
             null cache page id can mask it instead of clamping it onto page 0.
-        row_bytes: Byte width of the copied row payload (divisible by 4).
+        row_bytes: Byte width of a full state row. Divisible by 4 for full copies.
         src_row_strides: CUDA int64 ``[num_layers]`` row-to-row strides of the
             source slabs in int32 units (``stride_bytes // 4``).
         dst_row_strides: CUDA int64 ``[num_layers]`` destination row strides in
@@ -771,33 +1082,23 @@ def copy_state_rows(
         None. Rows are copied in place. Ascend uses a conservative cap of
         65535 programs per launch; other devices use one launch.
     """
-    enable_pdl = pdl_enabled()
-    total = src_rows.numel()
+    total, num_layers = _state_row_copy_geometry(
+        src_addresses, dst_addresses, src_rows, dst_rows, dst_row_strides
+    )
     if total == 0:
         return
-    num_layers = src_addresses.numel()
-    if num_layers == 0 or total % num_layers:
-        raise ValueError("src_rows must hold rows_per_layer ids per layer")
-    if src_addresses.dtype != torch.uint64 or dst_addresses.dtype != torch.uint64:
-        raise ValueError("slab address tables must have dtype torch.uint64")
-    row_id_dtypes = (torch.int32, torch.int64)
-    if src_rows.dtype not in row_id_dtypes or dst_rows.dtype not in row_id_dtypes:
-        raise ValueError("row id tensors must have dtype torch.int32 or torch.int64")
     if (
-        src_row_strides.dtype != torch.int64
-        or dst_row_strides.dtype != torch.int64
+        src_row_strides is None
+        or src_row_strides.dtype != torch.int64
         or src_row_strides.numel() != num_layers
-        or dst_row_strides.numel() != num_layers
     ):
         raise ValueError("row stride tables must be int64 with one entry per layer")
-    if dst_rows.numel() != total or dst_addresses.numel() != num_layers:
-        raise ValueError("source/destination table sizes must match")
     if row_bytes <= 0 or row_bytes % 4:
         raise ValueError("row_bytes must be positive and divisible by 4")
 
-    row_i32 = row_bytes // 4
-    block_i32 = 1024
-    chunks = triton.cdiv(row_i32, block_i32)
+    enable_pdl = pdl_enabled()
+    row_elements, block_elements = row_bytes // 4, 1024
+    chunks = triton.cdiv(row_elements, block_elements)
     # Ascend flattens the logical Triton grid into coreDim. Keep a conservative
     # 65535-program cap and split only grids that exceed it.
     rows_per_launch = (
@@ -815,45 +1116,118 @@ def copy_state_rows(
             dst_rows,
             total // num_layers,
             start,
-            ROW_I32=row_i32,
-            BLOCK_I32=block_i32,
+            None,
+            0,
+            ROW_ELEMENTS=row_elements,
+            BLOCK_ELEMENTS=block_elements,
+            COMPACT_STATE=0,
             ENABLE_PDL=enable_pdl,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
 
 
+def copy_state_rows_compact(
+    src_addresses: torch.Tensor,
+    dst_addresses: torch.Tensor,
+    src_rows: torch.Tensor,
+    dst_rows: torch.Tensor,
+    *,
+    row_bytes: int,
+    dst_row_strides: torch.Tensor,
+    scratch: torch.Tensor,
+    verify_width: int,
+) -> None:
+    """Reconstruct accepted state windows from compact verify scratch.
+
+    Args:
+        src_addresses: CUDA uint64 base address of each layer's scratch slab.
+        dst_addresses: CUDA uint64 base address of each layer's state slab.
+        src_rows: Layer-major int32 or int64 row IDs encoded as
+            ``request * (verify_width + 1) + accepted_count``. Negative IDs
+            zero-fill the destination.
+        dst_rows: Layer-major int32 or int64 destination row IDs. Negative IDs
+            skip the write.
+        row_bytes: Byte width of one destination state window.
+        dst_row_strides: Int64 destination stride per layer in state elements.
+        scratch: A dense CUDA scratch slab defining the common
+            ``[rows, channels, state]`` geometry and dtype. Each request stores
+            its carried window followed by one channel vector per candidate.
+        verify_width: Number of candidates per request in the scratch layout.
+
+    Returns:
+        None. The reconstructed windows are written in place.
+    """
+    total, num_layers = _state_row_copy_geometry(
+        src_addresses, dst_addresses, src_rows, dst_rows, dst_row_strides
+    )
+    if total == 0:
+        return
+    channels, state = scratch.shape[1:]
+    row_elements = channels * state
+    if row_elements == 0:
+        return
+    if (
+        not scratch.is_cuda
+        or not scratch.is_contiguous()
+        or verify_width < 0
+        or row_bytes != row_elements * scratch.element_size()
+    ):
+        raise ValueError(
+            "compact copies require dense CUDA state scratch and matching row_bytes"
+        )
+    enable_pdl = pdl_enabled()
+    block_elements = 256
+    _copy_state_rows_kernel[(total, triton.cdiv(row_elements, block_elements))](
+        src_addresses,
+        dst_addresses,
+        None,
+        dst_row_strides,
+        src_rows,
+        dst_rows,
+        total // num_layers,
+        0,
+        scratch,
+        verify_width,
+        ROW_ELEMENTS=row_elements,
+        BLOCK_ELEMENTS=block_elements,
+        COMPACT_STATE=state,
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+# The slab block count changes with the pool size and the destination vector is
+# often an offset slice of a larger buffer, so neither may key a new
+# specialization.
 @triton.jit(
-    do_not_specialize=["num_rows", "state_width"],
-    **(
-        {"do_not_specialize_on_alignment": ["blocks"]}
-        if current_platform().is_npu
-        else {}
-    ),
+    do_not_specialize=["num_blocks"],
+    do_not_specialize_on_alignment=["blocks"],
 )
 def _store_state_rows_kernel(
     states,
     slab,
     blocks,
-    num_rows,
-    state_width,
-    state_dim_2,
-    state_dim_3,
+    num_blocks,
+    state_width: tl.constexpr,
+    state_dim_2: tl.constexpr,
+    state_dim_3: tl.constexpr,
     state_stride_0,
-    state_stride_1,
-    state_stride_2,
-    state_stride_3,
+    state_stride_1: tl.constexpr,
+    state_stride_2: tl.constexpr,
+    state_stride_3: tl.constexpr,
     slab_stride_0,
-    slab_stride_1,
-    slab_stride_2,
-    slab_stride_3,
+    slab_stride_1: tl.constexpr,
+    slab_stride_2: tl.constexpr,
+    slab_stride_3: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
-    row = offsets // state_width
-    feature = offsets % state_width
-    live = row < num_rows
-    destination = tl.load(blocks + row, mask=live, other=-1).to(tl.int64)
-    live = live & (destination >= 0)
+    row = tl.program_id(0).to(tl.int64)
+    feature = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    destination = tl.load(blocks + row).to(tl.int64)
+    # Block 0 is the null block, and padding (-1) or ids at or past the slab's
+    # block count name no block, so masked lanes of such a row touch no state
+    # or slab memory.
+    live = (feature < state_width) & (destination > 0) & (destination < num_blocks)
     # int64 element offsets: a slab block id times its stride, or a late row of
     # a wide state, exceeds int32 on large pools.
     dim_1_index = feature // (state_dim_2 * state_dim_3)
@@ -889,10 +1263,12 @@ def store_state_rows(
             slab's dtype on store.
         slab: ``[blocks, *state_shape]`` recurrent-state slab, updated in
             place; strides are honoured (page-interleaved arena views).
-        blocks: ``[rows]`` int32/int64 destination block per request. A
-            negative block skips the row: capacity-shaped prefill metadata
-            pads the request dimension with ``-1`` rows whose dummy scan
-            result must reach no block.
+        blocks: ``[rows]`` int32/int64 destination block per request. Only
+            blocks in ``(0, slab.shape[0])`` are written; any other id skips
+            the row and leaves the slab untouched. Block ``0`` is the null
+            block, capacity-shaped prefill metadata pads the request
+            dimension with ``-1`` rows whose dummy scan result must reach no
+            block, and ids at or past the slab's block count name no block.
     """
     if blocks.numel() == 0:
         return
@@ -907,16 +1283,19 @@ def store_state_rows(
     ):
         raise ValueError("blocks must be a unit-stride int32/int64 vector")
     if states.device.type not in ("cuda", "npu"):
-        live = blocks >= 0
-        slab.index_copy_(0, blocks[live].to(torch.int64), states[live].to(slab.dtype))
+        # Widen first: comparing int32 ids against a block count past INT32_MAX
+        # would narrow the count and reject valid destinations.
+        blocks_i64 = blocks.to(torch.int64)
+        live = (blocks_i64 > 0) & (blocks_i64 < slab.shape[0])
+        slab.index_copy_(0, blocks_i64[live], states[live].to(slab.dtype))
         return
     state_width = states[0].numel()
-    block = 256
-    _store_state_rows_kernel[(triton.cdiv(blocks.numel() * state_width, block),)](
+    block = 512
+    _store_state_rows_kernel[(blocks.numel(), triton.cdiv(state_width, block))](
         states,
         slab,
         blocks,
-        blocks.numel(),
+        slab.shape[0],
         state_width,
         states.shape[2],
         states.shape[3],
@@ -926,7 +1305,15 @@ def store_state_rows(
     )
 
 
-@triton.jit(do_not_specialize=["batch_size"])
+@triton.jit(
+    do_not_specialize=["batch_size"],
+    do_not_specialize_on_alignment=[
+        "accepted_ptr",
+        "pages_ptr",
+        "src_rows_ptr",
+        "dst_rows_ptr",
+    ],
+)
 def _state_verify_commit_rows_kernel(
     accepted_ptr,
     pages_ptr,
@@ -2074,7 +2461,26 @@ def get_mla_kv_buffer_triton(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit
+# A destination row's alignment in bytes, which vectorizes the KV store's writes.
+_CACHE_ROW_ALIGN_BYTES = tl.constexpr(16)
+
+
+@functools.cache
+def _log_unaligned_store() -> None:
+    """Say once that store_kv_cache writes a cache whose rows are off
+    _CACHE_ROW_ALIGN_BYTES, which takes slower, unvectorized stores."""
+    logger.warning(
+        f"store_kv_cache: a K / V cache's rows are not "
+        f"{_CACHE_ROW_ALIGN_BYTES.value}-byte aligned, so its writes are not "
+        f"vectorized"
+    )
+
+
+# The destination cache pointers are not specialized: Triton keys a binary on
+# whether a tensor's storage fits in 2 GB, and the KV arena is sized after
+# startup's warm-up. Rows are addressed from int64 offsets, and their
+# alignment, which vectorizes the stores, is a launch constant (ROWS_ALIGNED).
+@triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr"])
 def _store_kv_cache_kernel(
     k_src_ptr,
     v_src_ptr,
@@ -2091,6 +2497,7 @@ def _store_kv_cache_kernel(
     n_kv_per_token: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    ROWS_ALIGNED: tl.constexpr,
 ):
     """Scatter rows of k_src/v_src into k_dst/v_dst at indices loc_ptr.
 
@@ -2109,16 +2516,26 @@ def _store_kv_cache_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     dst_row = tl.load(loc_ptr + row).to(tl.int64)
+    k_row = (
+        k_dst_ptr
+        + (dst_row // dst_page_size) * k_dst_page_stride
+        + (dst_row % dst_page_size) * k_dst_row_stride
+    )
+    v_row = (
+        v_dst_ptr
+        + (dst_row // dst_page_size) * v_dst_page_stride
+        + (dst_row % dst_page_size) * v_dst_row_stride
+    )
+    if ROWS_ALIGNED:
+        k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
+        v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
 
     if is_v == 1:
         src = tl.load(
             v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
         )
         tl.store(
-            v_dst_ptr
-            + (dst_row // dst_page_size) * v_dst_page_stride
-            + (dst_row % dst_page_size) * v_dst_row_stride
-            + offsets,
+            v_row + offsets,
             src,
             mask=mask,
         )
@@ -2127,13 +2544,66 @@ def _store_kv_cache_kernel(
             k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
         )
         tl.store(
-            k_dst_ptr
-            + (dst_row // dst_page_size) * k_dst_page_stride
-            + (dst_row % dst_page_size) * k_dst_row_stride
-            + offsets,
+            k_row + offsets,
             src,
             mask=mask,
         )
+
+
+@triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr", "n_tokens"])
+def _store_kv_cache_npu_kernel(
+    k_src_ptr,
+    v_src_ptr,
+    k_dst_ptr,
+    v_dst_ptr,
+    loc_ptr,
+    n_tokens,
+    k_src_token_stride,
+    v_src_token_stride,
+    k_dst_row_stride,
+    v_dst_row_stride,
+    dst_page_size,
+    k_dst_page_stride,
+    v_dst_page_stride,
+    n_kv_per_token: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROWS_ALIGNED: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
+):
+    """NPU KV scatter: one program per AIV core loops over a token range and writes K and V."""
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < n_kv_per_token
+
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    rows_per_prog = tl.cdiv(n_tokens, num_progs)
+    row_start = tl.minimum(pid * rows_per_prog, n_tokens)
+    row_end = tl.minimum(row_start + rows_per_prog, n_tokens)
+    for row in range(row_start, row_end):
+        dst_row = tl.load(loc_ptr + row).to(tl.int64)
+        if PAGE_SHIFT == 0:
+            page_id = dst_row
+            page_off = tl.zeros((), dtype=tl.int64)
+        elif PAGE_SHIFT > 0:
+            page_id = dst_row >> PAGE_SHIFT
+            page_off = dst_row & ((1 << PAGE_SHIFT) - 1)
+        else:
+            page_id = dst_row // dst_page_size
+            page_off = dst_row - page_id * dst_page_size
+
+        k_src_val = tl.load(
+            k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
+        )
+        v_src_val = tl.load(
+            v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
+        )
+        k_row = k_dst_ptr + page_id * k_dst_page_stride + page_off * k_dst_row_stride
+        v_row = v_dst_ptr + page_id * v_dst_page_stride + page_off * v_dst_row_stride
+        if ROWS_ALIGNED:
+            k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
+            v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
+        tl.store(k_row + offsets, k_src_val, mask=mask)
+        tl.store(v_row + offsets, v_src_val, mask=mask)
 
 
 def store_kv_cache(
@@ -2161,6 +2631,15 @@ def store_kv_cache(
     n_tokens = k_src.shape[0]
     if n_tokens == 0:
         return
+    # Ascend flattens the K and V grids and caps the launch at 65,535 tasks.
+    max_npu_tokens = 65_535 // 2
+    if _is_npu and n_tokens > max_npu_tokens:
+        for start in range(0, n_tokens, max_npu_tokens):
+            rows = slice(start, start + max_npu_tokens)
+            store_kv_cache(
+                k_src[rows], v_src[rows], k_dst, v_dst, loc[rows], enable_pdl
+            )
+        return
     n_kv_k = k_src.numel() // n_tokens
     n_kv_v = v_src.numel() // n_tokens
     assert (
@@ -2185,8 +2664,49 @@ def store_kv_cache(
     block = triton.next_power_of_2(n_kv_k)
     use_pdl = _use_pdl(enable_pdl)
     kwargs = {}
+    # Fixed for a cache: every row starts on _CACHE_ROW_ALIGN_BYTES.
+    rows_aligned = all(
+        value % _CACHE_ROW_ALIGN_BYTES.value == 0
+        for dst in (k_dst, v_dst)
+        for value in (
+            dst.data_ptr(),
+            *(stride * dst.element_size() for stride in dst.stride()[:-1]),
+        )
+    )
+    if not rows_aligned:
+        _log_unaligned_store()
     if use_pdl:
         kwargs["launch_pdl"] = True
+    dst_page_size = k_dst.shape[1] if k_dst.ndim == 4 else 1
+    k_dst_page_stride = k_dst.stride(0) if k_dst.ndim == 4 else k_dst_stride
+    v_dst_page_stride = v_dst.stride(0) if v_dst.ndim == 4 else v_dst_stride
+    if k_src.device.type == "npu":
+        page_shift = (
+            dst_page_size.bit_length() - 1
+            if dst_page_size > 0 and (dst_page_size & (dst_page_size - 1)) == 0
+            else -1
+        )
+        grid = (min(_npu_vector_core_count(k_src.device.index or 0), n_tokens),)
+        _store_kv_cache_npu_kernel[grid](
+            k_src,
+            v_src,
+            k_dst,
+            v_dst,
+            loc,
+            n_tokens,
+            k_src_stride,
+            v_src_stride,
+            k_dst_stride,
+            v_dst_stride,
+            dst_page_size,
+            k_dst_page_stride,
+            v_dst_page_stride,
+            n_kv_k,
+            BLOCK=block,
+            ROWS_ALIGNED=rows_aligned,
+            PAGE_SHIFT=page_shift,
+        )
+        return
     _store_kv_cache_kernel[(n_tokens, 2)](
         k_src,
         v_src,
@@ -2197,12 +2717,13 @@ def store_kv_cache(
         v_src_stride,
         k_dst_stride,
         v_dst_stride,
-        k_dst.shape[1] if k_dst.ndim == 4 else 1,
-        k_dst.stride(0) if k_dst.ndim == 4 else k_dst_stride,
-        v_dst.stride(0) if v_dst.ndim == 4 else v_dst_stride,
+        dst_page_size,
+        k_dst_page_stride,
+        v_dst_page_stride,
         n_kv_k,
         BLOCK=block,
         ENABLE_PDL=use_pdl,
+        ROWS_ALIGNED=rows_aligned,
         **kwargs,
     )
 
@@ -3191,6 +3712,196 @@ def quantize_store_kv_mxfp8(
     )
 
 
+# -----------------------------------------------------------------------------
+# Fused FP4 (block-16 E2M1 + E4M3 scales) quantize + KV store
+# -----------------------------------------------------------------------------
+
+
+@triton.jit
+def _fp4_value_scale_offset(slot, channel_block, row_stride, SCALE_DIM: tl.constexpr):
+    # Within each head, four token rows store [channel_block, token_in_group]
+    # in place of [token_in_group, channel_block]. The slot is already int64.
+    group_start = slot // 4 * 4
+    group_byte = channel_block * 4 + slot % 4
+    return (group_start + group_byte // SCALE_DIM) * row_stride + group_byte % SCALE_DIM
+
+
+@triton.jit
+def _quantize_fp4_kv_rows(x, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    """Pack E2M1 values and E4M3 scales over 16-channel blocks in each row."""
+    blocks = x.to(tl.float32).reshape(ROWS * (WIDTH // 16), 16)
+    absolute = tl.abs(blocks)
+    absolute = tl.where(absolute == absolute, absolute, float("inf"))
+    amax = tl.max(absolute, 1)
+    scale = tl.minimum(tl.maximum(tl.div_rn(amax, 6.0), 2**-9), 448).to(tl.float8e4nv)
+    scale_byte = tl.where(
+        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 127
+    ).to(tl.uint8)
+    # Use precise division for ties at the E2M1 boundaries.
+    normalized = tl.div_rn(blocks, scale.to(tl.float32)[:, None])
+    codes = _e2m1_encode(normalized)
+    # The scale carries NaN. A NaN channel's payload keeps only its sign.
+    codes = tl.where(normalized == normalized, codes, codes & 8)
+    lo, hi = tl.split(codes.reshape(ROWS, WIDTH // 2, 2))
+    return lo | (hi << 4), scale_byte.reshape(ROWS, WIDTH // 16)
+
+
+@triton.jit
+def _quantize_store_kv_fp4_kernel(
+    k_src_ptr,  # [T, H*D] bf16
+    v_src_ptr,
+    k_dst_ptr,  # uint8 E2M1 rows, optionally followed by each head's scales
+    v_dst_ptr,
+    k_sf_ptr,  # uint8 E4M3 scale rows [slots, H, D//16]
+    v_sf_ptr,
+    loc_ptr,
+    k_src_token_stride,
+    v_src_token_stride,
+    k_dst_row_stride,
+    k_dst_head_stride,
+    v_dst_row_stride,
+    v_dst_head_stride,
+    k_sf_row_stride,
+    k_sf_head_stride,
+    v_sf_row_stride,
+    v_sf_head_stride,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    INLINE_SCALES: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Quantize and store one token's K or V heads."""
+    tok = tl.program_id(0).to(tl.int64)
+    is_v = tl.program_id(1)
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+
+    slot = tl.load(loc_ptr + tok).to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)
+    half = tl.arange(0, HEAD_DIM // 2)
+    sf_off = tl.arange(0, HEAD_DIM // 16)
+
+    for h in tl.static_range(NUM_KV_HEADS):
+        if is_v == 1:
+            x = tl.load(v_src_ptr + tok * v_src_token_stride + h * HEAD_DIM + d).to(
+                tl.float32
+            )
+        else:
+            x = tl.load(k_src_ptr + tok * k_src_token_stride + h * HEAD_DIM + d).to(
+                tl.float32
+            )
+        packed, scale_byte = _quantize_fp4_kv_rows(x, 1, HEAD_DIM)
+        if is_v == 1:
+            payload_ptr = v_dst_ptr + slot * v_dst_row_stride + h * v_dst_head_stride
+        else:
+            payload_ptr = k_dst_ptr + slot * k_dst_row_stride + h * k_dst_head_stride
+        tl.store(payload_ptr + half, packed.reshape(HEAD_DIM // 2), mask=slot > 0)
+        scale_bytes = scale_byte.reshape(HEAD_DIM // 16)
+        # Store scales inside each branch so AMD can lower each pointer separately.
+        if INLINE_SCALES:
+            tl.store(payload_ptr + HEAD_DIM // 2 + sf_off, scale_bytes, mask=slot > 0)
+        elif is_v == 1:
+            scale_ptr = (
+                v_sf_ptr
+                + h * v_sf_head_stride
+                + _fp4_value_scale_offset(slot, sf_off, v_sf_row_stride, HEAD_DIM // 16)
+            )
+            tl.store(scale_ptr, scale_bytes, mask=slot > 0)
+        else:
+            scale_ptr = (
+                k_sf_ptr + slot * k_sf_row_stride + h * k_sf_head_stride + sf_off
+            )
+            tl.store(scale_ptr, scale_bytes, mask=slot > 0)
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def quantize_store_kv_fp4(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    k_sf: torch.Tensor | None,
+    v_sf: torch.Tensor | None,
+    loc: torch.Tensor,
+    enable_pdl: bool | None = None,
+) -> None:
+    """Quantize new K/V rows to FP4 and write them to their cache slots.
+
+    Each block of 16 channels uses E2M1 values and one E4M3 scale byte.
+
+    Args:
+        k: BF16 or FP16 keys shaped ``[T, H, D]`` or ``[T, H * D]``. The
+            head dimension ``D`` is a power of two divisible by 16. Rows may
+            be strided, with a unit stride along the last dimension.
+        v: Values with the same shape and stride constraints as ``k``.
+        k_dst: Packed keys with width ``D // 2`` for separate scales or
+            ``D // 2 + D // 16`` for inline scales.
+        v_dst: Packed value storage, with the same layout as ``k_dst``.
+        k_sf: Token-major uint8 E4M3 key scales, ``[slots, H, D // 16]``.
+        v_sf: Value scales with four consecutive tokens interleaved per head.
+            Its storage is shaped like ``k_sf``. Pass ``None`` for both scale
+            planes to store each head's K and V scales after its payload.
+        loc: ``[T]`` destination row per token (layer-view row units).
+            Nonpositive slots are padding. The reserved null page stays zero.
+        enable_pdl: Whether to use Programmatic Dependent Launch. ``None``
+            uses the platform policy.
+    """
+    if k.dim() not in (2, 3) or v.shape != k.shape:
+        raise ValueError("FP4 KV rows must be [T, H, D] or [T, H * D] and match")
+    if k_dst.ndim != 3 or k_dst.shape[1] <= 0:
+        raise ValueError("FP4 KV cache requires [slots, heads, bytes] storage")
+    num_kv_heads = k_dst.shape[1]
+    head_dim = k.shape[-1] if k.dim() == 3 else k.shape[-1] // num_kv_heads
+    if head_dim <= 0 or head_dim % 16 or head_dim & (head_dim - 1):
+        raise ValueError("FP4 KV needs a power-of-two head dim divisible by 16")
+    num_tokens = k.shape[0]
+    if k.shape[1:].numel() != num_kv_heads * head_dim or not valid_fp4_kv_layout(
+        k_dst, v_dst, k_sf, v_sf, head_dim=head_dim
+    ):
+        raise ValueError(
+            "FP4 KV cache requires matching uint8 payloads and inline or separate scales"
+        )
+    if num_tokens == 0:
+        return
+    if loc.numel() != num_tokens:
+        raise ValueError("KV rows and output slots must agree")
+    if k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError("FP4 KV source rows must be channel-contiguous")
+    k_rows = k.reshape(num_tokens, num_kv_heads * head_dim)
+    v_rows = v.reshape(num_tokens, num_kv_heads * head_dim)
+    use_pdl = _use_pdl(enable_pdl)
+    kwargs = {}
+    if use_pdl:
+        kwargs["launch_pdl"] = True
+    _quantize_store_kv_fp4_kernel[(num_tokens, 2)](
+        k_rows,
+        v_rows,
+        k_dst,
+        v_dst,
+        k_sf,
+        v_sf,
+        loc,
+        k_rows.stride(0),
+        v_rows.stride(0),
+        k_dst.stride(0),
+        k_dst.stride(1),
+        v_dst.stride(0),
+        v_dst.stride(1),
+        k_sf.stride(0) if k_sf is not None else 0,
+        k_sf.stride(1) if k_sf is not None else 0,
+        v_sf.stride(0) if v_sf is not None else 0,
+        v_sf.stride(1) if v_sf is not None else 0,
+        NUM_KV_HEADS=num_kv_heads,
+        HEAD_DIM=head_dim,
+        INLINE_SCALES=k_sf is None,
+        ENABLE_PDL=use_pdl,
+        **kwargs,
+    )
+
+
 @triton.jit
 def _quantize_mxfp8_rows_kernel(
     x_ptr,  # [R, 128] bf16 rows (R = tokens * heads)
@@ -4073,6 +4784,477 @@ def index_k_layernorm_fp8_scatter(
     )
 
 
+@triton.jit
+def _layernorm_rope_values(
+    x_row,  # pointer to one pre-norm key row
+    weight_ptr,
+    bias_ptr,
+    d,  # element indices, any shape
+    mask,
+    mean,
+    rstd,
+):
+    """The LayerNorm of a row's elements ``d``, rounded to the row's dtype."""
+    x = tl.load(x_row + d, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + d, mask=mask, other=0.0).to(tl.float32)
+    bias = tl.load(bias_ptr + d, mask=mask, other=0.0).to(tl.float32)
+    return ((x - mean) * rstd * weight + bias).to(x_row.dtype.element_ty).to(tl.float32)
+
+
+@triton.jit
+def _rope_partners(d, ROT: tl.constexpr, IS_NEOX: tl.constexpr):
+    """For lane ``d`` of a ``ROT``-wide rotation: its partner lane, the sign
+    of the partner's term, and its cos/sin column, as ``_rope_apply_kernel``
+    pairs them."""
+    HALF: tl.constexpr = ROT // 2
+    if IS_NEOX:
+        first = d < HALF
+        partner = tl.where(first, d + HALF, d - HALF)
+        column = tl.where(first, d, d - HALF)
+    else:
+        first = (d % 2) == 0
+        partner = tl.where(first, d + 1, d - 1)
+        column = d // 2
+    return partner, tl.where(first, -1.0, 1.0), column
+
+
+# Query heads per program of the rotating write: one key program and the
+# query's head blocks per token run side by side (4 heads measured faster than
+# 2, 8 and 16 with the query quantized, and tied unquantized).
+_ROTATING_WRITE_QUERY_HEAD_BLOCK = 4
+
+
+@triton.jit
+def _rotate_index_query_heads(
+    q_ptr,
+    q_out_ptr,
+    q_scale_ptr,
+    cos_sin,
+    t,
+    first_head,
+    q_stride_t,
+    q_stride_h,
+    q_out_stride_t,
+    q_out_stride_h,
+    HD: tl.constexpr,
+    ROT: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    Q_HEAD_BLOCK: tl.constexpr,
+    QUANTIZE_QUERY: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """Query row ``t``'s heads from ``first_head``, exactly as
+    _rope_apply_kernel rotates them; quantized with ``QUANTIZE_QUERY``."""
+    HALF: tl.constexpr = ROT // 2
+    heads = first_head + tl.arange(0, Q_HEAD_BLOCK)[:, None]
+    q_row = q_ptr + t * q_stride_t + heads * q_stride_h
+    q_out_row = q_out_ptr + t * q_out_stride_t + heads * q_out_stride_h
+    if QUANTIZE_QUERY:
+        # Every lane: the rotated ones, then quantize_fp8's token-group
+        # quantization of each head (max(amax, 1e-10) / 448, divided).
+        lanes = tl.arange(0, HD)[None, :]
+        rotary_lanes = lanes < ROT
+        partner, sign, column = _rope_partners(lanes, ROT, IS_NEOX)
+        cos = tl.load(cos_sin + column, mask=rotary_lanes, other=0.0).to(tl.float32)
+        sin = tl.load(cos_sin + HALF + column, mask=rotary_lanes, other=0.0).to(
+            tl.float32
+        )
+        q = tl.load(q_row + lanes)
+        q_partner = tl.load(q_row + partner, mask=rotary_lanes, other=0.0)
+        rotated = tl.fma(q.to(tl.float32), cos, sign * (q_partner.to(tl.float32) * sin))
+        q_values = tl.where(
+            rotary_lanes, rotated.to(q.dtype).to(tl.float32), q.to(tl.float32)
+        )
+        q_scale = tl.maximum(tl.max(tl.abs(q_values), axis=1), 1e-10) / FP8_MAX
+        q_codes = tl.clamp(q_values / q_scale[:, None], -FP8_MAX, FP8_MAX)
+        tl.store(q_out_row + lanes, q_codes.to(q_out_ptr.dtype.element_ty))
+        tl.store(q_scale_ptr + t * Q_HEADS + heads, q_scale[:, None])
+    else:
+        lanes = tl.arange(0, ROT)[None, :]
+        partner, sign, column = _rope_partners(lanes, ROT, IS_NEOX)
+        cos = tl.load(cos_sin + column).to(tl.float32)
+        sin = tl.load(cos_sin + HALF + column).to(tl.float32)
+        q = tl.load(q_row + lanes)
+        rotated = tl.fma(
+            q.to(tl.float32),
+            cos,
+            sign * (tl.load(q_row + partner).to(tl.float32) * sin),
+        )
+        tl.store(q_out_row + lanes, rotated.to(q.dtype))
+
+
+@triton.jit
+def _index_k_layernorm_rope_fp8_scatter_kernel(
+    fp8_buf_ptr,
+    scale_buf_ptr,
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    loc_ptr,
+    write_mask_ptr,
+    positions_ptr,
+    cos_sin_ptr,
+    q_ptr,
+    q_out_ptr,
+    q_scale_ptr,
+    x_row_stride,
+    q_stride_t,
+    q_stride_h,
+    q_out_stride_t,
+    q_out_stride_h,
+    cos_sin_stride,
+    page_bytes,
+    scale_base_off,
+    eps,
+    HAS_WRITE_MASK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HD: tl.constexpr,
+    GROUP: tl.constexpr,
+    NG: tl.constexpr,
+    BLOCK_NG: tl.constexpr,
+    ROT: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    Q_HEAD_BLOCK: tl.constexpr,
+    QUANTIZE_QUERY: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    UE8M0: tl.constexpr,
+):
+    """Program ``(t, 0)``: key row ``t`` through LayerNorm, RoPE of its first
+    ``ROT`` lanes, FP8 quantization and the scatter into its slot. Program
+    ``(t, b)``, ``b >= 1``: query row ``t``'s heads ``[(b - 1) *
+    Q_HEAD_BLOCK, b * Q_HEAD_BLOCK)`` with their first ``ROT`` lanes rotated,
+    or, with ``QUANTIZE_QUERY``, rotated and quantized to E4M3 with one FP32
+    scale each (``q_scale_ptr``, ``[tokens, Q_HEADS]``)."""
+    t = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    pos = tl.load(positions_ptr + t).to(tl.int64)
+    cos_sin = cos_sin_ptr + pos * cos_sin_stride
+    HALF: tl.constexpr = ROT // 2
+    if part > 0:
+        _rotate_index_query_heads(
+            q_ptr,
+            q_out_ptr,
+            q_scale_ptr,
+            cos_sin,
+            t,
+            (part - 1) * Q_HEAD_BLOCK,
+            q_stride_t,
+            q_stride_h,
+            q_out_stride_t,
+            q_out_stride_h,
+            HD,
+            ROT,
+            IS_NEOX,
+            Q_HEADS,
+            Q_HEAD_BLOCK,
+            QUANTIZE_QUERY,
+            FP8_MAX,
+        )
+        return
+    # The key: index_k_layernorm_fp8_scatter's LayerNorm, then the rotation.
+    g = tl.arange(0, BLOCK_NG)[:, None]
+    c = tl.arange(0, GROUP)[None, :]
+    d = g * GROUP + c
+    mask = g < NG
+    x_row = x_ptr + t * x_row_stride
+    x = tl.load(x_row + d, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(tl.sum(x, axis=1), axis=0) / HD
+    centered = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(tl.sum(centered * centered, axis=1), axis=0) / HD
+    rstd = 1.0 / tl.sqrt(var + eps)
+    y = _layernorm_rope_values(x_row, weight_ptr, bias_ptr, d, mask, mean, rstd)
+    rotary = mask & (d < ROT)
+    key_partner, key_sign, key_column = _rope_partners(d, ROT, IS_NEOX)
+    key_cos = tl.load(cos_sin + key_column, mask=rotary, other=0.0).to(tl.float32)
+    key_sin = tl.load(cos_sin + HALF + key_column, mask=rotary, other=0.0).to(
+        tl.float32
+    )
+    y_partner = _layernorm_rope_values(
+        x_row, weight_ptr, bias_ptr, key_partner, rotary, mean, rstd
+    )
+    # The rotated keys are model-dtype rows before they are quantized.
+    y_rotated = (
+        tl.fma(y, key_cos, key_sign * (y_partner * key_sin))
+        .to(x_ptr.dtype.element_ty)
+        .to(tl.float32)
+    )
+    y = tl.where(rotary, y_rotated, y)
+
+    write = True
+    if HAS_WRITE_MASK:
+        write = tl.load(write_mask_ptr + t).to(tl.int1)
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    page = loc // PAGE_SIZE
+    slot = loc % PAGE_SIZE
+    scale = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-10) / FP8_MAX
+    # The plane's scale-word encoding (kvcache/index_k_scale.py).
+    scale, word = index_k_scale_word(scale, UE8M0)
+    codes = tl.clamp(y / scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+    store_mask = mask & write
+    tl.store(
+        fp8_buf_ptr + page * page_bytes + slot * HD + d,
+        codes.to(tl.uint8, bitcast=True),
+        mask=store_mask,
+    )
+    tl.store(
+        scale_buf_ptr + page * (page_bytes // 4) + scale_base_off + slot * NG + g,
+        word[:, None],
+        mask=store_mask,
+    )
+
+
+def index_k_layernorm_rope_fp8_scatter(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    loc: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    group_size: int,
+    write_mask: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    query: torch.Tensor,
+    query_out: torch.Tensor,
+) -> torch.Tensor:
+    """LayerNorm and rotate pre-norm index keys, write them as fp8_scaled
+    rows, and rotate the same rows' index queries, in one launch.
+
+    The plane receives the bytes ``index_k_layernorm_fp8_scatter`` writes for
+    the keys after the LayerNorm (FP32, rounded to ``index_k``'s dtype) and
+    then the rotation ``apply_rope`` applies to their first ``rotary_dim``
+    lanes (FP32, rounded again); ``query_out`` receives ``query`` with the
+    first ``rotary_dim`` lanes of every head rotated as ``apply_rope`` rotates
+    them (the remaining lanes are not written, so ``query_out`` may be
+    ``query``).
+
+    Args:
+        buf, index_k, weight, bias, loc, eps, page_size, group_size,
+            write_mask: As for :func:`index_k_layernorm_fp8_scatter` with an
+            ``fp8_scaled`` plane; ``write_mask`` gates the key write only.
+        positions: ``[tokens]`` int32 or int64 token positions.
+        cos_sin_cache: ``[max_position, rotary_dim]`` concat(cos, sin) rows,
+            ``rotary_dim`` even, a power of two and at most ``head_dim``.
+        is_neox: Half-split pairs when True, interleaved pairs when False.
+        query: ``[tokens, heads, head_dim]`` index queries in ``index_k``'s
+            dtype, ``heads`` a power of two, unit inner stride.
+        query_out: Same shape and dtype as ``query``; may alias it.
+
+    Returns:
+        ``query_out``.
+    """
+    if (
+        query_out.shape != query.shape
+        or query_out.dtype != query.dtype
+        or query_out.stride(-1) != 1
+    ):
+        raise ValueError("query_out must match query's shape and dtype")
+    _launch_index_k_layernorm_rope_fp8_scatter(
+        buf,
+        index_k,
+        weight,
+        bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=group_size,
+        write_mask=write_mask,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=is_neox,
+        query=query,
+        query_out=query_out,
+        query_scales_out=None,
+    )
+    return query_out
+
+
+def index_k_layernorm_rope_fp8_scatter_and_quantize_query(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    loc: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    group_size: int,
+    write_mask: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    query: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`index_k_layernorm_rope_fp8_scatter` that hands back the rotated
+    index queries quantized to FP8 E4M3 instead, in the same launch.
+
+    Each head of the rotated query (the BF16 values
+    :func:`index_k_layernorm_rope_fp8_scatter` writes) is quantized as the
+    Triton ``quantize_fp8(..., granularity="token_group",
+    group_size=head_dim)`` quantizes it on its division path: scale
+    ``max(amax, 1e-10) / 448`` in FP32, codes ``RNE(clamp(x / scale))``, with
+    Triton's FP32 division (correctly rounded on AMD, approximate on NVIDIA).
+    Every row's codes and scale depend on that row alone.
+
+    Args:
+        As for :func:`index_k_layernorm_rope_fp8_scatter`, without
+        ``query_out``.
+
+    Returns:
+        ``[tokens, heads, head_dim]`` E4M3 queries and contiguous FP32
+        ``[tokens, heads]`` scales.
+    """
+    tokens, heads = query.shape[:2] if query.ndim == 3 else (0, 0)
+    query_out = torch.empty(query.shape, dtype=torch.float8_e4m3fn, device=query.device)
+    query_scales = torch.empty(
+        (tokens, heads), dtype=torch.float32, device=query.device
+    )
+    _launch_index_k_layernorm_rope_fp8_scatter(
+        buf,
+        index_k,
+        weight,
+        bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=group_size,
+        write_mask=write_mask,
+        positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=is_neox,
+        query=query,
+        query_out=query_out,
+        query_scales_out=query_scales,
+    )
+    return query_out, query_scales
+
+
+def _launch_index_k_layernorm_rope_fp8_scatter(
+    buf: torch.Tensor,
+    index_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    loc: torch.Tensor,
+    *,
+    eps: float,
+    page_size: int,
+    group_size: int,
+    write_mask: torch.Tensor | None,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    query: torch.Tensor,
+    query_out: torch.Tensor,
+    query_scales_out: torch.Tensor | None,
+) -> None:
+    # query_scales_out selects the quantizing form: query_out then holds E4M3.
+    args, constexprs = _index_k_layernorm_fp8_scatter_args(
+        buf,
+        index_k,
+        weight,
+        bias,
+        loc,
+        eps=eps,
+        page_size=page_size,
+        group_size=group_size,
+        write_mask=write_mask,
+    )
+    tokens, head_dim = index_k.shape
+    rotary_dim = cos_sin_cache.shape[-1]
+    if (
+        cos_sin_cache.ndim != 2
+        or cos_sin_cache.stride(-1) != 1
+        or rotary_dim % 2
+        or rotary_dim & (rotary_dim - 1)
+        or rotary_dim > head_dim
+    ):
+        raise ValueError(
+            "cos_sin_cache must be [positions, rotary_dim] with a unit inner "
+            f"stride and an even power-of-two rotary_dim <= {head_dim}, got "
+            f"{tuple(cos_sin_cache.shape)}"
+        )
+    if positions.shape != (tokens,) or positions.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(f"positions must be int32 or int64 [{tokens}]")
+    heads = query.shape[1] if query.ndim == 3 else -1
+    if (
+        query.ndim != 3
+        or query.shape[0] != tokens
+        or query.shape[2] != head_dim
+        or heads & (heads - 1)
+        or query.stride(-1) != 1
+        or query.dtype != index_k.dtype
+    ):
+        raise ValueError(
+            f"query must be [{tokens}, power-of-two heads, {head_dim}] "
+            f"{index_k.dtype} with unit inner stride, got {query.dtype} "
+            f"{tuple(query.shape)} strides {tuple(query.stride())}"
+        )
+    if constexprs["MXFP4"]:
+        raise ValueError("the rotated index-K write takes an fp8_scaled plane")
+    if tokens == 0:
+        return
+    (
+        buf_u8,
+        buf_words,
+        keys,
+        weight,
+        bias,
+        loc,
+        write_mask,
+        key_stride,
+        page_bytes,
+        scale_base_off,
+        eps,
+    ) = args
+    head_block = min(heads, _ROTATING_WRITE_QUERY_HEAD_BLOCK)
+    _index_k_layernorm_rope_fp8_scatter_kernel[(tokens, 1 + heads // head_block)](
+        buf_u8,
+        buf_words,
+        keys,
+        weight,
+        bias,
+        loc,
+        write_mask,
+        positions,
+        cos_sin_cache,
+        query,
+        query_out,
+        query_out if query_scales_out is None else query_scales_out,
+        key_stride,
+        query.stride(0),
+        query.stride(1),
+        query_out.stride(0),
+        query_out.stride(1),
+        cos_sin_cache.stride(0),
+        page_bytes,
+        scale_base_off,
+        eps,
+        HAS_WRITE_MASK=constexprs["HAS_WRITE_MASK"],
+        PAGE_SIZE=constexprs["PAGE_SIZE"],
+        HD=constexprs["HD"],
+        GROUP=constexprs["GROUP"],
+        NG=constexprs["NG"],
+        BLOCK_NG=constexprs["BLOCK_NG"],
+        ROT=rotary_dim,
+        IS_NEOX=bool(is_neox),
+        Q_HEADS=heads,
+        Q_HEAD_BLOCK=head_block,
+        QUANTIZE_QUERY=query_scales_out is not None,
+        FP8_MAX=constexprs["FP8_MAX"],
+        UE8M0=constexprs["UE8M0"],
+        # One warp, so the LayerNorm sums as index_k_layernorm_fp8_scatter's does.
+        num_warps=1,
+    )
+
+
 # -----------------------------------------------------------------------------
 # Draft-tree window compaction
 # -----------------------------------------------------------------------------
@@ -4081,7 +5263,7 @@ def index_k_layernorm_fp8_scatter(
 @triton.jit
 def _compact_window_rows_kernel(
     addresses_ptr,  # [num_buffers] int64 base address of each token-row buffer
-    locations_ptr,  # [bs * N] int32 token slot of each window row
+    locations_ptr,  # [bs * N] int64 token slot of each window row
     path_ptr,  # [bs, N] int32 accepted window row per depth, -1 past the path
     N: tl.constexpr,
     ROW_I32: tl.constexpr,
@@ -4120,7 +5302,7 @@ def compact_window_rows(
         addresses: ``[num_buffers]`` int64 base addresses of contiguous
             token-row buffers (e.g. every layer's K and V planes) of one row
             width; aliased buffers must appear once.
-        locations: ``[bs * N]`` int32 token slot of each window row.
+        locations: ``[bs * N]`` int64 token slot of each window row.
         path: ``[bs, N]`` int32 accepted window row at each depth, root
             first, ``-1`` past the path; increasing along each row.
         row_bytes: bytes per token row, a multiple of 4.

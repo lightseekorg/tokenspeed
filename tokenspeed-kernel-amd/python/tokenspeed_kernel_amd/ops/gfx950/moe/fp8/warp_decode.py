@@ -252,38 +252,59 @@ def _packed_stage2(
     )
 
 
-@gluon.jit
+def _block_fp8_dequantize_launch_metadata(grid, kernel, args):
+    """Report the E4M3 codes and scales read and the BF16 values written."""
+    weight, scale = args["weight_ptr"], args["scale_ptr"]
+    return {
+        "name": kernel.name,
+        "bytes": weight.numel() * (weight.element_size() + 2)
+        + scale.numel() * scale.element_size(),
+    }
+
+
+@gluon.jit(launch_metadata=_block_fp8_dequantize_launch_metadata)
 def _block_fp8_dequantize_kernel(
     weight_ptr,
     scale_ptr,
     output_ptr,
-    numel,
     n_size,
     k_size,
     scale_n,
     scale_k,
+    tiles_per_expert,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
+    """Dequantize one ``BLOCK``-element tile of one expert.
+
+    Program ``expert * tiles_per_expert + tile`` handles elements
+    ``[tile * BLOCK, (tile + 1) * BLOCK)`` of that expert's ``[n_size, k_size]``
+    matrix. The expert base is the only offset that grows with the expert
+    count, so it is the only one computed in int64.
+    """
     layout: gl.constexpr = gl.BlockedLayout(
         [BLOCK // (_LANES * NUM_WARPS)],
         [_LANES],
         [NUM_WARPS],
         [0],
     )
-    offsets = gl.program_id(0) * BLOCK + gl.arange(0, BLOCK, layout=layout)
-    mask = offsets < numel
+    pid = gl.program_id(0)
+    expert = (pid // tiles_per_expert).to(gl.int64)
+    tile = pid % tiles_per_expert
+    expert_numel = n_size * k_size
+    offsets = tile * BLOCK + gl.arange(0, BLOCK, layout=layout)
+    mask = offsets < expert_numel
     k_offsets = offsets % k_size
-    n_offsets = (offsets // k_size) % n_size
-    expert_offsets = offsets // (n_size * k_size)
-    scale_offsets = (
-        expert_offsets * scale_n * scale_k
-        + (n_offsets // _SCALE_BLOCK) * scale_k
-        + k_offsets // _SCALE_BLOCK
+    n_offsets = offsets // k_size
+    scale_offsets = (n_offsets // _SCALE_BLOCK) * scale_k + k_offsets // _SCALE_BLOCK
+    expert_weight_ptr = weight_ptr + expert * expert_numel
+    expert_scale_ptr = scale_ptr + expert * (scale_n * scale_k)
+    expert_output_ptr = output_ptr + expert * expert_numel
+    values = gl.load(expert_weight_ptr + offsets, mask=mask, other=0.0).to(gl.float32)
+    scales = gl.load(expert_scale_ptr + scale_offsets, mask=mask, other=0.0).to(
+        gl.float32
     )
-    values = gl.load(weight_ptr + offsets, mask=mask, other=0.0).to(gl.float32)
-    scales = gl.load(scale_ptr + scale_offsets, mask=mask, other=0.0).to(gl.float32)
-    gl.store(output_ptr + offsets, values * scales, mask=mask)
+    gl.store(expert_output_ptr + offsets, values * scales, mask=mask)
 
 
 @gluon.jit
@@ -568,15 +589,21 @@ def gluon_fp8_block_dequantize(
     output = torch.empty_like(weight, dtype=torch.bfloat16)
     block = 256
     num_warps = 4
-    _block_fp8_dequantize_kernel[(triton.cdiv(weight.numel(), block),)](
+    num_experts, n_size, k_size = weight.shape
+    tiles_per_expert = triton.cdiv(n_size * k_size, block)
+    # The kernel indexes inside one expert in int32 and advances to the expert
+    # in int64, so only one expert's elements and the program count must fit.
+    assert tiles_per_expert * block < 2**31
+    assert num_experts * tiles_per_expert < 2**31
+    _block_fp8_dequantize_kernel[(num_experts * tiles_per_expert,)](
         weight,
         scale,
         output,
-        weight.numel(),
-        weight.shape[1],
-        weight.shape[2],
+        n_size,
+        k_size,
         scale.shape[1],
         scale.shape[2],
+        tiles_per_expert,
         BLOCK=block,
         NUM_WARPS=num_warps,
         num_warps=num_warps,

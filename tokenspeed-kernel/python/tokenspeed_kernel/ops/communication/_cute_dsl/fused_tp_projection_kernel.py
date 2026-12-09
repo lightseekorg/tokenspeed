@@ -26,15 +26,15 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Fused FP8 DP projections for a fully resident GPU grid.
+"""Fused block-FP8 DP projections for a fully resident GPU grid.
 
 Derived from NVIDIA CUTLASS blockwise_gemm.py at revision
 0b55a2f691d69981583568fd9eb69687b1f0de8a; retain its BSD license above.
 
-One launch quantizes owned BF16 rows with FP32 1x128 scales, pushes FP8 rows
+The block-FP8 specialization quantizes owned BF16 rows with FP32 1x128 scales, pushes FP8 rows
 and scales to peers, computes the column-sharded GEMM, and stores each
 output tile into its row owner's symmetric receive buffer. A final local
-copy preserves ordinary caller-owned output tensors. Row-parallel TP2/4
+copy preserves ordinary caller-owned output tensors. Row-parallel
 projections send input-channel shards and reduce the received BF16 partials
 in FP32 into caller-owned outputs. Input publication and
 output consumption use 64-bit device epochs; no flag reset occurs on replay.
@@ -45,7 +45,7 @@ the rounded BF16 tile into shared memory for the epilogue. This leaves all
 four TMEM stages available for partial GEMM accumulators. Received partials
 are contiguous per producer, and output owners sum them in fixed rank order.
 
-Output producers acquire consumption acknowledgements before reusing receive
+Row output producers acquire consumption acknowledgements before reusing receive
 storage. Some row buckets consume every prepared partial, including padding;
 that completion also retires reads of the owner's input. Those buckets can
 reuse the same input layout without another peer join. Layout changes and
@@ -76,9 +76,12 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-
-# Every prepared TP4 bucket preserves the same clean receive-buffer prefix.
-_RECEIVE_CLEAR_ROWS = 256
+from tokenspeed_kernel.ops.communication._cute_dsl.tp_projection_communication import (
+    _RECEIVE_CLEAR_ROWS,
+    TPProjectionCommunication,
+    _canonicalize_zero_pair,
+    _queue_poll_backoff,
+)
 
 
 @dsl_user_op
@@ -98,107 +101,8 @@ def _tma_l2_policy(*, keep: bool, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def _publish_input_epoch(
-    address: cutlass.Int64, value: cutlass.Int64, *, loc=None, ip=None
-):
-    llvm.inline_asm(
-        None,
-        [address.ir_value(loc=loc, ip=ip), value.ir_value(loc=loc, ip=ip)],
-        "multimem.st.release.sys.global.b64 [$0], $1;",
-        "l,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _queue_poll_backoff(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "nanosleep.u32 64;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _load_payload_128(address: cutlass.Int64, *, l2_only: bool, loc=None, ip=None):
-    # Receive buffers are local; TP2 polls their payloads through L2.
-    scalar = cutlass.Uint32.mlir_type
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([scalar] * 4),
-        [address.ir_value(loc=loc, ip=ip)],
-        (
-            "ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4];"
-            if l2_only
-            else "ld.volatile.global.v4.b32 {$0, $1, $2, $3}, [$4];"
-        ),
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        cutlass.Uint32(llvm.extractvalue(scalar, result, [i], loc=loc, ip=ip))
-        for i in range(4)
-    )
-
-
-@dsl_user_op
-def _clear_payload_streaming(address: cutlass.Int64, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [address.ir_value(loc=loc, ip=ip)],
-        "{ .reg .b32 sentinel; mov.b32 sentinel, 0x80008000; st.global.cs.v4.b32 [$0], {sentinel, sentinel, sentinel, sentinel}; }",
-        "l",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _canonicalize_zero_pair(value: cutlass.Uint32, *, loc=None, ip=None):
-    result = llvm.inline_asm(
-        cutlass.Uint32.mlir_type,
-        [value.ir_value(loc=loc, ip=ip)],
-        "{ .reg .b32 nonzero; and.b32 nonzero, $1, 0x7fff7fff; add.u32 nonzero, nonzero, 0x7fff7fff; or.b32 nonzero, nonzero, 0x7fff7fff; and.b32 $0, $1, nonzero; }",
-        "=r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return cutlass.Uint32(result)
-
-
-@dsl_user_op
-def _publish_epoch_async(
-    address: cutlass.Int64, value: cutlass.Int64, *, loc=None, ip=None
-):
-    llvm.inline_asm(
-        None,
-        [address.ir_value(loc=loc, ip=ip), value.ir_value(loc=loc, ip=ip)],
-        "multimem.st.async.release.sys.global.b64 [$0], $1;",
-        "l,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-
-
-class FusedTPProjectionKernel:
-    """Fuse owner quantization, row/column-sharded FP8 GEMM and output exchange.
+class FusedTPProjectionKernel(TPProjectionCommunication):
+    """Fuse row/column-sharded block-FP8 GEMM and output exchange.
 
     Use 64x128 or 128x128 tiles on node-local SM100/SM103 peers.
 
@@ -210,13 +114,13 @@ class FusedTPProjectionKernel:
     def __init__(
         self,
         acc_dtype: Type[cutlass.Numeric],
-        use_2cta_instrs: bool,
         mma_tiler_mn: Tuple[int, int],
         cluster_shape_mn: Tuple[int, int],
         *,
         row_parallel: bool,
         accumulator_groups: int,
         use_input_multicast: bool,
+        enable_pdl: bool,
     ):
         """Initializes the configuration for a Blackwell blockwise dense GEMM kernel.
 
@@ -225,8 +129,6 @@ class FusedTPProjectionKernel:
         1.  MMA Instruction Settings (tcgen05):
             - acc_dtype: Data types for MMA accumulator.
             - mma_tiler_mn: The (M, N) shape of the MMA instruction tiler.
-            - use_2cta_instrs: Boolean indicating if the tcgen05 MMA variant
-              with cta_group=2 should be used.
 
         2.  Cluster Shape:
             - cluster_shape_mn: The (ClusterM, ClusterN) shape of the CTA cluster.
@@ -235,8 +137,6 @@ class FusedTPProjectionKernel:
         :type acc_dtype: type[cutlass.Numeric]
         :param mma_tiler_mn: Tuple (M, N) shape of the MMA instruction.
         :type mma_tiler_mn: Tuple[int, int]
-        :param use_2cta_instrs: Boolean, True to use cta_group=2 MMA variant.
-        :type use_2cta_instrs: bool
         :param cluster_shape_mn: Tuple (ClusterM, ClusterN) shape of the cluster.
         :type cluster_shape_mn: Tuple[int, int]
         :param accumulator_groups: One or two warp groups for FP32 accumulation.
@@ -244,23 +144,23 @@ class FusedTPProjectionKernel:
         """
 
         supported_tiles = ((64, 128), (128, 128)) if row_parallel else ((128, 128),)
+        supported_clusters = ((1, 1), (1, 2)) if row_parallel else ((1, 1),)
         if (
             mma_tiler_mn not in supported_tiles
-            or cluster_shape_mn not in (((1, 1), (1, 2)) if row_parallel else ((1, 1),))
-            or use_2cta_instrs
+            or cluster_shape_mn not in supported_clusters
         ):
             raise ValueError(
-                "Fused TP projection requires a supported 128-column tile and cluster shape"
+                "Unsupported MMA tile or cluster shape for fused TP projection"
             )
         self.row_parallel = row_parallel
+        self.enable_pdl = enable_pdl
+        self.quantized = True
         if accumulator_groups not in (1, 2):
             raise ValueError("Projection requires one or two accumulator warp groups")
         self.split_accumulator = accumulator_groups == 2
         self.smem_epilogue = row_parallel or self.split_accumulator
-        # Column consumers acquire producer CTA readiness across GPUs.
         self.ready_flag_scope = "gpu" if row_parallel else "sys"
         self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
-        self.use_2cta_instrs = use_2cta_instrs
         self.cluster_shape_mn = cluster_shape_mn
         self.num_ctas = 0
         self.gemm_ctas = 0
@@ -269,6 +169,7 @@ class FusedTPProjectionKernel:
         self.large_row_bucket = False
         self.reduction_rows = 32
         self.use_input_multicast = use_input_multicast
+        self.prefetch_weights = False
         self.shared_mma_completion = False
         self.dynamic_gemm = False
         self.tmem_before_scales = False
@@ -294,9 +195,7 @@ class FusedTPProjectionKernel:
         # K dimension is deferred in _setup_attributes
         self.mma_tiler = (*mma_tiler_mn, 1)
 
-        self.cta_group = (
-            tcgen05.CtaGroup.TWO if use_2cta_instrs else tcgen05.CtaGroup.ONE
-        )
+        self.cta_group = tcgen05.CtaGroup.ONE
 
         self.occupancy = 1
         # Set specialized warp ids
@@ -381,12 +280,12 @@ class FusedTPProjectionKernel:
         mma_inst_tile_k = 4
         self.mma_tiler = (
             self.mma_tiler[0],
-            self.mma_tiler[1],
+            128,
             mma_inst_shape_k * mma_inst_tile_k,
         )
         self.cta_tile_shape_mnk = (
             self.mma_tiler[0] // cute.size(tiled_mma.thr_id.shape),
-            self.mma_tiler[1],
+            128,
             self.mma_tiler[2],
         )
 
@@ -419,12 +318,15 @@ class FusedTPProjectionKernel:
         # Compute epilogue subtile
         self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
             self.cta_tile_shape_mnk,
-            self.use_2cta_instrs,
+            False,
             self.c_layout,
             self.c_dtype,
         )
 
-        self.epi_tile = (self.mma_tiler[0], 64)
+        self.epi_tile = (
+            self.cta_tile_shape_mnk[0],
+            64,
+        )
 
         # Setup A/B/C/Scale stage count in shared memory and ACC stage count in tensor memory
         (
@@ -453,8 +355,11 @@ class FusedTPProjectionKernel:
         if self.shared_mma_completion:
             self.num_ab_stage = self.num_acc_stage
 
-        if (not self.row_parallel and self.split_accumulator and row_bucket <= 512) or (
-            self.input_phase_clear and row_bucket == 192
+        if (
+            not self.row_parallel
+            and self.split_accumulator
+            and (row_bucket <= 512)
+            or (self.input_phase_clear and row_bucket == 192)
         ):
             # Register-prefetched scales leave room for a sixth operand stage.
             # Keep the four scale stages independent of the operand pipeline.
@@ -473,7 +378,7 @@ class FusedTPProjectionKernel:
             tiled_mma,
             self.mma_tiler,
             self.b_dtype,
-            self.num_ab_stage,
+            self.num_ab_stage * (1),
         )
         self.c_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.c_dtype,
@@ -481,6 +386,8 @@ class FusedTPProjectionKernel:
             self.epi_tile,
             self.num_c_stage,
         )
+        self.sfa_smem_layout_staged = None
+        self.sfb_smem_layout_staged = None
         self.sfa_smem_layout_staged = cute.make_layout(
             (
                 (self.scale_granularity_m, self.scale_m_per_tile),
@@ -517,7 +424,7 @@ class FusedTPProjectionKernel:
                     (0, 1 if self.transposed_input_scales else self.scale_k_total),
                     (0, 0),
                     (
-                        self.scale_m_per_tile if self.transposed_input_scales else 1,
+                        (self.scale_m_per_tile if self.transposed_input_scales else 1),
                         self.scale_m_per_tile * self.scale_k_total,
                     ),
                 ),
@@ -599,8 +506,10 @@ class FusedTPProjectionKernel:
         self.a_dtype: Type[cutlass.Numeric] = a.element_type
         self.b_dtype: Type[cutlass.Numeric] = b.element_type
         self.c_dtype: Type[cutlass.Numeric] = c.element_type
-        self.sfa_dtype: Type[cutlass.Numeric] = sfa.element_type
-        self.sfb_dtype: Type[cutlass.Numeric] = sfb.element_type
+        self.sfa_dtype: Type[cutlass.Numeric] = cutlass.Float32
+        self.sfb_dtype: Type[cutlass.Numeric] = cutlass.Float32
+        self.sfa_dtype = sfa.element_type
+        self.sfb_dtype = sfb.element_type
         self.a_major_mode = cutlass.tensor_utils.LayoutEnum.from_tensor(
             a
         ).mma_major_mode()
@@ -619,8 +528,8 @@ class FusedTPProjectionKernel:
         self.input_phase_clear = (
             self.row_parallel
             and len(peer_ready) == 4
-            and input_source.shape[1] == 12288
-            and output.shape[1] == 7168
+            and (input_source.shape[1] == 12288)
+            and (output.shape[1] == 7168)
         )
         # Prepared buckets redistribute registers between accumulation and
         # data movement within the same per-CTA budget.
@@ -743,7 +652,7 @@ class FusedTPProjectionKernel:
         )
         if cutlass.const_expr(self.transposed_input_scales):
             # Keep each K group contiguous across 128 token rows. Aligned owner
-            # boundaries preserve byte ownership across FP8/BF16 calls.
+            # boundaries preserve scale byte ownership.
             scale_layout = cute.make_layout(
                 ((128, sfa.shape[0] // 128), sfa.shape[1], sfa.shape[2]),
                 stride=((1, 128 * sfa.shape[1]), 128, sfa.shape[0] * sfa.shape[1]),
@@ -752,6 +661,7 @@ class FusedTPProjectionKernel:
             scale_peers = tuple(
                 cute.make_tensor(peer.iterator, scale_layout) for peer in scale_peers
             )
+
         self._setup_attributes(peers[1].shape[0])
         if cutlass.const_expr(self.dynamic_gemm):
             self.num_tile_stage = 1
@@ -799,7 +709,8 @@ class FusedTPProjectionKernel:
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
-        self.num_tma_load_bytes = (a_copy_size + b_copy_size) * atom_thr_size
+        b_copies = 1
+        self.num_tma_load_bytes = (a_copy_size + b_copies * b_copy_size) * atom_thr_size
 
         # Setup TMA store for C
         tma_atom_c = None
@@ -820,7 +731,10 @@ class FusedTPProjectionKernel:
         # Keep the whole MMA tile for the TMEM transfer, then split shared memory
         # at owner boundaries for remote stores.
         remote_epi_tile = (
-            math.gcd(peers[1].shape[0], self.mma_tiler[0]),
+            math.gcd(
+                peers[1].shape[0],
+                (self.mma_tiler[0]),
+            ),
             self.epi_tile[1],
         )
         remote_smem_layout = cute.composition(epi_smem_layout, remote_epi_tile)
@@ -858,6 +772,7 @@ class FusedTPProjectionKernel:
                 ),
             )
 
+        tensor_sfa = tensor_sfb = None
         tensor_sfa = cute.make_tensor(
             sfa.iterator,
             cute.make_layout(
@@ -957,7 +872,8 @@ class FusedTPProjectionKernel:
             # 128-byte alignment, without the operands' larger alignment.
             sSFB: cute.struct.Align[
                 cute.struct.MemRange[
-                    self.sfb_dtype, cute.cosize(self.sfb_smem_layout_staged)
+                    self.sfb_dtype,
+                    cute.cosize(self.sfb_smem_layout_staged),
                 ],
                 128,
             ]
@@ -986,7 +902,8 @@ class FusedTPProjectionKernel:
             # (granularity_m, repeat_m), (granularity_k, repeat_k), num_scale_stage)
             sSFA: cute.struct.Align[
                 cute.struct.MemRange[
-                    self.sfa_dtype, cute.cosize(self.sfa_smem_layout_staged)
+                    self.sfa_dtype,
+                    cute.cosize(self.sfa_smem_layout_staged),
                 ],
                 self.buffer_align_bytes,
             ]
@@ -994,6 +911,8 @@ class FusedTPProjectionKernel:
         self.shared_storage = SharedStorage
 
         # Launch the kernel on the supplied stream
+        launch_cluster = (*self.cluster_shape_mn, 1)
+        fallback_cluster = None
         self.kernel(
             tiled_mma,
             tma_atom_a,
@@ -1021,6 +940,7 @@ class FusedTPProjectionKernel:
             peer_ack,
             rank,
             input_source,
+            b,
             input_scales,
             input_peers,
             scale_peers,
@@ -1037,9 +957,11 @@ class FusedTPProjectionKernel:
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
+            cluster=launch_cluster,
+            fallback_cluster=fallback_cluster,
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.enable_pdl,
         )
         return
 
@@ -1054,14 +976,14 @@ class FusedTPProjectionKernel:
         mB_nkl: cute.Tensor,
         tma_atom_c: cute.CopyAtom,
         mC_mnl: cute.Tensor,
-        mSFA_mkl: cute.Tensor,
-        mSFB_nkl: cute.Tensor,
+        mSFA_mkl: Union[cute.Tensor, None],
+        mSFB_nkl: Union[cute.Tensor, None],
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
         c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
-        sfa_smem_layout_staged: cute.Layout,
-        sfb_smem_layout_staged: cute.Layout,
+        sfa_smem_layout_staged: Union[cute.Layout, None],
+        sfb_smem_layout_staged: Union[cute.Layout, None],
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
@@ -1073,6 +995,7 @@ class FusedTPProjectionKernel:
         peer_ack: tuple,
         rank: cutlass.Int32,
         input_source: cute.Tensor,
+        weight_input: cute.Tensor,
         input_scales: Union[cute.Tensor, None],
         input_peers: tuple,
         scale_peers: tuple,
@@ -1090,88 +1013,27 @@ class FusedTPProjectionKernel:
         """
         GPU device kernel performing the Persistent batched GEMM computation.
         """
-        # The retired tile-info buffer broadcasts reduction jobs after all
-        # GEMM roles have joined. Only CTA zero initializes the device queue.
-        if cutlass.const_expr(self.row_parallel):
-            if (
-                cute.arch.block_idx()[0] == 0
-                and cute.arch.block_idx()[1] == 0
-                and cute.arch.block_idx()[2] == 0
-                and cute.arch.thread_idx()[0] == 0
-            ):
-                queue_epoch = cute.arch.load(
-                    input_flags.iterator + 16, cutlass.Int64, sem="acquire", scope="gpu"
-                ) + cutlass.Int64(1)
-                cute.arch.store(
-                    ready.iterator + 1, cutlass.Int64(0), sem="relaxed", scope="gpu"
-                )
-                if cutlass.const_expr(self.dynamic_gemm):
-                    cute.arch.store(
-                        ready.iterator + 3,
-                        cutlass.Int64(self.gemm_ctas),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                cute.arch.store(
-                    ready.iterator + 2, queue_epoch, sem="release", scope="gpu"
-                )
-        if cutlass.const_expr(not (self.large_row_bucket and len(peer_ready) == 2)):
-            self.stage_input(
-                input_source,
-                input_scales,
-                peers[1].shape[0],
-                input_peers,
-                scale_peers,
-                input_flags,
-                peer_input_flags,
-                rank,
-                peer_ack,
-                input_multicast_ptr,
-                peers[1],
-            )
+        smem = cutlass.memory.SmemAllocator()
+        storage = smem.allocate(self.shared_storage)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
         lane_idx = cute.arch.lane_idx()
 
         #
-        # Prefetch tma desc
-        #
-        if warp_idx == self.tma_warp_id:
-            cpasync.prefetch_descriptor(tma_atom_a)
-            cpasync.prefetch_descriptor(tma_atom_b)
-            cpasync.prefetch_descriptor(tma_atom_c)
-
-        # Overlap TP2 descriptor fetches with quantization in large row buckets.
-        if cutlass.const_expr(self.large_row_bucket and len(peer_ready) == 2):
-            self.stage_input(
-                input_source,
-                input_scales,
-                peers[1].shape[0],
-                input_peers,
-                scale_peers,
-                input_flags,
-                peer_input_flags,
-                rank,
-                peer_ack,
-                input_multicast_ptr,
-                peers[1],
-            )
-
-        use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
-
-        #
         # Setup cta/thread coordinates
         #
         # Coords inside cluster
-        bidx, bidy, bidz = cute.arch.block_idx()
+        bidx, _, bidz = cute.arch.block_idx()
         bidz = self.cta_index()
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
         )
+        pipeline_layout = cluster_layout_vmnk
+        layout_cta_rank = cta_rank_in_cluster
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(
-            cta_rank_in_cluster
+            layout_cta_rank
         )
         # Coord inside cta
         tidx, _, _ = cute.arch.thread_idx()
@@ -1179,8 +1041,6 @@ class FusedTPProjectionKernel:
         #
         # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
-        smem = cutlass.memory.SmemAllocator()
-        storage = smem.allocate(self.shared_storage)
 
         # Initialize mainloop ab_pipeline (barrier) and states
         ab_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
@@ -1191,11 +1051,13 @@ class FusedTPProjectionKernel:
             producer_group=ab_pipeline_producer_group,
             consumer_group=ab_pipeline_consumer_group,
             tx_count=self.num_tma_load_bytes,
-            cta_layout_vmnk=cluster_layout_vmnk,
+            cta_layout_vmnk=pipeline_layout,
+            mcast_mode_mn=(1, 1),
             enable_multicast_signaling=True,
             defer_sync=True,
         )
 
+        scale_pipeline = None
         # Initialize mainloop scale_pipeline (barrier) and states
         scale_pipeline_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
@@ -1235,9 +1097,7 @@ class FusedTPProjectionKernel:
 
         # Initialize acc_pipeline (barrier) and states
         acc_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
-        num_acc_consumer_threads = len(self.acc_update_warp_id) * (
-            2 if use_2cta_instrs else 1
-        )
+        num_acc_consumer_threads = len(self.acc_update_warp_id) * (1)
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
@@ -1246,7 +1106,7 @@ class FusedTPProjectionKernel:
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
             consumer_group=acc_pipeline_consumer_group,
-            cta_layout_vmnk=cluster_layout_vmnk,
+            cta_layout_vmnk=pipeline_layout,
             defer_sync=True,
         )
 
@@ -1289,7 +1149,7 @@ class FusedTPProjectionKernel:
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
             allocator_warp_id=self.epilog_warp_id[0],
-            is_two_cta=use_2cta_instrs,
+            is_two_cta=False,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
 
@@ -1312,6 +1172,7 @@ class FusedTPProjectionKernel:
             b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner
         )
         # (granularity_m, repeat_m), (granularity_k, repeat_k), num_scale_stage)
+        sSFA = sSFB = None
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         # (granularity_n, repeat_n), (granularity_k, repeat_k), num_scale_stage)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
@@ -1329,7 +1190,7 @@ class FusedTPProjectionKernel:
         #
         a_full_mcast_mask = None
         b_full_mcast_mask = None
-        if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast or use_2cta_instrs):
+        if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast):
             a_full_mcast_mask = cpasync.create_tma_multicast_mask(
                 cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
             )
@@ -1392,6 +1253,7 @@ class FusedTPProjectionKernel:
         # (MMA, MMA_M, MMA_N, loopM, loopN, loopL)
         tCgC = thr_mma.partition_C(gC_mnl)
 
+        sSFA_view_as_C = sSFB_view_as_C = None
         # scale viewed as C tensor
         sSFA_view_as_C_layout = cute.make_layout(
             (
@@ -1415,7 +1277,7 @@ class FusedTPProjectionKernel:
                 0,
                 (
                     (
-                        self.scale_m_per_tile if self.transposed_input_scales else 1,
+                        (self.scale_m_per_tile if self.transposed_input_scales else 1),
                         self.scale_m_per_tile * self.scale_k_total,
                     )
                     if self.tma_scales
@@ -1436,7 +1298,11 @@ class FusedTPProjectionKernel:
             stride=(
                 0,
                 (0, 1),
-                (1, self.scale_b_stride) if self.tma_scales else self.scale_n_per_tile,
+                (
+                    (1, self.scale_b_stride)
+                    if self.tma_scales
+                    else self.scale_n_per_tile
+                ),
             ),
         )
         sSFA_view_as_C = cute.make_tensor(sSFA.iterator, sSFA_view_as_C_layout)
@@ -1518,6 +1384,71 @@ class FusedTPProjectionKernel:
         # Cluster wait before tensor memory alloc
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+        # The retired tile-info buffer broadcasts reduction jobs after all
+        # GEMM roles have joined. Only CTA zero initializes the device queue.
+        if cutlass.const_expr(self.row_parallel):
+            if (
+                cute.arch.block_idx()[0] == 0
+                and cute.arch.block_idx()[1] == 0
+                and cute.arch.block_idx()[2] == 0
+                and cute.arch.thread_idx()[0] == 0
+            ):
+                queue_epoch = cute.arch.load(
+                    input_flags.iterator + 16, cutlass.Int64, sem="acquire", scope="gpu"
+                ) + cutlass.Int64(1)
+                cute.arch.store(
+                    ready.iterator + 1, cutlass.Int64(0), sem="relaxed", scope="gpu"
+                )
+                if cutlass.const_expr(self.dynamic_gemm):
+                    cute.arch.store(
+                        ready.iterator + 3,
+                        cutlass.Int64(self.gemm_ctas),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                cute.arch.store(
+                    ready.iterator + 2, queue_epoch, sem="release", scope="gpu"
+                )
+        if cutlass.const_expr(not (self.large_row_bucket and len(peer_ready) == 2)):
+            self.stage_input(
+                input_source,
+                weight_input,
+                input_scales,
+                peers[1].shape[0],
+                input_peers,
+                scale_peers,
+                input_flags,
+                rank,
+                peer_ack,
+                input_multicast_ptr,
+                peers[1],
+            )
+        #
+        # Prefetch tma desc
+        #
+        if warp_idx == self.tma_warp_id:
+            cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_b)
+            cpasync.prefetch_descriptor(tma_atom_c)
+
+        # Overlap TP2 descriptor fetches with quantization in large row buckets.
+        if cutlass.const_expr(self.large_row_bucket and len(peer_ready) == 2):
+            self.stage_input(
+                input_source,
+                weight_input,
+                input_scales,
+                peers[1].shape[0],
+                input_peers,
+                scale_peers,
+                input_flags,
+                rank,
+                peer_ack,
+                input_multicast_ptr,
+                peers[1],
+            )
 
         # Reserve a small initial group for reduction while the rest
         # compute. GEMM CTAs join the same queue when their tiles retire.
@@ -1662,9 +1593,9 @@ class FusedTPProjectionKernel:
                     #
                     tile_sched = utils.StaticPersistentTileScheduler.create(
                         tile_sched_params,
-                        cute.arch.block_idx(),
+                        self.scheduler_block_idx(),
                         (
-                            cute.arch.grid_dim()
+                            self.scheduler_grid_dim()
                             if self.gemm_ctas == self.num_ctas
                             else (
                                 cutlass.Int32(1),
@@ -1781,9 +1712,9 @@ class FusedTPProjectionKernel:
                 #
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params,
-                    cute.arch.block_idx(),
+                    self.scheduler_block_idx(),
                     (
-                        cute.arch.grid_dim()
+                        self.scheduler_grid_dim()
                         if self.gemm_ctas == self.num_ctas
                         else (
                             cutlass.Int32(1),
@@ -1914,7 +1845,8 @@ class FusedTPProjectionKernel:
                     # Tma load loop
                     #
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        tAgA_k = tAgA_slice[(None, ab_producer_state.count)]
+                        k_index = ab_producer_state.count
+                        tAgA_k = tAgA_slice[(None, k_index)]
                         tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
                         tAsA_pipe = tAsA[(None, ab_producer_state.index)]
                         tBsB_pipe = tBsB[(None, ab_producer_state.index)]
@@ -2016,9 +1948,9 @@ class FusedTPProjectionKernel:
                 #
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params,
-                    cute.arch.block_idx(),
+                    self.scheduler_block_idx(),
                     (
-                        cute.arch.grid_dim()
+                        self.scheduler_grid_dim()
                         if self.gemm_ctas == self.num_ctas
                         else (
                             cutlass.Int32(1),
@@ -2408,9 +2340,9 @@ class FusedTPProjectionKernel:
                 #
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params,
-                    cute.arch.block_idx(),
+                    self.scheduler_block_idx(),
                     (
-                        cute.arch.grid_dim()
+                        self.scheduler_grid_dim()
                         if self.gemm_ctas == self.num_ctas
                         else (
                             cutlass.Int32(1),
@@ -2502,9 +2434,7 @@ class FusedTPProjectionKernel:
                             acc_producer_state
                         )
 
-                    #
-                    # Mma mainloop
-                    #
+                    # FP8 hands each block to the scale/accumulator consumers.
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Set tensor memory buffer for current tile
                         # (MMA, MMA_M, MMA_N)
@@ -2519,10 +2449,6 @@ class FusedTPProjectionKernel:
                             acc_pipeline.producer_acquire(
                                 acc_producer_state, peek_acc_empty_status
                             )
-
-                        #
-                        # Reset the ACCUMULATE field for each tile
-                        #
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
 
                         if is_leader_cta:
@@ -2633,7 +2559,7 @@ class FusedTPProjectionKernel:
                     tTR_rAcc_final,
                     tTR_sSFA,
                     tTR_sSFB,
-                    tRT_rAcc,
+                    _,
                     tRT_tAcc_base,
                 ) = self.acc_update_tmem_copy_and_partition(
                     epi_tidx,
@@ -2642,12 +2568,14 @@ class FusedTPProjectionKernel:
                     tCgC,
                     sSFA_view_as_C,
                     sSFB_view_as_C,
-                    (self.mma_tiler[0], 32),
+                    (self.cta_tile_shape_mnk[0], 32),
                 )
 
                 # Hand the rounded tile directly to the shared-memory epilogue.
                 if cutlass.const_expr(self.smem_epilogue):
-                    handoff_smem = cute.flat_divide(sC, (self.mma_tiler[0], 32))
+                    handoff_smem = cute.flat_divide(
+                        sC, (self.cta_tile_shape_mnk[0], 32)
+                    )
                     handoff_smem = cute.group_modes(
                         handoff_smem, 2, cute.rank(handoff_smem)
                     )
@@ -2663,9 +2591,9 @@ class FusedTPProjectionKernel:
                 #
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params,
-                    cute.arch.block_idx(),
+                    self.scheduler_block_idx(),
                     (
-                        cute.arch.grid_dim()
+                        self.scheduler_grid_dim()
                         if self.gemm_ctas == self.num_ctas
                         else (
                             cutlass.Int32(1),
@@ -2704,9 +2632,14 @@ class FusedTPProjectionKernel:
                     pipeline.PipelineUserType.Consumer, self.num_acc_stage
                 )
 
+                scale_consumer_state = None
                 scale_consumer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer,
-                    self.bulk_scale_stages if self.tma_scales else self.num_scale_stage,
+                    (
+                        self.bulk_scale_stages
+                        if self.tma_scales
+                        else self.num_scale_stage
+                    ),
                 )
 
                 epi_producer_state = pipeline.make_pipeline_state(
@@ -2955,6 +2888,7 @@ class FusedTPProjectionKernel:
                     if cutlass.const_expr(self.tma_scales):
                         scale_pipeline.consumer_release(scale_consumer_state)
                         scale_consumer_state.advance()
+
                     if cutlass.const_expr(self.smem_epilogue):
                         if cutlass.const_expr(not self.concurrent_reduction):
                             epi_pipeline.producer_acquire(epi_producer_state)
@@ -2993,7 +2927,9 @@ class FusedTPProjectionKernel:
                                         None,
                                         None,
                                         (
-                                            subtile_idx + (tidx // 128) * 2
+                                            subtile_idx
+                                            + (tidx // 128)
+                                            * cute.size(tTR_rAcc_final.shape, mode=[3])
                                             if self.split_accumulator
                                             else subtile_idx
                                         ),
@@ -3123,14 +3059,13 @@ class FusedTPProjectionKernel:
                         tTR_tAcc_base,
                         tTR_rAcc,
                     ) = self.epilog_tmem_copy_and_partition(
-                        epi_tidx, tCtAcc_final, tCgC, epi_tile, use_2cta_instrs
+                        epi_tidx, tCtAcc_final, tCgC, epi_tile
                     )
 
                     tTR_rC = None
                     tiled_copy_r2s = None
                     tRS_rC = None
                     tRS_sC = None
-                    bSG_sC = None
                     bSG_gC_partitioned = None
                     tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.c_dtype)
                     tiled_copy_r2s, tRS_rC, tRS_sC = (
@@ -3140,15 +3075,18 @@ class FusedTPProjectionKernel:
                     )
                     (
                         tma_atom_c,
-                        bSG_sC,
+                        _,
                         bSG_gC_partitioned,
                     ) = self.epilog_gmem_copy_and_partition(
-                        epi_tidx, tma_atom_c, tCgC, epi_tile, sC
+                        tma_atom_c, tCgC, epi_tile, sC
                     )
 
                     remote_partitions = ()
                     remote_epi_tile = (
-                        math.gcd(peers[1].shape[0], self.mma_tiler[0]),
+                        math.gcd(
+                            peers[1].shape[0],
+                            (self.mma_tiler[0]),
+                        ),
                         epi_tile[1],
                     )
                     for peer in cutlass.range_constexpr(len(remote_atoms)):
@@ -3157,10 +3095,10 @@ class FusedTPProjectionKernel:
                             cute.slice_(self.mma_tiler, (None, None, 0)),
                             (None, None, None),
                         )
-                        remote_tCgC = thr_mma.partition_C(remote_global)
-                        remote_atom, remote_shared, remote_partition = (
+                        remote_cta = thr_mma
+                        remote_tCgC = remote_cta.partition_C(remote_global)
+                        _, remote_shared, remote_partition = (
                             self.epilog_gmem_copy_and_partition(
-                                epi_tidx,
                                 remote_atoms[peer],
                                 remote_tCgC,
                                 remote_epi_tile,
@@ -3174,9 +3112,9 @@ class FusedTPProjectionKernel:
                     #
                     tile_sched = utils.StaticPersistentTileScheduler.create(
                         tile_sched_params,
-                        cute.arch.block_idx(),
+                        self.scheduler_block_idx(),
                         (
-                            cute.arch.grid_dim()
+                            self.scheduler_grid_dim()
                             if self.gemm_ctas == self.num_ctas
                             else (
                                 cutlass.Int32(1),
@@ -3256,7 +3194,7 @@ class FusedTPProjectionKernel:
                     if cutlass.const_expr(self.row_parallel):
                         if warp_idx == self.epilog_warp_id[0]:
                             bx, by, bz = cute.arch.block_idx()
-                            gx, gy, gz = cute.arch.grid_dim()
+                            gx, gy, _ = cute.arch.grid_dim()
                             previous_epoch = cute.arch.load(
                                 ready.iterator + 16 + bx + gx * (by + gy * bz),
                                 cutlass.Int64,
@@ -3324,9 +3262,6 @@ class FusedTPProjectionKernel:
                             tile_info[1],
                             tile_info[2],
                         )
-                        #
-                        # Slice to per mma tile index
-                        #
                         bSG_gC = None
                         # ((ATOM_V, REST_V), EPI_M, EPI_N)
                         bSG_gC = bSG_gC_partitioned[
@@ -3405,7 +3340,7 @@ class FusedTPProjectionKernel:
                                     sC,
                                     peers,
                                     rank,
-                                    mma_tile_coord_mnl[0],
+                                    (mma_tile_coord_mnl[0]),
                                     mma_tile_coord_mnl[1],
                                     subtile_idx,
                                 )
@@ -3414,10 +3349,10 @@ class FusedTPProjectionKernel:
                                     owner_rows = peers[1].shape[0]
                                     remote_rows = remote_epi_tile[0]
                                     for owner_slice in cutlass.range_constexpr(
-                                        self.mma_tiler[0] // remote_rows
+                                        self.cta_tile_shape_mnk[0] // remote_rows
                                     ):
                                         global_row = (
-                                            mma_tile_coord_mnl[0] * self.mma_tiler[0]
+                                            tile_info[0] * self.cta_tile_shape_mnk[0]
                                             + owner_slice * remote_rows
                                         )
                                         owner = global_row // owner_rows
@@ -3442,7 +3377,12 @@ class FusedTPProjectionKernel:
                                                 cute.copy(
                                                     remote_atoms[peer],
                                                     remote_shared[
-                                                        (None, owner_slice, 0, c_buffer)
+                                                        (
+                                                            None,
+                                                            owner_slice,
+                                                            0,
+                                                            c_buffer,
+                                                        )
                                                     ],
                                                     remote_dest,
                                                 )
@@ -3506,7 +3446,7 @@ class FusedTPProjectionKernel:
                     cute.arch.dealloc_tmem(
                         tmem.retrieve_ptr(self.acc_dtype),
                         self.num_tmem_alloc_cols,
-                        is_two_cta=use_2cta_instrs,
+                        is_two_cta=False,
                     )
             cute.arch.barrier()
         # Return to a uniform register budget for the remaining reduction and
@@ -3547,7 +3487,18 @@ class FusedTPProjectionKernel:
             sInfo,
             input_multicast_ptr,
             live_rows,
+            self.enable_pdl,
         )
+
+    @cute.jit
+    def scheduler_block_idx(self):
+        bx, by, bz = cute.arch.block_idx()
+        return (bx, by, bz)
+
+    @cute.jit
+    def scheduler_grid_dim(self):
+        gx, gy, gz = cute.arch.grid_dim()
+        return (gx, gy, gz)
 
     @cute.jit
     def cta_index(self):
@@ -3557,332 +3508,6 @@ class FusedTPProjectionKernel:
             return bx + self.cluster_shape_mn[0] * (by + self.cluster_shape_mn[1] * bz)
         else:
             return cute.arch.block_idx()[2]
-
-    @cute.jit
-    def stage_input(
-        self,
-        source: cute.Tensor,
-        source_scales: Union[cute.Tensor, None],
-        rows: cutlass.Constexpr,
-        input_peers: tuple,
-        scale_peers: tuple,
-        flags: cute.Tensor,
-        peer_flags: tuple,
-        rank: cutlass.Int32,
-        peer_ack: tuple,
-        notify_address: cutlass.Int64,
-        receive: cute.Tensor,
-    ):
-        # Quantize BF16 once, or forward the supplied FP8 values and scales.
-        # Both formats use the same publication and workspace-reuse protocol.
-        tid = cute.arch.thread_idx()[0]
-        block = self.cta_index()
-        blocks = self.num_ctas
-        warp = tid // 32
-        lane = tid % 32
-        valid_rows, width = source.shape
-        groups_per_row = width // 128
-        epoch = cute.arch.load(
-            flags.iterator + 16 + block,
-            cutlass.Int64,
-            sem="acquire",
-            scope="gpu",
-        ) + cutlass.Int64(1)
-        if cutlass.const_expr(self.row_parallel):
-            previous_rows = cute.arch.load(
-                flags.iterator + 1, cutlass.Int64, sem="relaxed", scope="gpu"
-            )
-            previous_valid_rows = cute.arch.load(
-                flags.iterator + 2, cutlass.Int64, sem="relaxed", scope="gpu"
-            )
-            if cutlass.const_expr(
-                self.input_phase_clear
-                and rows in (224, 256, 576, 640)
-                and not self.skip_padded_tiles
-            ):
-                # These buckets consume all prepared partials, including padding.
-                # Completion therefore covers every read of this owner's input.
-                # A changed stride still needs the cross-rank layout join.
-                join_previous = previous_rows != rows
-            else:
-                join_previous = (
-                    previous_rows != rows or previous_valid_rows != previous_rows
-                )
-            if join_previous:
-                address = peer_ack[0].iterator
-                for peer in cutlass.range_constexpr(len(peer_ack)):
-                    if tid == peer:
-                        address = peer_ack[peer].iterator
-                if tid < len(peer_ack):
-                    arrival = cute.arch.load(
-                        address, cutlass.Int64, sem="acquire", scope="sys"
-                    )
-                    while arrival < epoch - cutlass.Int64(1):
-                        arrival = cute.arch.load(
-                            address, cutlass.Int64, sem="acquire", scope="sys"
-                        )
-                cute.arch.barrier()
-        # Eight lanes quantize one 128-channel group in large row buckets.
-        # Wider loads reduce loop overhead without mixing neighboring scales.
-        values_per_lane = 16 if self.large_row_bucket else 4
-        lanes_per_group = 128 // values_per_lane
-        groups_per_warp = 32 // lanes_per_group
-        input_values = cute.make_rmem_tensor((values_per_lane,), source.element_type)
-        input_copy = cute.make_copy_atom(
-            cute.nvgpu.CopyG2ROp(),
-            source.element_type,
-            num_bits_per_copy=min(128, values_per_lane * source.element_type.width),
-        )
-        fragment = cute.make_rmem_tensor((values_per_lane,), cutlass.Float32)
-        quantized = cute.make_rmem_tensor((values_per_lane,), self.a_dtype)
-        copy_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(),
-            self.a_dtype,
-            num_bits_per_copy=values_per_lane * 8,
-        )
-        first_group = (
-            block * (self.threads_per_cta // lanes_per_group)
-            + warp * groups_per_warp
-            + lane // lanes_per_group
-        )
-        group_stride = blocks * (self.threads_per_cta // lanes_per_group)
-        # Direct FP8 copies avoid lookahead bookkeeping at this bucket.
-        prefetch_input = (
-            (self.row_parallel and rows >= 160)
-            or (not self.row_parallel and self.split_accumulator)
-        ) and not (self.input_phase_clear and rows == 256 and source_scales is not None)
-        pending_input = cute.make_rmem_tensor((values_per_lane,), source.element_type)
-        if cutlass.const_expr(prefetch_input):
-            pending_input.fill(0)
-            if first_group < rows * groups_per_row:
-                if first_group // groups_per_row < valid_rows:
-                    first_input = cute.make_tensor(
-                        source.iterator
-                        + cute.assume(
-                            first_group * 128
-                            + (lane % lanes_per_group) * values_per_lane,
-                            divby=values_per_lane,
-                        ),
-                        cute.make_layout((values_per_lane,), stride=(1,)),
-                    )
-                    cute.copy(input_copy, first_input, pending_input)
-        for group in cutlass.range(first_group, rows * groups_per_row, group_stride):
-            row = group // groups_per_row
-            k_group = group % groups_per_row
-            input_tile = cute.make_tensor(
-                source.iterator
-                + cute.assume(
-                    row * width
-                    + k_group * 128
-                    + (lane % lanes_per_group) * values_per_lane,
-                    divby=values_per_lane,
-                ),
-                cute.make_layout((values_per_lane,), stride=(1,)),
-            )
-            input_values.fill(0)
-            if cutlass.const_expr(prefetch_input):
-                input_values.store(pending_input.load())
-                # Start the next independent read before processing this group.
-                pending_input.fill(0)
-                next_group = group + group_stride
-                if next_group < rows * groups_per_row:
-                    if next_group // groups_per_row < valid_rows:
-                        next_input = cute.make_tensor(
-                            source.iterator
-                            + cute.assume(
-                                next_group * 128
-                                + (lane % lanes_per_group) * values_per_lane,
-                                divby=values_per_lane,
-                            ),
-                            cute.make_layout((values_per_lane,), stride=(1,)),
-                        )
-                        cute.copy(input_copy, next_input, pending_input)
-            else:
-                if row < valid_rows:
-                    cute.copy(input_copy, input_tile, input_values)
-            if cutlass.const_expr(
-                self.input_phase_clear and rows > _RECEIVE_CLEAR_ROWS
-            ):
-                # Clear the owner's receive storage before publishing its input.
-                # All output producers await that owner's input epoch, so no
-                # new partial can overwrite a clear still in flight.
-                # Reduction leaves enough clean storage for every small
-                # bucket; larger buckets clear the remainder here.
-                prefix_vectors = _RECEIVE_CLEAR_ROWS * receive.shape[1] // 8
-                receive_vectors = cute.size(receive) // 8
-                quant_vectors = rows * groups_per_row * lanes_per_group
-                clear_groups = cute.ceil_div(
-                    receive_vectors - prefix_vectors, quant_vectors
-                )
-                for clear_group in cutlass.range_constexpr(clear_groups):
-                    clear_vector = (
-                        prefix_vectors
-                        + group * lanes_per_group
-                        + lane % lanes_per_group
-                        + clear_group * quant_vectors
-                    )
-                    if clear_vector < receive_vectors:
-                        _clear_payload_streaming(
-                            receive.iterator.toint() + cutlass.Int64(clear_vector) * 16
-                        )
-            if cutlass.const_expr(source_scales is not None):
-                # Preserve FP8 bytes and scales; do not dequantize or requantize.
-                quantized.store(input_values.load())
-                inverse = cutlass.Float32(1.0)
-                if cutlass.const_expr(not self.transposed_input_scales):
-                    if row < valid_rows:
-                        inverse = source_scales[row, k_group]
-            else:
-                values = input_values.load().to(cutlass.Float32)
-                # The reference one-shot AllGather removes its BF16 -0 sentinel
-                # up to 128 rows. Larger NCCL gathers preserve source signed zeros.
-                if cutlass.const_expr(rows <= 128):
-                    zeros = cute.zeros_like(values)
-                    fragment.store(cute.where(values == zeros, zeros, values))
-                else:
-                    fragment.store(values)
-                amax = cutlass.Float32(0.0)
-                for i in cutlass.range_constexpr(values_per_lane):
-                    value = fragment[i]
-                    amax = cute.arch.fmax(amax, cute.arch.fmax(value, -value))
-                if cutlass.const_expr(self.large_row_bucket):
-                    # XOR distances below eight keep each group's maximum separate.
-                    for delta in cutlass.range_constexpr(3):
-                        amax = cute.arch.fmax(
-                            amax, cute.arch.shuffle_sync_bfly(amax, 1 << delta)
-                        )
-                else:
-                    amax = cute.arch.warp_redux_sync(
-                        amax,
-                        kind="fmax",
-                        mask_and_clamp=0xFFFFFFFF,
-                        abs=False,
-                        nan=False,
-                    )
-                # Exact FP32 representation of BF16(1e-10), bits 0x2edc0000.
-                # A compile-time BF16 literal followed by .to(Float32) preserves
-                # the Python literal in this DSL and does not round it to BF16.
-                amax = cute.arch.fmax(amax, cutlass.Float32(1.000444171950221e-10))
-                multiplier = cutlass.Float32(448.0) / amax
-                inverse = cutlass.Float32(1.0) / multiplier
-                quantized.store((fragment.load() * multiplier).to(self.a_dtype))
-            for peer in cutlass.range_constexpr(len(input_peers)):
-                peer_width = width
-                peer_group = k_group
-                send = cutlass.Boolean(True)
-                if cutlass.const_expr(self.row_parallel):
-                    peer_width = width // len(input_peers)
-                    peer_group = k_group % (peer_width // 128)
-                    send = k_group // (peer_width // 128) == (rank + peer) % len(
-                        input_peers
-                    )
-                if send:
-                    target = cute.make_tensor(
-                        input_peers[peer].iterator
-                        + cute.assume(
-                            (rank * rows + row) * peer_width
-                            + peer_group * 128
-                            + (lane % lanes_per_group) * values_per_lane,
-                            divby=values_per_lane,
-                        ),
-                        cute.make_layout((values_per_lane,), stride=(1,)),
-                    )
-                    cute.copy(copy_atom, quantized, target)
-                    if cutlass.const_expr(not self.transposed_input_scales):
-                        if lane % lanes_per_group == 0:
-                            scale_peers[peer][
-                                rank * rows + row, peer_group, 0
-                            ] = inverse
-        if cutlass.const_expr(self.transposed_input_scales):
-            # Copy scales separately so adjacent lanes store adjacent token rows.
-            peer_groups = groups_per_row // len(input_peers)
-            for index in cutlass.range(
-                block * self.threads_per_cta + tid,
-                rows * groups_per_row,
-                blocks * self.threads_per_cta,
-            ):
-                scale_row = index % rows
-                group = index // rows
-                scale = cutlass.Float32(1)
-                if scale_row < valid_rows:
-                    scale = source_scales[scale_row, group]
-                for peer in cutlass.range_constexpr(len(input_peers)):
-                    if group // peer_groups == (rank + peer) % len(input_peers):
-                        scale_peers[peer][
-                            rank * rows + scale_row, group % peer_groups, 0
-                        ] = scale
-        # The CTA barrier orders every writer before its leader's release.
-        # CTA zero joins these device-local arrivals, then publishes one
-        # system-release epoch for remote input consumers.
-        cute.arch.barrier()
-        if tid == 0:
-            cute.arch.store(
-                flags.iterator + 16 + block,
-                epoch,
-                sem="release",
-                scope="gpu",
-            )
-        if block == 0:
-            if cutlass.const_expr(blocks < self.num_cta_flags):
-                # Keep inactive CTA epochs current when prepared buckets use
-                # different resident grids. These slots own no work this time.
-                if tid >= blocks and tid < self.num_cta_flags:
-                    cute.arch.store(
-                        flags.iterator + 16 + tid,
-                        epoch,
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-            if tid < blocks:
-                arrival = cute.arch.load(
-                    flags.iterator + 16 + tid,
-                    cutlass.Int64,
-                    sem="acquire",
-                    scope="gpu",
-                )
-                while arrival < epoch:
-                    arrival = cute.arch.load(
-                        flags.iterator + 16 + tid,
-                        cutlass.Int64,
-                        sem="acquire",
-                        scope="gpu",
-                    )
-            cute.arch.barrier()
-            if tid == 0:
-                if cutlass.const_expr(self.row_parallel):
-                    cute.arch.store(
-                        flags.iterator + 1,
-                        cutlass.Int64(rows),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                    cute.arch.store(
-                        flags.iterator + 2,
-                        cutlass.Int64(valid_rows),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                if cutlass.const_expr(
-                    self.row_parallel and rows >= 160 and self.use_input_multicast
-                ):
-                    cute.arch.store(flags.iterator, epoch, sem="relaxed", scope="gpu")
-                    if cutlass.const_expr(len(input_peers) == 2):
-                        _publish_epoch_async(
-                            notify_address
-                            + cutlass.Int64((self.epoch_bank_offset + rank * 16) * 8),
-                            epoch,
-                        )
-                    else:
-                        _publish_input_epoch(
-                            notify_address
-                            + cutlass.Int64((self.epoch_bank_offset + rank * 16) * 8),
-                            epoch,
-                        )
-                else:
-                    cute.arch.store(flags.iterator, epoch, sem="release", scope="sys")
-            cute.arch.barrier()
-        # Only the TMA and scale producers read the communicated activation.
-        cute.arch.barrier()
 
     @cute.jit
     def cache_tile_coord(
@@ -3897,7 +3522,7 @@ class FusedTPProjectionKernel:
             local_m_tiles = rows // self.mma_tiler[0]
             # Remap each N pair together, then restore the CTA-local N offset.
             cluster_n = self.cluster_shape_mn[1]
-            n_tiles = width // (self.mma_tiler[1] * cluster_n)
+            n_tiles = width // (128 * cluster_n)
             linear = coord[0] + (coord[1] // cluster_n) * (world * local_m_tiles)
             group_area = self.cache_group_m * world * n_tiles
             group = linear // group_area
@@ -3914,691 +3539,14 @@ class FusedTPProjectionKernel:
             result = (owner * local_m_tiles + local_m, physical_n, coord[2])
         return result
 
-    @cute.jit
-    def await_tile_input_owners(
-        self,
-        tile_m: cutlass.Int32,
-        rows: cutlass.Constexpr,
-        flags: cute.Tensor,
-        peer_flags: tuple,
-        rank: cutlass.Int32,
-        ready_mask: cutlass.Int32,
-    ):
-        first_owner = tile_m * self.cta_tile_shape_mnk[0] // rows
-        owners_per_tile = max(1, self.cta_tile_shape_mnk[0] // rows)
-        # Cache readiness for every owner touched by the tile.
-        if cutlass.const_expr(
-            self.row_parallel and rows % self.cta_tile_shape_mnk[0] != 0
-        ):
-            owners_per_tile = (
-                ((tile_m + 1) * self.cta_tile_shape_mnk[0] - 1) // rows
-                - first_owner
-                + 1
-            )
-            required = ((cutlass.Int32(1) << owners_per_tile) - 1) << first_owner
-        else:
-            required = cutlass.Int32((1 << owners_per_tile) - 1) << first_owner
-        if (ready_mask & required) != required:
-            block = self.cta_index()
-            epoch = cute.arch.load(
-                flags.iterator + 16 + block,
-                cutlass.Int64,
-                sem="acquire",
-                scope="gpu",
-            )
-            lane = cute.arch.lane_idx()
-            address = peer_flags[0].iterator
-            for peer in cutlass.range_constexpr(len(peer_flags)):
-                if lane == peer:
-                    address = peer_flags[peer].iterator
-            owner = (rank + lane) % len(peer_flags)
-            if (
-                lane < len(peer_flags)
-                and owner >= first_owner
-                and owner < first_owner + owners_per_tile
-                and (ready_mask & (cutlass.Int32(1) << owner)) == 0
-            ):
-                arrival = cute.arch.load(
-                    address, cutlass.Int64, sem="acquire", scope="sys"
-                )
-                while arrival < epoch:
-                    arrival = cute.arch.load(
-                        address, cutlass.Int64, sem="acquire", scope="sys"
-                    )
-            cute.arch.sync_warp()
-            cute.arch.fence_proxy("async.global")
-        return ready_mask | required
-
-    @cute.jit
-    def await_input_owner(
-        self,
-        tile_m: cutlass.Int32,
-        rows: cutlass.Constexpr,
-        flags: cute.Tensor,
-        peer_flags: tuple,
-        rank: cutlass.Int32,
-    ):
-        tid = cute.arch.thread_idx()[0]
-        block = self.cta_index()
-        epoch = cute.arch.load(
-            flags.iterator + 16 + block,
-            cutlass.Int64,
-            sem="acquire",
-            scope="gpu",
-        )
-        first_owner = tile_m * self.cta_tile_shape_mnk[0] // rows
-        owners_per_tile = max(1, self.cta_tile_shape_mnk[0] // rows)
-        # A GEMM tile can cross an owner boundary.
-        if cutlass.const_expr(
-            self.row_parallel and rows % self.cta_tile_shape_mnk[0] != 0
-        ):
-            owners_per_tile = (
-                ((tile_m + 1) * self.cta_tile_shape_mnk[0] - 1) // rows
-                - first_owner
-                + 1
-            )
-        # M is the contiguous scheduler coordinate. A CTA retains its M tile
-        # only when the grid stride is a multiple of the number of M tiles.
-        # Otherwise later iterations may read any owner, regardless of TP size.
-        m_tiles = cute.ceil_div(len(peer_flags) * rows, self.cta_tile_shape_mnk[0])
-        if cutlass.const_expr(self.dynamic_gemm or self.gemm_ctas % m_tiles != 0):
-            first_owner = cutlass.Int32(0)
-            owners_per_tile = len(peer_flags)
-        if cutlass.const_expr(self.row_parallel):
-            # One lane per peer issues the acquire in parallel. The warp join
-            # below orders every TMA/scale producer after all required owners.
-            lane = cute.arch.lane_idx()
-            address = peer_flags[0].iterator
-            for peer in cutlass.range_constexpr(len(peer_flags)):
-                if lane == peer:
-                    address = peer_flags[peer].iterator
-            owner = (rank + lane) % len(peer_flags)
-            if (
-                lane < len(peer_flags)
-                and owner >= first_owner
-                and owner < first_owner + owners_per_tile
-            ):
-                arrival = cute.arch.load(
-                    address, cutlass.Int64, sem="acquire", scope="sys"
-                )
-                while arrival < epoch:
-                    arrival = cute.arch.load(
-                        address, cutlass.Int64, sem="acquire", scope="sys"
-                    )
-        else:
-            if cute.arch.lane_idx() == 0:
-                for peer in cutlass.range_constexpr(len(peer_flags)):
-                    owner = (rank + peer) % len(peer_flags)
-                    if owner >= first_owner and owner < first_owner + owners_per_tile:
-                        arrival = cute.arch.load(
-                            peer_flags[peer].iterator,
-                            cutlass.Int64,
-                            sem="acquire",
-                            scope="sys",
-                        )
-                        while arrival < epoch:
-                            arrival = cute.arch.load(
-                                peer_flags[peer].iterator,
-                                cutlass.Int64,
-                                sem="acquire",
-                                scope="sys",
-                            )
-        cute.arch.sync_warp()
-        cute.arch.fence_proxy("async.global")
-
-    @cute.jit
-    def phase_exchange(
-        self,
-        output: cute.Tensor,
-        peers: tuple,
-        ready: cute.Tensor,
-        peer_ready: tuple,
-        ack: cute.Tensor,
-        peer_ack: tuple,
-        rank: cutlass.Int32,
-        queue_shared: cute.Tensor,
-        notify_address: cutlass.Int64,
-        live_rows: cutlass.Int32,
-    ):
-        tid = cute.arch.thread_idx()[0]
-        block = self.cta_index()
-        blocks = self.num_ctas
-        width = output.shape[1]
-        rows = peers[1].shape[0]
-        valid_rows = output.shape[0]
-        epoch = cute.arch.load(
-            ready.iterator + 16 + block,
-            cutlass.Int64,
-            sem="acquire",
-            scope=self.ready_flag_scope,
-        ) + cutlass.Int64(1)
-        cute.arch.barrier()
-        if tid == 0:
-            cute.arch.store(
-                ready.iterator + 16 + block,
-                epoch,
-                sem="relaxed" if self.row_parallel else "release",
-                scope=self.ready_flag_scope,
-            )
-        copy_in = cute.make_copy_atom(
-            cute.nvgpu.CopyG2ROp(),
-            self.c_dtype,
-            num_bits_per_copy=128,
-            load_cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL,
-        )
-        copy_out = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), self.c_dtype, num_bits_per_copy=128
-        )
-        if cutlass.const_expr(self.row_parallel):
-            if cutlass.const_expr(not self.concurrent_reduction):
-                if cutlass.const_expr(self.gemm_ctas == self.num_ctas):
-                    self.reduce_output_inband(
-                        output,
-                        peers,
-                        ready,
-                        queue_shared,
-                        epoch,
-                        copy_out,
-                        live_rows,
-                        False,
-                    )
-                elif block < self.gemm_ctas:
-                    self.reduce_output_inband(
-                        output,
-                        peers,
-                        ready,
-                        queue_shared,
-                        epoch,
-                        copy_out,
-                        live_rows,
-                        False,
-                    )
-        else:
-            values = cute.make_rmem_tensor((8,), self.c_dtype)
-            # M is the contiguous scheduler coordinate. Each copy CTA handles a
-            # weight shard and strided N tiles. Smaller row buckets put multiple
-            # owners in one GEMM tile, so those N tiles can have different producer
-            # CTAs. Acquire each distinct producer before reading its output.
-            # Small buckets divide one M tile; larger owners contain whole M tiles.
-            # This keeps owner boundaries aligned for remote stores and producer waits.
-            assert rows in (32, 64) or (rows >= 128 and rows % 128 == 0)
-            world = len(peer_ready)
-            shard_width = width // world
-            n_tiles = shard_width // 128
-            producer_groups = blocks // world
-            producer = block // producer_groups
-            first_column_tile = block % producer_groups
-            tile_count = (
-                n_tiles - first_column_tile + producer_groups - 1
-            ) // producer_groups
-            # TP2 at the 32-row bucket has one partially filled M tile.
-            m_tiles = cute.ceil_div(world * rows, self.cta_tile_shape_mnk[0])
-            # For whole-tile owners, advancing by producer_groups N tiles shifts
-            # the producer by blocks * (rows / 128), hence wraps to the same CTA.
-            # Small buckets repeat after max(1, 128 / rows) such steps.
-            # Owners larger than a GEMM tile also need each local M-tile producer.
-            # These TP4 buckets acquire one M-tile producer per lane.
-            # The CTA barrier below joins these acquires before output reads.
-            wait_lanes = 1
-            polling_lane = tid == 0
-            if cutlass.const_expr(world == 4 and rows in (384, 512)):
-                wait_lanes = rows // 128
-                polling_lane = tid < wait_lanes
-            for row_group in cutlass.range_constexpr(max(1, rows // 128) // wait_lanes):
-                row_tile = row_group
-                if cutlass.const_expr(wait_lanes > 1):
-                    row_tile = tid
-                if row_tile * 128 < valid_rows:
-                    for step in cutlass.range_constexpr(max(1, 128 // rows)):
-                        if step < tile_count:
-                            column_tile = first_column_tile + step * producer_groups
-                            producer_block = (
-                                rank * rows // 128 + row_tile + m_tiles * column_tile
-                            ) % blocks
-                            for peer in cutlass.range_constexpr(len(peer_ready)):
-                                if producer == (rank + peer) % world:
-                                    if polling_lane:
-                                        count = cute.arch.load(
-                                            peer_ready[peer].iterator
-                                            + 16
-                                            + producer_block,
-                                            cutlass.Int64,
-                                            sem="acquire",
-                                            scope="sys",
-                                        )
-                                        while count < epoch:
-                                            count = cute.arch.load(
-                                                peer_ready[peer].iterator
-                                                + 16
-                                                + producer_block,
-                                                cutlass.Int64,
-                                                sem="acquire",
-                                                scope="sys",
-                                            )
-            cute.arch.barrier()
-            # Copy one column tile at a time; row indexing only needs shifts.
-            fragments = tuple(
-                cute.make_rmem_tensor((8,), self.c_dtype) for _ in range(4)
-            )
-            for tile_index in cutlass.range(tile_count):
-                column_tile = first_column_tile + tile_index * producer_groups
-                column_base = producer * shard_width + column_tile * 128
-                for base in cutlass.range(
-                    tid, valid_rows * 16, self.threads_per_cta * 4
-                ):
-                    for item in cutlass.range_constexpr(4):
-                        vector = base + item * self.threads_per_cta
-                        if vector < valid_rows * 16:
-                            row = vector // 16
-                            column = column_base + (vector % 16) * 8
-                            offset = cute.assume(row * width + column, divby=8)
-                            source = cute.make_tensor(
-                                peers[1].iterator + offset,
-                                cute.make_layout((8,), stride=(1,)),
-                            )
-                            cute.copy(copy_in, source, fragments[item])
-                    for item in cutlass.range_constexpr(4):
-                        vector = base + item * self.threads_per_cta
-                        if vector < valid_rows * 16:
-                            row = vector // 16
-                            column = column_base + (vector % 16) * 8
-                            offset = cute.assume(row * width + column, divby=8)
-                            target = cute.make_tensor(
-                                output.iterator + offset,
-                                cute.make_layout((8,), stride=(1,)),
-                            )
-                            cute.copy(copy_out, fragments[item], target)
-        # CTA zero acquires each per-CTA arrival in parallel and publishes
-        # one rank epoch. The barrier completes every reader before the local
-        # release; CTA zero forwards that ordering with a system-release ack.
-        cute.arch.barrier()
-        if tid == 0:
-            cute.arch.store(
-                ack.iterator + 16 + block,
-                epoch,
-                sem="release",
-                scope="gpu",
-            )
-        if block == 0:
-            if cutlass.const_expr(blocks < self.num_cta_flags):
-                if tid >= blocks and tid < self.num_cta_flags:
-                    cute.arch.store(
-                        ready.iterator + 16 + tid,
-                        epoch,
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                    cute.arch.store(
-                        ack.iterator + 16 + tid,
-                        epoch,
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-            if tid < blocks:
-                arrival = cute.arch.load(
-                    ack.iterator + 16 + tid,
-                    cutlass.Int64,
-                    sem="acquire",
-                    scope="gpu",
-                )
-                while arrival < epoch:
-                    arrival = cute.arch.load(
-                        ack.iterator + 16 + tid,
-                        cutlass.Int64,
-                        sem="acquire",
-                        scope="gpu",
-                    )
-            cute.arch.barrier()
-            if tid == 0:
-                # The local consumption join also implies every local CTA
-                # already published its ready epoch.
-                if cutlass.const_expr(self.row_parallel):
-                    # This counter is diagnostic; consumers acquire per-CTA ready
-                    # flags or the following system-release acknowledgement.
-                    cute.arch.store(ready.iterator, epoch, sem="relaxed", scope="sys")
-                else:
-                    cute.arch.store(ready.iterator, epoch, sem="release", scope="sys")
-                if cutlass.const_expr(self.row_parallel and self.use_input_multicast):
-                    cute.arch.store(ack.iterator, epoch, sem="relaxed", scope="gpu")
-                    _publish_epoch_async(
-                        notify_address
-                        + cutlass.Int64((self.epoch_bank_offset + rank * 16 + 1) * 8),
-                        epoch,
-                    )
-                else:
-                    cute.arch.store(ack.iterator, epoch, sem="release", scope="sys")
-            cute.arch.barrier()
-        # One lane per peer acquires its acknowledgement in CTA zero.
-        # Other warps may retire: stream order waits for these polling lanes.
-        if cutlass.const_expr(not self.row_parallel):
-            if block == 0:
-                address = peer_ack[0].iterator
-                for step in cutlass.range_constexpr(len(peer_ack)):
-                    if tid == step:
-                        address = peer_ack[step].iterator
-                if tid < len(peer_ack):
-                    count = cute.arch.load(
-                        address, cutlass.Int64, sem="acquire", scope="sys"
-                    )
-                    while count < epoch:
-                        count = cute.arch.load(
-                            address, cutlass.Int64, sem="acquire", scope="sys"
-                        )
-
-    @cute.jit
-    def store_partial_vector(self, shared, peers, rank, tile_m, tile_n, subtile):
-        if cutlass.const_expr(peers[1].shape[0] == 960):
-            # A 128-row tile can intersect two owners in the 960-row bucket.
-            # Route 64-row pieces; each piece remains contiguous within its owner.
-            rows = peers[1].shape[0]
-            width = peers[0].shape[1]
-            world = len(peers) - 2
-            owner = tile_m * self.mma_tiler[0] // rows
-            row_base = tile_m * self.mma_tiler[0] % rows
-            first_destination = peers[2].iterator
-            next_destination = peers[2].iterator
-            for peer in cutlass.range_constexpr(1, world):
-                if owner == (rank + peer) % world:
-                    first_destination = peers[peer + 2].iterator
-                if owner + 1 == (rank + peer) % world:
-                    next_destination = peers[peer + 2].iterator
-            source = shared[(None, None, subtile)]
-            atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), self.c_dtype, num_bits_per_copy=128
-            )
-            vector_copy = cute.make_tiled_copy_tv(
-                atom,
-                cute.make_layout((16, 8), stride=(8, 1)),
-                cute.make_layout((1, 8), stride=(8, 1)),
-            )
-            thread_copy = vector_copy.get_slice(cute.arch.thread_idx()[0] % 128)
-            for piece in cutlass.range_constexpr(2):
-                local_row = row_base + piece * 64
-                destination = first_destination
-                if local_row >= rows:
-                    local_row = local_row - rows
-                    destination = next_destination
-                offset = (
-                    local_row * width
-                    + tile_n * self.mma_tiler[1]
-                    + subtile * self.epi_tile[1]
-                )
-                target = cute.make_tensor(
-                    destination + cute.assume(offset, divby=8),
-                    cute.make_layout((64, self.epi_tile[1]), stride=(width, 1)),
-                )
-                source_piece = cute.local_tile(
-                    source, (64, self.epi_tile[1]), (piece, 0)
-                )
-                source_fragment = thread_copy.partition_S(source_piece)
-                target_fragment = thread_copy.partition_D(target)
-                values = cute.make_fragment_like(source_fragment)
-                cute.copy(vector_copy, source_fragment, values)
-                cute.copy(vector_copy, values, target_fragment)
-        else:
-            rows = peers[1].shape[0]
-            width = peers[0].shape[1]
-            world = len(peers) - 2
-            owner = tile_m * self.mma_tiler[0] // rows
-            destination = peers[2].iterator
-            for peer in cutlass.range_constexpr(1, world):
-                if owner == (rank + peer) % world:
-                    destination = peers[peer + 2].iterator
-            row_base = tile_m * self.mma_tiler[0] % rows
-            offset = (
-                row_base * width
-                + tile_n * self.mma_tiler[1]
-                + subtile * self.epi_tile[1]
-            )
-            target = cute.make_tensor(
-                destination + cute.assume(offset, divby=8),
-                cute.make_layout(
-                    (self.mma_tiler[0], self.epi_tile[1]), stride=(width, 1)
-                ),
-            )
-            source = shared[(None, None, subtile)]
-            atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), self.c_dtype, num_bits_per_copy=128
-            )
-            vector_copy = cute.make_tiled_copy_tv(
-                atom,
-                cute.make_layout((16, 8), stride=(8, 1)),
-                cute.make_layout((1, 8), stride=(8, 1)),
-            )
-            thread_copy = vector_copy.get_slice(cute.arch.thread_idx()[0] % 128)
-            source_fragment = thread_copy.partition_S(source)
-            target_fragment = thread_copy.partition_D(target)
-            values = cute.make_fragment_like(source_fragment)
-            cute.copy(vector_copy, source_fragment, values)
-            cute.copy(vector_copy, values, target_fragment)
-
-    @cute.jit
-    def reduction_barrier(self, warp_reduction: cutlass.Constexpr):
-        if cutlass.const_expr(warp_reduction):
-            self.reduce_sync_barrier.arrive_and_wait()
-        else:
-            cute.arch.barrier()
-
-    @cute.jit
-    def reduce_output_inband(
-        self,
-        output,
-        peers,
-        ready,
-        queue_shared,
-        epoch,
-        copy_out,
-        live_rows: cutlass.Int32,
-        warp_reduction: cutlass.Constexpr,
-    ):
-        tid = cute.arch.thread_idx()[0]
-        group_threads = 128 if warp_reduction else self.threads_per_cta
-        vector_count = 1 if warp_reduction else 2
-        if cutlass.const_expr(warp_reduction):
-            tid = tid % 128
-        rows = peers[1].shape[0]
-        width = output.shape[1]
-        valid_rows = output.shape[0]
-        world = len(peers) - 2
-        reduction_columns = (
-            128
-            if self.concurrent_reduction
-            else (64 if self.reduction_rows == 64 else 128)
-        )
-        vectors_per_row = reduction_columns // 8
-        column_tiles = width // reduction_columns
-        reduction_rows = self.reduction_rows
-        # One GEMM row tile spans 128/reduction_rows reduction row tiles.
-        # Cover the same producer row band before advancing output columns.
-        reduction_group_m = self.cache_group_m * (
-            self.mma_tiler[0] // reduction_rows if self.concurrent_reduction else 1
-        )
-        row_tiles = cute.ceil_div(rows, reduction_rows)
-        fragment = cute.make_rmem_tensor((8,), self.c_dtype)
-        accum = cute.make_rmem_tensor((8,), cutlass.Float32)
-        if tid == 0:
-            queue_epoch = cute.arch.load(
-                ready.iterator + 2, cutlass.Int64, sem="acquire", scope="gpu"
-            )
-            while queue_epoch < epoch:
-                _queue_poll_backoff()
-                queue_epoch = cute.arch.load(
-                    ready.iterator + 2, cutlass.Int64, sem="acquire", scope="gpu"
-                )
-        self.reduction_barrier(warp_reduction)
-        if tid == 0:
-            queue_shared[0, 0] = cute.arch.atomic_add(
-                ready.iterator + 1, cutlass.Int64(1), sem="relaxed", scope="gpu"
-            ).to(cutlass.Int32)
-        self.reduction_barrier(warp_reduction)
-        tile = queue_shared[0, 0]
-        while tile < row_tiles * column_tiles:
-            row_tile = tile % row_tiles
-            column_tile = tile // row_tiles
-            if cutlass.const_expr(reduction_group_m > 0):
-                group_area = reduction_group_m * column_tiles
-                group = tile // group_area
-                within = tile % group_area
-                active_m = cutlass.Int32(reduction_group_m)
-                if cutlass.const_expr(row_tiles % reduction_group_m != 0):
-                    if group >= row_tiles // reduction_group_m:
-                        active_m = cutlass.Int32(row_tiles % reduction_group_m)
-                row_tile = group * reduction_group_m + within % active_m
-                column_tile = within // active_m
-            live_tile = cutlass.Boolean(True)
-            if cutlass.const_expr(self.skip_padded_tiles):
-                live_tile = row_tile * reduction_rows < live_rows
-            # No GEMM writes a skipped tile. It stays at the receive sentinel
-            # established by the previous prefix clear and this input-tail clear.
-            if live_tile:
-                fragments = tuple(
-                    tuple(
-                        cute.make_rmem_tensor((8,), self.c_dtype) for _ in range(world)
-                    )
-                    for _ in range(vector_count)
-                )
-                for base in cutlass.range(
-                    tid, reduction_rows * vectors_per_row, group_threads * vector_count
-                ):
-                    for item in cutlass.range_constexpr(vector_count):
-                        vector = base + item * group_threads
-                        row = row_tile * reduction_rows + vector // vectors_per_row
-                        column = (
-                            column_tile * reduction_columns
-                            + (vector % vectors_per_row) * 8
-                        )
-                        if vector < reduction_rows * vectors_per_row and row < rows:
-                            for producer in cutlass.range_constexpr(world):
-                                offset = producer * rows * width + row * width + column
-                                packed = _load_payload_128(
-                                    peers[1].iterator.toint()
-                                    + cutlass.Int64(offset) * 2,
-                                    l2_only=world == 2,
-                                )
-                                packed_fragment = cute.recast_tensor(
-                                    fragments[item][producer], cutlass.Uint32
-                                )
-                                for word in cutlass.range_constexpr(4):
-                                    packed_fragment[word] = packed[word]
-                    pending = cutlass.Boolean(True)
-                    while pending:
-                        pending = cutlass.Boolean(False)
-                        for item in cutlass.range_constexpr(vector_count):
-                            vector = base + item * group_threads
-                            row = row_tile * reduction_rows + vector // vectors_per_row
-                            column = (
-                                column_tile * reduction_columns
-                                + (vector % vectors_per_row) * 8
-                            )
-                            if vector < reduction_rows * vectors_per_row and row < rows:
-                                for producer in cutlass.range_constexpr(world):
-                                    packed_fragment = cute.recast_tensor(
-                                        fragments[item][producer], cutlass.Uint32
-                                    )
-                                    unfinished = cutlass.Boolean(False)
-                                    for word in cutlass.range_constexpr(4):
-                                        # Detect a negative-zero halfword using the
-                                        # standard zero-halfword bit test.
-                                        value = packed_fragment[word] ^ cutlass.Uint32(
-                                            0x80008000
-                                        )
-                                        unfinished = unfinished | (
-                                            (
-                                                (value - cutlass.Uint32(0x00010001))
-                                                & ~value
-                                                & cutlass.Uint32(0x80008000)
-                                            )
-                                            != 0
-                                        )
-                                    if unfinished:
-                                        offset = (
-                                            producer * rows * width
-                                            + row * width
-                                            + column
-                                        )
-                                        packed = _load_payload_128(
-                                            peers[1].iterator.toint()
-                                            + cutlass.Int64(offset) * 2,
-                                            l2_only=world == 2,
-                                        )
-                                        for word in cutlass.range_constexpr(4):
-                                            packed_fragment[word] = packed[word]
-                                        pending = cutlass.Boolean(True)
-                        if pending:
-                            _queue_poll_backoff()
-                    for item in cutlass.range_constexpr(vector_count):
-                        vector = base + item * group_threads
-                        row = row_tile * reduction_rows + vector // vectors_per_row
-                        column = (
-                            column_tile * reduction_columns
-                            + (vector % vectors_per_row) * 8
-                        )
-                        if vector < reduction_rows * vectors_per_row and row < rows:
-                            accum.fill(0)
-                            for producer in cutlass.range_constexpr(world):
-                                accum.store(
-                                    accum.load()
-                                    + fragments[item][producer]
-                                    .load()
-                                    .to(cutlass.Float32)
-                                )
-                                source = cute.make_tensor(
-                                    peers[1].iterator
-                                    + cute.assume(
-                                        producer * rows * width + row * width + column,
-                                        divby=8,
-                                    ),
-                                    cute.make_layout((8,), stride=(1,)),
-                                )
-                                if cutlass.const_expr(
-                                    self.input_phase_clear
-                                    and rows > _RECEIVE_CLEAR_ROWS
-                                ):
-                                    # Receive storage is producer-major. Preserve
-                                    # a clean prefix large enough for all small views.
-                                    clear_rows = max(
-                                        0,
-                                        min(
-                                            rows,
-                                            _RECEIVE_CLEAR_ROWS * world
-                                            - producer * rows,
-                                        ),
-                                    )
-                                    if cutlass.const_expr(clear_rows == rows):
-                                        _clear_payload_streaming(
-                                            source.iterator.toint()
-                                        )
-                                    elif cutlass.const_expr(clear_rows > 0):
-                                        if row < clear_rows:
-                                            _clear_payload_streaming(
-                                                source.iterator.toint()
-                                            )
-                                else:
-                                    _clear_payload_streaming(source.iterator.toint())
-                            if row < valid_rows:
-                                fragment.store(accum.load().to(self.c_dtype))
-                                target = cute.make_tensor(
-                                    output.iterator
-                                    + cute.assume(row * width + column, divby=8),
-                                    cute.make_layout((8,), stride=(1,)),
-                                )
-                                cute.copy(copy_out, fragment, target)
-            self.reduction_barrier(warp_reduction)
-            if tid == 0:
-                queue_shared[0, 0] = cute.arch.atomic_add(
-                    ready.iterator + 1, cutlass.Int64(1), sem="relaxed", scope="gpu"
-                ).to(cutlass.Int32)
-            self.reduction_barrier(warp_reduction)
-            tile = queue_shared[0, 0]
-
     def acc_update_tmem_copy_and_partition(
         self,
         tidx: cutlass.Int32,
         tAcc: cute.Tensor,
         tAcc_final: cute.Tensor,
         gC_mnl: cute.Tensor,
-        sSFA: cute.Tensor,
-        sSFB: cute.Tensor,
+        sSFA: Union[cute.Tensor, None],
+        sSFB: Union[cute.Tensor, None],
         epi_tile: cute.Tile,
     ) -> Tuple[
         cute.TiledCopy,
@@ -4671,8 +3619,9 @@ class FusedTPProjectionKernel:
         final_matrix = tAcc_final[((None, None), 0, 0, None)]
         group = cute.arch.thread_idx()[0] // 128
         if cutlass.const_expr(self.split_accumulator):
-            acc_matrix = cute.local_tile(acc_matrix, (128, 64), (0, group, None))
-            final_matrix = cute.local_tile(final_matrix, (128, 64), (0, group, None))
+            group_tile = (128, 128 // 2)
+            acc_matrix = cute.local_tile(acc_matrix, group_tile, (0, group, None))
+            final_matrix = cute.local_tile(final_matrix, group_tile, (0, group, None))
         tAcc_epi = cute.flat_divide(acc_matrix, epi_tile)
         tAcc_final_epi = cute.flat_divide(final_matrix, epi_tile)
 
@@ -4691,17 +3640,16 @@ class FusedTPProjectionKernel:
         c_matrix = gC_mnl[((None, None), 0, 0, None, None, None)]
         if cutlass.const_expr(self.split_accumulator):
             c_matrix = cute.local_tile(
-                c_matrix, (128, 64), (0, group, None, None, None)
+                c_matrix, group_tile, (0, group, None, None, None)
             )
             sSFA = cute.local_tile(sSFA, (128, 64), (0, group, None))
             sSFB = cute.local_tile(sSFB, (128, 64), (0, group, None))
         gC_mnl_epi = cute.flat_divide(c_matrix, epi_tile)
-        sSFA_epi = cute.flat_divide(sSFA, epi_tile)
-        sSFB_epi = cute.flat_divide(sSFB, epi_tile)
         # (T2R, T2R_M, T2R_N, EPI_M, EPI_N, loopM, loopN, loopL)
         tTR_gC = thr_copy_t2r.partition_D(gC_mnl_epi)
-        tTR_sSFA = thr_copy_t2r.partition_D(sSFA_epi)
-        tTR_sSFB = thr_copy_t2r.partition_D(sSFB_epi)
+        tTR_sSFA = tTR_sSFB = None
+        tTR_sSFA = thr_copy_t2r.partition_D(cute.flat_divide(sSFA, epi_tile))
+        tTR_sSFB = thr_copy_t2r.partition_D(cute.flat_divide(sSFB, epi_tile))
         # (T2R, T2R_M, T2R_N)
         tTR_rAcc = cute.make_rmem_tensor(
             tTR_gC[(None, None, None, 0, 0, 0, 0, 0)].shape, self.acc_dtype
@@ -4743,7 +3691,6 @@ class FusedTPProjectionKernel:
         tAcc: cute.Tensor,
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
-        use_2cta_instrs: Union[cutlass.Boolean, bool],
     ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
         """
         Make tiledCopy for tensor memory load, then use it to partition tensor memory (source) and register array (destination).
@@ -4756,9 +3703,6 @@ class FusedTPProjectionKernel:
         :type gC_mnl: cute.Tensor
         :param epi_tile: The epilogue tiler
         :type epi_tile: cute.Tile
-        :param use_2cta_instrs: Whether use_2cta_instrs is enabled
-        :type use_2cta_instrs: bool
-
         :return: A tuple containing (tiled_copy_t2r, tTR_tAcc, tTR_rAcc) where:
             - tiled_copy_t2r: The tiled copy operation for tmem to register copy(t2r)
             - tTR_tAcc: The partitioned accumulator tensor
@@ -4772,7 +3716,7 @@ class FusedTPProjectionKernel:
             self.c_dtype,
             self.acc_dtype,
             epi_tile,
-            use_2cta_instrs,
+            False,
         )
         # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, STAGE)
         tAcc_epi = cute.flat_divide(
@@ -4841,7 +3785,6 @@ class FusedTPProjectionKernel:
 
     def epilog_gmem_copy_and_partition(
         self,
-        tidx: cutlass.Int32,
         atom: Union[cute.CopyAtom, cute.TiledCopy],
         gC_mnl: cute.Tensor,
         epi_tile: cute.Tile,
@@ -4851,8 +3794,6 @@ class FusedTPProjectionKernel:
         - partition register array (source) and global memory (destination) for none TMA store version;
         - partition shared memory (source) and global memory (destination) for TMA store version.
 
-        :param tidx: The thread index in epilogue warp groups
-        :type tidx: cutlass.Int32
         :param atom: The copy_atom_c to be used for TMA store version, or tiled_copy_t2r for none TMA store version
         :type atom: cute.CopyAtom or cute.TiledCopy
         :param gC_mnl: The global tensor C
@@ -4962,9 +3903,10 @@ class FusedTPProjectionKernel:
             1,
         )
 
+        b_operands = 1
         ab_bytes_per_stage = cute.size_in_bytes(
             a_dtype, a_smem_layout_stage_one
-        ) + cute.size_in_bytes(b_dtype, b_smem_layout_staged_one)
+        ) + b_operands * cute.size_in_bytes(b_dtype, b_smem_layout_staged_one)
         # 1024B alignment
         mbar_helpers_bytes = 1024
         c_bytes_per_stage = cute.size_in_bytes(c_dtype, c_smem_layout_staged_one)
@@ -4983,7 +3925,6 @@ class FusedTPProjectionKernel:
         ) // ab_bytes_per_stage
 
         if large_row_bucket:
-            # Reserve space for more scales instead of a sixth operand stage.
             num_ab_stage = min(num_ab_stage, 5)
         if mma_tiler_mnk[0] == 64:
             # Keep six operand stages for the 32-row TP4 bucket.
@@ -5027,6 +3968,15 @@ class FusedTPProjectionKernel:
         c_shape = cute.slice_(cta_tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
+        if cluster_shape_mn[1] > 1:
+            # Every multicast participant must issue its slice, including
+            # the padded N tile whose B loads are filled with zero by TMA.
+            num_ctas_mnl = (
+                num_ctas_mnl[0],
+                cute.ceil_div(num_ctas_mnl[1], cluster_shape_mn[1])
+                * cluster_shape_mn[1],
+                num_ctas_mnl[2],
+            )
         cluster_shape_mnl = (*cluster_shape_mn, 1)
 
         tile_sched_params = utils.PersistentTileSchedulerParams(

@@ -11,11 +11,6 @@ performant kernels for multi-silicon AI inference. It features:
 TokenSpeed-kernel is pip-installable on its own. Others can use it
 directly.
 
-The vendored CUDA routing, sampling, and softmax kernels share reduction
-operators selected by the CCCL header version. CCCL releases before 2.8 use
-CUB operators; newer releases use CUDA operators. This supports building the
-same reductions with CUDA 12.8 without changing their algorithms.
-
 ## Public API
 
 ```python
@@ -216,6 +211,12 @@ for workflow behavior and runner requirements.
 Plugins register through the same `@register_kernel` decorator from their
 own package, set their own priority, and participate in selection like
 in-tree backends. See `tokenspeed_kernel/plugins/README.md`.
+
+Registered implementations may be `ImportRef` declarations. Stateful callables
+use `ImportRef(...).construct(...)`; selection resolves and retains one callable
+per entry. Optional-provider checks and SDK-derived limits run during planning,
+while discovery remains independent of execution imports. See the
+[registration contract](../docs/design/plugin-registration.md).
 
 ### Weight preprocessing
 

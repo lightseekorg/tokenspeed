@@ -206,8 +206,10 @@ pub fn limits(config: &Config) -> IngressLimits {
         reasoning: None,
         reasoning_usage: None,
         logprobs: LogprobServability {
+            full_vocab_top_k: 0,
             supports_prompt_logprobs: true,
             logprob_order: "torch".into(),
+            blockwise_logprob_order: false,
             pipeline_parallel: false,
             disaggregated: false,
             lm_head_tp_under_dp: false,
@@ -222,10 +224,10 @@ pub fn processor(config: &Config) -> OutputProcessor {
         1,
         Some((config.prompt + config.steps + 1) as i64),
         Role::Plain,
+        false,
         FinishLog {
             enabled: false,
             request_stats: false,
-            ttft_percentage: 0,
         },
         false,
         None,

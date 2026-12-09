@@ -91,10 +91,12 @@ class ExpertsGeometry:
     """Static plain-input geometry. No cluster-local or multicast storage. The workspace
     is capacity-independent; capacity > 8 swaps the batch's SMEM activation image for
     per-slot 8-row images, which frees a sixth weight stage, and keeps per-CTA windows
-    of the unit tables (expert, 8 pair rows) in the misc block."""
+    of the unit tables (expert, 8 pair rows) in the misc block. ``sms``: the SM count;
+    per-CTA counters and FP32 partials are kept for that many CTAs (any co-resident
+    grid)."""
 
-    def __init__(self, tp, capacity=8):
-        self.tp = tp
+    def __init__(self, tp, capacity, sms):
+        self.tp, self.sms = tp, sms
         self.tiles, self.w13_rows, self.h_chunks, self.fc2_stages = (
             (6, 768, 3, 2) if tp == 8 else (3, 512, 2, 1)
         )
@@ -139,21 +141,21 @@ class ExpertsGeometry:
         # Stealing: FC2 unit queue (producer -> hidden loader) [8], full/empty [8, 8].
         self.off_queue, self.bar_queue = (self.off_misc + 4608, 4640)
         self.ws_partial = 2 * 128 * self.h_compact_bytes
-        self.ws_counter = self.ws_partial + 2 * 160 * 8 * 128 * 4
-        self.ws_xflag = self.ws_counter + 160 * 4
-        self.ws_stage = (self.ws_xflag + 160 * 4 + 255) // 256 * 256
+        self.ws_counter = self.ws_partial + 2 * sms * 8 * 128 * 4
+        self.ws_xflag = self.ws_counter + sms * 4
+        self.ws_stage = (self.ws_xflag + sms * 4 + 255) // 256 * 256
         # Publish stage rows [64 tokens x 16 slots, 3584] BF16, then grouped: call
-        # counters [160] and unit counts [2], hidden images [2, unit_cap].
+        # counters [sms] and unit counts [2], hidden images [2, unit_cap].
         self.ws_calls = self.ws_stage + 1024 * 3584 * 2
-        self.ws_units = self.ws_calls + 1024
+        self.ws_units = self.ws_calls + (sms * 4 + 8 + 255) // 256 * 256
         # Pregrouped unit table (``ExpertsGroupKernel``): header (units, call, grouped
         # call), experts [unit_cap], rows [unit_cap, 8].
         self.ws_group = self.ws_units + 2 * self.unit_cap * self.h_compact_bytes
         self.group_rows = 16 + 4 * self.unit_cap  # rows' offset in the table
-        # FC2(B) tail claim counters [2 parities, 160] (``ExpertsKernel.steal``).
+        # FC2(B) tail claim counters [2 parities, sms] (``ExpertsKernel.steal``).
         self.ws_steal = self.ws_group + 16 + 20 * self.unit_cap
         # Dynamic FC2 claim counter (``ExpertsKernel.dynamic``; -1 between calls).
-        self.ws_claim = self.ws_steal + 2 * 160 * 4
+        self.ws_claim = self.ws_steal + 2 * sms * 4
         self.workspace_bytes = self.ws_claim + 16
 
     def image(self, workspace, parity, unit):
@@ -349,8 +351,8 @@ class ExpertsKernel(ExpertsGeometry):
     ``victims`` CTAs before it from the back, through one counter per CTA re-armed by
     call parity; a stolen grain is computed exactly as by its owner."""
 
-    def __init__(self, tp, capacity, experts, grid, publish=False, stream=True, pregrouped=False, steal=False, listed=False, prefetch=False, static=True, dynamic=False,):  # fmt: skip
-        super().__init__(tp, capacity)
+    def __init__(self, tp, capacity, experts, grid, sms, publish=False, stream=True, pregrouped=False, steal=False, listed=False, prefetch=False, static=True, dynamic=False,):  # fmt: skip
+        super().__init__(tp, capacity, sms)
         # ``prefetch``: a trailing [PREFETCH_ROWS, 2] (address, bytes) table of the
         # next weights; each CTA's producer pulls its share into L2 once its last
         # weight stage is issued (the experts' drain leaves HBM idle).
@@ -375,6 +377,8 @@ class ExpertsKernel(ExpertsGeometry):
         self.publish = publish
         # Wide capacities (> 64) run pregrouped only (``PersistentExperts``).
         assert not self.grouped or self.wide or grid >= capacity
+        # A CTA at or past ``sms`` would index past the per-SM counters.
+        assert grid <= sms, (grid, sms)
         self.width = min(capacity, 8)
         self.dense = capacity <= 4
         self.rounds = (112 * capacity + 319) // 320 if self.dense else 3
@@ -386,9 +390,10 @@ class ExpertsKernel(ExpertsGeometry):
         (wait_tmem if tmem else wait)(barrier, phase, scope=scope)
 
     @cute.jit
-    def route(self, sm, ids, counters, batch: Int32):
-        """Dedupe after the dependency wait. Capacity <= 2: one work item per routing
-        pair; else first occurrences across tokens in order, keeping token slots."""
+    def route(self, sm, ids, counters, live: Int32):
+        """Dedupe the ``live`` rows' routes after the dependency wait. Capacity <= 2: one
+        work item per routing pair; else first occurrences across tokens in order,
+        keeping token slots."""
         tid, warp, lane, cta = thread()
         misc = self.off_misc
         table = view(sm.iterator, 0, Int32, self.experts)
@@ -397,7 +402,7 @@ class ExpertsKernel(ExpertsGeometry):
         slot_words = view(sm.iterator, misc + 2176, Uint32, 256)
         counts = view(sm.iterator, misc + 868, Int32, 4)
         distinct, parity = (view(sm.iterator, misc + o, Int32, 1) for o in (860, 864))
-        myid, pairs = (Int32(-1), batch * 16)
+        myid, pairs = (Int32(-1), live * 16)
         if tid < 128:
             lo, hi = (Uint32(4294967295), Uint32(4294967295))
             if tid < pairs:
@@ -506,8 +511,8 @@ class ExpertsKernel(ExpertsGeometry):
         return self.jobs * ranges[1, 0] + stop * self.jobs * count // self.grid
 
     @cute.jit
-    def group(self, sm, ids, workspace, batch: Int32, scalars=None):
-        """Grouped routing: per-expert token masks; expert e's
+    def group(self, sm, ids, workspace, live: Int32, scalars=None):
+        """Grouped routing of the ``live`` rows: per-expert token masks; expert e's
         tokens, in token order, fill ceil(n / 8) units numbered in expert order. Unit
         rows hold pair indices (token * 16 + slot), -1 when padded. Misc scalars:
         units, call, grouped call (``scalars`` given: the units only)."""
@@ -527,13 +532,15 @@ class ExpertsKernel(ExpertsGeometry):
         mine = cute.make_rmem_tensor(rounds, Int32)
         for k in cutlass.range_constexpr(rounds):
             mine[k] = Int32(0)
-            if tid + self.threads * k < batch * 16:
+            if tid + self.threads * k < live * 16:
                 mine[k] = ids[tid + self.threads * k]
         if cutlass.const_expr(counted):
             if tid == 0:
-                scalars[1] = view(workspace.iterator, self.ws_counter, Int32, 160)[cta]
+                counters = view(workspace.iterator, self.ws_counter, Int32, self.sms)
+                scalars[1] = counters[cta]
             if tid == 1:
-                scalars[2] = view(workspace.iterator, self.ws_calls, Int32, 160)[cta]
+                calls = view(workspace.iterator, self.ws_calls, Int32, self.sms)
+                scalars[2] = calls[cta]
         for i in range(tid, mw * self.experts, self.threads):
             masks[i] = Uint32(0)
         for i in range(tid, 4 * self.units, self.threads):
@@ -541,7 +548,7 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.sync_threads()
         for k in cutlass.range_constexpr(rounds):
             pair = tid + self.threads * k
-            if pair < batch * 16:
+            if pair < live * 16:
                 token = pair >> 4
                 bit = Uint32(1) << (token & 31)
                 word = masks.iterator + mw * mine[k] + (token >> 5)
@@ -582,7 +589,7 @@ class ExpertsKernel(ExpertsGeometry):
         cute.arch.sync_threads()
         for k in cutlass.range_constexpr(rounds):
             pair = tid + self.threads * k
-            if pair < batch * 16:
+            if pair < live * 16:
                 e, token = (mine[k], pair >> 4)
                 rank, word = (Int32(0), Uint32(0))
                 for w in cutlass.range_constexpr(mw):
@@ -657,7 +664,7 @@ class ExpertsKernel(ExpertsGeometry):
         base = view(sm.iterator, 0, Int32, experts)
         counts = view(sm.iterator, 4 * experts, Int32, experts)
         totals = view(sm.iterator, 8 * experts, Int32, self.threads // 32)
-        generation = view(workspace.iterator, self.ws_calls, Int32, 160)[cta]
+        generation = view(workspace.iterator, self.ws_calls, Int32, self.sms)[cta]
         parity = generation & 1
         span: cutlass.Constexpr = (experts + self.threads - 1) // self.threads
         units = cute.make_rmem_tensor(span, Int32)
@@ -684,7 +691,8 @@ class ExpertsKernel(ExpertsGeometry):
         if tid == self.threads - 1:
             scalars[0] = start + count
         if tid == 0:
-            scalars[1] = view(workspace.iterator, self.ws_counter, Int32, 160)[cta]
+            counters = view(workspace.iterator, self.ws_counter, Int32, self.sms)
+            scalars[1] = counters[cta]
             scalars[2] = generation
         for j in cutlass.range_constexpr(span):
             e = span * tid + j
@@ -1037,7 +1045,7 @@ class ExpertsKernel(ExpertsGeometry):
         n, g = (self.jobs, self.grain)
         head = (ranges[0, 4], ranges[0, 5], 0)
         state = self.fc2_jobs(ring, state, maps, experts, ranges, *head)
-        counters = workspace.iterator + self.ws_steal + 640 * parity
+        counters = workspace.iterator + self.ws_steal + 4 * self.sms * parity
         lo, hi = (ranges[1, 4], ranges[1, 5])
         grains = (hi - lo) // g
         if grains > self.zone:
@@ -1669,7 +1677,8 @@ class ExpertsKernel(ExpertsGeometry):
         start = (tile - self.tiles * ranges[group, 0]) * 14
         owner = start >= ranges[group, 2]
         if not owner:
-            offset = self.ws_partial + ((Int64(group) * 160 + cta) * 1024 + row) * 4
+            partial = Int64(group) * self.sms + cta
+            offset = self.ws_partial + (partial * 1024 + row) * 4
             for t in cutlass.range_constexpr(self.width):
                 if t < live:
                     store_words(ws + offset + t * 512, (float_bits(values[t]),))
@@ -1678,7 +1687,7 @@ class ExpertsKernel(ExpertsGeometry):
             while (peer < self.grid) & (peer * size // self.grid < start + 14):
                 if (peer + 1) * size // self.grid != peer * size // self.grid:
                     source = ws + self.ws_partial
-                    source += ((Int64(group) * 160 + peer) * 1024 + row) * 4
+                    source += ((Int64(group) * self.sms + peer) * 1024 + row) * 4
                     words = cute.make_rmem_tensor(self.width, Uint32)
                     ready = False
                     while not ready:
@@ -1768,30 +1777,32 @@ class ExpertsKernel(ExpertsGeometry):
                     store_words(dst, (bf16x2(values[t], other),))
 
     @cute.jit
-    def finalize(self, workspace, weights, batch, box):
+    def finalize(self, workspace, weights, batch, live, box):
         """Each epilogue warp polls (and re-arms) the 16 staged rows of its 64-column
         lines and multicasts their weighted sum into latent slot (parity, rank) of the
         [3, TP, 64, 3584] mailbox (two-shot: pushes every 8 columns to their owner);
-        lines stride over every CTA's epilogue warps."""
+        lines stride over every CTA's epilogue warps. Rows past ``live`` routed
+        nothing and publish zeros."""
         _, warp, lane, cta = thread()
         for line in range(cta * 8 + warp - 4, batch * 56, self.grid * 8):
             token, column = line // 56, line % 56 * 64
             source = workspace.iterator + self.ws_stage
             source += (Int64(token) * 16 * 1792 + column // 2 + lane) * 4
-            words = cute.make_rmem_tensor(16, Uint32)
-            ready = False
-            while not ready:
-                bad = False
-                for slot in cutlass.range_constexpr(16):
-                    words[slot] = load_volatile(source + slot * 7168)[0]
-                    bad |= words[slot] == Uint32(4294967295)
-                ready = cute.arch.vote_all_sync(not bad)
             low, high = Float32(0), Float32(0)
-            for slot in cutlass.range_constexpr(16):
-                store_words(source + slot * 7168, (Uint32(4294967295),))
-                weight = Float32(weights[token * 16 + slot])
-                low = fma(bf16(words[slot]), weight, low)
-                high = fma(bf16(words[slot], True), weight, high)
+            if token < live:
+                words = cute.make_rmem_tensor(16, Uint32)
+                ready = False
+                while not ready:
+                    bad = False
+                    for slot in cutlass.range_constexpr(16):
+                        words[slot] = load_volatile(source + slot * 7168)[0]
+                        bad |= words[slot] == Uint32(4294967295)
+                    ready = cute.arch.vote_all_sync(not bad)
+                for slot in cutlass.range_constexpr(16):
+                    store_words(source + slot * 7168, (Uint32(4294967295),))
+                    weight = Float32(weights[token * 16 + slot])
+                    low = fma(bf16(words[slot]), weight, low)
+                    high = fma(bf16(words[slot], True), weight, high)
             word = pack_pair(low, high, policy="latent")
             packed = [shuffle(word, 4 * (lane & 7) + i) for i in range(4)]
             if lane < 8:
@@ -1804,8 +1815,11 @@ class ExpertsKernel(ExpertsGeometry):
                     multicast_words(mc + Int64(offset) * 2, packed)
 
     @cute.jit
-    def epilogue(self, sm, workspace, output, tmem, ranges, batch, parity, scalars):
+    def epilogue(
+        self, sm, workspace, output, tmem, ranges, batch, live, parity, scalars
+    ):
         _, warp, lane, _ = thread()
+        rows = live[0]  # reloaded: holding the entry load spills B<=8's x registers
         ew, eg = (warp & 3, (warp - 4) // 4)
         full = view(sm.iterator, self.off_misc + self.bar_accfull, Uint64, 16)
         empty = view(sm.iterator, self.off_misc + self.bar_accempty, Uint64, 16)
@@ -1835,7 +1849,7 @@ class ExpertsKernel(ExpertsGeometry):
                 else:
                     self.fc2(sm, workspace, output, values, a, b, ranges)
         if cutlass.const_expr(self.publish):
-            self.finalize(workspace, output, batch, scalars[3:])
+            self.finalize(workspace, output, batch, rows, scalars[3:])
 
     @cute.jit
     def __call__(self, *args):
@@ -1890,34 +1904,36 @@ class ExpertsKernel(ExpertsGeometry):
         items: cutlass.Constexpr = 128 * self.h_compact_bytes // 16
         lo, hi = (cta * items // self.grid, (cta + 1) * items // self.grid)
         if cutlass.const_expr(self.grouped):
-            last = view(workspace.iterator, self.ws_calls + 640, Int32, 2)
+            last = view(workspace.iterator, self.ws_calls + 4 * self.sms, Int32, 2)
             used = max(last[call_count & 1 ^ 1], 0) * (self.h_compact_bytes // 16)
             lo, hi = (cta * used // self.grid, (cta + 1) * used // self.grid)
         other = self.image(workspace, call_count & 1 ^ 1, 0)
         for i in range(lo + lane, hi, 32):
             store_words(other + i * 16, (Uint32(4294967295),) * 4)
         if cutlass.const_expr(self.steal):
-            # Every one of the 160 counters: grids change with the batch.
-            base = self.ws_steal + 640 * (call_count & 1 ^ 1)
-            counters = view(workspace.iterator, base, Int32, 160)
+            # Every one of the per-SM counters: grids change with the batch.
+            base = self.ws_steal + 4 * self.sms * (call_count & 1 ^ 1)
+            counters = view(workspace.iterator, base, Int32, self.sms)
             if lane == 0:
-                counters[cta] = Int32(-1)
-                if cta < 160 - self.grid:
-                    counters[self.grid + cta] = Int32(-1)
+                for i in range(cta, self.sms, self.grid):
+                    counters[i] = Int32(-1)
 
     @cute.kernel
     def kernel(self, args):
-        x, ids, maps, w13_scales, w2_scales, workspace, output, batch, *scalars = args
+        x, ids, live, maps, w13_scales, w2_scales, workspace, output = args[:8]
+        batch, *scalars = args[8:]
         table = None
         if cutlass.const_expr(self.prefetch):
             table, scalars = scalars[-1], scalars[:-1]
         tid, warp, lane, cta = thread()
+        # Written before the forward, never by a predecessor: load it ahead of the wait.
+        rows = live[0]
         sm = alloc(cutlass.utils.SmemAllocator(), Uint8, self.smem_bytes, 1024)
         tmem_base = self.initialize(sm, maps, batch)
         if cutlass.const_expr(not self.grouped):
             self.clear_table(sm)
         cute.arch.griddepcontrol_wait()
-        counters = view(workspace.iterator, self.ws_counter, Int32, 160)
+        counters = view(workspace.iterator, self.ws_counter, Int32, self.sms)
         if cutlass.const_expr(self.grouped):
             # Images and rearm alternate over grouped calls; ``x`` is the plan.
             routed = view(sm.iterator, self.off_misc + 1140, Int32, 3)
@@ -1926,7 +1942,7 @@ class ExpertsKernel(ExpertsGeometry):
             elif cutlass.const_expr(self.pregrouped):
                 self.fetch_windows(sm, workspace)
             else:
-                self.group(sm, ids, workspace, batch)
+                self.group(sm, ids, workspace, rows)
                 self.windows(sm, self.partition(routed[0], cta))
             # Retire the routing scratch's generic accesses before weight-ring reuse.
             cute.arch.fence_proxy("async.shared", space="cta")
@@ -1934,7 +1950,7 @@ class ExpertsKernel(ExpertsGeometry):
             distinct, call_count, generation = (routed[0], routed[1], routed[2])
             experts = self.tables(sm)[0]
         else:
-            distinct, call_count, experts = self.route(sm, ids, counters, batch)
+            distinct, call_count, experts = self.route(sm, ids, counters, rows)
             generation = call_count
             layout = cute.make_layout((self.rounds, 4, 4), stride=(16, 4, 1))
             raw_x = cute.make_rmem_tensor(layout, Uint32)
@@ -1971,26 +1987,34 @@ class ExpertsKernel(ExpertsGeometry):
                 self.rearm(workspace, generation)
             else:
                 self.epilogue(
-                    sm, workspace, output, tmem, ranges, batch, generation & 1, scalars
+                    sm,
+                    workspace,
+                    output,
+                    tmem,
+                    ranges,
+                    batch,
+                    live,
+                    generation & 1,
+                    scalars,
                 )
         release_tmem(tmem, 512, warp, 3)
         if tid == 0:
-            counters[cta] = call_count + 1
-            if cta < 160 - self.grid:
-                counters[self.grid + cta] = call_count + 1
+            # Every SM's counters advance: the next call's grid may differ.
+            for i in range(cta, self.sms, self.grid):
+                counters[i] = call_count + 1
             if cutlass.const_expr(self.grouped):
-                grouped = view(workspace.iterator, self.ws_calls, Int32, 162)
-                grouped[cta] = generation + 1
-                if cta < 160 - self.grid:
-                    grouped[self.grid + cta] = generation + 1
+                grouped = view(workspace.iterator, self.ws_calls, Int32, self.sms + 2)
+                for i in range(cta, self.sms, self.grid):
+                    grouped[i] = generation + 1
                 if cta == 0:
-                    grouped[160 + (generation & 1)] = distinct
+                    grouped[self.sms + (generation & 1)] = distinct
 
 
 class ExpertsGroupKernel(ExpertsKernel):
     """One CTA groups the routes into the workspace unit table that pregrouped
     ``ExpertsKernel`` read (launched after routing, beside the shared expert). Every
-    experts call advances all 160 call counters, so entry 0 stands for each CTA's."""
+    experts call advances every SM's call counter, so entry 0 stands for each
+    CTA's."""
 
     def __init__(self, *args, early=False):
         super().__init__(*args)
@@ -2005,17 +2029,18 @@ class ExpertsGroupKernel(ExpertsKernel):
 
     @cute.kernel
     def kernel(self, args):
-        ids, workspace, batch = args
+        ids, live, workspace = args
         tid = thread()[0]
         tables = self.table_base + 20 * self.unit_cap
         sm = alloc(cutlass.utils.SmemAllocator(), Uint8, tables + 16, 1024)
         units = view(sm.iterator, tables, Int32, 3)
+        rows = live[0]  # written before the forward: no wait needed
         if cutlass.const_expr(self.early):
             cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(not self.early):
             cute.arch.griddepcontrol_launch_dependents()
-        self.group(sm, ids, workspace, batch, units)
+        self.group(sm, ids, workspace, rows, units)
         experts, _, words = self.tables(sm, False)
         table = workspace.iterator + self.ws_group
         out_experts = view(table, 16, Int32, self.unit_cap)

@@ -53,6 +53,8 @@ use ts_wire::{
 /// (nothing may issue a collective after it is suspended). Resume runs the
 /// reverse order.
 pub const MEMORY_REGIONS: [&str; 4] = ["kv_cache", "weights", "cuda_graph", "nccl"];
+/// Ascend releases allocator backing while its HCCL communicators stay resident.
+pub const NPU_MEMORY_REGIONS: [&str; 3] = ["kv_cache", "weights", "acl_graph"];
 
 /// How far a pause reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +83,13 @@ pub enum Drain {
 pub struct ControlConfig {
     /// `--enable-memory-saver`: memory can be released.
     pub memory_saver: bool,
+    /// Coordinate memory transitions at the scheduler's control gate.
+    pub replica_memory_transitions: bool,
     /// The regions this engine can release (`nccl` needs an NCCL that can
     /// suspend its communicators).
     pub memory_regions: Vec<String>,
+    /// Preserve the L1 prefix index when device KV is backed up across a release.
+    pub backup_device_kv: bool,
     /// With a cache shared beyond this engine -- the L3 storage tier or
     /// peer prefix sharing -- the checkpoint identity its pages are named
     /// under (`--weight-version`); `None` without one.
@@ -265,6 +271,31 @@ fn resume_memory_reply(success: bool, message: &str) -> ControlOutput {
     })
 }
 
+/// A checked metadata update. Dropping it changes no namespace; the control
+/// gate publishes it only after every owner prepared its storage namespace.
+#[derive(Debug)]
+pub struct PreparedSharedWeightVersion {
+    expected: Option<String>,
+    target: Option<String>,
+    changed: bool,
+}
+
+impl PreparedSharedWeightVersion {
+    /// The shared identity after publication, or None without shared caching.
+    pub fn target_version(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    /// The new identity only when this member needs to change it.
+    pub fn changed_version(&self) -> Option<&str> {
+        if self.changed {
+            self.target.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
 /// Pause, memory and weight-operation state of one loop.
 #[derive(Debug)]
 pub struct Controls {
@@ -273,8 +304,13 @@ pub struct Controls {
     drain: Option<Drain>,
     /// Memory regions released.
     released: Vec<String>,
+    /// Releasing remappable Peer KV requires the caller to resume dispatch
+    /// after both P/D endpoints wake, even if the regions wake separately.
+    dispatch_resume_required: bool,
     /// A release was accepted and has not freed its regions or failed.
     release_pending: bool,
+    /// The admission state to restore if a coordinated release is refused.
+    release_prior_pause: Option<PauseState>,
     /// A forward reload was accepted and has not been answered.
     reload_pending: bool,
     /// The pending reload found the scheduler unpaused, so it resumes it.
@@ -331,7 +367,9 @@ impl Controls {
             state: PauseState::Unpaused,
             drain: None,
             released: Vec::new(),
+            dispatch_resume_required: false,
             release_pending: false,
+            release_prior_pause: None,
             reload_pending: false,
             resume_after_reload: false,
             reload_ready: false,
@@ -370,28 +408,55 @@ impl Controls {
         }
     }
 
-    /// After a weight load succeeded on every rank, the shared namespace new
-    /// pages publish under: `Ok(None)` keeps the current one, `Err` refuses
-    /// the load. Re-sending the current version keeps it too: the namespace
-    /// already names it, and the storage executor refuses a namespace change
-    /// while it has unretired operations.
-    pub fn commit_shared_weight_version(
-        &mut self,
+    /// Checkpoint identity last committed by the agreed weight update.
+    pub(crate) fn shared_weight_version(&self) -> Option<&str> {
+        self.shared_weight_version.as_deref()
+    }
+
+    /// Check the requested shared identity without publishing it. All fallible
+    /// isolation preparation must finish before this metadata becomes visible.
+    pub fn prepare_shared_weight_version(
+        &self,
         op: &ControlRequest,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<PreparedSharedWeightVersion, String> {
         if self.shared_weight_version.is_none() {
-            return Ok(None);
+            return Ok(PreparedSharedWeightVersion {
+                expected: None,
+                target: None,
+                changed: false,
+            });
         }
         if let Some(refusal) = self.shared_version_refusal(op) {
             return Err(refusal);
         }
-        match requested_weight_version(op) {
-            Some(version) if self.shared_weight_version.as_ref() != Some(&version) => {
-                self.shared_weight_version = Some(version.clone());
-                Ok(Some(version))
-            }
-            _ => Ok(None),
-        }
+        let target = requested_weight_version(op).or_else(|| self.shared_weight_version.clone());
+        Ok(PreparedSharedWeightVersion {
+            expected: self.shared_weight_version.clone(),
+            changed: target != self.shared_weight_version,
+            target,
+        })
+    }
+
+    /// Publish a prepared identity on the same exclusive control gate. The
+    /// gate must not alter the identity between preparation and publication.
+    pub fn commit_prepared_shared_weight_version(&mut self, prepared: PreparedSharedWeightVersion) {
+        assert_eq!(
+            self.shared_weight_version, prepared.expected,
+            "prepared weight metadata remains current"
+        );
+        self.shared_weight_version = prepared.target;
+    }
+
+    /// Apply the control metadata alone, for callers with no fallible storage
+    /// preparation left. Returns a version only when its identity changes.
+    pub fn commit_shared_weight_version(
+        &mut self,
+        op: &ControlRequest,
+    ) -> Result<Option<String>, String> {
+        let prepared = self.prepare_shared_weight_version(op)?;
+        let changed = prepared.changed_version().map(str::to_owned);
+        self.commit_prepared_shared_weight_version(prepared);
+        Ok(changed)
     }
 
     /// New requests are withheld from the scheduler.
@@ -407,6 +472,11 @@ impl Controls {
     /// Memory is released: no forward may run, not even an idle one.
     pub fn memory_released(&self) -> bool {
         !self.released.is_empty()
+    }
+
+    /// Whether the device has released this memory region.
+    pub fn region_released(&self, tag: &str) -> bool {
+        self.released.iter().any(|released| released == tag)
     }
 
     /// A release is draining or memory is released; a disaggregated engine
@@ -450,6 +520,12 @@ impl Controls {
     /// Pop the head once every rank holds one.
     pub fn pop_weight_op(&mut self) -> Option<ControlRequest> {
         self.weight_ops.pop_front()
+    }
+
+    /// Return the gated head when cache clearing yields to I/O completions.
+    /// The next round must see the same operation before any later arrivals.
+    pub fn defer_weight_op(&mut self, op: ControlRequest) {
+        self.weight_ops.push_front(op);
     }
 
     /// Gated operations still queued, frontend or internal: either may
@@ -549,6 +625,7 @@ impl Controls {
     /// Memory regions were freed: freeze and reply.
     pub fn finish_release(&mut self, tags: Vec<String>) {
         self.release_pending = false;
+        self.release_prior_pause = None;
         for tag in tags {
             if !self.released.contains(&tag) {
                 self.released.push(tag);
@@ -558,14 +635,47 @@ impl Controls {
         self.reply(release_reply(true, ""));
     }
 
+    pub(crate) fn hold_dispatch_after_memory_resume(&mut self) {
+        self.dispatch_resume_required = true;
+    }
+
     /// Memory regions were resumed.
     pub fn finish_resume(&mut self, tags: &[String]) {
         self.released.retain(|tag| !tags.contains(tag));
-        if self.released.is_empty() {
+        if !self.dispatch_resume_required && !tags.is_empty() && self.released.is_empty() {
             // Fully awake: schedule again.
             self.state = PauseState::Unpaused;
         }
         self.reply(resume_memory_reply(true, ""));
+    }
+
+    /// Hold admissions while the validated release drains.
+    pub fn begin_release(&mut self, tags: Vec<String>) {
+        if self.config.replica_memory_transitions {
+            self.release_prior_pause = Some(self.state);
+        }
+        self.release_pending = true;
+        self.request_drain(false, Drain::Release(tags));
+    }
+
+    /// Reject a request that has not changed device memory.
+    pub fn refuse_memory_transition(&mut self, release: bool, message: &str) {
+        self.reply(if release {
+            release_reply(false, message)
+        } else {
+            resume_memory_reply(false, message)
+        });
+    }
+
+    /// Withdraw a coordinated release before clearing cache indexes or unmapping.
+    pub fn cancel_memory_release(&mut self, message: &str) {
+        if let Some(prior) = self.release_prior_pause.take() {
+            self.drain = None;
+            self.release_pending = false;
+            self.state = prior;
+            self.cancel_unscheduled = false;
+            self.refuse_memory_transition(true, message);
+        }
     }
 
     /// Why a weight load cannot run now: it writes the weights and may issue
@@ -573,7 +683,7 @@ impl Controls {
     fn refuse_weight_load(&self) -> Option<String> {
         let released: Vec<&str> = ["weights", "nccl"]
             .into_iter()
-            .filter(|tag| self.released.iter().any(|released| released == tag))
+            .filter(|tag| self.region_released(tag))
             .collect();
         (!released.is_empty()).then(|| {
             format!(
@@ -581,6 +691,19 @@ impl Controls {
                  resume_memory_occupation before updating weights"
             )
         })
+    }
+
+    fn memory_region_order(&self) -> &'static [&'static str] {
+        if self
+            .config
+            .memory_regions
+            .iter()
+            .any(|tag| tag == "acl_graph")
+        {
+            &NPU_MEMORY_REGIONS
+        } else {
+            &MEMORY_REGIONS
+        }
     }
 
     /// Order `tags` (`None`: every releasable region) by `order`; an
@@ -598,18 +721,20 @@ impl Controls {
                 .map(|tag| (*tag).to_owned())
                 .collect());
         };
+        let known = self.memory_region_order();
         let bad: Vec<&String> = tags
             .iter()
-            .filter(|tag| !MEMORY_REGIONS.contains(&tag.as_str()))
+            .filter(|tag| !known.contains(&tag.as_str()))
             .collect();
         if !bad.is_empty() {
-            return Err(format!("invalid tags: {bad:?}; valid: {MEMORY_REGIONS:?}"));
+            return Err(format!("invalid tags: {bad:?}; valid: {known:?}"));
         }
         let unavailable: Vec<&String> =
             tags.iter().filter(|tag| !available.contains(tag)).collect();
         if !unavailable.is_empty() {
-            let releasable: Vec<&str> = MEMORY_REGIONS
-                .into_iter()
+            let releasable: Vec<&str> = known
+                .iter()
+                .copied()
                 .filter(|tag| available.iter().any(|a| a == tag))
                 .collect();
             return Err(format!(
@@ -787,12 +912,14 @@ impl Controls {
             Some(Drain::Pause) => self.reply(pause_reply(false, "resumed before pause drained")),
             Some(Drain::Release(_)) => {
                 self.release_pending = false;
+                self.release_prior_pause = None;
                 self.reply(release_reply(false, "resumed before release drained"));
             }
             Some(Drain::Reload) => unreachable!("cancel_reload took it"),
             None => {}
         }
         self.state = PauseState::Unpaused;
+        self.dispatch_resume_required = false;
         self.abort_all = false;
         self.cancel_unscheduled = false;
         self.reply(resume_reply(true, ""));
@@ -812,50 +939,57 @@ impl Controls {
         std::mem::take(&mut self.resume_after_reload)
     }
 
-    fn release(&mut self, tags: Option<&[String]>, refusal: Option<String>) {
-        let fail = |controls: &mut Self, message: String| {
-            controls.release_pending = false;
-            controls.reply(release_reply(false, &message));
-        };
+    /// Normalize release tags and check scheduler readiness without pausing.
+    /// Ascend graph sleep also discards the shared target and draft KV arena.
+    pub fn release_tags(
+        &self,
+        tags: Option<&[String]>,
+        refusal: Option<String>,
+    ) -> Result<Vec<String>, String> {
         if !self.config.memory_saver {
-            fail(
-                self,
-                "memory saver not enabled (--enable-memory-saver)".to_owned(),
-            );
-            return;
+            return Err("memory saver not enabled (--enable-memory-saver)".to_owned());
         }
-        let tags = match self.normalize_tags(tags, &MEMORY_REGIONS) {
-            Ok(tags) => tags,
-            Err(error) => return fail(self, error),
-        };
+        let mut tags = self.normalize_tags(tags, self.memory_region_order())?;
+        if tags.is_empty() {
+            return Err("no memory regions to release".to_owned());
+        }
+        if tags.iter().any(|tag| tag == "acl_graph")
+            && !tags.iter().any(|tag| tag == "kv_cache")
+            && !self.released.iter().any(|tag| tag == "kv_cache")
+        {
+            // Normalization accepts acl_graph only on an Ascend engine. Clear
+            // its KV before sleeping the graph, including with graph backup.
+            tags.insert(0, "kv_cache".to_owned());
+        }
         let already: Vec<&String> = tags
             .iter()
             .filter(|tag| self.released.contains(tag))
             .collect();
         if !already.is_empty() {
-            let message = format!("tags already released: {already:?}");
-            return fail(self, message);
+            return Err(format!("tags already released: {already:?}"));
         }
         if self.drain.is_some() || self.reload_pending {
-            return fail(
-                self,
-                "a pause, release or reload is already in progress".to_owned(),
-            );
+            return Err("a pause, release or reload is already in progress".to_owned());
         }
         if self.state == PauseState::PausedAll && self.released.is_empty() {
             // Its drain would let the frozen requests run, and the wake
             // would silently end the keep pause.
-            return fail(
-                self,
+            return Err(
                 "a keep pause froze the scheduler; resume_scheduler before releasing memory"
                     .to_owned(),
             );
         }
         if let Some(refusal) = refusal {
-            return fail(self, format!("cannot release memory: {refusal}"));
+            return Err(format!("cannot release memory: {refusal}"));
         }
-        self.release_pending = true;
-        self.request_drain(false, Drain::Release(tags));
+        Ok(tags)
+    }
+
+    fn release(&mut self, tags: Option<&[String]>, refusal: Option<String>) {
+        match self.release_tags(tags, refusal) {
+            Ok(tags) => self.begin_release(tags),
+            Err(message) => self.refuse_memory_transition(true, &message),
+        }
     }
 
     fn reload(&mut self, op: ReloadForwardReqInput) {
@@ -902,8 +1036,9 @@ impl Controls {
         self.request_drain(abort, Drain::Reload);
     }
 
-    fn resume_memory(&mut self, tags: Option<&[String]>) -> Effect {
-        let resume_order: Vec<&str> = MEMORY_REGIONS.iter().rev().copied().collect();
+    /// Normalize resume tags and check that the requested regions are released.
+    pub fn resume_tags(&self, tags: Option<&[String]>) -> Result<Vec<String>, String> {
+        let resume_order: Vec<&str> = self.memory_region_order().iter().rev().copied().collect();
         // `None` wakes exactly what sleeps, so a partial release round-trips.
         let tags = match tags {
             None => resume_order
@@ -911,28 +1046,25 @@ impl Controls {
                 .filter(|tag| self.released.iter().any(|r| r == *tag))
                 .map(|tag| (*tag).to_owned())
                 .collect(),
-            Some(tags) => match self.normalize_tags(Some(tags), &resume_order) {
-                Ok(tags) => tags,
-                Err(error) => {
-                    self.reply(resume_memory_reply(false, &error));
-                    return Effect::None;
-                }
-            },
+            Some(tags) => self.normalize_tags(Some(tags), &resume_order)?,
         };
         let not_released: Vec<&String> = tags
             .iter()
             .filter(|tag| !self.released.contains(tag))
             .collect();
         if !not_released.is_empty() {
-            let message = format!("tags not released: {not_released:?}");
-            self.reply(resume_memory_reply(false, &message));
-            return Effect::None;
+            return Err(format!("tags not released: {not_released:?}"));
         }
-        if tags.is_empty() {
-            self.reply(resume_memory_reply(true, ""));
-            return Effect::None;
+        Ok(tags)
+    }
+
+    fn resume_memory(&mut self, tags: Option<&[String]>) -> Effect {
+        match self.resume_tags(tags) {
+            Ok(tags) if !tags.is_empty() => return Effect::ResumeMemory(tags),
+            Ok(_) => self.finish_resume(&[]),
+            Err(message) => self.refuse_memory_transition(false, &message),
         }
-        Effect::ResumeMemory(tags)
+        Effect::None
     }
 }
 
@@ -962,6 +1094,7 @@ mod tests {
 
     fn release(tags: Option<Vec<&str>>) -> ControlRequest {
         ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {
+            transition_id: None,
             rid: None,
             http_worker_ipc: None,
             tags: tags.map(|tags| tags.into_iter().map(str::to_owned).collect()),
@@ -1052,11 +1185,15 @@ mod tests {
     fn controls(memory_saver: bool) -> Controls {
         Controls::new(ControlConfig {
             memory_saver,
+            replica_memory_transitions: false,
+            backup_device_kv: false,
             memory_regions: vec!["kv_cache".to_owned(), "weights".to_owned()],
             shared_weight_version: None,
             allow_reload_forward: true,
         })
     }
+
+    include!("../tests/unit/test_control_memory.rs");
 
     #[test]
     fn a_wait_pause_answers_after_its_drain_and_a_resume_cancels_it() {
@@ -1188,6 +1325,8 @@ mod tests {
     fn a_forward_reload_is_refused_on_arrival_without_its_flag_or_under_a_freeze() {
         let mut off = Controls::new(ControlConfig {
             memory_saver: false,
+            replica_memory_transitions: false,
+            backup_device_kv: false,
             memory_regions: Vec::new(),
             shared_weight_version: None,
             allow_reload_forward: false,
@@ -1231,6 +1370,8 @@ mod tests {
     fn l3_loads_keep_the_namespace_tied_to_the_checkpoint() {
         let mut l3 = Controls::new(ControlConfig {
             memory_saver: false,
+            replica_memory_transitions: false,
+            backup_device_kv: false,
             memory_regions: Vec::new(),
             shared_weight_version: Some("v1".to_owned()),
             allow_reload_forward: false,
@@ -1261,6 +1402,39 @@ mod tests {
             plain.commit_shared_weight_version(&mooncake_load(false, Some("x"))),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn preparing_or_abandoning_a_shared_version_does_not_publish_it() {
+        let mut controls = Controls::new(ControlConfig {
+            memory_saver: false,
+            replica_memory_transitions: false,
+            backup_device_kv: false,
+            memory_regions: Vec::new(),
+            shared_weight_version: Some("B".to_owned()),
+            allow_reload_forward: false,
+        });
+        let change = mooncake_load(true, Some("A"));
+        let prepared = controls.prepare_shared_weight_version(&change).unwrap();
+        assert_eq!(prepared.target_version(), Some("A"));
+        assert_eq!(prepared.changed_version(), Some("A"));
+        assert_eq!(controls.shared_weight_version.as_deref(), Some("B"));
+        drop(prepared); // A later nonce/storage preparation failed.
+        controls.handle(mooncake_load(false, Some("A")), None);
+        assert_eq!(
+            successes(&controls.take_replies()),
+            [("UpdateWeightsFromMooncakeReqOutput", false)]
+        );
+        assert_eq!(controls.shared_weight_version.as_deref(), Some("B"));
+        let retry = controls.prepare_shared_weight_version(&change).unwrap();
+        assert_eq!(retry.changed_version(), Some("A"));
+        controls.commit_prepared_shared_weight_version(retry);
+        assert_eq!(controls.shared_weight_version.as_deref(), Some("A"));
+        assert!(controls
+            .prepare_shared_weight_version(&change)
+            .unwrap()
+            .changed_version()
+            .is_none());
     }
 
     #[test]
@@ -1360,6 +1534,7 @@ mod tests {
 
         let resume_memory = ControlRequest::ResumeMemoryOccupation(
             ts_wire::control::ResumeMemoryOccupationReqInput {
+                transition_id: None,
                 rid: None,
                 http_worker_ipc: None,
                 tags: None,

@@ -30,6 +30,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/storage_lease.h"
 #include "core/token_container.h"
@@ -42,11 +43,18 @@ namespace tokenspeed::fsm {
 
 // Who fills a first chunk's pages: this engine's forward, the PD peer's
 // prefill (the D role), or another replica's cache (a peer prefix landing).
-enum class PrefillSource { kLocal, kRemote, kPeer };
+enum class PrefillSource { kLocal, kRemote };
 
 // A scheduling attempt advances this in place and StagedCacheProgress
 // (scheduler/operations/progress.h) undoes the advance when the attempt
 // fails: a field an attempt changes must be restored there.
+struct MaterializedCheckpoint {
+    std::int32_t tokens;
+    std::int32_t computed_tokens;
+    std::vector<CacheBlockRef> blocks;
+    std::shared_ptr<CheckpointLifecycle> lifecycle;
+};
+
 struct CacheProgress {
     // One source of truth for both the next hash-chain seed and the cumulative
     // history needed to publish a resumable boundary across chunk edges.
@@ -68,6 +76,14 @@ struct CacheProgress {
     // (AdvanceRequestProgress); zero tokens means none is pending.
     std::int32_t state_checkpoint_tokens{0};
     std::vector<CacheBlockRef> state_checkpoint_blocks;
+    std::shared_ptr<CheckpointLifecycle> checkpoint_lifecycle;
+    std::optional<MaterializedCheckpoint> TakeMaterializedCheckpoint(std::int32_t computed_tokens) {
+        if (state_checkpoint_tokens == 0 || computed_tokens < state_checkpoint_tokens) return std::nullopt;
+        if (checkpoint_lifecycle) checkpoint_lifecycle->Materialize();
+        return MaterializedCheckpoint{std::exchange(state_checkpoint_tokens, 0), computed_tokens,
+                                      std::exchange(state_checkpoint_blocks, {}),
+                                      std::exchange(checkpoint_lifecycle, {})};
+    }
     // The blocks of the checkpoint the latest publication point published,
     // held until the next one so the publication's spans stay valid; the
     // index keeps them cached, unless another request published the
@@ -75,6 +91,7 @@ struct CacheProgress {
     // retraction drops them once its publication is applied (a Retracted
     // request holds no Device block).
     std::vector<CacheBlockRef> published_state_checkpoint_blocks;
+    std::shared_ptr<CheckpointLifecycle> published_checkpoint_lifecycle;
     // The boundary of the in-forward State checkpoint the request published
     // -- from its block, or from the live slot of a chunk that ended there --
     // zero without one. Kept after the blocks are let go: the finish reads it
@@ -101,6 +118,11 @@ struct CacheProgress {
     // block no forward wrote: a finish at the prompt end, whose first decode
     // ran as a padding row, publishes slot 0 (CompletedPages::state_slot).
     bool prompt_end_rotated{false};
+    // Leading contiguous full pages of prefix_hashes confirmed to be in the
+    // shared L2 pool at first admission or freshly queued for it by an earlier
+    // streaming publication. Maintained only with a shared L2 pool; finish
+    // skips them so they are not re-queued and pinned as duplicate stores.
+    std::int32_t shared_l2_covered_prefix_pages{0};
 };
 
 inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
@@ -127,22 +149,52 @@ struct StorageReadyHold {
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
+    std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
+
+// How far a waiting prompt's lookup at a shared L2 pool has come: not handed
+// out yet; handed out, its answer not applied yet; settled, that is answered
+// or never needed.
+enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
 
 struct AdmissionResources {
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
-    // Last admission probe's hit, for load reporting only; never reused by admission.
+    // Last usable hit observed by a lookup or probe, for load reporting only;
+    // admission always probes again.
     std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;
+    // The Ready hold a peer Host landing extended: the landing's hold took
+    // `storage_hold`, and the prefix below it stays held for as long.
+    std::optional<StorageReadyHold> storage_base_hold;
     // The request has asked its peer holder once (or has none to ask), and
     // what the holder answered.
     bool peer_prepared{false};
+    std::int32_t disk_wait_plans{0};
+    // Backoff gate when a partial Host-credit reservation retries in prepareDisk:
+    // skip re-probing until held Host blocks drop below this watermark, with
+    // `disk_read_retries` capping total retry attempts.
+    std::optional<std::size_t> disk_retry_below_held_blocks;
+    std::uint8_t disk_read_retries{0};
     std::optional<PeerHit> peer_hit;
+    // Oldest prompt's bypass count, or eligible prefill rounds spent waiting,
+    // according to the scheduler's short-prefill aging policy.
+    std::int64_t short_prefill_age{0};
     // Fixed prompt identities for admission retries, never residency. Leaving
     // the pre-admission states releases them together with the storage hold.
     PreparedPrefixKeys prefix_keys;
+    // With a shared L2 pool: the prompt's lookup. It is handed out once, and
+    // the prompt is admitted only once the lookup is settled, so a prefix
+    // the pool holds is not recomputed. shared_l2_hit_blocks pins the proxy
+    // Host entries the answer mirrored until this state goes: admission
+    // consumes it (the load-back it starts holds its sources itself), or the
+    // request leaves. shared_l2_kv_tokens is how far the answer said the
+    // pool's KV reaches: past the hit, a junction the first chunk is cut at.
+    SharedL2LookupState shared_l2_lookup_state{SharedL2LookupState::kNotAsked};
+    std::vector<CacheBlockRef> shared_l2_hit_blocks;
+    std::int32_t shared_l2_kv_tokens{0};
+    std::int32_t shared_l2_hit_prefix_pages{0};
 };
 
 // Eligible for ordinary admission. A pending L3 dependency is Prefetching.
@@ -153,8 +205,6 @@ struct Submitted {
     TokenContainer* TokenContainerPtr() const { return admission.token_container; }
     std::int32_t PrefixGranularity() const { return admission.prefix_granularity; }
 
-    // Successful later first admissions while this is the oldest waiting prompt.
-    std::int32_t prefill_bypasses{0};
     AdmissionResources admission;
 };
 
@@ -189,6 +239,12 @@ struct ForwardResources {
     // still writes KV into this request's tables -- retract it mid-flight
     // and the write lands on pages someone else now owns.
     std::int32_t results_in_flight{0};
+    // A model forward has already run on the request's execution slot
+    // (Request::ExecutionSlot). An admission and a restore build a new
+    // bundle, and the slot is acquired with it (or, for a D-role permit, at
+    // the first decode, the first forward that has one), so the first
+    // forward of each ownership finds this false.
+    bool execution_slot_forwarded{false};
 
     std::int32_t RequestPoolIndex() const { return req_pool_index.valid() ? req_pool_index.slot_ : -1; }
     void TrackScheduledForward() { ++results_in_flight; }
@@ -312,6 +368,11 @@ using ResumeShape = std::variant<ResumePrefilling, ResumePrefillDone, ResumeDeco
 // where it was (a decoding victim decodes, a mid-prefill victim runs its next
 // chunk). Nothing is recomputed and nothing is rebased.
 struct Retracted {
+    // Frozen before the old RAII slot is released, not reconstructed at restore.
+    std::int32_t previous_slot{-1};
+    std::uint64_t previous_slot_generation{0};
+    std::int32_t committed_tokens{0};
+    std::int32_t computed_tokens{0};
     TokenContainer* token_container{};
     std::int32_t prefix_granularity{};
     CacheProgress cache_progress;

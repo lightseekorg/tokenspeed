@@ -42,6 +42,9 @@ import torch.distributed as dist
 from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_nvfp4_blocks as _dequant,
 )
+from tokenspeed_kernel.numerics.torch.quantization import (
+    fake_quantize_nvfp4,
+)
 from utils import is_nvidia
 
 if not is_nvidia():
@@ -51,6 +54,7 @@ from flashinfer.autotuner import AutoTuner  # noqa: E402
 from tokenspeed_kernel.ops.moe import (  # noqa: E402
     moe_apply,
     moe_plan,
+    moe_prepare_input_buffers,
     moe_process_weights,
 )
 from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize  # noqa: E402
@@ -67,26 +71,6 @@ LOCAL_EXPERTS = (
     math.ceil(896 / int(os.environ["WORLD_SIZE"])) if "WORLD_SIZE" in os.environ else 56
 )
 TOP_K = 16
-
-
-def _requant(x, scale):
-    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=x.device)
-    blocks = x.reshape(*x.shape[:-1], -1, 16)
-    sf = (blocks.abs().amax(-1) / (6 * scale)).to(torch.float8_e4m3fn).float()
-    normalized = blocks / (sf.unsqueeze(-1) * scale).clamp_min(1e-30)
-    # Ties select an even E2M1 code, matching round-to-nearest-even.
-    distances = (normalized.abs().unsqueeze(-1) - values).abs()
-    nearest = distances.argmin(-1)
-    tie = (nearest % 2 == 1) & (nearest < 7)
-    next_distance = distances.gather(
-        -1, (nearest + 1).clamp_max(7).unsqueeze(-1)
-    ).squeeze(-1)
-    nearest = torch.where(
-        tie & (next_distance == distances.amin(-1)), nearest + 1, nearest
-    )
-    return (values[nearest] * normalized.sign() * sf.unsqueeze(-1) * scale).reshape_as(
-        x
-    )
 
 
 def _weights(plan, activation: str, intermediate: int):
@@ -209,7 +193,7 @@ def _reference(x, ids, weights, reference, capacity, activation):
                 * (25 * torch.tanh(up / 25))
             )
         partial = (
-            ((_requant(activated, 1.25) / 1.25) @ w2[local_expert].T)
+            ((fake_quantize_nvfp4(activated, 1.25) / 1.25) @ w2[local_expert].T)
             .mul(1.25 * scale2)
             .bfloat16()
             .float()
@@ -289,6 +273,7 @@ def run_correctness(
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            routing_staged=False,
         )
 
     def run():
@@ -310,9 +295,8 @@ def run_correctness(
                 apply(x)
         x, ids, weights = external_inputs
     if prequantized:
-        values_out, scales_out, ids_out, weights_out = runner.input_buffers(
-            tokens, capacity
-        )
+        input_buffers = moe_prepare_input_buffers(plan, w)
+        values_out, scales_out, ids_out, weights_out = input_buffers(tokens, capacity)
         values_out.copy_(x[0])
         scales_out[:tokens].copy_(x[1].view(torch.uint8))
         ids_out.copy_(ids)

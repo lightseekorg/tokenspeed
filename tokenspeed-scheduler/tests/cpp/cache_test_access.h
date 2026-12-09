@@ -20,9 +20,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,11 +33,29 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "scheduler/kv_cache_events.h"
 #include "utils.h"
 
 namespace tokenspeed {
 
 struct CacheCoordinatorTestAccess {
+    static CacheStore& Store(CacheCoordinator& coordinator) { return coordinator.store_; }
+    static AdmissionResult CommitAdmission(CacheCoordinator& coordinator, AdmissionPlan&& plan,
+                                           std::span<const GroupDemand> demands, const RequestProgress& progress,
+                                           std::uint64_t access_epoch) {
+        return coordinator.commitAdmission(std::move(plan), demands, progress, /*copy_in_blocks=*/{},
+                                           /*copy_in_point=*/std::nullopt, access_epoch,
+                                           /*session_id=*/{}, /*cache_group_id=*/{});
+    }
+    static void CommitVictims(CacheCoordinator& coordinator, const PlannedEviction& victims) {
+        const CacheEvictor::VictimReasons reasons{
+            .victim = &CacheEvictor::DeviceEvictionStats::admission,
+            .stranded_suffix = &CacheEvictor::DeviceEvictionStats::admission,
+            .request_reclaim = &CacheEvictor::DeviceEvictionStats::request_reclaim};
+        const auto left = coordinator.evictor_.EvictPlanned(victims, coordinator.WritesBackEvictions(), reasons);
+        _assert(left.empty(), "test commits only idle victims");
+    }
+
     static std::size_t CacheGroupRegistrySize(const CacheCoordinator& coordinator) {
         return coordinator.sessions_.NumCacheGroupTags();
     }
@@ -101,6 +121,12 @@ struct CacheCoordinatorTestAccess {
         return coordinator.store_.Boundaries();
     }
 
+    using BoundaryRouteRefreshStats = CacheCoordinator::BoundaryRouteRefreshStats;
+    static std::vector<ContentHash> RefreshBoundaryRoutesWithStats(CacheCoordinator& coordinator, bool disk_enabled,
+                                                                   BoundaryRouteRefreshStats& stats) {
+        return coordinator.refreshBoundaryRoutesForTest(disk_enabled, stats);
+    }
+
     static auto NodeEntries(const CacheCoordinator& coordinator, const BlockPool& pool, const ContentHash& hash) {
         return coordinator.Store().NodeEntries(pool, *coordinator.store_.Boundaries().Find(hash));
     }
@@ -114,13 +140,14 @@ struct CacheCoordinatorTestAccess {
     // between coordinator operations.
     static std::vector<std::string> BoundaryTreeMismatches(const CacheCoordinator& coordinator) {
         struct Counts {
-            std::array<std::int32_t, 2> entries{};
-            std::array<std::int32_t, 2> state{};
-            std::array<std::int32_t, 2> closed{};
+            std::array<std::int32_t, kNumCacheTiers> entries{};
+            std::array<std::int32_t, kNumCacheTiers> state{};
+            std::array<std::int32_t, kNumCacheTiers> closed{};
             std::int32_t pairs{0};
         };
         std::unordered_map<ContentHash, Counts> expected;
-        const std::array<const BlockPool*, 2> pools{&coordinator.store_.DevicePool(), coordinator.store_.HostPool()};
+        const std::array<const BlockPool*, kNumCacheTiers> pools{
+            &coordinator.store_.DevicePool(), coordinator.store_.HostPool(), coordinator.store_.DiskPool()};
         for (std::size_t i = 0; i < coordinator.store_.Groups().size(); ++i) {
             const PrefixCacheIndex& index = coordinator.store_.Groups()[i].Index();
             const bool state = coordinator.GroupIsState(i);
@@ -150,7 +177,7 @@ struct CacheCoordinatorTestAccess {
                 mismatches.push_back("no node for the indexed hash " + hash.ToString());
                 continue;
             }
-            for (const std::size_t tier : {BoundaryTree::kDevice, BoundaryTree::kHost}) {
+            for (const std::size_t tier : BoundaryTree::kTiers) {
                 if (node->Entries(tier) != counts.entries[tier] || node->StateEntries(tier) != counts.state[tier] ||
                     node->ClosedEntries(tier) != counts.closed[tier]) {
                     mismatches.push_back("entry counts of " + hash.ToString() + " on tier " + std::to_string(tier));
@@ -182,12 +209,13 @@ struct CacheCoordinatorTestAccess {
                 if (!residency.held) {
                     mismatches.push_back("the checkpoint tree tracks the unheld checkpoint " + node->hash.ToString());
                 }
-                // Distance is reported for a checkpoint present on either tier.
-                const bool present = residency.complete[0] || residency.complete[1] || residency.pending_host_store;
+                // Distance is reported for a checkpoint present on any tier.
+                const bool present =
+                    std::ranges::any_of(residency.complete, std::identity{}) || residency.pending_host_store;
                 if (checkpoints.Distance(node->hash).has_value() != present) {
                     mismatches.push_back("checkpoint presence of " + node->hash.ToString());
                 }
-                for (const CacheTier tier : {CacheTier::kDevice, CacheTier::kHost}) {
+                for (const CacheTier tier : {CacheTier::kDevice, CacheTier::kHost, CacheTier::kDisk}) {
                     if (checkpoints.AgedDistance(node->hash, tier) != 0 &&
                         !residency.complete[static_cast<std::size_t>(tier)]) {
                         mismatches.push_back("aged checkpoint " + node->hash.ToString() + " incomplete on tier " +
@@ -300,5 +328,13 @@ inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator
                                                    std::int32_t num_tokens) {
     return AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{num_tokens}});
 }
+
+struct KvEventPrefixViewTestAccess {
+    using ApplyStats = KvEventPrefixView::ApplyStats;
+    static KvEventBatch ApplyMutationsWithStats(KvEventPrefixView& view, std::span<const KvEventMutation> mutations,
+                                                ApplyStats& stats) {
+        return view.applyMutationsForTest(mutations, stats);
+    }
+};
 
 }  // namespace tokenspeed

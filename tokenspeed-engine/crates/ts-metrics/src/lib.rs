@@ -24,17 +24,62 @@
 //! Every metric keeps the name, labels and buckets the Python engine gave
 //! it, and reaches the same two outputs:
 //!
-//! * Prometheus: the series go to this process's multiprocess files in
-//!   `PROMETHEUS_MULTIPROC_DIR` (`prom`), which the engine's `/metrics`
-//!   endpoint already aggregates.
+//! * Prometheus: each exporter owns standard real-PID multiprocess files in
+//!   a private directory below `PROMETHEUS_MULTIPROC_DIR/rust` (`prom`). The
+//!   engine's collector merges those files and the Python writers' root files
+//!   once, preserving the standard aggregation semantics.
 //! * Output plugins: each update is a `MetricEvent` for the node's relay
 //!   process (`relay`), which runs the plugins; a gauge left unchanged is
 //!   re-sent at most once a second.
 //!
 //! Metrics never fail serving: an output that errors is logged and skipped.
 
+/// Request observations that may also be grouped by media presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMetricKind {
+    /// Role-local first-token latency.
+    Ttft,
+    /// Output chunk gap per new token.
+    Tpot,
+    /// Input length of an ended request.
+    PromptTokens,
+}
+
+const TTFT_BUCKETS: &[f64] = &[
+    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+const TPOT_BUCKETS: &[f64] = &[
+    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
+];
+
+/// Stable classification captured from normalized request media at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestMedia {
+    /// No media items.
+    Text,
+    /// Non-video media, including audio; this is not an image-only label.
+    /// Audio-specific classification is outside the current scope.
+    Multimodal,
+    /// At least one video item, including pre-extracted video frames.
+    Video,
+}
+
+impl RequestMedia {
+    /// Bounded label shared by Prometheus and output reporters.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Multimodal => "multimodal",
+            Self::Video => "video",
+        }
+    }
+}
+
 mod peer;
 pub use peer::{PeerMetrics, QueuedPeerRead};
+mod encoder;
+pub use encoder::{EncoderMetrics, EncoderTransferMetrics};
+
 mod prom;
 mod relay;
 
@@ -69,7 +114,7 @@ pub struct MetricsConfig {
     pub relay_endpoint: Option<String>,
 }
 
-/// The process's outputs, shared by every metric.
+/// One producer's outputs, shared by its metrics.
 #[derive(Debug)]
 pub struct Exporter {
     prom: Option<Mutex<PromFiles>>,
@@ -390,7 +435,163 @@ pub struct EngineLabels {
     pub dp_rank: i64,
 }
 
+/// Committed scheduler GDS totals, independent of allocator ownership.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdsStats {
+    /// Normal recovery unit evictions.
+    pub evicted_units: u64,
+    /// Unused fresh units rejected under pressure.
+    pub retention_rejections: u64,
+    /// Explicitly demoted units reclaimed.
+    pub demoted_units: u64,
+    /// Selected units with a Host dependency.
+    pub mixed_tier_units: u64,
+    /// Device blocks with no recovery consumer.
+    pub orphan_blocks: u64,
+    /// Blocks reclaimed by the capacity fallback.
+    pub fallback_blocks: u64,
+    /// Recovery routes lost to the capacity fallback.
+    pub fallback_units: u64,
+    /// Current normal-eviction watermark.
+    pub watermark: f64,
+    /// Recovery identities discarded by joint retention.
+    pub logical_evictions: u64,
+    /// Fresh recovery identities rejected by joint retention.
+    pub logical_rejections: u64,
+    /// Physical Device copies released by joint plans.
+    pub device_copies_released: u64,
+    /// Required Host destinations reserved before Device reuse.
+    pub host_copies_reserved: u64,
+    /// Optional Host replicas skipped without logical loss.
+    pub host_copy_rejections: u64,
+    /// Host copies safely released because the same keys are already on Disk.
+    pub host_clean_copies_released: u64,
+    /// Routes requiring published Disk data, possibly also reserved Host data.
+    pub disk_recoverable_units: u64,
+    /// Routes made unavailable by Disk residency loss.
+    pub disk_route_losses: u64,
+    /// In-forward targets planned before allocation.
+    pub checkpoint_planned: u64,
+    /// Plans that acquired all extra State output blocks.
+    pub checkpoint_allocated: u64,
+    /// Outputs whose computed frontier reached their target.
+    pub checkpoint_materialized: u64,
+    /// Extra outputs whose publication committed.
+    pub checkpoint_published: u64,
+    /// Allocated outputs retired without publication.
+    pub checkpoint_cancelled: u64,
+    /// Additional State blocks allocated for in-forward outputs.
+    pub checkpoint_extra_blocks: u64,
+    /// Optional allocation failures handled at the same chunk-end target.
+    pub checkpoint_chunk_end_fallbacks: u64,
+    /// Produced checkpoints charged once on committed fresh logical rejection.
+    pub checkpoint_fresh_rejected: u64,
+    /// Extra State blocks paid for those rejected checkpoints.
+    pub checkpoint_rejected_extra_blocks: u64,
+    /// Rejected production receipts without runtime byte and GPU cost samples.
+    pub checkpoint_rejected_unmeasured: u64,
+    /// Selection plans committed to the cache.
+    pub committed_plans: u64,
+    /// CPU wall time selecting committed plans, excluding failed attempts.
+    pub planning_nanoseconds: u64,
+    /// Current recovery units with a ready legal route.
+    pub ready_units: u64,
+    /// Ready units requiring no Host load, a subset of ready_units.
+    pub device_ready_units: u64,
+    /// Units waiting for an already-reserved necessary migration.
+    pub pending_units: u64,
+    /// Registered units without a ready or promised legal route.
+    pub broken_units: u64,
+    /// Current registered recovery points.
+    pub dependency_points: u64,
+    /// Current shared dependency ranges.
+    pub dependency_ranges: u64,
+    /// Current component leaves of those ranges.
+    pub dependency_leaves: u64,
+    /// Current Host pressure-domain watermark.
+    pub host_watermark: f64,
+}
+
 const ENGINE_LABELS: [&str; 3] = ["model_name", "app_key", "dp_rank"];
+
+/// Physical pool releases since startup; cache-reference removal is not a release.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheReleaseStats {
+    /// Cache group in the model's fixed cache geometry.
+    pub group_id: u32,
+    /// Host L2 if true, Device L1 otherwise.
+    pub host: bool,
+    /// Child slots whose last owning references have been released.
+    pub child_slots: u64,
+    /// Parents returned to the shared pool after their last child left.
+    pub parents: u64,
+}
+
+/// A request-local PD phase, observed once when its ending milestone is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum PdPhase {
+    /// Scheduler submission to bootstrap agreement, on either PD role.
+    BootstrapWait,
+    /// P bootstrap agreement to its first forward plan.
+    PrefillScheduleWait,
+    /// P first forward plan to its first dispatch.
+    PrefillDispatchWait,
+    /// P first dispatch to the final prompt chunk's commit.
+    Prefill,
+    /// P prompt completion to observing transfer completion.
+    PrefillKvTransferTail,
+    /// D bootstrap agreement to reserving remote-prefill landing pages.
+    DecodeKvReserveWait,
+    /// D landing admission to observing complete KV and bootstrap-token arrival.
+    DecodeKvArrivalWait,
+}
+
+impl PdPhase {
+    /// Every phase, in the order used by the metric collector.
+    pub const ALL: [Self; 7] = [
+        Self::BootstrapWait,
+        Self::PrefillScheduleWait,
+        Self::PrefillDispatchWait,
+        Self::Prefill,
+        Self::PrefillKvTransferTail,
+        Self::DecodeKvReserveWait,
+        Self::DecodeKvArrivalWait,
+    ];
+
+    fn definition(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BootstrapWait => (
+                "tokenspeed:pd_bootstrap_wait_seconds",
+                "PD scheduler submission to bootstrap agreement, once per request.",
+            ),
+            Self::PrefillScheduleWait => (
+                "tokenspeed:pd_prefill_schedule_wait_seconds",
+                "P bootstrap agreement to its first forward plan, once per request.",
+            ),
+            Self::PrefillDispatchWait => (
+                "tokenspeed:pd_prefill_dispatch_wait_seconds",
+                "P first forward plan to first dispatch, including DP agreement, once per request.",
+            ),
+            Self::Prefill => (
+                "tokenspeed:pd_prefill_time_seconds",
+                "P first dispatch to final prompt commit, including all chunks and host waits, once per request.",
+            ),
+            Self::PrefillKvTransferTail => (
+                "tokenspeed:pd_prefill_kv_transfer_tail_seconds",
+                "P prompt completion to observing transfer completion, excluding earlier overlapping transfer, once per request.",
+            ),
+            Self::DecodeKvReserveWait => (
+                "tokenspeed:pd_decode_kv_reserve_wait_seconds",
+                "D bootstrap agreement to reserving KV landing pages, once per request.",
+            ),
+            Self::DecodeKvArrivalWait => (
+                "tokenspeed:pd_decode_kv_arrival_wait_seconds",
+                "D landing admission to complete KV and bootstrap-token arrival, including preparation and P execution, once per request.",
+            ),
+        }
+    }
+}
 
 /// The scheduler loop's metrics (`EngineMetrics`), on the attention-TP
 /// group's first rank.
@@ -409,6 +610,8 @@ pub struct EngineMetrics {
     decode_prefix_hit_tokens: Metric,
     kv_cache_resident_usage_perc: Metric,
     num_resident_kv_tokens: Metric,
+    host_cache_blocks: Metric,
+    host_cache_entries: Metric,
     request_completion_tokens: Metric,
 
     num_requests_running: Metric,
@@ -419,6 +622,10 @@ pub struct EngineMetrics {
     num_decode_ready_waiting_reqs: Metric,
     kv_cache_usage: Metric,
     iteration_tokens: Metric,
+    completed_forward_batches: Metric,
+    target_forward_dispatches: Metric,
+    completed_forward_requests: Metric,
+    computed_prefill_tokens: Metric,
     spec_decode_num_accepted_tokens: Metric,
     spec_decode_num_draft_tokens: Metric,
     spec_decode_num_drafts: Metric,
@@ -429,6 +636,7 @@ pub struct EngineMetrics {
     num_preemptions: Metric,
     request_queue_time: Metric,
     decode_ready_wait: Metric,
+    pd_phases: [Metric; 7],
     /// Active (non-reclaimable) KV occupancy.
     kv_token_usage: Metric,
     num_used_tokens: Metric,
@@ -447,6 +655,7 @@ pub struct EngineMetrics {
     cache_hit_tokens: Metric,
     /// Per-request latency, with the role's own boundaries.
     time_to_first_token: Metric,
+    classified_request: [Metric; 3],
     request_time: Metric,
     decode_time: Metric,
     time_per_output_token: Metric,
@@ -458,7 +667,20 @@ pub struct EngineMetrics {
     prefix_prompt_tokens: Metric,
     prefix_device_hit_tokens: Metric,
     prefix_host_hit_tokens: Metric,
+    prefix_peer_hit_tokens: Metric,
+    prefix_host_gain_tokens: Metric,
+    prefix_unresumable_kv_tokens: Metric,
     prefix_l3_hit_tokens: Metric,
+    gds_outcomes: Metric,
+    gds_watermark: Metric,
+    gds_host_watermark: Metric,
+    gds_recovery_units: Metric,
+    gds_dependency_metadata: Metric,
+    gds_plan_seconds: Metric,
+    checkpoint_events: Metric,
+    exported_gds: GdsStats,
+    cache_releases: Metric,
+    exported_cache_releases: Vec<CacheReleaseStats>,
     /// Serving-time compile totals already exported.
     exported_compiles: u64,
     exported_compile_seconds: f64,
@@ -536,6 +758,18 @@ impl EngineMetrics {
                 "KV tokens held by resident pages including reclaimable prefix entries.",
                 names,
             ),
+            host_cache_blocks: Metric::gauge(
+                exporter,
+                "tokenspeed:host_cache_blocks",
+                "Host physical LCM parent blocks by state: total or free. Occupied parents equal total minus free; partially used parents count as occupied.",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
+            host_cache_entries: Metric::gauge(
+                exporter,
+                "tokenspeed:host_cache_entries",
+                "Host cache entries by state: cached or pinned. Pinned is a subset; entries are not physical LCM parents.",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
             request_completion_tokens: Metric::histogram(
                 exporter,
                 "tokenspeed:request_completion_tokens",
@@ -600,6 +834,30 @@ impl EngineMetrics {
                     0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0,
                     4096.0, 8192.0,
                 ],
+            ),
+            completed_forward_batches: Metric::counter(
+                exporter,
+                "tokenspeed:completed_forward_batches",
+                "Completed target-model forwards containing requests of the named phase; excludes idle padding.",
+                &["model_name", "app_key", "dp_rank", "phase"],
+            ),
+            target_forward_dispatches: Metric::counter(
+                exporter,
+                "tokenspeed:target_forward_dispatches",
+                "Target-model forward dispatches including idle collective participation, excluding draft forwards and cache-only work.",
+                names,
+            ),
+            completed_forward_requests: Metric::counter(
+                exporter,
+                "tokenspeed:completed_forward_requests",
+                "Request rows in completed target-model forwards by phase; includes recomputation.",
+                &["model_name", "app_key", "dp_rank", "phase"],
+            ),
+            computed_prefill_tokens: Metric::counter(
+                exporter,
+                "tokenspeed:computed_prefill_tokens",
+                "Extend input tokens in completed target-model forwards; includes recomputation and excludes cache hits.",
+                names,
             ),
             spec_decode_num_accepted_tokens: Metric::counter(
                 exporter,
@@ -686,6 +944,19 @@ impl EngineMetrics {
                     10.0, 30.0, 60.0, 120.0,
                 ],
             ),
+            pd_phases: PdPhase::ALL.map(|phase| {
+                let (name, help) = phase.definition();
+                Metric::histogram(
+                    exporter,
+                    name,
+                    help,
+                    names,
+                    &[
+                        0.0, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+                        2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+                    ],
+                )
+            }),
             kv_token_usage: Metric::gauge(
                 exporter,
                 "tokenspeed:kv_token_usage_perc",
@@ -758,6 +1029,30 @@ impl EngineMetrics {
                 "Prompt tokens of finished requests served from the prefix cache.",
                 names,
             ),
+            classified_request: [
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_ttft_seconds",
+                    "Role-local TTFT by request media presence.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    TTFT_BUCKETS,
+                ),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_tpot_seconds",
+                    "Output chunk TPOT by request media presence.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    TPOT_BUCKETS,
+                ),
+                Metric::histogram(
+                    exporter,
+                    "tokenspeed:classified_prompt_tokens",
+                    "Prompt tokens per ended request by media presence, \
+                     including aborted requests.",
+                    &["model_name", "app_key", "dp_rank", "request_type"],
+                    &[128.0, 1024.0, 8192.0, 65536.0],
+                ),
+            ],
             time_to_first_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_to_first_token_seconds",
@@ -766,9 +1061,7 @@ impl EngineMetrics {
                  bootstrap token alone does not end it, except when that token ends the \
                  request, so the wait for a decode execution permit is included.",
                 names,
-                &[
-                    0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-                ],
+                TTFT_BUCKETS,
             ),
             request_time: Metric::histogram(
                 exporter,
@@ -805,9 +1098,7 @@ impl EngineMetrics {
                 "tokenspeed:time_per_output_token_seconds",
                 "Time between nonempty emitted chunks divided by tokens in the later chunk.",
                 names,
-                &[
-                    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0,
-                ],
+                TPOT_BUCKETS,
             ),
             completion_tokens: Metric::counter(
                 exporter,
@@ -834,6 +1125,12 @@ impl EngineMetrics {
                 "Admitted prompt tokens served from the Device prefix cache (L1).",
                 names,
             ),
+            prefix_peer_hit_tokens: Metric::counter(
+                exporter,
+                "tokenspeed:prefix_peer_hit_tokens",
+                "Additional Device peer tokens used at first prefill dispatch.",
+                names,
+            ),
             prefix_host_hit_tokens: Metric::counter(
                 exporter,
                 "tokenspeed:prefix_host_hit_tokens",
@@ -844,6 +1141,68 @@ impl EngineMetrics {
                 exporter,
                 "tokenspeed:prefix_l3_hit_tokens",
                 "Token spans of successful storage keys (L3), counted per cache group.",
+                names,
+            ),
+            prefix_host_gain_tokens: Metric::counter(
+                exporter,
+                "tokenspeed:prefix_host_gain_tokens",
+                "Additional resumable tokens supplied by Host over the same probe's Device-only route.",
+                names,
+            ),
+            prefix_unresumable_kv_tokens: Metric::counter(
+                exporter,
+                "tokenspeed:prefix_unresumable_kv_tokens",
+                "Matched KV tokens beyond the usable recovery point; not historical missed tokens.",
+                names,
+            ),
+            gds_outcomes: Metric::counter(
+                exporter,
+                "tokenspeed:gds_outcomes",
+                "Committed GDS placement and retention outcomes by kind.",
+                &["model_name", "app_key", "dp_rank", "outcome"],
+            ),
+            gds_watermark: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_watermark",
+                "Device GDS normal-eviction watermark.",
+                names,
+            ),
+            gds_host_watermark: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_host_watermark",
+                "Host pressure logical GDS watermark.",
+                names,
+            ),
+            exported_gds: GdsStats::default(),
+            cache_releases: Metric::counter(
+                exporter,
+                "tokenspeed:cache_releases",
+                "Actual physical pool releases, including request and transfer teardown.",
+                &["model_name", "app_key", "dp_rank", "tier", "group", "unit"],
+            ),
+            exported_cache_releases: Vec::new(),
+            checkpoint_events: Metric::counter(
+                exporter,
+                "tokenspeed:checkpoint_events",
+                "In-forward checkpoint production lifecycle events, independent of eviction policy.",
+                &["model_name", "app_key", "dp_rank", "event"],
+            ),
+            gds_recovery_units: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_recovery_units",
+                "Recovery availability; device_ready is a subset of ready.",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
+            gds_dependency_metadata: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_dependency_metadata",
+                "Resident recovery dependency metadata entries.",
+                &["model_name", "app_key", "dp_rank", "kind"],
+            ),
+            gds_plan_seconds: Metric::counter(
+                exporter,
+                "tokenspeed:gds_plan_seconds",
+                "CPU wall time spent selecting committed GDS plans; excludes failed attempts.",
                 names,
             ),
             exported_compiles: 0,
@@ -880,6 +1239,34 @@ impl EngineMetrics {
         if iteration_tokens > 0 {
             self.iteration_tokens
                 .observe(&labels, iteration_tokens as f64);
+        }
+    }
+
+    /// One target-model dispatch, including an idle collective participant.
+    pub fn record_target_forward_dispatch(&self) {
+        self.target_forward_dispatches.inc(&self.labels(), 1.0);
+    }
+
+    /// Completed target-model work, after the data plane's completion fence.
+    /// A mixed batch contributes once to each phase it actually contains.
+    pub fn record_forward_completed(
+        &self,
+        prefill_requests: usize,
+        decode_requests: usize,
+        prefill_tokens: i64,
+    ) {
+        let labels = self.labels();
+        for (phase, requests) in [("prefill", prefill_requests), ("decode", decode_requests)] {
+            if requests > 0 {
+                let phase_labels = [labels[0], labels[1], labels[2], phase];
+                self.completed_forward_batches.inc(&phase_labels, 1.0);
+                self.completed_forward_requests
+                    .inc(&phase_labels, requests as f64);
+            }
+        }
+        if prefill_tokens > 0 {
+            self.computed_prefill_tokens
+                .inc(&labels, prefill_tokens as f64);
         }
     }
 
@@ -963,6 +1350,11 @@ impl EngineMetrics {
         self.decode_ready_wait.observe(&self.labels(), seconds);
     }
 
+    /// A completed PD phase's duration in seconds, once per request and phase.
+    pub fn observe_pd_phase(&self, phase: PdPhase, seconds: f64) {
+        self.pd_phases[phase as usize].observe(&self.labels(), seconds);
+    }
+
     /// Active and resident KV occupancy. `used_pages` counts active and reclaimable
     /// prefix-cache pages; `active_pages` only what running requests hold.
     pub fn record_cache_occupancy(
@@ -989,6 +1381,20 @@ impl EngineMetrics {
         self.num_resident_kv_tokens.set(&labels, tokens(used));
         self.num_free_tokens
             .set(&labels, token_capacity as f64 - tokens(active));
+    }
+
+    /// Report physical Host parent capacity separately from per-group cache entries.
+    /// Partially occupied parents count as occupied; entries may outnumber parents.
+    pub fn record_host_cache_blocks(&self, total: i32, free: i32, cached: i32, pinned: i32) {
+        let labels = self.labels();
+        for (state, count) in [("total", total), ("free", free)] {
+            self.host_cache_blocks
+                .set(&[labels[0], labels[1], labels[2], state], f64::from(count));
+        }
+        for (state, count) in [("cached", cached), ("pinned", pinned)] {
+            self.host_cache_entries
+                .set(&[labels[0], labels[1], labels[2], state], f64::from(count));
+        }
     }
 
     /// The prefill role's PD queues: waiting for a decode peer, transfer in
@@ -1032,6 +1438,29 @@ impl EngineMetrics {
         }
         if cache_hit_tokens > 0 {
             self.cache_hit_tokens.inc(&labels, cache_hit_tokens as f64);
+        }
+    }
+
+    /// Observe one request sample with a bounded media-type label.
+    pub fn observe_classified_request(
+        &self,
+        kind: RequestMetricKind,
+        value: f64,
+        media: RequestMedia,
+    ) {
+        if value.is_finite() && value >= 0.0 {
+            let labels = [
+                &self.labels[0][..],
+                &self.labels[1][..],
+                &self.labels[2][..],
+                media.label(),
+            ];
+            self.classified_request[match kind {
+                RequestMetricKind::Ttft => 0,
+                RequestMetricKind::Tpot => 1,
+                RequestMetricKind::PromptTokens => 2,
+            }]
+            .observe(&labels, value);
         }
     }
 
@@ -1113,6 +1542,230 @@ impl EngineMetrics {
             .set(&self.labels(), waiting.max(0) as f64);
     }
 
+    /// Publish cumulative totals once: repeated scrapes cannot count them again.
+    pub fn record_gds_evictions(&mut self, stats: GdsStats) {
+        let labels = self.labels();
+        for (outcome, current, previous) in [
+            (
+                "evicted_units",
+                stats.evicted_units,
+                self.exported_gds.evicted_units,
+            ),
+            (
+                "retention_rejections",
+                stats.retention_rejections,
+                self.exported_gds.retention_rejections,
+            ),
+            (
+                "demoted_units",
+                stats.demoted_units,
+                self.exported_gds.demoted_units,
+            ),
+            (
+                "mixed_tier_units",
+                stats.mixed_tier_units,
+                self.exported_gds.mixed_tier_units,
+            ),
+            (
+                "orphan_blocks",
+                stats.orphan_blocks,
+                self.exported_gds.orphan_blocks,
+            ),
+            (
+                "fallback_blocks",
+                stats.fallback_blocks,
+                self.exported_gds.fallback_blocks,
+            ),
+            (
+                "fallback_units",
+                stats.fallback_units,
+                self.exported_gds.fallback_units,
+            ),
+            (
+                "logical_evictions",
+                stats.logical_evictions,
+                self.exported_gds.logical_evictions,
+            ),
+            (
+                "logical_rejections",
+                stats.logical_rejections,
+                self.exported_gds.logical_rejections,
+            ),
+            (
+                "device_copies_released",
+                stats.device_copies_released,
+                self.exported_gds.device_copies_released,
+            ),
+            (
+                "host_copies_reserved",
+                stats.host_copies_reserved,
+                self.exported_gds.host_copies_reserved,
+            ),
+            (
+                "host_copy_rejections",
+                stats.host_copy_rejections,
+                self.exported_gds.host_copy_rejections,
+            ),
+            (
+                "host_clean_copies_released",
+                stats.host_clean_copies_released,
+                self.exported_gds.host_clean_copies_released,
+            ),
+            (
+                "disk_route_losses",
+                stats.disk_route_losses,
+                self.exported_gds.disk_route_losses,
+            ),
+        ] {
+            let delta = current.saturating_sub(previous);
+            if delta > 0 {
+                self.gds_outcomes
+                    .inc(&[labels[0], labels[1], labels[2], outcome], delta as f64);
+            }
+        }
+        self.gds_watermark.set(&labels, stats.watermark);
+        self.gds_host_watermark.set(&labels, stats.host_watermark);
+        for (event, current, previous) in [
+            (
+                "planned",
+                stats.checkpoint_planned,
+                self.exported_gds.checkpoint_planned,
+            ),
+            (
+                "allocated",
+                stats.checkpoint_allocated,
+                self.exported_gds.checkpoint_allocated,
+            ),
+            (
+                "materialized",
+                stats.checkpoint_materialized,
+                self.exported_gds.checkpoint_materialized,
+            ),
+            (
+                "published",
+                stats.checkpoint_published,
+                self.exported_gds.checkpoint_published,
+            ),
+            (
+                "cancelled",
+                stats.checkpoint_cancelled,
+                self.exported_gds.checkpoint_cancelled,
+            ),
+            (
+                "extra_blocks",
+                stats.checkpoint_extra_blocks,
+                self.exported_gds.checkpoint_extra_blocks,
+            ),
+            (
+                "chunk_end_fallbacks",
+                stats.checkpoint_chunk_end_fallbacks,
+                self.exported_gds.checkpoint_chunk_end_fallbacks,
+            ),
+            (
+                "fresh_rejected",
+                stats.checkpoint_fresh_rejected,
+                self.exported_gds.checkpoint_fresh_rejected,
+            ),
+            (
+                "rejected_extra_blocks",
+                stats.checkpoint_rejected_extra_blocks,
+                self.exported_gds.checkpoint_rejected_extra_blocks,
+            ),
+            (
+                "rejected_unmeasured",
+                stats.checkpoint_rejected_unmeasured,
+                self.exported_gds.checkpoint_rejected_unmeasured,
+            ),
+        ] {
+            let delta = current.saturating_sub(previous);
+            if delta > 0 {
+                self.checkpoint_events
+                    .inc(&[labels[0], labels[1], labels[2], event], delta as f64);
+            }
+        }
+        for (state, count) in [
+            ("ready", stats.ready_units),
+            ("device_ready", stats.device_ready_units),
+            ("pending", stats.pending_units),
+            ("disk_recoverable", stats.disk_recoverable_units),
+            ("broken", stats.broken_units),
+        ] {
+            self.gds_recovery_units
+                .set(&[labels[0], labels[1], labels[2], state], count as f64);
+        }
+        for (kind, count) in [
+            ("points", stats.dependency_points),
+            ("ranges", stats.dependency_ranges),
+            ("leaves", stats.dependency_leaves),
+        ] {
+            self.gds_dependency_metadata
+                .set(&[labels[0], labels[1], labels[2], kind], count as f64);
+        }
+        let plans = stats
+            .committed_plans
+            .saturating_sub(self.exported_gds.committed_plans);
+        if plans > 0 {
+            self.gds_outcomes.inc(
+                &[labels[0], labels[1], labels[2], "committed_plans"],
+                plans as f64,
+            );
+            self.gds_plan_seconds.inc(
+                &labels,
+                stats
+                    .planning_nanoseconds
+                    .saturating_sub(self.exported_gds.planning_nanoseconds) as f64
+                    / 1e9,
+            );
+        }
+        self.exported_gds = stats;
+    }
+
+    /// Export physical release growth once, without confusing refs with slots.
+    pub fn record_cache_releases(&mut self, stats: Vec<CacheReleaseStats>) {
+        let labels = self.labels();
+        for sample in &stats {
+            let previous = self
+                .exported_cache_releases
+                .iter()
+                .find(|old| old.group_id == sample.group_id && old.host == sample.host);
+            let group = sample.group_id.to_string();
+            let tier = if sample.host { "host" } else { "device" };
+            for (unit, current, before) in [
+                (
+                    "child_slots",
+                    sample.child_slots,
+                    previous.map_or(0, |old| old.child_slots),
+                ),
+                (
+                    "parents",
+                    sample.parents,
+                    previous.map_or(0, |old| old.parents),
+                ),
+            ] {
+                let delta = current.saturating_sub(before);
+                if delta > 0 {
+                    self.cache_releases.inc(
+                        &[labels[0], labels[1], labels[2], tier, &group, unit],
+                        delta as f64,
+                    );
+                }
+            }
+        }
+        self.exported_cache_releases = stats;
+    }
+
+    /// Dependency-aware recovery gains since the previous scheduler snapshot.
+    pub fn record_prefix_recovery(&self, host_gain: u64, unresumable_kv: u64) {
+        let labels = self.labels();
+        if host_gain > 0 {
+            self.prefix_host_gain_tokens.inc(&labels, host_gain as f64);
+        }
+        if unresumable_kv > 0 {
+            self.prefix_unresumable_kv_tokens
+                .inc(&labels, unresumable_kv as f64);
+        }
+    }
+
     /// Prefix-cache counters gained since the last report.
     pub fn record_prefix_hits(
         &self,
@@ -1121,14 +1774,36 @@ impl EngineMetrics {
         host_hit_tokens: u64,
         l3_hit_tokens: u64,
     ) {
+        self.record_prefix_hits_with_peer(
+            prompt_tokens,
+            device_hit_tokens,
+            host_hit_tokens,
+            l3_hit_tokens,
+            0,
+        );
+    }
+
+    /// Report local tier hits and additional Device peer hits against the same prompt count.
+    pub fn record_prefix_hits_with_peer(
+        &self,
+        prompt_tokens: u64,
+        device_hit_tokens: u64,
+        host_hit_tokens: u64,
+        l3_hit_tokens: u64,
+        peer_hit_tokens: u64,
+    ) {
         let labels = self.labels();
+        if peer_hit_tokens > 0 {
+            self.prefix_peer_hit_tokens
+                .inc(&labels, peer_hit_tokens as f64);
+        }
         if prompt_tokens > 0 {
             self.prefix_prompt_tokens.inc(&labels, prompt_tokens as f64);
             // One weighted event keeps numerator and denominator atomic.
             for (metric, hit) in [
                 (
                     &self.prefix_cache_hit_ratio,
-                    device_hit_tokens + host_hit_tokens,
+                    device_hit_tokens + host_hit_tokens + peer_hit_tokens,
                 ),
                 (&self.prefix_device_hit_ratio, device_hit_tokens),
                 (&self.prefix_host_hit_ratio, host_hit_tokens),
@@ -1161,18 +1836,47 @@ impl EngineMetrics {
 pub struct KvTransferMetrics {
     labels: [String; 2],
     latency: Metric,
+    handoffs: Metric,
+    prefill_handoff: Metric,
+    decode_wait: Metric,
     size_bytes: Metric,
     request_size_bytes: Metric,
     timeouts: Metric,
     failures: Metric,
+    retirement_errors: Metric,
 }
 
 impl KvTransferMetrics {
     /// The metrics for `model_name` / `app_key`, exported through `exporter`.
     pub fn new(exporter: &Arc<Exporter>, model_name: &str, app_key: &str) -> Self {
         let names = ["model_name", "app_key"];
+        let handoff_duration = |name, help| {
+            Metric::histogram(
+                exporter,
+                name,
+                help,
+                &names,
+                &[
+                    0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0,
+                ],
+            )
+        };
         Self {
             labels: [model_name.to_owned(), app_key.to_owned()],
+            handoffs: Metric::counter(
+                exporter,
+                "tokenspeed:kv_handoffs",
+                "Registered prefill rooms reaching a replica-agreed terminal state, once per request.",
+                &["model_name", "app_key", "outcome"],
+            ),
+            prefill_handoff: handoff_duration(
+                "tokenspeed:prefill_kv_handoff_seconds",
+                "Final prompt handoff on prefill to replica-agreed successful transfer retirement.",
+            ),
+            decode_wait: handoff_duration(
+                "tokenspeed:decode_kv_wait_seconds",
+                "Decode landing manifest submission to replica-agreed complete KV arrival.",
+            ),
             latency: Metric::histogram(
                 exporter,
                 "tokenspeed:kv_transfer_latency_seconds",
@@ -1202,6 +1906,12 @@ impl KvTransferMetrics {
                 "KV transfers that timed out, by transfer stage.",
                 &["model_name", "app_key", "stage"],
             ),
+            retirement_errors: Metric::counter(
+                exporter,
+                "tokenspeed:transfer_retirement_errors",
+                "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
+                &["model_name", "app_key", "protocol", "stage", "rank"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1212,6 +1922,38 @@ impl KvTransferMetrics {
         }
     }
 
+    /// One failed cleanup attempt or one throttled stall report, not a request count.
+    pub fn record_retirement_error(&self, protocol: &str, stage: &str, rank: i64) {
+        self.retirement_errors.inc(
+            &[
+                &self.labels[0],
+                &self.labels[1],
+                protocol,
+                stage,
+                &rank.to_string(),
+            ],
+            1.0,
+        );
+    }
+
+    /// One terminal handoff, emitted by the prefill replica's first member.
+    pub fn record_handoff(&self, outcome: &'static str) {
+        self.handoffs
+            .inc(&[&self.labels[0], &self.labels[1], outcome], 1.0);
+    }
+
+    /// Successful handoff duration, excluding compute before the final chunk.
+    pub fn observe_prefill_handoff(&self, seconds: f64) {
+        self.prefill_handoff
+            .observe(&[&self.labels[0], &self.labels[1]], seconds);
+    }
+
+    /// Wait for a request's complete KV after decode issued its manifest.
+    pub fn observe_decode_kv_wait(&self, seconds: f64) {
+        self.decode_wait
+            .observe(&[&self.labels[0], &self.labels[1]], seconds);
+    }
+
     /// One send's wall time.
     pub fn observe_latency(&self, seconds: f64) {
         self.latency
@@ -1219,8 +1961,7 @@ impl KvTransferMetrics {
     }
 
     /// A transfer that timed out in `stage`: on the prefill node
-    /// `bootstrapping`, or before a node under deferred allocation admitted
-    /// the request `waiting_for_announcement` (of its decode node); on the
+    /// `bootstrapping` while waiting for destination allocation; on the
     /// decode node `waiting_for_admission` before its manifest went out, then
     /// `waiting_for_input`.
     pub fn record_timeout(&self, stage: &str) {
@@ -1241,6 +1982,26 @@ impl KvTransferMetrics {
             self.size_bytes
                 .inc(&[&self.labels[0], &self.labels[1]], bytes as f64);
         }
+    }
+}
+
+/// A cumulative total's growth since `exported` last saw it, recording it; a
+/// total that went backwards restarted, and counts in full.
+fn counter_growth(
+    exported: &mut HashMap<(&'static str, Vec<String>), f64>,
+    counter: &'static str,
+    value: f64,
+    extra: &[&str],
+) -> f64 {
+    let key = (
+        counter,
+        extra.iter().map(|&label| label.to_owned()).collect(),
+    );
+    let previous = exported.insert(key, value).unwrap_or(0.0);
+    if value >= previous {
+        value - previous
+    } else {
+        value
     }
 }
 
@@ -1295,8 +2056,11 @@ pub struct L3ExecutorSnapshot {
     pub health_state: String,
     /// The backend health epoch.
     pub health_epoch: f64,
-    /// Native retirement unproven: new I/O disabled until restart.
+    /// Historical native retirement is unproven; shutdown must retain registration.
     pub unsafe_io: bool,
+    /// The active namespace needs isolation from unsafe I/O before new native work.
+    /// Backend cooldown and operation/Host credit pressure are separate states.
+    pub io_blocked: bool,
 }
 
 /// The scheduler's storage observations (`StorageStats`), mirrored on every
@@ -1307,6 +2071,14 @@ pub struct L3SchedulerStats {
     pub operations: f64,
     /// Host blocks storage operations hold.
     pub held_blocks: f64,
+    /// Old-generation tickets still charged to the global operation limit.
+    pub retained_operations: f64,
+    /// Host references retained by old-generation tickets.
+    pub retained_host_blocks: f64,
+    /// A global operation or Host-reference limit is full with retained work.
+    pub retained_capacity_exhausted: bool,
+    /// Warnings on transitions into retained capacity exhaustion, cumulative.
+    pub retained_capacity_warnings: f64,
     /// Host blocks quarantined after unproven retirement.
     pub quarantined: f64,
     /// Keys known to be absent from the store.
@@ -1352,7 +2124,9 @@ pub struct L3Metrics {
     health: Metric,
     epoch: Metric,
     unsafe_io: Metric,
+    io_blocked: Metric,
     resources: Metric,
+    retained_capacity_warnings: Metric,
     expirations: Metric,
     pressure_bypasses: Metric,
     pressure_drops: Metric,
@@ -1427,7 +2201,13 @@ impl L3Metrics {
             unsafe_io: Metric::gauge(
                 exporter,
                 "tokenspeed:l3_io_quarantined",
-                "Local native retirement unproven; new I/O disabled until restart.",
+                "Historical local native retirement unproven; shutdown retains registration; new cache generations may run.",
+                &L3_LABELS,
+            ),
+            io_blocked: Metric::gauge(
+                exporter,
+                "tokenspeed:l3_io_blocked",
+                "Active namespace needs unsafe I/O isolation; excludes backend cooldown and capacity pressure.",
                 &L3_LABELS,
             ),
             resources: Metric::gauge(
@@ -1435,6 +2215,12 @@ impl L3Metrics {
                 "tokenspeed:l3_scheduler_resources",
                 "Mirrored C++ resource counts; do not sum across TP ranks.",
                 &with(&["resource"]),
+            ),
+            retained_capacity_warnings: Metric::counter(
+                exporter,
+                "tokenspeed:l3_retained_capacity_warnings",
+                "Mirrored transitions into full storage capacity with retained I/O; do not sum TP ranks.",
+                &L3_LABELS,
             ),
             expirations: Metric::counter(
                 exporter,
@@ -1472,19 +2258,9 @@ impl L3Metrics {
             .collect()
     }
 
-    /// Export a cumulative counter's growth since its last export; a total
-    /// that went backwards restarted, and counts in full.
+    /// Export a cumulative counter's growth since its last export.
     fn increment(&mut self, counter: &'static str, value: f64, extra: &[&str]) {
-        let key = (
-            counter,
-            extra.iter().map(|&label| label.to_owned()).collect(),
-        );
-        let previous = self.exported.get(&key).copied().unwrap_or(0.0);
-        let delta = if value >= previous {
-            value - previous
-        } else {
-            value
-        };
+        let delta = counter_growth(&mut self.exported, counter, value, extra);
         if delta > 0.0 {
             let metric = match counter {
                 "events" => &self.events,
@@ -1495,11 +2271,11 @@ impl L3Metrics {
                 "pressure_bypasses" => &self.pressure_bypasses,
                 "pressure_drops" => &self.pressure_drops,
                 "backup_drops" => &self.backup_drops,
+                "retained_capacity_warnings" => &self.retained_capacity_warnings,
                 _ => unreachable!("an L3 counter"),
             };
             metric.inc(&self.label_values(extra), delta);
         }
-        self.exported.insert(key, value);
     }
 
     /// Export one snapshot and the scheduler's observations; no request or
@@ -1533,9 +2309,17 @@ impl L3Metrics {
         self.epoch.set(&self.label_values(&[]), io.health_epoch);
         self.unsafe_io
             .set(&self.label_values(&[]), f64::from(u8::from(io.unsafe_io)));
+        self.io_blocked
+            .set(&self.label_values(&[]), f64::from(u8::from(io.io_blocked)));
         for (resource, value) in [
             ("operations", scheduler.operations),
             ("held_blocks", scheduler.held_blocks),
+            ("retained_operations", scheduler.retained_operations),
+            ("retained_host_blocks", scheduler.retained_host_blocks),
+            (
+                "retained_capacity_exhausted",
+                f64::from(u8::from(scheduler.retained_capacity_exhausted)),
+            ),
             ("quarantined", scheduler.quarantined),
             ("negative_keys", scheduler.negative_keys),
             ("backup_candidates", scheduler.backup_candidates),
@@ -1552,6 +2336,11 @@ impl L3Metrics {
         self.increment("expirations", scheduler.ready_expirations, &["ready"]);
         self.increment("pressure_bypasses", scheduler.pressure_bypasses, &[]);
         self.increment(
+            "retained_capacity_warnings",
+            scheduler.retained_capacity_warnings,
+            &[],
+        );
+        self.increment(
             "pressure_drops",
             scheduler.pressure_dropped_backup_keys,
             &[],
@@ -1567,6 +2356,242 @@ impl L3Metrics {
             ("cleanup", scheduler.cleanup_dropped_backup_keys),
         ] {
             self.increment("backup_drops", count, &[reason]);
+        }
+    }
+}
+
+/// The Disk tier's scheduler observations (`DiskStats`), as gauges and
+/// cumulative totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskSchedulerStats {
+    /// Disk operations in flight or holding a request's Host blocks.
+    pub operations: f64,
+    /// Host blocks Disk operations hold.
+    pub held_host_blocks: f64,
+    /// Host entries waiting to be written to Disk.
+    pub queued_cleanings: f64,
+    /// Requests waiting for their Disk read.
+    pub waiting_requests: f64,
+    /// Requests holding a finished read for their admission.
+    pub ready_requests: f64,
+    /// Disk entries.
+    pub disk_blocks: f64,
+    /// Empty Disk parents.
+    pub free_disk_parents: f64,
+    /// Blocks written to Disk, cumulative.
+    pub written_blocks: f64,
+    /// Blocks read from Disk, cumulative.
+    pub read_blocks: f64,
+    /// Failed reads, cumulative.
+    pub failed_reads: f64,
+    /// Failed writes, cumulative.
+    pub failed_writes: f64,
+    /// Host entries skipped instead of written, cumulative.
+    pub dropped_cleanings: f64,
+    /// Reads that timed out waiting, cumulative.
+    pub wait_timeouts: f64,
+    /// Finished reads their requests did not take in time, cumulative.
+    pub ready_expirations: f64,
+}
+
+/// This rank's Disk executor (`ts-disk`): its queues and cumulative totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskExecutorStats {
+    /// Read bytes waiting to be issued.
+    pub queued_read_bytes: f64,
+    /// Write bytes waiting for the write budget or to be issued.
+    pub queued_write_bytes: f64,
+    /// Bytes the kernel has.
+    pub inflight_bytes: f64,
+    /// Bytes read, cumulative.
+    pub read_bytes: f64,
+    /// Bytes written, cumulative.
+    pub write_bytes: f64,
+    /// Jobs that failed, cumulative.
+    pub failed_jobs: f64,
+}
+
+/// Each Disk executor job's time on this rank, with the L3 metrics' labels.
+/// The executor's threads observe it as each job reports.
+pub struct DiskJobMetrics {
+    labels: [String; 5],
+    seconds: Metric,
+}
+
+impl DiskJobMetrics {
+    /// One job of a Disk operation: its `direction` (`read` or `write`),
+    /// whether it succeeded, how long it `queued` before its first request
+    /// went to the kernel (None if none did) and its whole time.
+    pub fn observe(
+        &self,
+        direction: &str,
+        succeeded: bool,
+        queued: Option<std::time::Duration>,
+        elapsed: std::time::Duration,
+    ) {
+        let outcome = if succeeded { "success" } else { "failure" };
+        let labels = |stage| -> Vec<&str> {
+            self.labels
+                .iter()
+                .map(String::as_str)
+                .chain([direction, stage, outcome])
+                .collect()
+        };
+        if let Some(queued) = queued {
+            self.seconds
+                .observe(&labels("queued"), queued.as_secs_f64());
+        }
+        self.seconds
+            .observe(&labels("total"), elapsed.as_secs_f64());
+    }
+}
+
+/// The Disk tier's metrics (`docs/rfcs/0006-disk-tier.md`), with the L3
+/// metrics' labels.
+pub struct DiskMetrics {
+    labels: [String; 5],
+    jobs: Arc<DiskJobMetrics>,
+    resources: Metric,
+    blocks: Metric,
+    expirations: Metric,
+    io_bytes: Metric,
+    queued_bytes: Metric,
+    failed_jobs: Metric,
+    /// Counter totals already exported, by counter and extra labels.
+    exported: HashMap<(&'static str, Vec<String>), f64>,
+}
+
+impl DiskMetrics {
+    /// The metrics, exported through `exporter`.
+    pub fn new(exporter: &Arc<Exporter>, labels: &L3Labels) -> Self {
+        let with = |extra: &[&'static str]| -> Vec<&'static str> {
+            L3_LABELS.iter().chain(extra).copied().collect()
+        };
+        let label_values = [
+            labels.model_name.clone(),
+            labels.app_key.clone(),
+            labels.dp_rank.to_string(),
+            labels.tp_rank.to_string(),
+            labels.engine_role.clone(),
+        ];
+        Self {
+            jobs: Arc::new(DiskJobMetrics {
+                labels: label_values.clone(),
+                seconds: Metric::histogram(
+                    exporter,
+                    "tokenspeed:disk_job_seconds",
+                    "Time of this rank's Disk executor jobs, by direction: queued until the \
+                     first request reached the kernel, and total until the job reported.",
+                    &with(&["direction", "stage", "outcome"]),
+                    &[
+                        0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+                        1., 2.5, 5., 10.,
+                    ],
+                ),
+            }),
+            labels: label_values,
+            resources: Metric::gauge(
+                exporter,
+                "tokenspeed:disk_scheduler_resources",
+                "Mirrored Disk tier counts; do not sum across TP ranks.",
+                &with(&["resource"]),
+            ),
+            blocks: Metric::counter(
+                exporter,
+                "tokenspeed:disk_blocks",
+                "Mirrored blocks moved, failed or skipped, by direction and result; do not sum \
+                 across TP ranks.",
+                &with(&["direction", "result"]),
+            ),
+            expirations: Metric::counter(
+                exporter,
+                "tokenspeed:disk_read_expirations",
+                "Mirrored read deadline expirations; do not sum across TP ranks.",
+                &with(&["phase"]),
+            ),
+            io_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:disk_io_bytes",
+                "Bytes this rank's executor moved to and from its file.",
+                &with(&["direction"]),
+            ),
+            queued_bytes: Metric::gauge(
+                exporter,
+                "tokenspeed:disk_io_queued_bytes",
+                "Bytes this rank's executor has queued or in the kernel.",
+                &with(&["state"]),
+            ),
+            failed_jobs: Metric::counter(
+                exporter,
+                "tokenspeed:disk_io_failed_jobs",
+                "Executor jobs that failed on this rank.",
+                &L3_LABELS,
+            ),
+            exported: HashMap::new(),
+        }
+    }
+
+    fn label_values<'a>(&'a self, extra: &[&'a str]) -> Vec<&'a str> {
+        self.labels
+            .iter()
+            .map(String::as_str)
+            .chain(extra.iter().copied())
+            .collect()
+    }
+
+    /// The job histogram, which the Disk tier's executor callbacks observe.
+    pub fn jobs(&self) -> Arc<DiskJobMetrics> {
+        Arc::clone(&self.jobs)
+    }
+
+    /// Export a cumulative counter's growth since its last export.
+    fn increment(&mut self, counter: &'static str, value: f64, extra: &[&str]) {
+        let delta = counter_growth(&mut self.exported, counter, value, extra);
+        if delta > 0.0 {
+            let metric = match counter {
+                "blocks" => &self.blocks,
+                "expirations" => &self.expirations,
+                "io_bytes" => &self.io_bytes,
+                "failed_jobs" => &self.failed_jobs,
+                _ => unreachable!("a Disk counter"),
+            };
+            metric.inc(&self.label_values(extra), delta);
+        }
+    }
+
+    /// Export the scheduler's observations and the executor's.
+    pub fn record(&mut self, scheduler: &DiskSchedulerStats, io: &DiskExecutorStats) {
+        for (resource, value) in [
+            ("operations", scheduler.operations),
+            ("held_host_blocks", scheduler.held_host_blocks),
+            ("queued_cleanings", scheduler.queued_cleanings),
+            ("waiting_requests", scheduler.waiting_requests),
+            ("ready_requests", scheduler.ready_requests),
+            ("disk_blocks", scheduler.disk_blocks),
+            ("free_disk_parents", scheduler.free_disk_parents),
+        ] {
+            self.resources.set(&self.label_values(&[resource]), value);
+        }
+        for (direction, result, value) in [
+            ("write", "success", scheduler.written_blocks),
+            ("write", "failure", scheduler.failed_writes),
+            ("write", "skipped", scheduler.dropped_cleanings),
+            ("read", "success", scheduler.read_blocks),
+            ("read", "failure", scheduler.failed_reads),
+        ] {
+            self.increment("blocks", value, &[direction, result]);
+        }
+        self.increment("expirations", scheduler.wait_timeouts, &["waiting"]);
+        self.increment("expirations", scheduler.ready_expirations, &["ready"]);
+        self.increment("io_bytes", io.read_bytes, &["read"]);
+        self.increment("io_bytes", io.write_bytes, &["write"]);
+        self.increment("failed_jobs", io.failed_jobs, &[]);
+        for (state, value) in [
+            ("queued_read", io.queued_read_bytes),
+            ("queued_write", io.queued_write_bytes),
+            ("inflight", io.inflight_bytes),
+        ] {
+            self.queued_bytes.set(&self.label_values(&[state]), value);
         }
     }
 }

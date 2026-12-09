@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace import (
 
 from tokenspeed.runtime.layers.attention.ascend_qcp_prefill import (
     AscendQCPPrefill,
+    prepare_qcp_prefill_gather_metadata,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 
@@ -249,3 +250,113 @@ def test_prefill_rejects_mismatched_request_lengths():
                 has_index=True,
             ),
         )
+
+
+def test_prefill_skips_direct_current_pages_in_history_gather():
+    # 4 requests sharing 8 prefix pages (1024 tokens) + 4 distinct current pages each (512 tokens).
+    page_size, degree = 128, 8
+    prefix_pages = list(range(1, 9))
+    table_rows = []
+    next_page = 9
+    for _ in range(4):
+        cur_pages = list(range(next_page, next_page + 4))
+        next_page += 4
+        table_rows.append(prefix_pages + cur_pages)
+    table = torch.tensor(table_rows, dtype=torch.int32)
+    metadata = PrefillMetadata(
+        torch.tensor([512, 512, 512, 512], dtype=torch.int32),
+        torch.tensor([1024, 1024, 1024, 1024], dtype=torch.int32),
+        table,
+    )
+    layout = AscendQCPPrefillWorkspaceLayout(
+        current_capacity=2048,
+        null_rows=128,
+        history_capacity=8192,
+        degree=degree,
+        has_index=True,
+    )
+    placement = CachePlacement(128, 64, tuple(range(degree)), 0)
+    plan = prepare_prefill(
+        metadata,
+        placement,
+        degree=degree,
+        rank=0,
+        page_size=page_size,
+        topk=2048,
+        local_cache_pages=64,
+        options=layout,
+    )
+    # Only the 8 shared prefix pages are gathered; all 16 direct current pages are skipped.
+    assert sum(plan.history_counts) == 8 * page_size
+    assert plan.current_direct.all()
+    assert (plan.patch_slots == -1).all()
+
+    # Default prepare_qcp_prefill_gather_metadata retains current pages for post-write callers.
+    _, _, full_counts = prepare_qcp_prefill_gather_metadata(
+        table,
+        [512, 512, 512, 512],
+        [1024, 1024, 1024, 1024],
+        placement=placement,
+        page_size=page_size,
+        local_pages=64,
+        degree=degree,
+        rank=0,
+        layout=layout,
+        device="cpu",
+        columns=table.shape[1],
+    )
+    assert sum(full_counts) == (8 + 16) * page_size
+
+    # Mixed aligned + trailing partial page: keep col 0 (prefix) and col 3 (partial), skip cols 1-2.
+    partial_table = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
+    partial_meta = PrefillMetadata(
+        torch.tensor([300], dtype=torch.int32),
+        torch.tensor([128], dtype=torch.int32),
+        partial_table,
+    )
+    partial_plan = prepare_prefill(
+        partial_meta,
+        None,
+        degree=1,
+        rank=0,
+        page_size=128,
+        topk=2048,
+        local_cache_pages=16,
+        options=AscendQCPPrefillWorkspaceLayout(
+            current_capacity=512,
+            null_rows=128,
+            history_capacity=2048,
+            degree=1,
+            has_index=True,
+        ),
+    )
+    assert sum(partial_plan.history_counts) == 2 * 128
+    assert partial_plan.current_direct[:256].all()
+    assert not partial_plan.current_direct[256:].any()
+    assert (partial_plan.patch_slots[256:] >= 128).all()
+
+
+def test_prefill_rejects_unsupported_degree_and_page_size_at_init():
+    layout = AscendQCPPrefillWorkspaceLayout(
+        current_capacity=128,
+        null_rows=128,
+        history_capacity=1024,
+        degree=1,
+        has_index=True,
+    )
+    for bad_degree in (0, 17):
+        with pytest.raises(ValueError, match="degree"):
+            AscendQCPPrefill(
+                layout=layout,
+                page_size=128,
+                topk=2048,
+                runtime=SimpleNamespace(degree=bad_degree, rank=0, local_rows=1024),
+            )
+    for bad_page in (32, 256):
+        with pytest.raises(ValueError, match="page_size"):
+            AscendQCPPrefill(
+                layout=layout,
+                page_size=bad_page,
+                topk=2048,
+                runtime=SimpleNamespace(degree=8, rank=0, local_rows=1024),
+            )

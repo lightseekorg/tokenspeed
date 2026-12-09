@@ -109,6 +109,8 @@ def test_glm_workspace_budget_includes_kda_and_shared_kpool_tails(width):
     recipe.probe_batch_rows = 4
     recipe.server_args.disable_kda_prefill_graph = True
     recipe.server_args.kda_backend = "auto"
+    # ServerArgs' property, which the KDA backend construction reads.
+    recipe.server_args.writes_state_checkpoints_in_forward = False
     linear = config.component(LinearAttnConfig)
     num_layers = recipe.model_config.num_attention_layers
     model = SimpleNamespace(
@@ -556,6 +558,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         speculative_eagle_topk=topk,
         speculative_draft_tree=topk > 1,
         enable_replay_ssm=replay_enabled,
+        enable_deferred_gdn_state=False,
         mamba_ssm_dtype="float32",
     )
 
@@ -678,8 +681,11 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
         )
         return
     # Eight verify rows: shared int64[2] context plus two bf16[4, 3]
-    # conv states; the commit holds two int64 ids per request per layer.
-    assert ple_bytes == (8 * (16 + 2 * 24) + 2 * 2 * 2 * 8 if ple_enabled else 0)
+    # conv states; the commit holds two int64 ids per request per layer, and
+    # each layer also keeps an int64 destination element stride.
+    assert ple_bytes == (
+        8 * (16 + 2 * 24) + 2 * 2 * 2 * 8 + 2 * 8 if ple_enabled else 0
+    )
     assert setup.fixed_workspace_bytes == 128 + ple_bytes  # GDN conv + SSM: 128 B.
 
 
@@ -846,9 +852,10 @@ def test_qwen4_exp_ple_verify_workspace_accepts_uneven_page_strides() -> None:
     assert len(strides) > 1
     # Raised while the commit tables took every layer's stride from the first.
     # Eight verify rows of the int64[2] context and three 9 KiB PLE states,
-    # plus two int64 commit row ids per request and layer.
+    # plus two int64 commit row ids per request and layer; each layer also
+    # keeps an int64 destination element stride.
     assert backend.preallocate_verify_workspace(2, 3) == (
-        8 * (16 + 3 * 9216) + 2 * 2 * 3 * 8
+        8 * (16 + 3 * 9216) + 2 * 2 * 3 * 8 + 3 * 8
     )
 
 
@@ -893,7 +900,14 @@ def test_qwen4_exp_ple_commit_writes_each_layer_at_its_page_stride() -> None:
     for field_id, rows in scratch.items():
         field = arena.field(field_id)
         for page, row in ((2, 1), (5, 7)):
-            torch.testing.assert_close(field[page], rows[row], rtol=0, atol=0)
+            if field_id == context_id:
+                expected = rows[row]
+            else:
+                channels, history = rows.shape[1:]
+                base = row // 4 * 4
+                inputs = rows[base + 1 : row + 1].flatten(1)[:, :channels].T
+                expected = torch.cat((rows[base], inputs), dim=1)[:, -history:]
+            torch.testing.assert_close(field[page], expected, rtol=0, atol=0)
             field[page].view(torch.uint8).fill_(0x5A)
     assert torch.equal(arena.buffer, poisoned)
 
@@ -1802,6 +1816,9 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     from test.runtime.conftest import kimi_recipe
 
     from tokenspeed.runtime.layers.attention import registry
+    from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
+        TRTLLMMLABackend,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 
     base = kimi_recipe(tp_size=8).attn_config
@@ -1863,7 +1880,8 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
     )
 
     # This test resolves NVIDIA backend capabilities without constructing them.
-    # Their modules are not registered on AMD hosts.
+    # Declare every NVIDIA choice explicitly: imports do not register backends,
+    # and the platform catalog omits NVIDIA-only choices on AMD hosts.
     class DCPBackend(AttentionBackend):
         supports_mla_dcp = True
 
@@ -1873,6 +1891,11 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
             name,
             ({registry.AttentionArch.MLA}, DCPBackend),
         )
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY,
+        "trtllm_mla",
+        ({registry.AttentionArch.MLA}, TRTLLMMLABackend),
+    )
     monkeypatch.setattr(registry, "_create_attn_config", create_config)
     monkeypatch.setattr(registry, "profile_available_cache_memory_bytes", profile)
     expected = (
@@ -2016,6 +2039,8 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=external,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,
@@ -2044,6 +2069,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
             max_resident_requests=8,
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
             peer_outbox=None,
+            shared_l2_handle=None,
         )
     budget, rows = sized.value.args
     assert (rows is not None) == probe
@@ -2128,6 +2154,7 @@ def test_the_receive_builds_the_pool_exactly_where_the_budget_left_it_out(
     server_args = SimpleNamespace(
         disaggregation_mode=mode,
         enable_external_encoder=False,
+        epd_embedding_budget_mib=None,
         mapping=SimpleNamespace(is_first_pp_rank=True),
     )
     facts = SimpleNamespace(

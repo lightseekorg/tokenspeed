@@ -60,7 +60,7 @@ def indexer_topk_prefill(
     ``index_topk`` candidates lists them in order and pads with -1.
 
     Args:
-        logits: FP32 ``[rows, columns]`` CUDA scores.
+        logits: FP32 or BF16 ``[rows, columns]`` CUDA scores.
         row_starts: Contiguous int32 ``[rows]`` first candidate column.
         row_ends: Contiguous int32 ``[rows]`` end (exclusive) of the candidates.
         indices: int32 ``[rows, >= index_topk]`` output. Rows are written

@@ -53,9 +53,7 @@ def _make_gdot128_weight_alias(
     """Expose gdot128 storage as ``(E, N, K/2)`` without copying it.
 
     ``preserve_logical_k`` drops physical K padding; stage 2 retains it because
-    its activation is padded with zeros to the same width. The package kernels use the
-    ``is_gdot128_shuffled`` marker to apply gdot128 byte addressing instead of
-    interpreting the storage as a 16x16 shuffle.
+    its activation is padded with zeros to the same width.
     """
     if weight.ndim != 3 or not bool(
         getattr(weight, "is_shuffled_for_gluon_dot", False)
@@ -74,8 +72,6 @@ def _make_gdot128_weight_alias(
     )
     if hasattr(torch, "float4_e2m1fn_x2"):
         alias = alias.view(torch.float4_e2m1fn_x2)
-    alias.is_shuffled = True
-    alias.is_gdot128_shuffled = True
     return alias
 
 

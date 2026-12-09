@@ -29,9 +29,7 @@ from tokenspeed_kernel.ops.attention.mla.ascend import (
     ascend_mla_dcp_kernels,
     prepare_ascend_mla_qcp_prefill,
 )
-from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.layers.attention.ascend_qcp_prefill import (
     AscendQCPPrefill,
     AscendQCPPrefillBackend,
@@ -46,7 +44,6 @@ from tokenspeed.runtime.layers.attention.dcp.ascend import (
     AscendDCPMetadata,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 
 def ascend_mla_prefill_backend(backend):
@@ -109,6 +106,10 @@ class AscendMLABackend(AscendQCPPrefillBackend, MLAAttnBackend):
         super().__init__(
             config, replace(spec, backend_name=None), kernel_page_size=kernel_page_size
         )
+        # Native decode returns latent rows; the caller applies the value projection.
+        self.supports_mla_projected_value_decode = False
+        # Native decode attends to the full history of each sequence.
+        self.supports_layer_sliding_window = False
         if config.kvp_size not in (1, 8):
             raise ValueError("Ascend MLA native merge supports DCP1/8")
         self._dcp = AscendDCPContext(
@@ -224,12 +225,15 @@ class AscendMLABackend(AscendQCPPrefillBackend, MLAAttnBackend):
             begin % self.kernel_page_size : begin % self.kernel_page_size + end - begin
         ]
 
-    def configure_runtime(
-        self, *, block_granularity, virtual_block_count, shard_count, **kwargs
-    ):
-        super().configure_runtime(**kwargs)
+    def _configure_cache_geometry(
+        self, *, block_granularity: int, virtual_block_count: int, shard_count: int
+    ) -> None:
         if shard_count != self._dcp.degree:
             raise ValueError("MLA cache sharding and DCP group disagree")
+        if block_granularity < self.kernel_page_size or (
+            block_granularity % self.kernel_page_size
+        ):
+            raise ValueError("MLA ownership blocks must contain whole kernel pages")
         self._placement = CachePlacement(
             block_granularity, virtual_block_count, self._dcp.ranks, self._dcp.rank
         )
@@ -356,7 +360,3 @@ class AscendMLABackend(AscendQCPPrefillBackend, MLAAttnBackend):
         empty = visible.flatten()[:, None] == 0
         lse = torch.where(empty, -torch.inf, lse)
         return self._dcp.combine(output, lse, merge=self._merge_partials).flatten(1)
-
-
-if current_platform().is_npu:
-    register_backend("tokenspeed_mla", {AttentionArch.MLA}, AscendMLABackend)

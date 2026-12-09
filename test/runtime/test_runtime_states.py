@@ -212,6 +212,10 @@ def _scheduled_batch():
     """Two prompts' first forward, as the scheduler plans it."""
     kinds = {"state": ts.AttnKind.State, "full_history": ts.AttnKind.Full}
     config = make_config(
+        prefix_cache_evict_policy="lru",
+        prefix_cache_gds_prefill_cost=None,
+        prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=_PAGES,
         max_scheduled_tokens=64,
         max_batch_size=2,
@@ -227,6 +231,8 @@ def _scheduled_batch():
         host_write_policy="write_through",
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
         storage_config=None,
         enable_kv_cache_events=False,
         decode_input_tokens=1,
@@ -243,6 +249,8 @@ def _scheduled_batch():
         ],
         enable_mixed_prefill_decode=False,
         prefix_replay_tokens=0,
+        num_disk_pages=0,
+        disk_config=None,
     )
     scheduler = ts.Scheduler(config)
     for i in range(2):
@@ -361,6 +369,7 @@ def test_reused_rid_updates_stop_criteria(
         accepted,
         torch.ones(1, dtype=torch.int32, device=device),
         torch.empty(0, dtype=torch.int32, device=device),
+        torch.zeros(1, dtype=torch.int32, device=device),
         num_extends=0,
         num_prefill_outputs=0,
         decode_width=1,
@@ -379,3 +388,77 @@ def test_reused_rid_updates_stop_criteria(
     # while a later overlapped forward is still draining.
     states.bind_stop_criteria([3], [0], [new_criteria])
     assert states.stopped[0].item() == expected_stopped
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_binding_reports_the_slots_that_change_admission(device):
+    """The slots a binding hands to a new admission are the ones whose
+    backend working state the executor clears (``reset_request_workspace``);
+    a slot its admission keeps is not reported again."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    states = RuntimeStates(4, 32, 32, 1, device)
+    criteria = StopCriteria((), 9)
+
+    first = states.bind_stop_criteria([1, 2], [0, 3], [criteria, criteria])
+    assert first.device.type == torch.device(device).type
+    assert first.tolist() == [0, 3]
+    assert states.bind_stop_criteria([1, 2], [0, 3], [criteria, criteria]) is None
+    # Slot 3 starts a new admission; slot 0 keeps its own.
+    assert states.bind_stop_criteria([1, 5], [0, 3], [criteria, criteria]).tolist() == [
+        3
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target_device", "pin_available", "expected_pin"),
+    [
+        ("cpu", True, False),
+        ("xpu:0", True, True),
+        ("xpu:0", False, False),
+    ],
+)
+def test_bind_stop_criteria_pin_memory_follows_accelerator_availability(
+    monkeypatch, target_device, pin_available, expected_pin
+):
+    from tokenspeed.runtime.execution import runtime_states as rs_module
+    from tokenspeed.runtime.utils import common as common_module
+
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: pin_available)
+    else:
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: pin_available)
+    assert common_module.is_pin_memory_available() is pin_available
+
+    states = RuntimeStates(4, 32, 32, 1, "cpu")
+    states.device = target_device
+    observed_pins: list[bool] = []
+    orig_tensor = torch.tensor
+    orig_full = torch.full
+    orig_empty = torch.empty
+    orig_to = torch.Tensor.to
+
+    def _record(fn):
+        def _wrapped(*args, **kwargs):
+            if "pin_memory" in kwargs:
+                observed_pins.append(bool(kwargs["pin_memory"]))
+                kwargs = {**kwargs, "pin_memory": False}
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    def _fake_to(self, *args, **kwargs):
+        if args and args[0] == target_device:
+            args = ("cpu", *args[1:])
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(rs_module.torch, "tensor", _record(orig_tensor))
+    monkeypatch.setattr(rs_module.torch, "full", _record(orig_full))
+    monkeypatch.setattr(rs_module.torch, "empty", _record(orig_empty))
+    monkeypatch.setattr(torch.Tensor, "to", _fake_to)
+
+    slots = states.bind_stop_criteria([10], [2], [StopCriteria((5, 7), 12)])
+    assert slots.tolist() == [2]
+    assert observed_pins == [expected_pin, expected_pin, expected_pin]
+    assert states.stop_token_ids[2, :2].tolist() == [5, 7]
+    assert states.token_limits[2].item() == 12

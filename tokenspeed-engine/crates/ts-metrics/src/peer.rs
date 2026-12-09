@@ -36,14 +36,23 @@ pub struct QueuedPeerRead {
 }
 
 impl QueuedPeerRead {
-    /// Record a completed transport call. Dropping the guard also retires its bytes.
-    pub fn finish(self, started: Instant, elapsed: Duration, ok: bool) {
+    /// Record a completed transport call: of its bytes, `host_bytes` read from
+    /// the holder's Host pool and `disk_bytes` pushed from its Disk tier, the
+    /// rest read from its Device. Dropping the guard also retires its bytes.
+    pub fn finish(
+        self,
+        started: Instant,
+        elapsed: Duration,
+        host_bytes: u64,
+        disk_bytes: u64,
+        ok: bool,
+    ) {
         self.metrics.shard(
-            &self.holder,
-            self.member,
+            &self,
             started.duration_since(self.queued).as_secs_f64(),
             elapsed.as_secs_f64(),
-            self.bytes,
+            host_bytes,
+            disk_bytes,
             ok,
         );
     }
@@ -73,8 +82,11 @@ pub struct PeerMetrics {
     remaining: Metric,
     snapshot: Metric,
     totals: Metric,
+    decisions: Metric,
+    holder_events: Metric,
     physical: Metric,
     bytes: Metric,
+    source_bytes: Metric,
     outstanding: Metric,
     loads: Mutex<HashMap<(String, usize), u64>>,
 }
@@ -97,31 +109,47 @@ impl PeerMetrics {
                 exporter,
                 "tokenspeed:peer_consumed_tokens",
                 "Remote-only prefix tokens used by a committed prefill, per hinted request including misses.",
-                base, TOKENS,
+                base,
+                TOKENS,
             ),
             error: Metric::histogram(
                 exporter,
                 "tokenspeed:peer_estimation_error_tokens",
                 "Router expected additional peer tokens minus actual consumption for the same request.",
-                &["model_name","app_key","dp_rank","outcome"], &signed,
+                &["model_name", "app_key", "dp_rank", "outcome"],
+                &signed,
             ),
             remaining: Metric::histogram(
                 exporter,
                 "tokenspeed:peer_hard_pin_remaining_seconds",
                 "Time until the hard-pin deadline when it is released or reclaimed.",
-                &["model_name","app_key","dp_rank","outcome"], &[-1.,-0.01,0.,0.01,0.1,0.5,1.,5.,15.,30.,60.,120.],
+                &["model_name", "app_key", "dp_rank", "outcome"],
+                &[-1., -0.01, 0., 0.01, 0.1, 0.5, 1., 5., 15., 30., 60., 120.],
             ),
             stage: Metric::histogram(
                 exporter,
                 "tokenspeed:peer_stage_seconds",
                 "Logical request stage duration. The count by stage and outcome counts completed stage visits.",
-                &["model_name","app_key","dp_rank","stage","outcome"], SECONDS,
+                &["model_name", "app_key", "dp_rank", "stage", "outcome"],
+                SECONDS,
             ),
             snapshot: Metric::gauge(
                 exporter,
                 "tokenspeed:peer_scheduler_state",
                 "Current holder or reader scheduler state.",
                 balance,
+            ),
+            decisions: Metric::counter(
+                exporter,
+                "tokenspeed:peer_decisions",
+                "Reader decision details by reason.",
+                &["model_name", "app_key", "dp_rank", "reason"],
+            ),
+            holder_events: Metric::counter(
+                exporter,
+                "tokenspeed:peer_holder_events",
+                "Lookup, PIN and RELEASE outcomes observed by this source replica.",
+                &["model_name", "app_key", "dp_rank", "outcome"],
             ),
             totals: Metric::counter(
                 exporter,
@@ -133,13 +161,36 @@ impl PeerMetrics {
                 exporter,
                 "tokenspeed:peer_shard_seconds",
                 "Per-rank READ queue wait or transfer service time.",
-                &["model_name","app_key","dp_rank","holder","member","stage","outcome"], SECONDS,
+                &[
+                    "model_name",
+                    "app_key",
+                    "dp_rank",
+                    "holder",
+                    "member",
+                    "stage",
+                    "outcome",
+                ],
+                SECONDS,
             ),
             bytes: Metric::counter(
                 exporter,
                 "tokenspeed:peer_read_bytes",
                 "Payload bytes of successful peer READ calls.",
                 shard,
+            ),
+            source_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:peer_read_source_bytes",
+                "Payload bytes of successful peer READ calls, and of the holder's Disk pages pushed \
+                 with them, by holder memory tier.",
+                &[
+                    "model_name",
+                    "app_key",
+                    "dp_rank",
+                    "holder",
+                    "member",
+                    "source_tier",
+                ],
             ),
             outstanding: Metric::gauge(
                 exporter,
@@ -175,6 +226,18 @@ impl PeerMetrics {
             &[&self.model, &self.app, &self.dp, outcome],
             remaining_us as f64 / 1e6,
         );
+    }
+
+    /// Detail for a reader decision; reason names come from the protocol or scheduler.
+    pub fn decision(&self, reason: &str) {
+        self.decisions
+            .inc(&[&self.model, &self.app, &self.dp, reason], 1.0);
+    }
+
+    /// Count holder replies on the replica owner under the source service's own role.
+    pub fn holder_event(&self, outcome: &str) {
+        self.holder_events
+            .inc(&[&self.model, &self.app, &self.dp, outcome], 1.0);
     }
 
     /// Current scheduler state and changes to native cumulative counters.
@@ -248,8 +311,17 @@ impl PeerMetrics {
     }
 
     /// Separate physical queue delay from time spent in the transport.
-    fn shard(&self, holder: &str, member: usize, queued: f64, elapsed: f64, bytes: u64, ok: bool) {
-        let rank = member.to_string();
+    fn shard(
+        &self,
+        read: &QueuedPeerRead,
+        queued: f64,
+        elapsed: f64,
+        host_bytes: u64,
+        disk_bytes: u64,
+        ok: bool,
+    ) {
+        let holder = read.holder.as_str();
+        let rank = read.member.to_string();
         let l = [&*self.model, &*self.app, &*self.dp, holder, &rank];
         self.physical
             .observe(&[l[0], l[1], l[2], holder, &rank, "queue", "ok"], queued);
@@ -266,7 +338,18 @@ impl PeerMetrics {
             elapsed,
         );
         if ok {
-            self.bytes.inc(&l, bytes as f64);
+            self.bytes.inc(&l, read.bytes as f64);
+            let device_bytes = read.bytes.saturating_sub(host_bytes + disk_bytes);
+            for (tier, bytes) in [
+                ("host", host_bytes),
+                ("disk", disk_bytes),
+                ("device", device_bytes),
+            ] {
+                if bytes > 0 {
+                    self.source_bytes
+                        .inc(&[l[0], l[1], l[2], holder, &rank, tier], bytes as f64);
+                }
+            }
         }
     }
 }

@@ -19,40 +19,18 @@
 // SOFTWARE.
 
 //! The replica's peer endpoint: one PULL socket every other replica pushes
-//! requests and replies to, and PUSH sockets to them (`ts_pd::Sockets`). Each
-//! message is a kind frame and the encoded request or reply.
+//! requests and replies to, and PUSH sockets to them (`ts_pd::Sockets`). A message to rank 0
+//! has two frames: kind and encoded request or reply. A suffixed endpoint adds
+//! a leading four-byte big-endian destination rank. The public listener removes
+//! this frame before delivery to the destination replica.
 
 use std::sync::mpsc;
 
 use bytes::Bytes;
 use ts_pd::{NetError, SendError, Sockets};
 
-use crate::peer::wire::{Malformed, Reply, Request};
-
 const REQUEST: &[u8] = b"q";
 const REPLY: &[u8] = b"r";
-
-/// A message off the endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Inbound {
-    /// Another replica asks this one, as a holder.
-    Request(Request),
-    /// A holder answers this one, as a reader.
-    Reply(Reply),
-}
-
-impl Inbound {
-    /// A message's frames, decoded.
-    pub fn decode(frames: &[Bytes]) -> Result<Self, Malformed> {
-        match frames {
-            [kind, payload] if kind.as_ref() == REQUEST => {
-                Request::decode(payload).map(Inbound::Request)
-            }
-            [kind, payload] if kind.as_ref() == REPLY => Reply::decode(payload).map(Inbound::Reply),
-            _ => Err(Malformed),
-        }
-    }
-}
 
 /// The endpoint.
 pub struct PeerNet {
@@ -76,6 +54,15 @@ pub fn split_endpoint(endpoint: &str) -> Result<(&str, u16), BadEndpoint> {
         return Err(bad());
     }
     Ok((host, port.parse().map_err(|_| bad())?))
+}
+
+/// `host:port`, an IPv6 host in brackets: what [`split_endpoint`] takes.
+pub fn join_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// A message the endpoint could not queue.
@@ -107,24 +94,41 @@ impl PeerNet {
         self.sockets.port()
     }
 
-    /// Queue `request` to the holder at `endpoint`.
-    pub fn request(&self, endpoint: &str, request: &Request) -> Result<(), PeerSendError> {
-        let (host, port) = split_endpoint(endpoint)?;
-        Ok(self.sockets.send(
-            host,
-            port,
-            vec![Bytes::from_static(REQUEST), Bytes::from(request.encode())],
-        )?)
+    /// Route a peer message to its replica leader.
+    pub fn versioned(
+        &self,
+        endpoint: &str,
+        message: &super::v1::Message,
+    ) -> Result<(), PeerSendError> {
+        self.send(
+            endpoint,
+            if message.reply() { REPLY } else { REQUEST },
+            message.encode(),
+        )
     }
 
-    /// Queue `reply` to the reader at `endpoint`.
-    pub fn reply(&self, endpoint: &str, reply: &Reply) -> Result<(), PeerSendError> {
-        let (host, port) = split_endpoint(endpoint)?;
-        Ok(self.sockets.send(
-            host,
-            port,
-            vec![Bytes::from_static(REPLY), Bytes::from(reply.encode())],
-        )?)
+    fn send(
+        &self,
+        endpoint: &str,
+        kind: &'static [u8],
+        payload: Vec<u8>,
+    ) -> Result<(), PeerSendError> {
+        let mut frames = Vec::with_capacity(3);
+        let address = if let Some((address, rank)) = endpoint.split_once('/') {
+            let rank: u32 = rank.parse().map_err(|_| BadEndpoint(endpoint.to_owned()))?;
+            frames.push(Bytes::copy_from_slice(&rank.to_be_bytes()));
+            address
+        } else {
+            endpoint
+        };
+        let (host, port) = split_endpoint(address)?;
+        frames.extend([Bytes::from_static(kind), Bytes::from(payload)]);
+        Ok(self.sockets.send(host, port, frames)?)
+    }
+
+    /// Deliver to a node-local replica through its private loopback socket.
+    pub(super) fn forward(&self, port: u16, frames: Vec<Bytes>) -> Result<(), SendError> {
+        self.sockets.send("127.0.0.1", port, frames)
     }
 }
 
@@ -132,9 +136,19 @@ impl PeerNet {
 mod tests {
     use std::time::Duration;
 
-    use ts_scheduler::PeerLeaseView;
+    use super::super::v1::Message;
 
     use super::*;
+
+    #[test]
+    fn endpoints_join_and_split_back() {
+        assert_eq!(join_endpoint("10.0.0.2", 7100), "10.0.0.2:7100");
+        assert_eq!(join_endpoint("::1", 7100), "[::1]:7100");
+        assert_eq!(
+            split_endpoint(&join_endpoint("::1", 7100)).unwrap(),
+            ("::1", 7100)
+        );
+    }
 
     #[test]
     fn endpoints_split_with_and_without_brackets() {
@@ -151,16 +165,12 @@ mod tests {
         let holder = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
         let (unused, _) = mpsc::channel();
         let reader = PeerNet::start("127.0.0.1", 0, unused).unwrap();
-        let request = Request::Pin {
-            lease: PeerLeaseView {
-                reader: format!("127.0.0.1:{}", reader.port()),
-                id: 3,
-            },
-        };
+        let request = Message::LayoutReq(3, format!("127.0.0.1:{}", reader.port()));
         reader
-            .request(&format!("127.0.0.1:{}", holder.port()), &request)
+            .versioned(&format!("127.0.0.1:{}", holder.port()), &request)
             .unwrap();
         let frames = received.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(Inbound::decode(&frames), Ok(Inbound::Request(request)));
+        assert_eq!(frames[0].as_ref(), REQUEST);
+        assert_eq!(Message::decode(&frames[1], false), Some(request));
     }
 }

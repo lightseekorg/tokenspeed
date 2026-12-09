@@ -134,6 +134,11 @@ def test_extra_slots_reject_invalid_capacity(extra):
 
 
 def test_recipe_prices_residents_without_growing_execution_workspace():
+    from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
+        kda_execution_slot_bytes,
+    )
+
     small = kimi_recipe(max_bs=2)
     expanded = kimi_recipe(max_bs=2)
     expanded.server_args.disaggregation_mode = "decode"
@@ -142,7 +147,20 @@ def test_recipe_prices_residents_without_growing_execution_workspace():
         max_resident_requests=5,
         pd_disaggregation_enabled=True,
     )
+    # Batch-indexed scratch stays sized by max_bs, and so do KDA's retained
+    # records: they live in execution slots (decode permits on a decode
+    # node), which an extra resident waiting for KV or a permit does not
+    # hold. Extra residents add no workspace byte.
     assert expanded.workspace_bytes() == small.workspace_bytes()
+    slot_bytes = kda_execution_slot_bytes(
+        expanded.attn_config, expanded.groups(), draft_token_num=1
+    )
+    assert slot_bytes > 0
+    retained_bytes = RequestSlotLayout(2).capacity * slot_bytes
+    assert small.workspace_bytes() > retained_bytes
+    # Before, each extra resident priced one more slot of records.
+    extra_slots = RequestSlotLayout(5).capacity - RequestSlotLayout(2).capacity
+    assert extra_slots * slot_bytes > 0
     groups = expanded.groups()
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
         capacity_model,
@@ -159,7 +177,7 @@ def test_recipe_prices_residents_without_growing_execution_workspace():
         pages[index]
         for index, (group, _) in enumerate(groups)
         if group.attn_kind == "state"
-    ] == [10, 10, 10]
+    ] == [5, 5, 5]
 
 
 def test_probe_keeps_fabricated_batch_small_with_extra_residents():

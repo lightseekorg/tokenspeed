@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Split-K projection on the FlashInfer CuTe core vendored in ``splitk.py`` (with an
-evict_first weight TMA; policies map padded rows to (M tile, N tile, split K,
-stages); attention owns live slot masks)."""
+"""Split-K projection on the FlashInfer CuTe core vendored in ``splitk.py``.
+``PreparedProjection`` issues an evict_first weight TMA through a device tensor map
+(policies map padded rows to (M tile, N tile, split K, stages); attention owns live
+slot masks); ``project`` runs one tactic with no prepared state: every TMA
+descriptor is a kernel parameter."""
 
 from functools import cache
 
@@ -11,6 +13,11 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
+from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
+    _SMEM_CAPACITY_BYTES,
+    _max_ab_stages_for,
+)
+from tokenspeed_kernel.platform import pdl_enabled
 
 from ..common.host import architecture
 from ..common.host import stream as current_stream
@@ -28,7 +35,7 @@ def matrix_view(tensor, *, output=False):
 
 
 @cache
-def compile_projection(tactic, output_dtype, arch):
+def compile_projection(tactic, output_dtype, arch, *, device_weight_map, enable_pdl):
     """Code-only cache; weights, descriptors and activation pointers stay private."""
 
     def fake(leading, dtype=cutlass.BFloat16):
@@ -38,9 +45,39 @@ def compile_projection(tactic, output_dtype, arch):
 
     y = fake(0, cutlass.Float32 if output_dtype == torch.float32 else cutlass.BFloat16)
     split = SplitKTactic(*tactic)
-    kernel = SplitKGemm(tactic=split)
+    kernel = SplitKGemm(
+        tactic=split, device_weight_map=device_weight_map, enable_pdl=enable_pdl
+    )
     args = (fake(1), fake(1), y, y, cutlass.Int64(0), make_fake_stream())
     return cute.experimental.compile(kernel, *args, options=f"--gpu-arch={arch}")
+
+
+def deepest_stages(mma_m, mma_n, split_k):
+    """The most A/B stages ``SplitKGemm`` fits in shared memory beside its mailbox."""
+    tactic = SplitKTactic(mma_m, mma_n, split_k, 0)
+    return _max_ab_stages_for(tactic, _SMEM_CAPACITY_BYTES)
+
+
+def project(x, weight, out, tactic):
+    """``out[M, N] = x[M, K] @ weight[N, K]^T`` in one launch of ``tactic``.
+
+    Args:
+        x: BF16 activations with unit inner stride.
+        weight: BF16 weight with unit inner stride.
+        out: BF16 destination with unit inner stride, stored in 32-bit words.
+        tactic: ``(mma_m, mma_n, split_k, ab_stages)``.
+
+    Returns:
+        ``out``.
+    """
+    arch = architecture(x.device)
+    code = compile_projection(
+        tactic, out.dtype, arch, device_weight_map=False, enable_pdl=pdl_enabled()
+    )
+    y = matrix_view(out, output=True)
+    weight_view, stream = matrix_view(weight), current_stream(x.device)
+    code(weight_view, matrix_view(x), y, y, cutlass.Int64(0), stream)
+    return out
 
 
 def weight_map(weight, rows):
@@ -76,6 +113,7 @@ class PreparedProjection:
             raise ValueError(f"unsupported projection output dtype {output_dtype}")
         self.weight, self.device = weight, weight.device
         self.output_dtype, self.policies = output_dtype, dict(policies)
+        self.enable_pdl = pdl_enabled()
         self.weight_view = matrix_view(weight)
         self.kernels, self.extra, self.maps = {}, {}, {}
 
@@ -83,7 +121,13 @@ class PreparedProjection:
         arch, dtype = architecture(self.device), self.output_dtype
         with torch.accelerator.device_index(self.device.index):
             for batch, tactic in self.policies.items():
-                code = compile_projection(tactic, dtype, arch)
+                code = compile_projection(
+                    tactic,
+                    dtype,
+                    arch,
+                    device_weight_map=True,
+                    enable_pdl=self.enable_pdl,
+                )
                 self.kernels[batch] = code
                 self.extra[batch] = self.weight_map(tactic[0])
         return self

@@ -71,8 +71,15 @@ def _make_cache(x, fmt):
     return cache
 
 
-@pytest.mark.parametrize("heads", [1, 7, 16])
-@pytest.mark.parametrize("with_global", [False, True])
+# Each head count once, with and without the global reader.
+@pytest.mark.parametrize(
+    ("heads", "with_global"),
+    [
+        pytest.param(7, False, id="False-7"),
+        pytest.param(1, True, id="True-1"),
+        pytest.param(16, True, id="True-16"),
+    ],
+)
 def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA/ROCm")
@@ -141,6 +148,54 @@ def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
     assert torch.count_nonzero(out[[1, 4]]).item() == 0
 
 
+@pytest.mark.parametrize("heads", [64, 128])
+def test_compact_workspace_with_absent_rows_matches_gather_softmax(heads):
+    """Check sparse prefill with a compact workspace and absent rows.
+
+    The DSpark window workspace (width 133, not a whole 32-row tile) with -1
+    rows inside the width runs the gfx950 sparse prefill kernel.
+    """
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 compact-workspace route")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    torch.manual_seed(44)
+    device = torch.device("cuda:0")
+    requests, verify, width = 9, 5, 133
+    tokens = requests * verify
+    q = torch.randn((tokens, heads, 512), dtype=torch.bfloat16, device=device)
+    kv = torch.randn((requests * width, 1, 512), dtype=torch.bfloat16, device=device)
+    rows = torch.arange(requests * width, dtype=torch.int32, device=device)
+    rows = rows.view(requests, width)
+    rows.masked_fill_(torch.rand((requests, width), device=device) < 0.3, -1)
+    rows[0] = -1
+    indices = rows[:, None, :].expand(-1, verify, -1).reshape(tokens, width)
+    sink = torch.linspace(-2, 2, heads, dtype=torch.float32, device=device)
+    out = selected.launch_gluon_dsv41_selected_attention_gfx950(
+        q,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        sink,
+        512**-0.5,
+        None,
+        256,
+        None,
+        kv,
+        indices,
+    )
+    gathered = kv[indices.clamp_min(0).long(), 0].float()
+    logits = torch.bmm(q.float(), gathered.transpose(1, 2)) * 512**-0.5
+    logits.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+    logits = torch.cat((logits, sink[None, :, None].expand(tokens, -1, 1)), dim=-1)
+    expected = torch.bmm(logits.softmax(dim=-1)[..., :-1], gathered).bfloat16()
+    torch.testing.assert_close(out, expected, rtol=0.02, atol=0.004)
+    assert torch.count_nonzero(out[:verify]).item() == 0
+
+
 def _arena_cache(rows, fmt, page_pad):
     """Page-planar cache view with an arena-style padded page stride."""
     width = {"swa": 528, "global": 288}[fmt]
@@ -206,19 +261,31 @@ def _padded_query(tokens, real_heads, heads, device, seed):
     return q.to(device), sink.to(device)
 
 
+def _decode_shape(with_rope, tokens, real_heads, heads):
+    return pytest.param(
+        tokens,
+        real_heads,
+        heads,
+        with_rope,
+        id=f"{with_rope}-{tokens}-{real_heads}-{heads}",
+    )
+
+
+# The rope case runs the plain launch too and checks its output through the
+# rope launch's, so every shape runs with rope and one shape also without.
 @pytest.mark.parametrize(
-    ("tokens", "real_heads", "heads"),
+    ("tokens", "real_heads", "heads", "with_rope"),
     [
-        (6, 16, 64),
-        (6, 64, 64),
-        (24, 16, 64),
-        (48, 16, 64),
-        (192, 16, 64),
-        (192, 64, 64),
-        (6, 16, 128),
+        _decode_shape(False, 6, 16, 64),
+        _decode_shape(True, 6, 16, 64),
+        _decode_shape(True, 6, 64, 64),
+        _decode_shape(True, 24, 16, 64),
+        _decode_shape(True, 48, 16, 64),
+        _decode_shape(True, 192, 16, 64),
+        _decode_shape(True, 192, 64, 64),
+        _decode_shape(True, 6, 16, 128),
     ],
 )
-@pytest.mark.parametrize("with_rope", [False, True])
 def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_rope):
     """Split (6, 24, 48 rows) and single-workgroup (192 rows) decode paths.
 

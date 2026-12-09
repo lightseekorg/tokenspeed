@@ -52,7 +52,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const NO_FINISH_LOG: FinishLog = FinishLog {
     enabled: false,
     request_stats: false,
-    ttft_percentage: 0,
 };
 
 /// (rid, input_length, extend_prefix_len, prefill_length)
@@ -70,11 +69,13 @@ fn batch(rows: &[(&str, i32, i32, i32)], num_extends: usize) -> ForwardBatchView
 
 fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
     ForwardResult {
+        full_vocab_topk: None,
         output_tokens: tokens.to_vec(),
         output_lengths: lengths.to_vec(),
         output_logprobs: None,
         output_token_cumulative_probs: None,
         nan_flags: None,
+        request_ends: None,
         next_input_ids: None,
         serving_compiles: None,
         grammar_terminated_at: None,
@@ -98,6 +99,7 @@ fn bench_commit_decode() {
         1,
         Some(1 << 24),
         Role::Plain,
+        false,
         NO_FINISH_LOG,
         false,
         None,
@@ -268,7 +270,15 @@ impl DataPlane for InstantDevice {
         Ok(Vec::new())
     }
 
-    fn release(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+    fn replay_retirement_enabled(&self) -> bool {
+        false
+    }
+
+    fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        unreachable!("no recurrent State in the benchmark")
+    }
+
+    fn release(&mut self, _: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
         Ok(())
     }
 
@@ -302,6 +312,14 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
+    fn check_memory_transition(
+        &mut self,
+        _: &[String],
+        _: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
         unreachable!("no control operation in the benchmark")
     }
@@ -314,8 +332,11 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
-    #[allow(clippy::type_complexity)]
-    fn snapshot_expert_load(&mut self) -> Result<(Vec<Vec<i64>>, Vec<Vec<i32>>), DataPlaneError> {
+    fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
+    fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
         unreachable!("no expert rebalance in the benchmark")
     }
 
@@ -323,12 +344,20 @@ impl DataPlane for InstantDevice {
         unreachable!("no grammar in the benchmark")
     }
 
-    fn epd_publish(&mut self, _: &[ts_pd::LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, _: &[ts_pd::LandedItems]) -> Result<(), DataPlaneError> {
+        unreachable!("no EPD in the benchmark")
+    }
+
+    fn epd_rebuild(&mut self, _: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
         unreachable!("no EPD in the benchmark")
     }
 
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
         unreachable!("no EPD in the benchmark")
+    }
+
+    fn set_expert_recording(&mut self, _: bool) -> Result<(), DataPlaneError> {
+        unreachable!("no expert rebalance in the benchmark")
     }
 
     fn apply_expert_placement(
@@ -412,8 +441,10 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             reasoning: None,
             reasoning_usage: None,
             logprobs: LogprobServability {
+                full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
+                blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
                 lm_head_tp_under_dp: false,
@@ -426,7 +457,9 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         request_token_history: false,
         request_token_history_lookback: None,
         controls: ControlConfig {
+            backup_device_kv: false,
             memory_saver: false,
+            replica_memory_transitions: false,
             memory_regions: Vec::new(),
             shared_weight_version: None,
             allow_reload_forward: false,
@@ -442,6 +475,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             log_spec_accept_lengths: false,
         },
         kv_events: false,
+        epd_admission: None,
         epd_receive_enabled: false,
         eager_grammar: false,
     }
@@ -496,6 +530,7 @@ fn bench_rounds(name: &str, shape: RoundShape) {
             1,
             Some(1 << 24),
             Role::Plain,
+            false,
             NO_FINISH_LOG,
             false,
             None,

@@ -50,11 +50,13 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
     iris_pull_allgather_moe_inputs,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
+    iris_a2a_heads_to_owners,
     iris_a2a_transpose_qkvg,
     iris_fused_a2a_transpose_qkvg_norm_rope,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
     iris_fused_lamport_allreduce_muse_attntail,
+    iris_fused_lamport_twoshot_muse_attntail,
     iris_fused_pull_allgather_muse_attntail,
     iris_fused_sliding_attention_twoshot_muse_attntail,
 )
@@ -72,6 +74,10 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
     iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum,
     iris_fused_routed_rmsnorm_sum_lamport_allgather,
     iris_routed_rmsnorm_weighted_sum_write_through,
+)
+from tokenspeed_kernel.ops.communication._iris.payload import (
+    PAYLOAD_BLOCK,
+    encode_int8_block16,
 )
 from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
     iris_pull_reduce_scatter,
@@ -109,6 +115,15 @@ _MUSE_ROUTED_LAMPORT_TWO_SHOT_MAX_ROWS = 32
 _MUSE_ROW_BOUNDARY_MIN_ROWS = 512
 _MUSE_OWNED_MIN_ROWS = 192
 _MUSE_ROW_SCATTER_PROGRAMS = 24
+# The int8-block16 pull moves 1.25 bytes an element instead of 2, so its
+# 4096-element tiles cover twice the elements of the BF16 tiles and the payload
+# is half as many tiles; it runs more programs to keep enough loads in flight.
+_MUSE_INT8_SCATTER_PROGRAMS = 64
+# Elements one encode program covers.
+_MUSE_ENCODE_BLOCK = 4096
+# Prefill collective payload encodings (``payload`` of the owned-row
+# collectives): BF16 as produced, or INT8 codes with FP32 block-16 scales.
+MUSE_PAYLOADS = ("bf16", "int8-block16")
 _MUSE_ROW_GATHER_PROGRAMS = 128
 _MUSE_TOPK = 8
 _MUSE_ROUTE_WIDTH = 4096
@@ -166,6 +181,7 @@ class MuseIrisState:
         enable_lamport: bool,
         owned_route_max_rows: int,
         intermediate_gather_max_rows: int,
+        int8_payloads: bool,
     ) -> int:
         rows = min(max_numel // _MUSE_BOUNDARY_WIDTH, _MUSE_BOUNDARY_MAX_ROWS)
         size = ProducerAllReduce.heap_bytes(
@@ -184,6 +200,11 @@ class MuseIrisState:
             size += allocation_bytes(
                 (2, _MUSE_ROW_GATHER_PROGRAMS, world_size), torch.uint32
             )
+            if int8_payloads:
+                for shape, dtype in MuseIrisState._int8_payload_buffers(
+                    max_numel, world_size
+                ):
+                    size += allocation_bytes(shape, dtype)
         if owned_route_max_rows:
             size += allocation_bytes(
                 (owned_route_max_rows, _MUSE_TOPK, _MUSE_ROUTE_WIDTH), torch.bfloat16
@@ -210,7 +231,58 @@ class MuseIrisState:
         if MuseIrisState._attntail_supported(world_size, enable_lamport):
             for shape, dtype in MuseIrisState._attntail_buffers(world_size):
                 size += allocation_bytes(shape, dtype)
+        twoshot_rows = MuseIrisState._twoshot_boundary_max_rows(
+            max_numel, world_size=world_size, enable_lamport=enable_lamport
+        )
+        if twoshot_rows:
+            size += allocation_bytes(
+                MuseIrisState._twoshot_boundary_region_shape(twoshot_rows, world_size),
+                torch.bfloat16,
+            )
         return size
+
+    @staticmethod
+    def _twoshot_boundary_max_rows(
+        max_numel: int, *, world_size: int, enable_lamport: bool
+    ) -> int:
+        """Most rows the fused two-shot boundary serves (TP4 gfx950), or 0.
+
+        That is the Lamport two-shot's last whole-rows-a-rank count, if it is
+        past the one-shot boundary's rows.
+        """
+        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+            return 0
+        two_shot = ProducerAllReduce.lamport_two_shot_capacity(
+            max_numel, world_size=world_size, enable_lamport=enable_lamport
+        )
+        rows = two_shot // _MUSE_BOUNDARY_WIDTH // world_size * world_size
+        return rows if rows > _MUSE_BOUNDARY_MAX_ROWS else 0
+
+    @staticmethod
+    def _twoshot_boundary_region_shape(
+        max_rows: int, world_size: int
+    ) -> tuple[int, int, int, int]:
+        """Shape of the fused two-shot boundary's mailbox region.
+
+        [stage][reduce-scatter, all-gather][source rank][shard], sized for
+        max_rows rows.
+        """
+        return (3, 2, world_size, max_rows // world_size * _MUSE_BOUNDARY_WIDTH)
+
+    @staticmethod
+    def _int8_payload_buffers(
+        max_numel: int, world_size: int
+    ) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+        """Return the int8-block16 payload buffers in allocation order.
+
+        They are the codes and scales of a full producer payload, and the
+        payload reduce-scatter's ready flags.
+        """
+        return (
+            ((max_numel,), torch.int8),
+            ((triton.cdiv(max_numel, PAYLOAD_BLOCK),), torch.float32),
+            ((_MUSE_INT8_SCATTER_PROGRAMS, world_size), torch.uint32),
+        )
 
     @staticmethod
     def _attntail_supported(world_size: int, enable_lamport: bool) -> bool:
@@ -290,6 +362,7 @@ class MuseIrisState:
         enable_lamport: bool,
         owned_route_max_rows: int,
         intermediate_gather_max_rows: int,
+        int8_payloads: bool,
     ):
         self._arch = iris_arch_policy()
         self.all_reduce = all_reduce
@@ -299,9 +372,11 @@ class MuseIrisState:
             all_reduce.producer_pull, enable_lamport=enable_lamport
         )
         self.gather = IrisAllGather(all_reduce.producer)
+        # The fused routed Lamport's bound against the separate routed norm
+        # plus two-shot was measured at TP8; TP4 keeps the one-shot window.
         self.routed_lamport_max_rows = (
             _MUSE_ROUTED_LAMPORT_TWO_SHOT_MAX_ROWS
-            if self.reduction.lamport_two_shot_max_numel
+            if self.world_size == 8 and self.reduction.lamport_two_shot_max_numel
             else self.reduction.lamport_max_numel // _MUSE_ROUTE_WIDTH
         )
         peers = all_reduce.peers
@@ -350,6 +425,23 @@ class MuseIrisState:
             if self.row_boundary_supported
             else None
         )
+        # int8-block16 payloads of the owned-row collectives (payload.py): the
+        # codes and scales peers pull instead of BF16 rows, and the ready
+        # flags of their reduce-scatter's wider grid.
+        self.payload_codes, self.payload_scales, self.payload_scatter_flags = (
+            [
+                peers.ctx.zeros(shape, dtype=dtype)
+                for shape, dtype in self._int8_payload_buffers(
+                    capacity, self.world_size
+                )
+            ]
+            if int8_payloads and self.row_boundary_supported
+            else (None, None, None)
+        )
+        # The token owners' gate columns for the attention heads they gate
+        # themselves (owned_gate_columns); prepared on request because only
+        # --owned-attention-output all-to-all uses it (prepare_owned_gate).
+        self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
         # Expert TP8 completes routes on token owners, normalizes there and
@@ -362,7 +454,7 @@ class MuseIrisState:
             self.reduction.lamport_two_shot_max_numel
             // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
             + 1
-            if self.reduction.lamport_two_shot_max_numel
+            if self.world_size == 8 and self.reduction.lamport_two_shot_max_numel
             else None
         )
         self.owned_route_input = (
@@ -490,6 +582,43 @@ class MuseIrisState:
             self.attntail_counters = torch.zeros(
                 _MUSE_ATTNTAIL_MAX_ROWS // 8 * 2, dtype=torch.int32, device=peers.device
             )
+        # The fused two-shot boundary (all_reduce_symmetric_boundary past the
+        # one-shot's rows): its own mailbox region, so the plain two-shot's
+        # region and stage counters stay untouched, one stage word per sender
+        # program and one per (owner, row slot) finisher. Its senders cover
+        # 2048 elements each, so they cannot share the plain two-shot's
+        # per-128-element stage words.
+        self.twoshot_boundary_max_rows = self._twoshot_boundary_max_rows(
+            capacity, world_size=self.world_size, enable_lamport=enable_lamport
+        )
+        self.twoshot_boundary_region: torch.Tensor | None = None
+        self.twoshot_boundary_peers: tuple[int, ...] | None = None
+        self.twoshot_boundary_sender_epochs: torch.Tensor | None = None
+        self.twoshot_boundary_finisher_epochs: torch.Tensor | None = None
+        if self.twoshot_boundary_max_rows:
+            self.twoshot_boundary_region = peers.ctx.empty(
+                self._twoshot_boundary_region_shape(
+                    self.twoshot_boundary_max_rows, self.world_size
+                ),
+                dtype=torch.bfloat16,
+            )
+            # Empty two-shot words: low half +0, high half -0 (0x80000000),
+            # iris_lamport_twoshot_clear's marker.
+            self.twoshot_boundary_region.view(torch.int32).fill_(-(2**31))
+            base = peers.addresses[peers.rank]
+            self.twoshot_boundary_peers = tuple(
+                address + self.twoshot_boundary_region.data_ptr() - base
+                for address in peers.addresses[: self.world_size]
+            )
+            self.twoshot_boundary_sender_epochs = torch.zeros(
+                self.twoshot_boundary_max_rows, dtype=torch.int32, device=peers.device
+            )
+            # [owner][row slot], row slot < max rows / world size.
+            self.twoshot_boundary_finisher_epochs = torch.zeros(
+                self.world_size * (self.twoshot_boundary_max_rows // self.world_size),
+                dtype=torch.int32,
+                device=peers.device,
+            )
 
     def reduce(self, tensor: torch.Tensor) -> torch.Tensor:
         """Reduce an ordinary tensor in place using the prepared TP4/TP8 policy.
@@ -543,6 +672,31 @@ class MuseIrisState:
             <= self.all_reduce.producer_direct_max_numel
         )
 
+    def _int8_block16(self, payload: str) -> bool:
+        """Whether an owned-row collective's payload travels as int8-block16.
+
+        That is INT8 codes with block-16 scales; ``payload`` is one of
+        MUSE_PAYLOADS.
+        """
+        if payload not in MUSE_PAYLOADS:
+            raise ValueError(f"unknown collective payload {payload!r}")
+        if payload == "int8-block16" and self.payload_codes is None:
+            raise RuntimeError("int8-block16 payloads were not prepared")
+        return payload == "int8-block16"
+
+    def _encode_payload(self, tensor: torch.Tensor) -> None:
+        """Encode a contiguous BF16 payload into the int8-block16 buffers."""
+        elements = tensor.numel()
+        assert elements % PAYLOAD_BLOCK == 0 and elements <= self.payload_codes.numel()
+        encode_int8_block16[(triton.cdiv(elements, _MUSE_ENCODE_BLOCK),)](
+            tensor,
+            self.payload_codes,
+            self.payload_scales,
+            elements,
+            BLOCK=_MUSE_ENCODE_BLOCK,
+            num_warps=8,
+        )
+
     def acquire_owned_qkvg_output(self, rows: int) -> torch.Tensor:
         """Borrow the producer prefix until the QKVG transpose has completed."""
         assert self.can_use_owned_rows(rows)
@@ -552,12 +706,16 @@ class MuseIrisState:
         return self.all_reduce.producer.data[:elements].view(local_rows, 18432)
 
     def all_to_all_transpose_qkvg(
-        self, tensor: torch.Tensor, rows: int
+        self, tensor: torch.Tensor, rows: int, *, payload: str, gate: bool
     ) -> torch.Tensor:
         """Turn owned token rows into this rank's Q/K/V/gate head shard for all tokens.
 
         The source must be the completed producer-direct QKVG projection. The
         result owns its storage; the transpose exit protects input reuse by O.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. ``gate``:
+        return [rows, 18432 / world_size] Q/K/V/gate; otherwise
+        [rows, 10240 / world_size] Q/K/V, the gate staying with the token
+        owners (``owned_gate_columns``).
         """
         expected = self.acquire_owned_qkvg_output(rows)
         assert (
@@ -565,22 +723,131 @@ class MuseIrisState:
         )
         assert tensor.is_contiguous() and tensor.dtype == torch.bfloat16
         assert tensor.device == self.all_reduce.device
+        int8_block16 = self._int8_block16(payload)
+        if int8_block16:
+            self._encode_payload(tensor)
+        width = (18432 if gate else 10240) // self.world_size
         output = torch.empty(
-            (rows, 18432 // self.world_size),
-            dtype=tensor.dtype,
-            device=self.all_reduce.device,
+            (rows, width), dtype=tensor.dtype, device=self.all_reduce.device
         )
         iris_a2a_transpose_qkvg[(_MUSE_ROW_GATHER_PROGRAMS,)](
-            tensor,
+            self.payload_codes if int8_block16 else tensor,
+            self.payload_scales if int8_block16 else None,
             output,
             self.row_gather_flags,
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
             RANK=self.all_reduce.rank_in_group,
+            WIDTH=width,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             BLOCK=2048,
             NUM_WARPS=4,
+            INT8_BLOCK16=int8_block16,
             num_warps=4,
+            WAIT_VMEM=self._arch.wait_vmem,
+        )
+        return output
+
+    def prepare_owned_gate(self) -> None:
+        """Allocate the token owners' gate buffer once, for every row count
+        the owned-row layout serves.
+
+        Called while the model prepares its collectives, before the KV cache
+        is sized, so each layer's gate reuses this storage instead of
+        allocating its own: [ceil(owned-row limit / world_size), 8192] BF16.
+        """
+        if self.owned_gate is not None:
+            return
+        max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
+        self.owned_gate = torch.empty(
+            (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
+            dtype=torch.bfloat16,
+            device=self.all_reduce.device,
+        )
+
+    def acquire_owned_gate(self, rows: int) -> torch.Tensor:
+        """Borrow the token owners' gate rows, [ceil(rows / world_size), 8192].
+
+        A view of the buffer ``prepare_owned_gate`` allocated; every layer
+        reuses it, so consume it before the next layer's attention.
+        """
+        assert self.owned_gate is not None and self.can_use_owned_rows(rows)
+        return self.owned_gate[: triton.cdiv(rows, self.world_size)]
+
+    def owned_gate_columns(self, tensor: torch.Tensor, rows: int) -> torch.Tensor:
+        """Copy this rank's owned rows of every rank's gate out of the QKVG
+        projection, for the owner to gate the heads ``all_to_all_heads_to_owners``
+        returns.
+
+        tensor is the producer-direct QKVG projection the transposes read
+        (``acquire_owned_qkvg_output``); the copy outlives the producer's
+        reuse. Returns the ``acquire_owned_gate`` view [ceil(rows /
+        world_size), 8192], rank r's gate at columns r * 8192 / world_size
+        like the returned heads, zero padding rows (their heads are zero too).
+        """
+        local_rows = triton.cdiv(rows, self.world_size)
+        assert tensor.shape == (local_rows, 18432) and tensor.is_contiguous()
+        bundles = tensor.view(local_rows, self.world_size, 18432 // self.world_size)
+        gate = self.acquire_owned_gate(rows)
+        gate.view(local_rows, self.world_size, -1).copy_(
+            bundles[:, :, 10240 // self.world_size :]
+        )
+        valid = max(
+            0, min(local_rows, rows - self.all_reduce.rank_in_group * local_rows)
+        )
+        gate[valid:].zero_()
+        return gate
+
+    def all_to_all_heads_to_owners(
+        self, heads: torch.Tensor, rows: int
+    ) -> torch.Tensor:
+        """Turn this rank's attention heads of all rows into owned rows of all heads.
+
+        heads is BF16 [rows, 8192 / world_size], this rank's attention output. Returns [ceil(rows / world_size), 8192] for this rank's token
+        rows, rank r's heads at columns r * 8192 / world_size, zero padding
+        rows: the input of the full output projection on the token owner.
+        The heads pass through the producer prefix, which the exchange's exit
+        frees for the next producer.
+        """
+        if not self.can_use_owned_rows(rows):
+            raise ValueError(
+                f"all_to_all_heads_to_owners: {rows} rows are outside the owned-row "
+                f"layout this state was prepared for"
+            )
+        width = _MUSE_BOUNDARY_WIDTH // self.world_size
+        if heads.shape != (rows, width) or heads.dtype != torch.bfloat16:
+            raise ValueError(
+                f"all_to_all_heads_to_owners: heads must be BF16 [{rows}, {width}], "
+                f"got {heads.dtype} {tuple(heads.shape)}"
+            )
+        assert heads.device == self.all_reduce.device
+        source = self.all_reduce.producer.data[: rows * width].view(rows, width)
+        source.copy_(heads)
+        local_rows = triton.cdiv(rows, self.world_size)
+        output = torch.empty(
+            (local_rows, _MUSE_BOUNDARY_WIDTH),
+            dtype=heads.dtype,
+            device=self.all_reduce.device,
+        )
+        valid = max(
+            0, min(local_rows, rows - self.all_reduce.rank_in_group * local_rows)
+        )
+        # The exchange leaves padding rows unwritten; zeros keep their
+        # projection finite.
+        output[valid:].zero_()
+        # One wave covers 64 lanes x 8 BF16 of a row.
+        num_warps = width // 512
+        iris_a2a_heads_to_owners[(_MUSE_ROW_GATHER_PROGRAMS,)](
+            source,
+            output,
+            self.row_gather_flags,
+            self.all_reduce.peers.addresses[: self.world_size],
+            rows,
+            RANK=self.all_reduce.rank_in_group,
+            WIDTH=width,
+            FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
             WAIT_VMEM=self._arch.wait_vmem,
         )
         return output
@@ -593,11 +860,17 @@ class MuseIrisState:
         cos_sin_cache: torch.Tensor,
         eps: float,
         q_scale: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        *,
+        payload: str,
+        gate: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Return owned QKVG as contiguous, normalized prefill Q/K and V/gate.
 
         PagedAttention stores these prepared K/V rows through its prologue.
         Peer reads finish before the output projection reuses the input.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. Without
+        ``gate`` the gate is not exchanged and comes back None; the token
+        owners keep it (``owned_gate_columns``).
         """
         expected = self.acquire_owned_qkvg_output(rows)
         assert (
@@ -613,16 +886,20 @@ class MuseIrisState:
         assert cos_sin_cache.ndim == 2 and cos_sin_cache.shape[1] in (0, 64)
         assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous()
         assert cos_sin_cache.device == self.all_reduce.device
+        int8_block16 = self._int8_block16(payload)
+        if int8_block16:
+            self._encode_payload(tensor)
         outputs = tuple(
             torch.empty(
                 (rows, width // self.world_size),
                 dtype=tensor.dtype,
                 device=self.all_reduce.device,
             )
-            for width in (8192, 1024, 1024, 8192)
-        )
+            for width in ((8192, 1024, 1024, 8192) if gate else (8192, 1024, 1024))
+        ) + (() if gate else (None,))
         iris_fused_a2a_transpose_qkvg_norm_rope[(_MUSE_ROW_GATHER_PROGRAMS,)](
-            tensor,
+            self.payload_codes if int8_block16 else tensor,
+            self.payload_scales if int8_block16 else None,
             *outputs,
             positions,
             cos_sin_cache,
@@ -632,9 +909,11 @@ class MuseIrisState:
             RANK=self.all_reduce.rank_in_group,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             ROPE=cos_sin_cache.shape[1] == 64,
+            GATE=gate,
             EPS=eps,
             Q_SCALE=q_scale,
             NUM_WARPS=8,
+            INT8_BLOCK16=int8_block16,
             num_warps=8,
             enable_fp_fusion=False,
             WAIT_VMEM=self._arch.wait_vmem,
@@ -650,31 +929,56 @@ class MuseIrisState:
             local_rows, width
         )
 
-    def reduce_scatter_owned_rows(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Reduce full BF16 rows and finish all peer reads before returning."""
+    def reduce_scatter_owned_rows(
+        self, tensor: torch.Tensor, *, payload: str
+    ) -> torch.Tensor:
+        """Reduce full BF16 rows and finish all peer reads before returning.
+
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull.
+        """
         rows, width = tensor.shape
         assert self.can_use_owned_rows(rows) and width in (4096, 8192)
         assert tensor.is_contiguous() and tensor.dtype == torch.bfloat16
         assert tensor.device == self.all_reduce.device
-        if tensor.data_ptr() != self.all_reduce.producer.data.data_ptr():
+        int8_block16 = self._int8_block16(payload)
+        if int8_block16:
+            self._encode_payload(tensor)
+        elif tensor.data_ptr() != self.all_reduce.producer.data.data_ptr():
             self.all_reduce.producer.data[: tensor.numel()].copy_(tensor.view(-1))
+        return self._pull_reduce_scatter(
+            rows, width, int8_block16=int8_block16, writes_through=False
+        )
+
+    def _pull_reduce_scatter(
+        self, rows: int, width: int, *, int8_block16: bool, writes_through: bool
+    ) -> torch.Tensor:
+        """Reduce producer BF16 rows, or their int8-block16 payload, to owners.
+
+        Each token owner receives its rows' sums in pull scratch.
+        """
         local_rows = triton.cdiv(rows, self.world_size)
         output = self.all_reduce.producer_pull.scratch[: local_rows * width].view(
             local_rows, width
         )
-        iris_pull_reduce_scatter[(_MUSE_ROW_SCATTER_PROGRAMS,)](
-            self.all_reduce.producer.data,
+        programs = (
+            _MUSE_INT8_SCATTER_PROGRAMS if int8_block16 else _MUSE_ROW_SCATTER_PROGRAMS
+        )
+        iris_pull_reduce_scatter[(programs,)](
+            self.payload_codes if int8_block16 else self.all_reduce.producer.data,
+            self.payload_scales if int8_block16 else None,
             output,
-            self.row_scatter_flags,
+            self.payload_scatter_flags if int8_block16 else self.row_scatter_flags,
             self.all_reduce.peers.addresses[: self.world_size],
             ROWS=rows,
             RANK=self.all_reduce.rank_in_group,
             WIDTH=width,
-            BLOCK=2048,
-            PROGRAMS=_MUSE_ROW_SCATTER_PROGRAMS,
+            # One int8-block16 tile moves the bytes of a 2048-element BF16 one.
+            BLOCK=4096 if int8_block16 else 2048,
+            PROGRAMS=programs,
             NUM_WARPS=4,
             EXIT_BARRIER=True,
-            PRODUCER_WRITES_THROUGH=False,
+            PRODUCER_WRITES_THROUGH=writes_through,
+            INT8_BLOCK16=int8_block16,
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
@@ -723,6 +1027,7 @@ class MuseIrisState:
         # Partition whole tokens: all eight routes must reach the same owner.
         iris_pull_reduce_scatter[(_MUSE_ROW_SCATTER_PROGRAMS,)](
             staged,
+            None,
             output,
             self.owned_route_scatter_flags,
             self.all_reduce.peers.addresses[: self.world_size],
@@ -734,6 +1039,7 @@ class MuseIrisState:
             NUM_WARPS=4,
             EXIT_BARRIER=True,
             PRODUCER_WRITES_THROUGH=False,
+            INT8_BLOCK16=False,
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
@@ -749,11 +1055,14 @@ class MuseIrisState:
         norm_weight: torch.Tensor,
         eps: float,
         weight_offset: float,
+        *,
+        payload: str,
     ) -> torch.Tensor | None:
         """Normalize and weight expert routes, then reduce to this rank's rows.
 
         Expert inputs must not overlap the shared producer buffer. The result
         borrows pull scratch until the next producer or collective call.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull.
         """
         if not (
             num_tokens >= 192
@@ -785,40 +1094,33 @@ class MuseIrisState:
             or value.data_ptr() >= end
             for value in (routes, route_map, route_weights, norm_weight)
         ), "expert inputs must not alias the owned routed-sum prefix"
+        int8_block16 = self._int8_block16(payload)
+        # With int8-block16 the sum writes the payload codes and scales itself
+        # (the pulls read only those), saving the BF16 rows' store and the
+        # separate encode; its ordinary stores publish with release ordering.
         iris_routed_rmsnorm_weighted_sum_write_through[(num_tokens,)](
             routes,
             route_map,
             route_weights,
             norm_weight,
             self.all_reduce.producer.data,
+            self.payload_codes if int8_block16 else None,
+            self.payload_scales if int8_block16 else None,
             routes.stride(0),
             EPS=eps,
             WEIGHT_OFFSET=weight_offset,
+            INT8_BLOCK16=int8_block16,
             num_warps=8,
             WAIT_STORES=self._arch.wait_stores,
         )
-        local_rows = triton.cdiv(num_tokens, self.world_size)
-        output = self.all_reduce.producer_pull.scratch[: local_rows * 4096].view(
-            local_rows, 4096
+        # Otherwise the local producer uses write-through stores; peer reads
+        # need no cache writeback.
+        return self._pull_reduce_scatter(
+            num_tokens,
+            4096,
+            int8_block16=int8_block16,
+            writes_through=not int8_block16,
         )
-        # The local producer uses write-through stores; peer reads need no cache writeback.
-        iris_pull_reduce_scatter[(_MUSE_ROW_SCATTER_PROGRAMS,)](
-            self.all_reduce.producer.data,
-            output,
-            self.row_scatter_flags,
-            self.all_reduce.peers.addresses[: self.world_size],
-            ROWS=num_tokens,
-            RANK=self.all_reduce.rank_in_group,
-            WIDTH=4096,
-            BLOCK=2048,
-            PROGRAMS=_MUSE_ROW_SCATTER_PROGRAMS,
-            NUM_WARPS=4,
-            EXIT_BARRIER=True,
-            PRODUCER_WRITES_THROUGH=True,
-            num_warps=4,
-            WAIT_VMEM=self._arch.wait_vmem,
-        )
-        return output
 
     def can_gather_expert_intermediate(self, rows: int) -> bool:
         """Whether expert TP prefill of ``rows`` tokens exchanges intermediates.
@@ -1220,6 +1522,23 @@ class MuseIrisState:
         )
         return result, output_ids, output_weights
 
+    def _twoshot_boundary_serves(self, rows: int) -> bool:
+        """Whether the fused two-shot boundary takes rows.
+
+        Only past the one-shot boundary's rows, and only where the unfused
+        path reduces with the Lamport two-shot, whose sum order it keeps. The
+        rows must split into whole rows a rank: a finisher reads its row from
+        one shard's all-gather slot, and with rows % world_size != 0 a row
+        straddles two shards. Decode and verify rows (8 a request) always
+        split; other counts fall back to the two-shot and the separate
+        boundary kernel, with the same bits.
+        """
+        return (
+            self.boundary_max_rows < rows <= self.twoshot_boundary_max_rows
+            and rows % self.world_size == 0
+            and self.reduction.lamport_two_shot_serves(rows * _MUSE_BOUNDARY_WIDTH)
+        )
+
     def can_all_reduce_symmetric_boundary(
         self,
         branch: torch.Tensor,
@@ -1229,7 +1548,11 @@ class MuseIrisState:
         beta: torch.Tensor,
         pre_weight: torch.Tensor,
     ) -> bool:
-        """Check the measured small push or large row-scatter boundary policy."""
+        """Whether a fused all-reduce + boundary serves these rows.
+
+        Each fused kernel reduces in the order of the all-reduce it replaces at
+        that row count, so the fused result is the unfused one.
+        """
         max_rows = (
             min(self.boundary_max_rows, _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS)
             if post_weight is not None
@@ -1239,6 +1562,10 @@ class MuseIrisState:
             branch.ndim != 2
             or not (
                 0 < branch.shape[0] <= max_rows
+                or (
+                    post_weight is None
+                    and self._twoshot_boundary_serves(branch.shape[0])
+                )
                 or (
                     self.row_boundary_supported
                     and post_weight is None
@@ -1305,6 +1632,7 @@ class MuseIrisState:
             shard = self.all_reduce.producer_pull.scratch[: local_rows * width]
             iris_pull_reduce_scatter[(_MUSE_ROW_SCATTER_PROGRAMS,)](
                 branch,
+                None,
                 shard,
                 self.row_scatter_flags,
                 self.all_reduce.peers.addresses[: self.world_size],
@@ -1316,6 +1644,7 @@ class MuseIrisState:
                 NUM_WARPS=4,
                 EXIT_BARRIER=False,
                 PRODUCER_WRITES_THROUGH=False,
+                INT8_BLOCK16=False,
                 num_warps=4,
                 WAIT_VMEM=self._arch.wait_vmem,
             )
@@ -1347,12 +1676,152 @@ class MuseIrisState:
                 WAIT_VMEM=self._arch.wait_vmem,
             )
             return out_stream, pre_fp32, pre_bf16
-        assert self.boundary_mailbox is not None
-        assert self.boundary_epochs is not None
         out_stream = torch.empty_like(stream)
         pre_fp32 = torch.empty_like(stream)
         pre_bf16 = torch.empty_like(branch)
-        iris_fused_lamport_allreduce_muse_attntail[(rows, _MUSE_BOUNDARY_SENDERS + 1)](
+        if post_weight is None and self._twoshot_boundary_serves(rows):
+            self._launch_twoshot_boundary(
+                branch,
+                stream,
+                alpha,
+                beta,
+                pre_weight,
+                out_stream,
+                pre_fp32,
+                pre_bf16,
+                post_eps,
+                pre_eps,
+                pre_weight_offset,
+                rows=rows,
+                compile_only=False,
+            )
+            return out_stream, pre_fp32, pre_bf16
+        if rows > self.boundary_max_rows:
+            raise ValueError(
+                f"no fused boundary serves {rows} rows "
+                f"(post-norm weight: {post_weight is not None})"
+            )
+        self._launch_lamport_boundary(
+            branch,
+            stream,
+            post_weight,
+            alpha,
+            beta,
+            pre_weight,
+            out_stream,
+            pre_fp32,
+            pre_bf16,
+            post_eps,
+            post_weight_offset,
+            pre_eps,
+            pre_weight_offset,
+            rotate_peers=rows >= _MUSE_BOUNDARY_ROTATE_MIN_ROWS,
+            compile_only=False,
+        )
+        return out_stream, pre_fp32, pre_bf16
+
+    def warmup_symmetric_boundary(
+        self,
+        post_weight: torch.Tensor | None,
+        pre_weight: torch.Tensor,
+        post_eps: float,
+        post_weight_offset: float,
+        pre_eps: float,
+        pre_weight_offset: float,
+    ) -> None:
+        """Compile the boundary kernels without running them.
+
+        These are the small-boundary Lamport push for each peer order and the
+        fused two-shot boundary.
+
+        Rows pick the peer order at launch (staggered from
+        ``_MUSE_BOUNDARY_ROTATE_MIN_ROWS`` rows), and startup's warmup and
+        capture may reach only one side, so the first batch on the other side
+        would compile it while peers wait in the exchange. The two-shot
+        boundary has one binary for all of its rows, which capture may not
+        reach either.
+        """
+        if (
+            not self.boundary_max_rows
+            or self.all_reduce.producer is None
+            or self.all_reduce.producer.data is None
+        ):
+            return
+        device = self.all_reduce.device
+        if self.twoshot_boundary_max_rows and post_weight is None:
+            rows = self.twoshot_boundary_max_rows
+            branch = self.all_reduce.acquire_outputs(((rows, _MUSE_BOUNDARY_WIDTH),))[0]
+            stream = torch.empty(branch.shape, dtype=torch.float32, device=device)
+            alpha = torch.empty(
+                (_MUSE_BOUNDARY_WIDTH,), dtype=torch.float32, device=device
+            )
+            self._launch_twoshot_boundary(
+                branch,
+                stream,
+                alpha,
+                torch.empty_like(alpha),
+                pre_weight,
+                torch.empty_like(stream),
+                torch.empty_like(stream),
+                torch.empty_like(branch),
+                post_eps,
+                pre_eps,
+                pre_weight_offset,
+                rows=rows,
+                compile_only=True,
+            )
+        # The serving branch is the producer output view; its storage is part
+        # of the specialization, so warm with the same view.
+        branch = self.all_reduce.acquire_outputs(((1, _MUSE_BOUNDARY_WIDTH),))[0]
+        stream = torch.empty(branch.shape, dtype=torch.float32, device=device)
+        alpha = torch.empty((_MUSE_BOUNDARY_WIDTH,), dtype=torch.float32, device=device)
+        beta = torch.empty_like(alpha)
+        for rotate_peers in (
+            (False, True)
+            if self.boundary_max_rows >= _MUSE_BOUNDARY_ROTATE_MIN_ROWS
+            else (False,)
+        ):
+            self._launch_lamport_boundary(
+                branch,
+                stream,
+                post_weight,
+                alpha,
+                beta,
+                pre_weight,
+                torch.empty_like(stream),
+                torch.empty_like(stream),
+                torch.empty_like(branch),
+                post_eps,
+                post_weight_offset,
+                pre_eps,
+                pre_weight_offset,
+                rotate_peers=rotate_peers,
+                compile_only=True,
+            )
+
+    def _launch_lamport_boundary(
+        self,
+        branch: torch.Tensor,
+        stream: torch.Tensor,
+        post_weight: torch.Tensor | None,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        pre_weight: torch.Tensor,
+        out_stream: torch.Tensor,
+        pre_fp32: torch.Tensor,
+        pre_bf16: torch.Tensor,
+        post_eps: float,
+        post_weight_offset: float,
+        pre_eps: float,
+        pre_weight_offset: float,
+        *,
+        rotate_peers: bool,
+        compile_only: bool,
+    ) -> None:
+        assert self.boundary_mailbox is not None
+        assert self.boundary_epochs is not None
+        kernel = iris_fused_lamport_allreduce_muse_attntail
+        args = (
             branch,
             self.boundary_mailbox,
             stream,
@@ -1365,9 +1834,11 @@ class MuseIrisState:
             pre_bf16,
             self.boundary_epochs,
             self.all_reduce.peers.addresses[: self.world_size],
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             WORLD_SIZE=self.all_reduce.world_size,
-            WIDTH=width,
+            WIDTH=branch.shape[1],
             MAX_ROWS=self.boundary_max_rows,
             POST_EPS=post_eps,
             POST_WEIGHT_OFFSET=post_weight_offset,
@@ -1375,13 +1846,83 @@ class MuseIrisState:
             PRE_WEIGHT_OFFSET=pre_weight_offset,
             POST_HAS_WEIGHT=post_weight is not None,
             SENDERS=_MUSE_BOUNDARY_SENDERS,
-            ROTATE_PEERS=rows >= _MUSE_BOUNDARY_ROTATE_MIN_ROWS,
+            ROTATE_PEERS=rotate_peers,
             ELEMENTS_PER_THREAD=8,
             NUM_WARPS=16,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             num_warps=16,
         )
-        return out_stream, pre_fp32, pre_bf16
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(branch.shape[0], _MUSE_BOUNDARY_SENDERS + 1)](*args, **options)
+
+    def _launch_twoshot_boundary(
+        self,
+        branch: torch.Tensor,
+        stream: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        pre_weight: torch.Tensor,
+        out_stream: torch.Tensor,
+        pre_fp32: torch.Tensor,
+        pre_bf16: torch.Tensor,
+        post_eps: float,
+        pre_eps: float,
+        pre_weight_offset: float,
+        *,
+        rows: int,
+        compile_only: bool,
+    ) -> None:
+        """Launch the fused two-shot boundary for ``rows`` rows.
+
+        The kernel is ``iris_fused_lamport_twoshot_muse_attntail``, on
+        ``rows`` rows of producer output. ``branch`` is the producer view, so
+        the kernel reads the same input as the unfused two-shot
+        (``reduce_outputs``) would.
+        """
+        if self.twoshot_boundary_region is None:
+            raise RuntimeError("the fused two-shot boundary is not prepared")
+        if not 0 < rows <= self.twoshot_boundary_max_rows or rows % self.world_size:
+            raise ValueError(f"the fused two-shot boundary cannot serve {rows} rows")
+        if branch.data_ptr() != self.all_reduce.producer.data.data_ptr():
+            raise ValueError("the fused two-shot boundary reads the producer view")
+        kernel = iris_fused_lamport_twoshot_muse_attntail
+        args = (
+            branch,
+            self.twoshot_boundary_region,
+            stream,
+            alpha,
+            beta,
+            pre_weight,
+            out_stream,
+            pre_fp32,
+            pre_bf16,
+            self.twoshot_boundary_sender_epochs,
+            self.twoshot_boundary_finisher_epochs,
+            self.twoshot_boundary_peers,
+            rows,
+        )
+        options = dict(
+            RANK=self.all_reduce.rank_in_group,
+            WORLD_SIZE=self.world_size,
+            WIDTH=_MUSE_BOUNDARY_WIDTH,
+            MAX_SHARD_ELEMENTS=self.twoshot_boundary_region.shape[-1],
+            MAX_LOCAL_ROWS=self.twoshot_boundary_max_rows // self.world_size,
+            POST_EPS=post_eps,
+            PRE_EPS=pre_eps,
+            PRE_WEIGHT_OFFSET=pre_weight_offset,
+            # One 16-wave program normalizes a whole row in the Triton
+            # boundary's reduce layout (16 warps), which keeps the norms' bits.
+            ELEMENTS_PER_THREAD=_MUSE_BOUNDARY_WIDTH // (64 * 16),
+            NUM_WARPS=16,
+            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+            num_warps=16,
+        )
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(2 * rows,)](*args, **options)
 
     def _sliding_attention_config(
         self,
@@ -1727,7 +2268,7 @@ class MuseIrisState:
                 RANK=rank,
                 WORLD_SIZE=self.world_size,
                 LOCAL_WIDTH=local_width,
-                MAX_ELEMENTS=reduction.lamport_max_numel,
+                MAX_ELEMENTS=reduction.lamport_capacity,
                 BLOCK_M=1 << (rows - 1).bit_length(),
                 OUTPUTS=outputs,
                 POST_EPS=post_eps,
@@ -1761,7 +2302,7 @@ class MuseIrisState:
             WORLD_SIZE=self.world_size,
             K=_MUSE_ROUTE_WIDTH,
             LOCAL_WIDTH=local_width,
-            MAX_ELEMENTS=reduction.lamport_max_numel,
+            MAX_ELEMENTS=reduction.lamport_capacity,
             BLOCK_M=1 << (rows - 1).bit_length(),
             BLOCK_K=block_k,
             WAVES_PER_OUTPUT=waves,
@@ -1879,7 +2420,7 @@ class MuseIrisState:
                 WIDTH=4096,
                 row_stride=routes.stride(0),
                 EPS=eps,
-                MAX_ELEMENTS=self.reduction.lamport_max_numel,
+                MAX_ELEMENTS=self.reduction.lamport_capacity,
                 PORTABLE_MATH=num_tokens > 16,
                 PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
                 num_warps=1,
@@ -2097,7 +2638,7 @@ class MuseIrisState:
             WIDTH=_MUSE_ROUTE_WIDTH,
             EPS=eps,
             WEIGHT_OFFSET=weight_offset,
-            MAX_ELEMENTS=self.reduction.lamport_max_numel,
+            MAX_ELEMENTS=self.reduction.lamport_capacity,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             WAIT_STORES=self._arch.wait_stores,
             num_warps=8,
@@ -2154,7 +2695,7 @@ class MuseIrisState:
             and local_width % 512 == 0
             and triton.next_power_of_2(total_width) == total_width
             and total_width % 1024 == 0
-            and rows * local_width <= self.reduction.lamport_max_numel
+            and rows * local_width <= self.reduction.lamport_capacity
         )
 
     def can_all_gather_rmsnorm(self, local: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -2171,6 +2712,11 @@ class MuseIrisState:
             and weight.device == local.device
             and weight.is_contiguous()
             and self._lamport_gathers_rmsnorm_mxfp4(local)
+            # The BF16 output matches the separate norm within one ulp, not
+            # bit for bit, so it stays inside the one-shot window it is
+            # tested in; the rest of the slot serves only the bit-exact
+            # quantizing gather.
+            and local.shape[0] * local.shape[1] <= self.reduction.lamport_max_numel
             # Four waves push one word of the shard each and poll whole
             # 16-column runs of the row.
             and local.shape[1] // 2 >= 256
@@ -2221,7 +2767,7 @@ class MuseIrisState:
             total_width=total_width,
             eps=eps,
             weight_offset=weight_offset,
-            max_elements=self.reduction.lamport_max_numel,
+            max_elements=self.reduction.lamport_capacity,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             WAIT_STORES=self._arch.wait_stores,
             num_warps=4,
@@ -2319,7 +2865,7 @@ class MuseIrisState:
             total_width=total_width,
             eps=eps,
             weight_offset=weight_offset,
-            max_elements=self.reduction.lamport_max_numel,
+            max_elements=self.reduction.lamport_capacity,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             WAIT_STORES=self._arch.wait_stores,
             EXPERTS=logits.shape[1],
@@ -2374,7 +2920,7 @@ class MuseIrisState:
                 weight_offset=weight_offset,
                 scale_stride_linear=scales.stride(0),
                 scale_stride_mblock=scales.stride(1),
-                max_elements=self.reduction.lamport_max_numel,
+                max_elements=self.reduction.lamport_capacity,
                 PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
                 WAIT_STORES=self._arch.wait_stores,
                 num_warps=1,
@@ -2419,6 +2965,7 @@ def prepare_muse_communication(
     enable_lamport: bool,
     owned_route_max_rows: int,
     intermediate_gather_max_rows: int,
+    int8_payloads: bool,
     all_reduce: IrisAllReduce | None,
     device: torch.device,
 ) -> MuseIrisState:
@@ -2443,19 +2990,30 @@ def prepare_muse_communication(
         capacity = all_reduce.producer_direct_max_numel
     else:
         capacity = producer_direct_max_numel
+    # The owned-row and pull kernels index the producer buffer, its pull
+    # scratch (one rank's share of it) and the gather output (its size)
+    # through AMD buffer instructions: int32 element offsets that become
+    # 32-bit byte offsets from each buffer's base. Buffers below 2**31 bytes
+    # keep both in range.
+    if capacity * torch.bfloat16.itemsize > 2**31 - 1:
+        raise ValueError(
+            f"Muse producer capacity of {capacity} BF16 elements exceeds the "
+            f"{2**31 - 1} bytes 32-bit buffer offsets address"
+        )
     size = MuseIrisState.heap_bytes(
         capacity,
         world_size=group.size(),
         enable_lamport=enable_lamport,
         owned_route_max_rows=owned_route_max_rows,
         intermediate_gather_max_rows=intermediate_gather_max_rows,
+        int8_payloads=int8_payloads,
     )
     if all_reduce is None:
-        size += IrisAllReduce.heap_bytes(
-            staged_max_numel, capacity, group.size(), torch.bfloat16
-        )
+        capacities = (staged_max_numel, capacity, group.size(), torch.bfloat16)
+        size += IrisAllReduce.heap_bytes(*capacities)
         ctx = get_or_create_context(
             heap_size=max(MIN_HEAP_BYTES, size + HEAP_HEADROOM_BYTES)
+            + IrisAllReduce.lamport_heap_bytes(*capacities)
         )
         peers = IrisGroup(ctx, group, rank_in_group, device)
         all_reduce = IrisAllReduce(peers, staged_max_numel, capacity, torch.bfloat16)
@@ -2464,6 +3022,7 @@ def prepare_muse_communication(
         enable_lamport=enable_lamport,
         owned_route_max_rows=owned_route_max_rows,
         intermediate_gather_max_rows=intermediate_gather_max_rows,
+        int8_payloads=int8_payloads,
     )
     all_reduce.peers.finish_prepare()
     return state

@@ -36,6 +36,9 @@ the same parallel layout, member by member.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -46,6 +49,7 @@ if TYPE_CHECKING:
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
+    from tokenspeed.runtime.plugins.registry import PeerHostRegionPlanner
 
 # A holder holds at most this many leases (soft and hard pins) at once.
 MAX_LEASES = 4096
@@ -56,11 +60,15 @@ SOFT_PIN_S = 2.0
 # their deadline, long before.
 HARD_PIN_S = 30.0
 # A reader whose read failed holds the landing's blocks this long before
-# reusing them, so a READ still in flight cannot land in another request's
-# block.
+# reusing them, so an in-flight READ cannot land in another request's block.
 QUARANTINE_S = 5.0
 # A holder forgets a lease's record this long after its last request.
 RECORD_LIFETIME_S = HARD_PIN_S + 30.0
+# How long a holder may take to push its Disk pages into a reader's landing
+# (docs/rfcs/0006-disk-tier.md); it posts no write past it, and a reader
+# that stops waiting cancels the push first.
+PUSH_TIMEOUT_S = 10.0
+HOST_READY_S = 5.0
 
 
 def peer_incarnation() -> int:
@@ -70,12 +78,13 @@ def peer_incarnation() -> int:
     return secrets.randbits(32) or 1
 
 
-def peer_endpoint_name(host: str, port: int) -> str:
+def peer_endpoint_name(host: str, port: int, dp_rank: int = 0) -> str:
     """The name a replica is known by: the endpoint other replicas and the
     router reach it at."""
     from tokenspeed.runtime.utils.network import join_host_port
 
-    return join_host_port(host, port)
+    address = join_host_port(host, port)
+    return f"{address}/{dp_rank}" if dp_rank else address
 
 
 def peer_scheduler_config(
@@ -84,6 +93,12 @@ def peer_scheduler_config(
     incarnation: int,
     answer_timeout_ms: int,
     min_fetch_tokens: int,
+    is_reader: bool,
+    host_pool_bytes: int,
+    host_block_bytes: Sequence[int],
+    host_rank_count: int,
+    versioned_shards: bool,
+    max_host_landing_size: float | None = None,
 ) -> PeerConfig:
     """The scheduler's peer sharing limits.
 
@@ -94,20 +109,61 @@ def peer_scheduler_config(
             before the request is admitted without it.
         min_fetch_tokens: The fewest tokens worth reading from a peer past
             the local hit.
+        is_reader: Prefill and fused workers receive into Host. Decode workers only export.
+        max_host_landing_size: Optional per-rank limit in decimal GB.
+        host_pool_bytes: Usable L2 capacity on one rank, excluding the null page.
+        host_block_bytes: Aligned local byte size of a block in each group.
+        host_rank_count: Number of ranks sharing the mirrored admission decision.
 
     Returns:
         The ``SchedulerConfig.peer_config`` value.
     """
-    from tokenspeed_engine.scheduler import PeerConfig
+    from tokenspeed_engine.scheduler import PeerConfig, PeerLandingTier
 
+    limit = 0
+    if is_reader:
+        if host_pool_bytes <= 0:
+            raise ValueError("peer Host landing requires a Host cache")
+        limit = max(1, host_pool_bytes // 2)
+    if max_host_landing_size is not None:
+        if (
+            not is_reader
+            or not math.isfinite(max_host_landing_size)
+            or max_host_landing_size < 1e-9
+        ):
+            raise ValueError(
+                "peer Host landing size requires a reader and at least one byte in decimal GB"
+            )
+        # An explicit L2 size can round down to whole Host parents.
+        limit = (
+            host_pool_bytes
+            if max_host_landing_size >= host_pool_bytes / 1e9
+            else int(max_host_landing_size * 1e9)
+        )
+    if answer_timeout_ms <= 0:
+        raise ValueError(
+            f"peer answer_timeout_ms must be positive, got {answer_timeout_ms}"
+        )
+    answer_timeout_s = answer_timeout_ms / 1000.0
+    soft_pin_s = min(
+        HARD_PIN_S,
+        max(SOFT_PIN_S, (2.0 if is_reader else 4.0) * answer_timeout_s + 2.0),
+    )
+    host_ready_s = max(HOST_READY_S, answer_timeout_s + 5.0)
     return PeerConfig(
         name=name,
         incarnation=incarnation,
         max_leases=MAX_LEASES,
-        soft_pin_us=int(SOFT_PIN_S * 1e6),
+        soft_pin_us=int(soft_pin_s * 1e6),
         hard_pin_us=int(HARD_PIN_S * 1e6),
         lookup_timeout_us=answer_timeout_ms * 1000,
         min_fetch_tokens=min_fetch_tokens,
+        landing_tier=PeerLandingTier.Host if is_reader else PeerLandingTier.Device,
+        max_host_landing_bytes=limit,
+        host_block_bytes=list(host_block_bytes) if is_reader else [],
+        host_rank_count=host_rank_count,
+        host_ready_timeout_us=int(host_ready_s * 1e6) if is_reader else 0,
+        versioned_shards=versioned_shards,
     )
 
 
@@ -151,8 +207,34 @@ class PeerGeometry:
     into them, and the memory the transfer engine registers for that."""
 
     device: tuple[PeerDeviceField, ...]
-    host: PeerHostPool
+    host: PeerHostPool | None
     regions: tuple[tuple[int, int], ...]
+    transfer_contract: bytes = b""
+    semantic_id: bytes = b""
+    host_virtual_bounds: tuple[int, ...] = ()
+
+
+def peer_host_regions(
+    address: int,
+    length: int,
+    parent_bytes: int,
+    planner: PeerHostRegionPlanner | None,
+) -> tuple[tuple[int, int], ...]:
+    """Map the planner's lengths onto the pool, checking coverage and READ boundaries."""
+    if planner is None:
+        return ((address, length),)
+    regions = []
+    offset = 0
+    for size in planner(length, parent_bytes):
+        if type(size) is not int or size <= 0 or size > length - offset:
+            raise ValueError("Invalid peer Host region length")
+        regions.append((address + offset, size))
+        offset += size
+        if offset < length and offset % parent_bytes:
+            raise ValueError("A peer Host region boundary splits a compact parent")
+    if offset != length:
+        raise ValueError("Peer Host regions must cover the entire pool")
+    return tuple(regions)
 
 
 def build_peer_geometry(
@@ -161,47 +243,69 @@ def build_peer_geometry(
     groups: Sequence[CacheGroupLayout],
     field_addresses: Mapping[str, int],
     device_regions: Sequence[tuple[int, int]],
-    host_storage: HostCacheStorage,
+    host_storage: HostCacheStorage | None,
+    host_region_planner: PeerHostRegionPlanner | None = None,
+    transfer_contract: bytes = b"",
+    semantic_id: bytes = b"",
+    host_virtual_bounds: tuple[int, ...] = (),
 ) -> PeerGeometry:
-    """This rank's geometry: the fields the Host tier stores (the target's
-    and the draft's), at their Device addresses and their offsets in the
-    Host pool.
+    """Register the target and draft Device fields and any local Host pool.
 
     Args:
         scheduler_group_ids: The cache groups in the scheduler's order, whose
             index the scheduler names a group by.
-        groups: The Host tier's layout groups (``HostCacheResources.groups``).
+        groups: Device transfer layout groups in scheduler order.
         field_addresses: Each field's Device page 0, by field id
             (``CacheArena.field_address``).
         device_regions: The Device ranges the cache lives in
             (``CacheArena.registration_regions``).
-        host_storage: The Host pool.
+        host_storage: The Host L2 pool, or None for a Device-only holder.
+        host_region_planner: Optional planner for registering a local Host pool.
+        host_virtual_bounds: Exclusive Host page bounds in scheduler group order.
+            A Device-only holder takes empty bounds and publishes 1 for each
+            group because page 0 is reserved.
 
     Returns:
-        The geometry, registering the Device ranges and the Host pool.
+        The Device geometry and registered ranges, including Host L2 when present.
     """
-    # The scheduler names a group by its index; the Host lists every group,
-    # in the same order.
-    if tuple(host_storage.group_ids) != tuple(scheduler_group_ids):
+    group_ids = tuple(group.group_id for group in groups)
+    if group_ids != tuple(scheduler_group_ids):
         raise ValueError(
-            "peer sharing needs every cache group in the Host layout, in the "
-            f"scheduler's order: {host_storage.group_ids} != "
-            f"{tuple(scheduler_group_ids)}"
+            f"peer Device groups must follow the scheduler's order: "
+            f"{group_ids} != {tuple(scheduler_group_ids)}"
         )
-    device = []
+    device = tuple(
+        PeerDeviceField(
+            group=index,
+            field_id=field.field_id,
+            address=int(field_addresses[field.field_id]),
+            page_stride=int(field.block_stride_bytes),
+            bytes=int(field.payload_bytes),
+        )
+        for index, group in enumerate(groups)
+        for field in group.fields
+    )
+    regions = tuple((int(address), int(length)) for address, length in device_regions)
+    if host_storage is None:
+        if host_virtual_bounds or host_region_planner is not None:
+            raise ValueError("Host page bounds and region planning require a Host pool")
+        # Page 0 is reserved. An exclusive bound of 1 admits no Host page.
+        return PeerGeometry(
+            device=device,
+            host=None,
+            regions=regions,
+            transfer_contract=transfer_contract,
+            semantic_id=semantic_id,
+            host_virtual_bounds=(1,) * len(groups),
+        )
+    if tuple(host_storage.group_ids) != group_ids:
+        raise ValueError(
+            f"peer Host groups must follow the scheduler's order: "
+            f"{tuple(host_storage.group_ids)} != {group_ids}"
+        )
     host_groups = []
     for index, group in enumerate(groups):
         offsets = host_storage.host_field_offsets[index]
-        for field in group.fields:
-            device.append(
-                PeerDeviceField(
-                    group=index,
-                    field_id=field.field_id,
-                    address=int(field_addresses[field.field_id]),
-                    page_stride=int(field.block_stride_bytes),
-                    bytes=int(field.payload_bytes),
-                )
-            )
         host_groups.append(
             PeerHostGroup(
                 parent_bytes=int(host_storage.host_lcm_block_bytes),
@@ -214,13 +318,20 @@ def build_peer_geometry(
             )
         )
     host_address = int(host_storage.host_buffer.data_ptr())
+    host_bytes = int(host_storage.host_buffer_bytes)
+    host_regions = peer_host_regions(
+        host_address,
+        host_bytes,
+        host_storage.host_lcm_block_bytes,
+        host_region_planner,
+    )
     return PeerGeometry(
-        device=tuple(device),
+        device=device,
         host=PeerHostPool(address=host_address, groups=tuple(host_groups)),
-        regions=(
-            *((int(address), int(length)) for address, length in device_regions),
-            (host_address, int(host_storage.host_buffer_bytes)),
-        ),
+        transfer_contract=transfer_contract,
+        semantic_id=semantic_id,
+        host_virtual_bounds=host_virtual_bounds,
+        regions=regions + host_regions,
     )
 
 
@@ -229,7 +340,8 @@ class PeerSharingSettings:
     """What the engine host starts this rank's peer sharing from.
 
     Attributes:
-        name: The replica's endpoint name, ``host:port``.
+        name: The advertised endpoint, including the nonzero DP rank suffix.
+        node_leaders: (global rank, DP rank) of each local replica leader.
         bind_host: The host the replica's first member binds its endpoint
             on.
         port: The endpoint's port.
@@ -241,15 +353,19 @@ class PeerSharingSettings:
             flushed weight update moves it.
         answer_timeout_s: How long a landing waits for each answer.
         quarantine_s: How long a failed landing's blocks stay unused.
+        push_timeout_s: How long a holder may take to push its Disk pages.
         record_lifetime_s: How long a holder keeps a lease's record.
         library: The transfer engine library.
         local_ip: The address the transfer engine starts on.
+        push_host: The host other replicas reach this rank's push endpoint
+            at (``peer::push``).
         protocol: The transfer engine's transport.
         ib_device: The RDMA devices, comma-separated; empty for all.
         geometry: This rank's geometry.
     """
 
     name: str
+    node_leaders: tuple[tuple[int, int], ...]
     bind_host: str
     port: int
     incarnation: int
@@ -257,9 +373,47 @@ class PeerSharingSettings:
     weight_version: str
     answer_timeout_s: float
     quarantine_s: float
+    push_timeout_s: float
     record_lifetime_s: float
     library: str
     local_ip: str
+    push_host: str
     protocol: str
     ib_device: str
     geometry: PeerGeometry
+    semantic_id: bytes = b""
+    source_role: str = ""
+
+
+def peer_semantic_id(
+    model_namespace: str,
+    revision: str | None,
+    weight_version: str | None,
+    state_abi: dict | None,
+    *,
+    paired_weights: bool = False,
+) -> bytes:
+    """Identify the model generation and the recipe's cross-layout state encoding."""
+    revision = (revision or "").lower()
+    pinned = len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+    version = (weight_version or "").strip()
+    if version == "default":
+        version = ""
+    if not model_namespace or not state_abi or not (pinned or version):
+        return b""
+    identity = {
+        "format": 2,
+        "model": model_namespace,
+        "revision": revision if pinned else "",
+        "weight_version": version,
+        "state_abi": state_abi,
+    }
+    if paired_weights:
+        # A pinned target revision alone says nothing about the draft weights.
+        if not version:
+            return b""
+        identity["paired_weights"] = True
+    payload = json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(payload.encode()).digest()

@@ -3,8 +3,8 @@
 Distributed Weight Data Parallelism (DWDP) separates expert-weight ownership
 from execution parallelism. Each worker permanently stores a contiguous expert
 shard, but runs its own token batch through every logical expert. Attention,
-dense layers, and MoE execute locally. Weight owners do not have to execute the
-same layer or have requests at the same time.
+dense layers, and mixture-of-experts (MoE) layers execute locally. Weight owners
+do not have to execute the same layer or have requests at the same time.
 
 `Mapping.moe_weight_group` identifies storage peers. It does not replace
 attention DP ranks, request routing, P/D rank pins, or an execution group.
@@ -12,7 +12,8 @@ attention DP ranks, request routing, P/D rank pins, or an execution group.
 `MoELayer._spec` describes compute-visible experts. Kernel selection and routing
 use the compute specification.
 
-## Loading and memory ownership
+<a id="loading-and-memory-ownership"></a>
+## Weight loading and memory ownership
 
 The MoE kernel declares `supports_peer_weights` when its preprocessor returns
 a `PreparedExpertWeights` manifest: a layout identity, processed expert-major
@@ -49,6 +50,31 @@ Partial exchanges and failed imports close every descriptor they acquired.
 Physical source storage, both staging pools, full per-expert metadata, kernel
 workspace, and maximum-batch activations must be accounted for before sizing KV
 cache. Reserved virtual addresses are not physical cache consumption.
+Unused startup allocator blocks are released before serving, including eager
+execution, so freed processed weights do not occupy runtime driver headroom.
+
+<a id="optional-dense-weight-sharing"></a>
+## Optional: Dense-weight sharing
+
+`--dense-weight-sharing-size` extends CUDA DWDP to processed dense weights.
+It must match `--moe-weight-sharing-size` and requires eager prefill
+(`--enforce-eager --disable-prefill-graph`). Omitting it keeps dense weights
+resident and preserves MoE-only DWDP.
+
+A model declares the eligible layers and processed non-parameter tensors.
+`DensePeerWeights` packs large non-expert weight storage, preserves aliases,
+strides and offsets, and binds stable views before cache sizing. Small weights
+and storage shared across layers remain replicated. Weight ownership does not
+change the worker's local execution groups.
+
+Dense and expert stores have separate staging slots and layer descriptors on
+the same copy stream. One worker submits both stores' jobs in FIFO order, so
+prefetch preserves layer lookahead without blocking the forward thread on a
+future layer's submission. Each acquire still waits for its own ready write to
+be submitted before enqueuing the GPU wait. Each dense layer releases its slot
+after its readers are enqueued; teardown drains each store's submissions before
+freeing its storage. CPU-backed sleep/wake releases and restores both stores;
+online updates retain the model owner's existing opt-in requirements.
 
 ## Forward ordering
 
@@ -69,14 +95,16 @@ Host run-ahead is allowed. Only startup and collective teardown coordinate with
 other weight owners, over a dedicated named process group; ordinary prefetch,
 acquire and release do not.
 
-A prefetch submits one batch of copy-engine copies on the store's copy stream.
+A prefetch submits a layer's copy-engine copies on the store's copy stream.
 The worker supports the CUDA 12.8 and CUDA 13 batch-copy API signatures.
-The batch splits each peer's bytes into chunks of 8 MB divided by the number
+The schedule splits each peer's bytes into chunks of 8 MB divided by the number
 of owners and takes one chunk from every peer per round, in a fixed per-rank
 random order. Submitting a layer's tens of thousands of copies blocks while
-the copy stream's queue is full, so a worker thread submits it. The reader
-waits on the host until the worker has enqueued the ready write, then enqueues
-its flag wait.
+the copy stream's queue is full, so a worker thread submits them, in batches of
+4,096 copies: the driver may hold a batch's copies until its submission returns,
+and with several batches the first ones copy while the rest are submitted.
+The reader waits on the host until the worker has enqueued the ready write,
+then enqueues its flag wait.
 
 The host receives only `DeviceSpecs.requires_forward_coordination`, derived
 from execution groups, and hands the control plane a DP coordination group only
@@ -96,17 +124,28 @@ and each release followed by the next prefetch are ordered eager breaks. They
 run during capture and on every replay, so staging state advances and reader
 release is recorded on the replay's compute stream. Warmups use the same eager
 operations; capture itself records compute without reading the weights. A
-plain CUDA graph capture is rejected because it cannot replay these host-side
-operations. Prefill-only instances never capture a decode graph.
+plain decode graph capture cannot replay these host-side operations, so
+decode and aggregated workers using DWDP require `--enforce-eager`.
 
-Weights are immutable while published. Live weight replacement is rejected.
-Teardown drains local reads/copies and establishes peer quiescence before
-unmapping source storage. A model exposing peer weights implements
-`PeerWeightOwner`; the forward thread performs teardown as its last task.
+Both the CUDA and Ascend `PeerWeightStore` implementations support reinforcement
+learning (RL) lifecycles while keeping stable VA reservations and full-expert
+view layouts (`data_ptr`, `shape`, `stride`): resident online weight updates
+(Mooncake SDK and disk),
+co-located sleep/wake through `--enable-memory-saver` (`cpu_backup` and
+`discard`), and `--load-format dummy` startup (skipping re-randomizing finalized
+composite views over shared staging pools). During live updates and wake/sleep
+transitions, the local reader and async peer-copy streams quiesce across the
+storage group before owned device buffers or VMM physical handles are rewritten
+or unmapped, staging slots are invalidated (and CUDA sequence flags and slot
+counters are reset on resume), and boundary intervals and replicated metadata
+are refreshed after barrier agreement. Teardown drains local readers/copies and
+establishes peer quiescence before unmapping VA reservations and physical
+handles. A model exposing peer weights implements `PeerWeightOwner`; the forward
+thread performs teardown as its last task.
 
-## Initial supported configuration
+## Initial and RL supported configurations
 
-The initial integration supports K3 NVFP4 and MXFP4 SiTU experts through the
+The initial CUDA integration supports K3 NVFP4 and MXFP4 SiTU experts through the
 FlashInfer TRT-LLM kernels on a fabric-connected NVIDIA prefill instance with
 local execution groups, PP1, and a fixed token budget. This K3 path selects
 fabric handles explicitly. POSIX support is exposed through the storage API for
@@ -120,8 +159,19 @@ Validation includes cross-node reconstruction, page-boundary handling, complete
 expert metadata, idle owners, odd/even queued forwards, bounded staging,
 full-model mapping counts, and numerical comparison against resident weights.
 
-Checkpoint loading currently supports auto and safetensors. Dummy/sharded-state
-loading and memory-saver sleep/wake are rejected before model allocation.
-All owners must remain available for the instance lifetime; deployment must
-terminate the instance on worker failure. Independent forwarding does not
-provide owner replacement or recovery after an owner fails.
+CUDA prefill workers support `auto`, `safetensors`, and `dummy` checkpoint
+loading and eager or breakable prefill graphs. At the store level, the CUDA
+peer-weight store implements the `cpu_backup`/`discard` VMM lifecycle for
+`--enable-memory-saver` and the Mooncake/disk update protocol.
+
+The online-update declaration is backend-neutral. For any peer-weight owner,
+deploying Mooncake/disk updates requires its reload path to write
+`owned_weights()` and call `MoEPeerWeights.enable_owned_updates()`; `discard`
+additionally requires `supports_weight_discard`. The in-tree K3 path does none
+of these, so it continues to reject Mooncake/disk updates and `discard` at
+startup. An Ascend peer-weight owner outside this tree must make the same
+opt-in in the same release, otherwise its online updates are refused. On Ascend
+NPU, peer weights additionally support eager `decode` and aggregated (`null`)
+roles (`--enforce-eager`). All owners must remain available for the instance
+lifetime; deployment must terminate the instance on worker failure. Independent
+forwarding does not provide owner replacement or recovery after an owner fails.

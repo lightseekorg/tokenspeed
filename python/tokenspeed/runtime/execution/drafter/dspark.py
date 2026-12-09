@@ -31,6 +31,7 @@ import torch
 
 # Bypasses the registry: the fused step uses the CuTe DSL distributed-argmax slots.
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
+    DistArgmaxState,
     MarkovArgmaxWorkspace,
     create_markov_argmax_workspace,
     markov_argmax_step,
@@ -52,10 +53,8 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dspark import VanillaMarkov
-from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.nvtx import nvtx_range
-
-logger = get_colorful_logger(__name__)
 
 
 class DSpark(DFlash):
@@ -81,9 +80,12 @@ class DSpark(DFlash):
         # Set by keep_draft_logits_vocab_sharded: sampled steps stay on this rank's shard.
         self._samples_vocab_shard = False
 
-    def require_full_draft_logits(self) -> None:
-        """DSpark samples the target's shared head, not a draft-owned processor."""
-        self.logits_processor.require_full_vocab_logits()
+    @override
+    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
+        if self._shares_dp_head:
+            # The walk reads the request-major GEMM directly with strided rows.
+            return None
+        return super()._probe_dist_argmax_state()
 
     @override
     def keep_draft_logits_vocab_sharded(
@@ -104,6 +106,8 @@ class DSpark(DFlash):
         Returns:
             Whether the sampled steps stay on this rank's shard.
         """
+        if self._shares_dp_head:
+            return False
         head = self.lm_head
         processor = self.logits_processor
         markov = self.markov_head
@@ -130,13 +134,16 @@ class DSpark(DFlash):
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
+        *,
+        block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Semi-autoregressive proposal using the configured shared draft sampler."""
         next_tokens[:, 0] = block_ids[:, 0]
         sampled = self.draft_sampler is not None
         # Only the bias follows the previous token; the projection does not.
         full_vocab = sampled and not self._samples_vocab_shard
-        block_logits = self._block_base_logits(draft_hidden, full_vocab=full_vocab)
+        if block_logits is None:
+            block_logits = self._block_base_logits(draft_hidden, full_vocab=full_vocab)
         if sampled and self._samples_vocab_shard:
             self._sampled_shard_walk(block_logits, next_tokens)
             return next_tokens
@@ -168,8 +175,12 @@ class DSpark(DFlash):
             bias_fn = self._make_step_bias_fn(next_tokens[:, k - 1])
             if sampled:
                 logits = block_logits[k - 1]
-                logits = logits + bias_fn(0, logits.shape[-1]).to(logits.dtype)
-                next_tokens[:, k].copy_(self.draft_sampler.propose(logits, step=k - 1))
+                self.draft_sampler.propose(
+                    logits,
+                    step=k - 1,
+                    bias=bias_fn(0, logits.shape[-1]),
+                    out=next_tokens[:, k],
+                )
             else:
                 self._greedy_argmax_vocab_parallel(
                     draft_hidden[:, k - 1, :],
@@ -216,14 +227,14 @@ class DSpark(DFlash):
         """
         if self._markov_argmax_resolved:
             return self._markov_argmax_workspace
-        if torch.cuda.is_current_stream_capturing():
+        if is_current_stream_capturing(block_logits.device):
             return None  # allocation and compilation belong to warmup
         head = self.lm_head
         if not hasattr(head, "shard_indices"):
             # A replicated head has no distributed argmax to fuse into.
             self._markov_argmax_resolved = True
             return None
-        state = self._ensure_dist_argmax_state(head.weight.dtype, head.weight.device)
+        state = self._dist_argmax_state
         embedding = self.markov_head.markov_w1.weight
         projection = self.markov_head.markov_w2.weight
         vocab_per_rank = int(block_logits.shape[-1])
@@ -279,11 +290,10 @@ class DSpark(DFlash):
         num_org = int(head.shard_indices.num_org_elements)
         weight = head.weight
         logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
-        # draft_hidden is [rows, positions, H]; the walk indexes by position.
-        # The walk slices one position at a time; transpose alone would hand
-        # each slice a positions-strided row layout, which the distributed
-        # argmax's compact-row kernel must not see.
-        return logits.view(rows, positions, num_org).transpose(0, 1).contiguous()
+        # The shared-head walk reads strided rows; the compact-row argmax
+        # used by other head layouts still needs the position-major copy.
+        logits = logits.view(rows, positions, num_org).transpose(0, 1)
+        return logits if self._shares_dp_head else logits.contiguous()
 
     def _fused_walk_fits(self, block_logits: torch.Tensor) -> bool:
         """Whether the greedy walk can take one launch and one exchange per round.
@@ -298,18 +308,10 @@ class DSpark(DFlash):
         markov = self.markov_head
         if not block_logits.is_cuda or not isinstance(markov, VanillaMarkov):
             return False
-        # A replicated head (attention DP without LM-head TP) has no vocab
-        # shard to walk. Its layout is the same on every rank, so this test
-        # may precede the collective probe.
+        # A replicated head (attention DP without LM-head TP) has no shard to walk.
         if not hasattr(self.lm_head, "shard_indices"):
             return False
-        # The probe is collective, so no rank-local test may come before it.
-        if (
-            self._ensure_dist_argmax_state(
-                self.lm_head.weight.dtype, block_logits.device
-            )
-            is not None
-        ):
+        if self._dist_argmax_state is not None:
             return False
         head = self.lm_head
         org = int(head.org_vocab_size)
@@ -336,15 +338,16 @@ class DSpark(DFlash):
         storage that a later, larger capture frees.
         """
         rounds = self.spec_num_tokens - 1
-        max_bs = self.input_buffers.max_bs
+        max_bs = self._head_max_bs
         tp = int(self.logits_processor.tp_size)
         if self._walk_words is None or self._walk_words.device != device:
-            self._walk_words = torch.zeros(
-                (rounds, max_bs), dtype=torch.int64, device=device
-            )
-            self._walk_gathered = torch.zeros(
-                (rounds, tp * max_bs), dtype=torch.int64, device=device
-            )
+            with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
+                self._walk_words = torch.zeros(
+                    (rounds, max_bs), dtype=torch.int64, device=device
+                )
+                self._walk_gathered = torch.zeros(
+                    (rounds, tp * max_bs), dtype=torch.int64, device=device
+                )
         return self._walk_words, self._walk_gathered
 
     def _fused_greedy_walk(

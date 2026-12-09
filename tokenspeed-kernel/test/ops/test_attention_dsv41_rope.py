@@ -503,6 +503,73 @@ def test_fused_rope_launches_reuse_compilation_across_token_counts():
                 global_keys(tokens)
 
 
+def test_index_query_rope_reuses_compilation_across_weight_strides():
+    """Verify strided and unaligned weight slices reuse the warm binary.
+
+    Fused wkv/weights projections pass strided weight slices; stride W0 and
+    unaligned weight views must reuse the warm kernel specialization.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41._triton import rope
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_no_triton_compile
+
+    torch.manual_seed(883)
+    table = _table("cuda")
+    scale = 0.023456789
+
+    def make_weights(tokens, layout):
+        if layout == "contiguous":
+            return torch.randn(tokens, 32, device="cuda", dtype=torch.bfloat16)
+        if layout == "fused":
+            return torch.randn(tokens, 544, device="cuda", dtype=torch.bfloat16)[
+                :, 512:
+            ]
+        if layout == "unaligned":
+            return torch.randn(tokens, 64, device="cuda", dtype=torch.bfloat16)[
+                :, 31:63
+            ]
+        return torch.randn(1, 32, device="cuda", dtype=torch.bfloat16).expand(
+            tokens, -1
+        )
+
+    q_warm = torch.randn(17, 32, 128, device="cuda", dtype=torch.bfloat16)
+    pos_warm = torch.arange(17, device="cuda", dtype=torch.int32)
+    w_warm = make_weights(17, "contiguous")
+    with kernel_warmup(enabled=True):
+        for output_dtype in (torch.bfloat16, torch.float32):
+            dsv41.index_query_rope_quant(
+                q_warm, w_warm, pos_warm, table, scale, output_dtype
+            )
+        index_query_rope_weights(q_warm.clone(), w_warm, pos_warm, table, scale)
+
+    with assert_no_triton_compile(
+        rope._index_query_rope_quant, rope._index_query_rope_weights
+    ):
+        for tokens in (1, 33, 257):
+            q = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
+            pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
+            for layout in ("fused", "unaligned", "broadcast"):
+                weights = make_weights(tokens, layout)
+                for output_dtype in (torch.bfloat16, torch.float32):
+                    packed_q, actual_w = dsv41.index_query_rope_quant(
+                        q, weights, pos, table, scale, output_dtype
+                    )
+                    expected_q, expected_w = pack_index_inputs(
+                        rope_inplace(q.clone(), pos, table),
+                        weights * scale,
+                        output_dtype,
+                    )
+                    for got, want in zip(packed_q, expected_q, strict=True):
+                        torch.testing.assert_close(got, want, rtol=0, atol=0)
+                    _assert_bits(actual_w, expected_w)
+                q_rw = q.clone()
+                _, actual_rw = index_query_rope_weights(
+                    q_rw, weights, pos, table, scale
+                )
+                _assert_bits(q_rw, rope_inplace(q.clone(), pos, table))
+                _assert_bits(actual_rw, weights * scale)
+
+
 def _rope_reference(values, positions, cache):
     rotary_dim = cache.shape[1]
     x = values.float()
@@ -549,3 +616,39 @@ def test_rope_inplace_rotates_every_head_tail_exactly(heads, dim, strided):
     with assert_no_triton_compile(implementation._rope_inplace_kernel):
         for tokens in (1, 64, 129):
             rope_inplace(values[:tokens], positions[:tokens], cache)
+
+
+def test_global_rope_scatter_warmup_covers_warps_and_strides():
+    """Warmup covers global RoPE scatter warp counts and strided inputs.
+
+    Verifies that warming up once covers token counts across warp-count
+    buckets and strided input/cache views without Triton recompilation.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41._triton import rope
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_no_triton_compile
+
+    values, positions, rope_cache, slots, pages = _global_inputs(17, False, "normal")
+    _, warm_cache = _global_cache(pages, False)
+    with kernel_warmup(enabled=True):
+        dsv41.global_rope_scatter(values, positions, rope_cache, warm_cache, slots)
+
+    with assert_no_triton_compile(rope._global_rope_scatter):
+        for tokens in (1, 17, 500, 513, 1024):
+            torch.manual_seed(400 + tokens)
+            val_storage = torch.randn(tokens, 768, device="cuda", dtype=torch.bfloat16)
+            vals = val_storage[:, :512]
+            pos = torch.randint(-4, 4096, (tokens * 3,), device="cuda")[::3]
+            cos_sin = torch.randn(32768, 128, device="cuda")[:, :64]
+            pages_count = (tokens + 63) // 64 + 3
+            slt = torch.arange(tokens * 5, device="cuda")[::5] + 64
+            slt[::17] = -1
+            slt[1::23] = pages_count * 64
+            actual_storage = torch.full(
+                (pages_count, 72, 320), 165, device="cuda", dtype=torch.uint8
+            )
+            actual_cache = actual_storage[:, :64, :288]
+            ref_storage = actual_storage.clone()
+            _global_reference(vals, pos, cos_sin, ref_storage[:, :64, :288], slt)
+            dsv41.global_rope_scatter(vals, pos, cos_sin, actual_cache, slt)
+            torch.testing.assert_close(actual_storage, ref_storage, rtol=0, atol=0)

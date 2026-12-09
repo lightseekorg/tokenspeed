@@ -109,6 +109,7 @@ def _config(**overrides) -> SamplingBackendConfig:
         enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
+        enable_packed_verify=False,
         max_bs=BS,
         max_draft_tokens_per_req=N,
         max_req_pool_size=POOL,
@@ -188,9 +189,11 @@ class _Group:
     def shard(self, rank: int) -> SampledVocabShard:
         return SampledVocabShard(
             logits=self.raw[:, rank * SHARD : (rank + 1) * SHARD],
+            columns=SHARD,
             vocab_start=rank * SHARD,
             logit_scale=SCALE if self.capped else None,
             softcap=SOFTCAP if self.capped else None,
+            softcap_form="sigmoid" if self.capped else None,
             tp_size=RANKS,
             tp_group=tuple(range(RANKS)),
             gather_full=lambda logits: self.whole.clone(),

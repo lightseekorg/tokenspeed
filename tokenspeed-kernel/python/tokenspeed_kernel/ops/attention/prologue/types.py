@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 import torch
+from tokenspeed_kernel.ops.kvcache import fp4_kv_head_dim
 
 BOOLS = frozenset({True, False})
 ROPE_STYLES = frozenset({"none", "neox", "gptj"})
@@ -50,6 +51,8 @@ class KVCacheFormat(Enum):
     NATIVE = "native"
     FP8 = "fp8"
     MXFP8 = "mxfp8"
+    MXFP8_PACKED = "mxfp8_packed"
+    FP4 = "fp4"
     FP8_PER_TENSOR = "fp8_per_tensor"
     FP8_PER_TOKEN_HEAD = "fp8_per_token_head"
 
@@ -231,6 +234,21 @@ class MXFP8Scales:
 
 
 @dataclass(frozen=True)
+class FP4BlockScales:
+    """E4M3 scale planes of an FP4 cache, one scale per 16 channels.
+
+    Attributes:
+        k: Key scale rows ``[slots, heads, head_dim // 16]``, uint8 E4M3
+            bytes, token-major like the packed payloads.
+        v: Value scale storage with the same shape, interleaving four
+            consecutive tokens within each head.
+    """
+
+    k: torch.Tensor
+    v: torch.Tensor
+
+
+@dataclass(frozen=True)
 class FP8TensorScales:
     """Per-tensor scales of an FP8 cache: its rows hold ``K / k`` and ``V / v``.
 
@@ -254,28 +272,41 @@ class HeadKVCache:
     Attributes:
         k_cache: ``[slots, heads, dim]`` or ``[pages, rows, heads, dim]``;
             native and unit-scale FP8 writes preserve the field's actual
-            page stride.
+            page stride. FP4 rows hold ``head_dim // 2`` E2M1 payload bytes
+            followed by ``head_dim // 16`` E4M3 bytes for inline scales.
         v_cache: Same geometry and dtype as ``k_cache``.
-        scales: The scale planes of an MXFP8 cache, the per-tensor scales of
-            an FP8 one, or ``None`` for a unit-scale cache.
+        scales: The scale planes of an MXFP8 or FP4 cache, the per-tensor
+            scales of an FP8 one, or ``None`` for unit-scale or inline FP4 rows.
         slots: Dense 1-D destination slot of each written row; rows past its
             length (graph padding) are not written.
     """
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
-    scales: MXFP8Scales | FP8TensorScales | None
+    scales: MXFP8Scales | FP4BlockScales | FP8TensorScales | None
     slots: torch.Tensor
 
     @property
     def format(self) -> KVCacheFormat:
         if isinstance(self.scales, MXFP8Scales):
             return KVCacheFormat.MXFP8
+        if isinstance(self.scales, FP4BlockScales) or (
+            self.scales is None and self.k_cache.dtype == torch.uint8
+        ):
+            return KVCacheFormat.FP4
         if isinstance(self.scales, FP8TensorScales):
             return KVCacheFormat.FP8_PER_TENSOR
         if self.k_cache.dtype == torch.float8_e4m3fn:
             return KVCacheFormat.FP8
         return KVCacheFormat.NATIVE
+
+    @property
+    def head_dim(self) -> int:
+        """Return the logical head width before cache quantization."""
+        width = self.k_cache.shape[-1]
+        if self.format is KVCacheFormat.FP4:
+            return fp4_kv_head_dim(width, inline_scales=self.scales is None)
+        return width
 
 
 @dataclass(frozen=True)
@@ -293,6 +324,33 @@ class PerTokenHeadPlanes:
     rope: torch.Tensor
 
 
+def packed_mxfp8_row_bytes(width: int) -> int:
+    """Return physical bytes for one packed latent row with ``width`` channels.
+
+    The logical channel count must be positive and divisible by 32. Each
+    record holds E4M3 payload bytes, one UE8M0 scale per group of 32, and
+    padding to a 16-byte boundary. Allocation and store validation share this
+    contract with :class:`PackedMXFP8Rows`.
+    """
+    if width <= 0 or width % 32:
+        raise ValueError("packed MXFP8 latent width must be a positive multiple of 32")
+    return ((width + width // 32 + 15) // 16) * 16
+
+
+@dataclass(frozen=True)
+class PackedMXFP8Rows:
+    """Packed MLA cache rows, quantized jointly over latent and RoPE channels.
+
+    Attributes:
+        rows: uint8 ``[slots, 1, record_bytes]``. A record contains one e4m3fn
+            payload byte per channel, followed by one UE8M0 scale byte per
+            32 channels, then zero padding to a multiple of 16 bytes. The
+            channel count comes from the prologue's latent input.
+    """
+
+    rows: torch.Tensor
+
+
 @dataclass(frozen=True)
 class LatentKVCache:
     """One MLA layer's latent cache destination.
@@ -300,20 +358,22 @@ class LatentKVCache:
     Attributes:
         kv_cache: ``[slots, 1, kv_lora_rank + rope_dim]`` FP8 e4m3 or native
             rows, a strided [pages, page_size, 1, width] view of those rows,
-            or the planes of an FP8_PER_TOKEN_HEAD cache.
+            the planes of an FP8_PER_TOKEN_HEAD cache, or packed MXFP8 rows.
         sanitize: Replace NaN/Inf with finite values before storing.
         slots: Dense 1-D destination slot of each written row.
         write_mask: True for each row to store, or None to store every row;
             a skipped row's slot is still a valid address.
     """
 
-    kv_cache: torch.Tensor | PerTokenHeadPlanes
+    kv_cache: torch.Tensor | PerTokenHeadPlanes | PackedMXFP8Rows
     sanitize: bool
     slots: torch.Tensor
     write_mask: torch.Tensor | None
 
     @property
     def format(self) -> KVCacheFormat:
+        if isinstance(self.kv_cache, PackedMXFP8Rows):
+            return KVCacheFormat.MXFP8_PACKED
         if isinstance(self.kv_cache, PerTokenHeadPlanes):
             return KVCacheFormat.FP8_PER_TOKEN_HEAD
         if self.kv_cache.dtype == torch.float8_e4m3fn:

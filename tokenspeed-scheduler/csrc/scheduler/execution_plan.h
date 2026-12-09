@@ -24,6 +24,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,17 @@ struct SchedulerAbort {
     bool operator==(const SchedulerAbort&) const = default;
 };
 
+// Retraction fold entry for one deferred-decode-state group; viewed by Python
+// bindings as an (n, 2) int32 array [page, execution_slot].
+struct StateFold {
+    std::int32_t page{0};             // live block (slot 1)
+    std::int32_t execution_slot{-1};  // captured before retraction releases the slot
+
+    bool operator==(const StateFold&) const = default;
+};
+static_assert(std::is_standard_layout_v<StateFold> && sizeof(StateFold) == 2 * sizeof(std::int32_t),
+              "StateFold is viewed as two int32 columns");
+
 class ExecutionPlan {
 public:
     template <typename OperationType>
@@ -92,6 +104,23 @@ public:
     // instead. Both ends share a residue class under page-cyclic sharding, so
     // the rank that owns one end owns the other.
     std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>> pages_to_copy;
+    // The live State blocks of this plan's retraction victims that the
+    // runtime must fold, per deferred-decode-state group id
+    // (CacheGroupConfig::deferred_decode_state), as StateFold rows. The
+    // runtime folds each victim's execution slot into its live block on the
+    // execution stream ahead of stores, copies, zeroing, fresh clears, and
+    // forward (docs/design/scheduler.md#execution-slots). Listed whenever
+    // retraction published the frontier (even if the image is later refused
+    // and the victim aborted); blocks swapped for an equal entry are not
+    // listed: that entry already holds the complete state. No op id, no ACK.
+    std::map<std::string, std::vector<StateFold>> state_folds;
+    // Set when this plan's retractions published decoded endpoints of
+    // deferred-decode-state groups (CacheGroupConfig::deferred_decode_state)
+    // while peers can pin. The runtime commits the victims' state before the
+    // plan's stores, copies and forward, then acknowledges this op id with
+    // cache::StateCommitDone; until then no PIN exports those blocks
+    // (PeerPagesMatch), because a remote read does not observe device order.
+    std::optional<std::uint32_t> state_commit_fence;
 
     // The plan separates its streams by executor, and the two remote
     // streams are the transfer peer's half of the role: work the peer runs
@@ -100,8 +129,9 @@ public:
     // every round the plan carries one -- rounds with no batch included.
     //
     // remote_decode rides beside any forward work, and so does remote_prefill
-    // on the D role: at most one remote admission per round, beside the
-    // decode batch and a restore (see buildDecodeWorkerPlan).
+    // on the D role: up to SchedulerConfig::max_remote_admissions_per_round
+    // (default 1) remote admissions per round, beside the decode batch and a
+    // restore (see buildDecodeWorkerPlan).
     //
     // P role: completed prefills whose final chunk's result has landed and
     // whose Decode destination is allocated (under deferred decode
@@ -113,12 +143,9 @@ public:
     // receive pulls their KV into the freshly admitted (and sanitized)
     // pages. The model sees the request only after RemotePrefillDone.
     std::optional<ForwardBatch> remote_prefill;
-    // Peer prefix landings admitted this round (fsm::PeerLanding): the
-    // runtime pins each prefix at its holder, reads it into the destination
-    // pages once this plan's page zeroing and copies have run, releases the
-    // pin and reports PeerFetchDone. Like the remote streams, they take no
-    // batch slot or token budget.
+    // Peer reads into reserved Host blocks consume no forward slot or Device pages.
     std::vector<PeerFetchOperation> peer_fetches;
+    std::vector<std::pair<std::string, std::string>> peer_local_choices;
 
     // Requests the scheduler aborted while building this plan (none on most
     // rounds): the last resort of a retraction whose victim could not be

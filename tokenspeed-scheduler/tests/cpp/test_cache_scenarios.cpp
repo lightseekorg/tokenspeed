@@ -48,8 +48,7 @@ namespace {
 
 static_assert(
     std::is_same_v<decltype(std::declval<fsm::SchedulePrefillFirstChunkEvent&>()(std::declval<fsm::Submitted&&>())),
-                   std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling, fsm::RemotePrefilling,
-                                fsm::PeerLanding>>);
+                   std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling, fsm::RemotePrefilling>>);
 static_assert(std::is_same_v<decltype(std::declval<fsm::SchedulePrefillEvent&>()(std::declval<fsm::Prefilling&&>())),
                              std::variant<fsm::PrefillDone, fsm::PrefillAwaitingResult, fsm::Prefilling>>);
 
@@ -2585,6 +2584,279 @@ TEST_F(L3LeaseLifetimeSuite, AnAbortReleasesTheReadyDataItHolds) {
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), static_cast<std::int32_t>(get.keys.size()));
 }
 
+TEST_F(L3LeaseLifetimeSuite, ClearPreparationDetachesAReadyLeaseSoHealthyStorageCanDrain) {
+    Submit(MakeRequestSpec("r", /*num_pages=*/8));
+    Tick(1, /*allow_forward=*/true);
+    const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
+    Retire(query.op_id, query.keys.size());
+    const auto get = std::get<StorageGetOperation>(OnlyStorageOp(PlanOnce()));
+    Retire(get.op_id, get.keys.size());
+    Tick(2, /*allow_forward=*/false);
+    PlanOnce();
+    ASSERT_EQ(scheduler_->GetStorageStats().ready_requests, 1u);
+    ASSERT_TRUE(scheduler_->StorageCurrentPending());
+    ASSERT_TRUE(scheduler_->StorageProgressPending()) << "Ready can still advance through admission or expiry";
+    ASSERT_TRUE(scheduler_->StorageNonStorageClearable());
+
+    scheduler_->CancelStorageForClear();
+    EXPECT_FALSE(scheduler_->StorageCurrentPending());
+    EXPECT_FALSE(scheduler_->StorageProgressPending());
+    EXPECT_FALSE(scheduler_->StoragePending());
+    EXPECT_EQ(scheduler_->GetStorageStats().ready_requests, 0u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), 0u);
+    EXPECT_TRUE(scheduler_->CanClearCache());
+}
+
+TEST_F(L3LeaseLifetimeSuite, ClearPreparationDetachesAnAttachedQueryUntilItsRealRetirement) {
+    Submit(MakeRequestSpec("r", /*num_pages=*/8));
+    Tick(1, /*allow_forward=*/true);
+    const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
+    ASSERT_TRUE(scheduler_->StorageNonStorageClearable());
+    scheduler_->CancelStorageForClear();
+    EXPECT_TRUE(scheduler_->StorageCurrentPending());
+    EXPECT_EQ(scheduler_->GetStorageStats().waiting_requests, 0u);
+    Tick(2, /*allow_forward=*/false);
+    EXPECT_EQ(std::get<StorageCancelOperation>(OnlyStorageOp(PlanOnce())).op_id, query.op_id);
+    Retire(query.op_id, query.keys.size());
+    EXPECT_FALSE(scheduler_->StorageCurrentPending());
+    EXPECT_FALSE(scheduler_->StoragePending());
+}
+
+class L3BackupClearSuite : public L3LeaseLifetimeSuite {
+protected:
+    StoragePutOperation StartBackup() {
+        auto& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+        auto& storage = SchedulerTestAccess::Storage(*scheduler_);
+        // The final token is replayed, leaving one complete two-token prefix.
+        const auto hashes = scheduler_->PrefixHashesForTokens({1, 2, 3});
+        const auto keys = coordinator.Store().ExpandPrefixKeys(hashes);
+        for (const auto& key : keys) {
+            auto source = coordinator.Host().AcquireHostBlock(static_cast<std::int32_t>(key.group_id), 0);
+            coordinator.Host().CacheHostBlock(source, key, std::nullopt);
+        }
+        storage.QueueBackups(keys);
+        Tick(1, /*allow_forward=*/false);
+        return std::get<StoragePutOperation>(OnlyStorageOp(PlanOnce()));
+    }
+
+    void FreezeStorage(std::int64_t now_us) {
+        ExecutionEvent tick;
+        tick.With(cache::StorageTick{now_us, false, false, StoragePressure{0, 0, 0}});
+        scheduler_->Advance(std::move(tick));
+    }
+};
+
+TEST_F(SchedulerTestSuite, OrdinaryClearPreservesUnindexedOwnersWithoutRequiringRecoveryPreflight) {
+    ASSERT_FALSE(scheduler_->StoragePending());
+    auto& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    auto& device = SchedulerTestAccess::Pool(*scheduler_);
+    auto private_device = device.AcquireBlock(0);
+    auto private_host = coordinator.Host().AcquireHostBlock(0, 0);
+    ASSERT_TRUE(private_device && private_host);
+    const auto private_device_location = private_device->Location();
+    const auto private_host_location = private_host->Location();
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"ordinary-clear"}};
+    auto indexed_device = device.AcquireBlock(0);
+    coordinator.GroupPrefixIndex(0).Register(device, indexed_device, key, 1, -1, CacheBoundaryKind::kChunk, nullptr,
+                                             {});
+    EXPECT_FALSE(scheduler_->CanClearCache()) << "ordinary indexed Device pins remain protected";
+    EXPECT_FALSE(scheduler_->CanPrepareStorageClear());
+    indexed_device.reset();
+    auto indexed_host = coordinator.Host().AcquireHostBlock(0, 0);
+    coordinator.Host().CacheHostBlock(indexed_host, key, std::nullopt);
+    indexed_host.reset();
+
+    EXPECT_TRUE(scheduler_->CanClearCache());
+    EXPECT_TRUE(scheduler_->CanPrepareStorageClear());
+    EXPECT_FALSE(scheduler_->CanClearCacheRetainingStorage());
+    ASSERT_TRUE(scheduler_->ClearCache());
+    EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(device), 0);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
+    EXPECT_TRUE(device.IsOccupied(private_device_location));
+    EXPECT_TRUE(private_host->IsOwnedBy(*coordinator.Store().HostPool()));
+    EXPECT_TRUE(coordinator.Store().HostPool()->IsOccupied(private_host_location));
+}
+
+TEST_F(L3BackupClearSuite, AHealthyPutCanDrainBesideAnUnindexedDeviceOwnerBeforeAnOrdinaryClear) {
+    const auto put = StartBackup();
+    auto& device = SchedulerTestAccess::Pool(*scheduler_);
+    auto private_device = device.AcquireBlock(0);
+    ASSERT_TRUE(private_device);
+    const auto location = private_device->Location();
+    const auto operations = scheduler_->GetStorageStats().operations;
+    const auto held_blocks = scheduler_->StorageHeldBlocks();
+    EXPECT_TRUE(scheduler_->CanPrepareStorageClear());
+    EXPECT_TRUE(scheduler_->StorageNonStorageClearable());
+    EXPECT_FALSE(scheduler_->CanClearCache());
+    EXPECT_FALSE(scheduler_->CanClearCacheRetainingStorage());
+    EXPECT_EQ(scheduler_->GetStorageStats().operations, operations);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), held_blocks);
+    EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+
+    Retire(put.op_id, put.keys.size());
+    EXPECT_FALSE(scheduler_->StoragePending());
+    EXPECT_TRUE(scheduler_->CanClearCache());
+    ASSERT_TRUE(scheduler_->ClearCache());
+    EXPECT_TRUE(device.IsOccupied(location));
+    EXPECT_EQ(device.NumOccupiedSlots(), 1);
+}
+
+TEST_F(L3BackupClearSuite, UnsafeRecoveryStillRejectsAnUnindexedDeviceOwnerWithoutCancellingThePut) {
+    const auto put = StartBackup();
+    auto& device = SchedulerTestAccess::Pool(*scheduler_);
+    auto private_device = device.AcquireBlock(0);
+    ASSERT_TRUE(private_device);
+    ExecutionEvent unknown;
+    unknown.With(cache::StorageDone{put.op_id, std::vector<std::uint8_t>(put.keys.size(), 0), false,
+                                    std::vector<std::uint8_t>(put.keys.size(), 0)});
+    scheduler_->Advance(std::move(unknown));
+
+    EXPECT_TRUE(scheduler_->CanPrepareStorageClear());
+    EXPECT_FALSE(scheduler_->CanClearCacheRetainingStorage());
+    EXPECT_FALSE(scheduler_->ClearCacheRetainingStorage());
+    EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+    EXPECT_EQ(scheduler_->StorageBlockingQuarantined(), 1u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), put.keys.size());
+    EXPECT_EQ(scheduler_->GetStorageStats().retained_operations, 0u);
+    EXPECT_TRUE(private_device->IsOwnedBy(device));
+}
+
+TEST_F(L3BackupClearSuite, FreezingStorageDoesNotCancelADispatchedPut) {
+    const auto put = StartBackup();
+    const auto held = scheduler_->StorageHeldBlocks();
+    ASSERT_GT(held, 0u);
+    FreezeStorage(2);
+    for (int round = 0; round < 3; ++round) {
+        EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+        EXPECT_EQ(scheduler_->StorageHeldBlocks(), held);
+    }
+    Retire(put.op_id, put.keys.size());
+    EXPECT_FALSE(scheduler_->StoragePending());
+    for (const auto& key : put.keys) EXPECT_TRUE(SchedulerTestAccess::Storage(*scheduler_).WasPublished(key));
+}
+
+TEST_F(L3BackupClearSuite, RejectedRecoveryWithAPrivateHostOwnerDoesNotCancelADispatchedPut) {
+    const auto put = StartBackup();
+    auto& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    auto private_host = coordinator.Host().AcquireHostBlock(0, 0);
+    ASSERT_TRUE(private_host);
+    EXPECT_TRUE(scheduler_->CanPrepareStorageClear());
+    EXPECT_FALSE(scheduler_->CanClearCacheRetainingStorage());
+    EXPECT_FALSE(scheduler_->ClearCache());
+    EXPECT_FALSE(scheduler_->ClearCacheRetainingStorage());
+    EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), put.keys.size());
+    private_host.reset();
+    Retire(put.op_id, put.keys.size());
+    for (const auto& key : put.keys) EXPECT_TRUE(SchedulerTestAccess::Storage(*scheduler_).WasPublished(key));
+}
+
+TEST_F(L3BackupClearSuite, RejectedClearWithAPeerExportDoesNotCancelADispatchedPut) {
+    const auto put = StartBackup();
+    auto& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    const auto hashes = scheduler_->PrefixHashesForTokens({1, 2, 3});
+    auto peer = coordinator.ExportPrefix(coordinator.Prober().ProbePrefix(hashes));
+    ASSERT_FALSE(peer.blocks.empty());
+    EXPECT_FALSE(scheduler_->StorageNonStorageClearable());
+    EXPECT_FALSE(scheduler_->ClearCache());
+    EXPECT_FALSE(scheduler_->ClearCacheRetainingStorage());
+    EXPECT_TRUE(ExtractCacheOpsOfKind<StorageOperation>(PlanOnce()).empty());
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), put.keys.size());
+    peer.blocks.clear();
+    Retire(put.op_id, put.keys.size());
+    for (const auto& key : put.keys) EXPECT_TRUE(SchedulerTestAccess::Storage(*scheduler_).WasPublished(key));
+}
+
+class L3LoneNoProgressSuite : public L3BackupClearSuite {
+protected:
+    std::vector<CacheBlockRef> BlockDeviceAndSubmit() {
+        // These owners are outside every request, as external cache users can
+        // be. The lone prompt fits its configured limit, but no Device parent
+        // can be freed by eviction or compaction.
+        auto& pool = SchedulerTestAccess::Pool(*scheduler_);
+        auto held = pool.AcquireBlocks(0, scheduler_->AvailableLcmBlocks());
+        EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+        ExecutionEvent tick;
+        tick.With(cache::StorageTick{2, true, false, StoragePressure{0, 0, 0}});
+        scheduler_->Advance(std::move(tick));
+        Submit(MakeRequestSpec("impossible", /*num_pages=*/2));
+        return held;
+    }
+
+    void ExpectLoneNoProgressAbort() {
+        for (std::int64_t stalled = 1; stalled < Scheduler::kNoProgressAbortPlans; ++stalled) {
+            const auto plan = PlanOnce();
+            ASSERT_TRUE(FindForwardBatch(plan)->request_ids.empty()) << stalled;
+            ASSERT_TRUE(plan.aborts.empty()) << stalled;
+        }
+        const auto plan = PlanOnce();
+        ASSERT_EQ(plan.aborts.size(), 1u);
+        EXPECT_EQ(plan.aborts.front().request_id, "impossible");
+        EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+        EXPECT_NE(plan.aborts.front().detail.find(
+                      "no progress for " + std::to_string(Scheduler::kNoProgressAbortPlans) + " consecutive plans"),
+                  std::string::npos);
+    }
+};
+
+TEST_F(L3LoneNoProgressSuite, RetainedUnknownIoDoesNotSuppressALoneImpossibleRequestsAbort) {
+    const auto put = StartBackup();
+    ExecutionEvent unknown;
+    unknown.With(cache::StorageDone{put.op_id, std::vector<std::uint8_t>(put.keys.size(), 0), false,
+                                    std::vector<std::uint8_t>(put.keys.size(), 0)});
+    scheduler_->Advance(std::move(unknown));
+    ASSERT_TRUE(scheduler_->ClearCacheRetainingStorage());
+    ASSERT_TRUE(scheduler_->StoragePending());
+    ASSERT_FALSE(scheduler_->StorageCurrentPending());
+    ASSERT_FALSE(scheduler_->StorageProgressPending());
+    const auto held = BlockDeviceAndSubmit();
+    ExpectLoneNoProgressAbort();
+    EXPECT_TRUE(scheduler_->StoragePending());
+    EXPECT_EQ(scheduler_->GetStorageStats().retained_operations, 1u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), put.keys.size());
+    EXPECT_FALSE(scheduler_->CanClearCache()) << "physical unknown ownership still prevents a strict clear";
+}
+
+TEST_F(L3LoneNoProgressSuite, CurrentTerminalUnknownIoDoesNotSuppressALoneImpossibleRequestsAbort) {
+    const auto put = StartBackup();
+    ExecutionEvent unknown;
+    unknown.With(cache::StorageDone{put.op_id, std::vector<std::uint8_t>(put.keys.size(), 0), false,
+                                    std::vector<std::uint8_t>(put.keys.size(), 0)});
+    scheduler_->Advance(std::move(unknown));
+    ASSERT_TRUE(scheduler_->StorageCurrentPending());
+    ASSERT_FALSE(scheduler_->StorageProgressPending());
+    const auto held = BlockDeviceAndSubmit();
+    ExpectLoneNoProgressAbort();
+    EXPECT_EQ(scheduler_->StorageBlockingQuarantined(), 1u);
+    EXPECT_EQ(scheduler_->StorageHeldBlocks(), put.keys.size());
+}
+
+TEST_F(L3LoneNoProgressSuite, AnActiveCurrentQuerySuppressesStallCountingUntilItsLeaseAndCompletionRetire) {
+    auto& storage = SchedulerTestAccess::Storage(*scheduler_);
+    const auto hashes = scheduler_->PrefixHashesForTokens({10, 11, 12});
+    const auto keys = scheduler_->ExpandPrefixKeys(hashes);
+    auto query = storage.StartQuery(keys, std::vector<std::int32_t>(keys.size(), 2));
+    ASSERT_TRUE(query);
+    // The real query has already left the scheduler's outbox. No synthetic
+    // storage command in a later plan can reset the diagnostic on its behalf.
+    ASSERT_EQ(storage.TakeCommands().size(), 1u);
+    const auto held = BlockDeviceAndSubmit();
+    for (std::int64_t round = 0; round < Scheduler::kNoProgressAbortPlans + 8; ++round) {
+        const auto plan = PlanOnce();
+        ASSERT_TRUE(plan.aborts.empty()) << round;
+        ASSERT_TRUE(scheduler_->StorageProgressPending()) << round;
+    }
+    ExecutionEvent done;
+    done.With(cache::StorageDone{query.OperationId(), std::vector<std::uint8_t>(keys.size(), 0), true,
+                                 std::vector<std::uint8_t>(keys.size(), 0)});
+    scheduler_->Advance(std::move(done));
+    ASSERT_TRUE(scheduler_->StorageProgressPending()) << "an attached completed query still has a state owner";
+    query.reset();
+    ASSERT_FALSE(scheduler_->StoragePending());
+    ASSERT_FALSE(scheduler_->StorageProgressPending());
+    ExpectLoneNoProgressAbort();
+}
+
 // With KV events on, an L3 read registers Host entries for a prefix this
 // engine never published: the boundary tree reports their Host residency,
 // and the scheduler, holding no descriptor for them, publishes nothing until
@@ -2615,6 +2887,123 @@ TEST_F(L3KvEventsSuite, AnL3ReadOfAPrefixNeverPublishedHereIsNotAnEvent) {
     SendAbortEvent("r");
     PlanOnce();
     EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+}
+
+// End-to-end L3 shared-prefix publication with a sliding-window + sink group:
+// WriteThrough streams page 0's sink block alongside window blocks into Host
+// and queues all of them for L3 StoragePutOperation; GetSharedPrefixPublication
+// stays "pending" until the sink block itself succeeds, then reports "published".
+class L3SwaWithSinkPublicationSuite : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = SchedulerTestSuite::MakeConfig();
+        cfg.prefix_granularity = 4;
+        cfg.max_scheduled_tokens = 64;
+        cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+        CacheGroupConfig full;
+        full.group_id = "full";
+        full.block_granularity = 4;
+        full.total_pages = 32;
+        full.attn_kind = AttnKind::kFull;
+        full.cache_blocks_per_lcm_block = 1;
+
+        CacheGroupConfig swa_sink;
+        swa_sink.group_id = "swa_sink";
+        swa_sink.block_granularity = 2;
+        swa_sink.total_pages = 32;
+        swa_sink.attn_kind = AttnKind::kSlidingWindow;
+        swa_sink.sliding_window_tokens = 4;
+        swa_sink.sink_tokens = 2;
+        swa_sink.cache_blocks_per_lcm_block = 2;
+
+        cfg.cache_groups = {full, swa_sink};
+        cfg.host_allocator.total_pages = 32;
+        cfg.enable_l3_storage = true;
+        cfg.storage_config = StorageConfig{
+            16, 32, 31, 64, 32, 4, 100, 100, StoragePressure{16, 1048576, 1000}, StoragePressure{8, 524288, 500}};
+        return cfg;
+    }
+
+    static std::vector<StoragePutOperation> ExtractPuts(const ExecutionPlan& plan) {
+        std::vector<StoragePutOperation> puts;
+        for (const auto& op : plan.Operations()) {
+            if (const auto* cache = std::get_if<CacheOperation>(&op)) {
+                if (const auto* storage = std::get_if<StorageOperation>(cache)) {
+                    if (const auto* put = std::get_if<StoragePutOperation>(storage)) puts.push_back(*put);
+                }
+            }
+        }
+        return puts;
+    }
+};
+
+TEST_F(L3SwaWithSinkPublicationSuite, WriteThroughPublishesSinkBlockAndGatesSharedPrefixPublication) {
+    // 13-token prompt = 3 complete prefix pages (12 prefix tokens + 1 replay
+    // token; 6 SWA blocks: sink block 0 at page 0, middle blocks 1..3,
+    // sliding-window blocks 4..5 at page 2).
+    const std::vector<std::int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(tokens);
+    ASSERT_EQ(hashes.size(), 3u);
+    const CacheKey sink_key{.group_id = 1, .content_hash = ContentHash{hashes[0]}, .page_offset = 0};
+
+    ExecutionEvent tick;
+    tick.With(cache::StorageTick{1, /*allow_forward=*/true, /*allow_storage=*/true, StoragePressure{0, 0, 0}});
+    scheduler_->Advance(std::move(tick));
+
+    // Request 1 prefills the 12-token prompt; allow_storage=true first issues
+    // an L3 query (all miss), then admits, prefills, and writes through to Host.
+    Submit(RequestSpec{.request_id = "r1", .tokens = tokens});
+    const ExecutionPlan qplan = PlanOnce();
+    const auto qops = ExtractCacheOpsOfKind<StorageOperation>(qplan);
+    ASSERT_EQ(qops.size(), 1u);
+    const auto& query = std::get<StorageQueryOperation>(std::get<StorageOperation>(qops.front()));
+    ExecutionEvent qdone;
+    qdone.With(cache::StorageDone{query.op_id, std::vector<std::uint8_t>(query.keys.size(), 0), true,
+                                  std::vector<std::uint8_t>(query.keys.size(), 0)});
+    scheduler_->Advance(std::move(qdone));
+
+    const ExecutionPlan p1 = PlanOnce();
+    ASSERT_NE(FindForwardBatch(p1), nullptr);
+    SendForwardDone("r1", {99});
+    const ExecutionPlan p2 = PlanOnce();
+    AckWriteBacks(p2);
+
+    // WriteBackDone queued every Host-published key (including SWA sink block 0)
+    // as L3 backups; the next plan emits StoragePutOperation carrying sink_key.
+    const ExecutionPlan put_plan = PlanOnce();
+    const auto puts = ExtractPuts(put_plan);
+    ASSERT_EQ(puts.size(), 1u);
+    const auto& put = puts.front();
+    const auto sink_it = std::ranges::find(put.keys, sink_key);
+    ASSERT_NE(sink_it, put.keys.end()) << "L3 write-through backup must include the SWA sink block";
+    const auto sink_idx = static_cast<std::size_t>(sink_it - put.keys.begin());
+
+    // Fail ONLY the sink key in the first PUT: every Full block and SWA window
+    // block is published, yet GetSharedPrefixPublication must stay "pending".
+    std::vector<std::uint8_t> partial_ok(put.keys.size(), 1);
+    partial_ok[sink_idx] = 0;
+    ExecutionEvent put_partial_done;
+    put_partial_done.With(
+        cache::StorageDone{put.op_id, partial_ok, /*retired=*/true, std::vector<std::uint8_t>(put.keys.size(), 0)});
+    scheduler_->Advance(std::move(put_partial_done));
+    const auto before_sink = scheduler_->GetSharedPrefixPublication(tokens, 12);
+    EXPECT_EQ(before_sink.status, "pending");
+    EXPECT_EQ(before_sink.confirmed_prefix_tokens, 0);
+
+    // Re-queue and succeed the sink key: GetSharedPrefixPublication now flips
+    // to "published" with all 12 prefix tokens confirmed.
+    SchedulerTestAccess::Storage(*scheduler_).QueueBackups(std::span{&sink_key, 1});
+    const ExecutionPlan put_sink_plan = PlanOnce();
+    const auto sink_puts = ExtractPuts(put_sink_plan);
+    ASSERT_EQ(sink_puts.size(), 1u);
+    ASSERT_EQ(sink_puts.front().keys, std::vector<CacheKey>{sink_key});
+    ExecutionEvent put_sink_done;
+    put_sink_done.With(cache::StorageDone{sink_puts.front().op_id, {1}, /*retired=*/true, {0}});
+    scheduler_->Advance(std::move(put_sink_done));
+
+    const auto after_sink = scheduler_->GetSharedPrefixPublication(tokens, 12);
+    EXPECT_EQ(after_sink.status, "published");
+    EXPECT_EQ(after_sink.confirmed_prefix_tokens, 12);
 }
 
 // The session a request names is registered at its first admission for as
@@ -3798,14 +4187,15 @@ TEST(ExtendResultEvent, AwaitingResultAbsorbsEmptyIntermediateResults) {
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
-    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                                                   /*snapshot_pool=*/nullptr,
-                                                   /*stream_device_cache_to_host=*/false,
-                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
 
     RequestSpec spec{.request_id = "r", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
@@ -3838,14 +4228,15 @@ TEST(ExtendResultEvent, AwaitingResultCarriesForwardsInFlightIntoPrefillDone) {
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
-    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                                                   /*snapshot_pool=*/nullptr,
-                                                   /*stream_device_cache_to_host=*/false,
-                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
 
     RequestSpec spec{.request_id = "r", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/2,
@@ -3888,13 +4279,13 @@ TEST(SnapshotRetractEvent, StampsResumePriorityAndKeepsTheResumePoint) {
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
     CacheCoordinator coordinator = MakeCoordinator(
-        specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, &snapshot_pool,
+        specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, &snapshot_pool,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
     SnapshotSlotAllocator slots{4};
 
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/2,
@@ -3932,7 +4323,7 @@ TEST(RetractionHeadroom, EscalatesPerRetractionAndStopsAtTheGenerationBudget) {
     spec.request_id = "r";
     spec.tokens = {1, 2, 3, 4};
     spec.max_new_tokens = 6000;
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
 
     constexpr std::int32_t kSafeSteps = 4096;
     EXPECT_EQ(request.AdmissionHeadroom(kSafeSteps), 4096) << "a fresh request secures one window";
@@ -3953,7 +4344,7 @@ TEST(RetractionHeadroom, KeepsEscalatingPastInt32Windows) {
     spec.request_id = "r";
     spec.tokens = {1, 2, 3, 4};
     spec.max_new_tokens = 2'000'000'000;
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     constexpr std::int32_t kSafeSteps = 4096;
     for (std::int32_t retraction = 1; retraction < (1 << 19); ++retraction) {
         request.NoteRetracted();
@@ -3975,14 +4366,14 @@ TEST(RetractionHeadroom, ReservesOnlyTheRemainingGenerationBudget) {
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
     CacheCoordinator coordinator = MakeCoordinator(
-        specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, &snapshot_pool,
+        specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, &snapshot_pool,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
     SnapshotSlotAllocator slots{4};
 
     RequestSpec spec{.request_id = "r", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
     spec.max_new_tokens = 6000;
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
@@ -4038,15 +4429,15 @@ TEST(RetractionHeadroom, SpendingTheWindowNeverMakesItCoverTheRemainder) {
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
-    CacheCoordinator coordinator =
-        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false,
-                        /*host_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
-                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false,
+                                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                                                   /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
 
     RequestSpec spec{.request_id = "r", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
     spec.max_new_tokens = 6000;
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
@@ -4075,7 +4466,7 @@ TEST(RetractionHeadroom, AnUndeclaredGenerationBudgetDemandsNone) {
     RequestSpec spec;
     spec.request_id = "r";
     spec.tokens = {1, 2, 3, 4};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
 
     constexpr std::int32_t kSafeSteps = 4096;
     EXPECT_EQ(request.AdmissionHeadroom(kSafeSteps), 0);
@@ -4847,14 +5238,15 @@ TEST(CacheProgressTest, JunctionSurvivesPrefillRounds) {
                        .cache_blocks_per_lcm_block = 1,
                        .block_granularity = 0},
     };
-    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                                                   /*snapshot_pool=*/nullptr,
-                                                   /*stream_device_cache_to_host=*/false,
-                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
 
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/6, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::optional<AdmissionResult> admission = AdmitForTest(coordinator, tables, /*num_tokens=*/4);
     ASSERT_TRUE(admission);
@@ -4998,9 +5390,9 @@ TEST_F(JunctionCutSuite, CutsTheFirstChunkAtTheJunctionAndPublishesTheCheckpoint
     EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{6}) << "the chunk ends at the junction";
     const std::vector<std::int32_t> state_row = batch->BlockTables().at("state").at(0);
     ASSERT_EQ(state_row.size(), 2u);
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state"), state_row[0]), 1)
-        << "no checkpoint: the chunk starts from a zeroed block";
+    EXPECT_EQ(state_row[0], 0) << "no checkpoint: a cold-start chunk leaves slot 0 null";
     EXPECT_NE(state_row[1], 0);
+    EXPECT_EQ(plan.pages_to_zero.at("state"), std::vector<std::int32_t>{state_row[1]});
     SendForwardDone("first");
     const PrefixHitStats at_first = scheduler_->GetHostCacheStats().prefix_hits;
     EXPECT_EQ(at_first.unresumable_kv_tokens, 6u) << "first's six cached KV tokens are recomputed";
@@ -5501,14 +5893,15 @@ TEST(CacheProgressTest, RemotePrefillPreservesDecodeReserve) {
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
-    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                                                   /*snapshot_pool=*/nullptr,
-                                                   /*stream_device_cache_to_host=*/false,
-                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
 
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kD};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/true};
     request.Apply(fsm::BootstrappedEvent{});
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::optional<AdmissionResult> admission =
@@ -5538,13 +5931,13 @@ TEST(RetractionStateFsmTest, ADecodingVictimSuspendsAndResumesDecodingWithTheSam
             .attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
     };
     CacheCoordinator coordinator = MakeCoordinator(specs, 2, device_pool, /*enable_l3_storage=*/false,
-                                                   /*host_pool=*/nullptr, &snapshot_pool,
+                                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, &snapshot_pool,
                                                    /*stream_device_cache_to_host=*/false,
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
     SnapshotSlotAllocator slots{4};
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kD};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/true};
     request.Apply(fsm::BootstrappedEvent{});
     std::vector<BlockTable> tables(coordinator.NumGroups());
     auto admission = AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{4}, .reserve_tokens = 1});
@@ -5624,13 +6017,13 @@ TEST(SnapshotRetractEvent, APrefillDoneVictimResumesAsPrefillDone) {
                        .block_granularity = 2},
     };
     CacheCoordinator coordinator = MakeCoordinator(
-        specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, &snapshot_pool,
+        specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, &snapshot_pool,
         /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{4};
     SnapshotSlotAllocator slots{4};
 
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::optional<AdmissionResult> admission = AdmitForTest(coordinator, tables, /*num_tokens=*/4);
     ASSERT_TRUE(admission);
@@ -5728,16 +6121,17 @@ TEST(EventFailurePath, ReqPoolExhaustionAtFirstChunkLeavesPoolBalanced) {
                        .cache_blocks_per_lcm_block = 1,
                        .block_granularity = 2},
     };
-    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                                                   /*snapshot_pool=*/nullptr,
-                                                   /*stream_device_cache_to_host=*/false,
-                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     ReqPoolAllocator req_pool{1};
     ReqPoolIndex held = req_pool.Allocate();  // exhaust the single slot
     ASSERT_EQ(req_pool.AvailableSlots(), 0);
 
     RequestSpec spec{.request_id = "r1", .tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2)};
-    Request request{spec, /*prefix_granularity=*/2, Role::kFused};
+    Request request{spec, /*prefix_granularity=*/2, /*awaits_bootstrap=*/false};
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 27);
@@ -5772,10 +6166,11 @@ TEST(SwaWindowBoundary, DecodeStepKeepsOldestInWindowPageAtPageBoundary) {
                        .cache_blocks_per_lcm_block = 1,
                        .block_granularity = 2},
     };
-    CacheCoordinator coordinator = MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                                                   /*snapshot_pool=*/nullptr,
-                                                   /*stream_device_cache_to_host=*/false,
-                                                   /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(coordinator.NumGroups());
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     ASSERT_TRUE(AdmitForTest(coordinator, tables,
@@ -7976,10 +8371,12 @@ TEST_F(BoundedReplaySuite, FirstChunkAfterHitReplaysWindow) {
         EXPECT_EQ(full_row[slot], r1_rows.at("full").at(slot)) << "full slot " << slot;
     }
     EXPECT_GT(full_row[4], 0);
-    // Replayable groups: holes below s=16, private pages from there through
-    // the 40 computed tokens plus the decode slot.
-    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/16 / 4, /*min_pages=*/41 / 4 + 1, "swa");
-    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/16 / 2, /*min_pages=*/41 / 2 + 1, "tail");
+    // Replayable groups: each materializes only its trailing retention window
+    // (swa window 16 -> from token 25, page 6; tail window 2 -> from token 39,
+    // page 19) through the 40 computed tokens plus the decode slot; interior
+    // slots below stay null holes.
+    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/25 / 4, /*min_pages=*/41 / 4 + 1, "swa");
+    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/39 / 2, /*min_pages=*/41 / 2 + 1, "tail");
 
     // Progress is the chunk, not the replay: r2 decodes from position 40 and
     // frees everything on finish.
@@ -8225,8 +8622,10 @@ TEST_F(BoundedReplayPrefillRoleSuite, LocalHitReplaysAndTheTailIsWhatTransfers) 
     EXPECT_EQ(op->extend_replay_lens.at(0), kReplayWindow);
     EXPECT_EQ(op->input_lengths.at(0), kReplayWindow + 8);
     EXPECT_EQ(op->input_ids, Slice(tokens, 16, 40));
-    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/16 / 4, /*min_pages=*/40 / 4, "swa");
-    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/16 / 2, /*min_pages=*/40 / 2, "tail");
+    // The replayable groups materialize only their trailing retention windows
+    // (matching the tail the decode peer lands below).
+    ExpectHolesThenPages(op->BlockTables().at("swa").at(0), /*first_page=*/25 / 4, /*min_pages=*/40 / 4, "swa");
+    ExpectHolesThenPages(op->BlockTables().at("tail").at(0), /*first_page=*/39 / 2, /*min_pages=*/40 / 2, "tail");
 }
 
 class BoundedReplayDecodeRoleSuite : public BoundedReplayPrefillRoleSuite {

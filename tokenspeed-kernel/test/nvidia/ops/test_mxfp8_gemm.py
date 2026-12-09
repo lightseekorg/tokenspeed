@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import dequantize_fp8_groups
 from tokenspeed_kernel.ops.gemm import (
     _online_quantize_mxfp8,
     mm,
@@ -133,10 +134,6 @@ def _quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, s.view(x.shape[0], x.shape[1] // 32)
 
 
-def _dequantize_mxfp8(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    return q.float() * torch.exp2(s.float() - 127.0).repeat_interleave(32, dim=1)
-
-
 @requires_flashinfer_mxfp8
 @pytest.mark.parametrize("m", [4, 16, 512])
 @pytest.mark.parametrize("n,k", [(2304, 6144), (6144, 2048), (128, 6144)])
@@ -226,7 +223,7 @@ def test_flashinfer_mxfp8_selected_with_online_quant(device: str) -> None:
     # mm() quantizes the activation online with the same FlashInfer quantizer;
     # dequantizing that result keeps quantization noise out of the comparison.
     a_q, a_s = _quantize_mxfp8(a)
-    ref = _dequantize_mxfp8(a_q, a_s) @ _dequantize_mxfp8(b_q, b_s).t()
+    ref = dequantize_fp8_groups(a_q, a_s, 32) @ dequantize_fp8_groups(b_q, b_s, 32).t()
     torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-2)
 
 
@@ -490,10 +487,10 @@ class TestPreparedMxfp8:
         x = torch.randn(rows, 1280, device="cuda", dtype=torch.bfloat16)
         norm = torch.randn(1280, device="cuda", dtype=torch.bfloat16)
         _, codes, scales = triton_rmsnorm_fp8_group32_ue8m0(
-            x, norm, 1e-6, scale_layout="canonical"
+            x, norm, 1e-6, scale_layout="canonical", return_normalized=False
         )
         _, swizzled_codes, swizzled = triton_rmsnorm_fp8_group32_ue8m0(
-            x, norm, 1e-6, scale_layout="swizzled"
+            x, norm, 1e-6, scale_layout="swizzled", return_normalized=False
         )
         arguments = dict(
             B_scales=prepared,
@@ -542,11 +539,13 @@ def test_rmsnorm_group32_quantization_replay(rows, hidden):
 
     x = torch.randn(rows, hidden + 32, device="cuda", dtype=torch.bfloat16)[:, :hidden]
     weight = torch.ones(hidden, device="cuda", dtype=torch.bfloat16)
-    triton_rmsnorm_fp8_group32_ue8m0(x, weight, 1e-6, scale_layout="canonical")
+    triton_rmsnorm_fp8_group32_ue8m0(
+        x, weight, 1e-6, scale_layout="canonical", return_normalized=True
+    )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         normalized, codes, scales = triton_rmsnorm_fp8_group32_ue8m0(
-            x, weight, 1e-6, scale_layout="canonical"
+            x, weight, 1e-6, scale_layout="canonical", return_normalized=True
         )
     for magnitude in [1.0, 1e-8, 0.0]:
         x.normal_().mul_(magnitude)
@@ -577,7 +576,7 @@ def test_rmsnorm_group32_swizzled_scales(rows, hidden):
         x[-1, 32:64] = 1e-7
     weight = torch.randn(hidden, device="cuda", dtype=torch.bfloat16)
     normalized, codes, scales = triton_rmsnorm_fp8_group32_ue8m0(
-        x, weight, 1e-6, scale_layout="canonical"
+        x, weight, 1e-6, scale_layout="canonical", return_normalized=True
     )
     # Leave stale bytes for the swizzled scales to land on (several blocks, as
     # the outputs allocated before them may take the same size): the kernel
@@ -587,7 +586,9 @@ def test_rmsnorm_group32_swizzled_scales(rows, hidden):
         torch.full((count,), 0xFF, device="cuda", dtype=torch.uint8) for _ in range(4)
     ]
     del stale
-    actual = triton_rmsnorm_fp8_group32_ue8m0(x, weight, 1e-6, scale_layout="swizzled")
+    actual = triton_rmsnorm_fp8_group32_ue8m0(
+        x, weight, 1e-6, scale_layout="swizzled", return_normalized=True
+    )
     for got, expected in zip(actual[:2], (normalized, codes)):
         assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(actual[2], swizzle_mxfp8_scale(scales, rows, hidden))
@@ -612,9 +613,11 @@ def test_rmsnorm_group32_packed_scales(rows, hidden):
         x[-1, 32:64] = 1e-7
     weight = torch.randn(hidden, device="cuda", dtype=torch.bfloat16)
     normalized, codes, canonical = triton_rmsnorm_fp8_group32_ue8m0(
-        x, weight, 1e-6, scale_layout="canonical"
+        x, weight, 1e-6, scale_layout="canonical", return_normalized=True
     )
-    actual = triton_rmsnorm_fp8_group32_ue8m0(x, weight, 1e-6, scale_layout="packed")
+    actual = triton_rmsnorm_fp8_group32_ue8m0(
+        x, weight, 1e-6, scale_layout="packed", return_normalized=True
+    )
     for got, expected in zip(actual[:2], (normalized, codes)):
         assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
     words = actual[2]
@@ -641,12 +644,18 @@ def test_rmsnorm_group32_quantization_dynamic_rows():
     weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
     layouts = ("canonical", "swizzled", "packed")
     for layout in layouts:
-        triton_rmsnorm_fp8_group32_ue8m0(x[:17], weight, 1e-6, scale_layout=layout)
+        triton_rmsnorm_fp8_group32_ue8m0(
+            x[:17], weight, 1e-6, scale_layout=layout, return_normalized=True
+        )
     with assert_no_triton_compile(_rmsnorm_fp8_group32_ue8m0):
         for layout in layouts:
             for rows in (1, 16, 33, 64, 128, 129):
                 triton_rmsnorm_fp8_group32_ue8m0(
-                    x[::2][:rows], weight, 1e-6, scale_layout=layout
+                    x[::2][:rows],
+                    weight,
+                    1e-6,
+                    scale_layout=layout,
+                    return_normalized=True,
                 )
 
 
@@ -696,3 +705,40 @@ def test_group32_reciprocal_finite_bf16_constant_blocks():
     torch.testing.assert_close(
         scales.view(torch.float8_e8m0fnu).float().reshape(-1), scale, rtol=0, atol=0
     )
+
+
+@requires_flashinfer_mxfp8
+def test_mm_mxfp8_cutedsl_fast_path_matches_loglevel_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies CuTe-DSL fast path matches FLASHINFER_LOGLEVEL fallback."""
+    from tokenspeed_kernel.thirdparty.flashinfer.mxfp8 import mm_mxfp8
+
+    torch.manual_seed(7)
+    a_q, a_s = _quantize_mxfp8(
+        torch.randn(32, 256, device="cuda", dtype=torch.bfloat16)
+    )
+    b_q, b_s = _quantize_mxfp8(
+        torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    )
+    a_s = swizzle_mxfp8_scale(a_s.contiguous(), 32, 256)
+    b_s = swizzle_mxfp8_scale(b_s.contiguous(), 128, 256)
+    monkeypatch.delenv("FLASHINFER_LOGLEVEL", raising=False)
+    fast = mm_mxfp8(
+        a_q,
+        b_q.T,
+        a_s,
+        b_s,
+        out_dtype=torch.bfloat16,
+        backend="cute-dsl",
+    )
+    monkeypatch.setenv("FLASHINFER_LOGLEVEL", "3")
+    checked = mm_mxfp8(
+        a_q,
+        b_q.T,
+        a_s,
+        b_s,
+        out_dtype=torch.bfloat16,
+        backend="cute-dsl",
+    )
+    assert torch.equal(fast.view(torch.uint16), checked.view(torch.uint16))

@@ -10,11 +10,18 @@ while earlier stages still compute.
 
 ## Where the pieces live
 
+The following table summarizes each monokernel component's location and
+contents:
+
 | Layer | Path | Holds |
 |---|---|---|
 | Kernel boundary | `tokenspeed-kernel/python/tokenspeed_kernel/ops/model/<model>/monokernel/` (see its `README.md`) | The ops that a model calls: `prepare_*` and `*_decode`, through `select_kernel`. `prepare_*` packs a layer once after loading and returns `None` when no kernel serves the layer. The README gives the API, the steps to add a model, and links to each vendor's README. |
 | Vendor kernels | The vendor's kernel package, under `ops/<arch>/monokernel/` | The building blocks that every model's kernels share (plans, mailboxes, GEMVs, trace), and one directory for each model's stages and layer kernels. Its README describes the files, the rules for writing a stage, and the performance workflow. |
 | Runtime seam | `python/tokenspeed/runtime/models/monokernel.py`, and `<model>_monokernel.py` next to it | The shared part: the layer mixin that selects the launch or the regular layer's code, the state that all launches share (the scratch and the step counter), and the startup error. For each model: its monokernel layer classes (subclasses of the regular layers), the packing from the model's modules with the reasons of a layer that cannot be packed, and the launches. |
+
+Model discovery imports the runtime seams on every platform. Keep GPU-only
+communication imports guarded on Ascend, where Triton does not provide Gluon
+dtypes, so discovery does not require an unused monokernel backend.
 
 ## Invariants
 
@@ -31,13 +38,42 @@ tensors.
 A model's boundary layers may keep the regular code in every forward, when
 their hand-over to the embedding or the LM head differs from the other
 layers'. The model's kernel README names them and why.
-Every other layer launches or none does, as above. The first launch after a
+Every other layer follows the same all-or-none rule. The first launch after a
 boundary layer takes that layer's complete output, and the last launch before
 one returns the regular layer's boundary, so no pending state crosses
 between a launch and a regular layer. A draft model that takes the switch
-(see **One switch** below) is a backbone of its own and follows the same
-rule as the target: its layers, and its other launches (a context write, a
-draft head), are all packed at startup or startup fails.
+(see the following **One switch** rule) is a backbone of its own and follows
+the same rule as the target: its layers, and its other launches (a context
+write, a draft head), are all packed at startup or startup fails.
+
+A model that runs some layers several times in a forward (a looped core:
+each run is a visit with its own caches) launches every visit or none, and
+each visit has its own launch tag. When a visit's regular forward computes
+an input between its sublayers from state the launch does not hold, the
+visit may run as two launches, its attention part and its MoE part, with
+the regular path's ops computing the part's input before each (a looped
+Inkling2 core's later passes gate the previous pass's message into the MoE
+input, which mixes the attention output). A part's boundary is the
+residual state and the part's output, as between two layers, so no
+pending state crosses a part. The model's kernel README names the parts.
+
+A model may launch one part of every layer, when the other part's regular
+code computes the launched part's input and the launch returns the regular
+layer's boundary: DeepSeek V4.1 launches each layer's FFN half from its
+attention sublayer's unreduced output, and its attention sublayer keeps the
+regular code. Every layer follows the same all-or-none rule for its part.
+
+A model whose regular layers already hand over a complete boundary that is
+not a hidden state, such as a residual state of pending terms, may launch a
+fixed subset of its layers in a forward: each launch takes exactly that
+boundary from the layer before it and returns it for the layer after it, so a
+launch never sees half of a regular layer, and the regular layers between two
+launches only see the boundary. Which layers launch is fixed at startup and
+depends on the forward alone, so every rank launches the same layers. The
+model's kernel README names the subset, why the other layers keep the
+regular code, and how the peer copies alternate when a step's count of
+launches is odd (the regular layers' collectives between the last launch of
+a step and the first of the next keep the ranks within one launch).
 
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the
@@ -47,12 +83,19 @@ its k and v) reach later stages through mailboxes, not through the cache.
 A cache write by another CTA in the same launch need not be visible yet (the
 caches need not be coherent between CTAs).
 
-**Same math, not the same bits.** A monokernel follows the regular path's
-numerics: the same activation quantization for each projection, and rounding
-where the regular path's kernels round. Summation orders differ, and so do the
-split boundaries of a split softmax, so results are not bitwise equal. Tests
-compare each stage with a torch reference of TokenSpeed's math, with tight
-tolerances per stage and looser ones per layer.
+**Same math; the same bits where the model promises them.** A monokernel
+follows the regular path's numerics: the same activation quantization for each
+projection, and rounding where the regular path's kernels round. Tests compare
+each stage with a torch reference of TokenSpeed's math, with tight tolerances
+per stage and looser ones per layer. A model's monokernel may go further and
+equal the regular kernels bit for bit: each stage then reproduces the kernel it
+replaces at that kernel's decode launch (its MFMA shapes and K orders, split
+boundaries and partial-sum orders, reduction layouts, transcendental functions,
+and FP contraction), and its test compares the two with `torch.equal`. Prefer
+it: speculative decoding then accepts exactly the regular path's tokens, while
+last-bit differences can flip greedy continuations that sit on near ties
+(random-token benchmark prompts do) and move acceptance either way. Inkling2's
+monokernel is bit-identical; Qwen4-Exp's follows the math only.
 
 **One switch, monokernel layer classes.** `--decode-monokernel` is the one
 switch for every model. With it, the model's `get_layer` builds each decoder
@@ -190,12 +233,14 @@ tokens in order, and it reads every value that an earlier token of the launch
 produced (for example its k and v) from that token's mailbox row, not from the
 cache, since another CTA's cache write need not be visible.
 
-Later stages can serve fewer rows than the first ones. In a draft model's
-first step, every verified row writes its cache entries, but only the row
-that the draft samples runs the rest of the layer, as the regular path's
-draft narrowing does. Those later stages use a plan of one row, with the
-same stages and regions, and the mailbox view of that row. The row is a
-runtime value.
+A step whose rows narrow is two launches, not a mode of one. In a draft
+model's first step, every verified row writes its cache entries, but only
+the row that the draft samples runs the rest of the layer, as the regular
+path's draft narrowing does. A prefix launch (a plan of the stages up to
+the cache writes, tagged with a layer slot of its own) runs every row; the
+regular path's narrowing gathers the sampled rows; an ordinary decode
+launch runs them and reads the other rows from the caches, which the
+kernel boundary makes visible. The sampled rows are runtime values.
 
 A request's operands are passed once a request, not once a row: its
 lengths, page tables, and state pages. A bundle's per-row view points at the
@@ -223,7 +268,8 @@ input before it polls. So put a stage that streams weights on CTAs that are
 idle while other stages produce its inputs. Each vendor README gives its
 tuning workflow.
 
-## Adding a model
+<a id="adding-a-model"></a>
+## Add a model
 
 The README of an existing model's kernel boundary
 (`tokenspeed-kernel/python/tokenspeed_kernel/ops/model/<model>/monokernel/README.md`)

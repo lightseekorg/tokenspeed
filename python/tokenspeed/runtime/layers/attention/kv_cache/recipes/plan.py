@@ -128,6 +128,10 @@ def cache_dtype_bytes(dtype_name: str) -> int:
 # kernels, so the shape they imply is built here once.
 MXFP8_KV_SCALE_TILE_TOKENS = 128
 MXFP8_SCALE_BLOCK_SIZE = 32
+# Number of channels covered by one E4M3 scale byte in an FP4 KV row.
+FP4_KV_SCALE_BLOCK_SIZE = 16
+# The field name distinguishes these persisted bytes from token-major V scales.
+FP4_VALUE_SCALE_PLANE = "v_scale_interleaved"
 
 
 def _split_cache_field_id(field_id: str) -> tuple[int, str]:
@@ -297,34 +301,39 @@ class CacheMemoryPlan:
         atom_pages_per_block: int,
         kernel_subpages: int,
         kernel_page_size: int,
+        max_write_slot: int,
+        shard_count: int,
     ) -> None:
-        """Check translated page IDs and token write slots fit signed int32.
+        """Check translated page IDs fit signed int32 and token write slots stay
+        at or below ``max_write_slot``, the largest value their consumer stores.
 
         ``kernel_subpages`` is the logical pages per scheduler block;
         ``atom_pages_per_block`` also includes any physical gaps. Capacity
-        includes the null page, so the final address uses ``page_count - 1``.
+        includes the null page. Sharded tables address all owners before mapping
+        their virtual slots to owner-local rows.
         This check uses only metadata, never an arena allocation.
         """
         if (
-            kernel_subpages < 1
+            shard_count < 1
+            or kernel_subpages < 1
             or atom_pages_per_block < kernel_subpages
             or kernel_page_size < 1
         ):
             raise ValueError(f"cache group {group_id!r}: invalid kernel page geometry")
         max_atom = (
-            (self.group(group_id).page_count - 1) * atom_pages_per_block
+            (self.group(group_id).page_count - 1) * shard_count * atom_pages_per_block
             + kernel_subpages
             - 1
         )
         max_slot = max_atom * kernel_page_size + kernel_page_size - 1
-        for name, value in (
-            ("atom page id", max_atom),
-            ("kernel write slot", max_slot),
+        for name, value, limit in (
+            ("atom page id", max_atom, _MAX_KERNEL_PAGE_ID),
+            ("kernel token slot", max_slot, max_write_slot),
         ):
-            if value > _MAX_KERNEL_PAGE_ID:
+            if value > limit:
                 raise ValueError(
                     f"cache group {group_id!r}: {name} {value} exceeds "
-                    f"signed int32 maximum {_MAX_KERNEL_PAGE_ID}"
+                    f"the maximum {limit}"
                 )
 
     def field_page_byte_offset(self, field_id: str, page_id: int) -> int:
