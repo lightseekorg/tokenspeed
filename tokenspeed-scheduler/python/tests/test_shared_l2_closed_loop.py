@@ -30,9 +30,11 @@ one rank published is resumed on another, on a pool small enough to evict
 all the time.
 
 No scheduler may raise; no prompt computes what the pool's answer pinned for
-it; no pool page is granted to a write while a load-back still reads it; and
-once everything is acknowledged, no request is left waiting and neither the
-ranks nor the pool hold anything.
+it unless a lone quiescent request near max_single_request_tokens falls back
+to a cold start under the 1x State capacity bound; no pool page is granted to
+a write while a load-back still reads it; and once everything is
+acknowledged, no request is left waiting and neither the ranks nor the pool
+hold anything.
 """
 
 from __future__ import annotations
@@ -117,6 +119,12 @@ class _Planned:
 
 class _Rank(closed_loop._Loop):
     def __init__(self, seed: int, role, shared: _Pool, client: int):
+        rank_cfg: list[ts.SchedulerConfig] = []
+
+        def configure(cfg) -> None:
+            shared.configure(cfg)
+            rank_cfg.append(cfg)
+
         super().__init__(
             seed,
             role,
@@ -130,8 +138,12 @@ class _Rank(closed_loop._Loop):
             mixed=False,
             inject_aborts=True,
             shuffle_groups=False,
-            configure=shared.configure,
+            configure=configure,
         )
+        cfg = rank_cfg[0]
+        self.capacity_model = ts.CapacityModel(cfg)
+        self.cache_groups = list(cfg.cache_groups)
+        self.usable_device_lcm_blocks = cfg.num_device_pages - 1
         self.shared, self.pool, self.client = shared, shared.pool, client
         self.real = self.scheduler
         self.scheduler = _Planned(self)
@@ -159,6 +171,29 @@ class _Rank(closed_loop._Loop):
             ):
                 self.page_of[(group, host_block)] = pool_page
 
+    def _allows_lone_state_cold_start(self, request_id: str, plan) -> bool:
+        """Returns whether lone 1x-State cold-start fallback is allowed."""
+        if len(plan.forward) != 1 or len(plan.forward[0].request_ids) != 1:
+            return False
+        if any(
+            other != request_id and self.real.request_token_size(other) != -1
+            for other in self.started
+        ):
+            return False
+        state = self.live[request_id]
+        limit = len(state["prompt"]) + (1 if self.prefill_only else state["max_new"])
+        pages = list(self.capacity_model.single_request_group_pages(limit))
+        has_state = False
+        for idx, group in enumerate(self.cache_groups):
+            if group.attn_kind == ts.AttnKind.State:
+                pages[idx] += 1
+                has_state = True
+        return (
+            has_state
+            and self.capacity_model.lcm_blocks_needed_for(pages)
+            > self.usable_device_lcm_blocks
+        )
+
     def after_plan(self, plan) -> None:
         for op in plan.forward:
             for i in range(op.num_extends()):
@@ -167,10 +202,13 @@ class _Rank(closed_loop._Loop):
                     continue
                 self.started.add(request_id)
                 pinned = self.pinned_for.get(request_id, 0)
-                assert op.extend_prefix_lens[i] >= pinned, (
-                    f"{request_id} computes from {op.extend_prefix_lens[i]}: "
-                    f"the pool held {pinned}"
-                )
+                if op.extend_prefix_lens[i] < pinned:
+                    assert op.extend_prefix_lens[
+                        i
+                    ] == 0 and self._allows_lone_state_cold_start(request_id, plan), (
+                        f"{request_id} computes from {op.extend_prefix_lens[i]}: "
+                        f"the pool held {pinned}"
+                    )
         for op in plan.cache:
             if isinstance(op, ts.Cache.LoadBackOp):
                 for op_id, groups, sources in zip(
