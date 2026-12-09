@@ -40,6 +40,25 @@ belongs to the plan, each invocation or its graph pool; only compiled code is
 cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
 public wrapper's in-place state updates and persistent GPU scratch.
 
+### Segment scan
+
+The decomposed chain walks each sequence's 16-token chunks serially with one
+CTA per head and value half, so a lone long prefill fills few SMs.
+`cutedsl_kda_nvidia_segment_paged_prefill` ranks above it and splits a batch
+when one such wave has room for three pseudo-sequences beyond the batch's own
+(`kda_segment_slots`) and the token extent is at least 2048; other batches take
+the serial chain, with the same plan. The plan refresh splits the longest sequences at
+128-token multiples into segments of at least 512 tokens, only where that
+shortens the longest segment. One chain launch scans every first segment from
+its real state and every later segment twice: from zero state with the real
+values (`Psi`, outputs `O_z`) and from identity state with zero values (the
+transition `Phi`, outputs `O_i`); identity scans sit at rows past the value
+tensor's extent, which TMA reads as zeros, and write their outputs past it in a
+twice-as-tall output buffer. A Triton combine chains `S_{j+1} = S_j Phi_j +
+Psi_j` in TF32 and a fixup adds `O_i S_j^T` (BF16 `S_j`, as the chain rounds S
+for its outputs) to `O_z`. Summation order differs from the serial chain, so
+outputs and states are close to it but not bitwise.
+
 ## Verify and publication
 
 `KdaRetainedRecords` supplies the layer's pre-convolution ring, the retained
