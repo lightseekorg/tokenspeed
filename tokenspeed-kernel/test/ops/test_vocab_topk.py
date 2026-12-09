@@ -28,7 +28,10 @@ from tokenspeed_kernel.numerics.torch.sampling import (
     torch_vocab_shard_topk,
     torch_vocab_topk_merge,
 )
-from tokenspeed_kernel.ops.sampling import vocab_shard_topk, vocab_topk_merge
+from tokenspeed_kernel.ops.sampling import (
+    vocab_shard_topk,
+    vocab_topk_merge,
+)
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (
     _vocab_shard_topk_kernel,
     _vocab_topk_merge_kernel,
@@ -54,6 +57,39 @@ def _logits(
         # Few distinct values: the k-th largest is tied across many columns.
         logits = torch.round(logits * levels / 4) / levels
     return logits.to(device, dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [7, 112])
+def test_pairs_preserve_scores_and_global_ids(dtype, rows, device: str):
+    logits = _logits(rows, 11, device, 2, _SHARD, dtype)
+    out = torch.empty((rows, 32), device=device)
+    expected = torch.empty_like(out)
+    vocab_shard_topk(
+        logits,
+        16,
+        0.125,
+        _VOCAB_START,
+        out,
+        softcap=None,
+        softcap_form=None,
+        vocab_mask=None,
+        values_out=None,
+        halo_out=None,
+    )
+    torch_vocab_shard_topk(
+        logits,
+        16,
+        0.125,
+        _VOCAB_START,
+        expected,
+        softcap=None,
+        softcap_form=None,
+        vocab_mask=None,
+        values_out=None,
+        halo_out=None,
+    )
+    assert torch.equal(out, expected)
 
 
 @pytest.mark.parametrize("k", [16, 10])

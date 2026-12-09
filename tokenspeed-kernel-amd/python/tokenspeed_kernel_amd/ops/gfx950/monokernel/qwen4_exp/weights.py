@@ -714,8 +714,8 @@ def delta_dims(t: dict[str, Any]) -> tuple[_dims.DeltaDims, list[str]]:
         ple_t = t["ple"]
         if _rows(ple_t["kv"]) != (dims.ple_rows, dims.hidden):
             reasons.append(
-                f"PLE kv_proj {tuple(_rows(ple_t['kv']))}: the embedding is not "
-                "the hidden width"
+                f"PLE kv_proj shape is {tuple(_rows(ple_t['kv']))}: it must be "
+                f"{(dims.ple_rows, dims.hidden)}"
             )
         if ple_t["table"].shape[-1] != dims.ngram_dim:
             reasons.append(
@@ -739,18 +739,27 @@ def qsa_dims(t: dict[str, Any]) -> tuple[_dims.QsaDims, list[str]]:
         # The contexts the layer serves: every position of the rotary cache.
         max_blocks=_dims.QsaDims.blocks_of(t["index_max_positions"]),
     )
-    if t["q_norm_w"].numel() != _dims.QSA_HEAD or _rows(t["out"])[1] % _dims.QSA_HEAD:
+    if t["q_norm_w"].numel() != _dims.QSA_HEAD:
         reasons.append(
-            f"attention heads of {t['q_norm_w'].numel()}: not {_dims.QSA_HEAD}"
+            f"q_norm weight has {t['q_norm_w'].numel()} elements: it must have "
+            f"{_dims.QSA_HEAD}"
+        )
+    if _rows(t["out"])[1] % _dims.QSA_HEAD:
+        reasons.append(
+            f"out_proj input width is {_rows(t['out'])[1]}: it must be a "
+            f"multiple of {_dims.QSA_HEAD}"
         )
     if dims.qkv_n != qkv_n:
         reasons.append(f"{qkv_n} qkv_proj rows: no whole KV heads")
-    if _rows(t["index_qk"])[0] != _dims.INDEX_ROWS or t["iq_norm_w"].numel() != int(
-        qsa.IDX_DIM
-    ):
+    if _rows(t["index_qk"])[0] != _dims.INDEX_ROWS:
         reasons.append(
-            f"indexer projection {_rows(t['index_qk'])}: not {qsa.IDX_HEADS} "
-            f"heads of {qsa.IDX_DIM} and a key"
+            f"index_qk_proj has {_rows(t['index_qk'])[0]} rows: it must have "
+            f"{_dims.INDEX_ROWS} ({qsa.IDX_HEADS} heads of {qsa.IDX_DIM} and a key)"
+        )
+    if t["iq_norm_w"].numel() != int(qsa.IDX_DIM):
+        reasons.append(
+            f"indexer q_layernorm weight has {t['iq_norm_w'].numel()} elements: "
+            f"it must have {qsa.IDX_DIM}"
         )
     if (t["index_compress"], t["index_topk_blocks"]) != (
         int(qsa.COMPRESS),

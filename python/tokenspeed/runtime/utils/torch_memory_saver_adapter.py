@@ -327,6 +327,33 @@ class TorchMemorySaverAdapter(ABC):
         """
         raise NotImplementedError
 
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one warmed-up breakable segment on its existing stream.
+
+        The real saver uses its public graph API to tag private-pool storage.
+        The no-op owner needs no allocator setup or per-segment synchronization.
+
+        Args:
+            graph: CUDA graph object receiving the captured segment.
+            pool: Optional private graph memory pool handle.
+            stream: CUDA stream on which the segment is captured.
+            tag: Memory-saver region tag for private-pool storage.
+            capture_error_mode: CUDA stream capture error mode passed to the
+                capture API (for example ``"thread_local"``).
+
+        Returns:
+            A context manager bracketing segment capture.
+        """
+        raise NotImplementedError
+
     def pause(self, tag: str | None = None):
         raise NotImplementedError
 
@@ -372,8 +399,16 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             yield
 
     @contextmanager
-    def cuda_graph(self, graph, *, pool, stream, tag: str):
-        """Back up graph RNG state before capturing discardable graph buffers."""
+    def _capture_cuda_graph(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Back up graph RNG state before capturing discardable buffers."""
         # PyTorch creates seed/offset storage when the generator is first
         # registered, before graph capture enters its private allocator pool.
         with self.named_region("runtime_states"):
@@ -388,11 +423,45 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
                 cuda_graph=graph,
                 pool=pool,
                 stream=stream,
+                capture_error_mode=capture_error_mode,
                 tag=tag,
                 enable_cpu_backup=False,
             ),
         ):
             yield
+
+    def cuda_graph(self, graph, *, pool, stream, tag: str):
+        """Capture a CUDA graph in the discardable region ``tag``."""
+        # Whole-step decode and drafter captures keep "global" mode for
+        # stricter cross-thread error detection; breakable prefill segments use
+        # capture_segment() with an explicit capture_error_mode (such as
+        # "thread_local") so pinned host-allocator background threads do not
+        # invalidate an open segment.
+        return self._capture_cuda_graph(
+            graph,
+            pool=pool,
+            stream=stream,
+            tag=tag,
+            capture_error_mode="global",
+        )
+
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one breakable segment in the discardable region ``tag``."""
+        return self._capture_cuda_graph(
+            graph,
+            pool=pool,
+            stream=stream,
+            tag=tag,
+            capture_error_mode=capture_error_mode,
+        )
 
     def pause(self, tag: str | None = None):
         _trace_memory_pools("before_pause", tag)
@@ -427,6 +496,26 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
 
     def cuda_graph(self, graph, *, pool, stream, tag: str):
         return torch.cuda.graph(graph, pool=pool, stream=stream)
+
+    @contextmanager
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one warmed-up breakable segment directly on ``stream``."""
+        # BreakableCapture already collected garbage and ordered this stream
+        # after warmup. Do not repeat torch.cuda.graph's device sync/cache trim.
+        with torch.cuda.stream(stream):
+            graph.capture_begin(pool=pool, capture_error_mode=capture_error_mode)
+            try:
+                yield
+            finally:
+                graph.capture_end()
 
     def pause(self, tag: str | None = None):
         pass

@@ -38,8 +38,7 @@ The commands serve the checkpoints as `gpt-oss-20b` and `gpt-oss-120b` on
 Use this configuration for GPT-OSS 120B with MXFP4 weights on one node with
 eight gfx950 GPUs. It sets tensor parallelism to 1, data parallelism to 8, and
 expert parallelism to 8, and selects Gluon Petit for both the
-mixture-of-experts and all-to-all backends. This backend supports at most 1024
-prefill or decode tokens per rank.
+mixture-of-experts and all-to-all backends.
 
 ## Verify the server
 

@@ -33,6 +33,13 @@ mod native;
 mod support;
 use support::*;
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 fn prepare(
     pair: &mut Pair,
     rid: &str,
@@ -384,23 +391,13 @@ fn transfer_counter(directory: &std::path::Path, name: &str) -> f64 {
 }
 
 fn transfer_samples(directory: &std::path::Path, name: &str, outcome: &str) -> f64 {
-    let result = std::process::Command::new("python3")
-        .env("PROMETHEUS_MULTIPROC_DIR", directory)
-        .arg("-c")
-        .arg("import sys; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(sum(s.value for m in r.collect() for s in m.samples if s.name == sys.argv[1] and (not sys.argv[2] or s.labels.get('outcome') == sys.argv[2])))")
-        .arg(name)
-        .arg(outcome)
-        .output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    String::from_utf8(result.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    prometheus_test::samples(directory)
+        .into_iter()
+        .filter(|row| {
+            row["name"] == name && (outcome.is_empty() || row["labels"]["outcome"] == outcome)
+        })
+        .map(|row| row["value"].as_f64().unwrap())
+        .sum()
 }
 
 fn room_end_metrics(name: &str, cancel_decode: Option<bool>) {

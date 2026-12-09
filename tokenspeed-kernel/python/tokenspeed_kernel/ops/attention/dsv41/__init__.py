@@ -64,7 +64,7 @@ from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import dense_format_signature
 
 VERIFY_LAYOUT_MAX_TOKENS = 4096
 
@@ -111,6 +111,7 @@ __all__ = [
     "merge_index_candidates",
     "compressor_tail_scatter",
     "compressor_pool",
+    "has_compressor_kernel",
     "compressor_metadata",
     "swa_rope_scatter",
     "global_rope_scatter",
@@ -133,7 +134,7 @@ def _kernel(mode: str, x: torch.Tensor):
     return select_kernel(
         "attention",
         "dsv41_" + mode,
-        format_signature(x=dense_tensor_format(x.dtype)),
+        dense_format_signature(("x",), (x.dtype,)),
         features=None,
         platform=None,
         traits=None,
@@ -343,6 +344,17 @@ def snapshot_swa_prefix(cache, descriptor, cache_format):
     _kernel("snapshot_swa_prefix", cache)(cache, descriptor, cache_format)
 
 
+def has_compressor_kernel(content: torch.Tensor) -> bool:
+    """Whether this device has a registered kernel for FP32 compressor inputs."""
+    if content.device.type == "cpu":
+        return False
+    try:
+        _kernel("compressor_pool", content)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
 def compressor_pool(
     content: torch.Tensor,
     scores: torch.Tensor,
@@ -503,21 +515,34 @@ def selected_attention_fp8(
     prefill_kv: torch.Tensor | None,
     prefill_indices: torch.Tensor | None,
     *,
+    positions_nonnegative: bool,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q RoPE, selected attention and inverse RoPE with FP8 output.
 
-    Q is unrotated BF16 [T,H,512] from the prepared Q weight; no extra Q norm
-    is applied. Cache/selection inputs follow ``selected_attention``. A BF16
-    workspace and its indices may replace paged inputs for draft decoding.
-    Returns E4M3 [T,groups,H/groups*512] and packed UE8M0 int32 scales for
-    ``grouped_fp8_projection`` with the prepared output weight. Both prepared
-    projections must be used together; this layout is not the ordinary output.
+    Args:
+        q: Unrotated BF16 [T, H, 512] query from the prepared Q weight.
+        swa_cache: Paged SWA cache, or None when ``prefill_kv`` is given.
+        swa_slots: Paged SWA slots [T, capacity], or None with workspace.
+        swa_lens: Paged SWA selection lengths [T], or None with workspace.
+        global_cache: Optional paged global cache, or None.
+        global_slots: Optional paged global slots [T, capacity], or None.
+        global_lens: Optional paged global lengths [T], or None.
+        attn_sink: Optional FP32 [H] attention sink logits.
+        softmax_scale: Attention softmax scale factor.
+        positions: Integer [T] token positions into ``cos_sin_cache``.
+        cos_sin_cache: FP32 [max_positions, 64] RoPE cosine/sine table.
+        num_groups: Output head group count (8 heads per group).
+        prefill_kv: Optional BF16 [rows, 1, 512] workspace replacing cache.
+        prefill_indices: Integer [T, capacity] rows into ``prefill_kv``.
+        positions_nonnegative: True when ``positions`` is already contiguous
+            int32 with nonnegative entries; otherwise clamped to zero first.
+        out: Optional writable ``(codes, scales)`` buffer from
+            ``allocate_fp8_output`` to populate instead of allocating.
 
-    When supplying out, pass writable codes/scales in allocate_fp8_output
-    layout on q.device, with one row per query and num_groups groups. A matching
-    row slice of a larger allocation can receive the copy. Omitting out returns
-    the kernel's tensors directly.
+    Returns:
+        Tuple of E4M3 codes ``[T, groups, H / groups * 512]`` and packed
+        UE8M0 int32 scales for ``grouped_fp8_projection`` (or ``out``).
     """
     result = _kernel("selected_attention_fp8", q)(
         q,
@@ -534,6 +559,7 @@ def selected_attention_fp8(
         num_groups,
         prefill_kv,
         prefill_indices,
+        positions_nonnegative=positions_nonnegative,
     )
     if out is not None:
         return scatter_attention_output_fp8(out, slice(None), result)
@@ -609,9 +635,7 @@ def dense_prefill(
         ):
             raise ValueError("lse must be contiguous FP32 [tokens, heads]")
 
-    signature = format_signature(
-        q=dense_tensor_format(q.dtype), kv=dense_tensor_format(kv.dtype)
-    )
+    signature = dense_format_signature(("q", "kv"), (q.dtype, kv.dtype))
     traits = {
         "num_q_heads": int(q.shape[1]),
         "head_dim": int(q.shape[-1]),
@@ -740,7 +764,7 @@ def selected_attention(
     kernel = select_kernel(
         "attention",
         "dsv41_selected_attention",
-        format_signature(x=dense_tensor_format(q.dtype)),
+        dense_format_signature(("x",), (q.dtype,)),
         features=None,
         platform=None,
         traits={"flashmla_eligible": native},
@@ -790,7 +814,7 @@ def selected_attention_rope(
         kernel = select_kernel(
             "attention",
             "dsv41_selected_attention_rope",
-            format_signature(x=dense_tensor_format(q.dtype)),
+            dense_format_signature(("x",), (q.dtype,)),
             features=None,
             platform=None,
             traits={},
@@ -874,11 +898,20 @@ def prefill_indexer_batching_supported(index_row_bytes: int) -> bool:
         index_row_bytes: Packed index-cache row size; 68 denotes MXFP4.
 
     Returns:
-        True on Blackwell with DeepGEMM and DeepSelect available.
-        Other row formats and hosts without a CUDA device return False.
+        True for the installed Blackwell or Ascend 950 batched scorer.
     """
-    if index_row_bytes != 68 or not torch.cuda.is_available():
+    from tokenspeed_kernel._optional import has_optional_package
+    from tokenspeed_kernel.platform import current_platform
+
+    if index_row_bytes != 68:
         return False
+    if not torch.cuda.is_available():
+        return (
+            hasattr(torch, "npu")
+            and torch.npu.is_available()
+            and current_platform().is_ascend_950
+            and has_optional_package("deep_gemm")
+        )
 
     from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
         is_native_indexer_available,
@@ -1038,7 +1071,7 @@ def index_topk(
     kernel = select_kernel(
         "attention",
         "dsv41_index_topk",
-        format_signature(x=dense_tensor_format(query_dtype)),
+        dense_format_signature(("x",), (query_dtype,)),
         features=None,
         platform=None,
         traits=_index_topk_traits(
@@ -1218,7 +1251,7 @@ def prepare_index_topk(
     if not isinstance(index_metadata, IndexMetadata):
         raise TypeError("index_metadata must come from new_index_metadata")
     index_metadata.validate(page_table, visible_lens)
-    signature = format_signature(x=dense_tensor_format(query_dtype))
+    signature = dense_format_signature(("x",), (query_dtype,))
     traits = _index_topk_traits(query_heads, index_cache.is_cuda, index_cache, None)
     try:
         scorer = select_kernel(
@@ -1322,7 +1355,7 @@ def rope_inplace(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_inplace",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
@@ -1379,7 +1412,7 @@ def rope_weights_inplace(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_weights_inplace",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
@@ -1412,7 +1445,7 @@ def rope_pad_query(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_pad_query",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
@@ -1457,7 +1490,7 @@ def rope_pad_query_swa_scatter(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_pad_query_swa_scatter",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
@@ -1802,9 +1835,13 @@ def decode_rows(
         lengths[:actual_bs].copy_(seq_lens[:actual_bs].clamp_min(width))
         if query_start_loc is None:
             positions.view(bs, width).copy_(
-                lengths.to(torch.int64)[:, None] - width + torch.arange(width)
+                lengths.to(torch.int64)[:, None]
+                - width
+                + torch.arange(width, device=positions.device)
             )
-            requests.view(bs, width).copy_(torch.arange(bs)[:, None])
+            requests.view(bs, width).copy_(
+                torch.arange(bs, device=positions.device)[:, None]
+            )
             for tensor in (positions, requests):
                 tensor[: num_extends * width].fill_(-1)
                 tensor[actual_bs * width :].fill_(-1)
@@ -1824,7 +1861,11 @@ def decode_rows(
             requests.fill_(-1)
             for row in range(actual_bs):
                 begin, end = int(query_start_loc[row]), int(query_start_loc[row + 1])
-                positions[begin:end] = lengths[row] - width + torch.arange(end - begin)
+                positions[begin:end] = (
+                    lengths[row]
+                    - width
+                    + torch.arange(end - begin, device=positions.device)
+                )
                 requests[begin:end] = row
             lengths[:actual_bs] += counts[:actual_bs].to(lengths.dtype) - width
         pool_rows.fill_(-1)
@@ -1868,7 +1909,9 @@ def decode_window(
             bounded_group_slots,
         )
 
-        wanted = (positions - 127).clamp_min(0)[:, None] + torch.arange(128)
+        wanted = (positions - 127).clamp_min(0)[:, None] + torch.arange(
+            128, device=positions.device
+        )
         wanted.masked_fill_(wanted > positions[:, None], -1)
         slots = bounded_group_slots(
             wanted, requests[:, None].expand_as(wanted), swa_table, 64, 1, 1, swa_pages
@@ -1969,7 +2012,12 @@ def selection_table(positions, requests, table, ratio):
     and int32 visible lengths[N]. ratio is raw tokens per global cache row.
     """
     if not positions.is_cuda:
-        out = torch.full((positions.numel(), table.shape[1]), -1, dtype=torch.int32)
+        out = torch.full(
+            (positions.numel(), table.shape[1]),
+            -1,
+            dtype=torch.int32,
+            device=positions.device,
+        )
         if table.numel():
             values = table[requests.clamp(0, table.shape[0] - 1)]
             out.copy_(
@@ -2022,7 +2070,9 @@ def compressor_metadata(
             & (positions[:-1] == pair_positions[1:])
         )
         previous[1:].copy_(
-            torch.arange(max(positions.numel() - 1, 0)).masked_fill(~in_batch, -1)
+            torch.arange(
+                max(positions.numel() - 1, 0), device=positions.device
+            ).masked_fill(~in_batch, -1)
         )
         read_slots.copy_(
             bounded_group_slots(pair_positions, pair_requests, table, 2, 1, 1, pages)
@@ -2168,7 +2218,9 @@ def index_select_all(page_table, visible_lens, pages, candidate_block_size, out)
             page_table, visible_lens, pages, candidate_block_size, out
         )
     for destination, counts, stride in ((rows, lengths, 1), (blocks, block_lengths, 8)):
-        ids = torch.arange(destination.shape[1], dtype=torch.int32)
+        ids = torch.arange(
+            destination.shape[1], dtype=torch.int32, device=page_table.device
+        )
         offsets = ids * stride
         valid = offsets[None, :] < visible_lens[:, None]
         if page_table.shape[1]:
@@ -2395,7 +2447,7 @@ def prepare_index_query(
         kernel = select_kernel(
             "attention",
             "dsv41_index_topk",
-            format_signature(x=dense_tensor_format(torch.bfloat16)),
+            dense_format_signature(("x",), (torch.bfloat16,)),
             features=None,
             platform=None,
             traits=traits,

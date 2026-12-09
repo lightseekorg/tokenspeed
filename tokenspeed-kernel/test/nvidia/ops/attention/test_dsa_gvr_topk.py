@@ -331,3 +331,30 @@ def test_kpool_prefill_warms_gvr_for_first_serving_decode(monkeypatch):
         topk=k,
     )
     _assert_selection(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prefill_graph_replay_follows_changed_ranges(dtype, pdl_mode):
+    topk = 512
+    logits, starts, ends = _prefill_case([0, 5, 31], [0, 512, 31000], dtype, seed=1)
+    out = torch.empty((3, topk), dtype=torch.int32, device="cuda")
+
+    def select():
+        return cute_dsl.gvr_prefill_topk(
+            logits, starts, ends, max_row_keys=WIDTH, out=out
+        )
+
+    select()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        select()
+    for new_starts, lengths in (
+        ([3, 19, 1], [12000, 512, 0]),
+        ([0, 0, 13], [1, 18000, 27000]),
+    ):
+        scores, ks, ke = _prefill_case(new_starts, lengths, dtype, seed=lengths[0])
+        logits.copy_(scores)
+        starts.copy_(ks)
+        ends.copy_(ke)
+        graph.replay()
+        _prefill_check(logits, starts, ends, out)

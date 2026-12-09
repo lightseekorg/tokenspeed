@@ -24,8 +24,15 @@ from test.utils import assert_no_triton_compile
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.sampling import write_synthetic_verify_outputs
-from tokenspeed_kernel.ops.sampling.triton.synthetic import _write_synthetic_outputs
+from tokenspeed_kernel.ops.sampling import (
+    sample_synthetic_targets,
+    write_synthetic_verify_outputs,
+)
+from tokenspeed_kernel.ops.sampling.triton.synthetic import (
+    _synthetic_target_partials,
+    _synthetic_target_reduce,
+    _write_synthetic_outputs,
+)
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -123,3 +130,94 @@ def test_misshaped_or_misplaced_inputs_are_refused():
         write_synthetic_verify_outputs(
             candidates, targets, lengths, *_outputs(4, 8, "cuda")
         )
+
+
+def test_synthetic_target_draw_reads_the_cutoff_and_preserves_its_law():
+    rows, width, vocab = 20000, 5, 2053
+    # Sparse support spans three tiles, including the final partial tile.
+    probs = torch.zeros(rows, width, vocab, device="cuda")
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    row = torch.arange(rows, device="cuda")
+    probs[:, :, 3] = 1.0
+    probs[row, lengths.long() - 1, 3] = 0.0
+    support = torch.tensor([17, 1027, 2052], device="cuda")
+    probs[row[:, None], (lengths.long() - 1)[:, None], support] = torch.tensor(
+        [0.2, 0.3, 0.5], device="cuda"
+    )
+    slots = row.flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 40)
+    frontiers = torch.full((rows,), 200000, device="cuda", dtype=torch.int32)
+    sampled = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    counts = torch.bincount(sampled, minlength=vocab).float() / rows
+    assert torch.isin(sampled, support).all().item()
+    torch.testing.assert_close(
+        counts[support],
+        torch.tensor([0.2, 0.3, 0.5], device="cuda"),
+        atol=0.01,
+        rtol=0,
+    )
+
+
+def test_synthetic_target_draw_replays_and_reuses_compilation():
+    rows, vocab = 33, 2053
+    probs = torch.rand(rows, 5, vocab, device="cuda")[:, :, ::2]
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % 5 + 1
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 45)
+    frontiers = torch.arange(rows, device="cuda", dtype=torch.int32)
+    expected = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    references = {}
+    for width in (1, 3, 5):
+        current_lengths = lengths.clamp(max=width)
+        references[width] = torch.cat(
+            [
+                sample_synthetic_targets(
+                    probs[i : i + 1, :width],
+                    current_lengths[i : i + 1],
+                    slots[i : i + 1],
+                    seeds,
+                    frontiers,
+                )
+                for i in range(rows)
+            ]
+        )
+    with assert_no_triton_compile(_synthetic_target_partials, _synthetic_target_reduce):
+        for batch in (1, 3, 16, rows):
+            for width in (1, 3, 5):
+                current_lengths = lengths[:batch].clamp(max=width)
+                actual = sample_synthetic_targets(
+                    probs[:batch, :width],
+                    current_lengths,
+                    slots[:batch],
+                    seeds,
+                    frontiers,
+                )
+                torch.testing.assert_close(
+                    actual, references[width][:batch], rtol=0, atol=0
+                )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    graph.replay()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    frontiers.add_(100)
+    changed = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    graph.replay()
+    torch.testing.assert_close(output, changed, rtol=0, atol=0)
+    assert not torch.equal(output, expected)
+
+
+def test_synthetic_target_draw_uses_int64_vocab_offsets():
+    # Only the far end is touched; preceding rows need no physical pages.
+    stride = (1 << 31) + 1024
+    probs = torch.empty(2 * stride, device="cuda").as_strided((2, 1, 7), (stride, 7, 1))
+    probs.zero_()
+    probs[:, 0, 6] = 1.0
+    actual = sample_synthetic_targets(
+        probs,
+        torch.ones(2, device="cuda", dtype=torch.int32),
+        torch.zeros(2, device="cuda", dtype=torch.int64),
+        torch.ones(1, device="cuda", dtype=torch.int64),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+    )
+    assert actual.tolist() == [6, 6]

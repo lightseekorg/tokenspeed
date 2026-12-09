@@ -64,6 +64,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     prepare_grouped_fp8_projection,
     v41_mxfp8_config,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 @pytest.fixture
@@ -301,8 +302,8 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
         fused_attention_outputs.append(result)
         return result
 
-    def observe_projection(x, scales, weight, weight_scales, out):
-        result = project(x, scales, weight, weight_scales, out)
+    def observe_projection(x, scales, weight, weight_scales, out, plan=None):
+        result = project(x, scales, weight, weight_scales, out, plan=plan)
         projection_inputs.append((x, scales))
         return result
 
@@ -816,17 +817,19 @@ def test_prefill_graph_projects_fused_outputs_across_live_batches(
     else:
         project = v41_model.grouped_fp8_projection
 
-    def observe(codes, scales, *args):
+    def observe(codes, scales, *args, **kwargs):
         if torch.cuda.is_current_stream_capturing():
             captured_operands.append((codes, scales))
         else:
             eager_operands[:] = [codes, scales]
-        return project(codes, scales, *args)
+        return project(codes, scales, *args, **kwargs)
 
     monkeypatch.setattr(v41_model, project.__name__, observe)
     with active_forward(ctx):
         attn(meta.positions, hidden, ctx, reduce_output=True)
-        graph = BreakableCapture()
+        graph = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
         with graph:
             result = attn(meta.positions, hidden, ctx, reduce_output=True)
     ((codes, scales),) = captured_operands

@@ -249,7 +249,8 @@ def _launch_mix_epilogue(
         and hidden_size == 2560
         and normalized.dtype in (torch.bfloat16, torch.float16)
         and current_platform().is_nvidia
-        and current_platform().arch_version == ArchVersion(10, 7)
+        and current_platform().arch_version
+        in (ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7))
     ):
         # Amortize CTA overhead without slowing the short-row path.
         block_rows, block = 4, 512
@@ -2204,7 +2205,7 @@ def _normalized_dot_gate_kernel(
     EPS: tl.constexpr,
     B: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     hc = tl.program_id(1)
     d = tl.arange(0, B)
     h = tl.load(H + (row * HC + hc) * D + d, d < D, 0).to(tl.float32)
@@ -2219,7 +2220,7 @@ def _normalized_dot_gate_kernel(
     magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
     signed = tl.where(dot.to(tl.int32, bitcast=True) < 0, -magnitude, magnitude)
     gate = tl.sigmoid(signed)
-    gate = tl.where(tl.load(Mask + row), gate, 0.0)
+    gate = tl.where(tl.load(Mask + row) != 0, gate, 0.0)
     value = tl.load(KV + row * (HC + 1) * D + HC * D + d, d < D, 0).to(tl.float32)
     out = h + gate * value
     tl.store(O + (row * HC + hc) * D + d, out, d < D)
@@ -2231,7 +2232,7 @@ def _normalized_dot_gate_kernel(
     name="triton_normalized_dot_gate",
     solution="triton",
     signatures=[format_signature(residual=dense_tensor_format(torch.bfloat16))],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "ascend"})),
     priority=Priority.PORTABLE,
 )
 def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps):

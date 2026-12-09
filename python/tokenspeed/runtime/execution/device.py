@@ -2025,6 +2025,7 @@ def build_device_side(
     # import execution types — a module-level import would cycle.
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
+        prepare_broadcast,
         prepare_quantized_allreduce,
         prepare_word_max,
         reserve_quantized_allreduce,
@@ -2060,6 +2061,10 @@ def build_device_side(
     )
     from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
+    from tokenspeed.runtime.sampling.backends.base import (
+        padded_sampling_rows,
+        verify_outputs_words,
+    )
 
     target, draft = create_model_runner(
         server_args, model_config, draft_model_config, gpu_id, global_rank
@@ -2168,6 +2173,38 @@ def build_device_side(
             max_batch_size * decode_input_tokens,
             backend=None,
         )
+        # The sampler's packed verify outputs leave attention-TP rank 0 in one hop.
+        if (
+            len(server_args.mapping.attn.tp_group) > 1
+            and not server_args.disable_sampling_tp_sync
+        ):
+            words = verify_outputs_words(
+                padded_sampling_rows(
+                    max_batch_size, len(server_args.mapping.attn.tp_group)
+                ),
+                decode_input_tokens,
+            )
+            timeout_s = (
+                server_args.distributed_timeout_seconds
+                if server_args.distributed_timeout_seconds is not None
+                else DistributedConfig.distributed_timeout_seconds
+            )
+            pack_bytes = 4 * words
+            # The capacity is a whole number of 16-byte LL units.
+            cap_bytes = -(-pack_bytes // 16) * 16
+            one_hop = prepare_broadcast(
+                server_args.mapping.attn.tp_group,
+                cap_bytes,
+                # In-kernel waits end before the process groups' timeout.
+                int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9),
+                backend=None,
+            )
+            if global_rank == server_args.mapping.attn.tp_group[0]:
+                logger.info(
+                    f"Attention TP group {server_args.mapping.attn.tp_group} "
+                    f"broadcasts {pack_bytes} B of sampler outputs "
+                    f"{'in one hop' if one_hop else 'through its collective'}"
+                )
     if communication_first:
         prepare_multimodal()
 

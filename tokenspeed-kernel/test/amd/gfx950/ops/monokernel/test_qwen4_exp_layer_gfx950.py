@@ -23,6 +23,7 @@ Qwen3.8-Flash-Next and Qwen4-35B-A3B dimensions."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import pytest
@@ -54,7 +55,16 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E4
     preprocess_n16_mxfp4_weights,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (  # noqa: E402
+    dims as qwen4_dims,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (  # noqa: E402
     layer as layer_kernels,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (  # noqa: E402
+    moe_bf16,
+)
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import (  # noqa: E402
+    weights as qwen4_weights,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
     dequantize_mxfp4,
@@ -2254,3 +2264,87 @@ def test_prefix_launches_compile_once_per_plan(geo):
             launch(requests, lengths, accepted, layer_index, step)
             step += 1
         torch.cuda.synchronize()
+
+
+def _reasons_with(reasons: list[str], text: str) -> list[str]:
+    return [reason for reason in reasons if text in reason]
+
+
+@pytest.mark.parametrize(
+    "broken, reported, not_reported",
+    [
+        ("q_norm_w", "q_norm weight has 128 elements", "out_proj input width"),
+        ("out", "out_proj input width is 4160", "q_norm weight"),
+        ("index_qk", "index_qk_proj has 512 rows", "q_layernorm weight"),
+        ("iq_norm_w", "q_layernorm weight has 64 elements", "index_qk_proj"),
+    ],
+)
+def test_a_qsa_shape_the_kernel_does_not_serve_reports_its_own_cause(
+    broken, reported, not_reported
+):
+    """Each tensor whose shape the QSA monokernel does not serve gives the
+    reason that names that tensor, and not the reason of the tensor checked
+    with it."""
+    geo = qref.QWEN4_35B
+    generator = torch.Generator().manual_seed(77)
+    tensors = _qsa_tensors(generator, False, "mxfp4", geo)
+    replacement = {
+        "q_norm_w": torch.zeros(128, dtype=torch.bfloat16).cuda(),
+        "out": _bf16_weight(geo.hidden, geo.heads * 256 + 64, generator),
+        "index_qk": _bf16_weight(512, geo.hidden, generator),
+        "iq_norm_w": torch.zeros(64, dtype=torch.bfloat16).cuda(),
+    }
+    _, served_reasons = qwen4_weights.qsa_dims(tensors)
+    assert served_reasons == []
+    _, reasons = qwen4_weights.qsa_dims({**tensors, broken: replacement[broken]})
+    assert len(_reasons_with(reasons, reported)) == 1
+    assert _reasons_with(reasons, not_reported) == []
+
+
+def test_a_ple_projection_of_another_shape_reports_both_shapes():
+    geo = qref.QWEN4_35B
+    generator = torch.Generator().manual_seed(78)
+    tensors = _delta_tensors(generator, True, geo)
+    _, served_reasons = qwen4_weights.delta_dims(tensors)
+    assert served_reasons == []
+    rows = 5 * geo.hidden
+    ple = {**tensors["ple"], "kv": _bf16_weight(rows + 16, geo.hidden, generator)}
+    _, reasons = qwen4_weights.delta_dims({**tensors, "ple": ple})
+    assert reasons == [
+        f"PLE kv_proj shape is {(rows + 16, geo.hidden)}: it must be "
+        f"{(rows, geo.hidden)}"
+    ]
+
+
+def test_index_block_counts_the_selection_does_not_serve_report_their_cause():
+    """A block count that is not whole selection groups and a context past
+    the selection's chunks are different failures with different reasons."""
+    served = qref.QWEN4_35B_1M.qsa_dims()
+    group = qwen4_dims.SELECT_GROUP * qwen4_dims.SELECT_CHUNK
+    assert served.unsupported() == []
+    for max_blocks in (group // 2, group + 1):
+        reasons = dataclasses.replace(served, max_blocks=max_blocks).unsupported()
+        assert reasons == [
+            f"max_blocks is {max_blocks}: it must be a multiple of {group} and "
+            f"at least {group}"
+        ]
+    longest = qwen4_dims.INDEX_COMPRESS * served.max_blocks
+    reasons = dataclasses.replace(
+        served, max_blocks=2 * served.max_blocks
+    ).unsupported()
+    assert reasons == [
+        f"the longest context is {2 * longest} tokens: the maximum is {longest}"
+    ]
+
+
+@pytest.mark.parametrize("inter, served", [(512, True), (640, True), (576, False)])
+def test_bf16_expert_widths_the_stages_serve(inter, served):
+    """576 is 512 plus a power of two, but its 288 pairs are not parts of 64."""
+    dims = dataclasses.replace(qref.QWEN4_35B.qsa_dims(), inter=inter)
+    reasons = moe_bf16.unsupported(dims)
+    assert (reasons == []) == served
+    if not served:
+        assert reasons == [
+            f"BF16 experts: inter is {inter}, and it must be 512 or 512 plus a "
+            "power of two that is at least 128"
+        ]

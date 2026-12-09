@@ -95,7 +95,10 @@ class EmulatedRankBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
+        _ = safe
         # Peers may own more rows than this rank, so tile the local rows.
         return _tile_rows(tensor, sum(scattered_num_tokens))
 

@@ -368,16 +368,18 @@ class QsaDims(Dims):
         if self.proj_tasks > GRID:
             reasons.append(f"qkv_proj: {self.proj_tasks} Q1 tasks exceed the grid")
         group = SELECT_GROUP * SELECT_CHUNK
-        if (
-            self.max_blocks % group
-            or self.max_blocks < group
-            or self.select_chunks * 8 > GRID
-        ):
+        if self.max_blocks % group or self.max_blocks < group:
+            # Q4 selects in whole groups of chunks.
+            reasons.append(
+                f"max_blocks is {self.max_blocks}: it must be a multiple of "
+                f"{group} and at least {group}"
+            )
+        elif self.select_chunks * 8 > GRID:
             # Q4 is one round of chunks at the most rows of a launch (8):
             # its tasks wait on each other.
             reasons.append(
-                f"contexts of {INDEX_COMPRESS * self.max_blocks} tokens: more "
-                f"than {INDEX_COMPRESS * GRID // 8 * SELECT_CHUNK}"
+                f"the longest context is {INDEX_COMPRESS * self.max_blocks} "
+                f"tokens: the maximum is {INDEX_COMPRESS * GRID // 8 * SELECT_CHUNK}"
             )
         if 2 * self.merge_tasks > 96:
             # Q6's tasks of 2 rows (qsa.MERGE_ROWS) fit on the CTAs before
