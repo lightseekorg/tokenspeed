@@ -835,25 +835,10 @@ fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
     assert!(attempt.accepts_layout(&holder.name, lookup.deadline_us));
     attempt.require_retirement = true;
     control.attempts.insert(id, attempt);
-    control.receive(
-        1,
-        reply(id - 1, holder.clone()),
-        &mut scheduler,
-        &mut round,
-    );
+    control.receive(1, reply(id - 1, holder.clone()), &mut scheduler, &mut round);
     assert!(control.known.is_empty());
-    control.receive(
-        1,
-        reply(id, current.clone()),
-        &mut scheduler,
-        &mut round,
-    );
-    control.receive(
-        1,
-        reply(id, holder.clone()),
-        &mut scheduler,
-        &mut round,
-    );
+    control.receive(1, reply(id, current.clone()), &mut scheduler, &mut round);
+    control.receive(1, reply(id, holder.clone()), &mut scheduler, &mut round);
     assert_eq!(control.known[&holder.name].0, current);
 
     lookup.lease.id += 1;
