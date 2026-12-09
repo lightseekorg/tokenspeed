@@ -261,9 +261,13 @@ def _cols_to_words(values):
 
 @gluon.jit
 def aput_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of aput: words ``16 task ..`` of every row's partial to
-    every rank's ``apart`` (source ``RANK``), then flag ``RANK * tasks +
-    task`` of ``aflag`` on every rank."""
+    """Run task ``task`` of aput: 32 columns of this rank's partial.
+
+    Words ``16 task ..`` of every row's partial go to every rank's ``apart``
+    (source ``RANK``): up to ``PAIR_ROWS`` rows as tagged pairs, which the
+    seam polls themselves (no flag); past them as plain words, then flag
+    ``RANK * tasks + task`` of ``aflag`` on every rank.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
