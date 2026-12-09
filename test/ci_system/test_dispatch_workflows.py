@@ -332,7 +332,7 @@ esac
 
 
 def run_deepswe_resolve_script(tmp_path: Path, *, pr: str, pr_files: str) -> str:
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/b300-deepswe.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-b300-deepswe.yml")
     step = next(
         step
         for step in workflow["jobs"]["source"]["steps"]
@@ -1560,7 +1560,7 @@ def test_slurm_dispatch_takes_a_dispatched_pr_from_its_own_tree():
 def test_b300_deepswe_resolves_the_tokenspeed_mla_source(
     tmp_path, pr, pr_files, expected
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/b300-deepswe.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-b300-deepswe.yml")
     assert workflow["jobs"]["run"]["env"]["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"] == (
         "${{ needs.source.outputs.install_mla }}"
     )
