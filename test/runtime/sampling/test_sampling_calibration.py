@@ -23,7 +23,7 @@
 import json
 import math
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -348,6 +348,48 @@ def test_a_borrowed_driver_must_match_the_run_configuration(tmp_path):
     assert "--num-engines" in report["error"]
     assert "--routing" not in report["error"]
     assert not (directory / "engine-args.json").exists()
+
+
+@pytest.mark.parametrize("payload", [b"", b"\x00\x7f\xff"])
+def test_native_completion_fields_round_trip_in_raw_json(tmp_path, payload):
+    import msgspec
+
+    from tokenspeed.runtime.engine.request_timing import RequestTiming
+    from tokenspeed.runtime.entrypoints.wire_driver import Completion
+
+    timing = {
+        "role": "plain",
+        "dp_rank": 0,
+        "tp_rank": None,
+        "clock": {
+            "host_id": "host",
+            "process_instance_id": "instance",
+            "clock_sync": "unknown",
+            "clock_uncertainty_ns": None,
+        },
+        "events": {
+            "accepted": None,
+            "kv_ready": None,
+            "finished": {"ts_unix_ns": "1000000000000000001", "ts_mono_ns": "81"},
+        },
+        "kv_output_tokens": 1,
+        "e2e_latency_s": 0.5,
+    }
+
+    completion = Completion(
+        output_full_vocab_topk=payload,
+        finish_details={"matched": payload.hex()},
+        request_timing=msgspec.convert(timing, type=RequestTiming),
+    )
+    path = tmp_path / "completion.json"
+    calibration.write_json(path, calibration.json_snapshot(asdict(completion)))
+
+    record = json.loads(path.read_text())
+    binary = record["output_full_vocab_topk"]
+    assert binary["encoding"] == "hex"
+    assert bytes.fromhex(binary["data"]) == payload
+    assert record["finish_details"]["matched"] == payload.hex()
+    assert record["request_timing"] == timing
 
 
 def test_raw_snapshot_preserves_invalid_values_without_mutating_the_response():
