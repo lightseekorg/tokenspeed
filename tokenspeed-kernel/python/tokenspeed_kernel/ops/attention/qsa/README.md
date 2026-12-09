@@ -29,6 +29,10 @@ successful and failed availability checks are cached.
 
 ## Compact QSA index
 
+On PPU, the optional FP8 index stores both normalized, rotated queries and
+compressed keys directly in E4M3. Raw keys and verify staging retain their
+original precision. This choice is independent of the attention KV dtype.
+
 On NVIDIA SM90+, the optional FP8 index rounds through BF16 before storing
 unscaled E4M3 keys (8 KiB per 64 × 128 page). Raw keys and verify staging
 keep their original precision. Triton and CuTe cast BF16 queries to E4M3

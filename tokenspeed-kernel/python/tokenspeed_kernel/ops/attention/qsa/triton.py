@@ -295,6 +295,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     norm_epsilon,
     query_norm_epsilon,
     stage_verify_start,
+    ROUND_FP8_VIA_BF16: tl.constexpr,
     recent_page_size,
     compress_ratio,
     compressed_token_page_size,
@@ -672,8 +673,8 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
             compressed_page * compressed_rows_per_page + within // compress_ratio
         ) * stride_cc_row
         out_dtype = compressed_cache.dtype.element_ty
-        # Round the same normalized and rotated values as the BF16 index.
-        rounded_dtype = tl.bfloat16 if out_dtype == tl.float8e4nv else out_dtype
+        # NVIDIA rounds through the BF16 index. PPU writes E4M3 directly.
+        rounded_dtype = tl.bfloat16 if ROUND_FP8_VIA_BF16 else out_dtype
         tl.store(
             compressed_cache + target + half_offsets * stride_cc_d,
             rotated_first.to(rounded_dtype).to(out_dtype),
@@ -834,7 +835,9 @@ def qwen4_exp_qsa_compress_and_store(
         otherwise ``None``.
     """
 
-    if compressed_cache.dtype == torch.float8_e4m3fn and (
+    fp8_index = compressed_cache.dtype == torch.float8_e4m3fn
+    round_fp8_via_bf16 = fp8_index and not _is_ppu
+    if round_fp8_via_bf16 and (
         not current_platform().is_hopper_plus or token_k.dtype != torch.bfloat16
     ):
         raise ValueError("FP8 QSA indexing requires BF16 projections and NVIDIA SM90+")
@@ -863,7 +866,7 @@ def qwen4_exp_qsa_compress_and_store(
             raise ValueError("Qwen4-Exp QSA fused query has invalid shapes")
         query_output = torch.empty(
             (rows, int(num_query_heads), head_dim),
-            dtype=query.dtype,
+            dtype=compressed_cache.dtype if _is_ppu and fp8_index else query.dtype,
             device=query.device,
         )
     else:
@@ -969,6 +972,7 @@ def qwen4_exp_qsa_compress_and_store(
         float(norm_epsilon),
         float(query_norm_epsilon),
         rows - staged_rows,
+        round_fp8_via_bf16,
         recent_page_size,
         compress_ratio,
         compressed_token_page_size,
