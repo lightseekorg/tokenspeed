@@ -42,6 +42,11 @@ from tokenspeed.runtime.models.qwen3_5 import (  # noqa: E402
     Qwen3_5MonokernelAttentionDecoderLayer,
     Qwen3_5MonokernelLinearDecoderLayer,
 )
+from tokenspeed.runtime.models.qwen3_5_monokernel import (  # noqa: E402
+    NOT_BF16_KV,
+    kv_reasons,
+)
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 from tokenspeed.runtime.utils.server_args import (  # noqa: E402
     decode_monokernel_refusal,
 )
@@ -74,3 +79,15 @@ def test_the_switch_serves_the_dense_model_only() -> None:
     assert decode_monokernel_refusal(["Qwen3_5ForConditionalGeneration"]) is None
     refusal = decode_monokernel_refusal(["Qwen3_5MoeForConditionalGeneration"])
     assert refusal is not None and "Qwen3_5MoeForConditionalGeneration" in refusal
+
+
+@pytest.mark.parametrize(
+    "kv_cache_dtype, reasons",
+    [("auto", []), ("bf16", []), ("fp8_e4m3", [NOT_BF16_KV]), ("mxfp8", [NOT_BF16_KV])],
+)
+def test_only_a_bf16_kv_cache_takes_the_attention_kernel(
+    monkeypatch, kv_cache_dtype, reasons
+) -> None:
+    """Another cache dtype fails at startup, not at the first decode step."""
+    monkeypatch.setitem(global_server_args_dict, "kv_cache_dtype", kv_cache_dtype)
+    assert kv_reasons() == reasons

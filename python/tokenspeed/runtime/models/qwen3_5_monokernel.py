@@ -22,8 +22,8 @@
 With ``--decode-monokernel``, the model builds its decoder layers from the
 monokernel classes (``Qwen3_5ForCausalLM.decoder_layer_cls``): subclasses of
 the regular layers with :class:`DeltaMonokernelLayer` or
-:class:`AttentionMonokernelLayer`. Such a layer runs a one-row decode step
-(no speculation) as two persistent launches from
+:class:`AttentionMonokernelLayer`. Such a layer runs a decode step of up to
+``MAX_ROWS`` requests (no speculation) as the launches of
 ``tokenspeed_kernel.ops.model.qwen3_5.monokernel``, and every other forward
 with its regular code. After loading, :func:`enable_decode_monokernels` packs
 every layer and gives all of them one :class:`Qwen3_5MonokernelState`.
@@ -53,6 +53,7 @@ from tokenspeed.runtime.models.monokernel import (
     NoMonokernel,
     unserved_error,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ NOT_DENSE = "not a dense MLP"
 ATTENTION_TP = "attention tensor parallelism"
 NOT_SPLIT_IN_PROJ = "split in_proj_qkvz / in_proj_ba"
 NOT_ROTARY = "a rotary cache that is not FP32 with 64 dims"
+NOT_BF16_KV = "a KV cache that is not BF16"
 NOT_SERVED = "no monokernel for this platform and these projection shapes"
 
 
@@ -73,6 +75,8 @@ class Qwen3_5MonokernelState(MonokernelState):
     """:class:`MonokernelState` with the workspace that every launch shares.
 
     Args:
+        device: The device of the scratch and the workspace.
+        scratch_pairs: Mailbox pairs of the scratch, the most a layer needs.
         workspace_bytes: Bytes of the zeroed workspace the launches share.
     """
 
@@ -81,6 +85,14 @@ class Qwen3_5MonokernelState(MonokernelState):
     ) -> None:
         super().__init__(torch.zeros(scratch_pairs, dtype=torch.int64, device=device))
         self.workspace = torch.zeros(workspace_bytes, dtype=torch.uint8, device=device)
+
+
+def kv_reasons() -> list[str]:
+    """Why the attention monokernel cannot read the server's KV cache: it
+    reads BF16 keys and values ("auto" keeps the model's BF16)."""
+    if global_server_args_dict["kv_cache_dtype"] in ("auto", "bfloat16", "bf16"):
+        return []
+    return [NOT_BF16_KV]
 
 
 def _mxfp4(proj: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -223,6 +235,7 @@ class AttentionMonokernelLayer(_Qwen3_5MonokernelLayer):
         cos_sin = self.rotary_emb.cos_sin_cache
         if cos_sin.dtype != torch.float32 or cos_sin.shape[1] != 64:
             reasons.append(NOT_ROTARY)
+        reasons.extend(kv_reasons())
         tensors.update(
             qkv_proj=_mxfp4(self.qkv_proj),
             o_proj=_mxfp4(self.o_proj),
@@ -245,6 +258,7 @@ class AttentionMonokernelLayer(_Qwen3_5MonokernelLayer):
         del chain, kwargs
         x, residual, out, residual_out = self._boundary(hidden_states, residual)
         view = self.attn.decode_kv_view(ctx)
+        # Startup checked the cache dtype (kv_reasons); a last guard.
         if view is None or view.k_cache.dtype != torch.bfloat16:
             raise RuntimeError(
                 f"layer {self.layer_id}: the decode monokernel reads a BF16 "
@@ -274,6 +288,11 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
     """Pack the monokernel layers of ``model`` after loading, and give them
     and ``model.monokernel_state`` one :class:`Qwen3_5MonokernelState`.
     Without monokernel layers this does nothing.
+
+    Args:
+        model: The decoder backbone (``Qwen3_5ForCausalLM``) after its weights
+            load and the quantization post-processing gives their final
+            layout. Its ``layers`` are all monokernel layers or none is.
 
     Raises:
         ValueError: A layer cannot be packed. The error names every such
@@ -310,4 +329,5 @@ __all__ = [
     "DeltaMonokernelLayer",
     "Qwen3_5MonokernelState",
     "enable_decode_monokernels",
+    "kv_reasons",
 ]
