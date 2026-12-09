@@ -346,11 +346,12 @@ def launch_gluon_silu_and_mul_fp8_group32_ue8m0_gfx950(
 def _rmsnorm_group32_metadata(grid, kernel, args):
     rows = grid[0]
     k = args["K"]
+    normalized = 2 if args["STORE_NORMALIZED"] else 0
     return {
         "name": kernel.name,
-        # BF16 rows and weight in; BF16 rows, E4M3 codes and one UE8M0 byte per
-        # group out.
-        "bytes": rows * k * (2 + 2 + 1) + k * 2 + rows * (k // 32),
+        # BF16 rows and weight in; BF16 rows (when stored), E4M3 codes and one
+        # UE8M0 byte per group out.
+        "bytes": rows * k * (2 + normalized + 1) + k * 2 + rows * (k // 32),
     }
 
 
@@ -364,6 +365,7 @@ def gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
     x_stride,
     K: gl.constexpr,
     EPS: gl.constexpr,
+    STORE_NORMALIZED: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
@@ -381,7 +383,8 @@ def gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
     w = cdna4.buffer_load(weight, column, mask=live[:, None], other=0.0).to(gl.float32)
     inverse = gl.rsqrt(gl.sum(gl.sum(values * values, 1), 0) / K + EPS)
     rounded = (values * inverse * w).to(gl.bfloat16)
-    cdna4.buffer_store(rounded, normalized + row * K, column, mask=live[:, None])
+    if STORE_NORMALIZED:
+        cdna4.buffer_store(rounded, normalized + row * K, column, mask=live[:, None])
     codes, exponent = _ue8m0_group32_codes(rounded.to(gl.float32))
     cdna4.buffer_store(codes, q + row * K, column, mask=live[:, None])
     cdna4.buffer_store(
@@ -390,22 +393,28 @@ def gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
 
 
 def launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x: torch.Tensor, weight: torch.Tensor, eps: float, return_normalized: bool
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """RMSNorm BF16 rows, then quantize them to E4M3 with UE8M0 group-32 scales.
 
     Args:
         x: BF16 ``[M, K]`` rows with a contiguous last axis, K divisible by 32.
         weight: Contiguous BF16 ``[K]`` RMSNorm weight.
         eps: Positive epsilon added to the row mean square.
+        return_normalized: Whether to allocate and write the BF16 normalized
+            rows; when False, None takes their slot.
 
     Returns:
-        Contiguous BF16 normalized rows ``[M, K]``, E4M3 codes ``[M, K]`` and
-        canonical uint8 UE8M0 scales ``[M, K / 32]``, as
+        Contiguous BF16 normalized rows ``[M, K]`` (or None), E4M3 codes
+        ``[M, K]`` and canonical uint8 UE8M0 scales ``[M, K / 32]``, as
         ``triton_rmsnorm_fp8_group32_ue8m0`` writes them.
     """
     m, k = x.shape
-    normalized = torch.empty((m, k), dtype=x.dtype, device=x.device)
+    normalized = (
+        torch.empty((m, k), dtype=x.dtype, device=x.device)
+        if return_normalized
+        else None
+    )
     q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
     block = triton.next_power_of_2(k)
@@ -415,12 +424,13 @@ def launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
         gluon_rmsnorm_fp8_group32_ue8m0_gfx950[(m,)](
             x,
             weight,
-            normalized,
+            x if normalized is None else normalized,
             q,
             scales,
             x.stride(0),
             K=k,
             EPS=eps,
+            STORE_NORMALIZED=return_normalized,
             BLOCK=block,
             NUM_WARPS=num_warps,
             num_warps=num_warps,

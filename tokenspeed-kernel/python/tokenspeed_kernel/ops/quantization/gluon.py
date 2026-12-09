@@ -165,7 +165,8 @@ if current_platform().is_amd:
         weight: torch.Tensor,
         eps: float,
         scale_layout: str,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_normalized: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
         """RMSNorm and group-32 E4M3 quantization with canonical UE8M0 scales.
 
         The swizzled and packed scale layouts, which gfx950 GEMMs do not read,
@@ -178,15 +179,21 @@ if current_platform().is_amd:
             eps: Positive epsilon added to the row mean square.
             scale_layout: ``"canonical"`` runs the Gluon kernel;
                 ``"swizzled"`` and ``"packed"`` go to the Triton kernel.
+            return_normalized: Whether to write and return the BF16
+                normalized rows; when False, None takes their slot.
 
         Returns:
-            BF16 normalized rows ``[M, K]``, their E4M3 codes ``[M, K]``, and
+            BF16 normalized rows ``[M, K]`` (or None), their E4M3 codes ``[M, K]``, and
             the UE8M0 scales of each 32 codes in ``scale_layout``: uint8
             ``[M, K / 32]`` when canonical.
         """
         if scale_layout != "canonical":
             return triton_rmsnorm_fp8_group32_ue8m0(
-                x, weight, eps, scale_layout=scale_layout
+                x,
+                weight,
+                eps,
+                scale_layout=scale_layout,
+                return_normalized=return_normalized,
             )
         if (
             x.ndim != 2
@@ -202,7 +209,9 @@ if current_platform().is_amd:
             )
         if eps <= 0:
             raise ValueError("RMSNorm epsilon must be positive")
-        return launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(x, weight, eps)
+        return launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
+            x, weight, eps, return_normalized
+        )
 
     @register_kernel(
         "quantization",

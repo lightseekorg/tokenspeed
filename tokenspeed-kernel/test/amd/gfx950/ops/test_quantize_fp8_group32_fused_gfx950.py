@@ -60,9 +60,17 @@ def _check(rows):
         rows_k = x[:, :k]
         weight = torch.randn(k, device=DEVICE).to(torch.bfloat16)
         expected = triton_rmsnorm_fp8_group32_ue8m0(
-            rows_k, weight, 1e-6, scale_layout="canonical"
+            rows_k, weight, 1e-6, scale_layout="canonical", return_normalized=True
         )
-        actual = launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(rows_k, weight, 1e-6)
+        actual = launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
+            rows_k, weight, 1e-6, True
+        )
+        codes_only = launch_gluon_rmsnorm_fp8_group32_ue8m0_gfx950(
+            rows_k, weight, 1e-6, False
+        )
+        assert codes_only[0] is None
+        assert torch.equal(codes_only[1].view(torch.uint8), actual[1].view(torch.uint8))
+        assert torch.equal(codes_only[2], actual[2])
         # The row sum runs in another order: a normalized value may differ by
         # one BF16 ulp, and its E4M3 code by one step.
         torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=2**-7)
