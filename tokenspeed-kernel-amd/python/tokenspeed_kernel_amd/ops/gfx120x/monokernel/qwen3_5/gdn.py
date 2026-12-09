@@ -115,11 +115,6 @@ def _values(pairs):
 
 
 @gluon.jit
-def _poll_values(mb, region: gl.constexpr, index):
-    return mb.poll(region, index).to(gl.float32, bitcast=True)
-
-
-@gluon.jit
 def recurrence(mb, stage: gl.constexpr, ctx):
     """This CTA's tasks of stage ``stage`` (one per row and value head), from region
     ``qkvzba`` to region ``o``.

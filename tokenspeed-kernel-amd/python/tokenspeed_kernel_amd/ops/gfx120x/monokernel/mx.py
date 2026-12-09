@@ -43,8 +43,11 @@ reads.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
-from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import _dot8, _perm
-from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import _unpack as unpack_select
+from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (
+    _dot8,
+    _perm,
+    _quantize,
+)
 from tokenspeed_kernel_amd.ops.gfx120x.monokernel import mailbox
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule
 
@@ -73,8 +76,7 @@ def _signed_e2m1_x2(nibbles):
 @gluon.jit
 def unpack(word):
     """A packed word's low and high E2M1 nibbles as int8 x 4 each, in four
-    instructions a nibble set (``unpack_select``, the decode GEMM's, takes
-    seven)."""
+    instructions a nibble set (the decode GEMM's ``_unpack`` takes seven)."""
     return (
         _signed_e2m1_x2(word & 0x0F0F0F0F),
         _signed_e2m1_x2((word >> 4) & 0x0F0F0F0F),
@@ -88,31 +90,10 @@ def region_pairs(k: int) -> int:
 
 @gluon.jit
 def quantize(vals):
-    """``[G, 4, 8]`` FP32 groups to (``[G, 4]`` packed E2M1 words, ``[G]`` UE8M0).
-
-    The ``mxfp4_quantize`` recipe: the scale exponent is the group amax
-    rounded up at the third mantissa bit, minus two, clamped to [-127, 127];
-    values round to nearest even E2M1 and saturate at 6.
-    """
-    amax = gl.max(gl.max(gl.abs(vals), 2), 1)
-    amax = (
-        (amax.to(gl.int32, bitcast=True) + 0x200000).to(gl.uint32, bitcast=True)
-        & 0xFF800000
-    ).to(gl.float32, bitcast=True)
-    e = gl.minimum(gl.maximum(gl.floor(gl.log2(amax)) - 2, -127.0), 127.0)
-    qx = (vals * gl.exp2(-e)[:, None, None]).to(gl.uint32, bitcast=True)
-    sign = qx & 0x80000000
-    qx = qx ^ sign
-    qf = qx.to(gl.float32, bitcast=True)
-    saturate = qf >= 6.0
-    denormal = (not saturate) & (qf < 1.0)
-    normal = not (saturate | denormal)
-    sub = ((qf + 4194304.0).to(gl.uint32, bitcast=True) - (149 << 23)) & 0xFF
-    nor = ((qx + 0xC11FFFFF + ((qx >> 22) & 1)) >> 22) & 0xFF
-    code = gl.where(normal, nor, gl.where(denormal, sub, 7)) | (sign >> 28)
-    shift = gl.arange(0, 8, gl.SliceLayout(0, gl.SliceLayout(1, vals.type.layout)))
-    words = gl.sum((code & 0xF) << (shift * 4)[None, None, :], 2)
-    return words.to(gl.int32, bitcast=True), (e + 127.0).to(gl.int32)
+    """``[G, 4, 8]`` FP32 groups to (``[G, 4]`` packed E2M1 int32 words, ``[G]``
+    UE8M0), bit for bit as the decode GEMM's ``mxfp4_quantize`` recipe."""
+    words, scales = _quantize(vals)
+    return words.to(gl.int32, bitcast=True), scales
 
 
 @aggregate
@@ -382,11 +363,9 @@ def put_row_bf16(mb, region: gl.constexpr, task, y, N: gl.constexpr, ctx, row):
     publish the task's flag in ``region`` with release semantics (a reader
     polls the flags with ``sem="acquire"``, then loads the row; see
     ``norm.load_row``)."""
-    L: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
-    out = ctx[0] + row * N + task * 32
-    gl.store(out + gl.arange(0, 32, L), gl.convert_layout(y, L))
+    store_bf16(mb, region, task, y, N, ctx, row)
     gl.barrier()
-    one = gl.arange(0, 1, L)
+    one = gl.arange(0, 1, mailbox.lane_layout(gl.num_warps()))
     mb.put(region, task + one, one, sem="release")
 
 
@@ -410,6 +389,16 @@ def put_swiglu_mxfp4(mb, region: gl.constexpr, task, y, N: gl.constexpr, ctx, ro
 
 
 @gluon.jit
+def keep_loads(sink, acc):
+    """Keep the loads alive that the 2-D int32 ``acc`` XORs: its sum goes to
+    the 2-element int32 ``sink`` only in the unlikely case that it equals
+    ``sink[1]`` (the store is harmless either way)."""
+    total = gl.sum(gl.sum(acc, 1), 0)
+    one = gl.arange(0, 1, gl.SliceLayout(1, acc.type.layout))
+    gl.store(sink + one, total + one * 0, mask=total == gl.load(sink + 1))
+
+
+@gluon.jit
 def warm(W, sink, N: gl.constexpr, K: gl.constexpr):
     """Read one 32-row task of this CTA of the next launch's GEMV (``W``,
     ``[N, K/8]`` int32) into the memory-side cache, so it streams from cache.
@@ -418,9 +407,7 @@ def warm(W, sink, N: gl.constexpr, K: gl.constexpr):
     one's waves win the WGP's ALUs. The first CTA reads its first task, the
     second its second task: were both tasks cached at once, the second CTA
     would crawl through its cached task while the first already streams.
-    The XOR of the words goes to ``sink`` only in the unlikely case that it
-    equals ``sink[1]``, which keeps the loads alive (the store is harmless
-    either way)."""
+    ``sink`` is :func:`keep_loads`'s."""
     L: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [gl.num_warps(), 1], [1, 0])
     r = gl.arange(0, TASK_ROWS, gl.SliceLayout(1, L))
     words = gl.arange(0, 128, gl.SliceLayout(0, L))
@@ -432,12 +419,7 @@ def warm(W, sink, N: gl.constexpr, K: gl.constexpr):
         acc ^= gl.load(
             W + rows[:, None] * (K // 8) + gl.minimum(base + words, K // 8 - 1)[None, :]
         )
-    total = gl.sum(gl.sum(acc, 1), 0)
-    gl.store(
-        sink + gl.arange(0, 1, gl.SliceLayout(1, L)),
-        total + gl.zeros([1], gl.int32, gl.SliceLayout(1, L)),
-        mask=total == gl.load(sink + 1),
-    )
+    keep_loads(sink, acc)
 
 
 # How far ahead of the compute CTAs a reader reads. Data that was read long
@@ -516,18 +498,21 @@ def read_tasks(
     A reader waits for no stage input, so the bus stays busy while the
     compute CTAs hand a stage's output on, and they find their tasks cached.
 
-    ``STAGES`` is ``(tasks, K, PAIR)`` of the launch's stages in order (see
-    :func:`gemv`; zeros for a stage that is no GEMV), then of the next
-    launch's first one, which the readers read (``LAST``) until every
-    compute CTA is done. A reader stays
-    within ``LEAD_BYTES`` of the weight the compute CTAs have started. It
-    leaves its position in the next launch's weight in region ``rpos`` under
-    the next launch's tag, and starts stage 0 from the position it finds.
+    A reader stays within ``LEAD_BYTES`` of the weight the compute CTAs have
+    started. It leaves its position in the next launch's weight in region
+    ``rpos`` under the next launch's tag, and starts stage 0 from the
+    position it finds.
 
     Args:
+        mb: The launch's mailbox; its plan has the reader regions.
         W: ``[N, K/8]`` int32 view of the stage's weight.
-        sink: A 2-element int32 buffer (see :func:`warm`).
+        sink: :func:`keep_loads`'s buffer.
+        STAGE: The stage's number, as the compute CTAs' ``PROGRESS``.
+        STAGES: ``(tasks, K, PAIR)`` of the launch's stages in order (see
+            :func:`gemv`), then of the next launch's first one.
         READERS: The launch's reader CTAs.
+        LAST: Whether ``W`` is the next launch's first weight, which the
+            readers read until every compute CTA is done.
     """
     TASKS: gl.constexpr = STAGES[STAGE][0]
     K: gl.constexpr = STAGES[STAGE][1]
@@ -591,12 +576,7 @@ def read_tasks(
         mailbox.Mailbox(mb.scratch, mb.tag + 1, mb.plan).put(
             "rpos", reader + one, round_ * 4096 + index + one * 0
         )
-    total = gl.sum(gl.sum(acc, 1), 0)
-    gl.store(
-        sink + gl.arange(0, 1, gl.SliceLayout(1, L)),
-        total + gl.zeros([1], gl.int32, gl.SliceLayout(1, L)),
-        mask=total == gl.load(sink + 1),
-    )
+    keep_loads(sink, acc)
 
 
 @gluon.constexpr_function
@@ -671,7 +651,6 @@ def _gemv_step(
     PAIR: gl.constexpr,
     words,
     groups,
-    UNPACK: gl.constexpr,
     G_: gl.constexpr,
 ):
     """One chunk of a task: issue the next chunk's weight loads (or the first
@@ -686,7 +665,7 @@ def _gemv_step(
     packed_n = gl.load(W + nrows[:, None, None] * (K // 8) + nwords[None, :, :])
     ws_n = gl.load(WS + nrows[:, None] * G + gl.minimum(nbase + groups, G - 1)[None, :])
     a0, a1, a_scale = a
-    w0, w1 = UNPACK(packed.to(gl.uint32))
+    w0, w1 = unpack(packed.to(gl.uint32))
     dot32 = gl.sum(_dot8(a0[:, None, :, :], a1[:, None, :, :], w0[None], w1[None]), 3)
     value_layout: gl.constexpr = dot32.type.layout
     # The 2x of both operands is removed with the -2 in the bias.
@@ -724,7 +703,6 @@ def gemv(
     ctx,
     PAIR: gl.constexpr = 0,
     first=None,
-    UNPACK: gl.constexpr = unpack,
     PROGRESS: gl.constexpr = -1,
 ):
     """This CTA's tasks of stage ``stage``: ``y = x @ W.T`` for every row of
@@ -737,12 +715,18 @@ def gemv(
     ``y`` holds the 32 rows of each half (:func:`put_swiglu_mxfp4`).
 
     Args:
+        mb: The launch's mailbox.
+        stage: The plan's stage, which places the tasks on the CTAs.
         act: The stage's input, already in LDS (:func:`load_activation`).
         W: ``[N, K/8]`` int32 view of the packed E2M1 weight.
         WS: ``[N, K/32]`` UE8M0 weight scales.
+        N: The weight's rows (the stage's outputs; one half's with ``PAIR``).
+        K: The weight's columns (the stage's inputs).
+        epilogue: Publishes a task's outputs (see above).
+        region: The mailbox region the epilogue publishes to.
         ctx: The epilogue's operands.
+        PAIR: The row offset of the second half of a stacked weight, or 0.
         first: :func:`gemv_first`'s loads, when the caller issued them.
-        UNPACK: The weight decode, :func:`unpack` or ``unpack_select``.
         PROGRESS: The stage's number (see ``STAGE_STEPS``) when the launch
             has readers (:func:`read_tasks`), which follow the rounds.
     """
@@ -788,7 +772,6 @@ def gemv(
                 PAIR,
                 words,
                 groups,
-                UNPACK,
                 G_,
             )
         for base in range(GH, G, CHUNK_GROUPS):
@@ -808,7 +791,6 @@ def gemv(
                 PAIR,
                 words,
                 groups,
-                UNPACK,
                 G_,
             )
         y = gl.sum(acc, 2)
@@ -824,6 +806,7 @@ __all__ = [
     "allocate_activation",
     "gemv",
     "gemv_first",
+    "keep_loads",
     "load_activation",
     "progress",
     "put_done",
@@ -836,6 +819,5 @@ __all__ = [
     "region_pairs",
     "store_bf16",
     "unpack",
-    "unpack_select",
     "warm",
 ]

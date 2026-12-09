@@ -57,7 +57,7 @@ def is_reader(plan: gl.constexpr):
     """Whether this CTA is a reader (:func:`.mx.read_tasks`).
 
     A plan's grid may be smaller than the launch. Its compute CTAs are then
-    the launch's first ``grid`` CTAs, one a WGP (CTAs ``i`` and ``i + launch /
+    the launch's first ``grid`` CTAs, one per WGP (CTAs ``i`` and ``i + launch /
     2`` share a WGP; the second CTAs of those WGPs do nothing), and both CTAs
     of the remaining WGPs are readers."""
     return gl.program_id(0) % (gl.num_programs(0) // 2) >= schedule.grid(plan)

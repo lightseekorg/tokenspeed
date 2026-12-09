@@ -18,13 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3.5 dense decode monokernels (``README.md`` in this package).
+"""Qwen3.5 dense decode monokernels for Qwen3.8-27B (``README.md`` in this
+package).
 
 The runtime packs a layer once after weight loading
 (:func:`prepare_qwen3_5_delta_layer`, :func:`prepare_qwen3_5_attention_layer`)
 and runs it per step (:func:`qwen3_5_delta_layer_decode`,
 :func:`qwen3_5_attention_layer_decode`). A prepare function returns None when
-the platform has no monokernel for the layer.
+the platform has no monokernel for the layer's projection shapes.
 """
 
 from __future__ import annotations
@@ -126,6 +127,9 @@ def prepare_qwen3_5_attention_layer(
             and ``cos_sin`` (the FP32 ``[positions, rotary_dim]`` cos | sin
             table of the NeoX rotary embedding).
         override: Optional registered kernel name to force.
+
+    Returns:
+        As :func:`prepare_qwen3_5_delta_layer`.
     """
     return _prepare("qwen3_5_attention_layer", max_rows, tensors, override)
 
@@ -206,14 +210,15 @@ def qwen3_5_attention_layer_decode(
     """One decode step of a packed full-attention layer.
 
     Args:
+        layer: From :func:`prepare_qwen3_5_attention_layer`.
+        x, residual, out, residual_out, scratch, step, layer_index, workspace,
+            warm, eps: As :func:`qwen3_5_delta_layer_decode`'s.
         positions: int64 ``[rows]`` token positions.
         k_cache, v_cache: The layer's BF16 paged caches ``[pages,
             page_size, kv_heads, head_dim]``.
         page_table: int32 ``[rows, pages]`` page table.
         seq_lens: int32 ``[rows]`` lengths with the token.
         cache_loc: int64 ``[rows]`` slots the token's key and value go to.
-
-    The other arguments are :func:`qwen3_5_delta_layer_decode`'s.
     """
     layer.decode(
         layer.weights,

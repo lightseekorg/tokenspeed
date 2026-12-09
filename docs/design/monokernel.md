@@ -95,7 +95,8 @@ and FP contraction), and its test compares the two with `torch.equal`. Prefer
 it: speculative decoding then accepts exactly the regular path's tokens, while
 last-bit differences can flip greedy continuations that sit on near ties
 (random-token benchmark prompts do) and move acceptance either way. Inkling2's
-monokernel is bit-identical; Qwen4-Exp's follows the math only.
+monokernel is bit-identical; Qwen4-Exp's and Qwen3.8-27B's follow the math
+only.
 
 **One switch, monokernel layer classes.** `--decode-monokernel` is the one
 switch for every model. With it, the model's `get_layer` builds each decoder

@@ -34,7 +34,7 @@ reads the mailbox regions the first wrote. ``b3`` starts on the CTAs after
 ``b1``'s last round, so a head runs as soon as its inputs land.
 
 A layer of one row runs both parts in one launch (``PART`` 0) on
-``COMPUTE_CTAS`` compute CTAs, one a WGP, and the CTAs of the other WGPs
+``COMPUTE_CTAS`` compute CTAs, one per WGP, and the CTAs of the other WGPs
 only read (``mx.read_tasks``): they bring the weights into the memory-side
 cache just ahead of the compute CTAs, also while those hand a stage's
 output on, so the memory bus stays busy through the layer.
@@ -71,7 +71,7 @@ VALUE = gl.constexpr(6144)  # output projection input of both layers
 
 
 GRID = 64
-# The compute CTAs of a one-row launch, one a WGP: the other five WGPs hold
+# The compute CTAs of a one-row launch, one per WGP: the other five WGPs hold
 # the readers (see the module docstring).
 COMPUTE_CTAS = 27
 # The mailbox regions of a launch with readers (``mx.read_tasks``): each
@@ -173,7 +173,6 @@ def gluon_qwen3_5_delta_layer_gfx120x(
                 "qkvzba",
                 projection_ctx,
                 first=first,
-                UNPACK=_projection_unpack(schedule.rows(PLAN)),
                 PROGRESS=0 if READERS else -1,
             )
             gdn.recurrence(mb, "b3", recurrence_ctx)
@@ -244,14 +243,6 @@ def _read_rest(mb, gemvs, next_proj, sink, PROJ: gl.constexpr):
     mx.read_tasks(mb, gemvs[4], sink, 2, STAGES, READERS)
     mx.read_tasks(mb, gemvs[6], sink, 3, STAGES, READERS)
     mx.read_tasks(mb, next_proj, sink, 4, STAGES, READERS, LAST=True)
-
-
-@gluon.constexpr_function
-def _projection_unpack(rows):
-    """The weight decode of ``in_proj_qkvzba``. At one row the shorter decode
-    measured slower here (399.8 vs 396.2 us per layer, with every other GEMV
-    on the shorter one), at two rows faster (421.7 vs 423.1)."""
-    return mx.unpack_select if rows == 1 else mx.unpack
 
 
 @gluon.jit
@@ -571,8 +562,8 @@ def launch_gluon_qwen3_5_delta_layer_gfx120x(
     state_out,
     eps,
 ):
-    """Run one Gated DeltaNet decoder layer for 1 to ``MAX_ROWS`` rows, one request each (one launch
-    for one row, else two).
+    """Run one Gated DeltaNet decoder layer for 1 to ``MAX_ROWS`` rows, one
+    request each: one launch for one row, else two.
 
     Args:
         weights: ``gemvs`` (``(int32 weight, UE8M0 scale)`` of
@@ -651,20 +642,27 @@ def launch_gluon_qwen3_5_attention_layer_gfx120x(
     cache_loc,
     eps,
 ):
-    """Run one full-attention decoder layer for 1 to ``MAX_ROWS`` rows, one request each (two launches).
+    """Run one full-attention decoder layer for 1 to ``MAX_ROWS`` rows, one
+    request each: one launch for one row, else two.
 
     Args:
         weights: ``gemvs`` (``qkv_proj``, ``o_proj``, ``gate_up_proj``,
             ``down_proj``), ``norms``, ``q_norm``, ``k_norm`` and ``cos_sin``
             (the FP32 ``[positions, ROTARY]`` cos | sin table).
+        x, residual: The layer's BF16 ``[rows, HIDDEN]`` input and residual.
+        out, residual_out: The layer's output and new residual.
+        scratch, step, layer: The mailbox buffer, the step counter and the
+            layer index (the launch tag).
+        buffer: The shared uint8 workspace (:func:`workspace`).
+        next_proj: The int32 weight of the next layer's first GEMV, which
+            the launch warms.
         positions: Each row's position.
         k_cache, v_cache: The layer's BF16 paged caches ``[pages, page_size,
             KV_HEADS, HEAD]``.
         page_table, seq_lens: The rows' page tables (``[rows, pages]``) and
             int32 lengths with the token.
         cache_loc: Each token's cache slot.
-
-    The other arguments are :func:`launch_gluon_qwen3_5_delta_layer_gfx120x`'s.
+        eps: The RMS norms' epsilon.
     """
     ws = workspace(buffer)
     args = _layer_args(

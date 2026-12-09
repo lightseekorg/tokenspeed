@@ -62,9 +62,18 @@ if _qwen3_5_layer is not None:
     }
 
     def _pack(t: dict[str, Any], gemvs: tuple[str, ...], extras: tuple[str, ...]):
-        """The launcher's weights, the scratch and workspace sizes, and the
-        weights of the first GEMV, or None when a projection does not have
-        the shape the kernels are compiled for."""
+        """Pack a layer's weights for its launcher.
+
+        Args:
+            t: The layer's tensors by role (``prepare_qwen3_5_*_layer``).
+            gemvs: The roles of its four MXFP4 projections, in stage order.
+            extras: The roles the launcher takes as they are.
+
+        Returns:
+            The launcher's weights, the scratch pairs, the workspace bytes
+            and the first GEMV's weight, or None when a projection does not
+            have the shape the kernels are compiled for.
+        """
         for name in gemvs:
             n, k = _GEMV_SHAPES[name]
             if t[name][0].shape != (n, k // 2):
@@ -92,6 +101,7 @@ if _qwen3_5_layer is not None:
         traits=_TRAITS,
     )
     def gluon_qwen3_5_delta_layer_prepare_gfx120x(*, tensors: dict[str, Any]):
+        """:func:`_pack` of ``prepare_qwen3_5_delta_layer``'s ``tensors``."""
         return _pack(
             tensors,
             ("in_proj_qkvzba", "out_proj", "gate_up_proj", "down_proj"),
@@ -109,6 +119,8 @@ if _qwen3_5_layer is not None:
         traits=_TRAITS,
     )
     def gluon_qwen3_5_delta_layer_gfx120x(*args, **kwargs) -> None:
+        """One decode step: ``launch_gluon_qwen3_5_delta_layer_gfx120x``'s
+        arguments, which it writes ``out`` and ``residual_out`` from."""
         _qwen3_5_layer.launch_gluon_qwen3_5_delta_layer_gfx120x(*args, **kwargs)
 
     @register_kernel(
@@ -122,6 +134,7 @@ if _qwen3_5_layer is not None:
         traits=_TRAITS,
     )
     def gluon_qwen3_5_attention_layer_prepare_gfx120x(*, tensors: dict[str, Any]):
+        """:func:`_pack` of ``prepare_qwen3_5_attention_layer``'s ``tensors``."""
         return _pack(
             tensors,
             ("qkv_proj", "o_proj", "gate_up_proj", "down_proj"),
@@ -139,4 +152,6 @@ if _qwen3_5_layer is not None:
         traits=_TRAITS,
     )
     def gluon_qwen3_5_attention_layer_gfx120x(*args, **kwargs) -> None:
+        """One decode step: ``launch_gluon_qwen3_5_attention_layer_gfx120x``'s
+        arguments, which it writes ``out`` and ``residual_out`` from."""
         _qwen3_5_layer.launch_gluon_qwen3_5_attention_layer_gfx120x(*args, **kwargs)

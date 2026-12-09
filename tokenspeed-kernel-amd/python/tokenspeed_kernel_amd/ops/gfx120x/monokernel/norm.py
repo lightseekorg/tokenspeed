@@ -81,9 +81,20 @@ def load_weight(weight, H: gl.constexpr):
 def add_gemma_rmsnorm(x, residual, weight, eps, act, row, H: gl.constexpr, w=None):
     """Normalize ``x + residual`` into row ``row`` of ``act`` as MXFP4.
 
-    ``x`` and ``residual`` are FP32 rows of ``H`` values in :func:`row_layout`,
-    zero past ``H``. ``w`` is :func:`load_weight`'s result when the caller
-    issued that load earlier. Returns the BF16-rounded sum (the new residual).
+    Args:
+        x, residual: FP32 rows of ``H`` values in :func:`row_layout`, zero
+            past ``H``.
+        weight: The norm's BF16 ``[H]`` weight.
+        eps: The norm's epsilon.
+        act: The CTA's ``mx.Activation``; its row ``row`` is overwritten.
+        row: The launch row to write.
+        H: The row's values.
+        w: :func:`load_weight`'s result when the caller issued that load
+            earlier.
+
+    Returns:
+        The BF16-rounded ``x + residual`` (the new residual). The normalized
+        row goes to ``act`` only.
     """
     index, valid = row_index(H)
     total = x + residual

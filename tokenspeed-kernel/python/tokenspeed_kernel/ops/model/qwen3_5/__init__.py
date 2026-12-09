@@ -17,3 +17,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+
+"""Model-level ops of the dense Qwen3.5 architecture (Qwen3.8-27B): the decode
+monokernels in ``monokernel``."""

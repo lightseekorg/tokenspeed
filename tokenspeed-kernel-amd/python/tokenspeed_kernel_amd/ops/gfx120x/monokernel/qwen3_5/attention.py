@@ -322,9 +322,7 @@ def read_cache(ctx, sink, reader, READERS: gl.constexpr):
         off = page[:, None] * (KV_HEADS * HEAD) + d[None, :]
         acc ^= gl.load(k_cache + off).to(gl.int16, bitcast=True).to(gl.int32)
         acc ^= gl.load(v_cache + off).to(gl.int16, bitcast=True).to(gl.int32)
-    total = gl.sum(gl.sum(acc, 1), 0)
-    one = gl.arange(0, 1, gl.SliceLayout(1, L))
-    gl.store(sink + one, total + one * 0, mask=total == gl.load(sink + 1))
+    mx.keep_loads(sink, acc)
 
 
 @gluon.jit
