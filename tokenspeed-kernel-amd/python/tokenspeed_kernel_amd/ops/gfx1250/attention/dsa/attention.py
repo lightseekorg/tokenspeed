@@ -162,6 +162,46 @@ def _rank_major_heads(heads, stride_r, stride_h, HEADS_PER_RANK: gl.constexpr):
 
 
 @gluon.jit
+def _store_dcp_records(
+    result,
+    lse,
+    records,
+    token,
+    head_base,
+    tokens,
+    KV_LORA_RANK: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    HEADS_PER_RANK: gl.constexpr,
+):
+    """Store a head block's BF16 rows ``result`` and natural-log ``lse`` as
+    ``dispatch_dcp_attention_partials`` packs them: head ``h``'s 32-bit words
+    of BF16 pairs, then its LSE's bits, in record ``(h // HEADS_PER_RANK,
+    token, h % HEADS_PER_RANK)`` of ``tokens`` rows. A record is only 4-byte
+    aligned, so the words store one by one."""
+    WORDS: gl.constexpr = KV_LORA_RANK // 2
+    low, high = gl.split(result.reshape([BLOCK_H, WORDS, 2]))
+    words = (
+        low.to(gl.uint16, bitcast=True).to(gl.uint32)
+        | (high.to(gl.uint16, bitcast=True).to(gl.uint32) << 16)
+    ).to(gl.int32, bitcast=True)
+    heads = head_base + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, words.type.layout)
+    )
+    columns = gl.arange(0, WORDS, layout=gl.SliceLayout(0, words.type.layout))
+    record = (
+        (heads // HEADS_PER_RANK * tokens + token) * HEADS_PER_RANK
+        + heads % HEADS_PER_RANK
+    ) * (WORDS + 1)
+    gl.amd.cdna5.buffer_store(words, records, record[:, None] + columns[None, :])
+    lse_heads = head_base + gl.arange(0, BLOCK_H, layout=lse.type.layout)
+    lse_record = (
+        (lse_heads // HEADS_PER_RANK * tokens + token) * HEADS_PER_RANK
+        + lse_heads % HEADS_PER_RANK
+    ) * (WORDS + 1)
+    gl.store(records + lse_record + WORDS, lse.to(gl.int32, bitcast=True))
+
+
+@gluon.jit
 def _dsa_selected_dense_wmma_kernel(
     q,
     kv_lora,
@@ -203,6 +243,8 @@ def _dsa_selected_dense_wmma_kernel(
     KV_SPLITS: gl.constexpr,
     RETURN_LSE: gl.constexpr,
     HEADS_PER_RANK: gl.constexpr = 0,
+    record_tokens=None,
+    RECORDS: gl.constexpr = False,
 ):
     """Wave32 WMMA attention with a two-stage selected-row TDM pipeline.
 
@@ -210,7 +252,10 @@ def _dsa_selected_dense_wmma_kernel(
     launch writes the normalized output, and with ``RETURN_LSE`` the
     natural-log LSE the reduce would have. With ``HEADS_PER_RANK`` the query
     rows are rank-major (``_rank_major_heads``); ``stride_q_r`` is None, so
-    absent from the compiled signature, otherwise.
+    absent from the compiled signature, otherwise. With ``RECORDS`` an
+    unsplit rank-major LSE launch writes ``out`` as the DCP records of its
+    ``record_tokens`` rows (``_store_dcp_records``) instead of the output
+    and LSE; ``record_tokens`` is None, so absent, otherwise.
     """
 
     WARP_SIZE: gl.constexpr = 32
@@ -510,6 +555,29 @@ def _dsa_selected_dense_wmma_kernel(
                 + d_out[None, :].to(tl.int64)
             ).to(tl.int32),
             mask=stats_mask[:, None],
+        )
+    elif RECORDS:
+        denom = gl.convert_layout(l_i, gl.SliceLayout(1, pv_layout))
+        denom = gl.where(denom > 0.0, denom, 1.0)
+        result = acc / denom[:, None]
+        result = gl.convert_layout(result.to(gl.bfloat16), q_lora_load_layout)
+        m_out = gl.convert_layout(m_i, gl.SliceLayout(1, q_lora_load_layout))
+        l_out = gl.convert_layout(l_i, gl.SliceLayout(1, q_lora_load_layout))
+        lse = gl.where(
+            l_out > 0.0,
+            (m_out + gl.log2(l_out)) / _INV_LN2,
+            -float("inf"),
+        )
+        _store_dcp_records(
+            result,
+            lse,
+            out,
+            token,
+            head_base,
+            record_tokens,
+            KV_LORA_RANK,
+            BLOCK_H,
+            HEADS_PER_RANK,
         )
     else:
         denom = gl.convert_layout(l_i, gl.SliceLayout(1, pv_layout))
@@ -1760,6 +1828,7 @@ def _run_dense(
     max_splits: int = 16,
     heads_per_rank: int = 0,
     num_kv_splits: int | None = None,
+    records: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The dense-cache decode; with ``value_projection`` (``weight``,
     ``gate``, ``out``) its latent projected as
@@ -1769,7 +1838,20 @@ def _run_dense(
     With ``heads_per_rank`` the query is rank-major, ``[ranks, tokens,
     heads_per_rank, dim]`` (each rank's rows contiguous, the ranks any
     distance apart), read in place as the token-major query of the ranks'
-    heads in order, bit for bit."""
+    heads in order, bit for bit. With ``records`` (one split, LSE,
+    rank-major, every head tile full) ``out`` is int32 DCP records
+    ``[ranks, tokens, heads_per_rank, kv_lora_rank / 2 + 1]``, written by
+    the core (``_store_dcp_records``) and returned."""
+    if records and (
+        not heads_per_rank
+        or not return_lse
+        or num_kv_splits != 1
+        or out is None
+        or out.dtype != torch.int32
+    ):
+        raise ValueError(
+            "DCP records leave one split of a rank-major LSE decode into int32 out"
+        )
     dense = _flatten_dense_cache(kv_cache)
     expected_dim = kv_lora_rank + qk_rope_head_dim
     if (
@@ -1810,7 +1892,7 @@ def _run_dense(
         rank_major = {}
     lse = (
         torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
-        if return_lse
+        if return_lse and not records
         else None
     )
     lse_arg = lse if lse is not None else out
@@ -1884,7 +1966,10 @@ def _run_dense(
         # 32-head tiles need more registers than four waves a SIMD leave.
         waves_per_eu=4 if is_fp8 and block_h <= 16 else 0,
         **rank_major,
+        **({"record_tokens": tokens, "RECORDS": True} if records else {}),
     )
+    if records:
+        return out
     if value_projection is not None and needs_reduce:
         weight, gate, projected = value_projection
         heads, _, value = weight.shape
@@ -2242,11 +2327,11 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
     """:func:`launch_gluon_dsa_decode_gfx1250` with ``return_lse`` on a
     rank-major query ``[ranks, tokens, local_heads, dim]`` (each rank's rows
     contiguous, the ranks any distance apart), read in place, its output and
-    LSE packed by ``dispatch_dcp_attention_partials`` into new DCP records:
-    int32 ``[ranks, tokens, local_heads, kv_lora_rank / 2 + 1]``. Bit for
-    bit the token-major decode's records wherever its ``max_seqlen_k`` is at
-    least the selection width. It takes no ``workspace``: the key splits
-    keep the core's own."""
+    LSE packed as ``dispatch_dcp_attention_partials`` packs them into new
+    DCP records: int32 ``[ranks, tokens, local_heads, kv_lora_rank / 2 +
+    1]``, which an unsplit core stores itself. Bit for bit the token-major
+    decode's records wherever its ``max_seqlen_k`` is at least the selection
+    width. It takes no ``workspace``: the key splits keep the core's own."""
     from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
         dispatch_dcp_attention_partials,
     )
@@ -2298,11 +2383,18 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
         block_k=64,
         kv_lora_rank=kv_lora_rank,
     )
-    out, lse = _run_dense(
-        q,
-        kv_cache,
-        topk_slots.contiguous(),
-        topk_lens.to(torch.int32).contiguous(),
+    splits = _select_num_kv_splits(
+        num_tokens=tokens,
+        num_heads=heads,
+        topk_width=width,
+        max_seqlen_k=width,
+        block_h=schedule["block_h"],
+        block_k=64,
+        kv_lora_rank=kv_lora_rank,
+        target_waves=schedule["split_waves"],
+        max_splits=schedule["max_splits"],
+    )
+    common = dict(
         softmax_scale=float(softmax_scale) * float(k_scale),
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
@@ -2310,8 +2402,28 @@ def launch_gluon_dsa_decode_dcp_records_gfx1250(
         split_kv=True,
         return_lse=True,
         heads_per_rank=local_heads,
+        num_kv_splits=splits,
         **schedule,
     )
+    slots = topk_slots.contiguous()
+    lens = topk_lens.to(torch.int32).contiguous()
+    # An unsplit core over full head tiles stores the records itself.
+    if splits == 1 and heads % schedule["block_h"] == 0:
+        records = torch.empty(
+            (ranks, tokens, local_heads, kv_lora_rank // 2 + 1),
+            dtype=torch.int32,
+            device=q.device,
+        )
+        return _run_dense(
+            q,
+            kv_cache,
+            slots,
+            lens,
+            out=records,
+            records=True,
+            **common,
+        )
+    out, lse = _run_dense(q, kv_cache, slots, lens, **common)
     return dispatch_dcp_attention_partials(out, lse, degree=ranks)
 
 
