@@ -51,7 +51,8 @@ One program prepares each (chunk, head). It holds the chunk as four 16-token
 bands, so pairwise gates are split at band boundaries: each exponential spans
 at most one band, or decays between bands. Akk and Aqk come from batched band
 WMMAs, I + Akk is inverted in FP32 by band, and W, U, Qg, Kg, Aqk and the
-chunk's decay go to memory. The walk then carries the state across chunks.
+chunk's decay go to memory (W, U, Qg and Kg through LDS, each as one TDM store
+of whole rows). The walk then carries the state across chunks.
 When too few sequences would idle the GPU, it splits each sequence into time
 groups that are summarized, chained and walked in parallel.
 """
@@ -239,12 +240,6 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
 
     # [NB, BC, D] tiles live in the FP32 WMMA result layout, a band per warp:
     # the in-band cumsum is a lower-triangular product, which yields it there.
-    # Buffer accesses still form an address on masked-off lanes, so rows past
-    # the sequence are clamped into it.
-    tile_base = ((begin + token0) * H + head) * D
-    row = _band_index(NB, 0, mf) * BC + _band_index(BC, 1, mf)
-    tile_offsets = gl.minimum(row, rows_left - 1) * (H * D) + _band_index(D, 2, mf)
-    tile_mask = row < rows_left
     bias = gl.load(
         dt_bias
         + head * D
@@ -314,13 +309,24 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     q_f = q_f * gl.rsqrt(gl.sum(q_f * q_f, axis=2) + 1e-6)[:, :, None]
     rise = gl.exp2(in_band)
     q_rows = q_f * rise * SCALE
-    cdna5.buffer_store(
-        (q_rows * to_pivot.load(gl.SliceLayout(1, mf))[:, None, :]).to(
-            qg.dtype.element_ty
+    # Qg, then Kg, leave through one LDS tile, each as one TDM store of whole
+    # rows; the descriptor ends at the sequence, so rows past it are clipped.
+    out_stage = gl.allocate_shared_memory(qg.dtype.element_ty, [BT, D], tile_layout)
+    out_stage.store(
+        gl.reshape(
+            (q_rows * to_pivot.load(gl.SliceLayout(1, mf))[:, None, :]).to(
+                qg.dtype.element_ty
+            ),
+            [BT, D],
+        )
+    )
+    gl.barrier()
+    cdna5.tdm.async_store(
+        cdna5.tdm.make_tensor_descriptor(
+            qg + head_base, (length, D), (H * D, 1), (BT, D), tile_layout
         ),
-        qg + tile_base,
-        tile_offsets,
-        mask=tile_mask,
+        [token0, 0],
+        out_stage,
     )
     # The gate is in registers now, so its LDS holds Q's operand, and Q's and
     # K's hold W's right-hand side and the lifted columns, as bf16 whatever
@@ -342,16 +348,32 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     gl.amd.hint.sched_barrier()
     fall = gl.exp2(-in_band)
     k_cols = k_f * fall
-    cdna5.buffer_store(
-        (k_cols * to_last.load(gl.SliceLayout(1, mf))[:, None, :]).to(
-            kg.dtype.element_ty
+    # Tensor ops retire in order: once none is outstanding, Qg's store has
+    # left the tile.
+    cdna5.tdm.async_wait(0)
+    gl.barrier()
+    out_stage.store(
+        gl.reshape(
+            (k_cols * to_last.load(gl.SliceLayout(1, mf))[:, None, :]).to(
+                kg.dtype.element_ty
+            ),
+            [BT, D],
+        )
+    )
+    gl.barrier()
+    cdna5.tdm.async_store(
+        cdna5.tdm.make_tensor_descriptor(
+            kg + head_base, (length, D), (H * D, 1), (BT, D), tile_layout
         ),
-        kg + tile_base,
-        tile_offsets,
-        mask=tile_mask,
+        [token0, 0],
+        out_stage,
     )
     lifted = k_smem.reinterpret(gl.bfloat16)
     lifted.store(gl.reshape(k_cols.to(gl.bfloat16), [BT, D]))
+    # Later buffers and layout conversions may reuse the staging tile's LDS,
+    # so Kg's store has to leave it first.
+    cdna5.tdm.async_wait(0)
+    gl.barrier()
 
     block_row = _band_index(NB, 0, mb) * BC + _band_index(BC, 1, mb)
     block_col = _band_index(BC, 2, mb)
@@ -445,36 +467,39 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
         inverse.slice(J * BC, BC, dim=1).store(
             gl.reshape(block.to(gl.bfloat16), [BT, BC])
         )
-    # A column slice at a time keeps the B operands small. Each lane's results
-    # are 8 consecutive columns, so they store as they are.
+    # A column slice at a time keeps the B operands small. W and U gather in
+    # LDS (dead tiles may hold them) and leave as one TDM store each; the
+    # program waits for both to leave its LDS.
     cdna5.tdm.async_wait(0)
     inverse_a = inverse.load(a_op)
     BN: gl.constexpr = 32
-    flat_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, mma))[:, None]
-    flat_offsets = (
-        gl.minimum(flat_rows, rows_left - 1) * (H * D)
-        + gl.arange(0, BN, layout=gl.SliceLayout(0, mma))[None, :]
-    )
-    flat_mask = flat_rows < rows_left
     zero_flat = gl.zeros([BT, BN], gl.float32, mma)
+    w_stage = gl.allocate_shared_memory(w.dtype.element_ty, [BT, D], tile_layout)
+    u_stage = gl.allocate_shared_memory(u.dtype.element_ty, [BT, D], tile_layout)
     for n in gl.static_range(D // BN):
         w_tile = cdna5.wmma(
             inverse_a, key_rhs.slice(n * BN, BN, dim=1).load(b_op), zero_flat
         )
-        cdna5.buffer_store(
-            w_tile.to(w.dtype.element_ty),
-            w + tile_base + n * BN,
-            flat_offsets,
-            mask=flat_mask,
-        )
+        w_stage.slice(n * BN, BN, dim=1).store(w_tile.to(w.dtype.element_ty))
         value = value_rhs.slice(n * BN, BN, dim=1).load(b_op).to(gl.bfloat16)
         u_tile = cdna5.wmma(inverse_a, value, zero_flat)
-        cdna5.buffer_store(
-            u_tile.to(u.dtype.element_ty),
-            u + tile_base + n * BN,
-            flat_offsets,
-            mask=flat_mask,
-        )
+        u_stage.slice(n * BN, BN, dim=1).store(u_tile.to(u.dtype.element_ty))
+    gl.barrier()
+    cdna5.tdm.async_store(
+        cdna5.tdm.make_tensor_descriptor(
+            w + head_base, (length, D), (H * D, 1), (BT, D), tile_layout
+        ),
+        [token0, 0],
+        w_stage,
+    )
+    cdna5.tdm.async_store(
+        cdna5.tdm.make_tensor_descriptor(
+            u + head_base, (length, D), (H * D, 1), (BT, D), tile_layout
+        ),
+        [token0, 0],
+        u_stage,
+    )
+    cdna5.tdm.async_wait(0)
 
 
 @gluon.jit
