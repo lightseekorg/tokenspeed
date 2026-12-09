@@ -3083,8 +3083,9 @@ def _absorb_query_tile(
 ):
     """Output tile ``tile`` of ``O[t, h] = A[t, h] @ W[h].T``: one chain of
     16x16x32 MFMAs over K in order per element, rounded to ``A``'s dtype
-    before ``O``'s store converts it, as the grouped decode GEMM computes it."""
-    tl.static_assert(BLOCK_M == 16 and BLOCK_N == 16)
+    before ``O``'s store converts it, as the grouped decode GEMM computes it.
+    A tile of several 16x16 blocks chains each block's K the same way."""
+    tl.static_assert(BLOCK_M % 16 == 0 and BLOCK_N % 16 == 0)
     blocks: tl.constexpr = N // BLOCK_N
     m = tile // (HEADS * blocks) * BLOCK_M + tl.arange(0, BLOCK_M)
     h = tile // blocks % HEADS
@@ -3389,6 +3390,11 @@ def pack_index_queries(values):
 # Absorption tiles of the fused index-K write (mla_query_absorb_folds).
 _ABSORB_BLOCK_M = 16
 _ABSORB_BLOCK_N = 16
+# gfx1250's tiles span 64 columns: a quarter of the programs, each re-reading
+# its 16 query rows a quarter as often (K3.1, MI455X, the whole launch cold,
+# 16/48/64/72/96/288 rows: 2.34/3.22/3.40/3.58/4.22/8.87 -> 2.02/2.94/3.22/
+# 3.26/3.38/7.31 us; 8 rows 1.94 -> 1.92).
+_ABSORB_BLOCK_N_GFX1250 = 64
 # Larger batches absorb with the standalone bmm. gfx1250's sums each output
 # as the same chain at every row count, so its decode folds through K3.1's
 # 288 rows.
@@ -3420,10 +3426,14 @@ def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
         and q_nope.dtype == w_kc.dtype == torch.bfloat16
         and w_kc.shape[:2] == (heads, k)
         and k in (64, 128, 256)
-        and w_kc.shape[2] % _ABSORB_BLOCK_N == 0
+        and w_kc.shape[2] % _absorb_block_n() == 0
         and q_nope.stride(2) == 1
         and w_kc.stride(1) == 1
     )
+
+
+def _absorb_block_n() -> int:
+    return _ABSORB_BLOCK_N_GFX1250 if current_platform().is_cdna5 else _ABSORB_BLOCK_N
 
 
 def index_k_layernorm_scatter_and_pack_query(
@@ -3505,6 +3515,7 @@ def index_k_layernorm_scatter_and_pack_query(
     absorb = {"A": None, "W": None, "O": None, "A0": 0, "A1": 0}
     absorb.update(W0=0, W1=0, O0=0, O1=0, ABSORB=False, ABSORB_K=0, ABSORB_N=0)
     absorb_tiles = 0
+    absorb_block_n = _ABSORB_BLOCK_N
     if mla_absorb is not None:
         q_nope, w_kc, out = mla_absorb
         if mla_rope is None or not mla_query_absorb_folds(q_nope, w_kc):
@@ -3541,8 +3552,9 @@ def index_k_layernorm_scatter_and_pack_query(
             ABSORB_N=n,
             matrix_instr_nonkdim=16,
         )
+        absorb_block_n = _absorb_block_n()
         absorb_tiles = (
-            triton.cdiv(tokens, _ABSORB_BLOCK_M) * q_heads * (n // _ABSORB_BLOCK_N)
+            triton.cdiv(tokens, _ABSORB_BLOCK_M) * q_heads * (n // absorb_block_n)
         )
     data = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=q.device)
     scales = torch.empty((tokens, heads), dtype=torch.int32, device=q.device)
@@ -3560,7 +3572,7 @@ def index_k_layernorm_scatter_and_pack_query(
             **mla_rope.constexprs,
             **absorb,
             ABSORB_BLOCK_M=_ABSORB_BLOCK_M,
-            ABSORB_BLOCK_N=_ABSORB_BLOCK_N,
+            ABSORB_BLOCK_N=absorb_block_n,
             num_warps=1,
         )
     elif tokens:

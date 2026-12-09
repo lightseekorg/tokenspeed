@@ -688,17 +688,19 @@ def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
 
 # The absorb folds only where it reproduces the grouped decode GEMM's sums:
 # 12 heads of 128 by 512, at most 64 rows on gfx950 and 288 on gfx1250
-# (None: folds on gfx1250 only).
+# (None: folds on gfx1250 only), whose 16 x 64 tiles cover partial row tiles.
 @pytest.mark.parametrize(
     ("rows", "mla", "absorb"),
     [
         (8, False, False),
         (8, True, True),
+        (16, True, True),
         (65, True, None),
+        (96, True, None),
         (288, True, None),
         (289, True, False),
     ],
-    ids=["pack", "mla-absorb", "mla-65", "mla-288", "mla-unfolded"],
+    ids=["pack", "mla-absorb", "mla-16", "mla-65", "mla-96", "mla-288", "mla-unfolded"],
 )
 def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, absorb):
     if absorb is None:
