@@ -166,6 +166,9 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
             If `mlp_only_layers` is empty, `decoder_sparse_step` is used to determine the sparsity.
         layer_types (`list[str]`, *optional*, defaults to None):
             Types of each layer (attention or linear).
+        decode_monokernel (`bool`, *optional*, defaults to `False`):
+            Whether the model builds its decoder layers from the decode monokernel classes. `ModelConfig` sets
+            it from `--decode-monokernel`; checkpoints do not hold it. `False` builds the regular layers.
 
     ```python
     >>> from transformers import Qwen3_5TextModel, Qwen3_5BaseTextConfig
@@ -223,9 +226,11 @@ class Qwen3_5BaseTextConfig(PretrainedConfig):
         router_aux_loss_coef=0.001,
         mlp_only_layers=[],
         layer_types=None,
+        decode_monokernel: bool = False,
         **kwargs,
     ):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        self.decode_monokernel = bool(decode_monokernel)
         self.vocab_size = vocab_size
         self.max_position_embeddings = max_position_embeddings
         self.hidden_size = hidden_size

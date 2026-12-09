@@ -265,16 +265,17 @@ class MHAAttnBackend(PagedAttentionBackend):
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
     ) -> DecodeKVView | None:
-        # A sliding window reads the cache through the page table alone; full
-        # layers' verify decode takes a split schedule, and scaled caches more.
-        # A bound draft tree attends through its mask (forward_decode's tree
-        # cascade), which the view does not carry.
+        # A sliding window reads the cache through the page table alone, and
+        # so does a full layer without speculation; full layers' verify decode
+        # takes a split schedule, and scaled caches more. A bound draft tree
+        # attends through its mask (forward_decode's tree cascade), which the
+        # view does not carry.
         metadata = self.forward_decode_metadata
         if (
             metadata is None
-            or not self.is_fp8
+            or self.is_mxfp8
             or layer.fp8_kv_scales is not None
-            or layer.sliding_window_size < 0
+            or (layer.sliding_window_size < 0 and self.spec_num_tokens > 1)
             or self.draft_block_decode
             or self.tree_verify is not None
             or self.tree_lane_step_active

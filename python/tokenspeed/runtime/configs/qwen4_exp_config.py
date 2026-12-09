@@ -76,7 +76,6 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
         layer_types: list[str] | None = None,
         rope_parameters: dict | None = None,
         num_experts: int | None = None,
-        decode_monokernel: bool = False,
         draft_moe_quantization: str = "none",
         ple_table_layout: str = "global_sharded",
         **kwargs,
@@ -119,10 +118,6 @@ class Qwen4ExpTextConfig(Qwen3_5TextConfig):
             make_ngram_vocab_size_divisible_by
         )
         self.layer_types = layer_types
-        # Whether the model builds its decoder layers from the decode
-        # monokernel classes. ModelConfig sets it from --decode-monokernel;
-        # checkpoints do not hold it.
-        self.decode_monokernel = bool(decode_monokernel)
         # How an MTP draft stores its routed experts: "none" as the
         # checkpoint holds them, "mxfp4" quantized at load. The draft's
         # ModelConfig sets it from --speculative-draft-moe-quantization;

@@ -6,6 +6,8 @@ launches. This directory holds the RDNA4 (gfx120x) building blocks and, in
 
 - [`docs/design/monokernel.md`](../../../../../../docs/design/monokernel.md):
   the invariants.
+- [`tokenspeed_kernel/ops/model/qwen3_5/monokernel/README.md`](../../../../../../tokenspeed-kernel/python/tokenspeed_kernel/ops/model/qwen3_5/monokernel/README.md):
+  the ops and the runtime seam.
 - [`gfx950/monokernel/README.md`](../../gfx950/monokernel/README.md): plans,
   the device schedule and the rules for writing a stage, which gfx120x shares
   (`plan.py` and `schedule.py` hold no ISA and are imported from gfx950).
@@ -35,7 +37,8 @@ launches. This directory holds the RDNA4 (gfx120x) building blocks and, in
 ## Qwen3.8-27B layer kernels
 
 The kernels are compiled for Qwen3.8-27B's sizes (hidden 5120, MLP 17408,
-`in_proj_qkvzba` 16480 rows, `qkv_proj` 14336 rows).
+`in_proj_qkvzba` 16480 rows, `qkv_proj` 14336 rows). The prepare ops refuse
+other projection shapes.
 
 **Boundary.** A launch takes the regular layer's BF16 `[rows, 5120]` input and
 residual and returns its output and new residual. State goes to the regular
