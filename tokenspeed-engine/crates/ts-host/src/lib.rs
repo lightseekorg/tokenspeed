@@ -1407,6 +1407,11 @@ fn cache_event_protocol() -> String {
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
+    module.add_class::<data_plane::CompletionStamp>()?;
+    module.add_function(wrap_pyfunction!(
+        data_plane::synchronize_forward_result,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
     module.add_function(wrap_pyfunction!(
         shared_l2_owner::run_shared_l2_owner,

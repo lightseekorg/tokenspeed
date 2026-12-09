@@ -66,6 +66,7 @@ from multiprocessing.connection import Connection
 import msgspec
 import torch
 import torch.distributed as dist
+from tokenspeed_engine._host import synchronize_forward_result
 from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
@@ -1116,19 +1117,24 @@ class HostDataPlane:
         grammar; and, when the forward computed any, its planned prompt
         rows' logprobs, their top-k alternatives and the prefill rows'
         sampled-token alternatives (values and ids each), None for those it
-        did not. Numeric logprob buffers retain CPU storage while Rust copies
-        them into owned vectors; no per-element Python list is built."""
+        did not. The native completion stamp precedes this result payload
+        so post-sync processing cannot renew its compute time. Numeric logprob
+        buffers retain CPU storage while Rust copies them into owned vectors;
+        no per-element Python list is built."""
         results = dispatched.results
-        results.sync()
+        stamp = synchronize_forward_result(results)
         compiles = compile_stats() if self._report_compiles else None
-        return completed_result(
-            results,
-            serving_compiles=(
-                (compiles.serving_compiles, compiles.serving_seconds)
-                if compiles is not None
-                else None
+        return (
+            stamp,
+            completed_result(
+                results,
+                serving_compiles=(
+                    (compiles.serving_compiles, compiles.serving_seconds)
+                    if compiles is not None
+                    else None
+                ),
+                grammar_terminated_at=resolve_grammar_completion(results),
             ),
-            grammar_terminated_at=resolve_grammar_completion(results),
         )
 
     def note_committed(self, dispatched: _Dispatched) -> None:

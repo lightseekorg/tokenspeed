@@ -50,10 +50,10 @@ use ts_control::{
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+        LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
     },
-    grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
+    grammar::{GrammarCompiler, GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     health::{Health, HealthLifecycle},
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
@@ -357,6 +357,8 @@ type PrefillRow = (usize, String, i32);
 #[derive(Default)]
 struct FakeDevice {
     completion_gate: Option<Arc<Gate>>,
+    /// Hold result delivery after the device completion time was captured.
+    completion_return_gate: Option<Arc<Gate>>,
     /// Holds the ordinary release after a valid business commit.
     release_gate: Option<Arc<Gate>>,
     /// Metadata replies must precede the next device dispatch.
@@ -486,16 +488,46 @@ enum EpdCall {
 /// The grammar `Setup::grammar_timeouts` times out.
 const TIMED_OUT_GRAMMAR: &str = "a(b|x)";
 
-fn toy_grammars() -> Grammars {
-    Grammars::new(GrammarConfig {
+fn toy_grammar_config() -> GrammarConfig {
+    GrammarConfig {
         tokenizer_info: include_str!("../../ts-grammar/tests/fixtures/toy_tokenizer_info.json")
             .to_owned(),
         any_whitespace: true,
         compile_timeout: Duration::from_secs(30),
         max_retries: 2,
         json_framing: None,
-    })
-    .unwrap()
+    }
+}
+
+fn toy_grammars() -> Grammars {
+    Grammars::new(toy_grammar_config()).unwrap()
+}
+
+/// Hold compilation off the scheduling loop, then compile the real grammar.
+struct HeldGrammarCompiler {
+    compiler: ts_grammar::Compiler,
+    gate: Arc<Gate>,
+}
+
+impl HeldGrammarCompiler {
+    fn new(gate: Arc<Gate>) -> Self {
+        let info =
+            ts_grammar::TokenizerInfo::from_json(&toy_grammar_config().tokenizer_info).unwrap();
+        Self {
+            compiler: ts_grammar::Compiler::new(&info, 1).unwrap(),
+            gate,
+        }
+    }
+}
+
+impl GrammarCompiler for HeldGrammarCompiler {
+    fn compile(&self, key: &GrammarKey) -> Result<ts_grammar::CompiledGrammar, String> {
+        self.gate.pass();
+        assert_eq!(key.kind, "regex");
+        self.compiler
+            .compile(ts_grammar::GrammarKind::Regex, &key.source, true)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The lowest token the matcher behind `handle` allows next; a finished
@@ -1159,12 +1191,19 @@ impl DataPlane for FakeDevice {
         Ok(Some(result))
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
         if let Some(gate) = &self.completion_gate {
             gate.pass();
         }
+        let completed_at = Instant::now();
         *self.commits.lock().unwrap() += 1;
-        Ok(pending)
+        if let Some(gate) = &self.completion_return_gate {
+            gate.pass();
+        }
+        Ok(CompletedForward {
+            result: pending,
+            completed_at,
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -2072,6 +2111,7 @@ struct Setup {
     eos_token_ids: Vec<i32>,
     health: Vec<Arc<Health>>,
     completion_gate: Option<Arc<Gate>>,
+    completion_return_gate: Option<Arc<Gate>>,
     release_gate: Option<Arc<Gate>>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
@@ -2114,6 +2154,8 @@ struct Setup {
     epd_shards: Option<bool>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
+    /// An alternative compiler for controlled asynchronous grammar completion.
+    grammar_compiler: Option<Arc<dyn GrammarCompiler>>,
     /// A thinking budget enforced with the toy vocabulary's markers
     /// ([`THINK_OPEN`], [`THINK_CLOSE`]).
     thinking_budget: bool,
@@ -2426,6 +2468,7 @@ fn run_rank<F: Frontend>(
         pd,
         eplb,
         grammar,
+        grammar_compiler,
         grammar_timeouts,
         epd_receive_enabled,
         epd_receivers,
@@ -2555,7 +2598,12 @@ fn run_rank<F: Frontend>(
             kv_events,
             eplb: eplb.map(|config| Controller::new(config(world, rank)).unwrap()),
             grammars: grammar.then(|| {
-                let mut grammars = toy_grammars();
+                let mut grammars = match grammar_compiler {
+                    Some(compiler) => {
+                        Grammars::with_compiler(toy_grammar_config(), compiler).unwrap()
+                    }
+                    None => toy_grammars(),
+                };
                 let key = GrammarKey {
                     kind: "regex",
                     source: TIMED_OUT_GRAMMAR.to_owned(),
@@ -2609,6 +2657,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
         completion_gate: setup.completion_gate.clone(),
+        completion_return_gate: setup.completion_return_gate.clone(),
         release_gate: setup.release_gate.clone(),
         replay_retirement_gate: (setup.held_replay_retirement_rank == Some(rank))
             .then(Gate::closed),
@@ -4566,6 +4615,96 @@ async fn forward_health_delayed_business_publication_is_not_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn forward_health_completed_result_delivery_delay_is_not_new_business_progress() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let delivery = Gate::closed();
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            health: vec![health.clone()],
+            completion_return_gate: Some(delivery.clone()),
+            held_forward_rank: Some(0),
+            held_probe_admission_rank: Some(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _release_delivery = ReleaseStoreGate(delivery.clone());
+    let forward = engine.ranks[0].forward_gate.as_ref().unwrap().clone();
+    forward.open();
+    let business = engine
+        .client
+        .generate(request("computed-before-result-delivery", 4, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !delivery.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the device must complete before result delivery is held");
+    let computed_before_delivery = Instant::now();
+    assert!(health.snapshot().last_business_success.is_none());
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+
+    // Only the old result may advance; any new recovery computation waits.
+    *forward.open.lock().unwrap() = false;
+    forward.entered.store(false, Ordering::Release);
+    delivery.open();
+    assert_eq!(tokens(&collect(business).await), [1000]);
+    admission_on_every_rank(&engine).await;
+    let published = health
+        .snapshot()
+        .last_business_success
+        .expect("the delayed business result must retain its compute evidence");
+    assert!(
+        published <= computed_before_delivery,
+        "result delivery must preserve the actual device completion time"
+    );
+    assert!(
+        !health.check(Instant::now()),
+        "the old computation cannot clear a fault observed during delivery"
+    );
+    let recovery = check_health(&engine);
+    tokio::pin!(recovery);
+    tokio::select! {
+        result = &mut recovery => panic!("old result bypassed a new recovery probe: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !engine.ranks[0].probe_admission_reached.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("recovery must reach a new local probe admission");
+        } => {}
+    }
+    engine.ranks[0]
+        .probe_admission_gate
+        .as_ref()
+        .unwrap()
+        .open();
+    tokio::select! {
+        result = &mut recovery => panic!("recovery answered before new computation: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !forward.entered.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("the new probe must reach ordinary local execution");
+        } => {}
+    }
+    assert_eq!(health.snapshot().last_business_success, Some(published));
+    forward.open();
+    assert_eq!(recovery.await, [true]);
+    admission_on_every_rank(&engine).await;
+    assert_eq!(health.snapshot().last_business_success, Some(published));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn forward_health_scheduler_relock_delay_is_not_new_business_progress() {
     let timeout = Duration::from_millis(300);
     let health = Arc::new(Health::new(timeout, Instant::now()));
@@ -4763,6 +4902,131 @@ async fn remote_transfer_waits_do_not_require_a_local_business_commit() {
         );
         drop(stream);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grammar_compilation_wait_permits_real_health_probes_in_each_role() {
+    for role in [Role::Plain, Role::Prefill, Role::Decode] {
+        let timeout = Duration::from_millis(300);
+        let health = Arc::new(Health::new(timeout, Instant::now()));
+        let compiling = Gate::closed();
+        let compiler = Arc::new(HeldGrammarCompiler::new(compiling.clone()));
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 1,
+            ..Default::default()
+        }));
+        let engine = start_ranks_with(
+            Layout::Single,
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                grammar: true,
+                grammar_compiler: Some(compiler),
+                health: vec![health.clone()],
+                pd: (role != Role::Plain).then(|| Pd {
+                    role,
+                    wire: wire.clone(),
+                }),
+                deferred_allocation: role == Role::Prefill,
+                ..Default::default()
+            },
+        )
+        .await;
+        let _release_compiler = ReleaseStoreGate(compiling.clone());
+        let mut constrained = if role == Role::Plain {
+            request("still-compiling", 4, budget(6))
+        } else {
+            disaggregated("still-compiling", 1, 4, 6)
+        };
+        constrained.sampling_params.regex = Some("a(b|x)".to_owned());
+        let stream = engine.client.generate(constrained).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !compiling.entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the business request must reach asynchronous compilation");
+        tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+        admission_on_every_rank(&engine).await;
+        for _ in 0..2 {
+            let plans = engine.ranks[0].plans.lock().unwrap().len();
+            assert_eq!(check_health(&engine).await, [true], "{role:?}");
+            assert!(
+                engine.ranks[0].plans.lock().unwrap().len() > plans,
+                "{role:?}: compilation must permit a real local GPU probe"
+            );
+            assert!(!*compiling.open.lock().unwrap());
+            let snapshot = health.snapshot();
+            assert!(snapshot.no_progress_since.is_none(), "{role:?}");
+            assert!(snapshot.last_business_success.is_none(), "{role:?}");
+        }
+        assert!(engine
+            .released()
+            .iter()
+            .all(|(rid, _)| rid != "still-compiling"));
+        drop(stream);
+        compiling.open();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_grammar_starts_a_new_local_business_budget() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let compiling = Gate::closed();
+    let compiler = Arc::new(HeldGrammarCompiler::new(compiling.clone()));
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            grammar: true,
+            grammar_compiler: Some(compiler),
+            health: vec![health.clone()],
+            l3_held_queries: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let _release_compiler = ReleaseStoreGate(compiling.clone());
+    let mut constrained = request("ready-after-compilation", 65, budget(6));
+    constrained.sampling_params.regex = Some("a(b|x)".to_owned());
+    let stream = engine.client.generate(constrained).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !compiling.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the business request must reach asynchronous compilation");
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    admission_on_every_rank(&engine).await;
+    assert_eq!(check_health(&engine).await, [true]);
+    assert!(health.snapshot().last_business_success.is_none());
+    let ready_at = Instant::now();
+    compiling.open();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.storage_queries() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the compiled request must reach ordinary local cache admission");
+    admission_on_every_rank(&engine).await;
+    let since = health.snapshot().no_progress_since.unwrap();
+    assert!(
+        since >= ready_at,
+        "compilation wait must not consume the local budget"
+    );
+    assert!(health.snapshot().last_business_success.is_none());
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.ranks[0].storage_gate.open();
+    assert_eq!(tokens(&collect(stream).await), [0, 1, 8]);
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().last_business_success.is_some());
+    assert_eq!(check_health(&engine).await, [true]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

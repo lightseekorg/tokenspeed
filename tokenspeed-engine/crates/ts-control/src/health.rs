@@ -221,10 +221,19 @@ impl Health {
             // Preserve real gaps before compute without inventing a busy fault
             // when timely compute was merely delayed on its way to publication.
             self.observe_deadlines(&mut state, completed_at);
-            state.snapshot.last_business_success = Some(completed_at);
-            state.recovery_success = Some(completed_at);
+            state.snapshot.last_business_success = Some(
+                state
+                    .snapshot
+                    .last_business_success
+                    .map_or(completed_at, |last| last.max(completed_at)),
+            );
+            state.recovery_success = Some(
+                state
+                    .recovery_success
+                    .map_or(completed_at, |last| last.max(completed_at)),
+            );
             if let Some(since) = &mut state.snapshot.no_progress_since {
-                *since = completed_at;
+                *since = (*since).max(completed_at);
             }
             // Current health and check deadlines use publication time, even if
             // the native runtime has not run the deadline task yet.
@@ -264,7 +273,9 @@ impl Health {
             if !self.progress_current(&state, now) {
                 return false;
             }
-            if let Some(check) = &state.check {
+            if let Some(check) = state.check.as_ref().filter(|check| {
+                check.intent.epoch == state.snapshot.epoch && check.result.borrow().is_none()
+            }) {
                 (check.result.subscribe(), None)
             } else if Self::recovered(&state) && self.business_fresh(&state, now) {
                 return true;
@@ -272,6 +283,10 @@ impl Health {
                 // Existing business gets its original no-progress budget; a
                 // health query must never inject competing compute into it.
                 return Self::recovered(&state);
+            } else if state.check.is_some() {
+                // Terminal or old-generation claimed work still owns resources.
+                // Without independent business evidence, wait for retirement.
+                return false;
             } else {
                 let intent = ProbeIntent {
                     id: state.next_probe_id,
@@ -415,7 +430,11 @@ impl Health {
             && self.progress_current(&state, now)
             && state.fault_at.is_none_or(|fault| computed > fault);
         if success {
-            state.recovery_success = Some(computed);
+            state.recovery_success = Some(
+                state
+                    .recovery_success
+                    .map_or(computed, |last| last.max(computed)),
+            );
         } else if state.snapshot.epoch == intent.epoch && check.result.borrow().is_none() {
             Self::fault(&mut state, now);
         }
@@ -1038,6 +1057,227 @@ mod tests {
         health.retire_probe(replacement, true);
         assert!(next.await.unwrap());
         heartbeat.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_claim_does_not_mask_new_business_before_retirement() {
+        let timeout = Duration::from_millis(100);
+        let health = active_health(timeout);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        let mut joined = Box::pin(health.check_forward());
+        poll_pending(joined.as_mut()).await;
+
+        tokio::time::sleep_until((intent.deadline + Duration::from_millis(10)).into()).await;
+        health.heartbeat(Instant::now());
+        assert!(health.probe_expired(intent));
+        assert!(!first.await);
+        assert!(
+            !joined.await,
+            "the original callers keep their failed result"
+        );
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(10), health.check_forward())
+                .await
+                .expect("retained work cannot be replaced by another probe")
+        );
+        assert!(health.claim_probe().is_none());
+
+        let completed_at = Instant::now();
+        health.record_business_success(health.epoch(), completed_at);
+        assert!(health.check(Instant::now()));
+        assert!(
+            health.check_forward().await,
+            "a terminal claimed check cannot mask fresh business"
+        );
+        assert!(
+            health.claim_probe().is_none(),
+            "old resources still own retirement"
+        );
+        health.retire_probe(intent, true);
+        assert!(health.check_forward().await);
+        assert_eq!(health.snapshot().last_business_success, Some(completed_at));
+    }
+
+    #[tokio::test]
+    async fn old_epoch_claim_does_not_mask_new_epoch_business_before_retirement() {
+        let health = active_health(Duration::from_secs(1));
+        let old_epoch = health.epoch();
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.begin_maintenance();
+        assert!(!first.await);
+        let epoch = health.mark_serving(Instant::now());
+        assert_ne!(epoch, old_epoch);
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(10), health.check_forward())
+                .await
+                .expect("a new epoch cannot replace claimed work without evidence")
+        );
+        assert!(health.claim_probe().is_none());
+
+        let completed_at = Instant::now();
+        health.record_business_success(epoch, completed_at);
+        assert!(health.check(Instant::now()));
+        assert!(
+            health.check_forward().await,
+            "old-generation resources cannot mask current business"
+        );
+        assert!(health.claim_probe().is_none());
+        health.record_business_success(old_epoch, Instant::now());
+        assert_eq!(health.snapshot().last_business_success, Some(completed_at));
+
+        health.begin_maintenance();
+        health.mark_serving(Instant::now());
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(10), health.check_forward())
+                .await
+                .expect("answering from business must retain old claimed resources")
+        );
+        assert!(health.claim_probe().is_none());
+        health.retire_probe(intent, true);
+        let mut next = Box::pin(health.check_forward());
+        poll_pending(next.as_mut()).await;
+        let replacement = health.claim_probe().unwrap();
+        assert_ne!(replacement.id, intent.id);
+        health.retire_probe(replacement, true);
+        assert!(next.await, "new probing resumes only after old retirement");
+    }
+
+    #[tokio::test]
+    async fn old_epoch_claim_does_not_mask_a_valid_busy_budget() {
+        let health = active_health(Duration::from_secs(1));
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.begin_maintenance();
+        assert!(!first.await);
+        let resumed_at = Instant::now();
+        health.mark_serving(resumed_at);
+        health.observe_work(resumed_at, true);
+        assert_eq!(health.snapshot().last_business_success, None);
+        assert!(health.check(Instant::now()));
+        assert!(
+            health.check_forward().await,
+            "old-generation resources cannot mask a valid busy budget"
+        );
+        assert!(health.claim_probe().is_none());
+        health.retire_probe(intent, true);
+        assert!(health.check_forward().await);
+        assert_eq!(health.snapshot().last_business_success, None);
+    }
+
+    #[tokio::test]
+    async fn current_pending_claim_keeps_its_join_result_despite_fresh_business() {
+        let health = active_health(Duration::from_secs(1));
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.record_business_success(health.epoch(), Instant::now());
+        assert!(health.check(Instant::now()));
+        let mut joined = Box::pin(health.check_forward());
+        poll_pending(joined.as_mut()).await;
+        assert!(health.claim_probe().is_none());
+        health.note_probe_failure(intent);
+        health.retire_probe(intent, true);
+        assert!(!first.await);
+        assert!(
+            !joined.await,
+            "current pending callers share the probe result"
+        );
+    }
+
+    #[test]
+    fn older_business_cannot_regress_same_epoch_success_times() {
+        let start = Instant::now() - Duration::from_millis(100);
+        let health = Health::new(TIMEOUT, start);
+        let epoch = health.mark_serving(start);
+        health.observe_work(start, true);
+        let recent = start + Duration::from_millis(30);
+        health.record_business_success(epoch, recent);
+        health.record_business_success(epoch, start + Duration::from_millis(10));
+
+        assert_eq!(health.snapshot().last_business_success, Some(recent));
+        assert_eq!(health.snapshot().no_progress_since, Some(recent));
+        assert_eq!(health.state().recovery_success, Some(recent));
+        assert!(health.check(Instant::now()));
+    }
+
+    #[test]
+    fn older_business_cannot_move_a_new_busy_interval_backwards() {
+        let start = Instant::now() - Duration::from_millis(100);
+        let health = Health::new(TIMEOUT, start);
+        let epoch = health.mark_serving(start);
+        let completed_at = start + Duration::from_millis(10);
+        health.record_business_success(epoch, completed_at);
+        let busy_since = start + Duration::from_millis(30);
+        health.observe_work(busy_since, true);
+        health.record_business_success(epoch, completed_at);
+
+        assert_eq!(health.snapshot().last_business_success, Some(completed_at));
+        assert_eq!(health.snapshot().no_progress_since, Some(busy_since));
+        assert!(health.check(Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn older_business_cannot_undo_same_epoch_probe_recovery() {
+        // Exercise the Health API invariant for delayed same-epoch publication;
+        // the serial event loop need not produce this caller ordering.
+        let timeout = Duration::from_secs(1);
+        let now = Instant::now();
+        let start = now - Duration::from_millis(1500);
+        let health = std::sync::Arc::new(Health::new(timeout, start));
+        let epoch = health.mark_serving(start);
+        health.heartbeat(now - Duration::from_millis(900));
+        health.observe_work(now - Duration::from_millis(1200), true);
+        let older_compute = now - Duration::from_millis(300);
+        let fault_observed = now - Duration::from_millis(100);
+        assert!(!health.check(fault_observed));
+        health.observe_work(fault_observed, false);
+        health.heartbeat(now);
+        let mut check = Box::pin(health.check_forward());
+        poll_pending(check.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        let probe_compute = Instant::now();
+        health.note_probe_compute_finished_at(intent, probe_compute);
+        health.retire_probe(intent, true);
+        assert!(check.await);
+        health.observe_work(Instant::now(), true);
+        assert!(health.check(Instant::now()));
+
+        health.record_business_success(epoch, older_compute);
+        assert!(
+            health.check(Instant::now()),
+            "older business cannot undo post-fault compute recovery"
+        );
+        assert_eq!(health.state().recovery_success, Some(probe_compute));
+        assert_eq!(health.snapshot().last_business_success, Some(older_compute));
+    }
+
+    #[tokio::test]
+    async fn late_probe_retirement_preserves_newer_same_epoch_recovery() {
+        let health = active_health(Duration::from_secs(1));
+        let mut check = Box::pin(health.check_forward());
+        poll_pending(check.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        let probe_compute = Instant::now();
+        health.note_probe_compute_finished_at(intent, probe_compute);
+        let business_compute = Instant::now();
+        assert!(business_compute > probe_compute);
+        health.record_business_success(health.epoch(), business_compute);
+        let business = health.snapshot();
+        health.retire_probe(intent, true);
+
+        assert!(check.await);
+        assert_eq!(health.state().recovery_success, Some(business_compute));
+        assert_eq!(
+            health.snapshot(),
+            business,
+            "probe cannot renew business evidence"
+        );
+        assert!(health.check_forward().await);
     }
 
     #[tokio::test]

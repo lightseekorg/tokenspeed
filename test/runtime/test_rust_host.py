@@ -1182,7 +1182,7 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     )
 
     assert pending is not None
-    completed = plane.complete(pending)
+    _, completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
     assert completed[:2] + completed[3:] == (
@@ -1308,7 +1308,8 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
+    _, completed = plane.complete(pending)
+    *_, logprobs, returned_cumulative_probs, request_ends = completed
     assert request_ends is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
@@ -1349,7 +1350,8 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
         None,
     )
 
-    assert plane.complete(pending)[0] == [100]
+    _, completed = plane.complete(pending)
+    assert completed[0] == [100]
     (metadata,) = executor.dp_metadata
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
@@ -1506,7 +1508,8 @@ def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
         _plan_with_one_request("r1"), None, None, None, (None, 0), None
     )
 
-    assert profiled.complete(launched)[0] == [100]
+    _, completed = profiled.complete(launched)
+    assert completed[0] == [100]
     assert launched.results.copy_event.waits == 1
     with pytest.raises(RuntimeError, match="exactly once"):
         profiled.complete(launched)
@@ -1519,6 +1522,23 @@ def test_a_result_without_a_copy_event_cannot_land():
     results = ModelExecutionResult(output_tokens=torch.tensor([7], dtype=torch.int32))
     with pytest.raises(RuntimeError, match="copy_event is required"):
         results.sync()
+
+
+def test_a_failed_output_copy_cannot_return_completed_results(executor):
+    class FailedCopy:
+        def synchronize(self):
+            raise RuntimeError("the output copy failed")
+
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    pending = plane.execute(
+        _plan_with_one_request("r1"), None, None, None, (None, 0), None
+    )
+    pending.results.copy_event = FailedCopy()
+
+    with pytest.raises(RuntimeError, match="the output copy failed"):
+        plane.complete(pending)
+    assert not pending.results._synced
 
 
 def test_the_forward_thread_is_named_for_its_role(executor):

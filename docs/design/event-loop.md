@@ -1984,6 +1984,10 @@ configured timeout. The idle-to-busy transition starts its first budget;
 new arrivals and health queries never extend it. Work awaiting local
 admission counts, including a forward already removed from the in-flight
 queue while completion blocks. A remote-only PD wait is not local work.
+An admission held only by asynchronous grammar compilation is also not
+local work: once business evidence expires, health still requires a real
+probe. When compilation finishes, local admission starts the ordinary
+busy budget. Scheduler capacity pressure is not exempt from that budget.
 
 Fresh business evidence answers a check without adding work. An idle
 replica without fresh evidence admits a small internal request through its
@@ -2006,9 +2010,15 @@ A maintenance round trip does not clear an observed fault. Rejected and
 no-op management requests preserve the serving generation and busy
 deadline. Queued memory or weight requests enter maintenance only after
 validation admits a real transition; an ongoing cache clear keeps that
-state while it yields. Business and probe completion times are captured
-before the scheduling lock is reacquired, so lock contention cannot turn
-old compute into new recovery evidence. Retirement reports accompany the
+state while it yields. The native synchronization helper calls results.sync
+once and captures a process-local monotonic completion time immediately on
+success, before Python result formatting or native buffer extraction.
+CompletedForward retains that time through the commit queue and scheduling
+lock acquisition. Missing or invalid native stamps fail explicitly; a
+later delivery time never substitutes for completion time. Pipeline peers
+adopt the result with their own local completion time, without transmitting
+monotonic clocks across processes. Same-generation business, recovery and
+busy-progress times only move forward. Retirement reports accompany the
 replica relay only while a probe is active on every replica member.
 Business evidence retains its compute completion time; answering a pending
 check with success also requires its original deadline and current health
@@ -2023,6 +2033,13 @@ the owner reads its monotonic deadline. Every member participates in the
 normal DP/TP/PP planning sequence. Before an unstarted probe is planned,
 all replica members reach a readiness barrier and the owner authorizes
 that round against its original deadline.
+
+Only a current-generation pending check is shared by new callers. A
+terminal or older-generation claimed check keeps ownership until retirement,
+but cannot mask independent healthy business evidence or a valid current
+busy budget. Without that independent evidence, callers remain unavailable
+until the held work retires; they cannot start a replacement early. Original
+callers retain their check's terminal result.
 
 A probe retires only after every replica member confirms normal request
 release, absence from output and scheduler state, no dispatched rows and a

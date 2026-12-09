@@ -40,8 +40,8 @@ use ts_control::{
     control::ControlConfig,
     eplb::SlotMoves,
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, Subsystems,
+        CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+        LoopConfig, LoopError, Ranks, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
@@ -438,8 +438,11 @@ impl DataPlane for HookedDevice {
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
     }
-    fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(p)
+    fn complete(&mut self, p: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: p,
+            completed_at: Instant::now(),
+        })
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
         Ok(std::mem::take(&mut self.acks))

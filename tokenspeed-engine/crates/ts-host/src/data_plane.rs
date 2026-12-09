@@ -54,7 +54,7 @@ use pyo3::{
 };
 use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
+    event_loop::{CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
@@ -68,6 +68,22 @@ mod result_buffers;
 
 /// A forward the forward thread launched, by launch order.
 pub type ForwardId = u64;
+
+/// This process's observation of a successfully synchronized forward.
+#[pyclass(frozen, module = "tokenspeed_engine._host")]
+#[derive(Debug)]
+pub(crate) struct CompletionStamp {
+    completed_at: Instant,
+}
+
+/// Synchronize a forward once and retain its original native completion time.
+#[pyfunction]
+pub(crate) fn synchronize_forward_result(results: &Bound<'_, PyAny>) -> PyResult<CompletionStamp> {
+    results.call_method0("sync")?;
+    Ok(CompletionStamp {
+        completed_at: Instant::now(),
+    })
+}
 
 /// One round's plan and what its forward needs besides.
 struct Execution {
@@ -503,7 +519,7 @@ impl DataPlane for PythonDataPlane {
         Ok(forward)
     }
 
-    fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
+    fn complete(&mut self, forward: ForwardId) -> Result<CompletedForward, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
         let launched = self.shared.take_launched(forward).map_err(DataPlaneError)?;
         let result = self.query(|plane| complete(plane, &launched))?;
@@ -1173,7 +1189,11 @@ type Completed = (
 );
 
 /// A launched forward's results, once they landed.
-fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardResult> {
+fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<CompletedForward> {
+    let (stamp, completed): (Py<CompletionStamp>, Completed) =
+        plane.call_method1("complete", (launched,))?.extract()?;
+    let py = plane.py();
+    let completed_at = stamp.borrow(py).completed_at;
     let (
         output_tokens,
         output_lengths,
@@ -1185,15 +1205,14 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         logprobs,
         output_token_cumulative_probs,
         request_ends,
-    ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
+    ) = completed;
     let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
         logprobs.unwrap_or_default();
-    let py = plane.py();
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
     let top = |(values, ids): TopLogprobBuffers| {
         result_buffers::top_logprobs(values.bind(py), ids.bind(py))
     };
-    Ok(ForwardResult {
+    let result = ForwardResult {
         output_tokens,
         output_lengths,
         output_logprobs: output_logprobs.map(floats).transpose()?,
@@ -1209,6 +1228,10 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         full_vocab_topk: full_vocab_topk
             .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))
             .transpose()?,
+    };
+    Ok(CompletedForward {
+        result,
+        completed_at,
     })
 }
 

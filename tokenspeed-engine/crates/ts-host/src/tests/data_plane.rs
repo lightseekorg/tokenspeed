@@ -545,6 +545,11 @@ import threading
 import tokenspeed_scheduler as ts
 
 
+class LandedResult:
+    def sync(self):
+        pass
+
+
 class Guard:
     def __init__(self, plane):
         self.plane = plane
@@ -566,6 +571,9 @@ class Plane:
         self.failing = False
         self.completion_failing = False
         self.cumulative_probs = None
+        self.hold_completion = False
+        self.completion_ready = threading.Event()
+        self.completion_unblock = threading.Event()
 
     def note(self, name):
         self.calls.append((name, threading.get_ident()))
@@ -596,9 +604,14 @@ class Plane:
         self.note("complete")
         if self.completion_failing:
             raise RuntimeError("the completion failed")
+        stamp = synchronize_forward_result(LandedResult())
+        if self.hold_completion:
+            self.completion_ready.set()
+            if not self.completion_unblock.wait(5.0):
+                raise RuntimeError("the post-sync result delay was not released")
         from array import array
         cumulative = None if self.cumulative_probs is None else array('d', self.cumulative_probs)
-        return ([launched], [1], None, None, None, None, None, None, cumulative, [0])
+        return (stamp, ([launched], [1], None, None, None, None, None, None, cumulative, [0]))
 
     def note_committed(self, launched):
         self.note("note_committed")
@@ -643,6 +656,12 @@ fn plane() -> (Py<PyAny>, Scheduler) {
     interpreter();
     Python::attach(|py| {
         let globals = PyDict::new(py);
+        globals
+            .set_item(
+                "synchronize_forward_result",
+                wrap_pyfunction!(synchronize_forward_result, py).unwrap(),
+            )
+            .unwrap();
         py.run(&CString::new(PLANE).unwrap(), Some(&globals), None)
             .unwrap_or_else(|error| panic!("{}", describe(py, &error)));
         let (plane, scheduler): (Py<PyAny>, Bound<'_, PyAny>) = globals
@@ -774,11 +793,102 @@ fn completion_keeps_the_selected_tokens_cumulative_probabilities() {
         .execute(scheduler.next_execution_plan(true, false), &dispatch)
         .unwrap()
         .unwrap();
-    let result = data_plane.complete(forward).unwrap();
+    let result = data_plane.complete(forward).unwrap().result;
     assert_eq!(result.output_tokens, [100]);
     assert_eq!(result.output_token_cumulative_probs, Some(vec![0.875]));
     // The device's per-row request ends ride the same result.
     assert_eq!(result.request_ends, Some(vec![0]));
+}
+
+#[test]
+fn completion_requires_a_native_sync_stamp() {
+    interpreter();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        py.run(
+            c"payload = ([7], [1], None, None, None, None, None, None, None, None)\nclass UnstampedPlane:\n    def __init__(self, result): self.result = result\n    def complete(self, launched): return self.result\ninvalid_results = [payload, (None, payload), (123, payload), ('late', payload)]",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let class = globals.get_item("UnstampedPlane").unwrap().unwrap();
+        for invalid in globals
+            .get_item("invalid_results")
+            .unwrap()
+            .unwrap()
+            .try_iter()
+            .unwrap()
+        {
+            let plane = class.call1((invalid.unwrap(),)).unwrap();
+            assert!(
+                complete(&plane, &py.None()).is_err(),
+                "a missing native sync stamp must never be replaced by the API return time"
+            );
+        }
+    });
+}
+
+#[test]
+fn sync_failure_cannot_produce_a_completion_stamp() {
+    interpreter();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        py.run(
+            c"class FailedCopy:\n    def sync(self): raise ValueError('the output copy failed')\nresult = FailedCopy()",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let module = pyo3::wrap_pymodule!(crate::_host)(py);
+        let error = module
+            .call_method1(
+                py,
+                "synchronize_forward_result",
+                (globals.get_item("result").unwrap().unwrap(),),
+            )
+            .unwrap_err();
+        assert!(error.is_instance_of::<PyValueError>(py));
+        assert!(error.to_string().contains("the output copy failed"));
+    });
+}
+
+#[test]
+fn completion_preserves_sync_time_across_python_result_delay() {
+    let (plane, mut scheduler) = plane();
+    Python::attach(|py| plane.setattr(py, "hold_completion", true).unwrap());
+    let plan = scheduler.next_execution_plan(true, false);
+    let worker_plane = Python::attach(|py| plane.clone_ref(py));
+    let worker = thread::spawn(move || {
+        let batch = batch();
+        let dispatch = Dispatch {
+            forward: Some(&batch),
+            ..Dispatch::default()
+        };
+        let mut data_plane = start(&worker_plane);
+        let forward = data_plane.execute(plan, &dispatch).unwrap().unwrap();
+        data_plane.complete(forward)
+    });
+    let reached = Python::attach(|py| {
+        plane
+            .getattr(py, "completion_ready")?
+            .call_method1(py, "wait", (5.0,))?
+            .extract::<bool>(py)
+    })
+    .unwrap();
+    let held_after_sync = Instant::now();
+    Python::attach(|py| {
+        plane
+            .getattr(py, "completion_unblock")?
+            .call_method0(py, "set")
+    })
+    .unwrap();
+    let completed = worker.join().unwrap().unwrap();
+    assert!(reached, "the synced result must reach its Python delay");
+    assert_eq!(completed.result.output_tokens, [100]);
+    assert!(
+        completed.completed_at <= held_after_sync,
+        "Python result processing must preserve the earlier sync completion time"
+    );
 }
 
 #[test]
@@ -794,7 +904,10 @@ fn the_forward_thread_runs_the_queue_and_the_control_thread_its_queries() {
         .execute(scheduler.next_execution_plan(true, false), &dispatch)
         .unwrap()
         .unwrap();
-    assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
+    assert_eq!(
+        data_plane.complete(forward).unwrap().result.output_tokens,
+        [100]
+    );
     let polled = data_plane.poll_cache_events().unwrap();
     assert_eq!(polled.len(), 1);
     data_plane.release(&["r".to_owned()], None).unwrap();
@@ -850,7 +963,10 @@ fn a_healthy_lifecycle_exits_without_notifying_the_launcher() {
                 .execute(scheduler.next_execution_plan(true, false), &dispatch)
                 .unwrap()
                 .unwrap();
-            assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
+            assert_eq!(
+                data_plane.complete(forward).unwrap().result.output_tokens,
+                [100]
+            );
             data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
             let mut closed = 0;
             let result = crate::finish_serving(Ok(()), launcher, || {
@@ -907,13 +1023,19 @@ fn a_commit_does_not_wait_behind_a_later_launch() {
         Python::attach(|py| held.getattr(py, "unblock")?.call_method0(py, "set")).unwrap();
         timed_out
     });
-    assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
+    assert_eq!(
+        data_plane.complete(first).unwrap().result.output_tokens,
+        [100]
+    );
     cancel.send(()).unwrap();
     assert!(
         !watchdog.join().unwrap(),
         "the commit waited for the launch"
     );
-    assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
+    assert_eq!(
+        data_plane.complete(second).unwrap().result.output_tokens,
+        [101]
+    );
 }
 
 #[test]

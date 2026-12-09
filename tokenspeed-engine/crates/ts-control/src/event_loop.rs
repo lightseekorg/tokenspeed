@@ -298,6 +298,16 @@ enum ClearResult {
 #[error("data plane: {0}")]
 pub struct DataPlaneError(pub String);
 
+/// A landed forward and the local time its result fence finished.
+/// The timestamp stays local even when a pipeline shares the result data.
+#[derive(Debug)]
+pub struct CompletedForward {
+    /// The sampled result, ready for commit.
+    pub result: ForwardResult,
+    /// Captured before result processing, publication or scheduler lock waits.
+    pub completed_at: Instant,
+}
+
 /// The device side: what the loop asks of it.
 pub trait DataPlane {
     /// A submitted forward, resolved by [`DataPlane::complete`].
@@ -314,8 +324,8 @@ pub trait DataPlane {
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<Self::Pending>, DataPlaneError>;
 
-    /// Wait for a forward's results.
-    fn complete(&mut self, pending: Self::Pending) -> Result<ForwardResult, DataPlaneError>;
+    /// Wait for a forward's results, preserving its original local completion time.
+    fn complete(&mut self, pending: Self::Pending) -> Result<CompletedForward, DataPlaneError>;
 
     /// The cache ops acknowledged since the last poll, in the order they
     /// landed; never waits on the device.
@@ -1032,13 +1042,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .in_flight
             .iter()
             .any(|flight| flight.origins.iter().any(|origin| origin.is_business()))
-            || !self.grammar_queue.is_empty()
             || !self.withheld.is_empty()
             || self.epd_gate.as_ref().is_some_and(|gate| gate.has_ready())
         {
             return true;
         }
-        if self.outputs.num_business_running() == 0 {
+        // Grammar compilation is asynchronous CPU work. Its output states
+        // exist before scheduler admission, so exclude them from local work.
+        let compiling_business = self
+            .grammar_queue
+            .iter()
+            .filter(|(submission, _, _)| {
+                self.outputs.state(&submission.rid).is_some_and(|state| {
+                    state.origin.is_business() && state.admission == submission.spec.admission_id
+                })
+            })
+            .count();
+        if self.outputs.num_business_running() == compiling_business {
             return false;
         }
         // Remote-only waits cannot produce a local model commit. Once D
@@ -1055,7 +1075,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             sizes.waiting > 0
                 || self.outputs.unfinished_business_prompts()
-                    > sizes.bootstrapping + self.staged.len()
+                    > sizes.bootstrapping + self.staged.len() + compiling_business
         }
     }
 
@@ -4937,7 +4957,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 origins,
             } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
-            let (result, completed_at) = {
+            let CompletedForward {
+                result,
+                completed_at,
+            } = {
                 let _window = self
                     .peer
                     .as_ref()
@@ -4946,10 +4969,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                    // Peer work may delay scheduler lock reacquisition after compute finishes.
-                    data_plane
-                        .complete(pending)
-                        .map(|result| (result, Instant::now()))
+                    // Keep the sync time across result processing and scheduler relocking.
+                    data_plane.complete(pending)
                 })?
             };
             if let Some(metrics) = &self.metrics {

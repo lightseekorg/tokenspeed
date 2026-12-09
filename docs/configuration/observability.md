@@ -105,6 +105,11 @@ limit; an internal probe cannot override it. Timing starts when an idle
 DP receives business work and resets only on valid business forward
 progress. New arrivals do not reset that budget, and earlier idle time
 does not count against the first new business forward.
+Waiting only for asynchronous grammar compilation does not start a local
+compute budget or exempt the DP from checking: stale business evidence
+still triggers a real probe. Ready local work uses the normal busy budget.
+Forward progress uses the native time captured immediately after successful
+result synchronization; delayed result delivery cannot refresh that time.
 
 Fresh business success answers without extra compute. When a DP has no
 local business work and no fresh business success, a health call submits
@@ -119,7 +124,9 @@ Once missing progress has made a DP unavailable, queue drain and a fresh
 heartbeat cannot alone recover it. Successful compute after the failure is
 required. A timed-out claimed probe owns its resources until every replica
 member has retired them and completed its release fence; later calls
-cannot start a replacement early. Startup, maintenance and Fatal still
+cannot start a replacement early. New callers may nevertheless use independent
+healthy business evidence while an old terminal probe finishes retiring. Original
+probe callers keep their failed result. Startup, maintenance and Fatal still
 override compute. Restoring a lifecycle starts new-generation evidence;
 Fatal cannot be cleared by a successful probe.
 
