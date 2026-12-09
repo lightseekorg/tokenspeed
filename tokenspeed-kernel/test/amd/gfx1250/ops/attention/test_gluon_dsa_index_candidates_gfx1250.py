@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.kvcache.index_k_scale import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (  # noqa: E402
     gluon_dsa_row_bounded_candidates_gfx1250,
+    gluon_dsa_row_bounded_candidates_supported,
     gluon_dsa_row_bounded_logical_topk_gfx1250,
 )
 
@@ -487,5 +488,55 @@ def test_row_bounded_candidates_match_the_gathered_selection(topk, rows_per_cu, 
     )
 
     assert scores is scores_out
+    assert torch.equal(candidates, expected_positions)
+    assert torch.equal(scores, expected_scores)
+
+
+# Past the 16384 page positions staged in LDS, a row's pages map through
+# global memory (a KVP8 decode table spans --max-model-len: 16386 pages at
+# 1048560 tokens): selections that reach into the tail pages or lie only
+# there, a row ending inside its last page, and ties at the k-th score.
+@pytest.mark.parametrize("pages", [16384, 16385, 16386])
+def test_row_bounded_candidates_map_pages_past_the_staged_positions(pages):
+    rows, topk, staged = 8, 2048, 16384 * _PAGE_SIZE
+    width = pages * _PAGE_SIZE
+    generator = torch.Generator(device="cuda").manual_seed(pages)
+    logits = torch.randn((rows, width), device="cuda", generator=generator)
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    lengths[1] = width - 37
+    logits[2, staged - 1500 :] += 8.0
+    logits[3, : width - 3000] = float("-inf")
+    logits[4] = torch.randint(0, 6, (width,), device="cuda", generator=generator) / 4
+    logits[4, staged - 64 :] = 2.0
+    logits[5, : staged - 64] = float("-inf")
+    logits[5, staged - 64 :] = 1.0
+    lengths[6] = 27_168
+    positions = torch.randint(
+        0, 1 << 20, (rows, pages), device="cuda", generator=generator
+    ).int()
+    offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx1250(
+        logits, None, lengths, topk=topk
+    )
+    expected_positions, expected_scores = gather_index_candidates(
+        offsets,
+        logits,
+        positions,
+        _PAGE_SIZE,
+        lengths=lengths,
+        scores_out=torch.full((rows, topk), 7.0, device="cuda"),
+    )
+    if pages > 16384:
+        assert (offsets[2:6] >= staged).any(dim=1).all()
+    assert gluon_dsa_row_bounded_candidates_supported(positions)
+
+    candidates, scores = gluon_dsa_row_bounded_candidates_gfx1250(
+        logits,
+        lengths,
+        positions,
+        page_size=_PAGE_SIZE,
+        topk=topk,
+        scores_out=torch.full((rows, topk), 7.0, device="cuda"),
+    )
+
     assert torch.equal(candidates, expected_positions)
     assert torch.equal(scores, expected_scores)
