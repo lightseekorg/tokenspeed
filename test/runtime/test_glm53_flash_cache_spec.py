@@ -48,7 +48,7 @@ def _recipe(
     pd_disaggregation_enabled: bool = False,
     index_k_format: str = "fp8_scaled",
     mamba_ssm_dtype: str = "float32",
-    kda_history_capacity: int | None = None,
+    history_capacity: int | None = None,
 ) -> Glm53FlashRecipe:
     linear_tp_size = linear_tp_size or tp_size
     dsa = DSAConfig(
@@ -79,7 +79,7 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
-        kda_history_capacity=kda_history_capacity,
+        history_capacity=history_capacity,
     )
     attn_config = AttnConfig(
         device="cpu",
@@ -397,7 +397,7 @@ def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
     recipe = _recipe(
         tp_size=8,
         mla_cache_dtype=torch.float8_e4m3fn,
-        kda_history_capacity=history_capacity,
+        history_capacity=history_capacity,
     )
     recipe.attn_config = replace(
         recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
@@ -436,7 +436,7 @@ def test_glm_checkpoint_fields_are_independent_of_verify_width(width, history_ca
     recipe = _recipe(
         tp_size=8,
         mla_cache_dtype=torch.float8_e4m3fn,
-        kda_history_capacity=history_capacity,
+        history_capacity=history_capacity,
     )
     schema = recipe.groups()
     recipe.attn_config = replace(recipe.attn_config, speculative_num_draft_tokens=width)

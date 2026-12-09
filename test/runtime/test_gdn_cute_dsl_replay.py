@@ -80,6 +80,7 @@ class VerifyCase:
     value_head_dim: int
     vheads: int
     parents: list[list[int]] | None
+    execution_slots: torch.Tensor | None
 
     @property
     def state(self):
@@ -191,6 +192,11 @@ def make_case(
             A_log=rand((vheads,), torch.float32) * 0.1,
             dt_bias=rand((vheads,), torch.float32) * 0.1,
         )
+        execution_slots = (
+            torch.full((_BATCH,), _BATCH + 1, dtype=torch.int64, device="cuda")
+            if history_capacity is not None
+            else None
+        )
     config, spec = _mamba_config_pair(
         torch,
         heads=_HEADS,
@@ -205,7 +211,7 @@ def make_case(
         config.component(LinearAttnConfig),
         num_v_heads=vheads,
         head_v_dim=value_head_dim,
-        gdn_history_capacity=history_capacity,
+        history_capacity=history_capacity,
     )
     backend = GdnAttnBackend(
         replace(config, components=(spec, linear), max_resident_requests=8),
@@ -214,6 +220,8 @@ def make_case(
         defer_recurrent_state=defer_recurrent_state,
     )
     backend.set_kv_pool(pool)
+    if execution_slots is not None:
+        backend.bind_execution_slots(execution_slots)
     with arena.memory_saver_adapter.named_region("attention_state"):
         backend.init_cuda_graph_state(_BATCH)
         if preallocate_workspace:
@@ -226,7 +234,15 @@ def make_case(
         ]
         backend.bind_tree_verify(_tree_verify_inputs(parents))
     return VerifyCase(
-        backend, pool, inputs, tokens, head_dim, value_head_dim, vheads, parents
+        backend,
+        pool,
+        inputs,
+        tokens,
+        head_dim,
+        value_head_dim,
+        vheads,
+        parents,
+        execution_slots,
     )
 
 

@@ -2266,6 +2266,7 @@ def triton_gdn_pending_metadata(
     operation,
     buffers,
     input_slots,
+    input_execution_slots,
     input_frontier,
     input_stopped,
     input_accepted,
@@ -2282,6 +2283,8 @@ def triton_gdn_pending_metadata(
     capacity = buffers["slots"].numel()
     layers = buffers["pages"].shape[1]
     slot_count = buffers["records"].shape[0]
+    retained_records = buffers.get("retained_records")
+    execution_slot_count = 0 if retained_records is None else retained_records.shape[1]
     operations = {
         "begin": 0,
         "snapshot": 1,
@@ -2311,6 +2314,8 @@ def triton_gdn_pending_metadata(
         buffers["bank"],
         buffers["rows"],
         buffers["slots"],
+        buffers.get("current_execution_slots", buffers["slots"]),
+        buffers.get("bank_execution_slots", buffers["row_slots"]),
         buffers["immediate"],
         buffers["current_steps"],
         buffers["current_stopped"],
@@ -2320,6 +2325,7 @@ def triton_gdn_pending_metadata(
         buffers["group_indices"],
         buffers["request_workspaces"],
         input_slots,
+        input_execution_slots,
         input_frontier,
         input_stopped,
         input_accepted,
@@ -2328,6 +2334,7 @@ def triton_gdn_pending_metadata(
         capacity,
         batch,
         slot_count,
+        execution_slot_count,
         requested,
         verify_width,
         0 if history_capacity is None else history_capacity - verify_width,

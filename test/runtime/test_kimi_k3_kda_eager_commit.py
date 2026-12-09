@@ -94,7 +94,7 @@ class _Harness:
         )
         components = (spec,)
         if history_capacity is not None:
-            # --kda-history-capacity reaches the backend through this component.
+            # The launch capacity reaches the backend through this component.
             components += (
                 LinearAttnConfig(
                     num_k_heads=self.H,
@@ -104,7 +104,7 @@ class _Harness:
                     conv_kernel_size=4,
                     layer_ids=tuple(sorted(self.pool.state_group_by_layer)),
                     tp_size=1,
-                    kda_history_capacity=history_capacity,
+                    history_capacity=history_capacity,
                 ),
             )
         config = AttnConfig(

@@ -45,6 +45,7 @@ from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import 
     CapacityPrefillBackend,
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+from tokenspeed.runtime.utils.server_args import validate_linear_attn_history_capacity
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
@@ -109,12 +110,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
 
-        self._defer_recurrent_state = defer_recurrent_state
-        self._history_capacity = linear_attn.gdn_history_capacity
+        self._history_capacity = linear_attn.history_capacity
+        self._defer_recurrent_state = (
+            defer_recurrent_state or self._history_capacity is not None
+        )
         self._pending_state: GdnPendingState | None = None
-        self._pending_slot_count = RequestSlotLayout(
+        self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
         ).capacity
+        self._execution_slot_layout = RequestSlotLayout(config.max_bs)
+        self._execution_slots: torch.Tensor | None = None
         self._head_k_dim = linear_attn.head_k_dim
         self._head_v_dim = linear_attn.head_v_dim
         # Resolved when a pool binds: the pool's prefix granularity spaces the
@@ -263,15 +268,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
             ):
                 return
-        elif (
-            self._history_capacity < draft_token_num
-            or not gdn_retained_replay_supported(
+        else:
+            validate_linear_attn_history_capacity(
+                self._history_capacity, verify_width=draft_token_num
+            )
+            if not gdn_retained_replay_supported(
                 self.dtype, state_dtype=replay.state_dtype, verify_width=draft_token_num
-            )
-        ):
-            raise ValueError(
-                "unsupported GDN retained history capacity, verify width or dtype"
-            )
+            ):
+                raise ValueError(
+                    "unsupported GDN retained history verify width or dtype"
+                )
         from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
             GdnPendingState,
         )
@@ -280,7 +286,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         pending = GdnPendingState(
             replay.payload,
             replay.parameters,
-            slot_count=self._pending_slot_count,
+            request_slot_count=self._request_slot_count,
+            execution_slot_count=self._execution_slot_layout.capacity,
             verify_width=draft_token_num,
             history_capacity=self._history_capacity,
             geometry=replay.geometry,
@@ -315,6 +322,21 @@ class GdnAttnBackend(CapacityPrefillBackend):
             return metadata
         return None
 
+    def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
+        max_bs = self._execution_slot_layout.max_requests
+        if (
+            execution_slots.ndim != 1
+            or execution_slots.dtype != torch.int64
+            or execution_slots.numel() < max_bs
+        ):
+            raise ValueError(
+                f"execution slots must be an INT64 vector of at least {max_bs} rows"
+            )
+        self._execution_slots = execution_slots
+
+    def replay_retirement_enabled(self) -> bool:
+        return self._pending_state is not None
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:
@@ -330,7 +352,13 @@ class GdnAttnBackend(CapacityPrefillBackend):
                     for group in self._state_groups()
                 ]
             )
-        pending.prepare(slots, frontier, enabled=metadata is not None, reads=reads)
+        pending.prepare(
+            slots,
+            frontier,
+            execution_slots=self._execution_slots,
+            enabled=metadata is not None,
+            reads=reads,
+        )
 
     def prepare_recurrent_state_acceptance(
         self, stopped: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool

@@ -69,8 +69,12 @@ def case(
     )
 
 
-def refresh(case, slots, *, pages=None, block_table=None):
+def refresh(case, slots, *, pages=None, block_table=None, execution_slots=None):
     count = len(slots)
+    if case.execution_slots is not None:
+        execution_slots = slots if execution_slots is None else execution_slots
+        case.execution_slots[:count].copy_(torch.tensor(execution_slots))
+        case.execution_slots[count:].fill_(3)
     reads = [5 if slot == 1 else 6 for slot in slots] if pages is None else pages
     rows = [[page, 5 if slot == 1 else 6] for page, slot in zip(reads, slots)]
     rows += [[0, 0]] * (2 - count)
@@ -133,22 +137,59 @@ def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
     )
 
 
+def test_retained_history_folds_before_another_request_reuses_the_execution_slot():
+    reference, retained = case(False), case(True, 16)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    initial_state = retained.state[5:7].clone()
+
+    def step(request_slots, execution_slots):
+        slots = torch.tensor(request_slots, device="cuda", dtype=torch.int32)
+        refresh(reference, request_slots)
+        refresh(retained, request_slots, execution_slots=execution_slots)
+        expected = run(reference, slots, frontier, stopped, accepted)
+        actual = run(retained, slots, frontier, stopped, accepted)
+        torch.testing.assert_close(actual, expected, atol=8e-4, rtol=2e-2)
+        frontier.index_add_(0, slots.long(), accepted)
+
+    # Request slot 8 is outside the execution arena. It keeps execution slot 1
+    # even when its batch row changes.
+    step([8, 1], [1, 2])
+    step([1, 8], [2, 1])
+    torch.testing.assert_close(retained.state[5:7], initial_state, atol=0, rtol=0)
+
+    # Retirement identifies the old owner by request slot. Another request
+    # then takes execution slot 1 and starts from the materialized checkpoint.
+    retained.backend.materialize_recurrent_state(torch.tensor([8], device="cuda"))
+    torch.testing.assert_close(
+        retained.state[6], reference.state[6], atol=1e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(retained.state[5], initial_state[0], atol=0, rtol=0)
+    frontier[7] = frontier[8]
+    step([7, 1], [1, 2])
+    retained.backend.materialize_recurrent_state(None)
+    torch.testing.assert_close(
+        retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+    )
+
+
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("history_capacity", [None, 9])
 def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph, history_capacity):
     regular, deferred = case(False), case(True, history_capacity)
-    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
-    frontiers = [torch.zeros(4, device="cuda", dtype=torch.int32) for _ in range(2)]
-    stopped = torch.zeros(4, device="cuda", dtype=torch.bool)
+    slots = torch.tensor([1, 8], device="cuda", dtype=torch.int32)
+    frontiers = [torch.zeros(10, device="cuda", dtype=torch.int32) for _ in range(2)]
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
     accepted = torch.tensor([4, 4], device="cuda", dtype=torch.int32)
     for value in (regular, deferred):
-        refresh(value, [1, 2])
+        refresh(value, [1, 8], execution_slots=[1, 2])
     tape = None
     graph_block_table = None
     if graph:
         for _ in range(2):
             for value, frontier in zip((regular, deferred), frontiers):
-                refresh(value, [1, 2])
+                refresh(value, [1, 8], execution_slots=[1, 2])
                 run(value, slots, frontier, stopped, accepted)
                 frontier.index_add_(0, slots.long(), accepted)
         stream = torch.cuda.Stream()
@@ -157,17 +198,17 @@ def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph, history_capac
         # Acceptance reads the block table. Update the captured storage in place
         # as the executor does when a batch changes.
         graph_block_table = torch.empty((2, 2), device="cuda", dtype=torch.int32)
-        refresh(deferred, [1, 2], block_table=graph_block_table)
+        refresh(deferred, [1, 8], block_table=graph_block_table, execution_slots=[1, 2])
         with torch.cuda.graph(tape, stream=stream):
             graphed_output = run(deferred, slots, frontiers[1], stopped, accepted)
         torch.cuda.current_stream().wait_stream(stream)
     schedule = [
-        ([1, 2], [0, 4]),
-        ([2, 1], [1, 2]),
+        ([1, 8], [0, 4]),
+        ([8, 1], [1, 2]),
         ([1], [3, 0]),
-        ([2], [4, 0]),
-        ([1, 2], [2, 1]),
-        ([2, 1], [4, 4]),
+        ([8], [4, 0]),
+        ([1, 8], [2, 1]),
+        ([8, 1], [4, 4]),
     ]
     for step, (request_slots, lengths) in enumerate(schedule):
         slots.copy_(
@@ -186,7 +227,12 @@ def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph, history_capac
             regular.inputs[name].copy_(data)
             deferred.inputs[name].copy_(data)
         refresh(regular, request_slots)
-        refresh(deferred, request_slots, block_table=graph_block_table)
+        refresh(
+            deferred,
+            request_slots,
+            block_table=graph_block_table,
+            execution_slots=[1 if slot == 1 else 2 for slot in request_slots],
+        )
         expected = run(regular, slots, frontiers[0], stopped, accepted)
         if tape is None:
             actual = run(deferred, slots, frontiers[1], stopped, accepted)
@@ -306,8 +352,12 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot(history_capacity):
     assert pending.records[3, 2].item() == 4
 
 
-@pytest.mark.parametrize("history_capacity", [None, 9])
-def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
+@pytest.mark.parametrize(
+    "single_round, history_capacity", [(True, None), (False, 9), (True, 9)]
+)
+def test_deferred_workspace_budget_matches_owned_storage(
+    single_round, history_capacity
+):
     from dataclasses import replace
     from test.runtime.test_gdn_state_paging import _mamba_config_pair
 
@@ -322,16 +372,22 @@ def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
     )
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    deferred = case(True, history_capacity)
+    deferred = case(single_round, history_capacity)
     pending = deferred.backend._pending_state
     metadata = deferred_gdn_metadata_bytes(
-        layers=1, capacity=2, slot_count=pending.records.shape[0]
+        layers=1,
+        capacity=2,
+        request_slot_count=10,
+        retain_history=history_capacity is not None,
     )
     if history_capacity is None:
         assert pending.nbytes == pending.payload.nbytes + metadata
         replay_bytes = pending.nbytes
     else:
-        assert pending.nbytes == pending.retained_records.nbytes + metadata
+        # Two execution slots plus the two reserved rows, with every record
+        # holding keys, corrections and per-value-head log decays.
+        retained_bytes = 4 * history_capacity * (2 * 128 + 4 * (128 + 1)) * 4
+        assert pending.nbytes == retained_bytes + metadata
         replay_bytes = pending.nbytes + pending.payload.nbytes
     config, spec = _mamba_config_pair(
         torch,
@@ -343,14 +399,18 @@ def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
         replay_ssm=True,
         draft_tree=False,
     )
-    linear = replace(config.component(LinearAttnConfig), num_v_heads=4)
+    linear = replace(
+        config.component(LinearAttnConfig),
+        num_v_heads=4,
+        history_capacity=history_capacity,
+    )
     spec = replace(spec, cache_layer_types=("linear_attention", "full_attention"))
     config = replace(config, components=(spec, linear), max_resident_requests=8)
     assert pending.records.shape[0] == 10  # eight resident slots plus two reserved
     args = ServerArgs(
         model="unused",
-        enable_deferred_gdn_state=True,
-        gdn_history_capacity=history_capacity,
+        enable_deferred_gdn_state=single_round,
+        linear_attn_history_capacity=history_capacity,
         mamba_ssm_dtype="bfloat16",
         speculative_algorithm="MTP" if history_capacity is not None else None,
         speculative_num_steps=3,
@@ -485,7 +545,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     scheduler.advance(decode_results.add_event(finish).add_event(abort))
     assert scheduler.active_lcm_blocks() == 0
 
-    value, reference = case(True, history_capacity), case(False)
+    value, reference = case(history_capacity is None, history_capacity), case(False)
     request_slots = decode.forward[0].request_pool_indices
     slots = torch.tensor(request_slots, device="cuda", dtype=torch.int32)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
@@ -522,7 +582,9 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     executor = Executor(value.backend, torch.cuda.Stream(), torch.cuda.current_stream())
     executor.execution_stream.wait_stream(executor.default_stream)
     handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
-    plane = _data_plane(handle, defer_recurrent_state=True)
+    plane = _data_plane(
+        handle, defer_recurrent_state=value.backend.replay_retirement_enabled()
+    )
     rids = [request.request_id for request in requests]
     plane.admit(
         [
@@ -561,7 +623,10 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     assert handle.poll_cache_results() == []
 
 
-def test_pending_metadata_and_mode_switch_materialization_do_not_recompile():
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_pending_metadata_and_mode_switch_materialization_do_not_recompile(
+    history_capacity,
+):
     import importlib.util
     from pathlib import Path
 
@@ -576,7 +641,7 @@ def test_pending_metadata_and_mode_switch_materialization_do_not_recompile():
     spec = importlib.util.spec_from_file_location("gdn_kernel_test_utils", path)
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
-    value = case(True)
+    value = case(True, history_capacity)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     retiring_slots = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int64)[1:]
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)

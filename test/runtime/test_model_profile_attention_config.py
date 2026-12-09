@@ -50,7 +50,10 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E
 from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
     _create_attn_config,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.server_args import (  # noqa: E402
+    ServerArgs,
+    prepare_server_args,
+)
 
 
 def _profile(factory, *, linear_attention):
@@ -135,6 +138,75 @@ def _custom_attention(args, model, is_draft):
             kv_cache_mxfp8=True,
         ),
     )
+
+
+@pytest.mark.parametrize("backend", ["gdn", "kda"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_history_capacity_reaches_the_target_linear_attention(
+    model_and_args, backend, legacy
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    option = (
+        f"--{backend}-history-capacity" if legacy else "--linear-attn-history-capacity"
+    )
+    args = [base.model, option, "8"]
+    if backend == "gdn":
+        args += [
+            "--speculative-algorithm",
+            "MTP",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-num-draft-tokens",
+            "4",
+        ]
+    server_args = prepare_server_args(args)
+    server_args.mapping.rank = 0
+    target = _create_attn_config(server_args, model).component(LinearAttnConfig)
+    draft = _create_attn_config(server_args, model, is_draft=True).component(
+        LinearAttnConfig
+    )
+    assert target.history_capacity == 8
+    assert draft.history_capacity is None
+    assert (
+        _create_attn_config(base, model).component(LinearAttnConfig).history_capacity
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "options", "error"),
+    [
+        ("kda", ["--kda-history-capacity", "4"], "conflicts with"),
+        ("kda", ["--gdn-history-capacity", "8"], "requires a GDN target"),
+        ("gdn", [], "requires speculative verification"),
+        (
+            "gdn",
+            [
+                "--disable-replay-ssm",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ],
+            "requires ReplaySSM",
+        ),
+        (None, [], "requires a GDN or KDA target"),
+    ],
+)
+def test_history_capacity_rejects_incompatible_target_options(
+    model_and_args, backend, options, error
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    args = prepare_server_args(
+        [base.model, "--linear-attn-history-capacity", "8", *options]
+    )
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match=error):
+        _create_attn_config(args, model)
 
 
 @pytest.mark.parametrize("is_draft", [False, True])

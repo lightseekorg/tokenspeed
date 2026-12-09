@@ -40,21 +40,35 @@ from tokenspeed.runtime.execution.slot_state import (
 )
 
 
-def deferred_gdn_metadata_bytes(*, layers: int, capacity: int, slot_count: int) -> int:
-    """Bytes allocated for slot records and two batch metadata banks."""
-    return 32 * slot_count + (77 + 8 * layers) * capacity + 12
+def deferred_gdn_metadata_bytes(
+    *, layers: int, capacity: int, request_slot_count: int, retain_history: bool
+) -> int:
+    """Bytes for request-slot metadata, two banks and retained execution-slot IDs."""
+    execution_slot_bytes = 3 * capacity * torch.int64.itemsize if retain_history else 0
+    return (
+        32 * request_slot_count
+        + (77 + 8 * layers) * capacity
+        + 12
+        + execution_slot_bytes
+    )
 
 
 def gdn_retained_record_bytes(
     *,
     layers: int,
-    slot_count: int,
+    execution_slot_count: int,
     history_capacity: int,
     geometry: tuple[int, int, int, int],
 ) -> int:
     heads, value_heads, key_dim, value_dim = geometry
     width = heads * key_dim + value_heads * (value_dim + 1)
-    return layers * slot_count * history_capacity * width * torch.float32.itemsize
+    return (
+        layers
+        * execution_slot_count
+        * history_capacity
+        * width
+        * torch.float32.itemsize
+    )
 
 
 class GdnPendingState:
@@ -63,7 +77,8 @@ class GdnPendingState:
     A slot record holds (generation, bank/row, frontier, current batch row).
     The bank row keeps its generation, so reordering and slot reuse cannot
     revive an old prefix. One-round replay stores inputs in the batch banks.
-    Retained replay stores records by request slot and banks the metadata.
+    Retained replay stores records by execution slot. Each bank keeps the
+    execution slot alongside the request slot so retirement can find the data.
     All consumers run on the execution stream; a bank is overwritten only
     after its dropout materialization and the previous forward have landed.
     """
@@ -77,7 +92,8 @@ class GdnPendingState:
         payload: torch.Tensor,
         parameters: torch.Tensor,
         *,
-        slot_count: int,
+        request_slot_count: int,
+        execution_slot_count: int,
         verify_width: int,
         history_capacity: int | None,
         geometry: tuple[int, int, int, int],
@@ -99,6 +115,8 @@ class GdnPendingState:
         self.rows_aligned = rows_aligned
         self.payload = payload
         self.retained_records: torch.Tensor | None = None
+        self.current_execution_slots: torch.Tensor | None = None
+        self.bank_execution_slots: torch.Tensor | None = None
         if history_capacity is None:
             self.payload = torch.empty(
                 (2, layers, tokens, width), dtype=payload.dtype, device=payload.device
@@ -107,12 +125,18 @@ class GdnPendingState:
             heads, value_heads, key_dim, value_dim = geometry
             record_width = heads * key_dim + value_heads * (value_dim + 1)
             self.retained_records = torch.empty(
-                (layers, slot_count, history_capacity, record_width),
+                (layers, execution_slot_count, history_capacity, record_width),
                 dtype=torch.float32,
                 device=payload.device,
             )
+            self.current_execution_slots = torch.zeros(
+                self.capacity, dtype=torch.int64, device=payload.device
+            )
+            self.bank_execution_slots = torch.zeros(
+                (2, self.capacity), dtype=torch.int64, device=payload.device
+            )
         self.records = torch.zeros(
-            (slot_count, 4), dtype=torch.int64, device=payload.device
+            (request_slot_count, 4), dtype=torch.int64, device=payload.device
         )
         self.records[:, 1].fill_(-1)
         self.records[:, 3].fill_(-1)
@@ -175,9 +199,10 @@ class GdnPendingState:
         self, layer: int, batch: int, *, after_convolution: bool
     ) -> GdnPendingReplay | GdnRetainedReplay:
         if self.retained_records is not None:
+            assert self.current_execution_slots is not None
             return GdnRetainedReplay(
                 self.retained_records[layer],
-                self.slots[:batch],
+                self.current_execution_slots[:batch],
                 self.rows[:batch],
                 self.steps,
             )
@@ -226,6 +251,7 @@ class GdnPendingState:
         operation: str,
         *,
         input_slots=None,
+        input_execution_slots=None,
         input_frontier=None,
         input_stopped=None,
         input_accepted=None,
@@ -238,6 +264,9 @@ class GdnPendingState:
             operation=operation,
             buffers=self.buffers,
             input_slots=self.slots if input_slots is None else input_slots,
+            input_execution_slots=(
+                self.slots if input_execution_slots is None else input_execution_slots
+            ),
             input_frontier=(
                 self.current_frontier if input_frontier is None else input_frontier
             ),
@@ -275,10 +304,12 @@ class GdnPendingState:
             )
             mask = None if selection is None else selection[bank, :batch]
             if self.retained_records is not None:
+                assert self.bank_execution_slots is not None
+                assert self.current_execution_slots is not None
                 slots = (
-                    self.row_slots[bank]
+                    self.bank_execution_slots[bank]
                     if current_pages is None
-                    else self.slots[:batch]
+                    else self.current_execution_slots[:batch]
                 )
                 gdn_retained_commit(
                     self.retained_records,
@@ -340,6 +371,7 @@ class GdnPendingState:
         slots: torch.Tensor,
         frontier: torch.Tensor,
         *,
+        execution_slots: torch.Tensor | None,
         enabled: bool,
         reads: torch.Tensor | None,
     ) -> None:
@@ -349,10 +381,13 @@ class GdnPendingState:
             return
         assert reads is not None
         count = slots.numel()
+        if self.retained_records is not None and execution_slots is None:
+            raise RuntimeError("retained GDN history requires bound execution slots")
         self._metadata("begin", batch=count, requested=0)
         self._metadata(
             "snapshot",
             input_slots=slots,
+            input_execution_slots=execution_slots,
             input_frontier=frontier,
             input_reads=reads,
             batch=count,

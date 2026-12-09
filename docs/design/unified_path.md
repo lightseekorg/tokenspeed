@@ -3129,8 +3129,9 @@ reserved write extent. The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
-`--enable-deferred-gdn-state` opts NVIDIA BF16 K128/V128 chain T4 verify into
-accepted recurrent replay at the next layer's WY read. Convolution still
+`--enable-deferred-gdn-state` enables single-round replay for NVIDIA BF16
+K128/V128 chain T4 verify when no history capacity is set. The next verify's
+WY read replays the accepted update. Convolution still
 commits during acceptance. Token and KV frontiers advance normally; pending
 recurrent state is a separate fact, never an artificially shortened frontier.
 
@@ -3174,10 +3175,13 @@ before serving. Pipeline-parallel execution commits immediately.
 
 ### Retained GDN history
 
-`--gdn-history-capacity` extends deferred replay across verify rounds. The
-same slot and page ownership checks select each row's accepted prefix.
-Each verify layer applies that prefix to the current query and key products
-of the dense checkpoint and appends its candidates in FP32. Acceptance
+`--linear-attn-history-capacity` selects deferred replay across verify rounds.
+Both replay modes advertise request-exit writeback through the backend so
+the host retires pending records before cache reuse.
+Request-slot, execution-slot and page ownership checks select each row's
+accepted prefix. Each verify layer applies that prefix to the current query
+and key products of the dense checkpoint and appends its candidates in
+FP32 to the row's execution slot. Acceptance
 commits the convolution and advances the shared record count by the
 accepted prefix length. The next verify overwrites rejected candidates.
 
@@ -3185,5 +3189,6 @@ Preparation folds a row's accepted records into its dense page when the
 next full window would exceed capacity. Stopped rows and page moves commit
 immediately. Dropouts, prefill, mixed forwards, and request retirement use
 the existing materialization boundaries. Eager and captured verification
-use the same history and metadata buffers. The arena is reserved with the
-verify workspace and uses the CPU-backed `attention_state` region.
+use the same history and metadata buffers, including execution slot IDs
+refreshed in place. The arena is reserved with the verify workspace and uses
+the CPU-backed `attention_state` region.

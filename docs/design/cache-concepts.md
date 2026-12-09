@@ -840,7 +840,7 @@ the live block, and clears both fields. Eager execution and CUDA graphs share
 the refreshed page bank and execution-slot routing (`bind_execution_slots`),
 with null slot `0` and padding slot `max_bs + 1` kept at `(0, 0)`.
 
-Each layer has room for `--kda-history-capacity` records per slot, 16 by
+Each layer has room for `--linear-attn-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
 than 16 requires setting it. A verify reads at most the capacity minus its
 width in accepted records. A smaller capacity shrinks the execution-slot
@@ -888,7 +888,7 @@ Records and rings never enter a retraction image and are untouched by PD
 landings, request-row rebinds, or restores.
 
 Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
-`3 * heads * head_dim` elements, independent of `--kda-history-capacity`), and
+`3 * heads * head_dim` elements, independent of the history capacity), and
 `retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
 `kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
 `prepared_round_state` are budgeted by verify batch size; prefill-only engines
@@ -3898,12 +3898,13 @@ request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
-With retained GDN history, the two banks track ownership and accepted
-counts while the records themselves follow resident request slots. Each
-record holds FP32 normalized keys, corrections, and one log decay per
-value head. The cache recipe reserves that storage for all resident slots
-before sizing the arena. Retirement folds the records into the same dense
-State pages used for snapshots and transfers.
+With retained GDN history, the two banks track ownership, accepted counts
+and each pending row's execution slot. The FP32 records hold normalized
+keys, corrections and one log decay per value head. The cache recipe
+reserves them for `RequestSlotLayout(max_bs).capacity` rows, the same
+execution-slot layout used by KDA. Retirement looks up the old owner by
+request slot and folds its records into the dense State pages before the
+execution slot is reused or those pages are snapshotted or transferred.
 
 ## Hybrid recovery eviction
 
