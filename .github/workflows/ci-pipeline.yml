@@ -54,6 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          TOKENSPEED_B200_RUNNER_LABEL: ${{ inputs.b200_runner_label }}
           RUNNER_GROUP: ${{ inputs.runner_group }}
           STAGES: ${{ inputs.stages }}
         run: |

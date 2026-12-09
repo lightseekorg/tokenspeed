@@ -12,6 +12,7 @@ on:
       - "tokenspeed-kernel/**"
       - "tokenspeed-kernel-amd/**"
       - "tokenspeed-mla/**"
+      - "tokenspeed-engine/**"
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/amd-mi450-tests.yml"

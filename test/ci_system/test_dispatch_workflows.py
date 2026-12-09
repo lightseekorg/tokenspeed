@@ -1,7 +1,6 @@
 import fnmatch
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -140,6 +139,15 @@ def test_amd_workflow_builds_architecture_matrices(
         False,
         REPO_ROOT,
     )
+    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
+    for key in values:
+        assert shared["plan"]["outputs"][key] == f"${{{{ steps.plan.outputs.{key} }}}}"
+    for stage in stages:
+        key = stage.replace("-", "_")
+        assert f"needs.plan.outputs.{key}_has_tasks == 'true'" in shared[stage]["if"]
+        assert shared[stage]["with"]["matrix"] == (
+            f"${{{{ needs.plan.outputs.{key}_matrix }}}}"
+        )
     full = group in full_groups
     imports = group in import_groups
     matrices = {
