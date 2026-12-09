@@ -425,7 +425,7 @@ def _projection_finish(mb, task, loaded, X: gl.constexpr, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def _rope_tables(cos_sin, pos_ptr, pos_stride, d, valid=None):
+def _rope_tables(cos_sin, pos_ptr, pos_stride, d, valid):
     """MRoPE ``(cos, sin)`` of dims ``d`` (interleaved sections [11, 11, 10]).
 
     Pair ``i = d % 32`` reads the position of axis 1 when ``i % 3 == 1``,
@@ -512,7 +512,9 @@ def _qk_head(mb, task, L, weights, cache, STAGE: gl.constexpr):
     norm_w = gl.where(is_k, weights.k_norm_w, weights.q_norm_w)
     w1 = gl.load(norm_w + d).to(gl.float32) + 1.0
     w1p = gl.load(norm_w + dp).to(gl.float32) + 1.0
-    cos, sin = _rope_tables(cache.cos_sin, cache.positions, cache.pos_stride, d)
+    cos, sin = _rope_tables(
+        cache.cos_sin, cache.positions, cache.pos_stride, d, valid=None
+    )
     gl.amd.hint.sched_barrier()
     vbase = V_OFF + gl.maximum(task - HEADS, 0) * HEAD
     got, gotp, got_v = mb.poll_many(
@@ -551,7 +553,9 @@ def _index_q_head(mb, j, weights, cache, STAGE: gl.constexpr):
     dp = _partner(d)
     w = gl.load(weights.iq_norm_w + d).to(gl.float32)
     wp = gl.load(weights.iq_norm_w + dp).to(gl.float32)
-    cos, sin = _rope_tables(cache.cos_sin, cache.positions, cache.pos_stride, d)
+    cos, sin = _rope_tables(
+        cache.cos_sin, cache.positions, cache.pos_stride, d, valid=None
+    )
     gl.amd.hint.sched_barrier()
     base = IDX_Q_OFF + j * IDX_DIM
     got, gotp = mb.poll_many(("qp", "qp"), ((base + d) // 2, (base + dp) // 2))
