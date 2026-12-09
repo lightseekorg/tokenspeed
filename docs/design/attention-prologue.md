@@ -572,13 +572,17 @@ release remains explicit after graph teardown; PyTorch buffers follow owner
 lifetime and are reused across layers.
 
 Token-local Prefill uses complete projections for each rank's query rows.
-A Prefill-only replica loads these weights directly. A unified replica serving
-TP/KVP Decode keeps the local Decode weights and gathers the Prefill views
+A Prefill-only replica loads these weights directly. A unified replica with
+head-sharded Decode keeps the local Decode weights and gathers the Prefill views
 after each weight load. It gathers QB, KC and VC along the head dimension
 and O along its input dimension. Later loads refresh the same buffers for graph
-replay. A Decode-only replica needs only the local weights. Local KVP1 Decode
-requires TP1 projections. With KVP1, a TP4 Prefill group replicates KV on
-each rank.
+replay. A Decode-only replica needs only the local weights.
+
+The built-in KVP1 Decode backend consumes all query heads and requires TP1
+projections. A model whose KVP1 backend consumes local query heads can set
+`supports_local_decode_head_shards = True` to shard Q-B, KV-B and O across
+attention TP ranks holding the same query rows. Each rank keeps a full copy
+of the KV cache, and the attention TP group reduces the partial O outputs once.
 
 NoPE native DSA Decode writes the prepared latent directly with `latent_store`;
 its Q is already complete. Prefill defers the owner-local KV write to the shared
