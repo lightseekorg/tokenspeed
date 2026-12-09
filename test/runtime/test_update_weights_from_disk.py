@@ -470,6 +470,86 @@ def test_cpu_backed_peer_can_resume_after_repacked_disk_reload_refusal(
     assert state.local_update_success is None
 
 
+@pytest.mark.parametrize("scheme", ["gs", "s3"])
+def test_independent_peer_reloads_indexed_remote_checkpoint(
+    tmp_path, monkeypatch, scheme
+):
+    import hashlib
+    import json
+
+    from safetensors.torch import save
+
+    from tokenspeed.runtime.cache.l3 import identity
+    from tokenspeed.runtime.model_loader import object_store
+
+    root = f"{scheme}://bucket/model"
+    shard = "parts/weights.safetensors"
+    source = qwen3_checkpoint()
+    data = save(source)
+    index = json.dumps({"weight_map": dict.fromkeys(source, shard)})
+    (tmp_path / "model.safetensors.index.json").write_text(index)
+
+    def read(uri, start, end):
+        assert uri == f"{root}/{shard}"
+        return data[start:end]
+
+    monkeypatch.setattr(object_store, "read_object_store_range", read)
+    monkeypatch.setattr(
+        object_store, "sync_object_store_metadata", lambda uri, **kw: str(tmp_path)
+    )
+    monkeypatch.setattr(
+        identity,
+        "_list_object_store_versions",
+        lambda uri: [(shard, hashlib.sha256(data).hexdigest())],
+    )
+    mapping = Mapping(
+        rank=0,
+        world_size=2,
+        attn_dp_size=2,
+        attn_tp_size=1,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        moe_weight_sharing_size=2,
+    )
+    model = make_qwen3_model(tied=True, mapping=mapping)
+    handle, runner, state = _saver_handle(
+        model, tmp_path, "cpu_backup", monkeypatch, device="cpu"
+    )
+    runner.mapping = runner.model_config.mapping = mapping
+    runner.server_args.peer_prefix_port = 7100
+    runner.server_args.load_format = "runai_streamer"
+    runner.server_args.model_loader_extra_config = {
+        "distributed": True,
+        "distributed_scope": "global",
+    }
+    handle._rebuild_peer_geometry = lambda version: None
+    req = UpdateWeightFromDiskReqInput(model_path=root, weight_version="v1")
+    ids = []
+    for scale in (1, 2, 2):
+        data = save({name: tensor * scale for name, tensor in source.items()})
+        ok, message = handle.update_weights(req)
+        assert ok, message
+        handle.commit_weight_update(True)
+        state.require_usable()
+        assert runner.model_config.model_path == root
+        torch.testing.assert_close(
+            model.model.embed_tokens.weight, source["model.embed_tokens.weight"] * scale
+        )
+        ids.append(runner.peer_checkpoint_id)
+    assert ids[0] != ids[1] and ids[1] == ids[2]
+    good = data
+    embedding = source["model.embed_tokens.weight"]
+    data = save({**source, "model.embed_tokens.weight": embedding[:-1]})
+    ok, message = runner.update_weights_from_disk(req)
+    assert not ok and "has shape" in message
+    torch.testing.assert_close(model.model.embed_tokens.weight, embedding * 2)
+    data = good[:-1]
+    ok, message = runner.update_weights_from_disk(req)
+    assert not ok and "shorter than its header" in message
+    assert runner.peer_checkpoint_id == ids[-1]
+
+
 def test_disk_backed_peer_without_updater_can_resume_after_sdk_refusal(
     tmp_path, monkeypatch
 ):

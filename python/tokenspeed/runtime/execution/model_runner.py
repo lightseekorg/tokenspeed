@@ -20,7 +20,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 from typing import TYPE_CHECKING
 
 import torch
@@ -256,6 +258,7 @@ class ModelRunner:
         self.model = loaded.model
         self._disk_reload_shapes = loaded.checkpoint_shapes
         self.peer_checkpoint_id = loaded.peer_checkpoint_id
+        self.agree_peer_checkpoint_id()
         if not self.is_draft_worker:
             validate_output_vocabulary(self.model, self.model_config.vocab_size)
         self._model_forward_accepts_spec_step_idx = self._forward_accepts_kwarg(
@@ -618,6 +621,18 @@ class ModelRunner:
                     raise
                 logger.exception("Device cache cleanup after a failed weight update")
 
+    def agree_peer_checkpoint_id(self) -> None:
+        """Include every worker contributing to this attention-DP rank's forward."""
+        local = self.peer_checkpoint_id
+        if local is None or not self.mapping.requires_forward_coordination:
+            return
+        group = pg_manager.get_process_group("gloo", self.mapping.world_group)
+        peers = [None] * self.mapping.world_size
+        torch.distributed.all_gather_object(peers, local, group=group)
+        # Bind the local weights as well as the ordered expert/dense shards.
+        payload = json.dumps([local, peers], separators=(",", ":")).encode()
+        self.peer_checkpoint_id = "forward-" + hashlib.sha256(payload).hexdigest()
+
     def check_disk_reloadable(self, model_path: str) -> None:
         from tokenspeed.runtime.model_loader.loader import post_load_transformed_modules
 
@@ -658,6 +673,7 @@ class ModelRunner:
             RunaiModelStreamerLoader,
             get_model_loader,
         )
+        from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
 
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
@@ -725,8 +741,8 @@ class ModelRunner:
                 )
                 if problem is not None:
                     raise ValueError(f"{problem}; nothing was written")
-                if remappable_peer:
-                    # Pin the stream and its peer identity to the very same snapshot.
+                if remappable_peer and not is_object_store_uri(model_path):
+                    # Pin Hub loads to their snapshot. Remote shards keep their URI.
                     model_path = folder
                 weights = loader.get_checkpoint_weights(
                     model_path, None, self.model, self.model_config.mapping
@@ -809,7 +825,7 @@ class ModelRunner:
     ) -> tuple[str, dict[str, tuple[int, ...]] | None, str | None]:
         """Check a safetensors checkpoint's headers before any tensor is loaded.
 
-        Both checks read headers only. A shard that will not parse or is
+        Preflight reads headers and checks shard lengths. A shard that will not parse or is
         shorter than its header declares, or a tensor whose shape differs from
         the same name in the checkpoint this model holds, would fail the load
         partway, after the tensors before it were written. Names the two

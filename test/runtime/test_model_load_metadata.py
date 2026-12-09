@@ -25,6 +25,8 @@ import json
 import os
 import shutil
 import sys
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -34,9 +36,10 @@ from safetensors.torch import load_file, save_file
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
+register_cuda_ci(est_time=5, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 from tokenspeed.runtime.engine.io_struct import UpdateWeightFromDiskReqInput
 from tokenspeed.runtime.execution import weight_loader
 from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -311,6 +314,62 @@ def test_sharded_state_peer_identifies_only_the_loaded_rank(tmp_path, monkeypatc
     reloaded = load(tmp_path, 0)
     assert second.peer_checkpoint_id != reloaded.peer_checkpoint_id
     assert reloaded.peer_checkpoint_id == first.peer_checkpoint_id
+
+
+def _check_coupled_shards(rank, root):
+    root = Path(root)
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=2,
+        )
+        assert mapping.requires_forward_coordination
+        process_group_manager.register_process_group(
+            "gloo", mapping.world_group, dist.group.WORLD
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            ids = []
+            for directory in ("original", "changed", "copy"):
+                runner = _startup_runner(
+                    root / directory, "sharded_state", _CheckpointLinear, mp
+                )
+                runner.mapping = runner.model_config.mapping = mapping
+                runner.server_args.enable_memory_saver = True
+                runner.server_args.peer_prefix_port = 7100
+                runner.load_model()
+                ids.append(runner.peer_checkpoint_id)
+            assert ids[0] != ids[1] and ids[1] == ids[2]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
+def test_coupled_sharded_state_identifies_other_expert_ranks(tmp_path):
+    model = _CheckpointLinear()
+    for directory in ("original", "changed"):
+        folder = tmp_path / directory
+        folder.mkdir()
+        for rank in (0, 1):
+            model.weight.data.fill_(rank + int(rank == 1 and directory == "changed"))
+            save_file(
+                model.state_dict(),
+                str(folder / f"model-rank-{rank}-part-0.safetensors"),
+            )
+    shutil.copytree(tmp_path / "changed", tmp_path / "copy")
+    torch.multiprocessing.spawn(_check_coupled_shards, args=(str(tmp_path),), nprocs=2)
 
 
 @pytest.mark.parametrize(

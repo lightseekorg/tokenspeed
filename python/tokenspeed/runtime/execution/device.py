@@ -1580,6 +1580,9 @@ class DeviceHandle:
             runner = self._executor.model_runner
             if runner.server_args.model_update_config is not None:
                 runner.peer_checkpoint_id = None
+            else:
+                # Enter the forward group only after the Host agreed the load succeeded.
+                runner.agree_peer_checkpoint_id()
 
     def _mooncake_update_models(self) -> list:
         """The modules a Mooncake update streams into, target first.

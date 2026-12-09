@@ -641,7 +641,9 @@ including paths under the Hugging Face snapshot cache. If the loader can read
 the shards but cannot fingerprint the local checkpoint, the worker serves with
 a private peer identity for that load. Run:ai object-store loads use the versions
 of the selected shards, including indexed subdirectories. With `sharded_state`,
-each replica fingerprints the parts loaded for its rank. An independent replica
+each replica fingerprints the parts loaded for its rank. When a forward uses
+other ranks’ weights, its identity also includes their ordered fingerprints.
+An independent replica
 reads Run:ai shards locally during a disk reload.
 Later loads may reuse the directory. Weights can change
 on reload, but each worker keeps the model configuration it started with. Peers
