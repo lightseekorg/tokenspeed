@@ -62,6 +62,8 @@ if current_platform().is_npu:
                 "routing_kind": frozenset({"plain", "bias"}),
                 "renormalize": frozenset({True}),
                 "mega_gate_geometry": frozenset({True}),
+                "supports_image_bias": frozenset({False}),
+                "supports_out": frozenset({False}),
             },
             priority=Priority.PERFORMANT,
         )(ImportRef(module, "ascend_bf16_mega_gate"))

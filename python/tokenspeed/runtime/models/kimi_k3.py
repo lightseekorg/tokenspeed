@@ -3290,6 +3290,7 @@ class KimiLinearMoE(nn.Module):
             do_finalize=do_finalize,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            routing_staged=False,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
         return routed
@@ -4067,8 +4068,11 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
+            # Consumers (next layer's AttnRes mix + attn_reduce, capture taps,
+            # final output norm, or the per-stage clone at PPStageState handoff)
+            # finish before the next layer reuses comm_buff.
             output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices
+                output, self.mapping.attn.tp_group, replica_slices, safe=False
             )
         return output
 
@@ -5794,7 +5798,8 @@ class KimiLinearModel(nn.Module):
             valid_blocks = ceil_div(self.pp_end_layer, self.config.attn_res_block_size)
             return (
                 PPStageState(
-                    hidden_states=prefix_sum,
+                    # Detach from reusable collective comm_buff before PP send.
+                    hidden_states=prefix_sum.clone(),
                     block_residual=block_residual[:valid_blocks],
                     projected_context=projected_context,
                 ),

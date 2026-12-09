@@ -194,6 +194,7 @@ def test_adds_shared_expert_to_routed_experts(rows: int) -> None:
         topk_output=block.topk(x, block.gate(x)),
         num_global_tokens=rows,
         max_num_tokens_per_gpu=rows,
+        routing_staged=False,
     )
     assert torch.equal(block(x, rows, rows), routed + block.shared_experts(x))
 
@@ -222,6 +223,7 @@ def test_calls_an_input_only_shared_expert() -> None:
         topk_output=block.topk(x, block.gate(x)),
         num_global_tokens=13,
         max_num_tokens_per_gpu=13,
+        routing_staged=False,
     )
     assert torch.equal(block(x, 13, 13), routed + shared(x))
 

@@ -38,7 +38,7 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.layers.attention.kpool import (  # noqa: E402
     _DECODE_SPLIT_MIN_ROWS,
-    _PREFILL_ROW_SPLIT_MIN_ROWS,
+    _PREFILL_SPLIT_MIN_ROW_POOLS,
     build_kpool_prefill_plan,
     build_kpool_row_share,
     splits_decode_pages,
@@ -133,13 +133,18 @@ def test_only_a_long_scored_prefill_splits_its_rows():
             tp_size=tp_size,
         )
 
-    rows = _PREFILL_ROW_SPLIT_MIN_ROWS
     assert splits(8192, 75_000)
-    assert splits(rows, 513)
-    # One rank, a short round, or rows that take every pool keep one selection.
+    # The gate weighs rows against the pools each scores: a short chunk over
+    # a long prefix splits, as does a long chunk over a short one.
+    pools = 75_000
+    rows = -(-_PREFILL_SPLIT_MIN_ROW_POOLS // pools)
+    assert splits(rows, pools)
+    assert not splits(rows - 1, pools)
+    assert splits(_PREFILL_SPLIT_MIN_ROW_POOLS // 2048, 2048)
+    assert not splits(_PREFILL_SPLIT_MIN_ROW_POOLS // 2048 - 1, 2048)
+    # One rank or rows that take every pool keep one selection.
     assert not splits(8192, 75_000, tp_size=1)
-    assert not splits(rows - 1, 75_000)
-    assert not splits(8192, 512)
+    assert not splits(1 << 20, 512)
 
 
 def test_only_a_wide_enough_decode_round_splits_its_pages():

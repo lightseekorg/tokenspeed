@@ -20,8 +20,10 @@
 
 //! Prometheus multiprocess files, in the format `prometheus_client` reads
 //! (`mmap_dict.py`): the engine's `/metrics` endpoint aggregates every
-//! process's files in `PROMETHEUS_MULTIPROC_DIR`, so the host's series join
-//! the same scrape as the Python processes' under the same names.
+//! process's files, so the host's series join the same scrape as the Python
+//! processes' under the same names. Each exporter owns a directory below
+//! `PROMETHEUS_MULTIPROC_DIR/rust`; Python retains the root directory. Files
+//! keep their standard names and real PID for aggregation and dead-gauge cleanup.
 //!
 //! A file is a 4-byte used length and 4 bytes of padding, then entries: a
 //! 4-byte key length, the UTF-8 key padded with spaces to 8-byte alignment,
@@ -31,14 +33,30 @@
 
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// The size `prometheus_client` gives a new file.
 const INITIAL_SIZE: u64 = 1 << 16;
+
+static NEXT_WRITER: AtomicU64 = AtomicU64::new(0);
+
+/// A private initialization file must never be visible to the collector.
+struct PendingFile<'a>(&'a Path);
+
+impl Drop for PendingFile<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(self.0) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%error, "removing an unpublished metrics file failed");
+            }
+        }
+    }
+}
 
 /// One `{kind}_{pid}.db` file.
 #[derive(Debug)]
@@ -50,18 +68,21 @@ pub(crate) struct PromFile {
 }
 
 impl PromFile {
-    /// A new, empty file at `path`, replacing one a previous process with
-    /// this pid left.
+    /// Publish an initialized file without replacing any existing inode.
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        let pending_path = path.with_extension("pending");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+            .create_new(true)
+            .open(&pending_path)?;
+        let _pending = PendingFile(&pending_path);
         file.set_len(INITIAL_SIZE)?;
         let used = 8;
         file.write_all_at(&(used as i32).to_ne_bytes(), 0)?;
+        // A hard link publishes atomically and fails if the target exists.
+        // A rename could replace a file another writer still has mapped.
+        fs::hard_link(&pending_path, path)?;
         Ok(Self {
             file,
             used,
@@ -99,10 +120,11 @@ impl PromFile {
     }
 }
 
-/// The files of one process, opened on first use.
+/// One exporter's files, opened lazily in an exclusively owned directory.
 #[derive(Debug)]
 pub(crate) struct PromFiles {
     directory: PathBuf,
+    writer_directory: Option<PathBuf>,
     pid: u32,
     files: HashMap<&'static str, PromFile>,
 }
@@ -111,6 +133,7 @@ impl PromFiles {
     pub(crate) fn new(directory: PathBuf) -> Self {
         Self {
             directory,
+            writer_directory: None,
             pid: std::process::id(),
             files: HashMap::new(),
         }
@@ -119,14 +142,63 @@ impl PromFiles {
     /// Store `value` under `key` in the file for `prefix` (`counter`,
     /// `gauge_livemax`, `histogram`).
     pub(crate) fn write(&mut self, prefix: &'static str, key: &str, value: f64) -> io::Result<()> {
-        let file = match self.files.get_mut(prefix) {
-            Some(file) => file,
-            None => {
-                let path = self.directory.join(format!("{prefix}_{}.db", self.pid));
-                self.files.entry(prefix).or_insert(PromFile::create(&path)?)
+        if !self.files.contains_key(prefix) {
+            let pid = self.pid;
+            let directory = self.writer_directory()?;
+            let path = directory.join(format!("{prefix}_{pid}.db"));
+            self.files.insert(prefix, PromFile::create(&path)?);
+        }
+        self.files
+            .get_mut(prefix)
+            .expect("the metrics file was just opened")
+            .write(key, value, 0.0)
+    }
+
+    fn writer_directory(&mut self) -> io::Result<&Path> {
+        if self.writer_directory.is_none() {
+            let root = self.directory.join("rust");
+            fs::create_dir_all(&root)?;
+            loop {
+                let sequence = NEXT_WRITER.fetch_add(1, Ordering::Relaxed);
+                let directory = root.join(format!("{}-{sequence}", self.pid));
+                match fs::create_dir(&directory) {
+                    Ok(()) => {
+                        self.writer_directory = Some(directory);
+                        break;
+                    }
+                    // Another exporter, a loaded library with its own sequence,
+                    // or an earlier process with this PID may own this path.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
             }
+        }
+        Ok(self
+            .writer_directory
+            .as_deref()
+            .expect("the writer directory was just created"))
+    }
+}
+
+impl Drop for PromFiles {
+    fn drop(&mut self) {
+        let Some(directory) = &self.writer_directory else {
+            return;
         };
-        file.write(key, value, 0.0)
+        // Counters and histograms retain history, as the Python collector does
+        // after a producer exits. Only this producer's live gauges disappear.
+        for prefix in self
+            .files
+            .keys()
+            .filter(|prefix| prefix.starts_with("gauge_live"))
+        {
+            let path = directory.join(format!("{prefix}_{}.db", self.pid));
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "removing an exporter's live gauge failed");
+                }
+            }
+        }
     }
 }
 
@@ -224,6 +296,104 @@ fn python_float_repr(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            loop {
+                let id = NEXT_WRITER.fetch_add(1, Ordering::Relaxed);
+                let path =
+                    std::env::temp_dir().join(format!("ts-prom-{}-{id}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("creating a test directory: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn process_files(root: &Path, prefix: &str) -> Vec<PathBuf> {
+        let name = format!("{prefix}_{}.db", std::process::id());
+        fs::read_dir(root.join("rust"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join(&name))
+            .filter(|path| path.exists())
+            .collect()
+    }
+
+    #[test]
+    fn creating_a_file_never_truncates_an_existing_writer() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("counter.db");
+        let original = vec![0x5a; 2 * INITIAL_SIZE as usize];
+        fs::write(&path, &original).unwrap();
+        let error = PromFile::create(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!path.with_extension("pending").exists());
+    }
+
+    #[test]
+    fn independent_exporters_keep_each_others_files_intact() {
+        let scratch = Scratch::new();
+        let mut first = PromFiles::new(scratch.0.clone());
+        let mut second = PromFiles::new(scratch.0.clone());
+        first.write("counter", "first", 3.0).unwrap();
+        let first_path = process_files(&scratch.0, "counter").pop().unwrap();
+        let first_bytes = fs::read(&first_path).unwrap();
+        second.write("counter", "second", 7.0).unwrap();
+        assert_eq!(process_files(&scratch.0, "counter").len(), 2);
+        assert_eq!(fs::read(&first_path).unwrap(), first_bytes);
+        first.write("counter", "first", 9.0).unwrap();
+        assert_eq!(process_files(&scratch.0, "counter").len(), 2);
+        assert!(!scratch
+            .0
+            .join(format!("counter_{}.db", std::process::id()))
+            .exists());
+    }
+
+    #[test]
+    fn dropping_a_producer_removes_only_its_own_live_gauges() {
+        let scratch = Scratch::new();
+        let mut first = PromFiles::new(scratch.0.clone());
+        let mut second = PromFiles::new(scratch.0.clone());
+        for producer in [&mut first, &mut second] {
+            producer.write("counter", "counter", 3.0).unwrap();
+            producer.write("histogram", "histogram", 5.0).unwrap();
+            producer.write("gauge_livemax", "gauge", 7.0).unwrap();
+        }
+        assert_eq!(process_files(&scratch.0, "gauge_livemax").len(), 2);
+        drop(first);
+        assert_eq!(process_files(&scratch.0, "gauge_livemax").len(), 1);
+        assert_eq!(process_files(&scratch.0, "counter").len(), 2);
+        assert_eq!(process_files(&scratch.0, "histogram").len(), 2);
+        drop(second);
+        assert!(process_files(&scratch.0, "gauge_livemax").is_empty());
+        assert_eq!(process_files(&scratch.0, "counter").len(), 2);
+        assert_eq!(process_files(&scratch.0, "histogram").len(), 2);
+    }
+
+    #[test]
+    fn later_exporters_preserve_retired_counter_history() {
+        let scratch = Scratch::new();
+        let mut first = PromFiles::new(scratch.0.clone());
+        first.write("counter", "history", 11.0).unwrap();
+        let first_path = process_files(&scratch.0, "counter").pop().unwrap();
+        let original = fs::read(&first_path).unwrap();
+        drop(first);
+        let mut replacement = PromFiles::new(scratch.0.clone());
+        replacement.write("counter", "history", 2.0).unwrap();
+        assert_eq!(process_files(&scratch.0, "counter").len(), 2);
+        assert_eq!(fs::read(first_path).unwrap(), original);
+    }
 
     #[test]
     fn keys_are_python_json() {
