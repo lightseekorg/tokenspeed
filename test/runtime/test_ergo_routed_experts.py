@@ -184,7 +184,10 @@ def _check_mxfp4_release_resume():
             torch.testing.assert_close(expected, run(), atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="torch_memory_saver.configure_subprocess requires native CUDA preload hooks",
+)
 def test_mxfp4_release_resume():
     import subprocess
     import sys
