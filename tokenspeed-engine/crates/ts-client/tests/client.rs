@@ -406,6 +406,192 @@ async fn abort_closes_a_silent_stream_after_queued_outputs() {
 }
 
 #[tokio::test]
+async fn abort_engine_keeps_the_stream_attached_for_the_engine_finish() {
+    let (client, mut engines) = connect_silent(1).await;
+    assert!(!client.abort_engine("missing").await.unwrap());
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    let first = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first.output_ids, [1]);
+    assert_eq!(first.finish_reason, None);
+    assert!(client.abort_engine("r").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["r".into()])
+    );
+    // A successful send does not fabricate a terminal or release admission.
+    assert_eq!(client.in_flight(), [1]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    // Already-generated tail output remains deliverable after the wire abort.
+    engines[0].output("r", 2, None).await;
+    let tail = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(tail.output_ids, [2]);
+    assert_eq!(tail.finish_reason, None);
+    engines[0].output("r", 3, Some("abort")).await;
+    let terminal = next(&mut stream).await.unwrap().unwrap();
+    assert!(terminal.output_ids.is_empty());
+    assert_eq!(terminal.finish_reason.as_deref(), Some("abort"));
+    assert_eq!(terminal.completion_tokens, 3);
+    assert_eq!(next(&mut stream).await, None);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_engine("r").await.unwrap());
+}
+
+#[tokio::test]
+async fn abort_engine_silent_retirement_releases_admission_when_the_drain_expires() {
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    assert_eq!(next(&mut stream).await.unwrap().unwrap().output_ids, [1]);
+    assert!(client.abort_engine("r").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["r".into()])
+    );
+    // Native retirement can be silent; no terminal or final usage is promised.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.in_flight(), [1]);
+    drop(stream);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_engine("r").await.unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), engines[0].received.recv())
+            .await
+            .is_err(),
+        "dropping an already-aborted stream must not send another wire abort"
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_stream_during_abort_send_sends_only_one_abort() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    next(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    engines[0].pause_input(true).await;
+    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+        input_ids: Some(vec![i32::MAX; 1_000_000]),
+        ..request("blocker", None)
+    }));
+    assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+        .await
+        .is_pending());
+    let mut abort = Box::pin(client.abort_engine("r"));
+    assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+        .await
+        .is_pending());
+
+    // Drop while the original abort still owns a blocked socket send.
+    drop(stream);
+    assert_eq!(client.in_flight(), [1]);
+    tokio::task::yield_now().await;
+    drop(blocker);
+    assert_eq!(client.in_flight(), [0]);
+    engines[0].pause_input(false).await;
+    assert!(abort.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if engines[0].next_received().await == EngineRequest::Abort(vec!["r".into()]) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the original send must still abort the dropped request");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while let Some(message) = engines[0].received.recv().await {
+                if message == EngineRequest::Abort(vec!["r".into()]) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "stream drop must not race the pending send with a second wire abort"
+    );
+}
+
+#[tokio::test]
+async fn abort_engine_unsent_abort_is_retried_when_the_stream_drops() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    for (interrupted, drop_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (client, mut engines) = connect_silent(1).await;
+        let mut stream = client.generate(request("r", None)).await.unwrap();
+        next(&mut stream).await.unwrap().unwrap();
+        assert!(matches!(
+            engines[0].next_received().await,
+            EngineRequest::Add(_)
+        ));
+        engines[0].pause_input(true).await;
+        // Real socket backpressure prevents the abort send from completing.
+        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+            input_ids: Some(vec![i32::MAX; 1_000_000]),
+            ..request("blocker", None)
+        }));
+        assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut abort = Box::pin(client.abort_engine("r"));
+        assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut stream = Some(stream);
+        if drop_first {
+            drop(stream.take());
+            assert_eq!(client.in_flight(), [1]);
+            tokio::task::yield_now().await;
+        }
+        if interrupted {
+            drop(abort);
+        } else {
+            assert!(matches!(abort.await, Err(Error::SendTimeout { .. })));
+        }
+        assert_eq!(client.in_flight(), [if drop_first { 1 } else { 2 }]);
+        drop(stream);
+        assert_eq!(client.in_flight(), [1]);
+        drop(blocker);
+        assert_eq!(client.in_flight(), [0]);
+        engines[0].pause_input(false).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engines[0].next_received().await == EngineRequest::Abort(vec!["r".into()]) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stream drop must abort a request whose abort send did not complete");
+    }
+}
+
+#[tokio::test]
 async fn abort_before_the_first_output_reports_the_submitted_prompt_length() {
     let (client, _engines) = connect_silent(1).await;
     let stream = client.generate(request("r", Some(0))).await.unwrap();
@@ -500,54 +686,70 @@ async fn a_finish_during_abort_send_preserves_a_later_local_owner() {
         task::Poll,
     };
 
-    let (client, engines) = connect_silent(2).await;
-    let mut old = client.generate(request("r", None)).await.unwrap();
-    next(&mut old).await.unwrap().unwrap();
-    engines[0].pause_input(true).await;
-    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
-        data_parallel_rank: Some(0),
-        input_ids: Some(vec![i32::MAX; 1_000_000]),
-        ..request("blocker", None)
-    }));
-    assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
-        .await
-        .is_pending());
-    let mut abort = Box::pin(client.abort("r"));
-    assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
-        .await
-        .is_pending());
+    for retain_stream in [false, true] {
+        let (client, mut engines) = connect_silent(2).await;
+        let mut old = client.generate(request("r", None)).await.unwrap();
+        next(&mut old).await.unwrap().unwrap();
+        engines[0].pause_input(true).await;
+        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(0),
+            input_ids: Some(vec![i32::MAX; 1_000_000]),
+            ..request("blocker", None)
+        }));
+        assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut abort = Box::pin(async {
+            if retain_stream {
+                client.abort_engine("r").await
+            } else {
+                client.abort("r").await
+            }
+        });
+        assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+            .await
+            .is_pending());
 
-    // Output completion wins while the abort send waits.
-    engines[0].output("r", 2, Some("length")).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.in_flight()[0] != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // Deliberate reuse tests local cleanup only. Put the replacement on a
-    // different engine so the old wire abort cannot name its remote owner.
-    let mut replacement = Box::pin(client.generate(TokenizedGenerateReqInput {
-        data_parallel_rank: Some(1),
-        ..request("r", None)
-    }));
-    let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
-    assert_eq!(client.in_flight(), [1, 1]);
-    drop(old); // The abort still keeps the old sender alive.
-    assert_eq!(client.in_flight(), [1, 1]);
-    drop(blocker);
-    engines[0].pause_input(false).await;
-    assert!(abort.await.unwrap());
-    let mut later = match first_poll {
-        Poll::Ready(result) => result.unwrap(),
-        Poll::Pending => replacement.await.unwrap(),
-    };
-    assert_eq!(next(&mut later).await.unwrap().unwrap().output_ids, [1001]);
-    assert_eq!(client.in_flight(), [0, 1]);
-    engines[1].output("r", 2, Some("length")).await;
-    assert_eq!(collect(later).await[0].output_ids, [1002]);
-    assert_eq!(client.in_flight(), [0, 0]);
+        // Output completion wins while the abort send waits.
+        engines[0].output("r", 2, Some("length")).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.in_flight()[0] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Deliberate reuse tests local cleanup only. Put the replacement on a
+        // different engine so the old wire abort cannot name its remote owner.
+        let mut replacement = Box::pin(client.generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(1),
+            ..request("r", None)
+        }));
+        let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
+        assert_eq!(client.in_flight(), [1, 1]);
+        drop(old); // The abort still keeps the old sender alive.
+        assert_eq!(client.in_flight(), [1, 1]);
+        drop(blocker);
+        engines[0].pause_input(false).await;
+        assert!(abort.await.unwrap());
+        let mut later = match first_poll {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => replacement.await.unwrap(),
+        };
+        assert_eq!(next(&mut later).await.unwrap().unwrap().output_ids, [1001]);
+        assert_eq!(client.in_flight(), [0, 1]);
+        assert!(matches!(
+            engines[1].next_received().await,
+            EngineRequest::Add(_)
+        ));
+        drop(later);
+        assert_eq!(client.in_flight(), [0, 0]);
+        assert_eq!(
+            engines[1].next_received().await,
+            EngineRequest::Abort(vec!["r".into()]),
+            "the old send must not mark the replacement admission as already aborted"
+        );
+    }
 }
 
 #[tokio::test]

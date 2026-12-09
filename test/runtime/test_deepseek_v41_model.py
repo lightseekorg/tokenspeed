@@ -108,6 +108,9 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     v41_quantize_fp8,
 )
 from tokenspeed.runtime.models.deepseek_v41_engram import (
+    DeepseekV41Engram,
+    EngramHostAlloc,
+    EngramPrefetch,
     is_engram_embed_checkpoint_name,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -658,6 +661,7 @@ def test_decoder_layer_requires_explicit_forward_mode():
             pending_post=None,
             allow_ffn_reduce_fusion=False,
             capture_input=False,
+            engram_prefetch=None,
         )
 
 
@@ -747,7 +751,7 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
         "supports_all_reduce_mhc_norm",
     ):
         monkeypatch.setattr(v41, name, forbidden)
-    residual, pre_out, pending_out, tap = layer(
+    residual, pre_out, pending_out, tap, engram_rows = layer(
         hidden,
         pre,
         positions,
@@ -756,9 +760,10 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
         pending_post=pending,
         allow_ffn_reduce_fusion=True,
         capture_input=True,
+        engram_prefetch=None,
     )
     assert residual.shape == (0, 4, config.hidden_size)
-    assert pre_out.shape == (0, 4) and pending_out is None
+    assert pre_out.shape == (0, 4) and pending_out is None and engram_rows is None
     torch.testing.assert_close(tap, completed.mean(1) if tokens else hidden[:, 0, :])
     assert events == (["global_kv"] if tokens else []) + (
         ["ffn"] if owns_ep or attention_dp or not tokens else []
@@ -1294,13 +1299,15 @@ def test_scale_expansion_then_tp_and_merged_sharding():
 
 def _complete_layer(layer, *args, pending_post=None):
     """Materialize a standalone layer so tests compare its full HC output."""
-    residual, pre, pending, tap = DeepseekV41DecoderLayer.forward(
+    residual, pre, pending, tap, engram_rows = DeepseekV41DecoderLayer.forward(
         layer,
         *args,
         pending_post=pending_post,
         allow_ffn_reduce_fusion=False,
         capture_input=False,
+        engram_prefetch=None,
     )
+    assert engram_rows is None
     return (residual if pending is None else pending.finish(residual)), pre, None, tap
 
 
@@ -1724,6 +1731,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         hc_eps=1e-6,
         hc_sinkhorn_iters=20,
         hc_stream_fork=v41.StreamFork(torch.cuda.Stream() if has_stream else None),
+        engram_prefetch_fork=v41.StreamFork(None),
         attn=Attention(),
         ffn=FFN(),
         attn_norm=norm(),
@@ -2148,7 +2156,7 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
     def run():
         residual, pre, pending = initial, initial_pre, None
         for i, layer in enumerate(layers):
-            residual, pre, pending, tap = layer(
+            residual, pre, pending, tap, engram_rows = layer(
                 residual,
                 pre,
                 positions,
@@ -2157,7 +2165,9 @@ def test_cross_layer_reduction_uses_consumer_norm(monkeypatch, fusion, mode):
                 pending_post=pending,
                 allow_ffn_reduce_fusion=i == 0,
                 capture_input=i == 1,
+                engram_prefetch=None,
             )
+            assert engram_rows is None
         return pending.finish(residual), pre, tap
 
     admitted = mode.is_decode() and fusion != "unavailable"
@@ -2523,6 +2533,126 @@ def test_decode_forward_builds_index_geometry_ahead_of_its_layers(monkeypatch, m
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.EXTEND])
+def test_cuda_layer_gathers_next_engram_rows_beside_its_ffn(monkeypatch, mode):
+    """Verify next-layer Engram prefetch overlaps FFN in eager and graphs.
+
+    Checks that the layer before an Engram layer gathers MXFP8 rows on the HC
+    stream while its FFN runs, produces bit-for-bit identical layer and Engram
+    outputs to non-prefetched execution, and joins inside decode and prefill
+    captured graph segments.
+    """
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    torch.manual_seed(5)
+    config = _config()
+    rows = 5
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        layer = DeepseekV41DecoderLayer(
+            config,
+            _mapping(0, 1, 1),
+            0,
+            v41._ced_decoder_start(config),
+            None,
+            "layers.0",
+            None,
+            torch.cuda.Stream(),
+            None,
+        )
+        _initialize(layer)
+    engram = DeepseekV41Engram(
+        config,
+        1,
+        _mapping(0, 1, 1),
+        v41_mxfp8_config(_quant()),
+        "model.layers.1.engram",
+        "cuda",
+        EngramHostAlloc("shared", "mmap", "writer"),
+    )
+    _initialize(engram)
+    engram.wkv.quant_method.process_weights_after_loading(engram.wkv)
+    ids = torch.randint(0, 72, (rows, engram.n_hash_cols), device="cuda")
+    if not engram.serves_mxfp8_rows(ids):
+        pytest.skip("wkv keeps BF16 weights on this GPU")
+    residual = torch.randn(
+        rows, 4, config.hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    pre = torch.rand(rows, 4, device="cuda")
+    positions = torch.arange(rows, device="cuda")
+    ctx = _ctx(_Backend(positions, torch.zeros_like(positions)), rows, mode)
+
+    def run(prefetch):
+        hidden, ffn_pre, pending, _, engram_rows = DeepseekV41DecoderLayer.forward(
+            layer,
+            residual,
+            pre,
+            positions,
+            None,
+            ctx,
+            pending_post=None,
+            allow_ffn_reduce_fusion=False,
+            capture_input=False,
+            engram_prefetch=EngramPrefetch(engram, ids) if prefetch else None,
+        )
+        return pending.finish(hidden), ffn_pre, engram_rows
+
+    def assert_rows(engram_rows):
+        codes, scales = engram.mxfp8_rows(ids)
+        assert torch.equal(engram_rows[0].view(torch.uint8), codes.view(torch.uint8))
+        assert torch.equal(engram_rows[1], scales)
+
+    expected_hidden, expected_pre, unrequested = run(False)
+    hidden, ffn_pre, engram_rows = run(True)
+    assert unrequested is None
+    assert torch.equal(hidden, expected_hidden) and torch.equal(ffn_pre, expected_pre)
+    assert_rows(engram_rows)
+    hc_states = torch.randn(
+        rows, 4, config.hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    mask = torch.ones(rows, dtype=torch.bool, device="cuda")
+    assert torch.equal(
+        engram(hc_states, ids, mask, query_shard=None, prefetched=engram_rows),
+        engram(hc_states, ids, mask, query_shard=None),
+    )
+
+    with active_forward(ctx):
+        if mode.is_decode():
+            capture_stream = torch.cuda.Stream()
+            graph = torch.cuda.CUDAGraph()
+            capture = torch.cuda.graph(graph, stream=capture_stream)
+            replay = graph.replay
+        else:
+            capture = BreakableCapture(
+                run_segments_while_capturing=True,
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                ),
+            )
+            capture_stream = capture.stream
+            replay = capture.replay
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(capture_stream):
+            for _ in range(2):
+                run(True)
+        capture_stream.synchronize()
+        with capture:
+            captured = run(True)
+        for _ in range(2):
+            ids.copy_(torch.randint(-1, 73, ids.shape, device="cuda"))
+            residual.normal_()
+            replay()
+            torch.cuda.synchronize()
+            assert_rows(captured[2])
+            eager_hidden, eager_pre, _ = run(False)
+            torch.testing.assert_close(captured[0], eager_hidden, atol=0.03, rtol=0.02)
+            torch.testing.assert_close(captured[1], eager_pre, atol=0.03, rtol=0.02)
+
+
 def test_full_40_layer_backbone_engram_and_final_mix(monkeypatch):
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     torch.manual_seed(7)
@@ -2560,8 +2690,8 @@ def test_full_40_layer_backbone_engram_and_final_mix(monkeypatch):
     assert [call[0] for call in backend.calls] == list(range(40))
     assert sorted(backend.global_writes) == [2, 8, 14, 20]
     assert all(torch.isfinite(actual).flatten())
-    h, last_pre, pending, tap = captured[0]
-    assert tap is None and pending.reduce_group is None
+    h, last_pre, pending, tap, engram_rows = captured[0]
+    assert tap is None and engram_rows is None and pending.reduce_group is None
     h = pending.finish(h)
     torch.testing.assert_close(
         actual, _norm(v41_hc_pre(h, last_pre), model.norm.weight, 1e-20), rtol=0, atol=0
@@ -3256,7 +3386,7 @@ def test_cuda_swizzled_query_scales_match_canonical(monkeypatch, layer_id, rows)
             if isinstance(module, LinearBase):
                 module.quant_method.process_weights_after_loading(module)
         # Prepared for at least one layout its GEMM reads without a repack.
-        assert v41._scale_layouts(attn.wq_b) != frozenset({"canonical"})
+        assert v41.fp8_activation_scale_layouts(attn.wq_b) != frozenset({"canonical"})
         positions = torch.arange(6, device="cuda:0")
         requests = torch.zeros(6, dtype=torch.int64, device="cuda:0")
         x = torch.randn(6, 128, dtype=torch.bfloat16, device="cuda:0")
@@ -3288,7 +3418,7 @@ def test_cuda_swizzled_query_scales_match_canonical(monkeypatch, layer_id, rows)
 
         actual, actual_inputs = run()
         monkeypatch.setattr(
-            v41, "_scale_layouts", lambda layer: frozenset({"canonical"})
+            v41, "fp8_activation_scale_layouts", lambda layer: frozenset({"canonical"})
         )
         expected, expected_inputs = run()
         # Narrowing selects rows of the scales, which only canonical allows.
@@ -6294,3 +6424,222 @@ def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
             atol=2e-3,
             rtol=2e-3,
         )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@torch.inference_mode()
+def test_ratio1_wkv_weights_proj_in_place_refresh_and_parity(device):
+    """Verify fused ratio-1 wkv + weights_proj parity and in-place refresh."""
+    if device != "cpu" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    config = _config()
+    torch.manual_seed(53)
+    with torch.device(device):
+        ratio2 = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            v41._ced_decoder_start(config),
+            None,
+            "layers.2.attn",
+            aux_stream=None,
+        )
+        ratio1 = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            20,
+            v41._ced_decoder_start(config),
+            None,
+            "layers.20.attn",
+            aux_stream=None,
+        )
+    _initialize(ratio2)
+    _initialize(ratio1)
+    ratio2.prepare_wkv_weights_proj()
+    ratio1.prepare_wkv_weights_proj()
+    assert ratio2.fused_wkv_weights_proj is None
+    assert ratio1.fused_wkv_weights_proj is not None
+    assert "fused_wkv_weights_proj" not in ratio1.state_dict()
+    addr = ratio1.fused_wkv_weights_proj.data_ptr()
+
+    positions = torch.arange(8, device=device)
+    requests = torch.zeros_like(positions)
+    x = torch.randn(8, config.hidden_size, dtype=torch.bfloat16, device=device)
+    b_fused = _Backend(positions, requests)
+    got = ratio1(positions, x, _ctx(b_fused, 8, ForwardMode.EXTEND), reduce_output=True)
+
+    ratio1.fused_wkv_weights_proj = None
+    b_ref = _Backend(positions, requests)
+    ref = ratio1(positions, x, _ctx(b_ref, 8, ForwardMode.EXTEND), reduce_output=True)
+    torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        b_fused.calls[-1][4], b_ref.calls[-1][4], rtol=1e-2, atol=1e-2
+    )
+
+    # ShardedStateLoader refresh updates the same buffer address in place.
+    ratio1.prepare_wkv_weights_proj()
+    addr = ratio1.fused_wkv_weights_proj.data_ptr()
+    with torch.no_grad():
+        ratio1.compressor.wkv.weight.add_(0.05)
+        ratio1.indexer.weights_proj.weight.sub_(0.02)
+    ratio1.prepare_wkv_weights_proj()
+    assert ratio1.fused_wkv_weights_proj.data_ptr() == addr
+    b_after = _Backend(positions, requests)
+    got_after = ratio1(
+        positions, x, _ctx(b_after, 8, ForwardMode.EXTEND), reduce_output=True
+    )
+    saved = ratio1.fused_wkv_weights_proj
+    ratio1.fused_wkv_weights_proj = None
+    b_after_ref = _Backend(positions, requests)
+    ref_after = ratio1(
+        positions, x, _ctx(b_after_ref, 8, ForwardMode.EXTEND), reduce_output=True
+    )
+    ratio1.fused_wkv_weights_proj = saved
+    torch.testing.assert_close(got_after, ref_after, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_dsv41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
+    """Verify aux_stream overlap and breakable capture match serial eager."""
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        active_forward,
+    )
+    from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+
+    monkeypatch.setitem(
+        global_server_args_dict, "disable_deepseek_v41_token_blacklist", True
+    )
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    config = _config()
+    config.hidden_size = 256
+    config.num_attention_heads = config.o_groups = config.index_n_heads = 2
+    config.head_dim, config.index_head_dim = 512, 128
+    config.qk_rope_head_dim, config.q_lora_rank = 64, 128
+    config.o_lora_rank = 128
+
+    torch.manual_seed(61)
+    with torch.device("cuda:0"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            20,
+            v41._ced_decoder_start(config),
+            v41_mxfp8_config(_quant()),
+            "layers.20.attn",
+            aux_stream=torch.cuda.Stream(),
+        )
+    _initialize(attn)
+    for module in attn.modules():
+        if isinstance(module, LinearBase):
+            module.quant_method.process_weights_after_loading(module)
+            if isinstance(
+                module.quant_method, (Fp8LinearMethod, v41._ReferenceFp8LinearMethod)
+            ):
+                module.quant_method.prepare_weight_scales(module)
+    attn.prepare_output_projections()
+    attn.prepare_wkv_weights_proj()
+
+    backend = _backend("cuda:0", 2)
+    tables = _tables("cuda:0")
+    x = torch.randn(6, config.hidden_size, dtype=torch.bfloat16, device="cuda:0")
+
+    # Eager prefill with aux_stream overlap and fused ratio-1 projection.
+    backend.cache_pool.arena.buffer.zero_()
+    meta = _extend(backend, tables, [6], [0], [0], [6])
+    actual_overlap = attn(
+        meta.positions, x, _ctx(backend, 6, ForwardMode.EXTEND), reduce_output=True
+    )
+    ref_global = backend.cache_pool.global_kv(20).clone()
+
+    # Unfused serial baseline: no aux_stream overlap or fused projection.
+    saved_fused = attn.fused_wkv_weights_proj
+    saved_stream = attn.stream_fork.aux_stream
+    attn.fused_wkv_weights_proj = None
+    attn.stream_fork.aux_stream = None
+    backend.cache_pool.arena.buffer.zero_()
+    meta_ref = _extend(backend, tables, [6], [0], [0], [6])
+    expected_serial = attn(
+        meta_ref.positions, x, _ctx(backend, 6, ForwardMode.EXTEND), reduce_output=True
+    )
+    torch.testing.assert_close(actual_overlap, expected_serial, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        backend.cache_pool.global_kv(20), ref_global, rtol=0, atol=0
+    )
+
+    # Decode aux_stream overlap and fused ratio-1 projection match serial.
+    attn.fused_wkv_weights_proj = saved_fused
+    attn.stream_fork.aux_stream = saved_stream
+    decode_x = torch.randn(2, config.hidden_size, dtype=torch.bfloat16, device="cuda:0")
+    decode_before = backend.cache_pool.arena.buffer.clone()
+    backend.refresh_decode_metadata(
+        2,
+        1,
+        torch.tensor([0], device="cuda:0"),
+        torch.tensor([7], device="cuda:0"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=False,
+    )
+    backend.begin_indexer_forward()
+    decode_meta = backend.query_metadata(ForwardMode.DECODE)
+    decode_overlap = attn(
+        decode_meta.positions,
+        decode_x,
+        _ctx(backend, 2, ForwardMode.DECODE),
+        reduce_output=True,
+    )
+    decode_global = backend.cache_pool.global_kv(20).clone()
+
+    backend.cache_pool.arena.buffer.copy_(decode_before)
+    attn.fused_wkv_weights_proj = None
+    attn.stream_fork.aux_stream = None
+    backend.refresh_decode_metadata(
+        2,
+        1,
+        torch.tensor([0], device="cuda:0"),
+        torch.tensor([7], device="cuda:0"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=False,
+    )
+    backend.begin_indexer_forward()
+    decode_serial = attn(
+        decode_meta.positions,
+        decode_x,
+        _ctx(backend, 2, ForwardMode.DECODE),
+        reduce_output=True,
+    )
+    torch.testing.assert_close(decode_overlap, decode_serial, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        backend.cache_pool.global_kv(20), decode_global, rtol=0, atol=0
+    )
+
+    # Breakable captured prefill with fused projections matches serial eager.
+    attn.fused_wkv_weights_proj = saved_fused
+    attn.stream_fork.aux_stream = saved_stream
+    cap = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
+    with active_forward(_ctx(backend, 6, ForwardMode.EXTEND)):
+        cap.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(cap.stream):
+            for _ in range(2):
+                backend.cache_pool.arena.buffer.zero_()
+                capture_meta = _extend(backend, tables, [6], [0], [0], [6])
+                attn(
+                    capture_meta.positions,
+                    x,
+                    _ctx(backend, 6, ForwardMode.EXTEND),
+                    reduce_output=True,
+                )
+        cap.stream.synchronize()
+        backend.cache_pool.arena.buffer.zero_()
+        capture_meta = _extend(backend, tables, [6], [0], [0], [6])
+        ctx = _ctx(backend, 6, ForwardMode.EXTEND)
+        with active_forward(ctx), cap:
+            captured = attn(capture_meta.positions, x, ctx, reduce_output=True)
+    torch.testing.assert_close(captured, expected_serial, rtol=1e-2, atol=1e-2)

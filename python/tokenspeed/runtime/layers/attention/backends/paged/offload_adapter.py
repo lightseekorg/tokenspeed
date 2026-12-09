@@ -80,7 +80,7 @@ class KVOffloadAdapter:
         self.prepared.clear()
         self.engine.begin(requests, num_extends=num_extends, stream=stream)
 
-    def _seed(self, name, positions):
+    def _seed(self, name, positions, *, stream=None):
         """Seed offloaded short-prefix/ring rows using this group's page table."""
         group = self.groups[name]
         if group not in self.seeds:
@@ -95,7 +95,7 @@ class KVOffloadAdapter:
                 queries=self.config.queries,
                 cyclic=self.config.cyclic_tokens,
             )
-        self.engine.seed(name, *self.seeds[group])
+        self.engine.seed(name, *self.seeds[group], stream=stream)
 
     def offloads_layer(self, layer_id) -> bool:
         """Whether this layer consumes an offloaded plane."""
@@ -150,13 +150,14 @@ class KVOffloadAdapter:
     def prefetch(self, layer, topk, positions):
         """Schedule offloading loads for consumers of this producer's Top-K.
 
-        Seed on the execution stream, then enqueue each consumer's resolve
-        work on the engine prefetch stream. Its later prepare joins the event.
+        Compute seed addresses once on the execution stream, then enqueue each
+        consumer's seed, prepare, and resolve work on the engine prefetch
+        stream. Its later prepare joins the event.
         """
         if not self.config.overlap:
             return
         for name in self.consumers.get(layer.layer_id, ()):
-            self._seed(name, positions)
+            self._seed(name, positions, stream=self.engine.prefetch_stream)
             # The recipe validates equal history groups for shared selections.
             full = self.router.decode_write_locations.by_group[self.groups[name]]
             self.engine.prefetch(name, topk, positions, full)
