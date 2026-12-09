@@ -72,10 +72,11 @@ terminated on the turn-stop token. A repeated request reused 1,048,512 tokens.
 
 On eight B200 GPUs, the MXFP4 target answered 1,263 of 1,319 GSM8K test
 questions correctly (95.75%). Attaching DSpark gave 1,272 correct (96.44%).
-An independent SGLang reference run scored 1,267 (96.06%) on the same MXFP4 checkpoint.
+The independent SGLang run scored 1,267 (96.06%) on the same MXFP4 weights.
 All three runs used identical prompt token IDs, four examples per prompt,
 greedy decoding, thinking disabled, and a 1,024-token output cap.
 
 The Ergo EvalScope jobs in `test/ci/eval/` pin the checkpoints, dataset
-revision, evaluation package and generation settings. The BF16 Slurm jobs
-request sixteen GPUs across four nodes.
+revision, evaluation package and generation settings. On 16 GB200 GPUs across
+four nodes, the BF16 target scored 95.9% and the target with DSpark scored
+95.8% on the same test split.
