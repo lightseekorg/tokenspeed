@@ -28,6 +28,7 @@ from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.compile_monitor import triton_compile_hooks_paused
 from tokenspeed_kernel.ops.communication.mailbox import MailboxTarget
 from tokenspeed_kernel.ops.moe import (
     _bf16_routes_moe_apply,
@@ -3797,20 +3798,23 @@ def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
     compiled before, so a later count in a new class (e.g. an 848-row prefill
     tail at EP4, the m64/w4 tile) compiled for 14-28 s inside a serving step
     while the peers spun in the collective. Compiling launches nothing, so the
-    ranks need not call it together.
+    ranks need not call it together. The kernels take device templates as
+    constexprs, which the JIT compile hooks cannot serialize, so they compile
+    with the hooks paused; serving finds them compiled.
     """
     if workspace.variants_compiled:
         return
-    workspace.config.compile_variants(
-        workspace.heap,
-        state.w13_weight,
-        state.w2_weight,
-        state.w13_scale,
-        state.w2_scale,
-        w13_bias=state.w13_bias,
-        w2_bias=state.w2_bias,
-        inputs=workspace.inputs,
-    )
+    with triton_compile_hooks_paused():
+        workspace.config.compile_variants(
+            workspace.heap,
+            state.w13_weight,
+            state.w2_weight,
+            state.w13_scale,
+            state.w2_scale,
+            w13_bias=state.w13_bias,
+            w2_bias=state.w2_bias,
+            inputs=workspace.inputs,
+        )
     workspace.variants_compiled = True
 
 
