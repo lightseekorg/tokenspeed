@@ -74,7 +74,10 @@ def unsupported(dims: _dims.Dims) -> list[str]:
     pairs, hi = dims.inter // 2, _hi_pairs(dims.inter)
     if pairs < int(LO_PAIRS) or (hi and hi & (hi - 1)) or (pairs // 64) * 64 != pairs:
         # M5's LDS rows: 256 pairs, then a power of two, in parts of 64.
-        return [f"BF16 experts: inter {dims.inter} is not 512 plus a power of two"]
+        return [
+            f"BF16 experts: inter is {dims.inter}, and it must be 512 or 512 "
+            "plus a power of two that is at least 128"
+        ]
     return []
 
 
