@@ -95,6 +95,7 @@ def _swa_cache():
         (6, FLASH_TP4),
         (12, FLASH_TP4),
         (24, FLASH_TP4),
+        (48, FLASH_TP4),
         (6, Dims(hidden=H, inter=1152, world=2)),
     ],
 )
@@ -271,7 +272,7 @@ class _Front:
         torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("rows", [1, 6, 24])
+@pytest.mark.parametrize("rows", [1, 6, 24, 48])
 def test_entered_front_matches_regular_entry(rows):
     """Check an entered front against the regular entry.
 
@@ -375,9 +376,12 @@ def _check_index_query(f, x, weights, out, scale):
         ("full", 1, 1),
         ("full", 6, 6),
         ("full", 24, 6),
+        ("full", 48, 6),
         ("produce", 6, 6),
+        ("produce", 48, 6),
         ("reindex", 1, 1),
         ("reindex", 24, 6),
+        ("reindex", 48, 6),
     ],
 )
 def test_index_front_matches_regular_selection(kind, rows, group):
@@ -503,7 +507,7 @@ def _rms(x, w, eps):
     ).bfloat16()
 
 
-@pytest.mark.parametrize("ratio,rows", [(2, 1), (2, 6), (2, 24), (1, 6)])
+@pytest.mark.parametrize("ratio,rows", [(2, 1), (2, 6), (2, 24), (2, 48), (1, 6)])
 def test_kv_source_front_matches_regular_compressor(ratio, rows):
     """Check a KV source's front against the regular compressor.
 

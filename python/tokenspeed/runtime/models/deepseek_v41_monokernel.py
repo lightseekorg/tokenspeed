@@ -101,9 +101,11 @@ class DeepseekV41Monokernel:
         self.world = mapping.attn.tp_size
         # The top-k global rows a decode query attends (the attention core's).
         self.index_topk = int(model.config.index_topk)
-        # Up to 4 requests' DSpark verify blocks: past 24 rows the launch's
-        # down projection (a weight stream a row's pick) falls behind the
-        # regular path's sorted MoE, which streams each expert once.
+        # Up to 4 requests' DSpark verify blocks. The launches serve 48 rows,
+        # but past 24 their up and down projections (a weight stream a unit
+        # of an expert's picks, and a row's pick) fall behind the regular
+        # path's sorted MoE, which streams each expert once: a C8 step took
+        # 20.96 ms against the regular path's 15.22 ms.
         self.rows = tuple(range(tokens_per_request, 25, tokens_per_request))
         if not self.rows:
             raise RuntimeError(
@@ -350,13 +352,14 @@ class DeepseekV41Monokernel:
         """
         return layer_id in self._front_mixes
 
-    def engram_joins(self, layer_id: int) -> bool:
+    def engram_joins(self, layer_id: int, rows: int) -> bool:
         """Whether a layer's launch can end with the next Engram write.
 
-        Whether layer ``layer_id``'s launch can end with the next layer's
-        Engram write and its attention boundary (:attr:`engram_inputs`).
+        Whether layer ``layer_id``'s launch of ``rows`` rows can end with
+        the next layer's Engram write and its attention boundary
+        (:attr:`engram_inputs`): the write serves up to 32 rows.
         """
-        return layer_id in self._engram_joining
+        return layer_id in self._engram_joining and rows <= 32
 
     def joins(self, layer_id: int) -> bool:
         """Whether layer ``layer_id``'s launch can end with the next layer's
@@ -474,8 +477,9 @@ class DeepseekV41Monokernel:
                         core_widths=core_widths,
                         engram_tail=False,
                     )
-            # The launches before an Engram layer: their own core widths.
-            for i in sorted(self._engram_joining):
+            # The launches before an Engram layer: their own core widths (the
+            # Engram write serves up to 32 rows).
+            for i in sorted(self._engram_joining) if r <= 32 else ():
                 deepseek_v41_ffn_compile(
                     self.layers[i],
                     r,

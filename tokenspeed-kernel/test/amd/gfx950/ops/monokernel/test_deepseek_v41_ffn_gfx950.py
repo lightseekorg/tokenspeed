@@ -101,6 +101,7 @@ CASES = [
     (24, 6, True, False),
     (6, 6, False, True),
     (12, 6, False, True),
+    (48, 6, False, True),
 ]
 
 
