@@ -2274,7 +2274,13 @@ class KimiLinearMoEGate(nn.Module):
 
     @staticmethod
     def gather_columns(block: torch.Tensor, group: tuple[int, ...]) -> torch.Tensor:
-        """All-gather the ranks' expert blocks into the full logits."""
+        """All-gather the ranks' expert blocks into the full logits.
+
+        The result may alias the gather backend's workspace for this (group,
+        width), which the next gather of the same width reuses, so consume it on
+        the issuing stream before that gather. Its width differs from the
+        latent's, so the two gathers in flight use separate workspaces.
+        """
         # FP32 logits travel as BF16 pairs, so the gather moves their bits unchanged.
         return all_gather(block.view(torch.bfloat16), group, dim=-1).view(torch.float32)
 

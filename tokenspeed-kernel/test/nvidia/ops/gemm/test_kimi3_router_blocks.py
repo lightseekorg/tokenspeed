@@ -67,10 +67,18 @@ def test_router_blocks_match_the_whole_router(m: int, ranks: int) -> None:
     torch.testing.assert_close(blocks, reference, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(whole, reference, rtol=1e-4, atol=1e-4)
     # Selection is where a logit difference would matter.
-    bias = torch.randn(KIMI3_ROUTER_SIZE, device="cuda") * 1e-3
+    generator = torch.Generator(device="cuda").manual_seed(m)
+    bias = torch.randn(KIMI3_ROUTER_SIZE, device="cuda", generator=generator) * 1e-3
     picked = torch.topk(blocks.sigmoid() + bias, 16, dim=-1).indices.sort(-1).values
     expected = torch.topk(whole.sigmoid() + bias, 16, dim=-1).indices.sort(-1).values
-    assert (picked != expected).any(-1).float().mean().item() <= 1e-3
+    # Experts 16 and 17 may swap only where their exact margin is within both errors.
+    exact = reference.double().sigmoid()
+    error = (blocks.double().sigmoid() - exact).abs().amax(-1)
+    error += (whole.double().sigmoid() - exact).abs().amax(-1)
+    top17 = torch.topk(exact + bias.double(), 17, dim=-1).values
+    clear = top17[:, 15] - top17[:, 16] > 2 * error
+    assert torch.equal(picked[clear], expected[clear])
+    assert clear.float().mean().item() >= 0.9
 
 
 @pytest.mark.parametrize("m", [128, 8192])
