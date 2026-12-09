@@ -358,11 +358,13 @@ def group_rows(plan, cand):
 
 
 @gluon.jit
-def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem):
+def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem, FRESH: gl.constexpr):
     """The cache pages of tiles ``t0 ..`` (``PAGE_TILES`` of them) of a Full
     row's isc task (tile ``t`` the 512 keys from ``first + t S 512``) into
     ``pages_smem``: entry ``8 (t - t0) + p`` the page of its keys ``64 p ..``
-    (-1 past the table)."""
+    (-1 past the table). With ``FRESH`` the keys load past the caches with
+    int32 byte offsets (:func:`load_cv`): a page past 2 GiB of the cache
+    traps instead of reading another page."""
     NW: gl.constexpr = gl.num_warps()
     ENTRIES: gl.constexpr = PAGE_TILES * (BLOCK_N // PAGE)
     pl: gl.constexpr = gl.BlockedLayout([ENTRIES // (64 * NW)], [64], [NW], [0])
@@ -373,6 +375,10 @@ def _load_pages(ops, row, first, S: gl.constexpr, t0, pages_smem):
         mask=column < ops.table_width,
         other=-1,
     )
+    if FRESH:
+        last = gl.max(gl.where(page < ops.num_pages, page, 0), axis=0)
+        if (last.to(gl.int64) + 1) * ops.page_stride > 2**31 - 1:
+            mailbox._trap()
     gl.barrier()
     pages_smem.store(page)
     gl.barrier()
@@ -439,7 +445,7 @@ def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
         gl.int32, [PAGE_TILES * (BLOCK_N // PAGE)], pl
     )
     if FULL:
-        _load_pages(ops, lead, first, S, 0, pages_smem)
+        _load_pages(ops, lead, first, S, 0, pages_smem, FRESH)
         rows = _tile_rows_lds(ops, pages_smem, 0, first, lead_end, lead_vis, layouts[2])
     else:
         rows = _tile_rows(ops, lead, first, lead_end, lead_vis, layouts[2])
@@ -499,7 +505,7 @@ def isc_stage(mb, task, ops, FRESH: gl.constexpr, STAGE: gl.constexpr):
             next_end = gl.where(step < tiles, lead_end, 0)
             if FULL:
                 if (step % PAGE_TILES == 0) & (step < tiles):
-                    _load_pages(ops, lead, first, S, step, pages_smem)
+                    _load_pages(ops, lead, first, S, step, pages_smem, FRESH)
                 nrows = _tile_rows_lds(
                     ops, pages_smem, step, next_tile, next_end, lead_vis, layouts[2]
                 )

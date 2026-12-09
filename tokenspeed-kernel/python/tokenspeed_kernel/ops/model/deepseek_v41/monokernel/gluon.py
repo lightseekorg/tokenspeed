@@ -477,9 +477,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             and select.slot_table.stride(1) == 1,
             "the selection's geometry",
         )
-        # The kernel addresses the index cache with int32 byte offsets (its
-        # buffer loads past the caches): a larger cache would wrap them.
-        _require(cache.numel() < 2**31, "an index cache under 2 GiB")
+        # A KV source's selection reads its index cache past the caches with
+        # int32 byte offsets: a page past 2 GiB of the cache traps (index.py).
         # The selection picks index.TOPK rows a query row.
         topk = int(_dsv41_index.TOPK)
         _require(
