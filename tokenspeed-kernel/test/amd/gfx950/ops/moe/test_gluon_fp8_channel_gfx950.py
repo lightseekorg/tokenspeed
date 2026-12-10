@@ -426,7 +426,15 @@ def test_tp8_public_operation_reference_and_changed_route_graph(
     weights = torch.rand(tokens, 8, device="cuda", generator=generator) * 0.37
 
     def apply(plan):
-        return moe_apply(plan, x, layer, None, topk_ids=ids, topk_weights=weights)
+        return moe_apply(
+            plan,
+            x,
+            layer,
+            None,
+            topk_ids=ids,
+            topk_weights=weights,
+            routing_staged=False,
+        )
 
     def bf16_projection_reference(a, b):
         # Gluon converts FP8 codes to BF16 before the matrix instruction.

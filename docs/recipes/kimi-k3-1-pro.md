@@ -50,7 +50,12 @@ For a deployment on 2 nodes with 4 GPUs each, the command adds the
 distributed-launch flags `--nnodes`, `--node-rank`, and `--dist-init-addr`.
 Replace `<first-node>:<port>` with the first node's address and a free port on
 it. On 2 nodes of 4 Vera Rubin (SM107) GPUs, the command also adds
-`--kv-parallel-size 8 --decode-context-parallel-size 8`.
+`--kv-parallel-size 8 --decode-context-parallel-size 8`. Its
+`--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64`
+captures a decode graph for each of 1 to 16 requests, so the Kimi-K3 decode
+chain runs 3 and 5 to 7 concurrent requests at their own 24 to 56 verify rows,
+and 9 to 15 requests run at their own 72 to 120 rows, instead of padding them
+to a larger graph.
 
 ### Tune NVIDIA prefill graphs
 
@@ -78,6 +83,23 @@ decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
 token of 8k- and 16k-token prompts by about 3.5%. However, this layout turns
 off the Kimi-K3 decode chain, which needs MoE EP 1, so 8 concurrent requests
 decode about 8% slower.
+
+### Optional: Prefill up to 16k tokens per forward
+
+On 2 nodes of 4 Vera Rubin (SM107) GPUs, the **16k prefill chunks** option in
+the builder adds `--chunked-prefill-size 16384 --max-prefill-tokens 16384`. It
+prefills up to 16,384 tokens per forward instead of the default 8,192, so a
+16k-token prompt runs as one forward instead of two. This cut the time to
+first token of 16k- and 32k-token prompts by about 8%, and the decode stall
+they cause by about as much. Prompts of up to 8k tokens and the decode step
+were unchanged, and the KV cache shrinks by about 0.56 GiB per GPU. Chunks above
+8,192 tokens run eager; the prefill graph buckets stop at 8,192 tokens either
+way.
+
+With `--prefill-decode-interval`, decode rounds can run between the chunks of
+a prompt, so a 16k chunk stalls the running decodes for one long forward
+instead of two short ones: about 0.44 s instead of about 0.25 s for a
+16k-token prompt, while that prompt's time to first token drops by 40 to 55%.
 
 ## Serve on AMD GPUs
 

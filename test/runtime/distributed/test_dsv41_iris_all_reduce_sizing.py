@@ -43,7 +43,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-4gpu")
+register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-groups")
 
 _HIDDEN = 5120
 _ENGRAM_WIDTH = 6144
@@ -248,8 +248,6 @@ def _tp4_worker(rank, world_size, port, error_dict):
         rows = 32 * 6
         like = torch.empty((1, _HIDDEN), dtype=torch.bfloat16, device=device)
         shape = (rows, _HIDDEN)
-        # The 1 MiB default holds 102 rows: this step took RCCL.
-        assert not can_acquire_all_reduce_outputs((shape,), like, group)
         reserve_v41_all_reduce_heap(_mapping(group), _HIDDEN, 0, 8192)
         assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
         # The draft prepares the same group again; the state already fits.

@@ -457,9 +457,9 @@ def _sigmoid_mul_kernel(
     x_addrs = x_ptr + row * hidden_dim + col
 
     if ENABLE_PDL:
-        # Wait for the predecessor's stores; release dependents immediately.
-        tl.extra.cuda.gdc_wait()
+        # Release dependents before waiting: they wait for this grid's stores.
         tl.extra.cuda.gdc_launch_dependents()
+        tl.extra.cuda.gdc_wait()
 
     x = tl.load(x_addrs, mask=mask).to(tl.float32)
     g = tl.load(gate_addrs, mask=mask).to(tl.float32)

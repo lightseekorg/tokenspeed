@@ -26,7 +26,13 @@ import importlib
 
 import pytest
 import torch
-from kda_retained_reference import prepare_history
+from kda_retained_reference import (
+    make_qkv_ring,
+    prepare_history,
+    replay_length,
+    retained_slot_state,
+    snapshot,
+)
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaRetainedHistory,
@@ -48,15 +54,12 @@ DECODE = importlib.import_module(
 from tokenspeed_kernel.ops.attention.kda._triton import retained as prepared
 from tokenspeed_kernel_amd.ops import _kda_records as records
 
-# The verify with the prepare ahead of it, then the commit's two launches.
+# The verify with the prepare ahead of it, then the commit's single launch.
 VERIFY_KERNELS = (
     getattr(DECODE, f"gluon_kda_fused_paged_verify_nostore_vmajor_{ARCH}"),
     prepared.retained_batched_prepare_kernel,
 )
-COMMIT_KERNELS = (
-    records.retained_batched_conv_kernel,
-    records.retained_batched_publish_kernel,
-)
+COMMIT_KERNELS = (records.retained_batched_commit_kernel,)
 KERNELS = VERIFY_KERNELS + COMMIT_KERNELS
 VERIFY = getattr(api, f"gluon_kda_retained_verify_{ARCH}")
 
@@ -133,7 +136,6 @@ def _case(
     graph=False,
     null_row=False,
     guard=False,
-    retain_input=True,
     arena_step=2,
     ended_rows=None,
     both_gates=False,
@@ -163,19 +165,21 @@ def _case(
     u = torch.randn(slot_count, heads, capacity, dim, device="cuda") * 0.02
     key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
     decay = torch.rand_like(key) * 0.2 + 0.7
-    # One accepted count per request slot. Rows that share the dense source
-    # page start with empty histories.
-    length = torch.full(
-        (slot_count, 1), initial_length, device="cuda", dtype=torch.int32
-    )
+    # One accepted count per request slot, beside its ring state (unseeded).
+    # Rows that share the dense source page start with empty histories.
+    length = replay_length(slot_count, pad=arena_step if strided else 0)
+    length.fill_(initial_length)
     if cross_page and batch > 1:
         length.zero_()
     if strided:
-        u, key, decay, length, live, slots = [
-            _arena(x, arena_step) for x in (u, key, decay, length, live, slots)
+        u, key, decay, live, slots = [
+            _arena(x, arena_step) for x in (u, key, decay, live, slots)
         ]
         source = _arena(source, arena_step)
     history = KdaRetainedHistory(u, key, decay, length, live, slots)
+    # Each slot's pre-convolution ring; the prepare seeds it from the source.
+    qkv_ring = make_qkv_ring(history, batch, 3 * heads * dim, width=width)
+    qkv_ring_rows = width + 3
     # Deliberately wrong live convolution must never affect a cross-page verify.
     if cross_page:
         conv[live.long()] = 11
@@ -202,7 +206,6 @@ def _case(
             torch.randint(-8, 9, (tokens, 3 * heads * dim), device="cuda").bfloat16()
             * 0.125
         )
-        original = torch.full_like(mixed, 17) if retain_input else mixed
         beta = torch.randn(tokens, heads, device="cuda").bfloat16()
         f_a = torch.randint(-2, 3, (tokens, dim), device="cuda").bfloat16() * 0.125
         f_b = torch.randint(-2, 3, (heads * dim, dim), device="cuda").bfloat16() * 0.125
@@ -238,9 +241,8 @@ def _case(
                 references.append(None)
         kwargs = dict(
             mixed_qkv=mixed,
-            original_qkv=original if retain_input else None,
+            qkv_ring=qkv_ring,
             conv_weights=weights,
-            conv_states=conv,
             raw_g=None if projected else gate,
             f_a_out=f_a if projected else None,
             f_b_weight=f_b if projected else None,
@@ -266,7 +268,7 @@ def _case(
 
             def verify_with_norm(**inputs):
                 retained = KdaRetainedRecords(
-                    original_qkv=inputs.pop("original_qkv"),
+                    qkv_ring=inputs.pop("qkv_ring"),
                     history=inputs.pop("retained_history"),
                     query_start_loc=inputs.pop("query_start_loc"),
                 )
@@ -285,13 +287,15 @@ def _case(
             verified = VERIFY
 
         def verify(**inputs):
-            # Serving readies the history before every verify round.
+            # Serving readies the history and the ring before every verify round.
             prepare_history(
                 inputs["state_pool"],
                 inputs["retained_history"],
                 inputs["read_indices"],
                 inputs["query_start_loc"],
                 draft_token_num=width,
+                conv=conv,
+                qkv_ring=inputs["qkv_ring"],
             )
             return verified(**inputs)
 
@@ -370,25 +374,35 @@ def _case(
                     atol=3e-6,
                     rtol=3e-5,
                 )
+        # Each live row's window follows its ring head, wrapping past the last
+        # ring row; the three rows before the head hold its convolution taps.
+        heads_at_verify = snapshot(history, batch)[:, 1].tolist()
         for r, ref in enumerate(references):
+            if ref is None:
+                continue
             begin, end = starts_list[r : r + 2]
-            target = (
-                mixed[begin:end]
-                if ref is not None or not retain_input
-                else torch.full_like(mixed[begin:end], 17)
+            slot, head = int(slots[r]), heads_at_verify[r]
+            kept = [(head + t) % qkv_ring_rows for t in range(end - begin)]
+            torch.testing.assert_close(
+                qkv_ring.rows[slot, kept], mixed[begin:end], atol=0, rtol=0
             )
-            torch.testing.assert_close(original[begin:end], target, atol=0, rtol=0)
+            past = [(head - 3 + i) % qkv_ring_rows for i in range(3)]
+            torch.testing.assert_close(
+                qkv_ring.rows[slot, past].T, expected_conv[r], atol=0, rtol=0
+            )
+
         records_before = [x.clone() for x in (u, key, decay)]
         dense_before = state.clone()
         counts = torch.full((batch,), accepted, device="cuda", dtype=torch.int32)
         length_before = length.clone()
         conv_before = conv.clone()
-        # Serving commits all layers in one batched launch pair; commit this
+        # Serving commits all layers in one batched launch; commit this
         # test's one layer as kda_retained_reference.commit does, building
-        # every argument before a CUDA graph captures the launches.
+        # every argument before a CUDA graph captures the launch.
         commit = resolve_kda_batched_retained_commit(
-            original.dtype, num_heads=heads, head_dim=dim, recurrent_layout="v_major"
+            mixed.dtype, num_heads=heads, head_dim=dim, recurrent_layout="v_major"
         )
+        qkv_ring_buf = qkv_ring.rows
         # Each row's request slot follows the record slots. With
         # ``ended_rows`` the request slots lie past the record slots and every
         # flag at a record slot's index is set. The listed rows' requests end
@@ -415,15 +429,16 @@ def _case(
             descriptors=torch.tensor(
                 [
                     [
-                        original.data_ptr(),
+                        qkv_ring_buf.data_ptr(),
                         conv.data_ptr(),
                         conv.shape[0],
-                        original.stride(0),
+                        qkv_ring_buf.stride(1),
                         conv.stride(0),
                         conv.stride(1),
                         conv.stride(2),
                         state.data_ptr(),
                         *state.stride(),
+                        qkv_ring_buf.stride(0),
                     ]
                 ],
                 device="cuda",
@@ -440,7 +455,8 @@ def _case(
             retained_correction=history.correction[:, None],
             retained_key=history.key[:, None],
             retained_decay=history.decay[:, None],
-            replay_length=history.length,
+            retained_slot_state=retained_slot_state(history),
+            prepared_round_state=snapshot(history, batch),
             request_slots=request_slots,
             request_stopped=request_stopped,
             draft_token_num=width,
@@ -448,7 +464,6 @@ def _case(
             num_heads=heads,
             head_dim=dim,
             conv_width=4,
-            activation_dtype=original.dtype,
             conv_state_dtype=conv.dtype,
             recurrent_state_dtype=state.dtype,
         )
@@ -494,6 +509,7 @@ def _case(
             dst = int(live[r])
             # The prepare folded a row shorter than the window as a full one.
             old = 0 if old_lengths[r] > capacity - width else old_lengths[r]
+
             if take:
                 expected[r] = references[r][1][take - 1]
             if take:
@@ -501,16 +517,29 @@ def _case(
                 expected_conv[r] = torch.cat(
                     (expected_conv[r], mixed[begin : begin + take].T), -1
                 )[:, -3:]
-            torch.testing.assert_close(conv[dst], expected_conv[r], atol=0, rtol=0)
             if r in ended:
                 # The records through this round's acceptance fold into the
-                # live page, and the record slot's count clears.
-                assert int(length[int(slots[r]), 0]) == 0
+                # live page, the ring's last three accepted inputs reach its
+                # convolution state, and both replay-state fields clear.
+                assert retained_slot_state(history)[int(slots[r])].tolist() == [0, 0]
+                torch.testing.assert_close(conv[dst], expected_conv[r], atol=0, rtol=0)
                 torch.testing.assert_close(
                     state[dst].float(), expected[r], atol=4e-6, rtol=4e-5
                 )
                 continue
             assert int(length[int(slots[r]), 0]) == old + take
+            assert int(retained_slot_state(history)[int(slots[r]), 1]) == (
+                (heads_at_verify[r] + take) % qkv_ring_rows + 1
+            )
+            # Continuing request: the ring's three rows before the published
+            # head hold the window, and the commit leaves the live page's
+            # convolution state as it was.
+            torch.testing.assert_close(conv[dst], conv_before[dst], atol=0, rtol=0)
+            published = int(retained_slot_state(history)[int(slots[r]), 1]) - 1
+            last = [(published - 3 + i) % qkv_ring_rows for i in range(3)]
+            torch.testing.assert_close(
+                qkv_ring.rows[int(slots[r]), last].T, expected_conv[r], atol=0, rtol=0
+            )
             torch.testing.assert_close(
                 _reconstruct(state[dst], history, int(slots[r]), old + take),
                 expected[r],
@@ -693,17 +722,17 @@ def test_retained_empty_and_null_rows():
     )
 
 
-def test_retained_input_owned_by_caller():
+def test_retained_ring_wraps_over_rounds():
+    """Five one-token rounds move the four-row ring's head past its last row."""
     _case(
-        8,
+        16,
         1,
         2,
-        (1,),
+        (1, 1, 1, 1, 1),
         cross_page=False,
         strided=False,
         projected=False,
         lower_bound=None,
-        retain_input=False,
     )
 
 
@@ -909,9 +938,8 @@ def test_retained_gfx950_verify_waves(width, batch, warps, monkeypatch):
                 width=7,
                 initial_length=1,
                 accepted_rounds=(7,),
-                retain_input=False,
             ),
-            id="no_original_qkv",
+            id="seven_tokens",
         ),
         # The eager warmup and the replay each prepare, so an overflowed
         # count would fold its records into the page twice.
@@ -974,9 +1002,11 @@ def test_retained_gfx950_head_verify_reads_past_int32_offsets(monkeypatch):
     pages = (1 << 31) // page_elements + 2
     far = pages - 1
     state = torch.empty(pages, heads, dim, dim, device="cuda")
-    conv = torch.empty(pages, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
     state[far].zero_()
-    conv[far].zero_()
+    qkv_ring = torch.zeros(
+        1, tokens + 3, 3 * heads * dim, device="cuda", dtype=torch.bfloat16
+    )
+    qkv_ring_heads = torch.tensor([3], device="cuda", dtype=torch.int32)
     zeros = torch.zeros(tokens, 3 * heads * dim, device="cuda", dtype=torch.bfloat16)
     correction = torch.zeros(1, heads, capacity, dim, device="cuda")
     retained_key = torch.zeros_like(correction)
@@ -984,9 +1014,9 @@ def test_retained_gfx950_head_verify_reads_past_int32_offsets(monkeypatch):
 
     output = DECODE._launch_kda_verify_gfx950(
         mixed_qkv=zeros,
-        original_qkv=None,
+        qkv_ring=qkv_ring,
+        qkv_ring_heads=qkv_ring_heads,
         conv_weights=torch.zeros(3 * heads * dim, 4, device="cuda"),
-        conv_pool=conv,
         raw_g=None,
         f_a_out=torch.zeros(tokens, dim, device="cuda", dtype=torch.bfloat16),
         f_b_weight=torch.zeros(dim, dim, device="cuda", dtype=torch.bfloat16),

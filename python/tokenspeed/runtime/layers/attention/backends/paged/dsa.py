@@ -546,7 +546,12 @@ class DSABackend(PagedAttentionBackend):
         # Owned KVP index-tile width in kernel pages; None means the page table's width.
         self._prefill_index_columns: int | None = None
         self.kpool_runtime = (
-            KPoolRuntime(spec.index_kpool, spec.index_topk)
+            KPoolRuntime(
+                spec.index_kpool,
+                spec.index_topk,
+                tp_group=self.attn_tp_group,
+                tp_rank=self.attn_tp_rank,
+            )
             if spec.index_kpool is not None
             else None
         )

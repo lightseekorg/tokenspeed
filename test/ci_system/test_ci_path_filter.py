@@ -556,6 +556,14 @@ def test_workflow_classifies_the_checkout_after_installing_pyyaml(
     runner_group, workflow_path
 ):
     workflow = load_yaml(REPO_ROOT / workflow_path)
+    pipeline = workflow["jobs"].get("pipeline")
+    if pipeline is not None:
+        assert pipeline["uses"] == "./.github/workflows/ci-pipeline.yml"
+        assert pipeline["with"]["runner_group"] == runner_group
+        shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")
+        names = [step.get("name") for step in shared["jobs"]["plan"]["steps"]]
+        assert names.index("Install plan dependency") < names.index("Plan tasks")
+        return
     steps = next(
         job["steps"]
         for job in workflow["jobs"].values()

@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class _GlooCommTransport:
@@ -70,7 +70,8 @@ class _GlooCommTransport:
     def __init__(self):
         self.gathered: list[torch.Tensor] = []
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         assert tuple(group) == (0, 1)
         assert tensor.device.type == "cpu"
         assert tensor.dtype == torch.bfloat16

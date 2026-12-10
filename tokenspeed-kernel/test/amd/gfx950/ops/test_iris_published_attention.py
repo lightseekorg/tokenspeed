@@ -168,7 +168,7 @@ def _published_worker(rank: int, port: int) -> None:
     dist.barrier()
     per_call = 8 * 28
     start = (2**31 - 1) // per_call * per_call
-    sharded._published_counts = [start] * 4
+    sharded._published_counts = [start] * len(sharded._published_counts)
     sharded.published_counters.fill_(start)
     torch.cuda.synchronize()
     dist.barrier()
