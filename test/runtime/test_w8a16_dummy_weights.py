@@ -48,17 +48,17 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 class _ExpertWeights(nn.Module):
-    def __init__(self, tp_size):
+    def __init__(self, tp_size, *, tp_rank, hidden_size, intermediate_size):
         super().__init__()
         self.quant_config = W8A16Fp8BlockConfig(ignored_layers=[])
         spec = MoELayerSpec(
             top_k=2,
             num_experts=4,
             num_local_experts=2,
-            hidden_size=256,
-            intermediate_size=512,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
             activation="swiglu",
-            tp_rank=tp_size - 1,
+            tp_rank=tp_rank,
             tp_size=tp_size,
             ep_rank=1,
             ep_size=2,
@@ -76,7 +76,12 @@ class _Model(nn.Module):
             params_dtype=torch.bfloat16,
             quant_config=W8A16Fp8BlockConfig(ignored_layers=[]),
         )
-        self.experts = _ExpertWeights(tp_size)
+        self.experts = _ExpertWeights(
+            tp_size,
+            tp_rank=tp_size - 1,
+            hidden_size=256,
+            intermediate_size=512,
+        )
         self.before_processing = None
 
     def pairs(self):
@@ -106,7 +111,9 @@ def test_dummy_loader_initializes_dense_and_expert_storage(
     with torch.device(device):
         model = _Model(tp_size)
     pointers = [p.data_ptr() for p in model.parameters()]
-    monkeypatch.setattr(loader, "_initialize_model", lambda *args: model)
+    monkeypatch.setattr(
+        loader, "_initialize_model", lambda model_config, load_config: model
+    )
     loaded = loader.DummyModelLoader(LoadConfig()).load_model(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         device_config=SimpleNamespace(device=device),
@@ -142,6 +149,117 @@ def test_dummy_loader_initializes_dense_and_expert_storage(
     expected = torch.full((3, 256), 32.0, device=device, dtype=torch.bfloat16)
     if device == "cuda":
         assert torch.equal(model.linear(x)[0], expected)
+
+
+def _publish_expert_checkpoint(model, intermediate_size, value):
+    hidden_size = model.w2_weight.shape[1]
+    block_rows = (intermediate_size + 127) // 128
+    block_cols = (hidden_size + 127) // 128
+    for expert in range(model.w2_weight.shape[0]):
+        for shard_id, weight, scale, shape, scale_shape in (
+            (
+                "w1",
+                model.w13_weight,
+                model.w13_weight_scale_inv,
+                (intermediate_size, hidden_size),
+                (block_rows, block_cols),
+            ),
+            (
+                "w3",
+                model.w13_weight,
+                model.w13_weight_scale_inv,
+                (intermediate_size, hidden_size),
+                (block_rows, block_cols),
+            ),
+            (
+                "w2",
+                model.w2_weight,
+                model.w2_weight_scale_inv,
+                (hidden_size, intermediate_size),
+                (block_cols, block_rows),
+            ),
+        ):
+            weight.weight_loader(
+                weight,
+                torch.full(shape, value, dtype=weight.dtype, device="cpu"),
+                shard_id,
+                local_expert_id=expert,
+            )
+            scale.weight_loader(
+                scale,
+                torch.ones(scale_shape, dtype=scale.dtype, device="cpu"),
+                shard_id,
+                local_expert_id=expert,
+            )
+
+
+def _expert_output(model, x):
+    weights = []
+    for codes, scales in (
+        (model.w13_weight, model.w13_weight_scale_inv),
+        (model.w2_weight, model.w2_weight_scale_inv),
+    ):
+        validate_w8a16_weights(codes, scales)
+        decoded = codes.float() * scales.repeat_interleave(
+            128, dim=-2
+        ).repeat_interleave(128, dim=-1)
+        weights.append(decoded.to(torch.bfloat16))
+    gate, up = (x @ weights[0].transpose(-2, -1)).chunk(2, dim=-1)
+    return (torch.nn.functional.silu(gate) * up) @ weights[1].transpose(-2, -1)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "intermediate_size,padded_size,tp_size",
+    [(192, 256, 1), (192, 256, 2), (320, 512, 4)],
+)
+def test_dummy_to_real_experts_clear_padding(
+    monkeypatch, device, intermediate_size, padded_size, tp_size
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    ispp = padded_size // tp_size
+    for rank in range(tp_size):
+        with torch.device(device):
+            model = _ExpertWeights(
+                tp_size, tp_rank=rank, hidden_size=128, intermediate_size=padded_size
+            )
+            cold = _ExpertWeights(
+                tp_size, tp_rank=rank, hidden_size=128, intermediate_size=padded_size
+            )
+        monkeypatch.setattr(
+            loader, "_initialize_model", lambda model_config, load_config: model
+        )
+        loader.DummyModelLoader(LoadConfig()).load_model(
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+            device_config=SimpleNamespace(device=device),
+        )
+        pointers = [p.data_ptr() for p in model.parameters()]
+        valid = min(ispp, max(0, intermediate_size - rank * ispp))
+        x = torch.ones(2, 3, 128, dtype=torch.bfloat16, device=device)
+        # Exercise publication through registered checkpoint loaders, including
+        # a TP tail and a rank whose entire shard is padding. Repeat the update
+        # to cover both zero and nonzero checkpoints after dummy startup.
+        for value in (0.0, 0.25):
+            _publish_expert_checkpoint(model, intermediate_size, value)
+            _publish_expert_checkpoint(cold, intermediate_size, value)
+            initialize_dummy_weights(model)
+            for actual, expected in zip(model.parameters(), cold.parameters()):
+                assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+            for padding in (
+                model.w13_weight[:, valid:ispp],
+                model.w13_weight[:, ispp + valid :],
+                model.w2_weight[:, :, valid:],
+            ):
+                assert torch.count_nonzero(padding.float()) == 0
+            actual = _expert_output(model, x)
+            assert torch.equal(actual, _expert_output(cold, x))
+            assert torch.isfinite(actual).all()
+            if value == 0.0 or valid == 0:
+                assert torch.count_nonzero(actual) == 0
+            else:
+                assert torch.count_nonzero(actual) > 0
+            assert pointers == [p.data_ptr() for p in model.parameters()]
 
 
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])

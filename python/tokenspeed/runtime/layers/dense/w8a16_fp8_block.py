@@ -34,6 +34,7 @@ from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
     initialize_w8a16_dummy_codes,
     initialize_w8a16_dummy_scales,
 )
+from tokenspeed.runtime.utils import set_weight_attrs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -67,8 +68,12 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
             params_dtype,
             **extra_weight_attrs,
         )
-        layer.weight.dummy_initializer = initialize_w8a16_dummy_codes
-        layer.weight_scale_inv.dummy_initializer = initialize_w8a16_dummy_scales
+        set_weight_attrs(
+            layer.weight, {"dummy_initializer": initialize_w8a16_dummy_codes}
+        )
+        set_weight_attrs(
+            layer.weight_scale_inv, {"dummy_initializer": initialize_w8a16_dummy_scales}
+        )
         self.kernel_plan = plan_w8a16_fp8_block_mm(
             input_size=input_size_per_partition,
             output_size=sum(output_partition_sizes),

@@ -61,6 +61,9 @@ weight tensors. Dense and expert weights receive finite random E4M3 codes in
 Initialization uses bounded CPU scratch and writes into the existing owners;
 the loader's later generic fill preserves both tensors. Real checkpoint loads
 and online updates replace these values normally and retain scale validation.
+Expert checkpoint loaders restore zero codes and unit scales in padding left
+unwritten by the checkpoint, including TP tail and entirely empty shards, so
+dummy values cannot contribute to inference after a real-weight update.
 
 ## Online updates and validation
 

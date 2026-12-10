@@ -26,11 +26,15 @@ from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 
 
 @torch.no_grad()
-def initialize_w8a16_dummy_codes(param, generator):
+def initialize_w8a16_dummy_codes(
+    param: torch.Tensor, generator: torch.Generator
+) -> None:
     """Fill finite E4M3 codes in place with bounded host scratch.
 
     CPU staging avoids retaining temporary GPU storage in the loader's
     memory-saver weights pool. Only the final FP8 bytes cross to the device.
+    A fresh CPU generator seeded from the supplied generator makes the bytes
+    reproducible across devices without advancing that generator's state.
     """
     values = param.view(-1)
     if not values.numel():
@@ -47,7 +51,9 @@ def initialize_w8a16_dummy_codes(param, generator):
 
 
 @torch.no_grad()
-def initialize_w8a16_dummy_scales(param, generator):
+def initialize_w8a16_dummy_scales(
+    param: torch.Tensor, generator: torch.Generator
+) -> None:
     """Keep decoded dummy weights within the ordinary loader's +/-1e-3 range."""
     param.fill_(1e-3)
 
