@@ -60,14 +60,32 @@ class ErgoRoutedExperts(nn.Module):
     """Route tokens through sharded squared-ReLU experts and sum their outputs.
 
     Attributes:
-        gate_kernel, router_bias: Router projection and expert-selection bias.
-            Routing weights come from the uncorrected sigmoid scores.
-        expert_start, local_experts: First global ID and count of the experts
-            whose projection weights reside on this rank.
+        mapping: MoE parallel layout. EP partitions experts, TP shards their
+            intermediate channels, and the TP/EP group reduces their outputs.
+        eps: Epsilon for RMS-normalizing each expert's down-projected token row.
+        top_k: Number of routed experts selected per token.
+        routed_scaling_factor: Multiplier applied to the selected routing
+            weights after their normalization to unit sum.
+        num_experts: Total number of routed experts across EP ranks.
+        intermediate_size: Intermediate channel count per expert before TP sharding.
+        gate_kernel: BF16 weights that project token hidden states to FP32
+            router logits for all experts.
+        router_bias: FP32 bias added to the sigmoid scores for expert selection.
+            Routing weights come from the uncorrected scores.
+        local_experts: Number of consecutive experts assigned to this EP rank.
+        expert_start: Global expert ID of the first expert in the local
+            projection weights. Loading and routing use the range
+            ``[expert_start, expert_start + local_experts)``.
         up_proj, down_proj: Local expert projections in checkpoint layout.
-        up_proj_scale, down_proj_scale: Packed MXFP4 block scales, or None for BF16.
+        up_proj_scale, down_proj_scale: One E8M0 scale byte per 32 input channels
+            of each MXFP4 projection row, or None for BF16.
         expert_output_norm: Channel gains applied after the complete down
             projection and before the weighted sum.
+        norm_expert_start: Global expert ID of row zero in the normalization
+            gains. With TP size one, this equals ``expert_start`` and the loader
+            takes the local EP slice. With TP size greater than one, the offset
+            is zero because each rank loads all gains to normalize the
+            completed routes after the TP/EP reduction.
     """
 
     def __init__(self, config: ErgoConfig, mapping: Mapping, *, mxfp4: bool):

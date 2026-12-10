@@ -309,8 +309,8 @@ class ErgoDecoderLayer(nn.Module):
 class ErgoModel(nn.Module):
     """Ergo decoder with full-width, output-normalized sigmoid top-k experts.
 
-    A single pipeline stage holds complete token rows and the full KV history
-    for each local head. Dense TP and joint MoE TP/EP widths must divide the
+    A single pipeline stage holds complete token rows and each local head's
+    retained KV history. Dense TP and joint MoE TP/EP widths must divide the
     attention TP width so their reductions operate on the same token rows.
     The projections use BF16. The routed expert weights can also be loaded
     from the checkpoint's packed MXFP4 representation.
@@ -447,6 +447,10 @@ class ErgoForCausalLM(BaseCausalLM):
     """Serve Amazon Ergo checkpoints and expose residual taps to the drafter.
 
     Attributes:
+        model_cls: Selects ErgoModel as the decoder backbone.
+        logits_processor_cls: Selects ErgoLogitsProcessor for vocabulary scoring.
+        supports_aux_capture: True when the decoder can return post-layer
+            residuals requested by a drafter.
         model: Decoder backbone whose FP32 embedding and BF16 residual taps
             are available to the drafter.
         lm_head: Vocabulary projection shared with the drafter.
