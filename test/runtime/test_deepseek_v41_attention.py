@@ -894,6 +894,8 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
 def test_joint_query_matches_independent_projections_after_weight_reload():
+    from tokenspeed_kernel.ops.gemm import quantize_grouped_fp8_projection_input
+
     config = _config()
     config.q_lora_rank = 128
     with torch.device("npu"):
@@ -933,6 +935,16 @@ def test_joint_query_matches_independent_projections_after_weight_reload():
                     .npu()
                 )
                 main, index = attn._project_joint_query(latent)
+                codes, scale = quantize_grouped_fp8_projection_input(
+                    latent.unsqueeze(1)
+                )
+                prequantized = attn._project_joint_query(
+                    codes.squeeze(1), scale.squeeze(1).view(torch.uint8)
+                )
+                for got, expected in zip(prequantized, (main, index), strict=True):
+                    torch.testing.assert_close(
+                        got.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
                 for layer, combined in zip(layers, (main, index), strict=True):
                     expected, _ = layer(latent, block_scale=None, output_dtype=None)
                     torch.testing.assert_close(
