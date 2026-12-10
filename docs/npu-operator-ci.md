@@ -49,7 +49,7 @@ The workflow has the following triggers and execution boundaries:
 
 ### Change selection behavior
 
-The GitHub-hosted `plan` job of `.github/workflows/ascend-npu-tests.yml` checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/plan.py --selector npu`, which selects the operator tests with the manifest and the model tests with its NPU model paths, both through `test/ci_system/npu/changes.py`. Selection uses the same GitHub API change-list checks as the independent NPU workflow:
+The GitHub-hosted `plan` job of `.github/workflows/ascend-npu-tests.yml` checks out the event commit, runs the CPU-only API regression tests with `python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py`, and then runs `test/ci_system/plan.py --selector npu`, which selects the operator tests with the manifest and the model tests with its NPU model paths, both through `test/ci_system/npu/changes.py`. Selection uses the following GitHub API change-list checks:
 
 - **PRs:** Read every page of `/pulls/<number>/files` with 100 files per page. The current PR head and base must match the event before and after reading. The file count must remain stable and match the complete response. More than 3,000 files, duplicates, malformed paths, or partial responses fail selection.
 - **Pushes:** Read `/compare/<before>...<after>`. Both SHAs must be nonzero. Responses with 300 or more files fail because the compare API can truncate the list. Creating a branch with an all-zero `before` fails selection instead of guessing missing changes.

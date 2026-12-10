@@ -61,11 +61,17 @@ def action_step_script(step: dict, values: dict) -> tuple[str, dict]:
     for key, expression in (step.get("env") or {}).items():
         env[key] = values.get(expression.removeprefix("${{ ").removesuffix(" }}"), "")
     for expression, value in values.items():
-        script = script.replace("${{ " + expression + " }}", value)
+        script = script.replace(f"${{{{ {expression} }}}}", value)
     return script, env
 
 
 def plan_arguments(name: str) -> dict:
+    """Parse the plan.py command of a workflow's plan step.
+
+    Returns each option without its leading dashes and with ``_`` in place of
+    ``-``: ``stages`` as a list, and every other option's values joined into
+    one string.
+    """
     workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
     step = next(
         step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "plan"
