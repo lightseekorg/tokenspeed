@@ -2549,8 +2549,8 @@ def _multiplies_on_tensor_cores(
     """Whether a launch multiplies its tile by M on tensor cores (``tensor_product``).
 
     Whole-head tiles of an FP32 checkpoint with factored rows do, on GPUs
-    with tcgen05, once the grid holds more CTAs than SMs, for windows of at
-    least 4 tokens whose factored and history rows fit one warp's TMEM lanes.
+    with tcgen05, once the grid holds more CTAs than SMs, for windows of 4 to
+    8 tokens whose factored and history rows fit one warp's TMEM lanes.
     """
     sms, _ = _two_per_sm(device.index)
     small_rows = _round_up(2 * window, 16) + _round_up(max(capacity - window, 0), 16)
@@ -2559,6 +2559,8 @@ def _multiplies_on_tensor_cores(
         and factored
         # Each warp's squared-key and query sums wait in the 2 W^2 coefficient words.
         and window >= NORM_GROUPS
+        # The two chains' MMA columns share one TMEM allocation.
+        and 2 * _round_up(2 * window, 16) <= PRODUCT_TMEM_COLUMNS
         and small_rows <= 32
         and state_dtype == torch.float32
         and current_platform().is_blackwell

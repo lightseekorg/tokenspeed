@@ -558,14 +558,19 @@ def test_tensor_cores_take_whole_head_grids_of_more_ctas_than_sms(
     ctas = 2 * sms
     assert multiplies(DIM, ctas, 4, 16, True, torch.float32, device)
     assert not multiplies(DIM, ctas, 3, 16, True, torch.float32, device)
+    assert not multiplies(DIM, ctas, 9, 9, True, torch.float32, device)
     assert not multiplies(DIM, ctas, 8, 16, False, torch.float32, device)
     assert not multiplies(DIM, ctas, 8, 16, True, torch.bfloat16, device)
     assert not multiplies(DIM, ctas, 8, 25, True, torch.float32, device)
 
 
-@pytest.mark.parametrize("batch", [18, 40, 64])
+@pytest.mark.parametrize(
+    ("batch", "window"), [(18, 8), (40, 8), (64, 8), (40, 5), (64, 4)]
+)
 @pytest.mark.parametrize("history_length", [0, 5, 12])
-def test_tensor_core_product_matches_cuda_cores(batch, history_length, monkeypatch):
+def test_tensor_core_product_matches_cuda_cores(
+    batch, window, history_length, monkeypatch
+):
     """Grids of more whole-head CTAs than SMs multiply on tensor cores in TF32.
 
     Against the CUDA-core product of the same launch: ring rows, decays and
@@ -573,7 +578,7 @@ def test_tensor_core_product_matches_cuda_cores(batch, history_length, monkeypat
     their norms, and corrections and outputs by the TF32 rounding of the
     checkpoint and M.
     """
-    x = _inputs(batch, 8, seed=300 + batch + history_length)
+    x = _inputs(batch, window, seed=300 + batch + window + history_length)
     if not _takes_tensor_cores(x, 20):
         pytest.skip("requires tcgen05 and more whole-head CTAs than SMs")
     pool = x["state_pool"].clone()
@@ -596,7 +601,7 @@ def test_tensor_core_product_matches_cuda_cores(batch, history_length, monkeypat
     scale = corr_ref[written].abs().max()
     assert ((corr - corr_ref).abs() <= 2.0**-10 * scale).all()
     # Requests 1 and 2 are padding.
-    assert not out[8:24].any()
+    assert not out[window : 3 * window].any()
     # The norm rounds the core output to BF16 and its result again: two BF16 steps.
     out, out_ref = out.float(), out_ref.float()
     scale = out_ref.abs().max()
