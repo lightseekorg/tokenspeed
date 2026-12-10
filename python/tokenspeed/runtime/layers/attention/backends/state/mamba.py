@@ -387,6 +387,8 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
+        # Rows per request of the round's narrower verify graph (None: window).
+        self._verify_payload_width: int | None = None
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
 
     @property
@@ -872,15 +874,20 @@ class MambaAttnBackend(AttentionBackend):
         """Each request's parents of its ``nodes`` leading (verified) nodes."""
         if self.tree_verify is None:
             return None
-        return self.tree_verify.parent[:bs, :nodes]
+        return self.tree_verify.row_parent(bs, nodes)
 
     def _verify_ancestors(self, bs: int, nodes: int) -> torch.Tensor | None:
         """The draft tree's ancestor masks of the ``nodes`` leading nodes; a
         chain needs no runtime tree metadata."""
         if self.tree_verify is not None:
-            masks = self.tree_verify.mask.view(-1, self.tree_verify.num_nodes)
-            return masks[:bs, :nodes]
+            return self.tree_verify.row_ancestors(bs, nodes)
         return None
+
+    def set_verify_query_width(self, rows_per_request: int | None) -> None:
+        """The rows per request the round's verify graph forwards: its ReplaySSM
+        payload holds them request-major at that spacing (``None``: the
+        window). Cleared by the next verify metadata refresh."""
+        self._verify_payload_width = rows_per_request
 
     def _verify_node_states(self, bs: int, nodes: int) -> torch.Tensor | None:
         """Per-node recurrent states a ``nodes``-node tree verify writes, or
@@ -1045,11 +1052,17 @@ class MambaAttnBackend(AttentionBackend):
         )
         if self.replay_ssm:
             replay = self._gdn_replay
+            # A narrower verify wrote each request's payload rows at its own
+            # spacing (the scratch rows above keep the window's).
+            payload_width = self._verify_payload_width or draft_token_num
             if accepted_path is not None:
+                if payload_width != draft_token_num:
+                    # Accepted nodes are among each request's verified rows.
+                    accepted_path = accepted_path[:, :payload_width].contiguous()
                 # Replay reads the accepted tokens' payload rows in order from the window's front.
                 compact_window_rows(
                     self._replay_payload_addresses,
-                    self._replay_payload_rows[: bs * draft_token_num],
+                    self._replay_payload_rows[: bs * payload_width],
                     accepted_path,
                     row_bytes=replay.payload.shape[-1] * replay.payload.element_size(),
                 )
@@ -1065,7 +1078,7 @@ class MambaAttnBackend(AttentionBackend):
                 .to(torch.int32),
                 write_indices=dst_rows.view(copy_tables["num_layers"], bs),
                 accepted_length=steps,
-                draft_token_num=draft_token_num,
+                draft_token_num=payload_width,
                 geometry=replay.geometry,
                 state_dtype=replay.state_dtype,
             )
@@ -1080,6 +1093,7 @@ class MambaAttnBackend(AttentionBackend):
                 dst_row_strides=copy_tables["ssm_comp_stride"],
             )
         self._verify_commit_ctx = None
+        self._verify_payload_width = None
 
     def _cache_contract_state_blocks(
         self,
@@ -1669,6 +1683,8 @@ class MambaAttnBackend(AttentionBackend):
                     draft_token_num,
                     state_in_blocks_by_group,
                 )
+                # The drafter narrows it after this refresh (set_verify_query_width).
+                self._verify_payload_width = None
             else:
                 self._verify_commit_ctx = None
                 for group_id in self._state_groups():
@@ -2306,15 +2322,15 @@ class MambaAttnBackend(AttentionBackend):
                 f"num_householder={n} has no ReplaySSM draft-tree verify"
             )
         if is_target_verify:
-            # Verify scratch rows keep the full tree's spacing; a single
-            # request may verify fewer leading nodes (a narrower decode graph).
+            # Verify scratch rows keep the full tree's spacing; each request
+            # may verify fewer leading nodes (a narrower decode graph).
             window = self.speculative_num_draft_tokens
             batch_size = bs
             draft_token_num = seq_len // batch_size
-            if draft_token_num != window and batch_size != 1:
+            if draft_token_num * batch_size != seq_len or draft_token_num > window:
                 raise ValueError(
-                    f"a {draft_token_num}-node verify of a {window}-node tree "
-                    f"needs one request, got {batch_size}"
+                    f"{seq_len} verify rows do not split into {batch_size} requests "
+                    f"of at most {window} nodes"
                 )
             verify_traits = self._verify_kernel_traits(draft_token_num)
             state_in_blocks, state_out_blocks, conv_comp, ssm_comp = self.layer_state(
@@ -2346,6 +2362,9 @@ class MambaAttnBackend(AttentionBackend):
                 return fused_out
             output_indices = self.forward_metadata.mamba_output_indices
             conv_out = output_indices[:batch_size, :draft_token_num]
+            if batch_size > 1 and draft_token_num != window:
+                # The kernels take a request-major [bs, T] row grid.
+                conv_out = conv_out.contiguous()
             ring_output = self._verify_conv_from_ring(
                 mixed_qkv,
                 conv_weights,
