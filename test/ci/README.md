@@ -234,7 +234,9 @@ optional:
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
 pull requests the scan drops the task when every changed file is Markdown or
-lies under one of them. Pushes to `main` and manual runs keep every task. The
+lies under one of them. Pushes to `main` apply the same rule to
+`kernel-benchmark` tasks only, since such a push leaves the compared kernels
+unchanged. They and manual runs keep every other task. The
 per-commit kernel unit-test tasks list the runtime sources and runtime tests,
 so a pull request that changes only the runtime skips them. That holds because
 the kernel tests never import the runtime: the `kernel-tests-without-runtime`
