@@ -39,7 +39,7 @@ from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=20, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class DecoderRows:

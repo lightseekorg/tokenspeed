@@ -211,7 +211,13 @@ def test_fp8_channel_moe_matches_fp64(
     if use_tma_gather is None:
         plan = _plan(ispp=ispp, hidden=hidden, ep_size=ep_size)
         actual = kernel_moe_apply(
-            plan, x, layer, None, topk_weights=topk_weights, topk_ids=topk_ids
+            plan,
+            x,
+            layer,
+            None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            routing_staged=False,
         )
     else:
         actual = fp8_channel._triton_fp8_channel_moe_impl(
@@ -287,6 +293,7 @@ def test_fp8_channel_moe_above_512_tokens_matches_fp64(
         None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     expected = _moe_reference(
         x,
@@ -319,7 +326,13 @@ def test_fp8_channel_moe_graph_replay_matches_eager() -> None:
 
     def run():
         return kernel_moe_apply(
-            plan, x, layer, None, topk_weights=topk_weights, topk_ids=topk_ids
+            plan,
+            x,
+            layer,
+            None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            routing_staged=False,
         )
 
     eager = run()
@@ -368,6 +381,7 @@ def test_fp8_channel_moe_token_count_does_not_recompile() -> None:
             None,
             topk_weights=topk_weights[:tokens],
             topk_ids=topk_ids[:tokens],
+            routing_staged=False,
         )
 
     def key(tokens):

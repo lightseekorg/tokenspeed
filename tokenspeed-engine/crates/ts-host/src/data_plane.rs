@@ -896,8 +896,9 @@ fn run(
                     "event=ts_data_plane_execute_started"
                 );
             }
-            // The plan's remote stream goes out from the data plane's
-            // execution, once its device prerequisites are met.
+            // Stage the plan's device-ordered PD work (Decode receive, or
+            // Prefill layerwise chunks / deferred page-hold notices) before
+            // the Python data plane runs it.
             if let Some(streams) = streams {
                 streams.before_execute(&plan, forward.is_some())?;
             }

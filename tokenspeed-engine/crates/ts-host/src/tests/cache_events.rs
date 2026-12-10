@@ -608,3 +608,36 @@ fn a_contended_publication_handoff_is_bounded_and_reports_overflow() {
     assert_eq!(records.last().unwrap()["lost_observations"], 3);
     assert_eq!(records.last().unwrap()["evidence_valid"], false);
 }
+
+#[test]
+fn host_transfer_completion_keeps_batch_scope_and_rejects_unknown_fields() {
+    interpreter();
+    Python::attach(|py| {
+        let record = PyDict::new(py);
+        record.set_item("kind", "host_transfer").unwrap();
+        record.set_item("phase", "write_back").unwrap();
+        for (key, value) in [
+            ("operation_count", 2_u64),
+            ("elapsed_ns", 1500),
+            ("l2_rows", 3),
+            ("l2_bytes", 5_000_000_000),
+            ("pool_rows", 0),
+            ("pool_bytes", 0),
+        ] {
+            record.set_item(key, value).unwrap();
+        }
+        let result = completion(record.as_any()).unwrap();
+        assert_eq!(result["event"], "host_transfer_completed");
+        assert_eq!(result["scope"], "local_physical_batch");
+        assert_eq!(result["direction"], "d2h");
+        assert_eq!(result["elapsed_ns"], 1500);
+        assert_eq!(result["l2_bytes"], 5_000_000_000_u64);
+        record.set_item("phase", "snapshot_restore").unwrap();
+        assert_eq!(completion(record.as_any()).unwrap()["direction"], "h2d");
+        record.set_item("elapsed_ns", -1).unwrap();
+        assert!(completion(record.as_any()).is_err());
+        record.set_item("elapsed_ns", 1500).unwrap();
+        record.set_item("request_id", "not-one-request").unwrap();
+        assert!(completion(record.as_any()).is_err());
+    });
+}

@@ -28,6 +28,8 @@ from tokenspeed_kernel.ops.moe._cute_dsl import k3_decode_support
 MIB = 1 << 20
 # The experts kernel's table rows (``moe.experts.PREFETCH_ROWS``).
 ROWS = 8
+# Every row count the chain can bind.
+SERVED = tuple(range(1, k3_decode_support.MAX_ROWS + 1))
 
 
 def _bytes(n):
@@ -96,12 +98,12 @@ def test_next_attention_launches_group_row_counts_by_cap_and_carveout(monkeypatc
 
 def test_the_served_row_counts_take_one_next_attention_prefetch_each():
     """No row count gets both the in-kernel table and a side-stream launch."""
-    groups = prefetch.next_attention_groups(k3_decode_support.BATCHES)
+    groups = prefetch.next_attention_groups(SERVED)
     launched = [b for batches in groups.values() for b in batches]
-    ahead = prefetch.experts_ahead_caps(k3_decode_support.BATCHES)
+    ahead = prefetch.experts_ahead_caps(SERVED)
     assert len(launched) == len(set(launched))
     assert not set(launched) & set(ahead)
-    assert set(launched) | set(ahead) <= set(k3_decode_support.BATCHES)
+    assert set(launched) | set(ahead) <= set(SERVED)
 
 
 def test_attention_prefetches_keep_the_served_row_counts_they_turn_on(monkeypatch):
@@ -121,7 +123,7 @@ def test_the_front_weight_is_prefetched_once_per_served_row_count():
     o-projection while the attention core runs; a second prefetch of it after
     the o-projection exit only adds traffic beside the front GEMM.
     """
-    served = k3_decode_support.BATCHES
+    served = SERVED
     kda = set(prefetch.attention_moe_batches(False, served))
     mla = set(prefetch.attention_moe_batches(True, served))
     assert kda & mla

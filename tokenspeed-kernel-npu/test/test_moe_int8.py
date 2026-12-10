@@ -157,6 +157,7 @@ def test_w8a8_moe_uses_nz_weights_and_runs(smooth_quant: str) -> None:
         route_weights,
         topk_weights=route_weights,
         topk_ids=ids,
+        routing_staged=False,
     )
     torch.npu.synchronize()
     assert output.shape == x.shape

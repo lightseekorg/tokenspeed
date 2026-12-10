@@ -424,7 +424,12 @@ struct RankState {
     host_base: u64,
     scheduler: Arc<Mutex<Scheduler>>,
     peer: Peer,
-    disk: Option<(DiskTier, Memory, ScratchFile, HostLayout)>,
+    disk: Option<(
+        DiskTier,
+        Arc<parking_lot::Mutex<Memory>>,
+        ScratchFile,
+        HostLayout,
+    )>,
     acks: Vec<CacheEvent>,
     in_flight: HashMap<u64, DiskOpView>,
 }
@@ -516,7 +521,9 @@ impl DflashReplica {
                     rank
                 )));
                 let lcm_bytes = 2 * BLOCK_BYTES;
-                let host = Memory::map(HOST_LCM_BLOCKS * lcm_bytes).unwrap();
+                let host = Arc::new(parking_lot::Mutex::new(
+                    Memory::map(HOST_LCM_BLOCKS * lcm_bytes).unwrap(),
+                ));
                 let h_layout = host_layout(HOST_LCM_BLOCKS, width, rank);
                 let d_layout = host_layout(DISK_LCM_BLOCKS, width, rank);
                 let tier = DiskTier::start(
@@ -530,10 +537,14 @@ impl DflashReplica {
                             max_io_bytes: 1 << 20,
                             write_bytes_per_second: 1 << 30,
                         },
-                        host: HostBuffer {
-                            base: host.address(),
-                            len: host.size(),
+                        host: {
+                            let host = host.lock();
+                            HostBuffer {
+                                base: host.address(),
+                                len: host.size(),
+                            }
                         },
+                        host_owner: host.clone(),
                         host_layout: h_layout.clone(),
                         disk_layout: d_layout.clone(),
                         max_operations: 4,
@@ -749,7 +760,7 @@ impl DflashReplica {
                                 .owned_range(op.group_ids[row], op.host_blocks[row])
                                 .unwrap()
                             {
-                                host.write_at(range.offset, &vec![0u8; range.size]);
+                                host.lock().write_at(range.offset, &vec![0u8; range.size]);
                             }
                         }
                     }
@@ -843,7 +854,7 @@ impl DflashReplica {
                                         *b = tag.wrapping_add(((k * 3) & 0x7f) as u8);
                                     }
                                 }
-                                host.write_at(range.offset, &page);
+                                host.lock().write_at(range.offset, &page);
                                 self.on_disk.insert((r.rank, group, dblk), page);
                             }
                         }

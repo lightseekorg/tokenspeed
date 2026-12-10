@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "scheduler/kv_cache_events.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -118,6 +119,12 @@ struct CacheCoordinatorTestAccess {
 
     static const BoundaryTree& BoundaryTreeOf(const CacheCoordinator& coordinator) {
         return coordinator.store_.Boundaries();
+    }
+
+    using BoundaryRouteRefreshStats = CacheCoordinator::BoundaryRouteRefreshStats;
+    static std::vector<ContentHash> RefreshBoundaryRoutesWithStats(CacheCoordinator& coordinator, bool disk_enabled,
+                                                                   BoundaryRouteRefreshStats& stats) {
+        return coordinator.refreshBoundaryRoutesForTest(disk_enabled, stats);
     }
 
     static auto NodeEntries(const CacheCoordinator& coordinator, const BlockPool& pool, const ContentHash& hash) {
@@ -321,5 +328,13 @@ inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator
                                                    std::int32_t num_tokens) {
     return AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{num_tokens}});
 }
+
+struct KvEventPrefixViewTestAccess {
+    using ApplyStats = KvEventPrefixView::ApplyStats;
+    static KvEventBatch ApplyMutationsWithStats(KvEventPrefixView& view, std::span<const KvEventMutation> mutations,
+                                                ApplyStats& stats) {
+        return view.applyMutationsForTest(mutations, stats);
+    }
+};
 
 }  // namespace tokenspeed
