@@ -389,6 +389,7 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
 
     import tokenspeed_kernel.ops.communication.fabric as fabric
     import tokenspeed_kernel.ops.communication.iris as kernel_iris
+    import tokenspeed_kernel.platform as kernel_platform
 
     import tokenspeed.runtime.execution.distributed_initializer as initializer
 
@@ -430,8 +431,9 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
         initializer.pg_manager, "get_process_group", lambda backend, group: "pg"
     )
     monkeypatch.setattr(fabric, "gather_fabric_map", lambda: events.append("fabric"))
-    platform = SimpleNamespace(is_amd=amd, reserve_kernel_scratch=lambda gpu: None)
-    monkeypatch.setattr(initializer, "current_platform", lambda: platform)
+    monkeypatch.setattr(
+        kernel_platform, "current_platform", lambda: SimpleNamespace(is_amd=amd)
+    )
     monkeypatch.setattr(
         kernel_iris, "discover_iris_world", lambda: events.append("iris")
     )
