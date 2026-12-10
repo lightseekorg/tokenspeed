@@ -396,7 +396,25 @@ impl Frontend {
     /// Run a control operation, given as its wire frames (`zmq_wire`'s
     /// control encoding, without the type frame), on every engine; resolves
     /// to each engine's reply frames, in arrival order.
-    fn control<'py>(&self, py: Python<'py>, frames: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (frames, *, timeout_s=None))]
+    fn control<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Vec<Vec<u8>>,
+        timeout_s: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = timeout_s
+            .map(|seconds| {
+                Duration::try_from_secs_f64(seconds)
+                    .ok()
+                    .filter(|value| !value.is_zero())
+                    .ok_or_else(|| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "control timeout must be finite and positive",
+                        )
+                    })
+            })
+            .transpose()?;
         let request = match EngineRequest::from_frames(&request_frames(
             ts_wire::frames::REQ_TYPE_CONTROL,
             frames,
@@ -408,7 +426,11 @@ impl Frontend {
         };
         let client = self.client.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let replies = client.control(request).await.map_err(engine_error)?;
+            let replies = match timeout {
+                Some(timeout) => client.control_with_timeout(request, timeout).await,
+                None => client.control(request).await,
+            }
+            .map_err(engine_error)?;
             Ok(replies
                 .into_iter()
                 .map(|reply| {

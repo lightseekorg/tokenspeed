@@ -847,13 +847,54 @@ impl EngineClient {
     /// connection closes. A send failure closes the connection because a partial
     /// broadcast cannot be safely correlated with subsequent operations.
     pub async fn control(&self, request: ControlRequest) -> Result<Vec<ControlOutput>> {
+        self.control_owned(request, None).await
+    }
+
+    /// Bound queueing, sends and replies by one total budget. Before dispatch,
+    /// expiry leaves the connection usable. Once dispatched, expiry closes it
+    /// before releasing the operation turn: late replies have no request id.
+    /// The deadline belongs to the operation and survives caller cancellation.
+    pub async fn control_with_timeout(
+        &self,
+        request: ControlRequest,
+        timeout: Duration,
+    ) -> Result<Vec<ControlOutput>> {
+        if timeout.is_zero() {
+            return Err(Error::InvalidRequest(
+                "control timeout must be positive".into(),
+            ));
+        }
+        self.control_owned(request, Some(timeout)).await
+    }
+
+    async fn control_owned(
+        &self,
+        request: ControlRequest,
+        operation_timeout: Option<Duration>,
+    ) -> Result<Vec<ControlOutput>> {
+        let deadline = operation_timeout
+            .map(|budget| {
+                tokio::time::Instant::now()
+                    .checked_add(budget)
+                    .map(|deadline| (deadline, budget))
+                    .ok_or_else(|| Error::InvalidRequest("control timeout is too large".into()))
+            })
+            .transpose()?;
         self.shared.require(REQUEST_CONTROL)?;
         let tag = request.reply_tag();
         let turn = lock(&self.shared.control_turns)
             .entry(tag)
             .or_default()
             .clone();
-        let turn = turn.lock_owned().await;
+        let turn = match deadline {
+            Some((deadline, budget)) => tokio::time::timeout_at(deadline, turn.lock_owned())
+                .await
+                .map_err(|_| Error::ControlQueueTimeout {
+                    operation: tag,
+                    timeout: budget,
+                })?,
+            None => turn.lock_owned().await,
+        };
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
@@ -863,35 +904,50 @@ impl EngineClient {
         // Keep it on the client's runtime even if a caller uses another one.
         let operation = self.shared.runtime.spawn(async move {
             let _turn = turn;
-            let (done, replies) = oneshot::channel();
-            {
-                let mut controls = lock(&shared.controls);
-                // The client can close after the caller yields to this task.
-                // Serialize registration with close() clearing the waiters.
-                if let Some(reason) = shared.closed() {
-                    return Err(Error::Unavailable(reason));
+            let run = async {
+                let (done, replies) = oneshot::channel();
+                {
+                    let mut controls = lock(&shared.controls);
+                    // The client can close after the caller yields to this task.
+                    // Serialize registration with close() clearing the waiters.
+                    if let Some(reason) = shared.closed() {
+                        return Err(Error::Unavailable(reason));
+                    }
+                    controls.insert(
+                        tag,
+                        ControlWaiter {
+                            replies: Vec::new(),
+                            done,
+                        },
+                    );
                 }
-                controls.insert(
-                    tag,
-                    ControlWaiter {
-                        replies: Vec::new(),
-                        done,
-                    },
-                );
-            }
-            let frames = EngineRequest::Control(Box::new(request)).to_frames();
-            for engine in 0..shared.engines.len() {
-                if let Err(error) = shared.send(engine, frames.clone()).await {
-                    // Close on every send failure, including the first engine:
-                    // a timed-out send may still deliver frames, so we cannot
-                    // safely attribute late replies to another operation.
-                    shared.close(StreamError::Transport(error.to_string()));
-                    return Err(error);
+                let frames = EngineRequest::Control(Box::new(request)).to_frames();
+                for engine in 0..shared.engines.len() {
+                    if let Err(error) = shared.send(engine, frames.clone()).await {
+                        // Close on every send failure, including the first engine:
+                        // a timed-out send may still deliver frames, so we cannot
+                        // safely attribute late replies to another operation.
+                        shared.close(StreamError::Transport(error.to_string()));
+                        return Err(error);
+                    }
                 }
+                replies.await.map_err(|_| {
+                    Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
+                })
+            };
+            match deadline {
+                Some((deadline, budget)) => match tokio::time::timeout_at(deadline, run).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        shared.close(StreamError::ControlTimeout {
+                            operation: tag,
+                            timeout: budget,
+                        });
+                        Err(Error::Unavailable(shared.closed().expect("just closed")))
+                    }
+                },
+                None => run.await,
             }
-            replies.await.map_err(|_| {
-                Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
-            })
         });
         operation.await.unwrap_or_else(|error| {
             let reason = StreamError::Transport(format!("control operation failed: {error}"));

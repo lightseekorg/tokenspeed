@@ -127,6 +127,19 @@ failure closes the connection, including failure at the first engine: a
 timed-out send may still deliver frames, and late replies cannot safely be
 assigned to a subsequent operation.
 
+Use `EngineClient::control_with_timeout(request, duration)` when an operation
+must have its own final deadline. The budget includes queueing, sends and all
+engine replies, and survives caller cancellation. Expiry while still queued
+returns `ControlQueueTimeout` without sending or closing the client. Expiry
+once dispatched closes it with `StreamError::ControlTimeout` before releasing
+the operation turn, so a late reply cannot complete a retry. Rebuild the failed
+engine group before attaching a new client. The original `control` method
+retains its unbounded, cancellation-safe behavior.
+
+Python frontends and `WireDriver.control` expose the same optional `timeout_s`
+keyword. Select a budget that includes normal weight transfer and memory work;
+an `asyncio.wait_for` around an unbounded call only cancels that caller.
+
 ## Building
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL
