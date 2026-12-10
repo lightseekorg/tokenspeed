@@ -60,7 +60,7 @@ def checkpoint(path, *, draft, metadata):
     return path
 
 
-@pytest.mark.parametrize("target_source", ["checkpoint", "override"])
+@pytest.mark.parametrize("target_source", ["checkpoint", "override", "null-overrides"])
 def test_independent_bf16_draft_does_not_inherit_target_quantization(
     tmp_path, target_source
 ):
@@ -68,13 +68,15 @@ def test_independent_bf16_draft_does_not_inherit_target_quantization(
         tmp_path / "target",
         draft=False,
         metadata=(
-            {"quantization_config": FP8_BLOCK} if target_source == "checkpoint" else {}
+            {"quantization_config": FP8_BLOCK} if target_source != "override" else {}
         ),
     )
     draft_path = checkpoint(tmp_path / "draft", draft=True, metadata={})
     overrides = {"rms_norm_eps": 1e-5}
     if target_source == "override":
         overrides["quantization_config"] = FP8_BLOCK
+    elif target_source == "null-overrides":
+        overrides = None
     args = prepare_server_args(
         [
             "--model",
@@ -96,8 +98,9 @@ def test_independent_bf16_draft_does_not_inherit_target_quantization(
     assert draft.quantization is None
     assert getattr(draft.hf_text_config, "quantization_config", None) is None
     assert draft.dtype == target.dtype == torch.bfloat16
-    assert draft.hf_text_config.rms_norm_eps == 1e-5
-    assert target.hf_text_config.rms_norm_eps == 1e-5
+    if overrides is not None:
+        assert draft.hf_text_config.rms_norm_eps == 1e-5
+        assert target.hf_text_config.rms_norm_eps == 1e-5
     assert args.hf_overrides == original
     assert (
         load_model_config(args, args.model, draft_of=None).quantization

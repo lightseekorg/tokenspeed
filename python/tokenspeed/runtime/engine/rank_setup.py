@@ -137,8 +137,9 @@ def load_model_config(
             # An independent draft owns its checkpoint's quantization metadata.
             # Target overrides must not replace it or quantize a BF16 draft.
             draft_overrides = json.loads(model_override_args)
-            draft_overrides.pop("quantization_config", None)
-            model_override_args = json.dumps(draft_overrides)
+            if draft_overrides is not None:
+                draft_overrides.pop("quantization_config", None)
+                model_override_args = json.dumps(draft_overrides)
         if dtype == "auto":
             # A draft is fed the target's hidden states and borrows its
             # embedding and LM head, so the two dtypes have to agree.
