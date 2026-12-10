@@ -47,6 +47,12 @@ The leaf contract (``register_kernel("sampling", "block_sumexp", ...)``):
   the trainer's shard width. Pairing narrower shards before that fold is a
   different FP32 tree and does not promise cross-topology agreement.
 
+A leaf may also declare ``row_max`` and a ``logits`` / ``row_max`` signature.
+Then it accepts raw logits and keyword ``row_max`` (FP32 [rows]), widens each
+logit to FP32 and subtracts that maximum before the same exp/reduction tree.
+Omitting ``row_max`` retains the shifted-input contract. This capability is
+checked only on the already selected leaf, so overrides keep their tree.
+
 The portable ``torch`` leaf registers at ``Priority.PORTABLE``; a vendor leaf
 with the trainer's in-block order (the fixed-order operator kit's
 ``sumexp`` over 32768-wide blocks) registers the same op above it, so
@@ -57,7 +63,9 @@ normal selection prefers it wherever it is installed, and ``solution=`` /
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.sampling.full_vocab import _helper
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -120,10 +128,26 @@ def blockwise_logprobs(
         solution=solution,
         override=override,
     )
-    logits = logits.float()
-    row_max = logits.max(dim=-1).values
-    shifted = logits - row_max.unsqueeze(-1)
-    target = shifted.gather(1, target_ids.to(torch.int64).unsqueeze(-1)).squeeze(-1)
+    # Half types widen exactly; promote during subtraction without a full copy.
+    if logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        logits = logits.float()
+    row_max = logits.max(dim=-1).values.float()
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    raw_signature = format_signature(
+        logits=dense_tensor_format(logits.dtype),
+        row_max=dense_tensor_format(torch.float32),
+    )
+    fuse_shift = (
+        spec is not None
+        and "row_max" in spec.features
+        and spec.supports_format_signature(raw_signature)
+    )
+    ids = target_ids.to(torch.int64).unsqueeze(-1)
+    if fuse_shift:
+        target = logits.gather(1, ids).squeeze(-1).float() - row_max
+    else:
+        shifted = logits - row_max.unsqueeze(-1)
+        target = shifted.gather(1, ids).squeeze(-1)
     shape_params = {"rows": rows, "vocab": vocab, "vocab_block": vocab_block}
     ShapeCapture.get().record(
         "sampling", "block_sumexp", kernel.name, torch.float32, shape_params
@@ -135,11 +159,12 @@ def blockwise_logprobs(
         kernel_name=kernel.name,
         **shape_params,
     ):
-        partials = kernel(shifted, block_size=vocab_block)
+        if fuse_shift:
+            partials = kernel(logits, block_size=vocab_block, row_max=row_max)
+        else:
+            partials = kernel(shifted, block_size=vocab_block)
     # Megatron's cross-shard reduction: a fp32 left fold in block order.
-    sum_exp = partials[:, 0]
-    for block in range(1, partials.shape[1]):
-        sum_exp = sum_exp + partials[:, block]
+    sum_exp = _helper("full_vocab_sum", partials)(partials)
     normalizer = torch.log(sum_exp)
     if form == "direct":
         return target - normalizer
