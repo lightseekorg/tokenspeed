@@ -739,6 +739,9 @@ def _spawn(check, args: tuple) -> None:
         (16, 48, 5, True, False, False),
         (16, 37, 4, False, True, True),
         (12, 37, 4, False, True, False),
+        # An odd row count above 8: its expert pick table ends in half a
+        # cleared block.
+        (9, 37, 4, False, True, False),
     ],
     ids=[
         "plain-rows1",
@@ -751,6 +754,7 @@ def _spawn(check, args: tuple) -> None:
         "block_write-rows16",
         "gated_norm-rows16",
         "plain-rows12",
+        "plain-rows9",
     ],
 )
 def test_kimi_k3_moe_tail_matches_regular_ops(

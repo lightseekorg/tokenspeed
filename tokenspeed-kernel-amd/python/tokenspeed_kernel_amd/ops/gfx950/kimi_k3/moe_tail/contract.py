@@ -120,7 +120,9 @@ class KimiK3MoeTailBuild:
 
     def __post_init__(self):
         if not 1 <= self.tokens <= MAX_ROWS or not 1 <= self.nblocks <= 8:
-            raise ValueError("The MoE tail takes 1-8 rows and 1-8 residual blocks")
+            raise ValueError(
+                f"The MoE tail takes 1-{MAX_ROWS} rows and 1-8 residual blocks"
+            )
         if (self.mix_eps is not None) != self.next_mix:
             raise ValueError("mix_eps is the next layer's mix's, given exactly with it")
         if self.gated_norm and not gated_norm_rows(self.tokens):
