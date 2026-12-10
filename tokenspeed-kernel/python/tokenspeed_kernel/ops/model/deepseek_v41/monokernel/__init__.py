@@ -395,8 +395,8 @@ def deepseek_v41_ffn_compile(
         core_widths: The attention core's (window, top-k) widths for a launch
             that starts from the rotated query, else None.
         engram_tail: Whether the launch writes the next layer's Engram
-            before its boundary (needs ``tail`` and a layer packed with
-            ``engram``).
+            before its boundary (needs ``tail``, a layer packed with
+            ``engram`` and at most ``layer.engram_max_rows`` rows).
     """
     layer.compile(
         weights=layer.weights,
