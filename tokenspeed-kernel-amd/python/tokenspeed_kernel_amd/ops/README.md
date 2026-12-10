@@ -3328,6 +3328,8 @@ state layout of the decode pool.
   convolution window. Taps accumulate unrounded in FP32 and SiLU uses an
   approximate reciprocal, so outputs differ from the separate rows
   convolution by rounding; windows are bit-identical.
+  Full chunks after the first load their taps directly from the packed rows
+  without masking. First and partial chunks use masked boundary loads.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
   initial and final states are FP32 `[N, H, V, K]`.
 - Every kernel reads the live bounds from `cu_seqlens` on device: each

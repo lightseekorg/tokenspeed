@@ -233,25 +233,32 @@ def _conv_tile(
     # Buffer offsets are unsigned, so they start at the earliest input read.
     lead = gl.minimum(token0, WIDTH - 1)
     x -= lead.to(gl.int64) * x_stride
-    inputs = ()
-    for i in gl.static_range(BC + WIDTH - 1):
-        source = band * BC + i - (WIDTH - 1)
-        value = cdna4.buffer_load(
-            x,
-            (source + lead) * x_stride + col,
-            mask=(source + token0 >= 0) & (source < rows_left),
-        )
-        if i < WIDTH - 1:
-            before = source + token0 < 0
-            old = gl.load(
-                window
-                + (channel + col) * window_strides[0]
-                + (WIDTH - 1 + token0 + source) * window_strides[1],
-                mask=before & history,
-                other=0.0,
+    # Full chunks after the first have every row and tap in the packed input.
+    if (token0 > 0) & (rows_left >= NB * BC):
+        inputs = ()
+        for i in gl.static_range(BC + WIDTH - 1):
+            offsets = (band * BC + i) * x_stride + col
+            inputs = inputs + (cdna4.buffer_load(x, offsets),)
+    else:
+        inputs = ()
+        for i in gl.static_range(BC + WIDTH - 1):
+            source = band * BC + i - (WIDTH - 1)
+            value = cdna4.buffer_load(
+                x,
+                (source + lead) * x_stride + col,
+                mask=(source + token0 >= 0) & (source < rows_left),
             )
-            value = gl.where(before, old, value)
-        inputs = inputs + (value,)
+            if i < WIDTH - 1:
+                before = source + token0 < 0
+                old = gl.load(
+                    window
+                    + (channel + col) * window_strides[0]
+                    + (WIDTH - 1 + token0 + source) * window_strides[1],
+                    mask=before & history,
+                    other=0.0,
+                )
+                value = gl.where(before, old, value)
+            inputs = inputs + (value,)
 
     row = gl.arange(0, BC, layout=gl.SliceLayout(0, gl.SliceLayout(2, rows)))
     row = row[None, :, None]

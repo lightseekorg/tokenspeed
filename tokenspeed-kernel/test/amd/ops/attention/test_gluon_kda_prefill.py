@@ -204,17 +204,22 @@ def _conv_reference(
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 applies the prefill convolution")
 @pytest.mark.parametrize(
-    ("lengths", "dtype"),
+    ("lengths", "dtype", "width"),
     [
-        ([1, 2, 3, 64, 65, 130], torch.bfloat16),
-        ([1, 2, 3, 64, 65, 130], torch.float16),
-        ([1700, 1600], torch.bfloat16),
+        pytest.param([1, 2, 3, 64, 65, 130], torch.bfloat16, 4, id="chunk_edges"),
+        pytest.param(
+            [1, 2, 3, 64, 65, 130], torch.float16, 4, id="chunk_edges_float16"
+        ),
+        pytest.param([1700, 1600], torch.bfloat16, 4, id="time_split"),
+        pytest.param([128, 130], torch.bfloat16, 2, id="interior_two_taps"),
+        pytest.param([128, 130], torch.bfloat16, 5, id="interior_five_taps"),
     ],
-    ids=["chunk_edges", "chunk_edges_float16", "time_split"],
 )
-def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> None:
+def test_kda_prefill_applies_conv(
+    lengths: list[int], dtype: torch.dtype, width: int
+) -> None:
     torch.manual_seed(47)
-    heads, dim, width = 2, 128, 4
+    heads, dim = 2, 128
     channels = 3 * heads * dim
     sequences = len(lengths)
     total_tokens = sum(lengths)
