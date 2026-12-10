@@ -47,6 +47,10 @@ from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError
 
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
+    DeferredQSASlots,
+    physical_slots,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -296,7 +300,7 @@ class QSABf16PrefillScratch:
         q: torch.Tensor,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
-        selected_slots: torch.Tensor,
+        selected_slots: torch.Tensor | DeferredQSASlots,
         *,
         page_table: torch.Tensor,
         seq_lens: torch.Tensor,
@@ -314,7 +318,8 @@ class QSABf16PrefillScratch:
             k_cache: The layer's FP8 E4M3 key cache ``[slots, kv_heads,
                 head_dim]``.
             v_cache: Its value cache.
-            selected_slots: Int32 physical slots ``[rows, 2051]``.
+            selected_slots: Physical slot indices or the current layer's deferred
+                selection for a pure eager prefill.
             page_table: The forward's full-attention page table.
             seq_lens: Its device lengths, which ``lengths`` mirrors.
             lengths: The forward's host lengths; None outside a pure extend.
@@ -353,7 +358,7 @@ class QSABf16PrefillScratch:
                 )
                 if output is not None and not is_warming_up():
                     return output
-            k, v, slots = k_cache, v_cache, selected_slots
+            k, v, slots = k_cache, v_cache, physical_slots(selected_slots)
         else:
             pages = qsa_bf16_scratch_pages(lengths.seq_lens, plan.page_size)
             if (
@@ -365,7 +370,7 @@ class QSABf16PrefillScratch:
             qsa_bf16_kv_scratch(
                 k_cache,
                 v_cache,
-                selected_slots,
+                physical_slots(selected_slots),
                 page_table,
                 seq_lens,
                 num_requests=len(lengths.seq_lens),
