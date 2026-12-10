@@ -32,7 +32,11 @@ from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_pre
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
-from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
+from tokenspeed.runtime.multimodal.inputs import (
+    Modality,
+    is_mm_pad_value,
+    substitute_mm_pad_,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -593,6 +597,10 @@ class InputBuffers:
             # step's writable pinned storage; no intermediate token copy.
             np.copyto(input_ids_cpu.numpy(), input_ids, casting="no")
             np.copyto(shifted_ids_cpu.numpy(), shifted_ids, casting="no")
+            if self.mm_pad_substitute_ids and is_mm_pad_value(shifted_ids_cpu).any():
+                # Media positions carry content-hash ids (prefix-cache keying);
+                # the draft embedding needs the modality's in-vocab token.
+                substitute_mm_pad_(shifted_ids_cpu, self.mm_pad_substitute_ids)
             self.input_ids_buf[:prefill_token_count].copy_(
                 input_ids_cpu,
                 non_blocking=True,
@@ -601,13 +609,6 @@ class InputBuffers:
                 shifted_ids_cpu,
                 non_blocking=True,
             )
-            if self.mm_pad_substitute_ids:
-                # Media positions carry content-hash ids (prefix-cache keying);
-                # the draft embedding needs the modality's in-vocab token.
-                substitute_mm_pad_(
-                    self.shifted_prefill_ids_buf[:prefill_token_count],
-                    self.mm_pad_substitute_ids,
-                )
 
         if valid_cache_lengths is not None:
             torch.add(

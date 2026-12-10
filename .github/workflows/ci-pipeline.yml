@@ -11,13 +11,28 @@ on:
         description: "Space-separated workflow stages to plan"
         required: true
         type: string
+      executor:
+        description: "Where the tasks run: arc (ARC runner pods), npu (Ascend NPU runners) or slurm (GB200/GB300 Slurm)"
+        required: false
+        default: arc
+        type: string
+      selector:
+        description: "How plan.py decides whether the stages run: path-filter, npu-manifest or always"
+        required: false
+        default: path-filter
+        type: string
+      model_multi_node:
+        description: "exclude or only multi-node Slurm tasks in model-test"
+        required: false
+        default: exclude
+        type: string
       b200_runner_label:
         description: "Runner family used to resolve b200 task labels"
         required: false
         default: ""
         type: string
       excluded_runner_labels:
-        description: "Comma-separated runner label terms to drop, besides the repository setting"
+        description: "Comma-separated runner label terms to drop, besides the repository setting (which Slurm pipelines ignore)"
         required: false
         default: ""
         type: string
@@ -58,6 +73,8 @@ jobs:
       gb200_unit_test_has_tasks: ${{ steps.plan.outputs.gb200_unit_test_has_tasks }}
       kernel_benchmark_matrix: ${{ steps.plan.outputs.kernel_benchmark_matrix }}
       kernel_benchmark_has_tasks: ${{ steps.plan.outputs.kernel_benchmark_has_tasks }}
+      slurm_matrix: ${{ steps.plan.outputs.slurm_matrix }}
+      slurm_has_tasks: ${{ steps.plan.outputs.slurm_has_tasks }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -72,6 +89,10 @@ jobs:
             sleep 10
           done
           exit 1
+
+      - name: Test the NPU change selection
+        if: inputs.selector == 'npu-manifest'
+        run: python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py
 
       - name: Check idle Slurm dispatchers
         id: dispatchers
@@ -101,10 +122,12 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ inputs.excluded_runner_labels }},${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ inputs.excluded_runner_labels }},${{ inputs.executor != 'slurm' && vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS || '' }}
           TOKENSPEED_B200_RUNNER_LABEL: ${{ inputs.b200_runner_label }}
           RUNNER_GROUP: ${{ inputs.runner_group }}
           STAGES: ${{ inputs.stages }}
+          SELECTOR: ${{ inputs.selector }}
+          MODEL_MULTI_NODE: ${{ inputs.model_multi_node }}
           UT_1GPU_BACKEND: ${{ inputs.ut_1gpu_backend }}
           UT_2GPU_BACKEND: ${{ inputs.ut_2gpu_backend }}
           GB200_DISPATCHERS: ${{ steps.dispatchers.outputs.gb200 || '0' }}
@@ -112,7 +135,8 @@ jobs:
           B200_FALLBACK: ${{ vars.TOKENSPEED_CI_UT_PACK_B200_FALLBACK == 'true' }}
         run: |
           # shellcheck disable=SC2086
-          set -- --runner-group "$RUNNER_GROUP" --stages $STAGES
+          set -- --runner-group "$RUNNER_GROUP" --stages $STAGES \
+            --selector "$SELECTOR" --model-multi-node "$MODEL_MULTI_NODE"
           if [ -n "$UT_1GPU_BACKEND$UT_2GPU_BACKEND" ]; then
             set -- "$@" \
               --ut-backend-1gpu "${UT_1GPU_BACKEND:-b200}" \
@@ -125,8 +149,8 @@ jobs:
 
   import-check:
     needs: plan
-    if: needs.plan.outputs.import_check_has_tasks == 'true'
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    if: inputs.executor == 'arc' && needs.plan.outputs.import_check_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.plan.outputs.import_check_matrix }}
       install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
@@ -135,8 +159,8 @@ jobs:
 
   unit-test:
     needs: plan
-    if: needs.plan.outputs.unit_test_has_tasks == 'true'
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    if: inputs.executor == 'arc' && needs.plan.outputs.unit_test_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.plan.outputs.unit_test_matrix }}
       install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
@@ -147,6 +171,7 @@ jobs:
     name: ${{ matrix.name }} (packed UT)
     needs: plan
     if: |
+      inputs.executor == 'arc' &&
       needs.plan.outputs.gb200_unit_test_has_tasks == 'true' &&
       (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -170,11 +195,12 @@ jobs:
     needs: [plan, unit-test, gb200-unit-test]
     if: |
       !cancelled() &&
+      inputs.executor == 'arc' &&
       needs.plan.result == 'success' &&
       needs.plan.outputs.model_test_has_tasks == 'true' &&
       (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true') &&
       (needs.gb200-unit-test.result == 'success' || needs.plan.outputs.gb200_unit_test_has_tasks != 'true')
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.plan.outputs.model_test_matrix }}
       timeout_minutes: ${{ inputs.model_timeout_minutes }}
@@ -184,8 +210,8 @@ jobs:
 
   kernel-benchmark:
     needs: plan
-    if: needs.plan.outputs.kernel_benchmark_has_tasks == 'true'
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    if: inputs.executor == 'arc' && needs.plan.outputs.kernel_benchmark_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.plan.outputs.kernel_benchmark_matrix }}
       install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
@@ -193,25 +219,59 @@ jobs:
       comparison_candidate_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.event.after || github.sha }}
     secrets: inherit
 
+  npu-unit-test:
+    needs: plan
+    if: inputs.executor == 'npu' && needs.plan.outputs.unit_test_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-npu.yml
+    with:
+      matrix: ${{ needs.plan.outputs.unit_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ 'false' }}
+      checkout_ref: ${{ github.sha }}
+      timeout_minutes: 60
+
+  npu-model-test:
+    needs: plan
+    if: inputs.executor == 'npu' && needs.plan.outputs.model_test_has_tasks == 'true'
+    uses: ./.github/workflows/ci-run-npu.yml
+    with:
+      matrix: ${{ needs.plan.outputs.model_test_matrix }}
+      install_tokenspeed_mla_from_source: ${{ 'false' }}
+      checkout_ref: ${{ github.sha }}
+      timeout_minutes: ${{ inputs.model_timeout_minutes }}
+
+  slurm:
+    needs: plan
+    if: |
+      inputs.executor == 'slurm' &&
+      needs.plan.outputs.slurm_has_tasks == 'true' &&
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/ci-run-slurm.yml
+    with:
+      matrix: ${{ needs.plan.outputs.slurm_matrix }}
+      cluster: ${{ inputs.runner_group == 'nvidia-gb300-slurm' && 'gb300' || 'gb200' }}
+      install_tokenspeed_mla_from_source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+
   # A stage job that has tasks but was skipped (for example by its repository
   # guard) does not fail this workflow on its own. Fail it here, so the
   # caller's finish job sees the failure.
   verify:
     if: always()
-    needs: [plan, import-check, unit-test, gb200-unit-test, model-test, kernel-benchmark]
+    needs: [plan, import-check, unit-test, gb200-unit-test, model-test, kernel-benchmark, npu-unit-test, npu-model-test, slurm]
     runs-on: ubuntu-latest
     steps:
       - name: Verify planned stages
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           IMPORT_CHECK: ${{ needs.plan.outputs.import_check_has_tasks }}:${{ needs.import-check.result }}
-          UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ needs.unit-test.result }}
+          UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ inputs.executor == 'npu' && needs.npu-unit-test.result || needs.unit-test.result }}
           GB200_UNIT_TEST: ${{ needs.plan.outputs.gb200_unit_test_has_tasks }}:${{ needs.gb200-unit-test.result }}
-          MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ needs.model-test.result }}
+          MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ inputs.executor == 'npu' && needs.npu-model-test.result || needs.model-test.result }}
           KERNEL_BENCHMARK: ${{ needs.plan.outputs.kernel_benchmark_has_tasks }}:${{ needs.kernel-benchmark.result }}
+          SLURM: ${{ needs.plan.outputs.slurm_has_tasks }}:${{ needs.slurm.result }}
         run: |
           [ "$PLAN_RESULT" = success ] || { echo "plan result=$PLAN_RESULT"; exit 1; }
-          for stage in IMPORT_CHECK UNIT_TEST GB200_UNIT_TEST MODEL_TEST KERNEL_BENCHMARK; do
+          for stage in IMPORT_CHECK UNIT_TEST GB200_UNIT_TEST MODEL_TEST KERNEL_BENCHMARK SLURM; do
             expected=${!stage%%:*}
             result=${!stage#*:}
             if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
