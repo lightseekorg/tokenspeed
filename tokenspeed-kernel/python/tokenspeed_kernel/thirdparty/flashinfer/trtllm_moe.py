@@ -323,6 +323,43 @@ def _entrypoints():
     return namespace
 
 
+def allocate_routing_slot(ids, weights, *, num_experts, tile_n):
+    """Allocate single-tile TRT-LLM routing outputs for a TokenSpeed producer.
+
+    ids and weights carry one row per token and one column per selected expert.
+    The slot retains the supplied weights. Its remaining fields are int32 tensors
+    on the same device, including the sentinel after the last permuted row.
+    """
+    import torch
+    from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
+
+    routes = ids.numel()
+    # One tile per reachable expert, then any remaining completely filled tiles.
+    reached = min(num_experts, routes)
+    max_tiles = reached + (routes - reached) // tile_n
+
+    def ints(size):
+        return ids.new_empty(size, dtype=torch.int32)
+
+    return TrtllmMoERoutingMetadataSlot(
+        tile_n=tile_n,
+        total_num_padded_tokens=ints(1),
+        expanded_idx_to_permuted_idx=ints(routes),
+        permuted_idx_to_token_idx=ints(max_tiles * tile_n + 1),
+        expert_weights=weights,
+        expert_count_histogram=ints(max(2 * num_experts, 512)),
+        num_tokens_per_expert=ints(num_experts),
+        cta_idx_xy_to_batch_idx=ints(max_tiles),
+        cta_idx_xy_to_mn_limit=ints(max_tiles),
+        num_non_exiting_ctas=ints(1),
+    )
+
+
+def private_fp4_moe_module():
+    """Return the module whose runner owns TokenSpeed's FromLogits tactic policy."""
+    return _entrypoints()["get_trtllm_moe_sm100_module"]()
+
+
 def trtllm_fp4_block_scale_moe(*args, **kwargs):
     """Run FlashInfer FP4 MoE from logits with initialized routing padding.
 
