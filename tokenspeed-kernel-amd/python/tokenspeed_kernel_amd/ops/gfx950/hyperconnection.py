@@ -587,10 +587,11 @@ def _workspace(
     """Return FP32 split partials and zeroed arrival counters for a tiling.
 
     Sized for ``max_rows``, the largest row count of the bucket the tiling
-    serves, so one buffer serves every row count of the tiling. The last split of each tile resets its counter, so the counters
-    are zero again whenever a launch completes; launches sharing a workspace
-    (one per device and tiling) must therefore be ordered on one stream, as
-    the model's hyper-connection layers are.
+    serves, so one buffer serves every row count of the tiling. The last
+    split of each tile resets its counter, so the counters are zero again
+    whenever a launch completes; launches sharing a workspace (one per device
+    and tiling) must therefore be ordered on one stream, as the model's
+    hyper-connection layers are.
 
     The first request for a tiling must run eagerly: under graph capture the
     counter zero fill would only run when that one graph replays, while every
@@ -709,9 +710,10 @@ def supports_gluon_hyperconnection_mix_gfx950(
     ``_MAX_DOWN_WORKGROUPS`` workgroups, the measured bound of the split-K
     pair's advantage over the GEMM path, counted for the tiling it was
     measured with. The down projection gives each split one 512- or
-    ``_DOWN_BLOCK_K``-deep slice of ``hc_count * hidden_size``. The up projection covers the rank with a
-    power-of-two head of at least one 32-deep MFMA K step and an optional
-    power-of-two tail that also fills at least one K step.
+    ``_DOWN_BLOCK_K``-deep slice of ``hc_count * hidden_size``. The up
+    projection covers the rank with a power-of-two head of at least one
+    32-deep MFMA K step and an optional power-of-two tail that also fills at
+    least one K step.
     """
     if lowrank < 32:
         return False
@@ -788,10 +790,10 @@ def launch_gluon_hyperconnection_mix_gfx950(
     ):
         raise ValueError(
             "GFX950 hyper-connection mix requires contiguous FP16/BF16 tensors, "
-            f"up to {MAX_ROWS} rows within the split-K launch bound, four branches, a wide dimension divisible by "
-            f"{_DOWN_BLOCK_K} and a rank of a power-of-two head (at most "
-            f"{_MAX_RANK_HEAD}) of at least 32 plus an optional power-of-two "
-            "tail of at least 32"
+            f"up to {MAX_ROWS} rows within the split-K launch bound, four "
+            f"branches, a wide dimension divisible by {_DOWN_BLOCK_K} and a "
+            f"rank of a power-of-two head (at most {_MAX_RANK_HEAD}) of at "
+            "least 32 plus an optional power-of-two tail of at least 32"
         )
     device = normalized.device
     dtype = normalized.dtype

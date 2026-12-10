@@ -149,6 +149,29 @@ def test_refuses_a_norm_weight_of_another_size(hidden, size):
         _fused(args, hidden)
 
 
+@pytest.mark.parametrize("hidden", [2048, 2560], ids=["one-launch", "two-launch"])
+@pytest.mark.parametrize("operand", [0, 3], ids=["route_outputs", "moe_input"])
+def test_refuses_fp32_activations(hidden, operand):
+    """Both paths refuse FP32 activations. The one-launch kernel would gate
+    the shared output with different numerics."""
+    args = list(_inputs(8, hidden, row_map=False, shared_norm_weight=False, seed=6))
+    args[operand] = args[operand].float()
+    with pytest.raises(ValueError, match="expects bf16 activations"):
+        _fused(args, hidden)
+
+
+@pytest.mark.parametrize("hidden", [2048, 2560], ids=["one-launch", "two-launch"])
+@pytest.mark.parametrize("size", ["half", "double"])
+def test_refuses_a_shared_gate_weight_of_another_size(hidden, size):
+    """Both paths refuse a gate weight that is not ``[hidden]``. The one-launch
+    kernel would read a short one past its end."""
+    args = list(_inputs(8, hidden, row_map=False, shared_norm_weight=False, seed=7))
+    gate_weight = args[4]
+    args[4] = gate_weight[: hidden // 2] if size == "half" else gate_weight.repeat(2)
+    with pytest.raises(ValueError, match="shared_gate_weight must have shape"):
+        _fused(args, hidden)
+
+
 def _selected(rows, hidden):
     args = _inputs(rows, hidden, row_map=False, shared_norm_weight=False, seed=3)
     capture = ShapeCapture.get()

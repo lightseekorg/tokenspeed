@@ -761,6 +761,17 @@ def gated_residual_finalize_combine_norm(
             f"norm_weight must have shape {(wide,)} or {(hidden_size,)}, "
             f"got {tuple(norm_weight.shape)}"
         )
+    # The two-launch path's finalize checks these too. The one-launch kernel
+    # would read a short gate weight past its end.
+    if moe_input.dtype != _torch.bfloat16 or route_outputs.dtype != _torch.bfloat16:
+        raise ValueError(
+            "gated_residual_finalize_combine_norm expects bf16 activations"
+        )
+    if shared_gate_weight.shape != (hidden_size,):
+        raise ValueError(
+            f"shared_gate_weight must have shape {(hidden_size,)}, "
+            f"got {tuple(shared_gate_weight.shape)}"
+        )
     traits = {"hidden_size": hidden_size}
     signature = format_signature(
         route_outputs=dense_tensor_format(route_outputs.dtype),
