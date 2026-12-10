@@ -574,6 +574,8 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
             torch.zeros((1, 16)),
             ctx,
             model.model.decoder.comm_manager,
+            hidden_fp8=None,
+            out=None,
         )
         state = drafter._extract_dsa_topk(state)
         expected_selection = 10 if share_indices else 10 * (step + 1)

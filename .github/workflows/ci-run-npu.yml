@@ -1,4 +1,4 @@
-name: Run CI Task Matrix
+name: Run NPU CI Task Matrix
 
 on:
   workflow_call:
@@ -11,11 +11,6 @@ on:
         description: "Whether to install the in-tree tokenspeed-mla package"
         required: true
         type: string
-      b200_runner_label:
-        description: "Runner family used to resolve b200 task labels"
-        required: false
-        default: ""
-        type: string
       checkout_ref:
         description: "Optional commit to check out"
         required: false
@@ -26,22 +21,9 @@ on:
         required: false
         default: 60
         type: number
-      comparison_base_ref:
-        description: "Optional immutable baseline revision for paired tasks"
-        required: false
-        type: string
-      comparison_candidate_ref:
-        description: "Optional immutable candidate revision for paired tasks"
-        required: false
-        type: string
-    secrets:
-      HF_TOKEN:
-        required: false
 
 env:
   PIP_BREAK_SYSTEM_PACKAGES: 1
-  CUDA_VERSION: 13.0.1
-  TOKENSPEED_B200_RUNNER_LABEL: ${{ inputs.b200_runner_label }}
 
 jobs:
   test:
@@ -50,26 +32,18 @@ jobs:
       matrix: ${{ fromJson(inputs.matrix) }}
     name: ${{ matrix.name }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    # The kernel suites need more than an hour with a cold Triton cache.
-    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || ((matrix.name == 'ut-tokenspeed-kernel' || startsWith(matrix.name, 'ut-tokenspeed-kernel-part-')) && inputs.timeout_minutes < 90 && 90 || inputs.timeout_minutes) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     continue-on-error: ${{ matrix.optional }}
     env:
-      IS_NPU_RUNNER: ${{ startsWith(matrix.runner, 'tokenspeed-npu-arm64-') }}
       INSTALL_TOKENSPEED_MLA_FROM_SOURCE: ${{ inputs.install_tokenspeed_mla_from_source }}
-      BASE_REF: ${{ inputs.comparison_base_ref }}
-      CANDIDATE_REF: ${{ inputs.comparison_candidate_ref }}
       PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
       # Set only for tasks that select their tests from a pull request's changes.
       TOKENSPEED_CI_CHANGED_PATHS: ${{ matrix.changed_paths || '' }}
       MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
-      # Authenticate model downloads so cold runners do not hit anonymous
-      # Hugging Face rate limits while starting `ts serve`.
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
       # Cross-repository PRs cannot receive repository secrets.
       TOKENSPEED_CI_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
       - name: Check NPU runner environment
-        if: env.IS_NPU_RUNNER == 'true'
         env:
           NPU_RUNNER_LABEL: ${{ matrix.runner }}
           NPU_REPOSITORY: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
@@ -130,29 +104,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
-          fetch-depth: ${{ matrix.workflow_stage == 'kernel-benchmark' && '0' || '1' }}
-          persist-credentials: ${{ env.IS_NPU_RUNNER != 'true' && matrix.workflow_stage != 'kernel-benchmark' }}
-          path: run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}-${{ matrix.runner }}${{ env.IS_NPU_RUNNER == 'true' && '/checkout' || '' }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}-${{ matrix.runner }}/checkout
 
       - name: Set work directory
         run: |
-          work_dir="${{ github.workspace }}/run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}-${{ matrix.runner }}"
-          if [ "$IS_NPU_RUNNER" = true ]; then
-            work_dir="$NPU_CI_WORK/checkout"
-          fi
+          work_dir="$NPU_CI_WORK/checkout"
           echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
           # Correctness jobs must be able to compile on full shared volumes.
           # Performance jobs retain their established warm kernel cache.
-          # AMD kernel unit tests keep the shared warm cache to speed up CI.
-          use_job_triton_cache=false
-          case "${{ matrix.type }}:${{ matrix.runner }}:${{ matrix.name }}" in
-            eval:*) use_job_triton_cache=true ;;
-            ut:amd-*:*tokenspeed-kernel*) ;;
-            ut:*) use_job_triton_cache=true ;;
+          case "${{ matrix.type }}" in
+            eval|ut) echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV" ;;
           esac
-          if [ "$use_job_triton_cache" = true ]; then
-            echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV"
-          fi
           # Keep project dependencies job-local, but reuse EvalScope downloads
           # from the model cache when the runner provides one.
           if [ "${{ matrix.workflow_stage }}" = "model-test" ]; then
@@ -164,40 +128,11 @@ jobs:
               echo "EVALSCOPE_UV_CACHE_DIR=$evalscope_uv_cache_dir" >> "$GITHUB_ENV"
             fi
             echo "UV_CACHE_DIR=$work_dir/.uv-cache" >> "$GITHUB_ENV"
-            # MIOpen's writable SQLite databases also need job-local storage.
-            mkdir -p "$work_dir/.miopen-db" "$work_dir/.miopen-kernels"
-            echo "MIOPEN_USER_DB_PATH=$work_dir/.miopen-db" >> "$GITHUB_ENV"
-            echo "MIOPEN_CUSTOM_CACHE_DIR=$work_dir/.miopen-kernels" >> "$GITHUB_ENV"
           fi
-
-      - name: Restore MI450 simulator cache
-        # The current amd-mi45x-cpu-test base image already contains the matching
-        # ROCm, Torch, and prebuilt rocJITsu source/build tree.
-        if: ${{ false }}
-        id: mi450-simulator-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.cache/uv
-            ${{ runner.temp }}/tokenspeed-mi450-sim
-          key: mi450-sim-${{ runner.os }}-rocjitsu-9083cc2a-rocm-20260822-v1
-
-      - name: Install pipeline dependency
-        if: env.IS_NPU_RUNNER != 'true'
-        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
-        # index, which strict pip>=22 refuses to parse. Retry a few times.
-        run: |
-          for i in 1 2 3 4 5; do
-            python3 -m pip install pyyaml && exit 0
-            echo "pyyaml install attempt $i failed, retrying in 10s..."
-            sleep 10
-          done
-          exit 1
 
       - name: Identify NPU engine cache
         id: npu-engine-key
-        if: env.IS_NPU_RUNNER == 'true' && matrix.type == 'eval' && env.NPU_CI_PREINSTALLED == '1'
+        if: matrix.type == 'eval' && env.NPU_CI_PREINSTALLED == '1'
         env:
           TASK_CONFIG: ${{ matrix.config }}
           TASK_RUNNER: ${{ matrix.runner }}
@@ -248,7 +183,7 @@ jobs:
         run: sccache --start-server
 
       - name: Install CI task
-        if: env.IS_NPU_RUNNER != 'true' || matrix.type == 'eval'
+        if: matrix.type == 'eval'
         run: |
           cd "${{ env.WORK_DIR }}"
           mkdir -p .ci-artifacts
@@ -300,25 +235,76 @@ jobs:
           path: ${{ runner.temp }}/npu-engine-compiler-cache
           key: ${{ steps.npu-compiler-cache.outputs.cache-primary-key }}
 
-      - name: Save MI450 simulator cache
-        # Keep disabled while the simulator toolchain is baked into the
-        # amd-mi45x-cpu-test base image.
-        if: ${{ false }}
+      - name: Identify NPU GSM8K cache
+        id: npu-gsm8k-key
+        if: matrix.name == 'eval-qwen3-0.6b-gsm8k-npu'
+        run: |
+          "${EVALSCOPE_VENV:-/tmp/evalscope-perf}/bin/python" - <<'PYTHON'
+          import os
+          from importlib.metadata import version
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("environment=" + "-".join(version(p) for p in ("evalscope", "datasets", "huggingface_hub")) + "\n")
+          PYTHON
+
+      - name: Restore NPU GSM8K cache
+        id: npu-gsm8k-cache
+        if: steps.npu-gsm8k-key.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hf-eval-cache
+          key: npu-gsm8k-v1-${{ steps.npu-gsm8k-key.outputs.environment }}-${{ hashFiles(format('{0}/{1}', env.WORK_DIR, matrix.config), format('{0}/.github/workflows/ci-run-npu.yml', env.WORK_DIR)) }}
+
+      - name: Prepare NPU GSM8K cache
+        if: steps.npu-gsm8k-key.outcome == 'success'
+        env:
+          HF_HOME: ${{ runner.temp }}/hf-eval-cache
+          TASK_CONFIG: ${{ matrix.config }}
+          CACHE_HIT: ${{ steps.npu-gsm8k-cache.outputs.cache-hit }}
+        run: |
+          cd "$WORK_DIR"
+          prepare_dataset() {
+            "${EVALSCOPE_VENV:-/tmp/evalscope-perf}/bin/python" - <<'PYTHON'
+          import json
+          import os
+          import shlex
+          from pathlib import Path
+          import yaml
+          from evalscope.api.dataset.hub import DatasetHub
+          task = yaml.safe_load(Path(os.environ["TASK_CONFIG"]).read_text())
+          command = shlex.split(task["eval"]["command"])
+          args = json.loads(command[command.index("--dataset-args") + 1])["gsm8k"]
+          hub = DatasetHub(args["dataset_id"], data_source="huggingface", revision=args["dataset_revision"])
+          for split in ("train", "test"):
+              dataset = hub.load(split=split, subset="main")
+              print(f"GSM8K {split}: {len(dataset)} examples")
+          PYTHON
+          }
+          if [ "$CACHE_HIT" != true ]; then
+            for attempt in 1 2 3; do
+              if HF_HUB_OFFLINE=0 HF_DATASETS_OFFLINE=0 prepare_dataset; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo 'GSM8K cache preparation failed after three attempts.' >&2
+                exit 1
+              fi
+              sleep "$((attempt * 15))"
+            done
+          fi
+          # Verify the exact offline loading path before starting the model.
+          HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 prepare_dataset
+
+      - name: Save NPU GSM8K cache
+        if: steps.npu-gsm8k-key.outcome == 'success' && steps.npu-gsm8k-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.cache/pip
-            ~/.cache/uv
-            ${{ runner.temp }}/tokenspeed-mi450-sim
-          key: ${{ steps.mi450-simulator-cache.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/hf-eval-cache
+          key: ${{ steps.npu-gsm8k-cache.outputs.cache-primary-key }}
 
       - name: Execute CI task
         run: |
           cd "${{ env.WORK_DIR }}"
-          # NPU run_step.sh checks a clean checkout before each phase.
-          if [ "$IS_NPU_RUNNER" != true ]; then
-            mkdir -p .ci-artifacts
-          fi
+          # run_step.sh checks a clean checkout before each phase.
           python3 test/ci_system/pipeline.py execute \
             --config "${{ matrix.config }}" \
             --runner "${{ matrix.runner }}" \
@@ -329,7 +315,7 @@ jobs:
             --result-json .ci-artifacts/result.json
 
       - name: Checkout source reporter
-        if: ${{ always() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
+        if: ${{ always() && env.NPU_CI_WORK != '' }}
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
@@ -339,7 +325,7 @@ jobs:
           persist-credentials: false
 
       - name: Record checked-out source
-        if: ${{ always() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
+        if: ${{ always() && env.NPU_CI_WORK != '' }}
         env:
           EXPECTED_SOURCE: ${{ inputs.checkout_ref || github.sha }}
           CONFIG: ${{ matrix.config }}
@@ -350,7 +336,7 @@ jobs:
           --config "$CONFIG" --runner "$RUNNER"
 
       - name: Collect NPU operator reports
-        if: ${{ always() && env.IS_NPU_RUNNER == 'true' && env.NPU_CI_WORK != '' }}
+        if: ${{ always() && env.NPU_CI_WORK != '' }}
         run: |
           destination="$WORK_DIR/.ci-artifacts/published/npu"
           mkdir -p "$destination"
@@ -361,7 +347,7 @@ jobs:
           done
 
       - name: Upload task result
-        if: ${{ always() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
+        if: ${{ always() && env.NPU_CI_WORK != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: pr-test-${{ matrix.name }}-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -372,7 +358,7 @@ jobs:
           include-hidden-files: true
 
       - name: Upload task logs on failure
-        if: ${{ failure() && (env.IS_NPU_RUNNER != 'true' || env.NPU_CI_WORK != '') }}
+        if: ${{ failure() && env.NPU_CI_WORK != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: pr-test-${{ matrix.name }}-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}-logs
@@ -385,12 +371,9 @@ jobs:
       - name: Cleanup work directory
         if: always()
         run: |
-          if [ "$IS_NPU_RUNNER" = true ] && [ -z "${NPU_CI_WORK:-}" ]; then
+          if [ -z "${NPU_CI_WORK:-}" ]; then
             exit 0
           fi
-          case "${{ matrix.runner }}" in
-            gb200*) python3 "${{ env.WORK_DIR }}/test/ci_system/process_group_manager.py" cleanup-stale || true ;;
-            tokenspeed-npu-arm64-*) rm -rf "$NPU_CI_WORK" ;;
-          esac
+          rm -rf "$NPU_CI_WORK"
           rm -rf "${{ env.WORK_DIR }}"
           rm -rf "${{ env.WORK_DIR }}-source"

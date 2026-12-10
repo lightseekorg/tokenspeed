@@ -302,7 +302,7 @@ def test_packed_verify_matches_fullwidth_and_skips_padding_rows(dtype, point_dra
         # Full-length requests match full-width verification identically.
         if cnt == TIMESTEPS:
             assert acc == int(acc_full[req])
-            assert torch.equal(drafted_packed[req], drafted_full[req])
+            assert torch.equal(drafted_packed[req], drafted_eq[req])
     # Greedy shortened request accepts up to cnt - 1 and draws cleanly.
     assert int(acc_packed[0]) == int(acc_full[0])
 

@@ -259,6 +259,7 @@ def test_ep_rank_with_repeated_placeholder_experts(ep_rank: int) -> None:
             topk_ids=ids,
             num_tokens_global=tokens,
             max_num_tokens_per_gpu=tokens,
+            routing_staged=False,
         )
         assert torch.isfinite(out).all()
         torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
@@ -321,6 +322,7 @@ def test_ep_partial_finalize_matches_reference(
             topk_ids=ids,
             num_tokens_global=tokens,
             max_num_tokens_per_gpu=tokens,
+            routing_staged=False,
         )
 
     if use_cuda_graph:

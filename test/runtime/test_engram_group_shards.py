@@ -37,11 +37,13 @@ from tokenspeed_kernel.ops.communication.fabric import (
     fabric_allocation_supported,
 )
 
+from tokenspeed.runtime.models.engram_group_store import serve_engram_group_store
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(
-    est_time=45,
+    est_time=90,
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*", "b200-*", "h100-*"],
     disabled_on_runners_reason="Engram group FABRIC coverage runs on GB GPUs with a shared IMEX channel",
@@ -49,7 +51,8 @@ register_cuda_ci(
 )
 
 
-def _engram_group_worker(device_index, workdir, host, boundary):
+def _engram_group_worker(device_index, workdir, store, host, boundary):
+    """Run one Engram group member in a spawned worker process."""
     from tokenspeed.runtime.distributed import Mapping
     from tokenspeed.runtime.models.deepseek_v41_engram import (
         EngramGroup,
@@ -60,7 +63,7 @@ def _engram_group_worker(device_index, workdir, host, boundary):
     device = torch.device("cuda", device_index)
     group = EngramGroup(
         2,
-        str(workdir / "store"),
+        store,
         device,
         host=host,
         timeout=timedelta(seconds=60),
@@ -89,7 +92,7 @@ def _engram_group_worker(device_index, workdir, host, boundary):
     group.publish_loaded()
 
     ids = ids.to(device)
-    actual_codes, actual_scales = table.mxfp8_rows(ids)
+    actual_codes, actual_scales = table.mxfp8_rows(ids, scale_layout="canonical")
     assert torch.equal(actual_codes.view(torch.uint8).cpu().reshape_as(codes), codes)
     assert torch.equal(actual_scales.cpu().reshape_as(scales), scales)
     expected = (
@@ -119,8 +122,15 @@ def _engram_group_worker(device_index, workdir, host, boundary):
     torch.cuda.device_count() < 2 or torch.version.cuda is None,
     reason="two NVIDIA GPUs",
 )
+@pytest.mark.parametrize("tcp_store", [False, True], ids=["directory", "tcp"])
 @pytest.mark.parametrize("host", [False, True], ids=["hbm", "host-numa"])
-def test_two_independent_engram_instances(tmp_path, host):
+def test_two_independent_engram_instances(tmp_path, host, tcp_store):
+    """Two instances share an Engram table through a directory or TCP store.
+
+    Each worker loads its own rows, then reads codes, scales and BF16 rows on
+    both sides of the shard boundary, and one replays a CUDA graph after the
+    other drops its table.
+    """
     if not torch.cuda.can_device_access_peer(0, 1):
         pytest.skip("GPUs need peer access")
     minima = []
@@ -148,4 +158,9 @@ def test_two_independent_engram_instances(tmp_path, host):
     codes[:, 0] = torch.finfo(codes.dtype).max
     scales = (row % 7 + 120).to(torch.uint8)
     save_file({"weight": codes, "scale": scales}, str(tmp_path / "table.safetensors"))
-    mp.spawn(_engram_group_worker, args=(tmp_path, host, boundary), nprocs=2)
+    store = str(tmp_path / "store")
+    if tcp_store:
+        # Served from here, the store outlives both members.
+        server = serve_engram_group_store("127.0.0.1", 0)
+        store = f"tcp://127.0.0.1:{server.port}"
+    mp.spawn(_engram_group_worker, args=(tmp_path, store, host, boundary), nprocs=2)

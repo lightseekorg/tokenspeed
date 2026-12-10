@@ -205,6 +205,7 @@ def test_overlap_only_reaches_all_to_all_plans() -> None:
         _weights(),
         torch.zeros((1, NUM_LOCAL_EXPERTS)),
         overlap_fn=overlap_fn,
+        routing_staged=False,
     )
     assert seen["overlap_fn"] is overlap_fn
 
@@ -215,5 +216,6 @@ def test_overlap_only_reaches_all_to_all_plans() -> None:
         _weights(),
         torch.zeros((1, NUM_LOCAL_EXPERTS)),
         overlap_fn=overlap_fn,
+        routing_staged=False,
     )
     assert "overlap_fn" not in seen

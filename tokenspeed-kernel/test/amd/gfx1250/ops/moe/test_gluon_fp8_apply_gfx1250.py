@@ -178,6 +178,7 @@ def test_gluon_fp8_moe_gfx1250_matches_torch(
         torch.empty((num_tokens, num_experts), device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     expected = _reference(
@@ -249,6 +250,7 @@ def test_gluon_fp8_moe_gfx1250_token_count() -> None:
             torch.empty((tokens, num_experts), device="cuda"),
             topk_weights=topk_weights[:tokens],
             topk_ids=topk_ids[:tokens],
+            routing_staged=False,
         )
 
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count

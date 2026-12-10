@@ -38,7 +38,7 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.layers.attention.kpool import (  # noqa: E402
     _DECODE_SPLIT_MIN_ROWS,
-    _PREFILL_ROW_SPLIT_MIN_ROWS,
+    _PREFILL_SPLIT_MIN_ROW_POOLS,
     build_kpool_prefill_plan,
     build_kpool_row_share,
     splits_decode_pages,
@@ -133,13 +133,18 @@ def test_only_a_long_scored_prefill_splits_its_rows():
             tp_size=tp_size,
         )
 
-    rows = _PREFILL_ROW_SPLIT_MIN_ROWS
     assert splits(8192, 75_000)
-    assert splits(rows, 513)
-    # One rank, a short round, or rows that take every pool keep one selection.
+    # The gate weighs rows against the pools each scores: a short chunk over
+    # a long prefix splits, as does a long chunk over a short one.
+    pools = 75_000
+    rows = -(-_PREFILL_SPLIT_MIN_ROW_POOLS // pools)
+    assert splits(rows, pools)
+    assert not splits(rows - 1, pools)
+    assert splits(_PREFILL_SPLIT_MIN_ROW_POOLS // 2048, 2048)
+    assert not splits(_PREFILL_SPLIT_MIN_ROW_POOLS // 2048 - 1, 2048)
+    # One rank or rows that take every pool keep one selection.
     assert not splits(8192, 75_000, tp_size=1)
-    assert not splits(rows - 1, 75_000)
-    assert not splits(8192, 512)
+    assert not splits(1 << 20, 512)
 
 
 def test_only_a_wide_enough_decode_round_splits_its_pages():
@@ -147,3 +152,100 @@ def test_only_a_wide_enough_decode_round_splits_its_pages():
     assert splits_decode_pages(num_rows=rows, tp_size=4)
     assert not splits_decode_pages(num_rows=rows - 1, tp_size=4)
     assert not splits_decode_pages(num_rows=96, tp_size=1)
+
+
+def _reference_plan(starts, lengths, table, slots, kpool, rows_per_page, capacity):
+    """The plan written out token by token and pool by pool."""
+    token = dict(positions=[], req_ids=[], causal_lens=[], row_starts=[], row_ends=[])
+    write = dict(
+        pool_req_ids=[],
+        pool_n_from_tail=[],
+        pool_chunk_src=[],
+        pool_tail_logical_base=[],
+        pool_write_slots=[],
+        tail_req_ids=[],
+        tail_chunk_src=[],
+        tail_dst_positions=[],
+        tail_write_counts=[],
+    )
+    workspace_slots = []
+    chunk_begin = workspace_start = 0
+    for req, (start, length) in enumerate(zip(starts, lengths)):
+        history_pools = (start + length) // kpool
+        for pool in range(history_pools):
+            page = int(table[req, pool // rows_per_page])
+            workspace_slots.append(page * rows_per_page + pool % rows_per_page)
+        for offset in range(length):
+            causal = start + offset + 1
+            token["positions"].append(causal - 1)
+            token["req_ids"].append(req)
+            token["causal_lens"].append(causal)
+            token["row_starts"].append(workspace_start)
+            token["row_ends"].append(workspace_start + causal // kpool)
+        # The pools this chunk completes; the first may take tail keys.
+        position = start
+        while length and (position // kpool + 1) * kpool <= start + length:
+            pool = position // kpool
+            from_tail = position % kpool if position == start else 0
+            page = int(table[req, pool // rows_per_page])
+            write["pool_req_ids"].append(req)
+            write["pool_n_from_tail"].append(from_tail)
+            write["pool_chunk_src"].append(chunk_begin + position - start)
+            write["pool_tail_logical_base"].append(pool * kpool)
+            write["pool_write_slots"].append(
+                page * rows_per_page + pool % rows_per_page
+            )
+            position = (pool + 1) * kpool
+        if length and position < start + length:
+            write["tail_req_ids"].append(req)
+            write["tail_chunk_src"].append(chunk_begin + position - start)
+            write["tail_dst_positions"].append(position)
+            write["tail_write_counts"].append(start + length - position)
+        chunk_begin += length
+        workspace_start += history_pools
+    for values in token.values():
+        values.extend([0] * (capacity - len(values)))
+    return token, write, workspace_slots
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_plan_matches_the_token_by_token_reference(seed):
+    generator = torch.Generator().manual_seed(seed)
+    count = int(torch.randint(1, 6, (), generator=generator))
+    kpool, rows_per_page = 4, 8
+    # Prefixes on and off pool boundaries, empty and pool-spanning extends.
+    starts = torch.randint(0, 300, (count,), generator=generator)
+    starts[0] = 0
+    lengths = torch.randint(0, 70, (count,), generator=generator)
+    lengths[-1] = 0 if count > 1 else lengths[-1]
+    capacity = int(lengths.sum()) + int(torch.randint(0, 9, (), generator=generator))
+    columns = (300 + 70) // kpool // rows_per_page + 1
+    table = torch.randperm(count * columns, generator=generator).view(count, columns)
+    slots = torch.randperm(8, generator=generator)[:count].to(torch.int32)
+    plan = build_kpool_prefill_plan(
+        prefix_lens_cpu=starts,
+        extend_lens_cpu=lengths,
+        index_block_table=table.to(torch.int32),
+        request_slots=slots,
+        kpool=kpool,
+        index_rows_per_page=rows_per_page,
+        token_capacity=capacity,
+    )
+    token, write, workspace = _reference_plan(
+        starts.tolist(),
+        lengths.tolist(),
+        table,
+        slots,
+        kpool,
+        rows_per_page,
+        capacity,
+    )
+    assert plan.num_prefill_tokens == int(lengths.sum())
+    assert plan.max_num_pools == int(((starts + lengths) // kpool).max())
+    assert plan.query_start_loc.tolist() == [0, *lengths.cumsum(0).tolist()]
+    for name, values in token.items():
+        assert getattr(plan, name).tolist() == values, name
+    for name, values in write.items():
+        assert getattr(plan.write, name).tolist() == values, name
+    assert plan.pool_workspace_slots.tolist() == workspace
+    assert plan.write.request_slots.tolist() == slots.tolist()

@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.attention.dsa import dsa_merge_candidates
 from tokenspeed_kernel.ops.attention.kpool import (
@@ -40,7 +41,6 @@ from tokenspeed_kernel.ops.attention.kpool import (
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
 from tokenspeed.runtime.utils.env import global_server_args_dict
-from tokenspeed.runtime.utils.host_sync import host_to_device
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -78,17 +78,26 @@ class KPoolPrefillPlan:
     max_num_pools: int
 
 
-# Fewer prefill rows: the selection's time is mostly per scoring window, not
-# per row, so a rank selecting a quarter of the rows saves less than the
-# all-gather of their pool ids costs (MI355X TP4, Gluon prefill selection;
-# docs/design/cache-concepts.md, "Splitting a KPool selection").
-_PREFILL_ROW_SPLIT_MIN_ROWS = 1024
+# A prefill round splits its rows once the selection's work, rows times the
+# batch's max_num_pools (the window every row's selection spans), reaches
+# this many (row, pool) pairs. Each rank then selects only its share of the
+# rows, but the split adds a fixed cost per layer (the all-gather of the pool
+# ids, the re-ordering and extra launches) that only a large enough
+# selection repays. Measured on the current selection kernels; re-measure
+# when they change (docs/design/cache-concepts.md, "Splitting a KPool
+# selection").
+_PREFILL_SPLIT_MIN_ROW_POOLS = 1 << 24
 
 
-# Fewer decode rows: a rank scoring a quarter of every row's pages saves less
-# than the candidate all-gather and merge cost. One MTP verify request (4 rows)
-# already saves a quarter of its selection (MI355X TP4, 150K-300K context).
-_DECODE_SPLIT_MIN_ROWS = 4
+# A decode round splits its rows' pages once it has this many rows. Each rank
+# then scores only its share of every row's pages, a saving that grows with
+# the rows and their histories, but the split adds a fixed cost per layer
+# (the candidate selection, the all-gather and the merge). A captured graph
+# sees only its row count, not the histories, so the gate is a row count
+# chosen for typical serving histories. Measured on the current selection
+# kernels; re-measure when they change (docs/design/cache-concepts.md,
+# "Splitting a KPool selection").
+_DECODE_SPLIT_MIN_ROWS = 96
 
 
 @dataclass(frozen=True)
@@ -123,7 +132,7 @@ def splits_prefill_rows(
     return (
         tp_size > 1
         and max_num_pools > topk_pools
-        and num_rows >= _PREFILL_ROW_SPLIT_MIN_ROWS
+        and num_rows * max_num_pools >= _PREFILL_SPLIT_MIN_ROW_POOLS
     )
 
 
@@ -320,104 +329,120 @@ def dsa_prefill_host_lengths(metadata: Any, num_extends: int) -> tuple[int, int]
     )
 
 
-def build_kpool_write_plan(
-    *,
-    req_start_positions: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    index_block_table: torch.Tensor,
-    request_slots: torch.Tensor,
-    kpool: int,
-    index_rows_per_page: int,
-) -> KPoolWritePlan:
-    """Map completed pools to index pages and remainders to request tail slots."""
-    starts = req_start_positions.to(torch.int64).tolist()
-    offsets = query_start_loc.to(torch.int64).tolist()
-    if request_slots.numel() != len(starts):
-        raise ValueError(
-            "KPool request-slot count differs from the request count: "
-            f"{request_slots.numel()} != {len(starts)}"
+# Each uploaded plan array starts on a 16-byte boundary: Triton specializes a
+# pointer argument on that alignment, so a packed view at another offset
+# would compile a second kernel variant.
+_PLAN_ALIGNMENT_BYTES = 16
+
+
+def _upload_plan_arrays(
+    parts: tuple[np.ndarray, ...], device: torch.device
+) -> tuple[torch.Tensor, ...]:
+    """Copy host plan arrays to ``device`` in one non-blocking transfer.
+
+    The arrays are built and staged with NumPy, which stays on this thread:
+    small torch CPU ops can fork the whole intra-op thread pool, which costs
+    milliseconds per op on a many-core host.
+
+    Args:
+        parts: 1-D host arrays in their final dtypes.
+        device: Where the plan lives.
+
+    Returns:
+        Contiguous views on ``device``, one per part, each 16-byte aligned.
+    """
+    pin = device.type == "cuda"
+    if pin and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("a KPool plan cannot be uploaded under CUDA graph capture")
+    offsets = []
+    total = 0
+    for part in parts:
+        offsets.append(total)
+        total += -(-part.nbytes // _PLAN_ALIGNMENT_BYTES) * _PLAN_ALIGNMENT_BYTES
+    # Pinned staging lets the transfer skip waiting for the stream (see
+    # host_to_device); the caching host allocator keeps the buffer until the
+    # copy has landed.
+    host = torch.empty(max(total, 1), dtype=torch.uint8, pin_memory=pin)
+    staging = host.numpy()
+    for part, offset in zip(parts, offsets):
+        staging[offset : offset + part.nbytes] = np.ascontiguousarray(part).view(
+            np.uint8
         )
-
-    pool_req_ids: list[int] = []
-    pool_n_from_tail: list[int] = []
-    pool_chunk_src: list[int] = []
-    pool_tail_logical_base: list[int] = []
-    pool_ids: list[int] = []
-    tail_req_ids: list[int] = []
-    tail_chunk_src: list[int] = []
-    tail_dst_positions: list[int] = []
-    tail_write_counts: list[int] = []
-
-    for req_id, (start, chunk_begin, chunk_end) in enumerate(
-        zip(starts, offsets, offsets[1:])
-    ):
-        length = chunk_end - chunk_begin
-        if length <= 0:
-            continue
-
-        first_slot = start % kpool
-        base_pool = start // kpool
-        num_pools = (start + length) // kpool - base_pool
-        consumed = num_pools * kpool - first_slot if num_pools else 0
-        tail_count = length - consumed
-
-        for pool_index in range(num_pools):
-            pool_id = base_pool + pool_index
-            n_from_tail = first_slot if pool_index == 0 else 0
-            src_local = (
-                0
-                if pool_index == 0
-                else (kpool - first_slot) + (pool_index - 1) * kpool
-            )
-            pool_req_ids.append(req_id)
-            pool_n_from_tail.append(n_from_tail)
-            pool_chunk_src.append(chunk_begin + src_local)
-            pool_tail_logical_base.append(pool_id * kpool)
-            pool_ids.append(pool_id)
-
-        if tail_count:
-            tail_req_ids.append(req_id)
-            tail_chunk_src.append(chunk_begin + length - tail_count)
-            tail_dst_positions.append(start + consumed)
-            tail_write_counts.append(tail_count)
-
-    device = index_block_table.device
-    pool_req_ids_tensor = host_to_device(pool_req_ids, dtype=torch.int32, device=device)
-    pool_ids_tensor = host_to_device(pool_ids, dtype=torch.int64, device=device)
-    if pool_ids_tensor.numel() > 0:
-        table_columns = torch.div(
-            pool_ids_tensor,
-            index_rows_per_page,
-            rounding_mode="floor",
-        )
-        write_pages = index_block_table[
-            pool_req_ids_tensor.to(torch.int64), table_columns
-        ].to(torch.int64)
-        pool_write_slots = write_pages * index_rows_per_page + torch.remainder(
-            pool_ids_tensor, index_rows_per_page
-        )
-    else:
-        pool_write_slots = torch.empty(0, dtype=torch.int64, device=device)
-    return KPoolWritePlan(
-        pool_req_ids=pool_req_ids_tensor,
-        pool_n_from_tail=host_to_device(
-            pool_n_from_tail, dtype=torch.int32, device=device
-        ),
-        pool_chunk_src=host_to_device(pool_chunk_src, dtype=torch.int64, device=device),
-        pool_tail_logical_base=host_to_device(
-            pool_tail_logical_base, dtype=torch.int64, device=device
-        ),
-        pool_write_slots=pool_write_slots,
-        tail_req_ids=host_to_device(tail_req_ids, dtype=torch.int32, device=device),
-        tail_chunk_src=host_to_device(tail_chunk_src, dtype=torch.int64, device=device),
-        tail_dst_positions=host_to_device(
-            tail_dst_positions, dtype=torch.int64, device=device
-        ),
-        tail_write_counts=host_to_device(
-            tail_write_counts, dtype=torch.int32, device=device
-        ),
-        request_slots=request_slots.to(device=device, dtype=torch.int64),
+    uploaded = host.to(device, non_blocking=True)
+    return tuple(
+        uploaded[offset : offset + part.nbytes].view(_TORCH_DTYPES[part.dtype])
+        for part, offset in zip(parts, offsets)
     )
+
+
+_TORCH_DTYPES = {np.dtype(np.int32): torch.int32, np.dtype(np.int64): torch.int64}
+
+
+def _segment_offsets(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For segments of ``counts`` elements laid end to end, each element's
+    segment and its offset inside it."""
+    segment = np.repeat(np.arange(counts.size, dtype=np.int64), counts)
+    starts = np.cumsum(counts) - counts
+    return segment, np.arange(segment.size, dtype=np.int64) - starts[segment]
+
+
+def _write_plan_host(
+    starts: np.ndarray, offsets: np.ndarray, kpool: int
+) -> tuple[np.ndarray, ...]:
+    """The host arrays of a ``KPoolWritePlan``, before the page lookup.
+
+    Each request of ``length = offsets[r + 1] - offsets[r]`` new tokens from
+    position ``starts[r]`` completes the pools its tokens fill: the first
+    takes its first ``starts[r] % kpool`` keys from the request's tail. The
+    tokens past the last completed pool go to the tail.
+
+    Returns:
+        ``(pool_req_ids, pool_n_from_tail, pool_chunk_src,
+        pool_tail_logical_base, pool_ids, tail_req_ids, tail_chunk_src,
+        tail_dst_positions, tail_write_counts)``.
+    """
+    lengths = np.maximum(offsets[1:] - offsets[:-1], 0)
+    first_slot = starts % kpool
+    base_pool = starts // kpool
+    num_pools = np.where(lengths > 0, (starts + lengths) // kpool - base_pool, 0)
+    consumed = np.where(num_pools > 0, num_pools * kpool - first_slot, 0)
+    tail_count = np.where(lengths > 0, lengths - consumed, 0)
+
+    pool_req, pool_index = _segment_offsets(num_pools)
+    pool_ids = base_pool[pool_req] + pool_index
+    pool_n_from_tail = np.where(pool_index == 0, first_slot[pool_req], 0)
+    # The first pool reads the chunk from its start, after its tail keys.
+    src_local = np.where(
+        pool_index == 0, 0, kpool - first_slot[pool_req] + (pool_index - 1) * kpool
+    )
+    tail_req = np.flatnonzero(tail_count > 0)
+    return (
+        pool_req.astype(np.int32),
+        pool_n_from_tail.astype(np.int32),
+        (offsets[:-1][pool_req] + src_local).astype(np.int64),
+        (pool_ids * kpool).astype(np.int64),
+        pool_ids.astype(np.int64),
+        tail_req.astype(np.int32),
+        (offsets[1:][tail_req] - tail_count[tail_req]).astype(np.int64),
+        (starts[tail_req] + consumed[tail_req]).astype(np.int64),
+        tail_count[tail_req].astype(np.int32),
+    )
+
+
+def _pool_slots(
+    req_ids: torch.Tensor,
+    pool_ids: torch.Tensor,
+    index_block_table: torch.Tensor,
+    index_rows_per_page: int,
+) -> torch.Tensor:
+    """Physical index-cache slots of the given requests' logical pools."""
+    if pool_ids.numel() == 0:
+        return torch.empty(0, dtype=torch.int64, device=index_block_table.device)
+    pages = index_block_table[
+        req_ids.to(torch.int64),
+        torch.div(pool_ids, index_rows_per_page, rounding_mode="floor"),
+    ].to(torch.int64)
+    return pages * index_rows_per_page + torch.remainder(pool_ids, index_rows_per_page)
 
 
 def build_kpool_prefill_plan(
@@ -431,6 +456,12 @@ def build_kpool_prefill_plan(
     token_capacity: int | None = None,
 ) -> KPoolPrefillPlan:
     """Build cache-write and ragged-selection metadata for a prefill batch.
+
+    The per-token and per-request arrays are computed with vectorized host
+    ops and uploaded together without blocking. The selection workspace, a
+    row per completed pool of every request's whole history, is laid out on
+    the device from per-request offsets, so a long history uploads nothing
+    per pool.
 
     Args:
         prefix_lens_cpu: Per-request prefix lengths on CPU.
@@ -447,46 +478,21 @@ def build_kpool_prefill_plan(
     """
     if prefix_lens_cpu.device.type != "cpu" or extend_lens_cpu.device.type != "cpu":
         raise RuntimeError("KPool prefill plans require scheduler CPU length mirrors")
-    starts = [int(value) for value in prefix_lens_cpu]
-    lengths = [int(value) for value in extend_lens_cpu]
-    if len(starts) != len(lengths):
+    starts = prefix_lens_cpu.numpy().astype(np.int64)
+    lengths = extend_lens_cpu.numpy().astype(np.int64)
+    if starts.size != lengths.size:
         raise ValueError(
             "KPool prefix and extend length counts differ: "
-            f"{len(starts)} != {len(lengths)}"
+            f"{starts.size} != {lengths.size}"
+        )
+    if (starts < 0).any() or (lengths < 0).any():
+        raise ValueError(
+            "KPool prefill lengths must be non-negative, got "
+            f"prefix={starts.tolist()}, extend={lengths.tolist()}"
         )
 
-    query_offsets = [0]
-    positions: list[int] = []
-    req_ids: list[int] = []
-    causal_lens: list[int] = []
-    workspace_req_ids: list[int] = []
-    workspace_pool_ids: list[int] = []
-    row_starts: list[int] = []
-    row_ends: list[int] = []
-    workspace_start = 0
-    max_num_pools = 0
-
-    for req_id, (start, length) in enumerate(zip(starts, lengths)):
-        if start < 0 or length < 0:
-            raise ValueError(
-                "KPool prefill lengths must be non-negative, got "
-                f"prefix={start}, extend={length} for request {req_id}"
-            )
-        query_offsets.append(query_offsets[-1] + length)
-        final_num_pools = (start + length) // kpool
-        max_num_pools = max(max_num_pools, final_num_pools)
-        workspace_req_ids.extend([req_id] * final_num_pools)
-        workspace_pool_ids.extend(range(final_num_pools))
-        for offset in range(length):
-            causal = start + offset + 1
-            positions.append(causal - 1)
-            req_ids.append(req_id)
-            causal_lens.append(causal)
-            row_starts.append(workspace_start)
-            row_ends.append(workspace_start + causal // kpool)
-        workspace_start += final_num_pools
-
-    num_prefill_tokens = query_offsets[-1]
+    query_offsets = np.concatenate(([0], np.cumsum(lengths))).astype(np.int64)
+    num_prefill_tokens = int(query_offsets[-1])
     if token_capacity is None:
         token_capacity = num_prefill_tokens
     token_capacity = int(token_capacity)
@@ -495,59 +501,88 @@ def build_kpool_prefill_plan(
             "KPool token capacity is smaller than the prefill token count: "
             f"capacity={token_capacity}, tokens={num_prefill_tokens}"
         )
-    num_padding_tokens = token_capacity - num_prefill_tokens
-    if num_padding_tokens:
-        # Empty ranges make selection a no-op. A zero causal length also keeps
-        # selected-slot attention from reading cache entries for these rows.
-        positions.extend([0] * num_padding_tokens)
-        req_ids.extend([0] * num_padding_tokens)
-        causal_lens.extend([0] * num_padding_tokens)
-        row_starts.extend([0] * num_padding_tokens)
-        row_ends.extend([0] * num_padding_tokens)
+    # Each request's history completes final_num_pools pools; its workspace
+    # rows follow the earlier requests'.
+    final_num_pools = (starts + lengths) // kpool
+    workspace_offsets = np.concatenate(([0], np.cumsum(final_num_pools))).astype(
+        np.int64
+    )
+    max_num_pools = int(final_num_pools.max()) if final_num_pools.size else 0
+
+    # Padding rows past the real tokens stay zero: an empty range makes
+    # selection a no-op, and a zero causal length keeps selected-slot
+    # attention from reading cache entries for them.
+    req, offset = _segment_offsets(lengths)
+    causal = starts[req] + offset + 1
+    token_arrays = np.zeros((5, token_capacity), dtype=np.int32)
+    positions, req_ids, causal_lens, row_starts, row_ends = token_arrays
+    positions[:num_prefill_tokens] = causal - 1
+    req_ids[:num_prefill_tokens] = req
+    causal_lens[:num_prefill_tokens] = causal
+    row_starts[:num_prefill_tokens] = workspace_offsets[:-1][req]
+    row_ends[:num_prefill_tokens] = workspace_offsets[:-1][req] + causal // kpool
 
     device = index_block_table.device
-    workspace_req_ids_tensor = host_to_device(
-        workspace_req_ids, dtype=torch.int64, device=device
+    write_parts = _write_plan_host(starts, query_offsets, kpool)
+    uploaded = _upload_plan_arrays(
+        (
+            *write_parts,
+            *token_arrays,
+            query_offsets.astype(np.int32),
+            workspace_offsets,
+        ),
+        device,
     )
-    workspace_pool_ids_tensor = host_to_device(
-        workspace_pool_ids, dtype=torch.int64, device=device
-    )
-    if workspace_pool_ids_tensor.numel() > 0:
-        table_columns = torch.div(
-            workspace_pool_ids_tensor,
-            index_rows_per_page,
-            rounding_mode="floor",
-        )
-        workspace_pages = index_block_table[workspace_req_ids_tensor, table_columns].to(
-            torch.int64
-        )
-        pool_workspace_slots = workspace_pages * index_rows_per_page + torch.remainder(
-            workspace_pool_ids_tensor, index_rows_per_page
-        )
-    else:
-        pool_workspace_slots = torch.empty(0, dtype=torch.int64, device=device)
+    (
+        pool_req_ids,
+        pool_n_from_tail,
+        pool_chunk_src,
+        pool_tail_logical_base,
+        pool_ids,
+        tail_req_ids,
+        tail_chunk_src,
+        tail_dst_positions,
+        tail_write_counts,
+        positions,
+        req_ids,
+        causal_lens,
+        row_starts,
+        row_ends,
+        query_start_loc,
+        device_workspace_offsets,
+    ) = uploaded
 
-    query_start_loc_cpu = torch.tensor(query_offsets, dtype=torch.int64)
-    write = build_kpool_write_plan(
-        req_start_positions=prefix_lens_cpu,
-        query_start_loc=query_start_loc_cpu,
-        index_block_table=index_block_table,
-        request_slots=request_slots,
-        kpool=kpool,
-        index_rows_per_page=index_rows_per_page,
+    # Workspace row w belongs to the request whose offsets bracket it, at
+    # that request's pool w - offset.
+    rows = torch.arange(int(workspace_offsets[-1]), dtype=torch.int64, device=device)
+    workspace_req = torch.searchsorted(device_workspace_offsets[1:], rows, right=True)
+    workspace_pool = rows - device_workspace_offsets[workspace_req]
+    write = KPoolWritePlan(
+        pool_req_ids=pool_req_ids,
+        pool_n_from_tail=pool_n_from_tail,
+        pool_chunk_src=pool_chunk_src,
+        pool_tail_logical_base=pool_tail_logical_base,
+        pool_write_slots=_pool_slots(
+            pool_req_ids, pool_ids, index_block_table, index_rows_per_page
+        ),
+        tail_req_ids=tail_req_ids,
+        tail_chunk_src=tail_chunk_src,
+        tail_dst_positions=tail_dst_positions,
+        tail_write_counts=tail_write_counts,
+        request_slots=request_slots.to(device=device, dtype=torch.int64),
     )
     return KPoolPrefillPlan(
         write=write,
         num_prefill_tokens=num_prefill_tokens,
-        positions=host_to_device(positions, dtype=torch.int32, device=device),
-        query_start_loc=host_to_device(
-            query_start_loc_cpu, dtype=torch.int32, device=device
+        positions=positions,
+        query_start_loc=query_start_loc,
+        req_ids=req_ids,
+        causal_lens=causal_lens,
+        pool_workspace_slots=_pool_slots(
+            workspace_req, workspace_pool, index_block_table, index_rows_per_page
         ),
-        req_ids=host_to_device(req_ids, dtype=torch.int32, device=device),
-        causal_lens=host_to_device(causal_lens, dtype=torch.int32, device=device),
-        pool_workspace_slots=pool_workspace_slots.contiguous(),
-        row_starts=host_to_device(row_starts, dtype=torch.int32, device=device),
-        row_ends=host_to_device(row_ends, dtype=torch.int32, device=device),
+        row_starts=row_starts,
+        row_ends=row_ends,
         max_num_pools=max_num_pools,
     )
 

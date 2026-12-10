@@ -503,7 +503,7 @@ def iris_k3attn_pull_scatter(
 
 @gluon.jit(
     launch_metadata=_reduce_metadata,
-    do_not_specialize=["LOCAL_ROWS", "TARGET_0", "TARGET_1", "TARGET_2", "TARGET_3"],
+    do_not_specialize=["LOCAL_ROWS"] + [f"TARGET_{i}" for i in range(8)],
 )
 def iris_k3attn_pull_scatter_published(
     input_ptr,
@@ -524,6 +524,10 @@ def iris_k3attn_pull_scatter_published(
     TARGET_1,
     TARGET_2,
     TARGET_3,
+    TARGET_4,
+    TARGET_5,
+    TARGET_6,
+    TARGET_7,
     TILE_ROWS: gl.constexpr,
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
@@ -534,7 +538,7 @@ def iris_k3attn_pull_scatter_published(
     """``iris_k3attn_pull_scatter`` on each owned row tile once peers publish it.
 
     The producers ran ``gluon_mm_a16w16_prefill_publish_rows_gfx950``: owned
-    ``TILE_ROWS``-row tile ``c`` (at most 4, the last possibly partial) is
+    ``TILE_ROWS``-row tile ``c`` (at most 8, the last possibly partial) is
     complete on every peer once ``counters[c]`` reaches ``TARGET_c`` (int32s
     that wrap). No entry barrier: the publication counts replace it.
     """
@@ -562,6 +566,14 @@ def iris_k3attn_pull_scatter_published(
             target = TARGET_2
         elif owned_tile == 3:
             target = TARGET_3
+        elif owned_tile == 4:
+            target = TARGET_4
+        elif owned_tile == 5:
+            target = TARGET_5
+        elif owned_tile == 6:
+            target = TARGET_6
+        elif owned_tile == 7:
+            target = TARGET_7
         # Peers increment this rank's own counters, so the spin stays local.
         seen = gl.load(counters + owned_tile, cache_modifier=".cv", volatile=True)
         while seen - target < 0:
@@ -1231,8 +1243,8 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 def _published_tiles(max_rows: int) -> int:
-    # The scatter takes one target per owned tile; 8192 rows own 4 tiles each.
-    return max(1, min(4, -(-(max_rows // 8) // _LARGEM_ROW_TILE)))
+    # The scatter takes one target per owned tile; 16384 rows own 8 tiles each.
+    return max(1, min(8, -(-(max_rows // 8) // _LARGEM_ROW_TILE)))
 
 
 @dataclass(frozen=True)
@@ -1243,7 +1255,7 @@ class _PublishedProjection:
     # Recorded on the calling stream just before the GEMM launch.
     start: torch.cuda.Event
     # Per owned row tile: every peer's published column tiles so far (int32 wrap).
-    targets: tuple[int, int, int, int]
+    targets: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -1273,6 +1285,10 @@ class IrisAllReduceShardedState:
     gathers finish all peer reads before the next producer can reuse the input.
     """
 
+    # moe_tail_mix projects by an ungathered next_weight only over whole
+    # large-M GEMM row tiles on each of the 8 ranks.
+    NEXT_PROJECTION_ROW_TILE = 8 * _LARGEM_ROW_TILE
+
     @staticmethod
     def validate_capacity(
         max_rows: int, world_size: int, dtype: torch.dtype, producer_max_numel: int
@@ -1281,7 +1297,7 @@ class IrisAllReduceShardedState:
             current_platform().is_cdna4
             and world_size == 8
             and dtype == torch.bfloat16
-            and 0 < max_rows <= 8192
+            and 0 < max_rows <= 16384
             and max_rows % 8 == 0
             and max_rows * (7168 + 3584) <= producer_max_numel
         ):
@@ -1347,7 +1363,7 @@ class IrisAllReduceShardedState:
             (_published_tiles(max_rows),), dtype=torch.int32
         )
         # Column tiles every owned row tile has been published, as int32s.
-        self._published_counts = [0] * 4
+        self._published_counts = [0] * 8
         self._published: _PublishedProjection | None = None
         self.scatter_stream: torch.cuda.Stream | None = None
 
@@ -1802,7 +1818,7 @@ class IrisAllReduceShardedState:
                     or rows > self.qkv_output.shape[0]
                 )
             )
-            or (not gather_next_projection and rows % (8 * _LARGEM_ROW_TILE))
+            or (not gather_next_projection and rows % self.NEXT_PROJECTION_ROW_TILE)
         ):
             return None
         protected = (
@@ -2192,6 +2208,10 @@ class IrisAllReduceShardedState:
                 TARGET_1=published.targets[1],
                 TARGET_2=published.targets[2],
                 TARGET_3=published.targets[3],
+                TARGET_4=published.targets[4],
+                TARGET_5=published.targets[5],
+                TARGET_6=published.targets[6],
+                TARGET_7=published.targets[7],
                 TILE_ROWS=_LARGEM_ROW_TILE,
                 BLOCK_ELEMENTS=2048,
                 NUM_PROGRAMS=PUBLISHED_SCATTER_PROGRAMS,

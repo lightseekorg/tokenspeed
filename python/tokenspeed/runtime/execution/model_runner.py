@@ -743,6 +743,9 @@ class ModelRunner:
                         # Report NPU copy failures in the complete session before
                         # any rank enters post-load hooks.
                         torch.npu.synchronize(self.gpu_id)
+                if has_peer_weights and rejected:
+                    # Every rank must reject the update before peer weights are refreshed.
+                    raise ValueError(non_unit_kv_scale_message(rejected))
             if consumed == 0:
                 return False, (
                     f"no checkpoint tensors found at {model_path!r}; "

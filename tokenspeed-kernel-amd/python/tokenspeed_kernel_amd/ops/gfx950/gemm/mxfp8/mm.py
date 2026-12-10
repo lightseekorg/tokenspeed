@@ -2803,8 +2803,10 @@ def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
     """Return whether an M-row, N-output, K-reduction GEMM selects FP32 decode."""
     # Measured FP32 decode wins cover short/moderate reductions; longer
     # reductions retain existing GEMM selection, not a decoder limitation.
+    # Decode configs above 256 rows were swept with UE8M0 scales only.
     return (
-        k <= 3072
+        m <= 256
+        and k <= 3072
         and supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
         and not (m >= 64 and n * k >= 1 << 26)
     )
