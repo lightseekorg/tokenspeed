@@ -208,11 +208,8 @@ def test_amd_workflow_builds_architecture_matrices(
     if not full:
         assert all(matrices[stage] == [] for stage in model_stages)
     assert bool(matrices["import-check"]) == imports
-    assert all(
-        entry["workflow_stage"] == stage
-        for stage in ["unit-test", *model_stages]
-        for entry in matrices[stage]
-    )
+    for stage in ["unit-test", *model_stages]:
+        assert all(entry["workflow_stage"] == stage for entry in matrices[stage])
     if imports:
         suffix = "mi350" if group == "amd-mi350" else "mi450-sim"
         assert [entry["config"] for entry in matrices["import-check"]] == [

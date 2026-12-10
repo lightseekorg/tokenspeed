@@ -253,6 +253,12 @@ def validate_task(data: Dict[str, Any], path: Path) -> None:
         raise ValueError(
             f"{path}: workflow_stage 'import-check' requires AMD runner labels"
         )
+    if workflow_stage == "perf-test" and not all(
+        runner_matches_group(label, "amd-mi350") for label in labels
+    ):
+        raise ValueError(
+            f"{path}: workflow_stage 'perf-test' requires AMD MI350 runner labels"
+        )
     runner_env = runner.get("env", {})
     if runner_env:
         if not isinstance(runner_env, dict):

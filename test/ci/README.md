@@ -47,7 +47,9 @@ Every task declares one `workflow_stage`:
   (AMD MI350 only)
 
 Only AMD workflows run the `import-check` stage, so its tasks must use AMD
-runner labels. Validation rejects other runner labels for that stage.
+runner labels. Validation rejects other runner labels for that stage. Only
+AMD MI350 Tests runs the `perf-test` stage, so its tasks must use MI350 runner
+labels, and validation rejects other runner labels for it.
 
 The NVIDIA B200 Tests and AMD Tests workflows run unit tests before model
 tests. AMD MI350 Tests then runs its model performance tests in `perf-test`. AMD kernel benchmarks run in the separate AMD Kernel Benchmark workflow,
@@ -251,8 +253,8 @@ ignore_changes:
 ```
 
 `model_sources` lists the model modules (directly under
-`python/tokenspeed/runtime/models/`) that a model-test or perf-test task serves, including
-those its model and draft model import. On pull requests the scan drops the
+`python/tokenspeed/runtime/models/`) that a `model-test` or `perf-test` task
+serves, including those its model and draft model import. On pull requests the scan drops the
 task when every changed file is Markdown, another model's module, or a test
 under `test/runtime/` or `tokenspeed-kernel/test/`; a unit-test task keeps the
 tests its definition names, as files or directories, and every test helper. A
