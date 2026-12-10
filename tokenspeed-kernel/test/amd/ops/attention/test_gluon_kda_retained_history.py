@@ -35,6 +35,7 @@ from kda_retained_reference import (
 )
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
+    KdaQkvRing,
     KdaRetainedHistory,
     KdaRetainedRecords,
     apply_kda_output_norm,
@@ -1002,6 +1003,81 @@ def test_retained_gfx1250_output_norm_matches_the_separate_norm(batch, width, nu
         replayed.zero_()
         graph.replay()
         assert torch.equal(replayed, expected)
+
+
+@pytest.mark.skipif(not is_cdna5(), reason="the gfx1250 WMMA verify's warps")
+@pytest.mark.parametrize("batch", [16, 21, 22, 48])
+def test_retained_gfx1250_wmma_verify_keeps_its_bits_on_four_warps(batch, monkeypatch):
+    """Past one program per compute unit the WMMA verify takes four warps:
+    its output, records and ring rows are the same bits on four warps as on
+    eight, on both sides of that threshold, at K3.1's twelve heads."""
+    verify_wmma = importlib.import_module(
+        "tokenspeed_kernel_amd.ops.gfx1250.attention.kda.verify_wmma"
+    )
+    heads, dim, capacity, width, accepted = 12, 128, 16, 6, 3
+    assert verify_wmma._kda_wmma_verify_warps(heads, batch) == (
+        4 if heads * batch > 256 else 8
+    )
+    torch.manual_seed(1250 + batch)
+    tokens = batch * width
+    live = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+    state = torch.randn(batch + 1, heads, dim, dim, device="cuda") * 0.02
+    conv = torch.randn(batch + 1, 3 * heads * dim, 3, device="cuda").bfloat16()
+    u = torch.randn(batch, heads, capacity, dim, device="cuda") * 0.02
+    key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
+    decay = torch.rand_like(key) * 0.2 + 0.7
+    length = replay_length(batch)
+    length.fill_(accepted)
+    slots = torch.arange(batch, device="cuda", dtype=torch.int64)
+    history = KdaRetainedHistory(u, key, decay, length, live, slots)
+    qkv_ring = make_qkv_ring(history, batch, 3 * heads * dim, width=width)
+    starts = torch.arange(0, tokens + 1, width, device="cuda", dtype=torch.int32)
+    kwargs = dict(
+        mixed_qkv=torch.randn(tokens, 3 * heads * dim, device="cuda").bfloat16(),
+        conv_weights=torch.randn(3 * heads * dim, 4, device="cuda") * 0.25,
+        raw_g=None,
+        f_a_out=torch.randn(tokens, dim, device="cuda").bfloat16(),
+        f_b_weight=torch.randn(heads * dim, dim, device="cuda").bfloat16() * 0.1,
+        beta_logits=torch.randn(tokens, heads, device="cuda").bfloat16(),
+        A_log=torch.randn(heads, device="cuda") * 0.1 - 2,
+        dt_bias=torch.randn(heads, dim, device="cuda") * 0.1,
+        state_pool=state,
+        read_indices=live.clone(),
+        query_start_loc=starts,
+        num_heads=heads,
+        head_dim=dim,
+        draft_token_num=width,
+        lower_bound=-5.0,
+        output_norm=KdaOutputNorm(
+            gate=torch.randn(tokens, heads * dim, device="cuda").bfloat16(),
+            weight=torch.randn(dim, device="cuda").bfloat16(),
+            eps=1e-5,
+        ),
+    )
+    prepare_history(
+        state,
+        history,
+        live,
+        starts,
+        draft_token_num=width,
+        conv=conv,
+        qkv_ring=qkv_ring,
+    )
+    written = {}
+    for warps in (8, 4):
+        monkeypatch.setattr(
+            verify_wmma, "_kda_wmma_verify_warps", lambda h, b, w=warps: w
+        )
+        records = [x.clone() for x in (u, key, decay)]
+        rows = qkv_ring.rows.clone()
+        out = VERIFY(
+            **kwargs,
+            qkv_ring=KdaQkvRing(rows, qkv_ring.heads),
+            retained_history=KdaRetainedHistory(*records, length, live, slots),
+        )
+        written[warps] = [out, *records, rows]
+    for eight, four in zip(written[8], written[4]):
+        assert torch.equal(eight.view(torch.uint8), four.view(torch.uint8))
 
 
 # From 16 requests the gfx1250 verify takes the chunked WMMA kernel; these

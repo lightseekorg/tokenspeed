@@ -104,7 +104,9 @@ def _kda_recurrent_step(running, key, query, value, beta, key_query):
 @gluon.jit
 def _kda_qkvd_indices(head_idx, H: gl.constexpr, D: gl.constexpr):
     """Map Q/K/V/decay lanes to their input channels."""
-    layout: gl.constexpr = gl.BlockedLayout([2], [32], [8], [0])
+    layout: gl.constexpr = gl.BlockedLayout(
+        [16 // gl.num_warps()], [32], [gl.num_warps()], [0]
+    )
     offsets = gl.arange(0, 4 * D, layout=layout)
     slot_id = offsets // D
     local_offset = offsets - slot_id * D

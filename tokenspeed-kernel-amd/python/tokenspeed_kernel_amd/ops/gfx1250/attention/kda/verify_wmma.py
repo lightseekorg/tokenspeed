@@ -58,6 +58,8 @@ cdna5 = gl.amd.cdna5
 KDA_WMMA_HISTORY_RECORDS = gl.constexpr(16)
 # The window's K and Q rows share one 16-row WMMA tile.
 KDA_WMMA_MAX_WINDOW = gl.constexpr(8)
+# This package runs on gfx1250, and that part has 256 CUs.
+_NUM_CUS = 256
 
 
 @gluon.jit
@@ -171,8 +173,18 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     )
     head_idx = gl.program_id(0)
     sequence_idx = gl.program_id(1).to(gl.int64)
+    WARPS: gl.constexpr = gl.num_warps()
+    gl.static_assert(WARPS == 8 or WARPS == 4, "the tiles take four or eight warps")
+    # The 16-row tiles' 16-column WMMA blocks over the warps, and the warps
+    # stacked on one replicated 16 x 16 tile.
+    if WARPS == 8:
+        COLUMN_WARPS: gl.constexpr = [[0, 1], [0, 2], [0, 4]]
+        ROW_WARPS: gl.constexpr = [[1, 0], [2, 0], [4, 0]]
+    else:
+        COLUMN_WARPS: gl.constexpr = [[0, 1], [0, 2]]
+        ROW_WARPS: gl.constexpr = [[1, 0], [2, 0]]
 
-    compact_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
+    compact_layout: gl.constexpr = gl.BlockedLayout([1], [32], [WARPS], [0])
     output_offsets = gl.arange(0, D, layout=compact_layout)
     shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
     rows_shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
@@ -180,18 +192,18 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     padded_rows: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[D, 4]], [16, D], [1, 0]
     )
-    rows_layout: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [8, 1], [1, 0])
+    rows_layout: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [WARPS, 1], [1, 0])
     token_rows = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout))
     row_channels = gl.arange(0, D, layout=gl.SliceLayout(0, rows_layout))
     # Vectors over the channels for the per-token passes; reductions stay in
     # 16 lanes.
     key_layout: gl.constexpr = gl.SliceLayout(0, rows_layout)
     # History scores: the 16 window rows over warps, channels over lanes.
-    score_layout: gl.constexpr = gl.BlockedLayout([2, 4], [1, 32], [8, 1], [1, 0])
+    score_layout: gl.constexpr = gl.BlockedLayout([2, 4], [1, 32], [WARPS, 1], [1, 0])
     wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
-        warp_bases=[[0, 1], [0, 2], [0, 4]],
+        warp_bases=COLUMN_WARPS,
         reg_bases=[],
         instr_shape=[16, 16, 4],
     )
@@ -227,7 +239,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         gate_layout: gl.constexpr = gl.amd.AMDWMMALayout(
             version=3,
             transposed=True,
-            warp_bases=[[0, 1], [0, 2], [0, 4]],
+            warp_bases=COLUMN_WARPS,
             reg_bases=[],
             instr_shape=[16, 16, 32],
         )
@@ -536,7 +548,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     # channel walking the tokens. Product rows are independent, so rows
     # past the window only feed unused rows.
     window_layout: gl.constexpr = gl.BlockedLayout(
-        [TOKEN_WIDTH, 1], [1, 32], [1, 8], [0, 1]
+        [TOKEN_WIDTH, 1], [1, 32], [1, WARPS], [0, 1]
     )
     window_decay = gl.associative_scan(
         decay_rows_shared.load(window_layout), 0, _kda_multiply
@@ -560,7 +572,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     small_layout: gl.constexpr = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
-        warp_bases=[[1, 0], [2, 0], [4, 0]],
+        warp_bases=ROW_WARPS,
         reg_bases=[],
         instr_shape=[16, 16, 4],
     )
@@ -596,7 +608,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
             )
         mixes.reinterpret(gl.float32, [16, 16], rows_shared).store(mix_tile)
     else:
-        mix_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
+        mix_layout: gl.constexpr = gl.BlockedLayout([1], [32], [WARPS], [0])
         mix_slots = gl.arange(0, 256, layout=mix_layout)
         mix_table = gl.zeros([256], gl.float32, mix_layout)
         for token in gl.static_range(TOKENS_PER_SEQUENCE):
@@ -708,7 +720,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     products.reinterpret(gl.float32, [16, D], rows_shared).store(acc)
 
     # The six-step solve: each lane owns value channels and walks the tokens.
-    scalar_layout: gl.constexpr = gl.BlockedLayout([1], [32], [8], [0])
+    scalar_layout: gl.constexpr = gl.BlockedLayout([1], [32], [WARPS], [0])
     correction_base = (
         correction
         + slot * u_slot_stride
@@ -794,6 +806,17 @@ def kda_wmma_verify_supported(
         and draft_token_num <= KDA_WMMA_MAX_WINDOW.value
         and capacity - draft_token_num <= KDA_WMMA_HISTORY_RECORDS.value
     )
+
+
+def _kda_wmma_verify_warps(num_heads: int, batch: int) -> int:
+    """Pick the warps of the one whole-head program per head and request.
+
+    Programs that share a compute unit are bound by its instruction issue,
+    and four warps issue a third fewer instructions per program than eight,
+    every output's bits unchanged; a program alone on its unit keeps eight
+    warps' shorter dependent chain.
+    """
+    return 4 if num_heads * batch > _NUM_CUS else 8
 
 
 def launch_gluon_kda_wmma_verify_gfx1250(
@@ -895,7 +918,7 @@ def launch_gluon_kda_wmma_verify_gfx1250(
         norm_eps=0.0 if output_norm is None else float(output_norm.eps),
         apply_norm=int(output_norm is not None),
         RATIO_MIXES=_ratio_mixes(lower_bound, triton.next_power_of_2(draft_token_num)),
-        num_warps=8,
+        num_warps=_kda_wmma_verify_warps(num_heads, read_indices.numel()),
         debug=False,
         sanitize_overflow=False,
     )
