@@ -706,6 +706,12 @@ class ForwardStepRunner:
                 plan.setdefault(variant, []).append(bs)
         return plan
 
+    def capture_query_sizes(self) -> Iterator[int]:
+        """Yield physical target row counts, including packed verify variants."""
+        for variant, sizes in self.capture_plan.items():
+            for bs in sizes:
+                yield self._split_query_variant(variant, bs)[1]
+
     def capture_ladders(self, entries: int | None) -> dict[str, CapturedLadder]:
         """Each variant's batch sizes off the plan, and the positions ``entries`` samples.
 

@@ -189,7 +189,10 @@ class _WindowAttention:
         out_rope_cache=None,
         key_rows,
         fp8_out=None,
+        prefill_query_rope_cache=None,
     ):
+        if prefill_query_rope_cache is not None:
+            raise ValueError("DSpark window attention only serves decode")
         if key_rows is not None:
             raise ValueError("DSpark window attention does not accept query sharding")
         if index_q is not None or index_weights is not None:
