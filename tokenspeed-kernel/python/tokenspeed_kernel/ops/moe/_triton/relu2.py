@@ -212,6 +212,15 @@ def _expert_norm_combine(
     TOP_K: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    """Normalize expert routes and sum their weighted outputs per token.
+
+    Route r = token * TOP_K + slot indexes a row of Routes and the matching
+    entries in flattened Ids and Weights. Only experts in the local range
+    [START, START + EXPERTS) contribute. Each row rounds to BF16 before RMS
+    normalization across H channels in FP32. Apply the per-channel gain at
+    Scales[expert_id - START] and round to BF16 before weighting. Accumulate
+    the weighted rows in slot order into the FP32 output Out[token].
+    """
     token = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     total = tl.full((BLOCK,), 0, tl.float32)
