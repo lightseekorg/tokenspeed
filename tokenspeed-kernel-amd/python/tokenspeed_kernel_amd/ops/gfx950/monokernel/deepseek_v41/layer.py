@@ -71,6 +71,8 @@ GRID = 256
 NUM_WARPS = 8
 # Token rows of a launch at most: 8 requests of a DSpark verify of 5 drafts.
 MAX_ROWS = 48
+# Token rows of a launch that writes the next layer's Engram at most.
+ENGRAM_MAX_ROWS = 32
 RMS_EPS = 1e-20  # the checkpoint's rms_norm_eps
 HC_EPS = 1e-6
 _RMS_EPS = gl.constexpr(RMS_EPS)  # the device copies
@@ -177,9 +179,10 @@ def ffn_plan(
     first (``core.py``), the layer's second launch. With ``engram_tail``
     (needs ``tail``) the next layer's Engram write runs before its boundary
     (``engram.py``)."""
-    if engram_tail and (not tail or rows > 32):
+    if engram_tail and (not tail or rows > ENGRAM_MAX_ROWS):
         raise ValueError(
-            "the Engram write ends a launch of up to 32 rows with the next boundary"
+            f"the Engram write ends a launch of up to {ENGRAM_MAX_ROWS} rows "
+            "with the next boundary"
         )
     if core_widths is not None and not proj:
         raise ValueError("the attention core feeds the output projections")

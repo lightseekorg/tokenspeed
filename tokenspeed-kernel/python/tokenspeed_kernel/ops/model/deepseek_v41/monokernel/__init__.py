@@ -67,6 +67,8 @@ class FusedFfnLayer:
         front_compile: Its compile-only kernel.
         front_pairs: int64 mailbox pairs the widest front needs (ordinary
             device memory; one buffer serves every layer), else 0.
+        engram_max_rows: The most token rows of a launch that writes the next
+            layer's Engram (``engram_tail``).
     """
 
     decode: Any
@@ -77,6 +79,7 @@ class FusedFfnLayer:
     front: Any
     front_compile: Any
     front_pairs: int
+    engram_max_rows: int
 
 
 @dataclass(frozen=True)
@@ -236,8 +239,9 @@ def prepare_deepseek_v41_ffn(
         for a layer packed with ``front``, ``front`` and ``front_compile``,
         the selected attention front launch and its compile-only kernel
         (:func:`deepseek_v41_front_decode`, :func:`deepseek_v41_front_compile`),
-        else None, and ``front_pairs``, the int64 mailbox pairs the widest
-        front launch needs (0 without ``front``).
+        else None, ``front_pairs``, the int64 mailbox pairs the widest
+        front launch needs (0 without ``front``), and ``engram_max_rows``, the
+        most rows of a launch that writes the next layer's Engram.
 
     Raises:
         NoKernelFoundError: No registered kernel serves this platform or
@@ -246,7 +250,7 @@ def prepare_deepseek_v41_ffn(
             is not the one the kernel supports.
     """
     prepare = _select("deepseek_v41_ffn_prepare", max_rows)
-    weights, scratch_pairs, front_pairs = prepare(
+    weights, scratch_pairs, front_pairs, engram_max_rows = prepare(
         tensors=tensors, max_rows=max_rows, world=world
     )
     front = "front" in tensors
@@ -261,6 +265,7 @@ def prepare_deepseek_v41_ffn(
             _select("deepseek_v41_front_compile", max_rows) if front else None
         ),
         front_pairs=front_pairs,
+        engram_max_rows=engram_max_rows,
     )
 
 

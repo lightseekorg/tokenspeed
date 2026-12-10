@@ -265,11 +265,20 @@ def pick_table(mb):
     """Build the launch's units of picks once a CTA.
 
     The launch's picks (row-major, route-minor) as units of ``M`` picks of
-    one expert (:func:`up_rows`), for all the CTA's up tasks: ``(code_smem,
-    expert_smem, units)``. Pick ``p``'s code is ``M u + j``: place ``j`` of
-    unit ``u`` (units in leading-pick order; an expert with more than ``M``
-    picks has a unit for each ``M`` of them), -1 past the picks; its expert
-    is ``expert_smem[p]``.
+    one expert (:func:`up_rows`), for all the CTA's up tasks. Pick ``p``'s
+    code is ``M u + j``: place ``j`` of unit ``u`` (units in leading-pick
+    order; an expert with more than ``M`` picks has a unit for each ``M`` of
+    them), -1 past the picks; its expert is ``expert_smem[p]``.
+
+    Args:
+        mb: The launch's mailbox. Its plan gives the rows; the router's
+            ``rt`` region holds each row's ``TOP_K`` expert picks, which
+            this polls.
+
+    Returns:
+        ``(code_smem, expert_smem, units)``: the shared-memory int32 arrays
+        of the picks' codes and experts (one entry a pick, padded to a power
+        of two), and ``units``, the total number of live units.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     M: gl.constexpr = up_rows(R)
@@ -416,7 +425,8 @@ def up_stage(
 ):
     """Run task ``task`` of up.
 
-    ``table`` is :func:`pick_table`'s past one row (None at one row).
+    ``table`` is the result of :func:`pick_table` for more than one row, and
+    None for one row.
     """
     if schedule.rows(mb.plan) > 1:
         _up_stage_slots(mb, task, ops, H, INTER, table, STAGE)
