@@ -104,6 +104,8 @@ class OrdinaryRecipe(CacheRecipe):
         model = self.model_config
         if family == "mha" and isinstance(model, ModelConfig):
             profile = model.model_profile
+            # A plugin profile supplies its hybrid family facts. Only Qwen3
+            # MHA architectures get the Qwen layout default with a profile.
             qwen_architectures = (
                 _QWEN_MHA_ARCHITECTURES if profile is None else _QWEN3_MHA_ARCHITECTURES
             )

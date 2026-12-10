@@ -134,6 +134,8 @@ def _load_config(path, *, multimodal: bool, ple: bool, device: str):
 def test_qwen4_moe_routes_gdn_qsa_and_ple_cache(
     tmp_path, multimodal, monkeypatch, flat_kv_env, flat_kv
 ):
+    # Load the server config with the opposite setting. The recipe should
+    # use the value set below.
     monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0" if flat_kv else "1")
     args, model_config = _load_config(
         tmp_path, multimodal=multimodal, ple=True, device="cpu"

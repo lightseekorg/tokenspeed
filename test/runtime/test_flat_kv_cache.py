@@ -46,13 +46,61 @@ from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.flat_kv import pack_flat_kv
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     FLAT_KV_PLANE,
     CacheFieldSpec,
+    mxfp8_kv_scale_fields,
     pack,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "invalid_scale_shape", "error"),
+    [
+        (64, None, "require 128-wide K/V heads"),
+        (128, (1, 1, 32, 3, 4), "cannot match its K/V atoms"),
+    ],
+    ids=["head-width", "scale-payload"],
+)
+def test_flat_kv_rejects_incompatible_mxfp8_geometry(
+    head_dim, invalid_scale_shape, error
+):
+    from dataclasses import replace
+
+    rows_per_page = 128
+    group = CacheGroupSpec(
+        "full_attention", "full_history", rows_per_page, 1, replayable=False
+    )
+    kv_fields = tuple(
+        CacheFieldSpec(
+            f"layer.0.{side}",
+            f"unit.0.{side}",
+            (rows_per_page, 1, head_dim),
+            "float8_e4m3fn",
+        )
+        for side in ("k", "v")
+    )
+    k_scale, v_scale = mxfp8_kv_scale_fields(
+        layer_id=0,
+        occurrence=0,
+        kv_heads=1,
+        head_dim=head_dim,
+        prefix_granularity=rows_per_page,
+    )
+    if invalid_scale_shape is not None:
+        k_scale = replace(k_scale, shape=invalid_scale_shape)
+
+    with pytest.raises(ValueError, match=error):
+        pack_flat_kv(
+            ((group, (*kv_fields, k_scale, v_scale)),),
+            stage_cache_windows=(),
+            prefix_granularity=rows_per_page,
+            alignment=256,
+            packing=None,
+        )
 
 
 def test_legacy_flatkv_plane_keeps_native_padded_pages():

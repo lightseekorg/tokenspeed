@@ -948,6 +948,12 @@ def test_retained_gdn_workspace_survives_weights_release():
 
 
 def _check_qwen_flat_kv_on_cuda():
+    """Check restored KV contents and addresses through repeated releases.
+
+    Run in the memory-saver subprocess and check that ordinary CUDA allocator
+    occupancy reaches zero on each release. After the final CUDA sync, use
+    ``os._exit`` to avoid tearing down preload-backed memory pools.
+    """
     from tempfile import TemporaryDirectory
     from test.runtime.test_qwen_flat_kv import build_qwen_cache, qwen_gdn_config
 

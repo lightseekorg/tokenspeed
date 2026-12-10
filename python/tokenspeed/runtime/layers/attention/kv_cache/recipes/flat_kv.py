@@ -49,9 +49,18 @@ def pack_flat_kv(
 ) -> CacheLayout:
     """Place each stage's fields together and keep its groups independently paged.
 
-    An empty stage window list denotes a single, non-pipelined arena. An
-    explicit packing pins the block counts. Otherwise the stage with the
-    fewest full-attention blocks per parent determines the common count.
+    Args:
+        groups: Each scheduler group spec paired with its declared fields.
+        stage_cache_windows: Half-open layer index ranges ``[start, end)``,
+            one per pipeline stage. An empty sequence uses a single arena.
+        prefix_granularity: Scheduler-wide prefix matching grain in tokens.
+        alignment: Byte alignment for plane sizes.
+        packing: Map from group IDs to cache block counts per LCM parent.
+            With ``None``, the stage with the fewest full-attention blocks
+            per parent determines the common count.
+
+    Returns:
+        The capacity-independent FlatKV layout with field offsets and strides.
     """
     plane_by_layer = {
         layer_id: f"{FLAT_KV_PLANE}.{stage}"

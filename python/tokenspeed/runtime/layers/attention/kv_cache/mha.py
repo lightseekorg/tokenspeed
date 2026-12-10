@@ -156,8 +156,13 @@ class MHATokenToKVPool(CachePool):
         )
 
     def _planned_field_bytes(self, buffers, field_name: str) -> int:
-        # Atom views span gaps between actual pages. Aliased layer views
-        # count once by their base address.
+        """Return planned payload bytes across layer-ordered cache buffers.
+
+        ``field_name`` names one field per layer, such as ``k`` or ``v``.
+        Multiply its payload bytes by the group's planned page count. Views
+        sharing a base address count once, and gaps spanned by atom views
+        are excluded.
+        """
         sizes = {}
         for layer_id, buf in enumerate(buffers):
             if buf is None:

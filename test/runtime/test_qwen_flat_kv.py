@@ -70,6 +70,12 @@ def build_qwen_cache(
     enable_memory_saver,
     draft_config=None,
 ):
+    """Save test configs to disk and build their runtime attention components.
+
+    Save an explicit ``draft_config`` in a subdirectory when supplied. For
+    speculation, build the draft from the path resolved by the server args
+    and include its attention components in the result.
+    """
     config.save_pretrained(model_dir)
     draft_model_path = None
     if draft_config is not None:

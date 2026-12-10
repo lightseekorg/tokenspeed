@@ -167,6 +167,7 @@ def uses_atom_pages(spec: CacheGroupSpec, field_id: str) -> bool:
 
 
 def is_mxfp8_scale_field(field: CacheFieldSpec | CacheFieldLayout) -> bool:
+    """Return whether the field stores MXFP8 key or value scales."""
     return field.dtype == "float8_e8m0fnu" and cache_field_plane(field.field_id) in (
         "k_scale",
         "v_scale",

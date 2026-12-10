@@ -465,6 +465,7 @@ class CacheRecipe(ABC):
 
     @property
     def uses_flat_kv(self) -> bool:
+        """Whether this recipe packs its groups in the shared FlatKV layout."""
         return False
 
     @cached_property

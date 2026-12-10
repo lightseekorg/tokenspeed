@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from functools import cached_property
+from typing import ClassVar
 
 import torch
 from typing_extensions import override
@@ -46,12 +47,12 @@ class QwenGDNRecipe(CacheRecipe):
 
     family = "qwen_gdn"
     uses_paged_state_verify = True
+    flat_kv_capable: ClassVar[bool] = True
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._uses_flat_kv: bool = (
-            self.family in ("qwen_gdn", "qwen4_exp")
-            and envs.TOKENSPEED_QWEN_FLAT_KV.get()
+            self.flat_kv_capable and envs.TOKENSPEED_QWEN_FLAT_KV.get()
         )
         self._retained_replay_bytes: int | None = None
         if self.attn_config.kv_cache_mxfp8 and not self.uses_flat_kv:
