@@ -516,14 +516,15 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         scratch = self.qsa_bf16_scratch_plan
         scratch_bytes = 0 if scratch is None else scratch.nbytes
         if (
-            not self.num_draft_layers
-            or self.attn_config.speculative_num_draft_tokens <= 1
-            or (
-                self.pd_disaggregation_enabled
-                and self.server_args.disaggregation_mode == "prefill"
-            )
+            self.pd_disaggregation_enabled
+            and self.server_args.disaggregation_mode == "prefill"
         ):
             return scratch_bytes
+        if (
+            not self.num_draft_layers
+            or self.attn_config.speculative_num_draft_tokens <= 1
+        ):
+            return (self._retained_replay_bytes or 0) + scratch_bytes
         num_ple_layers = sum(
             field.field_id.endswith(".conv") for field in self._ple_fields()
         )

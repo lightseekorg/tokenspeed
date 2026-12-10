@@ -68,6 +68,7 @@ class Mamba2Recipe(QwenGDNRecipe):
     """
 
     family = "mamba2"
+    supports_retained_history = False
 
     @cached_property
     def group_ids(self) -> tuple[str, ...]:

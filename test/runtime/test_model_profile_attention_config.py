@@ -253,7 +253,6 @@ def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
             ],
             "requires a KDA target",
         ),
-        ("gdn", [], "requires speculative verification"),
         (
             "gdn",
             [

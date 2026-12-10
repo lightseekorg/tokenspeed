@@ -3904,7 +3904,9 @@ describe the logical frontier. This adds no State slot or cache span.
 Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
 same execution-slot layout as KDA. Each row owns an FP32 record arena for
 normalized keys, corrections, and log decays, plus a pre-convolution ring
-and its accepted count and head. A retraction plan names live pages by
+and its accepted count and head. A prefill continuation restores recurrent
+history into its gathered input before the scan writes the next dense
+checkpoint. A retraction plan names live pages by
 group and execution slot. The runtime writes accepted state into those
 pages before snapshot, then clears the slot. The snapshot carries the
 dense pages, and the recovered request starts with an empty history slot.

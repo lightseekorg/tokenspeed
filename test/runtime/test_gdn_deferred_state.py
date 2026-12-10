@@ -52,10 +52,11 @@ def case(
     history_capacity=None,
     *,
     enable_memory_saver=False,
-    preallocate_workspace=True
+    preallocate_workspace=True,
+    tokens=4,
 ):
     return make_case(
-        tokens=4,
+        tokens=tokens,
         head_dim=128,
         value_head_dim=128,
         vheads=4,
@@ -252,7 +253,66 @@ def test_retained_history_copies_or_folds_the_base_when_the_page_moves(capacity)
     torch.testing.assert_close(conv(retained)[7], conv(regular)[7], atol=0, rtol=0)
 
 
-def test_mixed_prefill_materializes_only_the_continuation():
+def test_ordinary_decode_retains_history_until_the_slot_is_folded():
+    regular, retained = case(False, tokens=1), case(False, 4, tokens=1)
+    reqs = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.ones(2, device="cuda", dtype=torch.int32)
+    original_state = retained.state[5:7].clone()
+    original_conv = conv(retained)[5:7].clone()
+    for _ in range(3):
+        for name in ("mixed_qkv", "a", "b"):
+            data = torch.randn_like(regular.inputs[name])
+            regular.inputs[name].copy_(data)
+            retained.inputs[name].copy_(data)
+        for value in (regular, retained):
+            refresh(value, [1, 2])
+        expected = run(regular, reqs, frontier, stopped, accepted)
+        actual = run(retained, reqs, frontier, stopped, accepted)
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=8e-4)
+        frontier.index_add_(0, reqs.long(), accepted)
+    torch.testing.assert_close(retained.state[5:7], original_state, atol=0, rtol=0)
+    torch.testing.assert_close(conv(retained)[5:7], original_conv, atol=0, rtol=0)
+    fold(retained, (5, 1), (6, 2))
+    torch.testing.assert_close(
+        retained.state[5:7], regular.state[5:7], rtol=2e-2, atol=1e-3
+    )
+    torch.testing.assert_close(conv(retained)[5:7], conv(regular)[5:7], atol=0, rtol=0)
+
+
+def test_prefill_restores_recurrent_history_into_the_gathered_input():
+    regular, retained = case(False), case(False, 16)
+    reqs = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([3, 2], device="cuda", dtype=torch.int32)
+    source, destination = torch.tensor(
+        [[5], [7]], dtype=torch.int32, device="cuda"
+    ).unbind(0)
+    for value in (regular, retained):
+        refresh(value, [1, 2])
+        run(value, reqs, frontier, stopped, accepted)
+
+    prior = retained.state[7].clone()
+    initial, has_history = retained.backend._prepare_prefill_state_inputs(
+        0, conv(retained), retained.state, source, destination, dtype=torch.float32
+    )
+    assert has_history.tolist() == [True]
+    torch.testing.assert_close(
+        initial[0], regular.state[5].float(), rtol=2e-2, atol=1e-3
+    )
+    torch.testing.assert_close(retained.state[7], prior, atol=0, rtol=0)
+    torch.testing.assert_close(conv(retained)[7], conv(regular)[5], atol=0, rtol=0)
+
+    fold(retained, (7, 1), (6, 2))
+    torch.testing.assert_close(retained.state[7], prior, atol=0, rtol=0)
+    torch.testing.assert_close(
+        retained.state[6], regular.state[6], rtol=2e-2, atol=1e-3
+    )
+
+
+def test_mixed_prefill_restores_only_the_continuation():
     from test.runtime.test_gdn_state_paging import _extend_kwargs
 
     regular, retained = case(False), case(False, 16)
@@ -508,10 +568,11 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
 
 
 @pytest.mark.parametrize(
-    "single_round, history_capacity", [(True, None), (False, 9), (True, 9)]
+    "single_round, configured_capacity, width",
+    [(True, None, 4), (False, 9, 4), (True, 9, 4), (False, None, 1), (False, 9, 1)],
 )
 def test_deferred_workspace_budget_matches_owned_storage(
-    single_round, history_capacity
+    single_round, configured_capacity, width
 ):
     from dataclasses import replace
     from test.runtime.test_gdn_state_paging import _mamba_config_pair
@@ -527,7 +588,10 @@ def test_deferred_workspace_budget_matches_owned_storage(
     )
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    deferred = case(single_round, history_capacity)
+    history_capacity = (
+        16 if configured_capacity is None and not single_round else configured_capacity
+    )
+    deferred = case(single_round, history_capacity, tokens=width)
     if history_capacity is None:
         pending = deferred.backend._pending_state
         metadata = deferred_gdn_metadata_bytes(
@@ -543,7 +607,7 @@ def test_deferred_workspace_budget_matches_owned_storage(
         torch,
         heads=2,
         head_dim=128,
-        spec_tokens=4,
+        spec_tokens=width,
         max_bs=2,
         device="cuda",
         replay_ssm=True,
@@ -552,16 +616,16 @@ def test_deferred_workspace_budget_matches_owned_storage(
     linear = replace(
         config.component(LinearAttnConfig),
         num_v_heads=4,
-        history_capacity=history_capacity,
+        history_capacity=configured_capacity,
     )
     spec = replace(spec, cache_layer_types=("linear_attention", "full_attention"))
     config = replace(config, components=(spec, linear), max_resident_requests=8)
     args = ServerArgs(
         model="unused",
         enable_deferred_gdn_state=single_round,
-        linear_attn_history_capacity=history_capacity,
+        linear_attn_history_capacity=configured_capacity,
         mamba_ssm_dtype="bfloat16",
-        speculative_algorithm="MTP" if history_capacity is not None else None,
+        speculative_algorithm="MTP" if width > 1 else None,
         speculative_num_steps=3,
         speculative_num_draft_tokens=4,
         speculative_eagle_topk=1,
@@ -570,16 +634,43 @@ def test_deferred_workspace_budget_matches_owned_storage(
         server_args=args,
         model_config=None,
         attn_config=config,
-        draft_model_config=PretrainedConfig(num_attention_layers=1),
-        draft_attn_config=config,
+        draft_model_config=(
+            PretrainedConfig(num_attention_layers=1) if width > 1 else None
+        ),
+        draft_attn_config=config if width > 1 else None,
         cache_budget_bytes=1 << 28,
         probe_batch_rows=None,
-        decode_input_tokens=4,
+        decode_input_tokens=width,
         overlap_schedule_depth=1,
     )
-    assert recipe._replay_payload_bytes() == replay_bytes
-    if history_capacity is not None:
+    assert linear.history_capacity == history_capacity
+    if history_capacity is None:
+        assert recipe._replay_payload_bytes() == replay_bytes
+    else:
         assert recipe.workspace_bytes() == replay_bytes
+        assert deferred.backend.preallocate_verify_workspace(2, 4) == replay_bytes
+        if width == 1:
+            from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+                Qwen4ExpBackend,
+            )
+            from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
+                Qwen4ExpRecipe,
+            )
+
+            qwen4 = Qwen4ExpRecipe(
+                server_args=args,
+                model_config=None,
+                attn_config=config,
+                draft_model_config=None,
+                draft_attn_config=None,
+                cache_budget_bytes=1 << 28,
+                probe_batch_rows=None,
+                decode_input_tokens=width,
+                overlap_schedule_depth=1,
+            )
+            backend = Qwen4ExpBackend(config, deferred.backend, None, None)
+            assert qwen4.workspace_bytes() == replay_bytes
+            assert backend.preallocate_verify_workspace(2, 4) == replay_bytes
 
 
 def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill():

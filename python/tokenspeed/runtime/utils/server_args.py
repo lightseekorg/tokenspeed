@@ -429,6 +429,9 @@ PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
 ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
+DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY = 16
+
+
 def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -> int:
     """Return a capacity large enough for a full verify window and its int32 count."""
     if type(capacity) is not int or not verify_width <= capacity < (1 << 31):
@@ -3975,10 +3978,6 @@ class ServerArgs:
         if backend == "gdn":
             if not self.enable_replay_ssm:
                 raise ValueError("GDN history requires ReplaySSM")
-            if width < 2:
-                raise ValueError(
-                    "GDN history requires speculative verification with a verify width of at least 2 tokens"
-                )
             if (
                 self.speculative_draft_tree
                 or self.decode_monokernel
@@ -5443,8 +5442,8 @@ class ServerArgs:
             type=int,
             default=ServerArgs.linear_attn_history_capacity,
             help="FP32 decode records per execution slot and GDN or KDA layer, "
-            "including the full verify window. Enables cross-round replay on "
-            "GDN targets. KDA defaults to 16.",
+            "including the full verify window. Supported GDN and KDA targets "
+            f"default to {DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}.",
         )
         legacy_history_args = parser.add_argument_group(
             "Deprecated linear-attention capacity options"

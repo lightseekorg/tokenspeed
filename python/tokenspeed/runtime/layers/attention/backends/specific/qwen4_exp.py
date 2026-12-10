@@ -163,16 +163,17 @@ class Qwen4ExpBackend(AttentionBackend):
         )
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
-        """Preallocate target verify consumers and return their total byte count."""
-        if self.is_draft or self.spec_num_tokens <= 1:
+        """Reserve attention history and staging for the other verify consumers."""
+        if self.is_draft:
             return 0
-        return sum(
+        attention_bytes = self.attention_backend.preallocate_verify_workspace(
+            max_bs, draft_token_num
+        )
+        if self.spec_num_tokens <= 1:
+            return attention_bytes
+        return attention_bytes + sum(
             consumer.preallocate_verify_workspace(max_bs, draft_token_num)
-            for consumer in (
-                self.attention_backend,
-                self.ple_backend,
-                self.indexer_backend,
-            )
+            for consumer in (self.ple_backend, self.indexer_backend)
             if consumer is not None
         )
 

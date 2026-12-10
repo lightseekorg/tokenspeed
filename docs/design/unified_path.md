@@ -610,7 +610,7 @@ snapshots each row's `(eff, head)` for verify and commit. An extend
 materializes any seeded ring into its live blocks before prefill convolution
 and clears `(count, qkv_ring_state)` once after the last KDA layer's gather.
 
-After verification, GDN and PLE resolve the accepted state's destination
+After verification, staged GDN and PLE resolve the accepted state's destination
 with `commit_state_pages`, once per state group and only for live requests:
 the live slot, with the acceptance clamped, in one launch.
 `state_verify_commit_rows` maps those blocks to layers and computes
@@ -620,9 +620,8 @@ grouped state or `[batch_size]` for PLE, so no explicit strides are needed.
 Non-positive blocks resolve to row -1 so copies skip the null page. Keep this
 arithmetic in the kernels, without eager casts, gathers, `index_select` or
 `repeat`. PLE uses its own group's block vector and copies the shared context
-once and local convolution states in one batched launch; KDA instead reuses
-the refreshed `[groups, bs]` page bank directly in its single retained commit
-launch.
+once and local convolution states in one batched launch. Retained GDN and
+KDA reuse the refreshed `[groups, bs]` page bank directly in one commit launch.
 
 GDN (prefill, decode, and verify), QSA, and gated residual kernels follow
 `pdl_enabled()`, passed explicitly to QSA indexing kernels. Waits precede
@@ -3196,23 +3195,28 @@ before serving. Pipeline-parallel execution commits immediately.
 
 ### Retained GDN history
 
-`--linear-attn-history-capacity` enables cross-round replay and selects it
-when both GDN options are set. Each execution slot owns its accepted count,
-FP32 records, and pre-convolution ring. Those survive batch reordering and
-rounds where the request is absent. A fresh owner starts with an empty slot.
-Eager and captured verify read the same in-place metadata buffers.
+GDN and KDA default to 16 records on supported decode configurations.
+Ordinary decode uses a one-token window. `--linear-attn-history-capacity`
+sets the capacity and selects retained history when both GDN options are
+given. Each execution slot owns its accepted count, FP32 records, and
+pre-convolution ring. These survive reordering and rounds where the request
+is absent. A fresh owner starts with an empty slot.
 
-Before verify, the runtime folds the accepted records when the next full
-window would exceed capacity. A State page move copies the dense base and
-keeps the records when they still fit. The ring is seeded from the input
-page on the first verify and follows the execution slot across page moves.
-Verify writes candidate convolution inputs and recurrent records. Acceptance
-advances the ring head and record count by the committed prefix length.
+One cross-layer launch prepares the live rows before eager or graph decode.
+It folds accepted records when the next full window would exceed capacity. A
+State page move copies the dense base and keeps the records when they still
+fit. The ring is seeded from the input page on the first verify and follows
+the execution slot across page moves. Verify writes convolution inputs and
+recurrent records for its candidates. One acceptance launch advances the
+accepted counts and ring heads and materializes both states for ended
+requests. The recurrent fold reads the prepared counts and heads while the
+slot metadata is updated.
 
-The runtime writes dense recurrent state and accepted convolution taps for
-requests that stop in the current forward, prefill continuations, and
-scheduler-planned retractions. In a mixed batch the leading extend rows
-materialize before prefill while the trailing decode rows keep their own
-verify history. Retraction uses the same State fold and peer acknowledgment
-as KDA. The cache recipe budgets the records, rings, and verify metadata in
-the CPU-backed `attention_state` region.
+Each prefill layer folds retained recurrent history into its gathered input
+and restores accepted convolution taps in the live page. The scan starts
+from that input and writes its final state. The last layer clears the
+extend rows' history after gathering. In a mixed batch the leading extend
+rows restore only their own inputs, while the trailing decode rows carry
+their verify history. Retraction uses the same State fold and peer
+acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
+metadata in the CPU-backed `attention_state` region.

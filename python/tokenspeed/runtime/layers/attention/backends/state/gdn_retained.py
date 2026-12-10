@@ -27,6 +27,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GdnRetainedReplay,
     gdn_retained_commit,
     gdn_retained_conv_writeback,
+    gdn_retained_prefill,
     gdn_retained_round,
 )
 
@@ -54,13 +55,13 @@ def gdn_retained_workspace_bytes(
         * channels
         * conv_dtype_bytes
     )
-    # Two int32 fields per slot, seven int32 fields and one int64 slot
+    # Two int32 fields per slot, five int32 fields and one int64 slot
     # per batch row, a selection count, seven int64 descriptors per layer.
     return (
         records
         + ring
         + 8 * execution_slot_count
-        + 36 * batch_capacity
+        + 28 * batch_capacity
         + 4
         + 56 * layers
     )
@@ -115,8 +116,6 @@ class GdnRetainedHistory:
             (2, batch_capacity), device=device, dtype=torch.int32
         )
         self.heads = torch.zeros(batch_capacity, device=device, dtype=torch.int32)
-        self.fold_lengths = torch.empty_like(self.heads)
-        self.fold_heads = torch.empty_like(self.heads)
         self.selected = torch.empty(
             batch_capacity + 1, device=device, dtype=torch.int32
         )
@@ -152,8 +151,6 @@ class GdnRetainedHistory:
                 self.rows,
                 self.lengths,
                 self.heads,
-                self.fold_lengths,
-                self.fold_heads,
                 self.selected,
                 self.state_addresses,
                 self.state_strides,
@@ -182,6 +179,8 @@ class GdnRetainedHistory:
     ) -> None:
         batch = write_pages.shape[1]
         gdn_retained_round(
+            self.records,
+            self.ring,
             slot_state=self.slot_state,
             slots=self.decode_slots[:batch],
             read_pages=read_pages,
@@ -191,11 +190,14 @@ class GdnRetainedHistory:
             accepted=accepted,
             prepared_lengths=self.lengths[0, :batch],
             prepared_heads=self.heads[:batch],
-            fold_lengths=self.fold_lengths[:batch],
-            fold_heads=self.fold_heads[:batch],
-            selected=self.selected[: batch + 1],
+            state_addresses=self.state_addresses,
+            state_strides=self.state_strides,
+            conv_addresses=self.conv_addresses,
+            conv_strides=self.conv_strides,
+            group_indices=self.group_indices,
+            geometry=self.geometry,
+            state_dtype=self.state_dtype,
             verify_width=self.verify_width,
-            history_capacity=self.history_capacity,
             taps=self.taps,
         )
 
@@ -244,19 +246,19 @@ class GdnRetainedHistory:
         request_slots: torch.Tensor,
         read_pages: torch.Tensor,
         write_pages: torch.Tensor,
+        *,
+        actual_bs: int,
     ) -> None:
         """Make room for verify and place each dense base on its live page."""
-        batch = slots.numel()
-        self.decode_slots[:batch].copy_(slots)
+        self.decode_slots[: slots.numel()].copy_(slots)
         self.live_pages = write_pages
         self.request_slots = request_slots
-        self._round(read_pages, write_pages, request_slots, accepted=None, stopped=None)
-        self._fold(
-            read_pages,
-            write_pages,
-            self.decode_slots[:batch],
-            self.fold_lengths[:batch],
-            mask=None,
+        self._round(
+            read_pages[:, :actual_bs],
+            write_pages[:, :actual_bs],
+            request_slots[:actual_bs],
+            accepted=None,
+            stopped=None,
         )
 
     def commit(self, accepted: torch.Tensor, stopped: torch.Tensor) -> None:
@@ -264,7 +266,6 @@ class GdnRetainedHistory:
         if self.live_pages is None or self.request_slots is None:
             return
         batch = accepted.numel()
-        slots = self.decode_slots[:batch]
         pages = self.live_pages[:, :batch]
         self._round(
             pages,
@@ -273,24 +274,42 @@ class GdnRetainedHistory:
             accepted=accepted.contiguous(),
             stopped=stopped,
         )
-        self._fold(pages, pages, slots, self.fold_lengths[:batch], mask=None)
-        self._write_conv(pages, slots, self.fold_heads[:batch])
         self.live_pages = None
         self.request_slots = None
 
+    def prepare_prefill(
+        self,
+        layer: int,
+        initial: torch.Tensor,
+        has_history: torch.Tensor,
+        conv: torch.Tensor,
+        live_pages: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> None:
+        gdn_retained_prefill(
+            self.records[layer],
+            self.ring[layer],
+            slot_state=self.slot_state,
+            slots=slots,
+            initial=initial,
+            has_history=has_history,
+            conv=conv,
+            live_pages=live_pages,
+            geometry=self.geometry,
+        )
+
     def materialize(
         self, read_pages: torch.Tensor, write_pages: torch.Tensor, slots: torch.Tensor
-    ) -> torch.Tensor:
-        """Materialize selected slots before retraction or a prefill continuation."""
+    ) -> None:
+        """Materialize selected slots before retraction."""
         state = self.slot_state.index_select(0, slots)
         lengths, heads = (column.contiguous() for column in state.unbind(1))
         pending = ((lengths > 0) | (heads > 0)) & (write_pages > 0).any(dim=0)
         self._fold(read_pages, write_pages, slots, lengths, mask=pending)
         self._write_conv(write_pages, slots, heads)
         self.slot_state.index_fill_(0, slots, 0)
-        return pending
 
-    def warmup(self) -> None:
+    def warmup(self, conv: torch.Tensor, state: torch.Tensor) -> None:
         """Compile the prepare and acceptance stages before a request owns a slot."""
         slots = torch.zeros(1, device=self.records.device, dtype=torch.int64)
         requests = torch.zeros(1, device=self.records.device, dtype=torch.int32)
@@ -298,6 +317,11 @@ class GdnRetainedHistory:
             (self.group_count, 1), -1, device=self.records.device, dtype=torch.int32
         )
         stopped = torch.zeros(2, device=self.records.device, dtype=torch.bool)
-        self.prepare(slots, requests, pages, pages)
+        self.prepare(slots, requests, pages, pages, actual_bs=1)
         self.commit(requests, stopped)
         self.materialize(pages, pages, slots)
+        initial = torch.empty(
+            (1, *state.shape[1:]), dtype=torch.float32, device=state.device
+        )
+        has_history = torch.zeros_like(requests, dtype=torch.bool)
+        self.prepare_prefill(0, initial, has_history, conv, pages[0], slots)

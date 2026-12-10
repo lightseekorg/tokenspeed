@@ -138,6 +138,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._verify_packed_qkv_views = False
         self._decode_packed_qkv_views = False
 
+    @property
+    def deferred_state_commit(self) -> bool:
+        return super().deferred_state_commit or (
+            not self.is_draft and self._history_capacity is not None
+        )
+
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         if self._pending_state is not None:
             self._pending_state.materialize(None)
@@ -165,11 +171,14 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         ssm_state = self._state_components(self._state_layer_ids()[0])[1]
         ssm_dtype = ssm_state.dtype
-        self._prefill_uses_state_pages = gdn_chunk_prefill_supports_state_pages(
-            self.dtype,
-            **self._scan_geometry,
-            state_dtype=ssm_dtype,
-            state_checkpoints=self._writes_state_checkpoints_in_forward,
+        self._prefill_uses_state_pages = (
+            self._history_capacity is None
+            and gdn_chunk_prefill_supports_state_pages(
+                self.dtype,
+                **self._scan_geometry,
+                state_dtype=ssm_dtype,
+                state_checkpoints=self._writes_state_checkpoints_in_forward,
+            )
         )
         # Where the verify kernel takes a separate destination pool, verify
         # reads the committed state in place instead of seeding the scratch
@@ -295,7 +304,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 history_capacity=history_capacity,
                 verify_width=draft_token_num,
             )
-        history.warmup()
+        history.warmup(*states[0])
         self._retained_history = history
 
     def _allocate_pending_state(self, draft_token_num: int) -> None:
@@ -327,7 +336,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         if self._history_capacity is not None and not self.is_draft:
-            self._ensure_verify_scratch(max_bs, draft_token_num)
+            self._ensure_verify_scratch(max_bs, self.speculative_num_draft_tokens)
             history = self._retained_history
             assert history is not None
             return history.nbytes
@@ -446,6 +455,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 req_pool_indices[:bs],
                 self.state_in_tables[bs - 1],
                 self.state_out_tables[bs - 1],
+                actual_bs=actual_bs,
             )
 
     def _prepare_prefill_state_inputs(
@@ -458,25 +468,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         *,
         dtype: torch.dtype,
     ):
-        history = self._retained_history
-        if history is not None and layer_id == self._state_layer_ids()[0]:
-            assert self._execution_slots is not None
-            metadata = self.forward_metadata
-            groups = self._state_groups()
-            sources = [metadata.state_in_blocks_by_group[group] for group in groups]
-            destinations = [
-                metadata.state_out_blocks_by_group[group] for group in groups
-            ]
-            # Extend rows lead the batch. Fold all their layers once before
-            # any prefill reads its state, then use the materialized pages.
-            pending = history.materialize(
-                torch.stack(sources),
-                torch.stack(destinations),
-                self._execution_slots[: source_indices.numel()],
-            )
-            for source, live in zip(sources, destinations):
-                source.copy_(torch.where(pending & (live > 0), live, source))
-        return super()._prepare_prefill_state_inputs(
+        initial, has_history = super()._prepare_prefill_state_inputs(
             layer_id,
             conv_states,
             recurrent_states,
@@ -484,6 +476,27 @@ class GdnAttnBackend(CapacityPrefillBackend):
             live_indices,
             dtype=dtype,
         )
+        history = self._retained_history
+        if history is not None:
+            assert self._execution_slots is not None
+            layers = self._state_layer_ids()
+            slots = self._execution_slots[: live_indices.numel()]
+            history.prepare_prefill(
+                layers.index(layer_id),
+                initial,
+                has_history,
+                conv_states,
+                live_indices,
+                slots,
+            )
+            # All layers share these counts. Clear them when their last gather
+            # has consumed the history and its accepted convolution taps.
+            if layer_id == layers[-1]:
+                history.slot_state.index_fill_(0, slots, 0)
+        return initial, has_history
+
+    def _prefill_state_dtype(self, cache_dtype: torch.dtype) -> torch.dtype:
+        return torch.float32 if self._history_capacity is not None else cache_dtype
 
     def _verify_conv_from_ring(
         self,

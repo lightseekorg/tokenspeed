@@ -1212,7 +1212,7 @@ def triton_gdn_decode_mtp(
         "state_dtype": frozenset({torch.bfloat16, torch.float16, torch.float32}),
         # Retained chains verify in the chunked tree form off Blackwell, so to 32 tokens on
         # gfx950, where 17 to 32 run 1.4x to 5x as fast as the step form.
-        "verify_tokens": frozenset(range(2, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1)),
+        "verify_tokens": frozenset(range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1)),
     },
 )
 def triton_gdn_decode_mtp_retained(
@@ -1411,6 +1411,36 @@ def _gdn_selected_requests(mask, selected, B, BLOCK: tl.constexpr):
     tl.store(selected + B, count)
 
 
+def _retained_fold_tiles(geometry, state_dtype, capacity):
+    platform = current_platform()
+    heads, value_heads, key_dim, value_dim = geometry
+    use_bf16_dot = platform.is_nvidia and state_dtype != torch.float32
+    single_history_tile = capacity <= GDN_HISTORY_TILE.value
+    wide_values = use_bf16_dot and single_history_tile
+    key_tile_limit = 64 if use_bf16_dot else 32
+    value_tile_limit = 128 if wide_values else key_tile_limit
+    bk = max(16, min(triton.next_power_of_2(key_dim), key_tile_limit))
+    bv = max(16, min(triton.next_power_of_2(value_dim), value_tile_limit))
+    tiles = value_heads * triton.cdiv(key_dim, bk) * triton.cdiv(value_dim, bv)
+    cta_budget = 16 * platform.sm_count if wide_values else 1024
+    return (
+        tiles,
+        cta_budget,
+        dict(
+            H=heads,
+            HV=value_heads,
+            K=key_dim,
+            V=value_dim,
+            BK=bk,
+            BV=bv,
+            DOT_PRECISION=(
+                "bf16" if use_bf16_dot else "tf32x3" if platform.is_nvidia else "ieee"
+            ),
+            SINGLE_HISTORY_TILE=single_history_tile,
+        ),
+    )
+
+
 @register_kernel(
     "attention",
     "gdn_retained_commit",
@@ -1444,21 +1474,10 @@ def triton_gdn_retained_commit(
         _gdn_selected_requests[(1,)](
             request_mask, request_workspace, batch, BLOCK=128, num_warps=4
         )
-    platform = current_platform()
-    is_nvidia = platform.is_nvidia
+    tiles, cta_budget, config = _retained_fold_tiles(
+        geometry, state_dtype, records.shape[2]
+    )
     enable_pdl = pdl_enabled()
-    heads, value_heads, key_dim, value_dim = geometry
-    use_bf16_dot = is_nvidia and state_dtype != torch.float32
-    single_history_tile = records.shape[2] <= GDN_HISTORY_TILE.value
-    wide_values = use_bf16_dot and single_history_tile
-    key_tile_limit = 64 if use_bf16_dot else 32
-    value_tile_limit = 128 if wide_values else key_tile_limit
-    bk = max(16, min(triton.next_power_of_2(key_dim), key_tile_limit))
-    bv = max(16, min(triton.next_power_of_2(value_dim), value_tile_limit))
-    tiles = value_heads * triton.cdiv(key_dim, bk) * triton.cdiv(value_dim, bv)
-    # Short BF16 folds benefit from more CTAs per SM, while a capped grid
-    # keeps launches with no selected requests cheap in decode graphs.
-    cta_budget = 16 * platform.sm_count if wide_values else 1024
     ctas_per_layer = min(batch * tiles, triton.cdiv(cta_budget, layers))
     gdn_retained_commit_kernel[(ctas_per_layer, layers)](
         records,
@@ -1475,21 +1494,14 @@ def triton_gdn_retained_commit(
         records.stride(0),
         read_indices.stride(0),
         write_indices.stride(0),
-        H=heads,
-        HV=value_heads,
-        K=key_dim,
-        V=value_dim,
-        BK=bk,
-        BV=bv,
         STATE_DTYPE={
             torch.float16: tl.float16,
             torch.bfloat16: tl.bfloat16,
             torch.float32: tl.float32,
         }[state_dtype],
-        DOT_PRECISION="bf16" if use_bf16_dot else "tf32x3" if is_nvidia else "ieee",
-        SINGLE_HISTORY_TILE=single_history_tile,
         GROUPED=group_indices is not None,
         ENABLE_PDL=enable_pdl,
+        **config,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
 
@@ -1545,10 +1557,12 @@ def triton_gdn_retained_conv_update(
     name="triton_gdn_retained_round",
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
-    signatures=format_signatures(("q", "k", "v"), "dense", {torch.int32}),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.float32}),
     priority=Priority.PORTABLE,
 )
 def triton_gdn_retained_round(
+    records,
+    ring,
     *,
     slot_state,
     slots,
@@ -1559,11 +1573,14 @@ def triton_gdn_retained_round(
     accepted,
     prepared_lengths,
     prepared_heads,
-    fold_lengths,
-    fold_heads,
-    selected,
+    state_addresses,
+    state_strides,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    geometry,
+    state_dtype,
     verify_width,
-    history_capacity,
     taps,
 ):
     from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
@@ -1573,7 +1590,12 @@ def triton_gdn_retained_round(
     groups, batch = write_pages.shape
     if batch == 0:
         return
-    gdn_retained_round_kernel[(1,)](
+    layers, slot_count, capacity, _ = records.shape
+    tiles, budget, config = _retained_fold_tiles(geometry, state_dtype, capacity)
+    splits = min(tiles, triton.cdiv(budget, layers * batch))
+    gdn_retained_round_kernel[(batch, layers, splits)](
+        records,
+        ring,
         slot_state,
         slots,
         read_pages,
@@ -1583,22 +1605,86 @@ def triton_gdn_retained_round(
         accepted,
         prepared_lengths,
         prepared_heads,
-        fold_lengths,
-        fold_heads,
-        selected,
-        batch,
-        slot_state.shape[0],
+        state_addresses,
+        state_strides,
+        conv_addresses,
+        conv_strides,
+        group_indices,
+        slot_count,
         0 if stopped is None else stopped.numel(),
         read_pages.stride(0),
         write_pages.stride(0),
+        records.stride(1),
+        records.stride(0),
+        ring.stride(1),
+        ring.stride(0),
         GROUPS=groups,
         GROUP_BLOCK=triton.next_power_of_2(groups),
         WIDTH=verify_width,
-        CAPACITY=history_capacity,
+        CAPACITY=capacity,
+        CHANNELS=ring.shape[-1],
         TAPS=taps,
+        CONV_BLOCK=256,
         ACCEPT=accepted is not None,
-        BLOCK=128,
-        num_warps=4,
+        STATE_DTYPE={
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+        }[state_dtype],
+        **config,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_prefill",
+    name="triton_gdn_retained_prefill",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_prefill(
+    records,
+    ring,
+    *,
+    slot_state,
+    slots,
+    initial,
+    has_history,
+    conv,
+    live_pages,
+    geometry,
+):
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_prefill_kernel,
+    )
+
+    batch = slots.numel()
+    if batch == 0:
+        return
+    slot_count, capacity, _ = records.shape
+    tiles, budget, config = _retained_fold_tiles(geometry, initial.dtype, capacity)
+    splits = min(tiles, triton.cdiv(budget, batch))
+    gdn_retained_prefill_kernel[(batch, splits)](
+        records,
+        ring,
+        slot_state,
+        slots,
+        initial,
+        has_history,
+        conv,
+        live_pages,
+        slot_count,
+        records.stride(0),
+        ring.stride(0),
+        initial.stride(0),
+        *conv.stride(),
+        CHANNELS=conv.shape[1],
+        TAPS=conv.shape[2],
+        RING_ROWS=ring.shape[1],
+        BLOCK=256,
+        **config,
     )
 
 

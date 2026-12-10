@@ -108,19 +108,18 @@ The following table describes the parameters that control scheduling, prefix reu
 ## Retained linear-attention history
 
 Capacity must cover the effective verify width, with a width of 1 for
-ordinary KDA decode. For example, capacity 16 leaves room for 12 saved
+ordinary GDN and KDA decode. For example, capacity 16 leaves room for 12 saved
 records when the verify width is 4. A larger capacity reserves more
 workspace from the KV cache budget and reduces dense-state folds. Each
 execution slot also holds a convolution ring sized by the verify width and
 convolution window. Prefill-only workers skip the decode workspace.
 
-- KDA defaults to capacity 16. Wider verify windows require an explicit
-  capacity.
-- On GDN targets, setting the capacity enables cross-round replay. Use ReplaySSM
-  chain verification with 2-16 tokens (up to 32 on gfx950), one pipeline
-  stage, and a disabled decode monokernel. See
-  [retained GDN history](../design/unified_path.md#retained-gdn-history) for
-  the replay settings.
+Supported GDN and KDA configurations default to capacity 16. Wider
+verify windows require an explicit capacity. GDN supports ordinary decode
+and ReplaySSM chain verification with one pipeline stage and a disabled
+decode monokernel. The `--enable-deferred-gdn-state` flag selects single-round
+GDN replay when the capacity option is omitted. See
+[retained GDN history](../design/unified_path.md#retained-gdn-history).
 
 The deprecated `--kda-history-capacity` alias applies to KDA targets. If
 both the common option and the alias are supplied, their values must agree.

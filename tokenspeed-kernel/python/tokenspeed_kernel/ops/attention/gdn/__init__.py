@@ -1638,6 +1638,8 @@ def gdn_retained_conv_update(
 
 
 def gdn_retained_round(
+    records: torch.Tensor,
+    ring: torch.Tensor,
     *,
     slot_state: torch.Tensor,
     slots: torch.Tensor,
@@ -1648,26 +1650,37 @@ def gdn_retained_round(
     accepted: torch.Tensor | None,
     prepared_lengths: torch.Tensor,
     prepared_heads: torch.Tensor,
-    fold_lengths: torch.Tensor,
-    fold_heads: torch.Tensor,
-    selected: torch.Tensor,
+    state_addresses: torch.Tensor,
+    state_strides: torch.Tensor,
+    conv_addresses: torch.Tensor,
+    conv_strides: torch.Tensor,
+    group_indices: torch.Tensor,
+    geometry: tuple[int, int, int, int],
+    state_dtype: torch.dtype,
     verify_width: int,
-    history_capacity: int,
     taps: int,
 ) -> None:
-    """Prepare a verify round or publish its slot state after acceptance.
+    """Prepare or commit a retained round across layers.
 
-    `slot_state` holds accepted counts and encoded ring heads. `slots` maps
-    verify rows to execution slots, and `request_slots` indexes `stopped`.
-    `read_pages` and `write_pages` are group-major page tables.
-    If `accepted` is None, this prepares effective lengths and heads and
-    selects rows whose dense base must move or fold. Otherwise it advances
-    the slot state using the accepted counts and selects ended rows to fold.
-    It writes the selection and its size into `selected` and returns None.
+    The records and convolution ring are indexed by layer and execution slot.
+    Page tables are group-major, with `group_indices` mapping each layer to
+    its group. Pool addresses and strides describe the recurrent and convolution
+    pages. Geometry gives the key/value head counts and dimensions; the verify
+    width and number of convolution taps describe the current window.
+
+    With `accepted` and `stopped` absent, prepare the per-row lengths and heads
+    and copy or fold the dense bases into the live pages. Otherwise use the
+    prepared metadata to advance the slot state and write the recurrent state
+    and convolution windows for stopped requests. `request_slots` indexes the
+    stop flags. All updates are in place.
     """
-    signature = _attention_format_signature(q=slot_state, k=slot_state, v=slot_state)
+    if (accepted is None) != (stopped is None):
+        raise ValueError("GDN acceptance requires both accepted lengths and stop flags")
+    signature = _attention_format_signature(q=records, k=records, v=records)
     kernel = select_kernel("attention", "gdn_retained_round", signature)
     kernel(
+        records,
+        ring,
         slot_state=slot_state,
         slots=slots,
         read_pages=read_pages,
@@ -1677,12 +1690,50 @@ def gdn_retained_round(
         accepted=accepted,
         prepared_lengths=prepared_lengths,
         prepared_heads=prepared_heads,
-        fold_lengths=fold_lengths,
-        fold_heads=fold_heads,
-        selected=selected,
+        state_addresses=state_addresses,
+        state_strides=state_strides,
+        conv_addresses=conv_addresses,
+        conv_strides=conv_strides,
+        group_indices=group_indices,
+        geometry=geometry,
+        state_dtype=state_dtype,
         verify_width=verify_width,
-        history_capacity=history_capacity,
         taps=taps,
+    )
+
+
+def gdn_retained_prefill(
+    records: torch.Tensor,
+    ring: torch.Tensor,
+    *,
+    slot_state: torch.Tensor,
+    slots: torch.Tensor,
+    initial: torch.Tensor,
+    has_history: torch.Tensor,
+    conv: torch.Tensor,
+    live_pages: torch.Tensor,
+    geometry: tuple[int, int, int, int],
+) -> None:
+    """Restore one layer's prefill inputs in place.
+
+    `records` and `ring` are this layer's retained arenas. `slot_state` holds
+    accepted counts and encoded ring heads. `slots` maps prefill rows to
+    execution slots. Restore recurrent history into the gathered `initial`
+    tensor and accepted convolution taps into `conv` at `live_pages`.
+    Set `has_history` for restored rows. `geometry` gives the head counts and dimensions.
+    """
+    signature = _attention_format_signature(q=records, k=records, v=records)
+    kernel = select_kernel("attention", "gdn_retained_prefill", signature)
+    kernel(
+        records,
+        ring,
+        slot_state=slot_state,
+        slots=slots,
+        initial=initial,
+        has_history=has_history,
+        conv=conv,
+        live_pages=live_pages,
+        geometry=geometry,
     )
 
 
@@ -2042,6 +2093,7 @@ __all__ = [
     "gdn_retained_commit",
     "gdn_retained_conv_update",
     "gdn_retained_conv_writeback",
+    "gdn_retained_prefill",
     "gdn_retained_round",
     "gdn_retained_replay_supported",
     "gdn_replay_commit",
