@@ -203,7 +203,7 @@ def argmax(
     """Return row-wise argmax indices over the last logits dimension.
 
     Args:
-        active_mask: Optional GPU or CPU bool ``[M]`` mask. Inactive rows return
+        active_mask: Optional bool ``[M]`` mask on the logits device. Inactive rows return
             zero; active rows retain the selected leaf's exact result. Omission
             computes every row. Unsupported leaves compute then mask their result.
         logits: Input logits with shape ``(M, N)``. The argmax is taken
