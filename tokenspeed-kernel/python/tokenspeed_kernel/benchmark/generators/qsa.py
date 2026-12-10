@@ -137,40 +137,6 @@ def qsa_selected_slots(
     return slots.to(torch.int32).contiguous()
 
 
-def _adjacent_block_scores(
-    positions: torch.Tensor,
-    request_index: torch.Tensor,
-    num_blocks: int,
-    *,
-    generator: torch.Generator,
-) -> torch.Tensor:
-    """Block scores whose top-k selections overlap between adjacent rows.
-
-    A block's score is a fixed per-request affinity, a sinusoid of the row's
-    position (a slow drift with a per-block frequency and phase) and per-row
-    noise. The constants make the union of the blocks that 2, 4, 8, 16 and 32
-    consecutive rows select, over one row's 512, about 1.4, 1.8, 2.1, 2.5 and 3.0
-    at 8k to 16k tokens of context (real text measured 1.3, 1.7, 2.1, 2.6, 3.2);
-    independent rows (``selection="random"``) share almost nothing.
-    """
-
-    device = positions.device
-    rows = positions.numel()
-    requests = int(request_index.max()) + 1
-    affinity = torch.randn((requests, num_blocks), device=device, generator=generator)
-    frequency = 0.1 * torch.rand(
-        (requests, num_blocks), device=device, generator=generator
-    )
-    phase = 6.28 * torch.rand(
-        (requests, num_blocks), device=device, generator=generator
-    )
-    drift = torch.sin(
-        frequency[request_index] * positions[:, None].float() + phase[request_index]
-    )
-    noise = torch.randn((rows, num_blocks), device=device, generator=generator)
-    return affinity[request_index] + drift + 0.65 * noise
-
-
 def prepare_qsa_sparse_attention(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -184,9 +150,6 @@ def prepare_qsa_sparse_attention(
     ``phase="prefill"`` runs ``batch`` prompts of ``extend_tokens`` new rows
     as a ragged extend; ``context_tokens - extend_tokens`` earlier tokens are
     the prompt's cached prefix (0 for a prompt prefilled in one chunk).
-    ``selection`` is ``"random"`` (default; every row draws its blocks
-    independently) or ``"adjacent"`` (neighbouring rows overlap as real text
-    does; see ``_adjacent_block_scores``).
     """
 
     _ = platform
@@ -230,15 +193,7 @@ def prepare_qsa_sparse_attention(
     # Sample complete logical blocks; the physical-slot expansion adds the
     # causal tail. Every solution then attends to the same candidates.
     num_blocks = (context + profile.block_size - 1) // profile.block_size
-    selection = parameters.get("selection", "random")
-    if selection == "random":
-        scores = torch.rand((rows, num_blocks), device="cuda", generator=generator)
-    elif selection == "adjacent":
-        scores = _adjacent_block_scores(
-            positions, request_index, num_blocks, generator=generator
-        )
-    else:
-        raise _invalid("QSA selection must be random or adjacent")
+    scores = torch.rand((rows, num_blocks), device="cuda", generator=generator)
     completed = positions // profile.block_size
     scores.masked_fill_(
         torch.arange(num_blocks, device="cuda")[None, :] >= completed[:, None], -1
@@ -356,7 +311,6 @@ def prepare_qsa_sparse_attention(
             "context_tokens": context,
             "dtype": "bfloat16",
             "kv_dtype": kv_dtype_name,
-            "selection": selection,
         },
         validation=None,
     )
