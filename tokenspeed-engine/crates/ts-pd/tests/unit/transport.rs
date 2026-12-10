@@ -87,9 +87,12 @@ fn cancellation_finishes_the_admitted_page_grid_and_skips_the_next_grid() {
     library.block_writes();
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
-            sender.write_cache(&session, "cache", &copies, || {
-                !cancelled.load(Ordering::Acquire)
-            })
+            sender.write_cache(
+                &session,
+                "cache",
+                &copies,
+                || !cancelled.load(Ordering::Acquire),
+            )
         });
         let entered = library.wait_write_entered(Duration::from_secs(5));
         cancelled.store(true, Ordering::Release);
@@ -181,8 +184,7 @@ fn release_and_resume_cover_both_public_and_private_source_registrations() {
     sender.release_regions().unwrap();
     destination.fill(0);
     public_destination.fill(0);
-    // Probe the registration directly. A cache request receiving this
-    // opaque status would require its Prefill instance to restart.
+    // Probe both registrations directly while the memory is released.
     let private = sender.cache_sender.lock().unwrap().engine.clone();
     assert!(matches!(
         Transport::write_on_engine(&private, &session, &copies, || true),
@@ -229,7 +231,12 @@ fn replacing_cache_sender_preserves_the_advertised_epd_receiver() {
     let decode_session = decode.session_id();
     let cache_copies = spans(&source, &destination);
     prefill
-        .write_cache(&decode_session, "cache-before", &cache_copies, || true)
+        .write_cache(
+            &decode_session,
+            "cache-before",
+            &cache_copies,
+            || true,
+        )
         .unwrap();
     reuse_endpoint(&decode);
     prefill
@@ -259,7 +266,8 @@ fn deregistration_failure_emits_ranked_errors_and_keeps_the_registration_live() 
     // Both protocols use the CPU native fixture; this tests error routing,
     // not the hardware's deregistration or DMA-fencing guarantees.
     for protocol in ["rdma", "ascend_direct"] {
-        for stage in ["memory_release", "revocation"] {
+        let stage = "memory_release";
+        {
             let library = NativeLibrary::new();
             let source = vec![7; 32];
             let destination = vec![0; 32];
@@ -290,25 +298,12 @@ fn deregistration_failure_emits_ranked_errors_and_keeps_the_registration_live() 
                 .finish();
             library.fail_unregistrations();
             tracing::subscriber::with_default(subscriber, || {
-                let result = if stage == "memory_release" {
-                    receiver.release_regions()
-                } else {
-                    let replaced = receiver.install_engine(receiver.fresh_engine().unwrap());
-                    let result = receiver.deregister(&replaced);
-                    // Hold the old engine through the write proving its keys
-                    // still work after failed deregistration.
-                    sender
-                        .write(&session, &spans(&source, &destination))
-                        .unwrap();
-                    result
-                };
+                let result = receiver.release_regions();
                 assert!(result.unwrap_err().contains("memory must remain allocated"));
             });
-            if stage == "memory_release" {
-                sender
-                    .write(&session, &spans(&source, &destination))
-                    .unwrap();
-            }
+            sender
+                .write(&session, &spans(&source, &destination))
+                .unwrap();
             assert_eq!(source, destination);
             let samples = library.retirement_samples();
             assert_eq!(

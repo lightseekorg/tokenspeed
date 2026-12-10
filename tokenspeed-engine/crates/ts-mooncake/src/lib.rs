@@ -28,6 +28,10 @@
 //! are loaded at run time, so building the host needs no Mooncake, an engine
 //! without PD never loads the first and one without the L3 store never loads
 //! the second.
+//!
+//! The synchronous WRITE entries must retire all work submitted by the call
+//! before returning, including partial submission and errors. A failed write
+//! can have modified part of the destination.
 
 // The crate is the FFI boundary to the library.
 #![allow(unsafe_code)]

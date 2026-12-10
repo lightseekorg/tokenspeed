@@ -132,8 +132,8 @@ const DESCRIPTOR_BATCH: usize = 4096;
 /// A peer that failed to start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    /// Decode was asked to reuse unfenced KV without a positive deadline.
-    #[error("unsafe Decode retirement requires a positive Decode waiting timeout")]
+    /// Decode cancellation needs a positive acknowledgment deadline.
+    #[error("Decode cancellation acknowledgment timeout must be positive")]
     InvalidRetirementTimeout,
     /// The transfer engine failed.
     #[error(transparent)]
@@ -186,11 +186,6 @@ struct Transport {
     /// Cache writes can replace their engine without changing the address
     /// advertised to EPD senders that still use the public engine.
     cache_sender: Mutex<CacheSender>,
-    /// An opaque failed WRITE may outlive its call, even on a sender
-    /// replaced by another worker. Keep those exact registrations alive
-    /// until the failed Prefill instance exits. This lock never covers
-    /// native initialization, registration, or transfer.
-    untracked_engines: Mutex<Vec<Arc<Engine>>>,
     sockets: net::Sockets,
 }
 
@@ -236,7 +231,6 @@ impl Transport {
                 engine,
                 sessions: HashMap::new(),
             }),
-            untracked_engines: Mutex::new(Vec::new()),
             sockets,
         }))
     }
@@ -261,9 +255,6 @@ impl Transport {
             .cache_sender
             .lock()
             .expect("the cache sender lock is poisoned");
-        if !self.untracked_engines.lock().unwrap().is_empty() {
-            return Err("cannot release regions after an untracked cache WRITE".to_owned());
-        }
         let mut engines = vec![engine.clone()];
         if !Arc::ptr_eq(&engine, &sender.engine) {
             engines.push(sender.engine.clone());
@@ -316,63 +307,6 @@ impl Transport {
             sender.sessions.clear();
         }
         Ok(())
-    }
-
-    /// Whether deregistering the cache from an engine stops every peer
-    /// write through that engine's keys. An RDMA NIC checks each incoming
-    /// write against the destination's registration, and deregistration
-    /// returns only once the NIC no longer uses it (the kernel may unpin and
-    /// reuse the pages right after). Other transports are not known to fence
-    /// a remote writer this way. This relies on `ts_mooncake_unregister`
-    /// returning success only after it deregistered the range on every
-    /// device.
-    fn deregistration_fences_writes(&self) -> bool {
-        self.protocol == "rdma"
-    }
-
-    /// A new engine with the cache registered, not yet addressed by peers.
-    fn fresh_engine(&self) -> Result<Arc<Engine>, String> {
-        let engine = Engine::start(
-            self.library.clone(),
-            &self.local_ip,
-            &self.protocol,
-            &self.ib_device,
-        )
-        .map_err(|error| error.to_string())?;
-        for &(addr, length) in &self.regions {
-            engine
-                .register(addr, length)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(Arc::new(engine))
-    }
-
-    /// Run transfers on `engine` and tell peers its session from now on.
-    /// Returns the engines it replaced.
-    fn install_engine(&self, engine: Arc<Engine>) -> Vec<Arc<Engine>> {
-        let mut sender = self
-            .cache_sender
-            .lock()
-            .expect("the cache sender lock is poisoned");
-        tracing::info!(session = engine.session_id(), "a fresh transfer session");
-        let public = std::mem::replace(
-            &mut *self.engine.write().expect("the engine lock is poisoned"),
-            engine.clone(),
-        );
-        let private = std::mem::replace(&mut sender.engine, engine);
-        sender.sessions.clear();
-        if Arc::ptr_eq(&public, &private) {
-            vec![public]
-        } else {
-            vec![public, private]
-        }
-    }
-
-    /// Deregister the cache from `engines`, which [`Transport::install_engine`]
-    /// replaced. On success no peer write through their keys lands any more
-    /// where [`Transport::deregistration_fences_writes`].
-    fn deregister(&self, engines: &[Arc<Engine>]) -> Result<(), String> {
-        self.unregister_regions(engines, "revocation")
     }
 
     fn unregister_regions(&self, engines: &[Arc<Engine>], stage: &str) -> Result<(), String> {
@@ -446,9 +380,6 @@ impl Transport {
                 .cache_sender
                 .lock()
                 .expect("the cache sender lock is poisoned");
-            if !self.untracked_engines.lock().unwrap().is_empty() {
-                return Err(ts_mooncake::Error::WriteCancelled);
-            }
             if sender
                 .sessions
                 .get(session)
@@ -471,14 +402,7 @@ impl Transport {
                 .insert(session.to_owned(), cache_id.to_owned());
             sender.engine.clone()
         };
-        let result = Self::write_on_engine(&engine, session, copies, may_submit);
-        if matches!(result, Err(ts_mooncake::Error::Transfer { .. })) {
-            let mut untracked = self.untracked_engines.lock().unwrap();
-            if !untracked.iter().any(|old| Arc::ptr_eq(old, &engine)) {
-                untracked.push(engine);
-            }
-        }
-        result
+        Self::write_on_engine(&engine, session, copies, may_submit)
     }
 
     fn write_on_engine(

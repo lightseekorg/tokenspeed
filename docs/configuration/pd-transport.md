@@ -194,59 +194,43 @@ The `deferred` policy has the following known limits:
 
 ## Failed decode receive retirement
 
-By default, after a receive fails or is cancelled, its destination KV pages stay pinned
-until every writer acknowledges cancellation or the transport establishes a
-remote-write fence. A request error alone does not permit reuse. RDMA can
-revoke a registration; TCP cannot currently provide that guarantee when a
-Prefill process dies before acknowledging.
+Decode sends cancellation when a receive fails or is cancelled. The first
+attempt to send `Cancel` starts its acknowledgment deadline, including a
+refused enqueue or unavailable connection. Retries do not extend the deadline.
+This wait is independent of the earlier receive timeout.
 
-Set only `--disaggregation-retirement-timeout SECONDS` on Decode servers
-to fail the engine if a cancelled receive remains unfenced for that long. The
-deadline starts at cancellation or failure, not at request arrival. The
-timeout never releases unfenced pages, and every member of the attention
-replica agrees to fail. The existing launcher cleans up the engine's ranks;
-an external supervisor must restart that complete engine. Other requests on
-that engine can fail as well, so configure routing, retry behavior, and
-restart budgets together. If you rely on RDMA revocation first, allow more
-time than `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
+`--disaggregation-retirement-timeout SECONDS` sets this wait on Decode
+(default: 60 seconds; must be positive). A room can retire when every target
+acknowledges, or when this deadline expires. Decode ranks agree before reporting
+`Stopped`; the scheduler releases the request's KV after its remaining local
+forwards finish. A room that never advertised landing pages can retire locally.
 
-The `ts_decode_retirement_timeout` error identifies this engine stop.
+The timeout affects only that receive. It does not stop the Decode engine or
+replace the shared registration. The old
+`--disaggregation-unsafe-retirement-on-timeout` option remains accepted for
+configuration compatibility and is no longer needed to enable this behavior.
 
-### Opting into KV reuse without a write fence
+Timeout retirement logs `event=ts_decode_kv_timeout_release`, with missing
+targets and wait time. The replica leader increments
+[`tokenspeed:decode_kv_timeout_releases_total`](observability.md) once per room.
+This measures permission to reuse KV, not physical deallocation. A remote
+write can still be active at the deadline; preventing accesses from continuing
+after transport completion or deregistration belongs to the transport.
 
-**Risk of silent data corruption.** To permit late writes into recycled KV,
-set the following option on every Decode rank. Give all ranks the same
-`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` and upgrade the native host
-extension and Decode ranks together.
+Prefill holds each queued or executing write's source pages until its
+synchronous transport call returns. Success and error both end that call's
+ownership. An error fails that request without putting the destination cache
+into a cooldown. Cancellation prevents the next grid or span batch from
+starting. Already admitted calls finish before Prefill acknowledges cancellation
+and retires its source pages.
 
-```text
---disaggregation-unsafe-retirement-on-timeout
-```
+Use a transport library whose synchronous WRITE entry points complete their
+submitted work and retries before returning, including errors. The application
+does not add a permanent hold after a returned error. A call that has not
+returned still owns its source. The existing
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS` setting applies to EPD and no longer
+changes this PD lifecycle.
 
-The receive deadline starts when Decode publishes its destination manifest.
-A cancellation after publication uses the remaining receive time. If the
-receive itself timed out, the rank can vote to release immediately. A fence
-permits earlier retirement. Each rank must have a fence or reach its deadline
-before the replica permits the scheduler to recycle pages after local forwards
-finish. The request still fails. A healthy replica can continue making releases
-without a count limit.
-
-If your configuration previously set both retirement options, remove
-`--disaggregation-retirement-timeout`. Unsafe retirement uses the original
-receive deadline even when the old option is still present. Configurations
-that set only `--disaggregation-retirement-timeout` keep the engine-stop policy.
-
-Every rank logs `event=ts_decode_kv_timeout_release` with the request ID,
-bootstrap room, cache ID, local missing ranks and wait time. Filter on
-`leader=true` for one record per room. With metrics enabled, the leader
-increments [`tokenspeed:decode_kv_timeout_releases_total`](observability.md)
-once per affected room. These events measure permission to reuse pages.
-They do not measure physical deallocation or confirmed corruption.
-
-An old writer can still change recycled pages after the deadline. The risk
-extends to cached prefixes and later outputs. On transports where
-deregistration cannot fence writes, a forced release prevents subsequent
-unmapping of this cache for the peer's lifetime. Recreate the engine for
-that operation. If Prefill cannot track a failed native write to completion,
-it retains the affected pages and escalates to instance recovery.
-`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS` controls unsafe EPD retirement only.
+Memory-saver release continues to drain local work and deregister the KV arena
+before unmapping it. A past request timeout does not prevent later release
+or resume.

@@ -350,7 +350,6 @@ pub(crate) fn pair_configured(
         tp_rank: 0,
         waiting_timeout,
         retirement_timeout: None,
-        unsafe_retirement_on_timeout: false,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,
     })

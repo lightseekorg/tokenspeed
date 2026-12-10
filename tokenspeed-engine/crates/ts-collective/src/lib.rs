@@ -99,7 +99,6 @@ pub struct Tag {
 
 const BROADCAST: u8 = 1;
 const ALL_GATHER: u8 = 2;
-const ALL_REDUCE_MIN_MAX: u8 = 3;
 
 /// An element-wise reduction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,19 +455,10 @@ impl Mesh {
 
     /// Every member's payload, in member order.
     pub fn all_gather(&mut self, group: &Group, payload: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-        self.gather_frames(group, payload, ALL_GATHER)
-    }
-
-    fn gather_frames(
-        &mut self,
-        group: &Group,
-        payload: &[u8],
-        kind: u8,
-    ) -> Result<Vec<Vec<u8>>, Error> {
         if group.size() == 1 {
             return Ok(vec![payload.to_vec()]);
         }
-        let tag = self.next_tag(kind, group);
+        let tag = self.next_tag(ALL_GATHER, group);
         for (index, &member) in group.ranks().iter().enumerate() {
             if index != group.index() {
                 self.send(member, tag, payload)?;
@@ -506,37 +496,17 @@ impl Mesh {
         Ok(reduced)
     }
 
-    /// Element-wise minimum and maximum in a single gather. A distinct frame
-    /// kind rejects peers still expecting a single reduction of raw statuses.
-    pub fn all_reduce_min_max(
-        &mut self,
-        group: &Group,
-        values: &[i64],
-    ) -> Result<Vec<(i64, i64)>, Error> {
-        let rows = self.gather_i64(group, values, ALL_REDUCE_MIN_MAX)?;
-        Ok(column_bounds(&rows))
-    }
-
     /// Every member's `values`, in member order; all of the same length.
     pub fn all_gather_i64(
         &mut self,
         group: &Group,
         values: &[i64],
     ) -> Result<Vec<Vec<i64>>, Error> {
-        self.gather_i64(group, values, ALL_GATHER)
-    }
-
-    fn gather_i64(
-        &mut self,
-        group: &Group,
-        values: &[i64],
-        kind: u8,
-    ) -> Result<Vec<Vec<i64>>, Error> {
         let bytes: Vec<u8> = values
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        let gathered = self.gather_frames(group, &bytes, kind)?;
+        let gathered = self.all_gather(group, &bytes)?;
         let mut rows = Vec::with_capacity(gathered.len());
         for (index, row) in gathered.into_iter().enumerate() {
             if row.len() != bytes.len() {
@@ -556,18 +526,6 @@ impl Mesh {
     }
 }
 
-fn column_bounds(rows: &[Vec<i64>]) -> Vec<(i64, i64)> {
-    let (first, rest) = rows.split_first().expect("a group has a member");
-    let mut bounds: Vec<_> = first.iter().map(|&v| (v, v)).collect();
-    for row in rest {
-        for ((min, max), &value) in bounds.iter_mut().zip(row) {
-            *min = (*min).min(value);
-            *max = (*max).max(value);
-        }
-    }
-    bounds
-}
-
 impl Drop for Mesh {
     fn drop(&mut self) {
         for peer in self.peers.iter_mut().flatten() {
@@ -576,40 +534,5 @@ impl Drop for Mesh {
                 let _ = reader.join();
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn min_max_handles_distinct_columns_and_singletons() {
-        assert_eq!(column_bounds(&[vec![], vec![]]), vec![]);
-        assert_eq!(column_bounds(&[vec![5]]), vec![(5, 5)]);
-        assert_eq!(
-            column_bounds(&[vec![3, i64::MAX, 0], vec![7, 0, 0], vec![1, i64::MIN, 0]]),
-            vec![(1, 7), (i64::MIN, i64::MAX), (0, 0)]
-        );
-    }
-
-    #[test]
-    fn min_max_frame_uses_a_distinct_kind_without_growing() {
-        let old = Tag {
-            kind: ALL_GATHER,
-            group: 4,
-            sequence: 2,
-        };
-        let new = Tag {
-            kind: ALL_REDUCE_MIN_MAX,
-            ..old
-        };
-        let mut frame = frame_header(new, 8);
-        assert_eq!(frame.len(), frame_header(old, 8).len());
-        frame.extend_from_slice(&42_i64.to_le_bytes());
-        let (received, payload) = read_frame(&mut frame.as_slice()).unwrap();
-        assert_ne!(received, old);
-        assert_eq!(received, new);
-        assert_eq!(payload, 42_i64.to_le_bytes());
     }
 }

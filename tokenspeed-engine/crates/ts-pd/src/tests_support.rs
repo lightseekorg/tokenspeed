@@ -149,7 +149,7 @@ impl NativeLibrary {
             .expect("fail native test deregistrations");
     }
 
-    /// Fail native writes to just this destination, leaving other sessions usable.
+    /// Fail native writes to this destination. An empty session clears the failure.
     #[allow(dead_code)]
     pub(crate) fn fail_writes_to(&self, session: &str) {
         std::fs::write(self.directory.join("write-fail-session"), session)
@@ -341,6 +341,7 @@ int ts_mooncake_write_pages(void *raw, const char *session, const int64_t *sourc
                             size_t field_count, size_t max_batch) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    if (fail_write_to(session)) return -5;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
     int result = receiver ? 0 : -2;

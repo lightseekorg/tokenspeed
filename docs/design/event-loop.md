@@ -1588,7 +1588,7 @@ not transparently migrate an in-flight transfer to a replacement prefill peer.
 transfer as well as marking the request's output. A decode receiver sends a
 cancellation to every prefill target that could write its landing pages.
 Each target stops accepting work for the room and acknowledges only after
-its queued and executing writes retire. The receiver waits for every target,
+its queued and executing writes retire. The receiver waits for every target acknowledgment or the ACK deadline,
 then agrees retirement across its replica before reporting `Stopped` to the
 scheduler; `Failed` may already have ended the client request. Failure
 notifications and receive timeouts use the same fence:
@@ -1602,21 +1602,15 @@ polls and keep the pages until the retirement event and local forwards complete.
 
 The prefill control receiver handles cancellation even when no native request
 claimed the room or its scheduler is paused. Unclaimed rooms therefore need
-not wait for the bootstrap timeout after the decode request is cancelled. P
-and D must run versions supporting this cancellation protocol. If a target
-cannot acknowledge retirement, the receiver retains its pages and the drain
-remains pending; a transport failure alone cannot make those pages safe to
-reuse. By default only the receive revocation described below releases
-advertised pages without the acknowledgment.
-
-The [explicit unsafe timeout policy](../configuration/pd-transport.md#opting-into-kv-reuse-without-a-write-fence)
-allows Decode to report `Stopped` without a write fence. Replica MIN gives
-priority to stopping the engine, then waiting, then forced release, then
-fenced retirement. Every rank must opt in to a forced release, including
-ranks that already have a fence. An affected room records one timeout
-release on the replica leader and never produces a successful handoff.
-The exception applies only to reuse inside the cache arena. A transport
-without a deregistration fence must refuse to unmap it after this exception.
+not wait for the bootstrap timeout after Decode cancels.
+For an advertised receive, the first attempt to send `Cancel` starts an
+independent acknowledgment wait. Retries keep the same deadline. A rank can
+retire once all targets acknowledge or that wait expires. Replica agreement
+precedes `Stopped`, and remaining local forwards still precede page release.
+The timeout affects only that room; it never stops the engine or rotates
+another receive's shared registration. See the
+[retirement configuration](../configuration/pd-transport.md#failed-decode-receive-retirement).
+A timeout permits reuse without claiming that a missing remote writer stopped.
 
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
@@ -1638,53 +1632,23 @@ the bootstrap timeout rules out late messages.
 Prefill validates a page grid and checks cancellation once before handing
 the whole grid to Mooncake. Mooncake can submit further batches from that
 grid after Prefill observes cancellation. Later grids check cancellation
-at their own admission boundary. If Decode reuses its pages at the unsafe
+at their own admission boundary. If Decode reuses its pages at the cancellation acknowledgment
 deadline, the remainder of an admitted grid may still write to those pages.
 
-The native Mooncake WRITE wrapper can return an error while work still runs,
-without exposing a handle to wait on. Prefill then blocks new write batches,
-source-page retirement and cancellation acknowledgments on that transport.
-The affected request reports `Failed`. The next agreed failure poll returns
-a fatal peer error to the engine so the supervisor can replace the replica.
-Local errors before native submission can still retire normally after their
-admitted work finishes. A native call that hangs requires external progress
-supervision. Decode applies its own retirement policy to its landing pages.
+The synchronous transport interface owns its submitted operations and retries
+until the call returns, including failure returns. Prefill keeps one work
+reference for each queued or executing job. Success and error release that
+reference; an error fails only the room. Prefill reports `Stopped` and sends
+cancellation acknowledgments only after all that room's jobs have returned.
+Returned errors do not add an indefinite wait or a destination-wide cooldown.
+A native call that has not returned still owns its source and can hold its
+worker; the Decode acknowledgment timeout is independent.
 
-**PD receive revocation.** A failed receive whose cancellation some target
-has still not acknowledged `waiting_timeout` after it failed, while its
-manifest names the current transfer engine, starts a revocation off the
-scheduling loop: the writer died, restarted at another control port, or has
-a write that may still land. The decode peer registers its cache under a
-fresh transfer engine and cache identity and makes it the one transfers use
-and registrations name; every receive attached to the replaced transport
-fails, whether it published a manifest or still waits for admission; then
-the cache is deregistered from the replaced engine. An RDMA NIC checks every
-incoming write against the destination's registration, and deregistration
-returns only once the NIC no longer uses it (this relies on the Mooncake
-library deregistering synchronously on every device), so after it succeeds
-no write through the replaced engine's keys lands: the receives whose
-manifests named that engine retire without acknowledgments. Under the
-default policy the fence authorizes reuse and the timeout only triggers
-revocation. If deregistration fails, those receives keep waiting for
-acknowledgments and no longer trigger revocations of later engines, and
-since the replaced engine may still reach the cache, the cache is never
-released. Nor is it released while a revocation runs. Each room's
-cancellation, and its announcement under `deferred` decode allocation, names
-the cache identity its route registered, so a receive that failed before
-admission still reaches prefill under an identity it knows. Rooms that were
-still connecting, including those waiting for a registration acknowledgment,
-connect again under the fresh identity, registering it with their prefill
-ranks, and a failed receive never publishes its manifest later. The replaced
-engine stays alive for the peer's lifetime without the cache registered, so
-its session (host and RPC port) cannot be reused by a later engine that a
-revoked writer resolving its old session would reach. Only the `rdma`
-transport revokes. Other transports keep pages pinned by default. Each outcome is
-logged as an event: `ts_decode_revocation_fenced`,
-`ts_decode_revocation_unfenced` (with the pinned rooms), or
-`ts_decode_revocation_not_started`; a release refused for an unfenced cache
-logs `ts_decode_release_refused_unfenced`. Each revocation costs every
-receive attached to that rank at that moment, which its replica peers fail
-too through the agreed transfer status, and one idle engine.
+The cache registration stays in place during request cancellation and timeout
+retirement. Normal memory release drains local work and deregisters the arena
+before unmapping it. Historical request timeouts cannot veto that release.
+Destination cache identity changes on ordinary sleep/resume continue to
+invalidate old sender handles.
 
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint
@@ -1818,26 +1782,11 @@ bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
 are told it failed.
 
 Each Decode receiver counts one success per expected Prefill rank. Replays
-from that rank cannot change the pending metadata or replace a completed
-result awaiting the replica poll. A rank may report no first token (`-1`).
-At least one rank must supply the token and all supplied tokens must agree,
-or the room fails. Optional fields such as the packed Top-K row keep the
-first available value across those reports. The receiver keeps one copy of
-each field per room.
-
-Before publishing a completion, all Decode ranks also compare their first
-tokens, even when they receive KV from disjoint Prefill ranks or sampling TP
-sync is disabled. The existing replica status gather carries one i64 per
-room. A success vote encodes the token above the ordinary status codes.
-While any rank is pending or failed, the lowest ordinary status wins. Once
-all ranks succeed, unequal tokens fail that request on every rank through
-the usual cancellation path. The detecting ranks log
-`event=ts_decode_first_token_error` with the room and failure reason.
-This check adds no messages or payload bytes on the success path.
-It does not compare optional metadata. Deploy the same vote encoding on all
-members of a Decode replica. The min/max gather uses a distinct frame kind
-so a mixed replica rejects the collective before consuming the results.
-The Prefill-to-Decode messages are unchanged.
+from that rank cannot change pending metadata or replace a completed result
+awaiting the replica poll. The receiver keeps the first available token and
+optional metadata under the existing aggregation rules. Replica agreement
+continues to reduce transfer status; it does not add a sampling consistency
+check to the communication protocol.
 
 `pd::TransferStoppedEvent` retires the transfer of the parked request. Its
 resources still wait for any outstanding local forward results before release:

@@ -520,9 +520,6 @@ pub fn start(
                     .getattr("retirement_timeout_s")?
                     .extract::<Option<f64>>()?
                     .map(seconds),
-                unsafe_retirement_on_timeout: role_settings
-                    .getattr("unsafe_retirement_on_timeout")?
-                    .extract()?,
                 heartbeat_interval: seconds(
                     role_settings.getattr("heartbeat_interval_s")?.extract()?,
                 ),

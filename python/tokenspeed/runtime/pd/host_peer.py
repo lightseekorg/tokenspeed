@@ -98,8 +98,7 @@ class PrefillSettings:
             control port, which the host adds.
         bootstrap_timeout_s: How long a request may wait for its Decode
             ranks' pre-allocations.
-        failed_session_ttl_s: How long a session whose transfer failed
-            fails fast; 0 disables.
+        failed_session_ttl_s: Deprecated. Accepted for compatibility and ignored.
         transfer_workers: Transfer worker threads.
         layout: This rank's cache transfer contract's wire bytes, with its
             fields' landing addresses: the stage's resident fields only
@@ -142,14 +141,11 @@ class DecodeSettings:
         tp_size: The attention TP size.
         tp_rank: The attention TP rank.
         waiting_timeout_s: Maximum wait before manifest publication and, separately,
-            from publication until KV arrival. With unsafe retirement enabled, the
-            deadline measured from publication also bounds the wait for remote writers.
+            from publication until KV arrival.
         heartbeat_interval_s: How often the Prefill nodes' health is checked.
-        retirement_timeout_s: Optional engine-stop timeout measured from failure or
-            cancellation. Used only when unsafe retirement is disabled.
+        retirement_timeout_s: ACK grace measured from the first attempt to send Cancel.
+            The default is 60 seconds.
         heartbeat_max_failures: Failed checks after which a node is lost.
-        unsafe_retirement_on_timeout: Allow unfenced KV reuse at the receive deadline.
-            Late writes can corrupt subsequent requests.
     """
 
     arena_base: int
@@ -160,7 +156,6 @@ class DecodeSettings:
     retirement_timeout_s: float | None
     heartbeat_interval_s: float
     heartbeat_max_failures: int
-    unsafe_retirement_on_timeout: bool = False
 
 
 def enable_mooncake_ipv6_for_host(hostname: str) -> None:
@@ -373,9 +368,6 @@ def build_host_peer(
                     envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()
                 ),
                 retirement_timeout_s=server_args.disaggregation_retirement_timeout,
-                unsafe_retirement_on_timeout=(
-                    server_args.disaggregation_unsafe_retirement_on_timeout
-                ),
                 heartbeat_interval_s=max(
                     envs.TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
                 ),
