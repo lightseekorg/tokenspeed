@@ -29,13 +29,9 @@ the host) do not.
 ## gfx950 selection
 
 On gfx950, `qsa_sparse_attention` selects
-`gluon_qsa_sparse_attention_prefill_gfx950` for prefill calls
-(`max_seqlen_q` None) of at least 512 rows with `sparse_metadata`, and
-`gluon_qsa_sparse_attention_decode_gfx950` for uniform verify calls of 2, 4
-or 8 rows a request from 16 requests on with the same metadata, both for the
-Qwen4 geometry (256-wide heads, 8 query heads per KV head, blocks of 4).
-Other calls keep `gluon_qsa_sparse_attention_gfx950`. Contracts and
-algorithms are in the gfx950 QSA sections of
+`gluon_qsa_sparse_attention_gfx950` for prefill and decode calls. It takes
+BF16 queries with 128- or 256-wide heads over a BF16 or FP8 E4M3 cache. Its
+contract and algorithm are in the gfx950 QSA sections of
 `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`.
 
 ## Native top-k diagnostics

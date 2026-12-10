@@ -4195,7 +4195,9 @@ RMS error 3.1% vs 0.17% on random TP4-shaped experts), so the switch changes
 TP4 outputs. A caller that defers the finalize at EP1 and 512 intermediate
 values a rank also takes this kernel at every hidden size but 4096: cold, with
 256 experts and top-8, the EP kernel took 1.1-1.8 times as long at 1-256 rows
-of hidden 2048, 3072, 6144 and 8192 and 1.05-1.09 times at 4096-8192 rows.
+of hidden 2048, 3072, 6144 and 8192. At 4096-8192 rows it took 1.05-1.08
+times as long at hidden 2048, 3072 and 6144. The hidden 8192 series ends at
+256 rows.
 Hidden 4096 keeps the EP kernel (1.26-1.59 times at 8-64 rows, 1.01 at 4096)
 because Muse Spark at TP8 hands it prequantized rows and a deferred
 destination and its layer monokernel reads that kernel's weight layout. At

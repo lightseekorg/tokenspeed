@@ -260,22 +260,31 @@ x-correlation-id`. The gateway reads the key only from the headers that
 deprecated and ignored, since every rank already registers as a worker, and
 `--grouped-dp-sticky` has no effect on such workers.
 
-### Full replicas under attention DP
+## Full replicas under attention DP
 
-`--data-parallel-size N` alone replicates attention, the dense layers and the
-LM head, but splits each MoE layer over the N ranks (`--moe-tp-size` defaults
-to the stage world): every MoE layer then gathers the ranks' tokens and
-scatters the result back, and every forward of every rank runs in step with
-the others. That saves expert memory and costs throughput per GPU.
+`--data-parallel-size` sets the number of attention-DP ranks. Alone, it
+replicates attention, the dense layers and the LM head. It splits each MoE
+layer over the ranks, because `--moe-tp-size` defaults to the stage world.
+Every MoE layer then gathers the ranks' tokens and scatters the result back.
+Every forward of every rank runs in step with the others. That saves expert
+memory and costs throughput per GPU.
 
 When the model fits on one GPU, make each rank a full replica instead:
 
 ```bash
 tokenspeed serve <model> \
-  --tensor-parallel-size 1 --data-parallel-size N \
+  --tensor-parallel-size 1 --data-parallel-size <DATA_PARALLEL_SIZE> \
   --moe-tp-size 1 \
-  --max-num-seqs <N x per-GPU requests>
+  --max-num-seqs <TOTAL_REQUESTS>
 ```
+
+Replace the following:
+
+- `<model>`: your model ID or local path.
+- `<DATA_PARALLEL_SIZE>`: the number of full-replica ranks, one per GPU.
+- `<TOTAL_REQUESTS>`: `<DATA_PARALLEL_SIZE>` multiplied by the number of
+  concurrent requests that each rank serves, as one integer. For example, 4
+  ranks at 32 requests each give 128.
 
 No layer is then split across the ranks
 (`Mapping.requires_forward_coordination` is false): the ranks exchange nothing

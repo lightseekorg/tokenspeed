@@ -48,7 +48,7 @@ checkpoint.
 ## Serve on AMD
 
 Before you launch the server on an AMD MI350X or MI355X (`gfx950`) GPU, prepare
-the checkpoint:
+the MXFP4 checkpoint:
 
 1. Quantize the routed and shared experts to MXFP4 with AMD Quark, using the
    same quantization layout as the
@@ -57,20 +57,32 @@ the checkpoint:
 2. In the launch command, replace `/path/to/Qwen4-35B-A3B-Quark-MXFP4` with the
    directory containing the AMD Quark MXFP4 checkpoint.
 
+To serve the MXFP4-AttnFP8-PLEFP8 checkpoint instead, follow
+[Choose a checkpoint](#choose-a-checkpoint).
+
 The command starts one replica on the GPU with `--tensor-parallel-size 1`. The
 draft quantization flags change only the draft steps: the FP8 LM head copy and
 MXFP4 draft experts. They don't change the target's verify.
 
 ### Choose a checkpoint
 
-On AMD MI350X/MI355X (gfx950), serve an AMD Quark checkpoint made with the
-Qwen3.8 Flash Next recipes, which apply unchanged to the Qwen4 MoE layout:
+AMD MI350X and MI355X (`gfx950`) serve two AMD Quark checkpoint layouts. The
+Qwen3.8 Flash Next recipes make both, and they apply unchanged to the Qwen4
+MoE layout:
 
 - MXFP4: routed and shared experts in MXFP4 with dynamic MXFP4 activations,
   everything else in BF16 (the `amd/Qwen3.8-Flash-Next-Quark-MXFP4` script).
+  The preparation steps above make this checkpoint.
 - MXFP4-AttnFP8-PLEFP8: also FP8 attention and linear-attention projections,
   MXFP4 MTP experts and a per-tensor FP8 PLE table with one scale for all
   shards (the `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` script).
+  To serve it, change the preparation steps as follows:
+
+  1. In step 1, quantize with this layout instead. The MTP experts are then
+     MXFP4, not BF16.
+  2. In step 2, use the directory that contains this checkpoint.
+  3. Remove `--speculative-draft-moe-quantization mxfp4` from the launch
+     command. The server refuses the flag for this checkpoint.
 
 ### Tune one GPU
 
@@ -137,17 +149,27 @@ The launch command above serves one GPU at TP1. The following notes tune it:
 
 ### Serve several GPUs in one server
 
-Several GPUs in one server: the checkpoint fits on one MI350X, so make every
-GPU a full replica (one attention-DP rank per GPU, nothing split across them).
-Add to the one-GPU flags:
+The checkpoint fits on one MI350X, so make every GPU a full replica. Each GPU
+then runs one attention-DP rank, and no layer is split across the GPUs. Add
+the following flags to the one-GPU flags:
 
 ```bash
-    --data-parallel-size <GPUs> \
+    --data-parallel-size <GPU_COUNT> \
     --moe-tp-size 1 \
     --ple-table-layout attn_tp_sharded \
-    --max-num-seqs <GPUs x N> \
-    --max-cudagraph-capture-size <N>
+    --max-num-seqs <TOTAL_REQUESTS> \
+    --max-cudagraph-capture-size <REQUESTS_PER_GPU>
 ```
+
+Replace the following:
+
+- `<GPU_COUNT>`: the number of GPUs. Each GPU runs one replica.
+- `<REQUESTS_PER_GPU>`: the number of concurrent requests that each GPU
+  serves.
+- `<TOTAL_REQUESTS>`: `<GPU_COUNT>` multiplied by `<REQUESTS_PER_GPU>`, as one
+  integer. For example, 4 GPUs at 32 requests each give 128.
+
+The flags work as follows:
 
 - `--moe-tp-size 1` keeps all experts on each GPU and
   `--ple-table-layout attn_tp_sharded` the whole PLE table. Without them
@@ -164,12 +186,15 @@ Add to the one-GPU flags:
   requests per GPU and 400 to 512K tokens of context measure 97 to 101% of
   the single-GPU rate per GPU, the same as one server per GPU (one request
   per GPU: 98 to 102% by decode cycle time).
-- `--max-num-seqs` is the server's total: each GPU serves `max-num-seqs /
-  GPUs` requests. `--max-cudagraph-capture-size` stays the per-GPU count.
-- Request routing across the GPUs (the gateway's default `round_robin`
-  policy) and per-GPU prefix caches (`--sticky-sessions` for multi-turn
-  traffic) are described in
-  [Full replicas under attention DP](../serving/parallelism/split-parallelism.md#full-replicas-under-attention-dp)
-  and the paragraph before it.
+- `--max-num-seqs` is the server's total. Each GPU serves `<TOTAL_REQUESTS>`
+  divided by `<GPU_COUNT>` requests. `--max-cudagraph-capture-size` stays the
+  per-GPU count.
+- The gateway spreads requests over the GPUs with its default `round_robin`
+  policy. Each GPU keeps its own prefix cache. For multi-turn traffic, send
+  every turn of a session to one GPU with
+  `--policy consistent_hashing --routing-key-headers x-correlation-id`. See
+  [Pin a request to an attention-DP rank](../serving/parallelism/split-parallelism.md#pin-a-request-to-an-attention-dp-rank)
+  and
+  [Full replicas under attention DP](../serving/parallelism/split-parallelism.md#full-replicas-under-attention-dp).
 - One TP1 server per GPU behind your own router performs the same; one
   server gives a single endpoint and one process to manage.

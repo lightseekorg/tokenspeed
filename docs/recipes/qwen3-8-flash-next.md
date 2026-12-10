@@ -146,11 +146,11 @@ The **Target concurrency** option adds the flags in the following table:
   costs prefill throughput; a shorter `--prefill-graph-capture-token-sizes`
   ladder sits between the two.
 - Prefill rounds of up to four requests run the GDN, PLE, QSA indexer and
-  attention layers inside the prefill graph, so every bucket is captured
-  twice: once with them at eager breaks (for larger and mixed rounds) and
-  once inline.
-  `--prefill-graph-capture-batch-sizes` sets the request counts captured
-  inline; each count adds another capture per bucket.
+  attention layers inside the prefill graph. Each bucket has one ordinary
+  capture, with these layers at eager breaks, for larger and mixed rounds.
+  It also has one inline capture for each request count that
+  `--prefill-graph-capture-batch-sizes` sets. Each added count costs one more
+  capture per bucket and its graph memory.
 
 ### Serve on two GPUs
 

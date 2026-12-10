@@ -2507,8 +2507,11 @@ length: they hash, gather and convolve in-bounds rows and never reach a
 request's final state. Unused request slots have no tokens and block `-1`, so
 they read no state page and write none. The n-gram, conv and page kernels
 read all of it on device, so the layer and its prefetch record inline (no
-`run_eager` break) and the forward's live rows match the unpadded call bit for
-bit. The capture also records the in-forward State checkpoint writes, one per
+`run_eager` break). These kernels are row-local: their results on the live
+rows match the unpadded call bit for bit. The PLE key/value projection GEMM
+can round a live row differently at the bucket's row count (see
+[Numerics](numerics.md)). The capture also records the in-forward State
+checkpoint writes, one per
 request slot: the index holds each slot's checkpoint offset and block, offset
 0 and block `-1` for a slot without one, which writes nothing. A replay
 cannot return a recorded layer to its break, so every forward on a retained

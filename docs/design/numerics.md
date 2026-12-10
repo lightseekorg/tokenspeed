@@ -749,22 +749,23 @@ padding and unused request slots never change it, and chunk boundaries stay
 counted from each sequence's start.
 
 Prefill graphs run every token-shaped kernel at the token bucket's row count.
-On a Qwen4-Exp inline shape that now includes the QSA indexer, the sparse
-attention and the PLE layer, whose eager breaks ran over the live rows. Their
-selections, short conv, n-gram ids and state pages are row-local and match the
-unpadded calls bit for bit, and padding rows leave each inline layer zero as
-the breaks' scrubbed handoffs did. The exceptions are kernels that pick their
-implementation or tactic by row count: the gfx950 BF16 GEMM behind the PLE
-key/value projection gives a row different bits at some row counts (1558 vs
-1792 rows, for example; 631 vs 640 agree), and the sparse attention's split
-count follows the rows. A single request's greedy tokens can therefore differ
-from the ordinary route's when its top logits are close (measured: 2 of 7
-prompts between 30 and 12000 tokens), as other padded GEMMs already make the
-graph differ from eager. A forward's rounding also follows its batch
-composition and request order on every route, fully eager included: the same
-group of prompts in the same order and batch split is bitwise identical run to
-run, while the reversed order or another split changes greedy continuations.
-A comparison of concurrent requests across runs or builds must fix both.
+On a Qwen4-Exp inline shape, the prefill graph now includes the QSA indexer,
+the sparse attention and the PLE layer. Their eager breaks ran over the live
+rows. The selections, short conv, n-gram ids and state pages of these layers
+are row-local and match the unpadded calls bit for bit. Padding rows leave
+each inline layer zero, as the breaks' scrubbed handoffs did. The exceptions
+are kernels that pick their implementation or tactic by row count. The gfx950
+BF16 GEMM behind the PLE key/value projection gives a row different bits at
+some row counts: 1558 and 1792 rows differ, 631 and 640 rows agree. The
+sparse attention's split count also follows the rows. A single request's
+greedy tokens can therefore differ from the ordinary route's when its top
+logits are close (measured: 2 of 7 prompts between 30 and 12000 tokens).
+Other padded GEMMs already make the graph differ from eager in the same way.
+A forward's rounding also follows its batch composition and request order on
+every route, fully eager included. The same group of prompts in the same
+order and batch split is bitwise identical run to run. The reversed order or
+another split changes greedy continuations. A comparison of concurrent
+requests across runs or builds must keep request order and batch split fixed.
 
 The ReplaySSM commit (`gdn_replay_commit`) rebuilds each request's accepted
 state from its own committed state and accepted tokens only, so it is batch
