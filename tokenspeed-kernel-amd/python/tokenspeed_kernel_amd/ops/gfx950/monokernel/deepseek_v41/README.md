@@ -80,10 +80,8 @@ slots, the global cache and the layer's top-k selection, which a Reuse layer
 takes from its index source; a window-only layer has no global rows). Other
 layers run their attention sublayer with the regular code (its output left
 unreduced) and their FFN half as the launch.
-Other forwards run the regular layers: past 24 rows (4 requests' DSpark
-verify blocks) the regular path's sorted MoE streams each expert once, and
-the launch's down projection, which streams a weight copy for each row's
-pick, falls behind. Startup packs every layer and fails
+Other forwards run the regular layers: past 48 rows (8 requests' DSpark
+verify blocks). Startup packs every layer and fails
 naming each layer it cannot pack.
 
 ## Stages
