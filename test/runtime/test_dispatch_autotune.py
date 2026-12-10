@@ -299,6 +299,9 @@ class _ForwardStepDouble:
         self.max_decode_bs = max_decode_bs
         self.max_tokens_per_req = max_tokens_per_req
 
+    def capture_query_sizes(self):
+        return ()
+
 
 class _AutotuneExecutor:
     """The ModelExecutor state autotune() reads, without the GPU boot."""
