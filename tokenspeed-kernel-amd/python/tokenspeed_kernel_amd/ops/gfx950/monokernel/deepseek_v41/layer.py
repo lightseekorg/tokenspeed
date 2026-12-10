@@ -719,6 +719,27 @@ def front_plan(
     with ``mixes``, the layer's attention mixes from the previous launch's
     join partials first (fmx, on CTAs that wait on qn otherwise). It
     exchanges nothing with other ranks.
+
+    Args:
+        dims: One rank's layer dimensions (its ``world`` sets the local
+            heads).
+        rows: Token rows of the launch, 1 to ``MAX_ROWS``.
+        chain: Tokens of a request; ``rows`` is a multiple of it.
+        select: The selection of an index source: "full" (score the
+            visible rows), "produce" (also emit candidate blocks for later
+            sources) or "reindex" (score the supplied candidate blocks);
+            None for a layer without one.
+        compress_ratio: A KV source's compressor ratio, 1 or 2 (with
+            ``select`` "full" or "produce"); 0 without a compressor.
+        entered: Whether the front starts from the residual streams.
+        mixes: Whether the front computes the attention mixes from the
+            previous launch's join partials (not with ``entered``).
+
+    Returns:
+        The plan.
+
+    Raises:
+        ValueError: The arguments are not a supported front.
     """
     if mixes and entered:
         raise ValueError("an entered front computes its mixes in its entry")
