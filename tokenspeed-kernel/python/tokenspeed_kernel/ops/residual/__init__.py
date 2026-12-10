@@ -1017,6 +1017,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     y_routed_sf_out: _torch.Tensor | None = None,
     y_shared_sf_out: _torch.Tensor | None = None,
     shared_sf_block_m: int | None = None,
+    routed_out: tuple[_torch.Tensor, _torch.Tensor] | None = None,
 ) -> (
     tuple[
         _torch.Tensor,
@@ -1045,6 +1046,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ``shared_sf_block_m``. The codes and routed scales are then returned in
     place of the allocated ones; None is returned when the installed DeepGEMM
     cannot write them.
+    Ascend accepts codes and routed scales through its two-view routed_out.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import (
         mega_mhc_direct_staging_eligible,
@@ -1055,6 +1057,8 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
     ):
         return None
+    if routed_out is not None and y_fp8_out is not None:
+        raise ValueError("Conflicting routed activation destinations")
     targets = (y_fp8_out, y_routed_sf_out, y_shared_sf_out, shared_sf_block_m)
     direct = shared_sf_block_m is not None
     if any(target is None for target in targets) and any(
@@ -1094,6 +1098,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
+            features={"routed_fp8_output"} if routed_out is not None else frozenset(),
             traits=None,
             override=None,
             solution=None,
@@ -1126,6 +1131,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         norm_weight,
         norm_eps,
         **direct_kwargs,
+        **({"routed_out": routed_out} if routed_out is not None else {}),
     )
 
 
@@ -1505,6 +1511,7 @@ import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F40
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401

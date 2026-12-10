@@ -97,3 +97,52 @@ fn a_missing_library_is_a_load_error() {
         Err(ts_mooncake::Error::Load { .. })
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(unsafe_code)]
+fn the_transfer_library_stays_loaded_after_two_engines_close() {
+    use std::fs;
+    use std::process::Command;
+
+    let directory =
+        std::env::temp_dir().join(format!("ts-mooncake-dlclose-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let source = directory.join("provider.c");
+    let path = directory.join("libtokenspeed_transfer_engine.so");
+    fs::write(&source, r#"
+#include <stdlib.h>
+int ts_mooncake_abi_version(void) { return 1; }
+void *ts_mooncake_create(const char *a, const char *b, const char *c, const char *d) { return malloc(1); }
+void ts_mooncake_destroy(void *engine) { free(engine); }
+int ts_mooncake_rpc_port(void *engine) { return 1234; }
+int ts_mooncake_register(void *engine, void *p, size_t size) { return 0; }
+int ts_mooncake_unregister(void *engine, void *p) { return 0; }
+int ts_mooncake_write(void) { return 0; }
+int ts_mooncake_write_pages(void) { return 0; }
+"#).unwrap();
+    assert!(Command::new("cc")
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg(&source)
+        .arg("-o")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let library = Library::load(&path).unwrap();
+    let first = Engine::start(library.clone(), "127.0.0.1", "ascend_direct", "").unwrap();
+    let second = Engine::start(library, "127.0.0.1", "ascend_direct", "").unwrap();
+    drop(first);
+    drop(second);
+    const RTLD_NOLOAD: std::ffi::c_int = 4;
+    // SAFETY: RTLD_NOLOAD only queries the already loaded test library.
+    let resident = unsafe {
+        libloading::os::unix::Library::open(
+            Some(&path),
+            RTLD_NOLOAD | libloading::os::unix::RTLD_NOW,
+        )
+    };
+    assert!(resident.is_ok());
+    fs::remove_dir_all(directory).unwrap();
+}

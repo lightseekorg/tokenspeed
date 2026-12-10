@@ -82,6 +82,13 @@ Each program computes one normalized query–key dot product in FP32, applies
 the signed square root and sigmoid, and adds the gated value to its BF16
 residual stream. A false token mask sets the gate to zero.
 
+On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
+residual with TileKernels mHC post before the lookup and gate. After the gate,
+DeepGEMM prenorm and TileKernels produce the pre, post and Sinkhorn mix
+coefficients. The layer input uses the preceding sublayer's pre coefficients.
+Its weighted sum rounds to BF16 before RMSNorm. An FP8 projection consumes
+the normalized activation and group-32 UE8M0 scales from the norm kernel.
+
 # Hyper-connection combine with a deferred MoE finalize
 
 `gated_residual_finalize_combine_norm` injects a MoE block's output into the

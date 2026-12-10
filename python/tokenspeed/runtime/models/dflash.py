@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.gemm import plan_dense_gemm
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import KernelPlan
+from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.dflash_profile import (
@@ -654,7 +655,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         ):
             if is_current_stream_capturing(template.device):
                 return torch.zeros_like(template)
-            self._residual_buffer = torch.zeros_like(template)
+            with persistent_workspace_region():
+                self._residual_buffer = torch.zeros_like(template)
             return self._residual_buffer
         residual = buffer[:rows]
         residual.zero_()

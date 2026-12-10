@@ -209,6 +209,12 @@ pub(crate) fn registration_geometry(geometry: &Bound<'_, PyAny>) -> PyResult<Reg
 struct RemappableReader(RwLock<Option<Arc<ts_mooncake::Engine>>>);
 
 impl PageReader for RemappableReader {
+    fn quarantine(&self) {
+        if let Some(engine) = self.0.read().as_ref() {
+            engine.quarantine();
+        }
+    }
+
     fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
         let engine = self.0.read();
         engine
@@ -229,6 +235,7 @@ struct NativeRegistration {
     sessions: HashSet<String>,
     push: String,
     accepts_reads: bool,
+    cache_owner: Arc<dyn Send + Sync>,
 }
 
 // Keep collided listeners alive during selection so the allocator cannot
@@ -314,7 +321,7 @@ impl Registration for NativeRegistration {
         *current = Some(engine.clone());
         for (address, length) in geometry.regions {
             engine
-                .register(address, length)
+                .register_owned(address, length, self.cache_owner.clone())
                 .map_err(|error| error.to_string())?;
             self.regions.push(address);
         }
@@ -326,6 +333,7 @@ impl Registration for NativeRegistration {
 /// the cache registered, its push endpoint, serving `disk`'s pages when the
 /// rank has a Disk tier, the replica's geometries gathered over `mesh` (every
 /// member of `replica` calls this), and `outbox` connected to the reads.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     settings: Settings,
     mesh: &mut Mesh,
@@ -334,6 +342,7 @@ pub fn start(
     outbox: &Outbox,
     disk: Option<&DiskTier>,
     remappable: bool,
+    cache_owner: Arc<dyn Send + Sync>,
 ) -> Result<Peer, String> {
     if remappable && (replica.size() != 1 || disk.is_some()) {
         return Err(
@@ -358,7 +367,7 @@ pub fn start(
     .map_err(|error| error.to_string())?;
     for &(address, length) in &settings.regions {
         engine
-            .register(address, length)
+            .register_owned(address, length, cache_owner.clone())
             .map_err(|error| error.to_string())?;
     }
     let engine = Arc::new(engine);
@@ -372,9 +381,9 @@ pub fn start(
     )
     .map_err(|error| error.to_string())?;
     let push_source = disk.and_then(DiskTier::push_source);
-    if let Some((_, _, ref ring, _)) = push_source {
+    if let Some((_, _, ref ring, _, _)) = push_source {
         engine
-            .register(ring.address(), ring.size())
+            .register_owned(ring.address(), ring.size(), ring.clone())
             .map_err(|error| error.to_string())?;
     }
     let local = RankGeometry {
@@ -400,7 +409,7 @@ pub fn start(
         .all_gather(replica, &capability)
         .map_err(|e| e.to_string())?;
     let disk_bounds = match &push_source {
-        Some((_, disk_layout, _, _)) => disk_layout
+        Some((_, disk_layout, _, _, _)) => disk_layout
             .groups
             .iter()
             .map(|group| {
@@ -452,9 +461,19 @@ pub fn start(
     )?;
     let retirement_bound_ms =
         resolve_retirement_bound_ms(std::env::var("TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS"))?;
-    if let Some((executor, disk_layout, ring, slot_bytes)) = push_source {
+    if let Some((executor, disk_layout, ring, slot_bytes, pack_slots)) = push_source {
+        let read_ahead = match std::env::var("TOKENSPEED_PEER_PUSH_READ_AHEAD") {
+            Ok(value) => value
+                .parse::<usize>()
+                .map_err(|error| format!("TOKENSPEED_PEER_PUSH_READ_AHEAD: {error}"))?,
+            Err(std::env::VarError::NotPresent) => 24,
+            Err(error) => return Err(error.to_string()),
+        };
         push.serve_bounded(
             PushSource {
+                pack_slots,
+                read_ahead,
+                verifier: None,
                 executor,
                 disk_layout,
                 ring,
@@ -515,6 +534,7 @@ pub fn start(
             sessions: HashSet::from([engine.session_id().to_owned()]),
             push: push.name().to_owned(),
             accepts_reads: settings.source_role != "decode",
+            cache_owner,
         };
         *reader.0.write() = Some(engine);
         (reader, Some(registration))
@@ -624,5 +644,191 @@ mod tests {
         );
         assert_eq!(resolve_retirement_bound_ms(Ok("45000".into())), Ok(45_000));
         assert!(resolve_retirement_bound_ms(Ok("0".into())).is_err());
+    }
+
+    #[test]
+    fn remappable_registration_retains_cache_owner_when_quarantined_and_drops_on_release() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Compile a minimal C stub implementing the ts_mooncake ABI so the test
+        // exercises the real NativeRegistration + RemappableReader + Engine lifecycle.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ts_host_peer_stub_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("stub.c");
+        let lib = dir.join("libstub.so");
+        std::fs::write(
+            &src,
+            r#"
+#include <stdint.h>
+#include <stdlib.h>
+static int next_port = 41000;
+int ts_mooncake_abi_version(void) { return 1; }
+void* ts_mooncake_create(const char* h, const char* m, const char* p, const char* d) {
+    (void)h; (void)m; (void)p; (void)d;
+    int* port = (int*)malloc(sizeof(int));
+    *port = next_port++;
+    return port;
+}
+void ts_mooncake_destroy(void* raw) { free(raw); }
+int ts_mooncake_rpc_port(void* raw) { return *(int*)raw; }
+int ts_mooncake_register(void* raw, void* addr, size_t len) {
+    (void)raw; (void)addr; (void)len;
+    return 0;
+}
+int ts_mooncake_unregister(void* raw, void* addr) {
+    (void)raw; (void)addr;
+    return 0;
+}
+int ts_mooncake_write(void* r, const char* t, const uint64_t* s, const uint64_t* d, const uint64_t* l, size_t n) {
+    (void)r; (void)t; (void)s; (void)d; (void)l; (void)n;
+    return 0;
+}
+int ts_mooncake_write_pages(void* r, const char* t, const int64_t* sp, const int64_t* dp, size_t np, const int64_t* f, size_t nf, size_t mb) {
+    (void)r; (void)t; (void)sp; (void)dp; (void)np; (void)f; (void)nf; (void)mb;
+    return 0;
+}
+int ts_mooncake_read(void* r, const char* t, const uint64_t* s, const uint64_t* d, const uint64_t* l, size_t n) {
+    (void)r; (void)t; (void)s; (void)d; (void)l; (void)n;
+    return 0;
+}
+int ts_mooncake_read_pages(void* r, const char* t, const int64_t* sp, const int64_t* dp, size_t np, const int64_t* f, size_t nf, size_t mb) {
+    (void)r; (void)t; (void)sp; (void)dp; (void)np; (void)f; (void)nf; (void)mb;
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&lib)
+            .arg(&src)
+            .status()
+            .expect("compile mooncake test stub");
+        assert!(status.success(), "cc failed compiling stub library");
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let contract = serde_json::json!({
+            "plan": {
+                "prefix_granularity": 4,
+                "lcm_block_bytes": 64,
+                "num_lcm_blocks": 8,
+                "groups": [
+                    { "group_id": "full", "cache_blocks_per_lcm_block": 1, "page_count": 9 }
+                ],
+                "planes": [
+                    { "plane_id": "kv", "bytes_per_lcm_block": 64, "arena_offset_bytes": 0 }
+                ],
+                "fields": [
+                    {
+                        "group_id": "full",
+                        "field_id": "layer.0.kv",
+                        "plane_id": "kv",
+                        "shape": [4, 16],
+                        "dtype": "uint8",
+                        "field_offset_bytes": 0,
+                        "page_stride_bytes": 64
+                    }
+                ]
+            },
+            "group_specs": [
+                {
+                    "group_id": "full",
+                    "attn_kind": "full_history",
+                    "rows_per_page": 4,
+                    "entry_stride_tokens": 1,
+                    "replayable": false,
+                    "transfer_policy": "full_suffix",
+                    "shard_count": 1
+                }
+            ],
+            "transfer_schema": {
+                "fields": []
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        let make_geometry = |addr: usize| RegistrationGeometry {
+            device: vec![DeviceField {
+                group_id: 0,
+                field_id: "layer.0.kv".into(),
+                address: addr as u64,
+                page_stride: 64,
+                bytes: 64,
+            }],
+            host: None,
+            regions: vec![(addr, 4096)],
+            contract: contract.clone(),
+            host_bounds: vec![1],
+            semantic: [7u8; 32],
+        };
+
+        // 1. Normal prepare() + release() unregisters cleanly and drops cache_owner.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner: Arc<dyn Send + Sync> = Arc::new(DropFlag(dropped.clone()));
+        let reader = Arc::new(RemappableReader::default());
+        let mut reg = NativeRegistration {
+            reader: reader.clone(),
+            library: lib.clone(),
+            local_ip: "127.0.0.1".into(),
+            protocol: "ascend_direct".into(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            sessions: HashSet::new(),
+            push: "127.0.0.1:9000".into(),
+            accepts_reads: true,
+            cache_owner: owner.clone(),
+        };
+        reg.prepare(make_geometry(0x10000)).unwrap();
+        // Engine holds a clone of cache_owner in its registered table.
+        assert!(Arc::strong_count(&owner) >= 3);
+        reg.release().unwrap();
+        // After unregister(), only `owner` + `reg.cache_owner` remain.
+        assert_eq!(Arc::strong_count(&owner), 2);
+        drop(reg);
+        drop(reader);
+        drop(owner);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // 2. Quarantined remappable engine retains cache_owner past drop.
+        let dropped_q = Arc::new(AtomicBool::new(false));
+        let owner_q: Arc<dyn Send + Sync> = Arc::new(DropFlag(dropped_q.clone()));
+        let reader_q = Arc::new(RemappableReader::default());
+        let mut reg_q = NativeRegistration {
+            reader: reader_q.clone(),
+            library: lib.clone(),
+            local_ip: "127.0.0.1".into(),
+            protocol: "ascend_direct".into(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            sessions: HashSet::new(),
+            push: "127.0.0.1:9001".into(),
+            accepts_reads: true,
+            cache_owner: owner_q.clone(),
+        };
+        reg_q.prepare(make_geometry(0x20000)).unwrap();
+        reader_q.quarantine();
+        // Quarantined engine refuses release() and leaks its registered owners on drop.
+        assert!(reg_q.release().is_err());
+        drop(reg_q);
+        drop(reader_q);
+        drop(owner_q);
+        assert!(!dropped_q.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

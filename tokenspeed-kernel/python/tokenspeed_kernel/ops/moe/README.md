@@ -91,6 +91,28 @@ Expert selection scores `sigmoid(logit) + bias` with `torch.sigmoid`'s
 reference. The router projection keeps the FP32 accumulator: `skinny_mm` for
 decode-size rows on NVIDIA, the GEMM facade's FP32 output otherwise.
 
+## Ascend 950 MegaMoE inputs
+
+The Ascend MXFP4 MegaMoE plan exposes its communication buffer through
+`input_buffers(rows, max_rows)` after warmup. The views contain, in order,
+FP8 activations, packed row-major scales for groups of 32 channels, int64
+expert IDs, and FP32 routing weights. They are valid for the current layer
+until the next producer reuses the buffer.
+
+During V4.1 prefill, Mega-mHC writes both the BF16 router input and the
+quantized expert input. The latter goes directly into the activation and
+scale views. For ordinary learned routing, pass the weight and ID views to
+`moe_topk` as `out=(weights, ids)`. MegaGate fills them in the same order
+and with the same routing values as its allocating path. Replica dispatch
+can still remap the expert IDs before MegaMoE stages them.
+
+For a synthetic V4.1 prefill benchmark, set
+`TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE=1`. Leave
+`TOKENSPEED_MOE_ROUTING_SIMULATION` unset. The producer passes a Boolean
+live-row mask and the EP rank to MegaGate. The native random sampler writes
+distinct expert IDs and raw FP32 random weights into the same output views.
+Padding receives ID `-1` and weight zero. Use learned routing for accuracy.
+
 ## Deferred route outputs
 
 `bf16_moe_routes` returns individual, unweighted expert outputs. Deferred MXFP4
@@ -1159,6 +1181,11 @@ still maps EPLB's logical ids and counts their loads (`routing_prepared`), so
 staged routing excludes EPLB. Only uncaptured forwards stage directly: a padded
 graph replay needs the staging kernel to mask its filler rows. Warmup compiles
 the routing-only staging at every tile size.
+
+A plan can advertise `routed_fp8_input_buffers` to let the producer write
+quantized activations directly to the expert buffers. Plans that omit the
+capability use ordinary activation inputs. Passing `routing_staged=True`
+requires a plan that supports staging.
 
 ## Fused BF16 sqrt-softplus router (`deep_gemm_bf16_mega_gate`)
 

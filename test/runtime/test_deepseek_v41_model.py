@@ -280,6 +280,7 @@ class _DenseFFN(nn.Module):
         )
         self.shared_experts = None
         self.use_mega_moe = False
+        self.routed_fp8_input_buffers = False
         self.owns_ep_communication = False
         self.use_gluon_petit = False
         self.gate = _DenseFFNGate(self.weight)
@@ -387,7 +388,9 @@ class _Backend:
         out_rope_cache,
         key_rows=None,
         fp8_out=None,
+        prefill_query_rope_cache=None,
     ):
+        assert prefill_query_rope_cache is None
         assert key_rows is None
         assert fp8_out is None
         self.calls.append(
@@ -1688,6 +1691,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             return x.sin() if keep is None else x[keep].sin()
 
     class FFN:
+        routed_fp8_input_buffers = False
         use_mega_moe = mega_moe
         owns_ep_communication = mega_moe
         use_gluon_petit = False
@@ -2063,6 +2067,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
             return x.sin()
 
     class FFN:
+        routed_fp8_input_buffers = False
         use_mega_moe = False
         owns_ep_communication = False
         use_gluon_petit = False
