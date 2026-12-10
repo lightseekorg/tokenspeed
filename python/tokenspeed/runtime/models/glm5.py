@@ -253,6 +253,9 @@ class GlmDsaIndexerOutput:
     # The decode rows' index queries the index-K write quantized, with their
     # per-(token, head) scales: mxfp4 codes and scale words, or E4M3 and FP32.
     scaled_query: tuple[torch.Tensor, torch.Tensor] | None = None
+    # Where the projections made the index-K write: the decode rows' MLA
+    # prologue (``mla_rope`` / ``mla_absorb``) for the top-k's scorer launch.
+    mla_prologue: dict | None = None
 
     def query_rows(self, start: int, end: int) -> torch.Tensor:
         rows = self.query[start:end]
@@ -1104,6 +1107,7 @@ class GlmDsaSparseAttentionMixin:
                 index_k_format=ctx.token_to_kv_pool.index_k_format,
                 solution=self.decode_topk_solution,
                 logits_dtype=self.indexer_logits_dtype,
+                **(indexer_output.mla_prologue or {}),
             )
         return GlmDsaDecodeTopK(
             topk_indices=topk_indices,
@@ -2208,6 +2212,7 @@ class GlmDsaSparseAttentionMixin:
         written_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
         q_norm_fp8: GroupFp8Rows | None = None,
         output_fp8: GroupFp8Rows | None = None,
+        folded_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """DSA sparse MLA after the a-projections.
 
@@ -2518,16 +2523,25 @@ class GlmDsaSparseAttentionMixin:
                     folded_prologue = self._index_launch_prologue(
                         projected_q, latent_cache, decode_ctx, decode_locs
                     )
-                packed = ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
-                    self.attn_mqa.layer_id,
-                    index_slots,
-                    indexer_output.key,
-                    write_mask=index_mask,
-                    key_norm=indexer_output.key_norm,
-                    query=indexer_output.query_rows(0, num_attn_tokens),
-                    **({} if folded_prologue is None else folded_prologue[1]),
+                if folded_index_query is None:
+                    packed = ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
+                        self.attn_mqa.layer_id,
+                        index_slots,
+                        indexer_output.key,
+                        write_mask=index_mask,
+                        key_norm=indexer_output.key_norm,
+                        query=indexer_output.query_rows(0, num_attn_tokens),
+                        **({} if folded_prologue is None else folded_prologue[1]),
+                    )
+                    prologue = None
+                else:
+                    # The projections wrote the keys and packed the query; the
+                    # prologue rides the top-k's scorer launch.
+                    packed = folded_index_query
+                    prologue = None if folded_prologue is None else folded_prologue[1]
+                indexer_output = replace(
+                    indexer_output, scaled_query=packed, mla_prologue=prologue
                 )
-                indexer_output = replace(indexer_output, scaled_query=packed)
                 if placement is not None:
                     decode_query, _, absorbed = folded_prologue
                     if not absorbed:
@@ -2604,6 +2618,14 @@ class GlmDsaSparseAttentionMixin:
                 raise RuntimeError(
                     "an owned decode top-k's folded prologue needs the mxfp4 "
                     "index-K write's launch"
+                )
+            if (
+                folded_index_query is not None
+                and indexer_output.scaled_query is not folded_index_query
+            ):
+                raise RuntimeError(
+                    "the projections wrote the index keys of a round the mxfp4 "
+                    "index-K write does not make"
                 )
             if ctx.num_extends > 0:
                 shared_topk.prefill = self._compute_prefill_topk_indices(

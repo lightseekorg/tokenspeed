@@ -140,6 +140,7 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len):
         weights=torch.zeros(rows, 4),
         quantized_query=None,
         scaled_query=None,
+        mla_prologue=None,
     )
     record = layer._compute_decode_topk_indices_portable(
         indexer_output=output,

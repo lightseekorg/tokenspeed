@@ -850,6 +850,8 @@ if current_platform().is_amd:
     ):
         return _dsa_prefill_topk_standard_gfx1250_impl(*args, **kwargs)
 
+    from tokenspeed_kernel.ops.attention.dsa import MLA_PROLOGUE_FEATURE
+
     # mxfp4 queries over packed mxfp4 pages: the grouped rows scorer's scaled
     # WMMA, which takes 32 heads.
     @register_kernel(
@@ -882,6 +884,7 @@ if current_platform().is_amd:
             "index_k_format": frozenset({"mxfp4"}),
             "index_k_layout": frozenset({"packed"}),
         },
+        features={MLA_PROLOGUE_FEATURE},
     )
     def gluon_dsa_decode_topk_mxfp4_gfx1250(*args, logits_dtype: torch.dtype, **kwargs):
         return _dsa_decode_topk_standard_gfx1250_impl(*args, **kwargs)
@@ -1381,7 +1384,11 @@ if current_platform().is_amd:
         "dsa_index_candidates",
         name="gluon_dsa_index_candidates_gfx1250",
         solution="gluon",
-        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        features={
+            INDEX_CANDIDATE_PAGES_FEATURE,
+            INDEX_CANDIDATE_SCORES_OUT_FEATURE,
+            MLA_PROLOGUE_FEATURE,
+        },
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
             max_arch_version=ArchVersion(12, 5),
@@ -1424,6 +1431,8 @@ if current_platform().is_amd:
         query_group_size: int = 1,
         scores_out: torch.Tensor | None = None,
         index_k_format: str = "fp8_scaled",
+        mla_rope=None,
+        mla_absorb=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
             compact_index_pages,
@@ -1472,7 +1481,11 @@ if current_platform().is_amd:
                 page_size=page_size,
                 softmax_scale=softmax_scale,
                 query_group_size=query_group_size,
+                mla_rope=mla_rope,
+                mla_absorb=mla_absorb,
             )
+        elif mla_rope is not None:
+            raise ValueError("an MLA prologue rides the grouped rows scorer only")
         elif index_k_format == "mxfp4":
             raise ValueError(
                 "gfx1250 mxfp4 index candidates take 32-head queries over a "

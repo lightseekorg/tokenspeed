@@ -79,6 +79,7 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
 from tokenspeed.runtime.layers.attention.dcp.comm import gather_group_value_weight
+from tokenspeed.runtime.layers.attention.dcp.placement import resolve_write_slots
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.layernorm import LayerNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
@@ -629,6 +630,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
         comm_manager: CommManager,
+        index_fold: bool = False,
     ) -> tuple[torch.Tensor, ...] | None:
         """``(q_a, latent_cache, gate, index_key_weights)`` of a decode round
         from one GEMM over ``decode_projection``, or None where the round
@@ -647,9 +649,52 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         ):
             return None
         indexer = self.indexer
-        packed = comm_manager.pre_attn_comm(
-            mm(hidden_states, self.decode_projection), ctx
-        )
+        if index_fold:
+            from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+                IndexKeyWrite,
+                gluon_wmma_tdm_dense_gfx1250,
+            )
+
+            # mm's kernel at these rows, its split-K reduction also writing
+            # the round's index keys where forward_dsa_core's write would.
+            backend = ctx.attn_backend
+            if isinstance(backend, HybridLinearAttnBackend):
+                backend = backend.full_attn_backend
+            slots, write_mask = resolve_write_slots(
+                backend.write_locations(self.attn_mqa, ForwardMode.DECODE),
+                None,
+                backend.sparse_topk,
+            )
+            pool = ctx.token_to_kv_pool
+            norm = indexer.k_norm
+            product = gluon_wmma_tdm_dense_gfx1250(
+                hidden_states,
+                self.decode_projection,
+                split_k=None,
+                index_key=IndexKeyWrite(
+                    column=self.q_lora_rank
+                    + self.kv_lora_rank
+                    + self.qk_rope_head_dim
+                    + self._gate_width,
+                    buf=pool.get_index_k_buffer(self.attn_mqa.layer_id),
+                    norm_weight=norm.weight,
+                    norm_bias=norm.bias,
+                    loc=slots,
+                    eps=norm.variance_epsilon,
+                    page_size=pool.index_k_page_size,
+                    write_mask=write_mask,
+                ),
+            )
+            packed = comm_manager.pre_attn_comm(product, ctx)
+            if packed is not product:
+                raise RuntimeError(
+                    "the packed projection wrote the index keys of rows the "
+                    "attention communication then replaced"
+                )
+        else:
+            packed = comm_manager.pre_attn_comm(
+                mm(hidden_states, self.decode_projection), ctx
+            )
         return packed.split(
             [
                 self.q_lora_rank,
@@ -685,13 +730,23 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 projection_out=projection_out,
             )
         index_key_weights = None
-        packed = (
-            self._project_packed_decode_round(hidden_states, ctx, comm_manager)
-            if precomputed_qkv_a is None
+        plain_input = (
+            precomputed_qkv_a is None
             and block_scale is None
             and attnres_partial_args is None
+        )
+        index_fold = plain_input and self._index_folds_round(
+            ctx, hidden_states.shape[0]
+        )
+        packed = (
+            self._project_packed_decode_round(
+                hidden_states, ctx, comm_manager, index_fold=index_fold
+            )
+            if plain_input
             else None
         )
+        if packed is None:
+            index_fold = False
         if packed is not None:
             q_a, latent_cache, gate, index_key_weights = packed
         elif precomputed_qkv_a is None:
@@ -720,6 +775,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             ctx,
             comm_manager,
             index_key_weights=index_key_weights,
+            **({"index_fold": True} if index_fold else {}),
         )
         return self._gate_project_output(
             attn_output, gate, ctx, projection_out=projection_out
@@ -848,12 +904,15 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         comm_manager: CommManager,
         *,
         index_key_weights: torch.Tensor | None,
+        index_fold: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Sparse attention from the raw a-projection rows.
 
         ``index_key_weights`` holds the indexer's keys and head weights the
         caller projected with the a-projection, or None for the indexer to
-        project them.
+        project them. ``index_fold``: the packed projection wrote the round's
+        index keys (``_index_folds_round``), and q_b's projection packs its
+        index queries.
 
         Returns:
             The attention output and the output gate still to apply (None
@@ -884,18 +943,34 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             return attn_output, None if fuse_value_gate else gate
         # Normalizes the latent in place and the q latent into q_norm.
         q_norm = torch.empty_like(q_a)
-        projected_q = index_query = None
+        projected_q = index_query = folded_index_query = None
         # Decode rounds only: a prefill projects wq_b for its rank's top-k share of rows.
         if self.q_b_wq_b_weight is not None and ctx.num_extends == 0:
             # Token-shaped, so it may run before the eager break.
             if self.dcp_gather_projects_query(q_norm, ctx):
+                if index_fold:
+                    raise RuntimeError("a folded round's q_b packs its own index queries")
                 # The gather projects q_b itself (dcp_gathered_decode_query).
                 index_query = self._normalize_project_query(
                     q_a, kv_a, q_norm, self.indexer.wq_b.weight
                 )
             else:
+                pack = None
+                if index_fold:
+                    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+                        IndexQueryPack,
+                    )
+
+                    heads = self.indexer.index_n_heads
+                    folded_index_query = (
+                        q_a.new_empty((q_a.shape[0], heads, 64), dtype=torch.uint8),
+                        q_a.new_empty((q_a.shape[0], heads), dtype=torch.int32),
+                    )
+                    pack = IndexQueryPack(
+                        self.q_b_proj.weight.shape[0], *folded_index_query
+                    )
                 projected_q, index_query = self._normalize_project_query(
-                    q_a, kv_a, q_norm, self.q_b_wq_b_weight
+                    q_a, kv_a, q_norm, self.q_b_wq_b_weight, index_query=pack
                 ).split(
                     (self.q_b_proj.weight.shape[0], self.indexer.wq_b.weight.shape[0]),
                     dim=-1,
@@ -903,6 +978,8 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             index_query = index_query.view(
                 -1, self.indexer.index_n_heads, self.indexer.index_head_dim
             )
+        elif index_fold:
+            raise RuntimeError("a folded round projects q_b with the stacked weight")
         else:
             self.fused_qk_layernorm(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
         attn_output = self._sparse_attention(
@@ -917,6 +994,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             index_query,
             index_key_weights,
             normalized=True,
+            folded_index_query=folded_index_query,
         )
         return attn_output, None if fuse_value_gate else gate
 
@@ -926,12 +1004,39 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         kv_a: torch.Tensor,
         q_norm: torch.Tensor,
         weight: torch.Tensor,
+        index_query=None,
     ) -> torch.Tensor:
         """``fused_qk_layernorm`` into ``q_norm`` (``kv_a`` in place), then
         ``q_norm``'s projection through ``weight`` (the stacked [q_b; wq_b] or
         its wq_b rows); one launch, bit for bit, where ``mv_rmsnorm`` serves
-        the rows."""
+        the rows. ``index_query`` (an ``IndexQueryPack``) makes the same
+        kernels' calls directly, packing the index queries in them."""
         norms = self.fused_qk_layernorm
+        if index_query is not None:
+            from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+                gluon_wmma_tdm_dense_gfx1250,
+                gluon_wmma_tdm_rmsnorm_dense_gfx1250,
+            )
+
+            out = q_a.new_empty((q_a.shape[0], weight.shape[0]))
+            if mv_rmsnorm_supported(
+                q_a, norms.weight_q_a, weight, kv_a, norms.weight_kv_a
+            ):
+                return gluon_wmma_tdm_rmsnorm_dense_gfx1250(
+                    q_a,
+                    norms.weight_q_a,
+                    weight,
+                    out,
+                    q_norm,
+                    norms.q_a_norm.variance_epsilon,
+                    kv_a,
+                    norms.weight_kv_a,
+                    index_query=index_query,
+                )
+            norms(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
+            return gluon_wmma_tdm_dense_gfx1250(
+                q_norm, weight, out=out, split_k=None, index_query=index_query
+            )
         if mv_rmsnorm_supported(q_a, norms.weight_q_a, weight, kv_a, norms.weight_kv_a):
             return mv_rmsnorm(
                 q_a,
@@ -945,6 +1050,42 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             )
         norms(input_q_a=q_a, input_kv_a=kv_a, output_q_a=q_norm)
         return mm(q_norm, weight)
+
+    def _index_folds_round(self, ctx: ForwardContext, rows: int) -> bool:
+        """Whether this decode round's projections write its index keys and
+        pack its index queries on CDNA5 (the packed projection's split-K
+        reduction and q_b's epilogue), and ``forward_dsa_core`` hands the
+        round's MLA prologue to the top-k's scorer launch, where its mxfp4
+        branch would otherwise make all three in the fused index-K write.
+
+        That branch runs on every decode round of an mxfp4 plane with key
+        LayerNorm and no quantizing write; the projections take it on rounds
+        without KV placement of width-8 rows (8-64 in eights, the counts at
+        which the direct calls are checked against mm's and mv_rmsnorm's
+        kernels) through the packed projection and the stacked [q_b; wq_b],
+        outside breakable captures. Host values only."""
+        if not (
+            current_platform().is_cdna5
+            and self.packed_decode_rounds
+            and tuple(self.decode_projection.shape) == _PACKED_DECODE_K31_SHAPE
+            and self.q_b_wq_b_weight is not None
+            and self.index_query_mxfp4
+            and not self.index_k_write_quantizes_query
+            and not self.skip_indexer_topk
+            and self.indexer.k_norm is not None
+            and rows % 8 == 0
+            and 8 <= rows <= 64
+            and ctx.num_extends == 0
+        ):
+            return False
+        backend = ctx.attn_backend
+        if isinstance(backend, HybridLinearAttnBackend):
+            backend = backend.full_attn_backend
+        return (
+            ctx.token_to_kv_pool.index_k_format == "mxfp4"
+            and backend.cache_placement(self.attn_mqa) is None
+            and not is_breakable_capture_active()
+        )
 
     def _takes_decode_front(
         self,
@@ -1202,6 +1343,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         index_key_weights: torch.Tensor | None,
         *,
         normalized: bool,
+        folded_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The eager break: index-K write, top-k, and the sparse cores.
 
@@ -1239,6 +1381,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 index_query=index_query,
                 index_key_weights=index_key_weights,
                 written_index_query=written_index_query,
+                folded_index_query=folded_index_query,
             )
 
 

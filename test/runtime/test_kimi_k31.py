@@ -1306,6 +1306,7 @@ def test_cdna5_decode_rounds_project_the_index_keys_with_the_a_rows(
         return q_a, None
 
     monkeypatch.setattr(attention, "_attend", attend)
+    monkeypatch.setattr(attention, "_index_folds_round", lambda ctx, rows: False)
     monkeypatch.setattr(
         attention,
         "_gate_project_output",
@@ -1376,6 +1377,7 @@ def test_cdna5_k31_tp8_decode_rounds_pack_the_index_projection(monkeypatch) -> N
         return q_a, None
 
     monkeypatch.setattr(attention, "_attend", attend)
+    monkeypatch.setattr(attention, "_index_folds_round", lambda ctx, rows: False)
     monkeypatch.setattr(
         attention,
         "_gate_project_output",

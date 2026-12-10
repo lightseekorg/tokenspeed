@@ -246,6 +246,11 @@ INDEX_CANDIDATE_PAGES_FEATURE = "index_candidate_pages"
 # instead.
 INDEX_CANDIDATE_SCORES_OUT_FEATURE = "index_candidate_scores_out"
 
+# Feature a ``dsa_decode_topk`` or ``dsa_index_candidates`` leaf declares when
+# it takes ``mla_rope`` / ``mla_absorb`` (the fused index-K write's MLA
+# prologue) and makes that prologue in its scorer launch, in programs of its own.
+MLA_PROLOGUE_FEATURE = "mla_prologue"
+
 
 def _check_logits_dtype(kernel, logits_dtype: torch.dtype) -> None:
     # Overrides bypass trait matching; precision remains part of the op contract.
@@ -1670,6 +1675,8 @@ def dsa_index_candidates(
     query_group_size: int = 1,
     scores_out: torch.Tensor | None = None,
     index_k_format: str | None = None,
+    mla_rope=None,
+    mla_absorb=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score a query tile against owned Index-K pages and select local candidates.
 
@@ -1754,6 +1761,13 @@ def dsa_index_candidates(
         and spec is not None
         and INDEX_CANDIDATE_SCORES_OUT_FEATURE in spec.features
     )
+    prologue_kwargs = {}
+    if mla_rope is not None:
+        if spec is None or MLA_PROLOGUE_FEATURE not in spec.features:
+            raise ValueError(f"{kernel.name} makes no MLA prologue")
+        prologue_kwargs = {"mla_rope": mla_rope, "mla_absorb": mla_absorb}
+    elif mla_absorb is not None:
+        raise ValueError("the MLA absorption rides with its write")
     with kernel_scope(
         "attention", "dsa_index_candidates", q.dtype, kernel_name=kernel.name
     ):
@@ -1774,6 +1788,7 @@ def dsa_index_candidates(
             **query_kwargs,
             **({"scores_out": scores_out} if writes_scores else {}),
             **_index_k_format_kwargs(index_k_format),
+            **prologue_kwargs,
         )
     if scores_out is None or writes_scores:
         return offsets, scores
@@ -2543,6 +2558,8 @@ def dsa_decode_topk(
     solution: str | None = None,
     kernel_plan: KernelPlan | None = None,
     index_k_format: str | None = None,
+    mla_rope=None,
+    mla_absorb=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute DSA decode top-k over a paged KV cache.
 
@@ -2686,6 +2703,10 @@ def dsa_decode_topk(
         required_features.add("forced_initial_local")
     if batch_invariant:
         required_features.add("batch_invariant")
+    if mla_rope is not None:
+        required_features.add(MLA_PROLOGUE_FEATURE)
+    elif mla_absorb is not None:
+        raise ValueError("the MLA absorption rides with its write")
     signature = _index_query_signature(q, weights)
     if kernel_plan is None:
         kernel = select_kernel(
@@ -2760,6 +2781,9 @@ def dsa_decode_topk(
             kernel_kwargs["local_tokens"] = local_tokens
         if batch_invariant:
             kernel_kwargs["batch_invariant"] = True
+        if mla_rope is not None:
+            kernel_kwargs["mla_rope"] = mla_rope
+            kernel_kwargs["mla_absorb"] = mla_absorb
         return kernel(**kernel_kwargs)
 
 
