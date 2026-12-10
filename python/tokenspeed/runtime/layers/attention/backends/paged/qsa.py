@@ -431,9 +431,15 @@ class QSAAttnBackend(MHAAttnBackend):
     def _gated(
         output: torch.Tensor, sigmoid_output_gate: torch.Tensor | None
     ) -> torch.Tensor:
-        """A dense MHA output times ``sigmoid(gate)``; MHA kernels do not gate."""
+        """A dense MHA output times ``sigmoid(gate)``; MHA kernels do not gate.
+
+        MHA attends the live rows of a padded replay, so the gate follows them.
+        """
         if sigmoid_output_gate is None:
             return output
+        (sigmoid_output_gate,) = slice_to_real_tokens(
+            output.shape[0], sigmoid_output_gate
+        )
         return sigmoid_mul(output.contiguous(), sigmoid_output_gate)
 
     def forward_decode(

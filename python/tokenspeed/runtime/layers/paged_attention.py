@@ -57,7 +57,10 @@ from tokenspeed.runtime.distributed.comm_ops import (
     token_all_gather,
     token_all_gather_rows,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    break_point,
+    slice_to_real_tokens,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -382,6 +385,10 @@ class PagedAttention(nn.Module):
         if sigmoid_output_gate is not None:
             if sigmoid_in_kernel:
                 return output
+            # A backend that attends a padded replay's live rows returns them.
+            (sigmoid_output_gate,) = slice_to_real_tokens(
+                output.shape[0], sigmoid_output_gate
+            )
             return sigmoid_mul(output.contiguous(), sigmoid_output_gate)
         if rmsnorm_output_gate is None or in_kernel:
             return output

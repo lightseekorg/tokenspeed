@@ -161,6 +161,30 @@ def test_attend_applies_the_sigmoid_gate_once(mode, gates):
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_attend_gates_the_live_rows_of_a_padded_replay():
+    """A backend that attends the live rows only gets the live gate rows."""
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    bucket = ROWS + 2
+    rows = torch.randn(
+        ROWS, HEADS * HEAD_DIM, device="cuda", generator=generator
+    ).bfloat16()
+    gate = torch.randn(
+        bucket, HEADS, HEAD_DIM, device="cuda", generator=generator
+    ).bfloat16()
+    backend = _SigmoidBackend(rows, gates=False)
+    layer = PagedAttention(HEADS, HEAD_DIM, 0.125, 1, 0, rotary_emb=None, qk_norm=None)
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_backend=backend,
+        token_to_kv_pool=None,
+        bs=1,
+    )
+    q = torch.zeros(bucket, HEADS, HEAD_DIM, device="cuda").bfloat16()
+    output = layer.attend(q, None, None, ctx, sigmoid_output_gate=gate)
+    assert torch.equal(output, sigmoid_mul(rows.clone(), gate[:ROWS].contiguous()))
+
+
 class _QueryBackend:
     """An extend backend whose attention output is its query rows."""
 

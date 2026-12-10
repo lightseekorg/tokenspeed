@@ -123,6 +123,26 @@ def test_qsa_dense_fallback_gates_after_mha(monkeypatch, forward_name):
     assert torch.equal(output, sigmoid_mul(rows.clone(), gate))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_dense_fallback_gates_the_live_rows_of_a_padded_replay(monkeypatch):
+    """Dense MHA attends a padded replay's live rows: the gate follows them."""
+    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+
+    config = _qsa_config(max_bs=1, is_draft=False, device="cpu")
+    backend = QSAAttnBackend(config, config.component(MHAConfig), kernel_page_size=64)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    rows = torch.randn(3, 64, device="cuda", generator=generator).bfloat16()
+    gate = torch.randn(5, 4, 16, device="cuda", generator=generator).bfloat16()
+    monkeypatch.setattr(
+        MHAAttnBackend, "forward_extend", Mock(return_value=rows.clone())
+    )
+    args = tuple(object() for _ in range(6))
+    output = backend.forward_extend(
+        *args, bs=1, topk_indices=None, ctx=object(), sigmoid_output_gate=gate
+    )
+    assert torch.equal(output, sigmoid_mul(rows.clone(), gate[:3].contiguous()))
+
+
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
 def test_qsa_dense_falls_through_to_mha(monkeypatch, forward_name):
     config = _qsa_config(max_bs=1, is_draft=False, device="cpu")
