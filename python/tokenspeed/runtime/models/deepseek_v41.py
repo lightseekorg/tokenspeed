@@ -2393,7 +2393,7 @@ class DeepseekV41Attention(nn.Module):
         )
 
     def _splits_prefill_attention(self, ctx: ForwardContext, hidden) -> bool:
-        """Whether a prefill capture keeps only this layer's attention core eager.
+        """Whether to split prefill around this layer's attention core.
 
         Without the fused prefill stage (for example under attention TP
         above 1), the whole attention would otherwise run as one eager break.
@@ -2434,7 +2434,7 @@ class DeepseekV41Attention(nn.Module):
         hidden_scales,
         decoder_source,
     ):
-        """Capture the token-local projections around an eager attention core.
+        """Capture token-local projections around an eager attention core.
 
         ``decoder_source`` runs the CED source on the decoder's retained rows;
         the encoder already wrote its global KV.
@@ -2560,7 +2560,10 @@ class DeepseekV41Attention(nn.Module):
         return None
 
     def _project_output(self, out, positions, reduce_output):
-        """Project BF16 attention rows [T, local heads, 512] through wo_a and wo_b."""
+        """Project BF16 attention rows through wo_a and wo_b.
+
+        ``out`` is [T, local heads, 512].
+        """
         weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
         target = None
         if self.mapping.attn.head_tp_size > 1:
