@@ -3218,3 +3218,9 @@ immediately. Dropouts, prefill, mixed forwards, and request retirement use
 the existing materialization boundaries. Eager and captured verification
 use the same history and metadata buffers. The arena is reserved with the
 verify workspace and uses the CPU-backed `attention_state` region.
+
+Stacked context projections require the original batch-invariant,
+unquantized `DFlashAttention` projection contract. Ordinary GEMMs and
+DFlash2 projection layouts retain their per-layer projection path. Fused
+RoPE/cache writes keep `apply_k_rope`'s raw-position semantics rather than
+introducing a subclass position remapping in this optimization.

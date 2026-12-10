@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.gemm import plan_dense_gemm
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import KernelPlan
+from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.dflash_profile import (
@@ -666,6 +667,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                     k,
                     v,
                     norm=None,
+                    # Match apply_k_rope: use raw cache positions, including for
+                    # RoPE subclasses; as_rotary may remap them and change bits.
                     rotary=Rotary(
                         attn.rotary_emb.cos_sin_cache,
                         positions,
@@ -711,6 +714,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         """Plan one shared-input GEMM before its retained weights enter the KV budget."""
         if self.context_kv_weight is not None:
             return True
+        # Combining output columns preserves the GEMM bits only with the
+        # batch-invariant projection plan used by the per-layer reference.
         if not self.layers or any(
             type(layer.self_attn) is not DFlashAttention
             or layer.self_attn.kv_proj_plan is None
