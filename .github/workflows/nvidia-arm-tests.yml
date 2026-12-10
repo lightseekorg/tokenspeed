@@ -18,7 +18,7 @@ on:
       - ".github/workflows/amd-mi450-tests.yml"
       - ".github/workflows/nvidia-b200-tests.yml"
       - ".github/workflows/nvidia-arm-tests.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/workflows/ci-run-arc.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -35,7 +35,7 @@ on:
       - ".github/workflows/amd-mi450-tests.yml"
       - ".github/workflows/nvidia-b200-tests.yml"
       - ".github/workflows/nvidia-arm-tests.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/workflows/ci-run-arc.yml"
   workflow_dispatch:
     inputs:
       trigger:
@@ -175,7 +175,7 @@ jobs:
         github.event_name != 'pull_request' ||
         github.event.pull_request.draft == false
       )
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.scan.outputs.unit_matrix }}
       install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
@@ -194,7 +194,7 @@ jobs:
         needs.scan.outputs.unit_has_tasks != 'true'
       ) &&
       needs.scan.outputs.model_has_tasks == 'true'
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+    uses: ./.github/workflows/ci-run-arc.yml
     with:
       matrix: ${{ needs.scan.outputs.model_matrix }}
       install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
