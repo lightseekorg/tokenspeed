@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -384,6 +385,10 @@ def _wmma_tdm_dense_kernel(
     SIGMOID_COLUMNS: gl.constexpr = False,
     B_CACHE_MODIFIER: gl.constexpr = "",
     ROLLED_K: gl.constexpr = False,
+    query_codes_ptr=None,
+    query_scales_ptr=None,
+    query_start=None,
+    QUERY_HEADS: gl.constexpr = 0,
 ):
     """CDNA5 dense projection with an optional add3 or sigmoid-gate epilogue.
 
@@ -411,6 +416,10 @@ def _wmma_tdm_dense_kernel(
     ``ROLLED_K`` loops over the K tiles that issue a load instead of
     unrolling them, with the same WMMAs in the same order, so every output
     keeps its sum.
+
+    ``QUERY_HEADS > 0`` also packs the stored product's columns
+    ``[query_start, query_start + 128 * QUERY_HEADS)`` as
+    ``pack_index_queries`` does (``_pack_index_query_tile``).
     """
     pid_n = gl.program_id(0)
     pid_split = gl.program_id(1)
@@ -673,6 +682,23 @@ def _wmma_tdm_dense_kernel(
                 out_ptr.dtype.element_ty
             )
         gl.amd.cdna5.buffer_store(result, out_ptr, output_offsets, mask=mask)
+        if QUERY_HEADS > 0:
+            first = pid_n * BLOCK_N
+            if (first + BLOCK_N > query_start) & (
+                first < query_start + 128 * QUERY_HEADS
+            ):
+                _pack_index_query_tile(
+                    result,
+                    off_m,
+                    first,
+                    query_start,
+                    ACTUAL_M,
+                    query_codes_ptr,
+                    query_scales_ptr,
+                    QUERY_HEADS,
+                    BLOCK_M,
+                    BLOCK_N,
+                )
     else:
         partial_offsets = (
             pid_split * split_stride
@@ -847,6 +873,218 @@ def gluon_wmma_dense_reduce_fp8_gfx1250(
     )
 
 
+@gluon.jit
+def _e2m1_codes(x):
+    """``_e2m1_encode``: nearest E2M1 codes, ties to the even code."""
+    a = gl.minimum(gl.abs(x), 6.0)
+    code = (
+        (a > 0.25).to(gl.int32)
+        + (a >= 0.75).to(gl.int32)
+        + (a > 1.25).to(gl.int32)
+        + (a >= 1.75).to(gl.int32)
+        + (a > 2.5).to(gl.int32)
+        + (a >= 3.5).to(gl.int32)
+        + (a > 5.0).to(gl.int32)
+    )
+    return (code | ((x.to(gl.int32, bitcast=True) >> 28) & 8)).to(gl.uint8)
+
+
+@gluon.jit
+def _ue8m0_exponents(scaled_max):
+    """``_ue8m0_exponent``: the biased exponent of 2**ceil(log2(x))."""
+    bits = scaled_max.to(gl.int32, bitcast=True)
+    return ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+
+
+@gluon.jit
+def _mxfp4_groups(groups, ROWS: gl.constexpr, GROUPS: gl.constexpr):
+    """``_mxfp4_index_rows`` of FP32 ``[ROWS, GROUPS, 32]`` index groups:
+    nibble-packed E2M1 codes ``[ROWS, GROUPS, 16]`` (even element low) and
+    the int32 exponents ``[ROWS, GROUPS]``."""
+    amax = gl.maximum(gl.max(gl.abs(groups), axis=2), 6 * 2.0**-126)
+    exponent = _ue8m0_exponents(gl.div_rn(amax, 6.0))
+    scale = (exponent << 23).to(gl.float32, bitcast=True)
+    codes = _e2m1_codes(gl.div_rn(groups, scale[:, :, None])).to(gl.int32)
+    low, high = gl.split(codes.reshape([ROWS, GROUPS, 16, 2]))
+    return (low + (high << 4)).to(gl.uint8), exponent
+
+
+@gluon.jit
+def _pack_index_query_tile(
+    result,
+    off_m,
+    first,
+    query_start,
+    ACTUAL_M,
+    codes_ptr,
+    scales_ptr,
+    HEADS: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+):
+    """``pack_index_queries`` of the index-query columns in a stored output
+    tile: query row ``t * HEADS + h`` is columns ``query_start + 128 * h`` on of
+    output row ``t``, each 32-column group gets its UE8M0 scale byte, and the
+    tile's ``BLOCK_N`` columns (from ``first``, group-aligned) store their E2M1
+    codes in ``codes_ptr`` (``[M, HEADS, 64]``) and their scale bytes in
+    ``scales_ptr`` (the bytes of int32 ``[M, HEADS]``). A group's maximum and
+    codes do not depend on the order of its elements, so every byte is the
+    Triton row kernel's."""
+    gl.static_assert(BLOCK_N % 32 == 0 and BLOCK_N <= 256)
+    GROUPS: gl.constexpr = BLOCK_N // 32
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [32 // (BLOCK_N // 8), BLOCK_N // 8], [gl.num_warps(), 1], [1, 0]
+    )
+    values = gl.convert_layout(result, layout).to(gl.float32)
+    values = values.reshape([BLOCK_M, GROUPS, 32])
+    amax = gl.maximum(gl.max(gl.abs(values), axis=2), 6 * 2.0**-126)
+    exponent = _ue8m0_exponents(gl.div_rn(amax, 6.0))
+    # Dividing by the scale 2**(e - 127) is multiplying by 2**(127 - e), a
+    # normal float for every finite group (e <= 253), with the same rounding
+    # (denormals are kept); an infinite group's 0 gives x / inf's zeros and
+    # NaNs.
+    inverse = gl.where(
+        exponent < 254, ((254 - exponent) << 23).to(gl.float32, bitcast=True), 0.0
+    )
+    codes = _e2m1_codes(values * inverse[:, :, None]).to(gl.int32)
+    low, high = gl.split(codes.reshape([BLOCK_M, GROUPS, 16, 2]))
+    packed = (low + (high << 4)).to(gl.uint8)
+    code_layout: gl.constexpr = packed.type.layout
+    rows = off_m + gl.arange(
+        0, BLOCK_M, layout=gl.SliceLayout(1, gl.SliceLayout(2, code_layout))
+    )
+    group = (first - query_start) // 32 + gl.arange(
+        0, GROUPS, layout=gl.SliceLayout(0, gl.SliceLayout(2, code_layout))
+    )
+    byte = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, code_layout)))
+    row_group = (rows[:, None] * HEADS + group[None, :] // 4).to(gl.int64) * 64 + (
+        group[None, :] % 4
+    ) * 16
+    stored = (rows[:, None] < ACTUAL_M) & (group[None, :] >= 0)
+    stored = stored & (group[None, :] < 4 * HEADS)
+    gl.store(
+        codes_ptr + row_group[:, :, None] + byte[None, None, :],
+        packed,
+        mask=stored[:, :, None],
+    )
+    scale_layout: gl.constexpr = exponent.type.layout
+    rows = off_m + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, scale_layout))
+    group = (first - query_start) // 32 + gl.arange(
+        0, GROUPS, layout=gl.SliceLayout(0, scale_layout)
+    )
+    stored = (rows[:, None] < ACTUAL_M) & (group[None, :] >= 0)
+    stored = stored & (group[None, :] < 4 * HEADS)
+    gl.store(
+        scales_ptr
+        + (rows[:, None] * HEADS + group[None, :] // 4).to(gl.int64) * 4
+        + group[None, :] % 4,
+        exponent.to(gl.uint8),
+        mask=stored,
+    )
+
+
+@gluon.jit(
+    launch_metadata=_gluon_wmma_dense_reduce_gfx1250_launch_metadata,
+    do_not_specialize=["key_column", "page_bytes", "scale_base_off"],
+)
+def gluon_wmma_dense_reduce_index_k_gfx1250(
+    partial_ptr,
+    out_ptr,
+    split_stride,
+    row_stride,
+    out_stride,
+    n,
+    key_column,
+    fp8_buf_ptr,
+    scale_buf_ptr,
+    norm_weight_ptr,
+    norm_bias_ptr,
+    loc_ptr,
+    write_mask_ptr,
+    page_bytes,
+    scale_base_off,
+    eps,
+    SPLIT_K: gl.constexpr,
+    BLOCK: gl.constexpr,
+    HAS_WRITE_MASK: gl.constexpr,
+    PAGE_SIZE: gl.constexpr,
+):
+    """``gluon_wmma_dense_reduce_gfx1250`` over every row tile, and in one
+    more program a row: ``index_k_layernorm_fp8_scatter`` (MXFP4, group 32)
+    of the row's 128 key columns from ``key_column`` on. The key program sums
+    those columns' partials in split order and rounds them as the tile stores
+    them, then normalizes them in the scatter kernel's one-warp layout, which
+    every warp repeats, so its sums and bytes are that kernel's."""
+    row = gl.program_id(0)
+    tile = gl.program_id(1)
+    gl.static_assert(BLOCK == 512, "vectorized reduction tile is 512 columns")
+    base = row * row_stride
+    if tile < gl.num_programs(1) - 1:
+        layout: gl.constexpr = gl.BlockedLayout([4], [32], [4], [0])
+        offs = tile * BLOCK + gl.arange(0, BLOCK, layout=layout)
+        mask = offs < n
+        acc = gl.zeros([BLOCK], gl.float32, layout)
+        for split in range(0, SPLIT_K):
+            acc += gl.amd.cdna5.buffer_load(
+                partial_ptr + split * split_stride + base,
+                offs.to(gl.int32),
+                mask=mask,
+                other=0.0,
+            )
+        gl.amd.cdna5.buffer_store(
+            acc.to(out_ptr.dtype.element_ty),
+            out_ptr + row * out_stride,
+            offs.to(gl.int32),
+            mask=mask,
+        )
+    else:
+        key_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [4, 8], [1, gl.num_warps()], [1, 0]
+        )
+        d = (
+            gl.arange(0, 4, layout=gl.SliceLayout(1, key_layout))[:, None] * 32
+            + gl.arange(0, 32, layout=gl.SliceLayout(0, key_layout))[None, :]
+        )
+        x = gl.zeros([4, 32], gl.float32, key_layout)
+        for split in range(0, SPLIT_K):
+            x += gl.amd.cdna5.buffer_load(
+                partial_ptr + split * split_stride + base,
+                (key_column + d).to(gl.int32),
+            )
+        x = x.to(out_ptr.dtype.element_ty).to(gl.float32)
+        mean = gl.sum(gl.sum(x, axis=1), axis=0) / 128
+        centered = x - mean
+        var = gl.sum(gl.sum(centered * centered, axis=1), axis=0) / 128
+        rstd = 1.0 / gl.sqrt(var + eps)
+        weight = gl.load(norm_weight_ptr + d).to(gl.float32)
+        bias = gl.load(norm_bias_ptr + d).to(gl.float32)
+        y = (centered * rstd * weight + bias).to(out_ptr.dtype.element_ty)
+        packed, exponent = _mxfp4_groups(y.to(gl.float32).reshape([1, 4, 32]), 1, 4)
+        write = True
+        if HAS_WRITE_MASK:
+            write = gl.load(write_mask_ptr + row).to(gl.int1)
+        loc = gl.load(loc_ptr + row).to(gl.int64)
+        page = loc // PAGE_SIZE
+        slot = loc % PAGE_SIZE
+        code_layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+        gl.store(
+            fp8_buf_ptr
+            + page * page_bytes
+            + slot * 64
+            + gl.arange(0, 64, layout=code_layout),
+            gl.convert_layout(packed.reshape([64]), code_layout),
+            mask=write,
+        )
+        exponent = exponent.reshape([4])
+        shift = gl.arange(0, 4, layout=exponent.type.layout) * 8
+        word = gl.sum(exponent.to(gl.uint32) << shift.to(gl.uint32), axis=0)
+        gl.store(
+            scale_buf_ptr + page * (page_bytes // 4) + scale_base_off + slot,
+            word.to(gl.int32),
+            mask=write,
+        )
+
+
 def _dense_split_k(
     n: int,
     block_n: int,
@@ -910,6 +1148,8 @@ def _launch_wmma_tdm_dense_tiles(
     silu_and_mul_out: torch.Tensor | None = None,
     sigmoid_columns: tuple[torch.Tensor, int] | None = None,
     rolled_k: bool = False,
+    index_key: IndexKeyWrite | None = None,
+    index_query: IndexQueryPack | None = None,
 ) -> None:
     """Launch one dense WMMA grid over every ``block_m``-row tile of ``A``.
 
@@ -932,6 +1172,9 @@ def _launch_wmma_tdm_dense_tiles(
     ``[M, W]`` ``sigmoids``, and needs one K split of one product.
     ``rolled_k`` loops over the K tiles instead of unrolling them, on the
     same sums.
+    ``index_key`` makes its write in the split-K reduction of one product, so
+    it needs more than one K split; ``index_query`` packs in the epilogue of
+    one unsplit product.
     """
     grouped = A.ndim == 3
     groups = A.shape[1] if grouped else 1
@@ -987,6 +1230,21 @@ def _launch_wmma_tdm_dense_tiles(
             "the sigmoid columns need one unsplit product without another "
             "epilogue and a unit column stride"
         )
+    others = (addends, fp8_out, gate, silu_and_mul_out, sigmoid_columns)
+    if index_key is not None and (
+        split_k == 1 or grouped or any(x is not None for x in others)
+    ):
+        raise ValueError(
+            "the index key is written by the split-K reduction of one product"
+        )
+    query_args = {}
+    if index_query is not None:
+        if split_k != 1 or grouped or any(x is not None for x in others):
+            raise ValueError(
+                "index queries pack in the epilogue of one unsplit product "
+                "without another epilogue"
+            )
+        query_args = _index_query_args(index_query, m, n, block_n)
     num_buffers = _dense_num_buffers(
         num_buffers,
         k_tiles // split_k,
@@ -1072,6 +1330,7 @@ def _launch_wmma_tdm_dense_tiles(
             else ""
         ),
         ROLLED_K=rolled_k,
+        **query_args,
         num_warps=1 << len(warp_bases),
         num_stages=1,
         waves_per_eu=1,
@@ -1108,12 +1367,129 @@ def _launch_wmma_tdm_dense_tiles(
             num_stages=1,
         )
     elif split_k > 1:
-        _reduce_dense_partials(partial, out.view(m, groups * n) if grouped else out)
+        _reduce_dense_partials(
+            partial, out.view(m, groups * n) if grouped else out, index_key
+        )
 
 
-def _reduce_dense_partials(partial: torch.Tensor, out: torch.Tensor) -> None:
-    """Sum ``[split_k, M, N]`` FP32 partials into ``out``'s dtype."""
+@dataclass(frozen=True)
+class IndexKeyWrite:
+    """The MXFP4 index-key write a split projection's reduction makes:
+    ``index_k_layernorm_fp8_scatter(buf, out[:, column:column + 128],
+    norm_weight, norm_bias, loc, eps=eps, page_size=page_size, group_size=32,
+    write_mask=write_mask, index_k_format="mxfp4")`` of the stored ``out``."""
+
+    column: int
+    buf: torch.Tensor
+    norm_weight: torch.Tensor
+    norm_bias: torch.Tensor
+    loc: torch.Tensor
+    eps: float
+    page_size: int
+    write_mask: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class IndexQueryPack:
+    """``pack_index_queries`` of a projection's index-query columns
+    ``out[:, column:column + 128 * H]``, made by its epilogue into
+    contiguous uint8 ``codes`` ``[M, H, 64]`` and int32 ``scales``
+    ``[M, H]``."""
+
+    column: int
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+
+def _index_query_args(
+    index_query: IndexQueryPack, m: int, n: int, block_n: int
+) -> dict[str, object]:
+    """The dense epilogues' index-query arguments, checked."""
+    codes, scales = index_query.codes, index_query.scales
+    heads = codes.shape[1] if codes.ndim == 3 else 0
+    if (
+        heads == 0
+        or codes.dtype != torch.uint8
+        or tuple(codes.shape) != (m, heads, 64)
+        or not codes.is_contiguous()
+        or scales.dtype != torch.int32
+        or tuple(scales.shape) != (m, heads)
+        or not scales.is_contiguous()
+        or index_query.column % 32
+        or block_n % 32
+        or not 0 <= index_query.column <= n - 128 * heads
+    ):
+        raise ValueError(
+            f"index queries pack into uint8 [{m}, H, 64] codes and int32 "
+            f"[{m}, H] scales from 32-aligned columns of the {n}-column "
+            f"product; got codes {tuple(codes.shape)}, scales "
+            f"{tuple(scales.shape)}, column {index_query.column}"
+        )
+    return dict(
+        query_codes_ptr=codes,
+        query_scales_ptr=scales.view(torch.uint8),
+        query_start=index_query.column,
+        QUERY_HEADS=heads,
+    )
+
+
+def _reduce_dense_partials(
+    partial: torch.Tensor,
+    out: torch.Tensor,
+    index_key: IndexKeyWrite | None = None,
+) -> None:
+    """Sum ``[split_k, M, N]`` FP32 partials into ``out``'s dtype, making
+    ``index_key``'s write from the same partials."""
     split_k, m, n = partial.shape
+    if index_key is not None:
+        from tokenspeed_kernel.ops.kvcache.triton import (
+            _index_k_layernorm_fp8_scatter_args,
+        )
+
+        column = index_key.column
+        if out.dtype != torch.bfloat16 or not 0 <= column <= n - 128:
+            raise ValueError(
+                f"the index key is 128 BF16 columns of the product; got "
+                f"{out.dtype} with column {column} of {n}"
+            )
+        key_args, constexprs = _index_k_layernorm_fp8_scatter_args(
+            index_key.buf,
+            out[:, column : column + 128],
+            index_key.norm_weight,
+            index_key.norm_bias,
+            index_key.loc,
+            eps=index_key.eps,
+            page_size=index_key.page_size,
+            group_size=32,
+            write_mask=index_key.write_mask,
+            index_k_format="mxfp4",
+        )
+        buf, scale_buf, _, weight, bias, loc, write_mask, _, *scatter = key_args
+        gluon_wmma_dense_reduce_index_k_gfx1250[
+            (m, triton.cdiv(n, _REDUCE_BLOCK_N) + 1)
+        ](
+            partial,
+            out,
+            partial.stride(0),
+            partial.stride(1),
+            out.stride(0),
+            n,
+            column,
+            buf,
+            scale_buf,
+            weight,
+            bias,
+            loc,
+            write_mask,
+            *scatter,
+            SPLIT_K=split_k,
+            BLOCK=_REDUCE_BLOCK_N,
+            HAS_WRITE_MASK=constexprs["HAS_WRITE_MASK"],
+            PAGE_SIZE=constexprs["PAGE_SIZE"],
+            num_warps=4,
+            num_stages=1,
+        )
+        return
     gluon_wmma_dense_reduce_gfx1250[(m, triton.cdiv(n, _REDUCE_BLOCK_N))](
         partial,
         out,
@@ -1369,6 +1745,8 @@ def gluon_wmma_tdm_dense_gfx1250(
     *,
     out: torch.Tensor | None = None,
     split_k: int | None,
+    index_key: IndexKeyWrite | None = None,
+    index_query: IndexQueryPack | None = None,
 ) -> torch.Tensor:
     """Compute a decode-sized (1-511 row) dense BF16 projection on CDNA5.
 
@@ -1377,6 +1755,10 @@ def gluon_wmma_tdm_dense_gfx1250(
         B: Contiguous BF16 weights shaped ``[N, K]`` on A's device.
         out: Optional BF16 destination with contiguous columns.
         split_k: One of 1, 2, 4, or 8 partitions, or ``None`` for CU-based selection.
+        index_key: Optional index-key write from the product's columns, made
+            by its split-K reduction (1-64 rows, split products only).
+        index_query: Optional index-query pack of the product's columns,
+            made by its epilogue (1-64 rows, unsplit products only).
 
     Returns:
         The BF16 ``[M, N]`` projection, using ``out`` when supplied.
@@ -1418,6 +1800,11 @@ def gluon_wmma_tdm_dense_gfx1250(
             f"out must be GPU BF16 ({m}, {n}) with unit row stride colocated with A"
         )
 
+    folds = {"index_key": index_key, "index_query": index_query}
+    if (index_key is not None or index_query is not None) and (
+        m > _DENSE_MAX_M or ((n, k) == _K3_DENSE_GATE_UP and m >= _DENSE_M64_MIN_M)
+    ):
+        raise ValueError("the index-key and index-query folds take 1-64 rows")
     if (n, k) == _K3_DENSE_GATE_UP and m >= _DENSE_M64_MIN_M:
         block_m, block_n, block_k, warp_bases, partitioned = _k3_dense_gate_up_tiles(
             m
@@ -1455,6 +1842,7 @@ def gluon_wmma_tdm_dense_gfx1250(
             split_k=m64_split if split_k is None else split_k,
             num_buffers=_DENSE_BUFFERS,
             num_xcds=num_xcds,
+            **folds,
         )
         return out
     block_n, block_k, warp_bases, m16_split, num_buffers = _dense_m16_launch(k, n)
@@ -1469,6 +1857,7 @@ def gluon_wmma_tdm_dense_gfx1250(
         split_k=m16_split if split_k is None else split_k,
         num_buffers=num_buffers,
         num_xcds=_LARGEM_NUM_XCDS if (n, k) in _DENSE_M16_XCD_WEIGHTS else 1,
+        **folds,
     )
     return out
 
@@ -1623,6 +2012,10 @@ def _wmma_tdm_rmsnorm_dense_kernel(
     NORM_M: gl.constexpr,
     WARP_BASES: gl.constexpr,
     EVEN_N: gl.constexpr,
+    query_codes_ptr=None,
+    query_scales_ptr=None,
+    query_start=None,
+    QUERY_HEADS: gl.constexpr = 0,
 ):
     """``_wmma_tdm_dense_kernel``'s unsplit 16-row tile on ``rmsnorm(x)``.
 
@@ -1633,7 +2026,8 @@ def _wmma_tdm_rmsnorm_dense_kernel(
     and projection. Program 0 also stores the normalized rows to x_norm. With
     ``KV > 0`` one more program normalizes the ``[M, KV]`` rows of kv in place
     instead. Rows from ACTUAL_M on are not stored; LDS rows from NORM_M on stay
-    unwritten, as they only feed those.
+    unwritten, as they only feed those. ``QUERY_HEADS`` packs index queries
+    as ``_wmma_tdm_dense_kernel``'s does.
     """
     BLOCK_M: gl.constexpr = 16
     pid_n = gl.program_id(0)
@@ -1767,12 +2161,28 @@ def _wmma_tdm_rmsnorm_dense_kernel(
     out_mask = tile_m[:, None] < ACTUAL_M
     if not EVEN_N:
         out_mask = out_mask & (tile_n[None, :] < N)
+    result = acc.to(out_ptr.dtype.element_ty)
     gl.amd.cdna5.buffer_store(
-        acc.to(out_ptr.dtype.element_ty),
+        result,
         out_ptr,
         (tile_m[:, None] * stride_om + tile_n[None, :]).to(gl.int32),
         mask=out_mask,
     )
+    if QUERY_HEADS > 0:
+        first = pid_n * BLOCK_N
+        if (first + BLOCK_N > query_start) & (first < query_start + 128 * QUERY_HEADS):
+            _pack_index_query_tile(
+                result,
+                0,
+                first,
+                query_start,
+                ACTUAL_M,
+                query_codes_ptr,
+                query_scales_ptr,
+                QUERY_HEADS,
+                BLOCK_M,
+                BLOCK_N,
+            )
 
 
 # rmsnorm_fused_parallel's one-row programs run 4 warps, which the norm's sums
@@ -1816,6 +2226,7 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
     eps: float,
     kv: torch.Tensor | None = None,
     kv_norm_weight: torch.Tensor | None = None,
+    index_query: IndexQueryPack | None = None,
 ) -> torch.Tensor:
     """Compute ``rmsnorm_fused_parallel(x, norm_weight, x_norm, kv,
     kv_norm_weight, kv, eps)`` and then ``x_norm @ weight.T`` on CDNA5 in
@@ -1831,6 +2242,8 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
         eps: Epsilon added to each row's variance (both norms).
         kv: Optional BF16 ``[M, KV]`` rows normalized in place.
         kv_norm_weight: ``[KV]`` RMSNorm weight of ``kv``.
+        index_query: Optional index-query pack of the product's columns,
+            made by its epilogue.
 
     Returns:
         ``out``.
@@ -1872,6 +2285,11 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
             f"{None if kv is None else tuple(kv.shape)}"
         )
     _, block_k, _, _, _ = _dense_m16_launch(k, n)
+    query_args = (
+        {}
+        if index_query is None
+        else _index_query_args(index_query, m, n, _RMSNORM_DENSE_BLOCK_N)
+    )
     columns = triton.cdiv(n, _RMSNORM_DENSE_BLOCK_N)
     _wmma_tdm_rmsnorm_dense_kernel[(columns + (kv is not None),)](
         x,
@@ -1899,6 +2317,7 @@ def gluon_wmma_tdm_rmsnorm_dense_gfx1250(
         NORM_M=8 if m <= 8 else 16,
         WARP_BASES=_RMSNORM_DENSE_WARP_BASES,
         EVEN_N=n % _RMSNORM_DENSE_BLOCK_N == 0,
+        **query_args,
         num_warps=_RMSNORM_WARPS,
         num_stages=1,
         waves_per_eu=1,
