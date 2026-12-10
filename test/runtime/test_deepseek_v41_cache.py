@@ -21,7 +21,9 @@
 import os
 import random
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from threading import Timer
 from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple
 from unittest.mock import Mock, patch
@@ -29,6 +31,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.platform import current_platform
@@ -860,6 +863,8 @@ def _check_cuda_workspace_release():
         workspace.fill_(count)
         views = [workspace, batch.swa_indices, batch.history_base]
         for rows in (
+            plan.prefix_slots,
+            plan.clamped_positions_i32,
             batch.history_spans,
             batch.query_rows,
             batch.prefix_source,
@@ -2412,6 +2417,32 @@ def _assert_global_page_contents(
     )
 
 
+@triton.jit
+def _wait_for_host_release(flag):
+    while tl.load(flag, volatile=True) == 0:
+        pass
+
+
+@contextmanager
+def _hold_load_stream(stream):
+    """Keep the stream pending until the host has submitted or observed replay."""
+    # Mapped host memory lets the host release even a stalled device stream.
+    flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    with torch.cuda.stream(stream):
+        _wait_for_host_release[(1,)](flag, num_warps=1)
+    # A replay that incorrectly blocks on the held load must fail and drain.
+    watchdog = Timer(30, flag.fill_, args=(1,))
+    watchdog.start()
+    try:
+        yield
+        assert flag.item() == 0, "replay blocked on the held load stream"
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        flag.fill_(1)
+        stream.synchronize()
+
+
 def _assert_replay_wait_scope(
     harness: _V41ReplayHarness,
     replay_ids: torch.Tensor,
@@ -2441,26 +2472,29 @@ def _assert_replay_wait_scope(
     load_stream.wait_stream(torch.cuda.current_stream())
     replay_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(load_stream):
-        for layer in range(harness.pool.layer_num):
-            if layer == harness.pool.layer_num - 1:
-                torch.cuda._sleep(400_000_000)
-            events.layer_done_events[layer].record()
-    late_done = events.layer_done_events[-1]
+        for event in events.layer_done_events[:-1]:
+            event.record()
+    late_done = torch.cuda.Event(enable_timing=True)
+    events.layer_done_events[-1] = late_done
+    replay_done = torch.cuda.Event(enable_timing=True)
     tracker.set_consumers(load)
-    replay_done = torch.cuda.Event()
-    with torch.cuda.stream(replay_stream), maybe_inference_mode():
-        result = harness.owner.replay(
-            harness.ctx,
-            replay_ids,
-            buckets=(bucket, None),
-        )
-        replay_done.record(replay_stream)
+    with _hold_load_stream(load_stream):
+        late_done.record(load_stream)
+        with torch.cuda.stream(replay_stream), maybe_inference_mode():
+            result = harness.owner.replay(
+                harness.ctx,
+                replay_ids,
+                buckets=(bucket, None),
+            )
+            replay_done.record(replay_stream)
+        if per_layer:
+            # Replay only reads ready layers and must finish with the gate closed.
+            replay_done.synchronize()
+            assert not late_done.query()
     replay_done.synchronize()
-    if per_layer:
-        assert not late_done.query()
-    else:
-        assert late_done.query()
-    torch.cuda.synchronize()
+    if not per_layer:
+        # Both timestamps are recorded on the device, independent of host polling.
+        assert late_done.elapsed_time(replay_done) >= 0
     assert torch.equal(result, expected_result)
 
 
@@ -2545,19 +2579,17 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
 
         pool.arena.zero_blocks({R1: np.asarray([page])})
-        with torch.cuda.stream(harness.executor.load_stream):
-            torch.cuda._sleep(200_000_000)
-        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
         replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
         expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
-        with maybe_inference_mode():
-            result = owner.replay(
-                harness.ctx,
-                replay_ids,
-                buckets=(bucket, None),
-            )
-
-        assert not harness.executor.load_stream.query()
+        with _hold_load_stream(harness.executor.load_stream):
+            handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
+            with maybe_inference_mode():
+                result = owner.replay(
+                    harness.ctx,
+                    replay_ids,
+                    buckets=(bucket, None),
+                )
+            assert not harness.executor.load_stream.query()
         torch.cuda.synchronize()
         assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [
             int(op_id) for op_id in ops.replay_load.op_ids
@@ -3452,24 +3484,24 @@ def test_same_ratio_owners_share_prefill_addresses():
     )
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="requires a GPU"
-            ),
+_PREFILL_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(
+            not torch.cuda.is_available(), reason="requires a GPU"
         ),
-        pytest.param(
-            "npu",
-            marks=pytest.mark.skipif(
-                not current_platform().is_ascend_950, reason="requires Ascend 950"
-            ),
+    ),
+    pytest.param(
+        "npu",
+        marks=pytest.mark.skipif(
+            not current_platform().is_ascend_950, reason="requires Ascend 950"
         ),
-    ],
-)
+    ),
+]
+
+
+@pytest.mark.parametrize("device", _PREFILL_DEVICES)
 def test_prefill_workspace_addresses_across_ratios_and_batch_splits(device):
     backend = _backend(device, 2)
     # Ratio 2 and SWA-only fit both requests; ratio 1 splits them.
@@ -3534,7 +3566,7 @@ def test_prefill_workspace_addresses_across_ratios_and_batch_splits(device):
                     history_base += (counts[r] + prefixes[r]) // ratio
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _PREFILL_DEVICES)
 def test_prefill_plan_reuses_addresses_and_refresh_rechecks_pages(device):
     backend = _backend(device, 2)
     tables = _tables(device)
@@ -3569,7 +3601,7 @@ def test_prefill_plan_reuses_addresses_and_refresh_rechecks_pages(device):
     assert not backend._swa_plans
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _PREFILL_DEVICES)
 def test_prefill_plan_distinguishes_reordered_subset_and_checks_dependencies(device):
     backend = _backend(device, 2)
     tables = _tables(device)

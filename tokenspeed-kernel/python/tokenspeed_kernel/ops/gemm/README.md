@@ -437,8 +437,13 @@ one-token and maximum-token shapes at warmup. Standalone V4.1 dense
 projections use the same registered operation. A BF16 input is quantized
 in 32-channel groups, while a prequantized input passes its existing scale
 bytes. Main and index Q can share one GEMM when both consume the same
-normalized query rows. The combined operand stores the two canonical
-checkpoint weights and scales in adjacent rows.
+normalized query rows. The main Q linear prepares its own MN-major scale
+buffer under head TP 1, including on layers without an indexer. Its weight
+update copies the new exponents into the same buffer. Once both linears are
+ready, the combined projection keeps their checkpoint weights in adjacent
+rows and refreshes a separate MN-major scale buffer at its original address.
+A reload that changes a prepared joint projection's scale format requires a
+new model instance.
 
 On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
