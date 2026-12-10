@@ -1367,6 +1367,10 @@ class LogitsProcessor(nn.Module):
         """Get logits from hidden_states.
 
         Args:
+            logits_metadata: Forward metadata for the step, or ``None`` when
+                projecting rows directly without a forward context (treated as
+                not-decode; valid only when the ``dp_lm_head_tp`` row-count
+                exchange is inactive).
             require_full_vocab: The caller reads the whole distribution of
                 every row and keeps the tensor across further device work
                 (prompt logprobs). Under TP this disables two shortcuts the
@@ -1393,8 +1397,7 @@ class LogitsProcessor(nn.Module):
             local_dp_rows=local_dp_rows,
             require_full_vocab=require_full_vocab,
             is_decode=(
-                logits_metadata is not None
-                and logits_metadata.forward_mode.is_decode()
+                logits_metadata is not None and logits_metadata.forward_mode.is_decode()
             ),
         )
 
@@ -1402,7 +1405,7 @@ class LogitsProcessor(nn.Module):
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: LogitsMetadata | None,
         *,
         embedding_bias: torch.Tensor | None,
         plan: LogitsLayoutPlan | None,
@@ -1434,6 +1437,10 @@ class LogitsProcessor(nn.Module):
                 # already owns the same hidden rows; no input exchange is needed.
                 local_dp_rows = slice(0, hidden_states.shape[0])
             else:
+                if logits_metadata is None:
+                    raise RuntimeError(
+                        "dp_lm_head_tp row-count exchange requires logits_metadata"
+                    )
                 lm_head_tp_row_counts = self._lm_head_tp_row_counts(
                     hidden_states, logits_metadata
                 )
