@@ -3551,6 +3551,12 @@ input into E4M3 groups and use public scaled matrix multiplication. Both paths
 perform gate/up projection, clamped activation, and down projection. The matrix
 path reuses existing route sorting and shared activation quantization.
 
+For paired gate/up projection, sparse batches of at most 16 tokens visit expert
+tiles before advancing the output columns when active tiles outnumber the
+compute units. The device-side padded route count identifies sparse routing
+and active tile count; the launcher supplies the device's CU count. Underfilled,
+dense, and larger batches advance columns within each expert tile.
+
 The small matrix schedule stages down-projection activations in 512-column
 shared-memory chunks, reusing each chunk for two 256-column weight tiles.
 This avoids overwriting shared memory between those weight tiles. The final

@@ -376,3 +376,84 @@ def test_packed_schedule_keeps_verify_batches_through_64_rows_on_small_blocks(
     )
     assert schedule == expected
     assert split_count == 1
+
+
+@pytest.mark.usefixtures("gfx950_only")
+@pytest.mark.parametrize(
+    ("rows", "hidden", "intermediate"), [(16, 1024, 512), (8, 1024, 1024)]
+)
+@pytest.mark.parametrize("tile_count_delta", [-1, 0, 1])
+def test_packed_fp8_routing_density_graph_matches_clamped_routed_reference(
+    rows: int,
+    hidden: int,
+    intermediate: int,
+    tile_count_delta: int,
+    record_property: Callable[[str, float], None],
+) -> None:
+    """Check graph numerics across routing-density and CU-count boundaries."""
+    from tokenspeed_kernel.ops.moe.gluon import _quantize_packed_activation
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
+        launch_gluon_fp8_packed_moe_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+
+    compute_units = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    column_tiles = intermediate // 128
+    experts = min(
+        rows * 8, (compute_units + column_tiles - 1) // column_tiles + tile_count_delta
+    )
+    x, w13, w2, s13, s2, _, weights = _fixture(
+        rows, 1, 0, True, hidden, intermediate, local_experts=experts
+    )
+    sparse = (
+        torch.arange(rows * 8, device="cuda", dtype=torch.int32).reshape(rows, 8)
+        % experts
+    ).contiguous()
+    dense = (
+        torch.arange(8, device="cuda", dtype=torch.int32)[None, :]
+        .expand(rows, 8)
+        .contiguous()
+    )
+    ids = sparse.clone()
+    packed13, packed2 = pack_fp8_weight_n16k32(w13), pack_fp8_weight_n16k32(w2)
+
+    def call() -> torch.Tensor:
+        return launch_gluon_fp8_packed_moe_gfx950(
+            x,
+            packed13,
+            packed2,
+            s13,
+            s2,
+            ids,
+            weights,
+            swiglu_limit=7.0,
+            expert_start=0,
+            num_experts_total=experts,
+            quantize_activation=_quantize_packed_activation,
+        )
+
+    call()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = call()
+    for routes in (dense, sparse, dense):
+        ids.copy_(routes)
+        graph.replay()
+        expected, _ = fp8_block_scaled_moe_routes(
+            x,
+            w13,
+            w2,
+            s13,
+            s2,
+            routes,
+            weights,
+            first_expert=0,
+            limit=7.0,
+            quantized_activations=True,
+        )
+        _assert_numerics(actual, expected, record_property)

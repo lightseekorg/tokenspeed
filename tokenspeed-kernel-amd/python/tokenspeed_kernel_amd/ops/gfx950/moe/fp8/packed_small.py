@@ -228,7 +228,7 @@ def _small_load_activation(
 
 @gluon.jit(
     launch_metadata=_launch_metadata,
-    do_not_specialize=("num_tokens", "em", "swiglu_limit"),
+    do_not_specialize=("num_tokens", "em", "swiglu_limit", "compute_units"),
 )
 def gluon_fp8_packed_small_stage1_gfx950(
     x_ptr,
@@ -239,10 +239,11 @@ def gluon_fp8_packed_small_stage1_gfx950(
     inter_scale_ptr,
     sorted_ids_ptr,
     sorted_experts_ptr: tl.const,
-    num_valid_ptr,
+    num_valid_ptr: tl.const,
     num_tokens,
     em,
     swiglu_limit,
+    compute_units,
     K: gl.constexpr,
     I: gl.constexpr,
     TOPK: gl.constexpr,
@@ -261,8 +262,22 @@ def gluon_fp8_packed_small_stage1_gfx950(
     gl.static_assert(I % 128 == 0)
     if PAIRED:
         pid = gl.program_id(0)
-        pid_n = pid % (I // BLOCK_N)
-        pid_m = pid // (I // BLOCK_N)
+        num_valid_rows = gl.load(num_valid_ptr)
+        active_tiles = num_valid_rows // BLOCK_M * (I // BLOCK_N)
+        # Visit experts first for sparse, single-M-tile batches when work
+        # exceeds the compute-unit count. Smaller grids keep column-first order.
+        if (
+            num_tokens <= BLOCK_M
+            and num_valid_rows >= 4 * num_tokens * TOPK
+            and active_tiles > compute_units
+        ):
+            num_n: gl.constexpr = I // BLOCK_N
+            num_m = gl.num_programs(0) // num_n
+            pid_m = pid % num_m
+            pid_n = pid // num_m
+        else:
+            pid_n = pid % (I // BLOCK_N)
+            pid_m = pid // (I // BLOCK_N)
         first_tile = 0
     else:
         pid_n = gl.program_id(0)
