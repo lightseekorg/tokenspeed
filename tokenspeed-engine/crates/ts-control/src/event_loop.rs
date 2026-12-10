@@ -3369,12 +3369,22 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 {
                     update.version.to_string()
                 }
+                ControlRequest::UpdateWeightFromDisk(update)
+                    if self.controls.region_released("kv_cache") && update.flush_cache =>
+                {
+                    update
+                        .weight_version
+                        .as_deref()
+                        .filter(|v| !matches!(v.trim(), "" | "default"))
+                        .unwrap_or_default()
+                        .to_owned()
+                }
                 _ => String::new(),
             };
             let (mesh, domain) = self.ranks.memory_domain();
             let versions = mesh.all_gather(domain, version.as_bytes())?;
             if version.is_empty() || versions.iter().any(|other| other != version.as_bytes()) {
-                return Ok(Some("remappable peer cache requires released KV and a WeightStore load with the same explicit version and flush_cache=true on every rank".into()));
+                return Ok(Some("remappable peer cache requires released KV, a flushed WeightStore or disk load and an agreed explicit version".into()));
             }
         }
         let (ready, message) = self.data_plane.check_weight_update(op)?;

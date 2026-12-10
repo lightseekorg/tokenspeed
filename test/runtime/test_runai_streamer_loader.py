@@ -56,6 +56,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     filter_safetensors_files_by_weight_names,
     open_safetensors_slice,
     runai_streamer_weights_iterator,
+    safetensors_filtered_weights_iterator,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -693,6 +694,23 @@ class TestRunaiStreamerMixedShardIterator:
 
 
 class TestFilterAndSliceHelpers:
+    def test_rank_local_reader_filters_remote_tensors(self, monkeypatch):
+        raw = safetensors.torch.save({"bias": torch.ones(2), "unused": torch.zeros(8)})
+        monkeypatch.setattr(
+            "tokenspeed.runtime.model_loader.object_store.read_object_store_range",
+            lambda uri, start, end: raw[start:end],
+        )
+        tensors = dict(
+            safetensors_filtered_weights_iterator(
+                ["gs://bucket/nested/shard.safetensors"],
+                lambda name: name == "bias",
+                local_rank=0,
+                local_world_size=1,
+            )
+        )
+        assert list(tensors) == ["bias"]
+        torch.testing.assert_close(tensors["bias"], torch.ones(2))
+
     def test_filter_safetensors_files_supports_object_store_uris(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             index = {

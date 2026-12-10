@@ -39,6 +39,7 @@ from tokenspeed.runtime.cache.l3.identity import (
     L3_RUNTIME_COMPAT,
     _ext_def_file_from_yaml_text,
     cache_layout_signature,
+    checkpoint_id,
     l3_cache_quantization_id,
     l3_checkpoint_id,
     share_l3_checkpoint_ids,
@@ -196,9 +197,9 @@ class TestStorageKeyTest:
             prefix(draft_attention_backend="fa4")
         )
         assert base != prefix(runtime_compat="previous-epoch")
-        assert base == prefix(runtime_compat="2")
+        assert base != prefix(runtime_compat="2")
         assert base != prefix(runtime_compat="1")
-        assert base != prefix(runtime_compat="3")
+        assert base == prefix(runtime_compat="3")
         assert base != prefix(runtime_compat="4")
         assert prefix(runtime_compat="1") == prefix(runtime_compat="1")
         assert base != prefix(skip_softmax_threshold=0.01)
@@ -353,6 +354,40 @@ class TestStorageKeyTest:
             assert second_id.startswith("local-")
             assert (first_id) != (second_id)
             assert (first_id) != (f"{commit}:auto")
+
+    @pytest.mark.parametrize("unreadable", ["listdir", "scandir"])
+    def test_peer_has_a_private_identity_if_its_checkpoint_cannot_be_listed(
+        self, tmp_path, monkeypatch, unreadable
+    ):
+        checkpoint = str(tmp_path)
+        (tmp_path / "part.safetensors").write_bytes(b"readable explicit shard")
+        package = tmp_path / "model_code"
+        package.mkdir()
+        (package / "model.py").write_text("SCALE = 2")
+        denied = checkpoint if unreadable == "listdir" else str(package)
+        original = getattr(os, unreadable)
+
+        def listing(path):
+            if os.fspath(path) == denied:
+                raise PermissionError(path)
+            return original(path)
+
+        monkeypatch.setattr(os, unreadable, listing)
+
+        def identity():
+            return checkpoint_id(
+                checkpoint,
+                hf_config=None,
+                revision="",
+                load_format="safetensors",
+                model_loader_extra_config={},
+                ext_yaml="",
+                fresh_fingerprint=True,
+            )
+
+        first = identity()
+        assert first.startswith("local-private-")
+        assert identity() != first
 
     def test_checkpoint_id_fingerprints_local_weight_bytes(self):
         with (
