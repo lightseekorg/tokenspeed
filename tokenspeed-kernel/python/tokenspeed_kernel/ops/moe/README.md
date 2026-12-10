@@ -1265,7 +1265,11 @@ and the all-reduces leave idle, so the chain prefetches weights into L2
 prefetches the MoE front's packed weight after the o-projection exit; the
 o-projection shard and the MoE layer's front, shared-expert and up-projection
 weights after the attention input projection; and, once the routed
-experts launch, the next layer's attention weights up to a cap. At 4-7 rows the
+experts launch, the next layer's attention weights up to a cap. A KDA layer
+skips the attention prefetch where its verify window and the o-projection
+producer it launches leave SMs free for the whole prefetch: the producer then
+loads its own weights beside the window, and the prefetch would only take HBM
+bandwidth from those loads. At 4-7 rows the
 routed experts instead prefetch the up-projection shard and the next attention's
 weights themselves, once their last weight load is issued. The forward rejoins
 the prefetch stream at its end as well. The prefetch tables hold weight
