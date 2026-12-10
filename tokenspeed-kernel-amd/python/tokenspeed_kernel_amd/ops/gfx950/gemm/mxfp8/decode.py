@@ -401,7 +401,7 @@ def gluon_mm_mxfp8_decode_gfx950(
 
     as_rows = gl.minimum(pid_m * BLOCK_M + gl.arange(0, BLOCK_M, row_layout), M - 1)
     bs_rows = gl.minimum(pid_n * BLOCK_N + gl.arange(0, BLOCK_N, col_layout), N - 1)
-    # Scale-group columns; only the UE8M0 K-tail mask reads them.
+    # Scale-group columns for the UE8M0 scale offsets and K-tail masks.
     as_cols = 0
     bs_cols = 0
     if FP32_SCALES:
