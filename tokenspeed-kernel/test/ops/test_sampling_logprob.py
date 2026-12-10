@@ -32,9 +32,13 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.torch import torch_block_sumexp
-from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.registry import KernelRegistry, register_kernel
 from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    dense_tensor_format,
+    format_signature,
+    format_signatures,
+)
 
 BLOCK = 32768
 VOCAB = 4 * BLOCK
@@ -243,3 +247,82 @@ def test_logprobs_preserve_the_original_block_fold(device, rows, blocks, form):
         logits, targets, vocab_block=block, form=form, override="torch"
     )
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("form", ["direct", "negative-cross-entropy"])
+@pytest.mark.parametrize(
+    "raw_feature,raw_signature", [(True, True), (False, True), (True, False)]
+)
+def test_raw_logit_capability_uses_selected_leaf(
+    dtype, form, raw_feature, raw_signature
+):
+    registry = KernelRegistry.get()
+    snapshot = registry.snapshot()
+    signatures = format_signatures("shifted", "dense", {torch.float32})
+    if raw_signature:
+        signatures |= {
+            format_signature(
+                logits=dense_tensor_format(dtype),
+                row_max=dense_tensor_format(torch.float32),
+            )
+        }
+    features = {"batch_invariant"} | ({"row_max"} if raw_feature else set())
+    try:
+
+        @register_kernel(
+            "sampling",
+            "block_sumexp",
+            name="test_raw_block_sumexp",
+            solution="test_raw",
+            features=features,
+            signatures=signatures,
+        )
+        def raw_sumexp(logits, *, block_size, row_max=None):
+            # The leaf's input contract must agree with its advertised capability.
+            assert (row_max is not None) == (raw_feature and raw_signature)
+            if row_max is not None:
+                assert logits.dtype == dtype
+                logits = logits.float() - row_max[:, None]
+            return torch_block_sumexp(logits, block_size=block_size)
+
+        torch.manual_seed(761)
+        logits = torch.randn(4, 2 * 128 + 3, dtype=dtype)[:, :256]
+        logits[1].fill_(-0.0)
+        logits[1, 0] = 0.0
+        logits[2].fill_(-torch.inf)
+        logits[3, 9] = torch.nan
+        ids = torch.tensor([1, 0, 7, 9])
+        expected = blockwise_logprobs(
+            logits, ids, vocab_block=128, form=form, override="torch"
+        )
+        for selection in (
+            {"solution": "test_raw"},
+            {"override": "test_raw_block_sumexp"},
+        ):
+            actual = blockwise_logprobs(
+                logits, ids, vocab_block=128, form=form, **selection
+            )
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    finally:
+        registry.restore(snapshot)
+
+
+@pytest.mark.parametrize("block", [16384, 32768])
+def test_blockwise_fold_warms_once_for_runtime_rows(device, block):
+    from utils import assert_no_triton_compile
+
+    logits = torch.randn(9, 4 * block, device=device)
+    ids = torch.zeros(9, dtype=torch.int64, device=device)
+    blockwise_logprobs(
+        logits[:1], ids[:1], vocab_block=block, form="direct", override="torch"
+    )
+    with assert_no_triton_compile():
+        for rows in (2, 3, 9):
+            blockwise_logprobs(
+                logits[:rows],
+                ids[:rows],
+                vocab_block=block,
+                form="direct",
+                override="torch",
+            )
