@@ -32,6 +32,7 @@ from tokenspeed.runtime.layers.attention.configs.base import (
     block_draft_is_causal,
     is_block_drafter,
     model_wide_kwargs,
+    mxfp4_row_bytes,
     resolve_cache_layer_types,
     resolve_dtype,
 )
@@ -44,10 +45,15 @@ class MHACacheFormat(enum.Enum):
     DENSE = enum.auto()
     MXFP8 = enum.auto()
     FP4 = enum.auto()
+    MXFP4 = enum.auto()
 
     @classmethod
     def from_config(cls, config: AttnConfig) -> MHACacheFormat:
         """Resolve the layout selected by an attention config."""
+        if config.kv_cache_mxfp4:
+            if config.kv_cache_mxfp8:
+                raise ValueError("MXFP4 KV cache cannot use MXFP8 scales")
+            return cls.MXFP4
         if config.kv_cache_dtype is torch.float4_e2m1fn_x2:
             if config.kv_cache_mxfp8:
                 raise ValueError("FP4 KV cache cannot use MXFP8 scales")
@@ -131,6 +137,7 @@ class MHAConfig(SoftmaxAttnConfig):
                 is_draft,
                 kv_cache_dtype=resolve_dtype(kv_cache_dtype),
                 kv_cache_mxfp8=kv_cache_dtype == "mxfp8",
+                kv_cache_mxfp4=kv_cache_dtype == "mxfp4",
                 draft_block_decode=draft_block_decode,
                 draft_block_causal=(
                     draft_block_decode and block_draft_is_causal(hf_config)
@@ -146,6 +153,9 @@ class MHAConfig(SoftmaxAttnConfig):
             # Packed E2M1: half a byte per channel, plus one E4M3 scale byte
             # per 16 channels, K and V each.
             return kv_heads * self.head_dim + kv_heads * self.head_dim // 8
+        if cache_format is MHACacheFormat.MXFP4:
+            # K and V: head_dim/2 E2M1 bytes plus one UE8M0 byte per 32.
+            return kv_heads * mxfp4_row_bytes(self.head_dim) * 2
         cell = (
             kv_heads
             * self.head_dim
