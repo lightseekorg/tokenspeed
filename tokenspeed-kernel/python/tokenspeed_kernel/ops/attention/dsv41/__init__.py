@@ -50,6 +50,7 @@ the block's ids, positions, HC mix and workspace addressing.
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel import platform
 from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     IndexKeyInput,
     IndexQueryInput,
@@ -105,6 +106,7 @@ __all__ = [
     "index_logit_rows",
     "tiled_index_logit_bytes",
     "tiled_index_logits_supported",
+    "index_query_split_min_rows",
     "index_select_all",
     "local_index_supported",
     "index_candidates",
@@ -934,6 +936,19 @@ def tiled_index_logits_supported(index_row_bytes: int) -> bool:
     from tokenspeed_kernel.platform import current_platform
 
     return index_row_bytes == 68 and current_platform().is_cdna4
+
+
+def index_query_split_min_rows() -> int:
+    """Return the fewest prefill query rows worth splitting Full scoring.
+
+    Indexer query parallelism scores each rank's share of a prefill's query
+    rows and gathers the picks; below this many rows the split is not taken.
+
+    Returns:
+        256 on CDNA4 (gfx950): on MI355X TP4 at a 131k-token prefix, 2048 new
+        rows prefill 4.8 ms (8%) faster split. 4096 elsewhere.
+    """
+    return 256 if platform.current_platform().is_cdna4 else 4096
 
 
 def index_topk(

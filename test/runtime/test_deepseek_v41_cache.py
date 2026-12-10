@@ -4925,8 +4925,7 @@ def test_indexer_projection_plan_preserves_execution_boundaries(
     with (
         patch.object(backend, "_window", return_value=(None, spans)),
         patch(
-            "tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41."
-            "current_platform",
+            "tokenspeed_kernel.platform.current_platform",
             return_value=SimpleNamespace(is_cdna4=cdna4),
         ),
     ):

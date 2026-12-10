@@ -51,7 +51,6 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
-from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -102,12 +101,8 @@ from tokenspeed.runtime.layers.attention.query_partition import InterleavedQuery
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
-# Initial long-prefill thresholds; tune with query count and visible history.
-_INDEXER_PARTITION_MIN_QUERIES = 4096
-# On MI355X a TP4 rank's share of the Full scoring outweighs the gathered
-# picks from 256 rows: at a 131k-token prefix, 2048 new rows prefill 4.8 ms
-# (8%) faster than without the split.
-_INDEXER_PARTITION_MIN_QUERIES_CDNA4 = 256
+# Initial long-prefill history threshold; the query-row minimum comes from
+# dsv41.index_query_split_min_rows.
 _INDEXER_PARTITION_MIN_HISTORY = 8192
 # Bound per-launch MQA scoring / selection rows so >8K chunks stay below
 # tensor-core power/thermal downclocking thresholds and limit scratch.
@@ -1816,15 +1811,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self, layer_id, positions, requests, forward_mode, index_process_group
     ) -> InterleavedQueryPlan | None:
         """Plan encoder indexer QCP rows before projection using shared host metadata."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
         owner = self.spec.kv_owners[layer_id]
         source = self.spec.index_sources[layer_id]
         group = self.spec.indexer_query_group
         total = positions.numel()
-        min_queries = (
-            _INDEXER_PARTITION_MIN_QUERIES_CDNA4
-            if current_platform().is_cdna4
-            else _INDEXER_PARTITION_MIN_QUERIES
-        )
         if (
             forward_mode.is_mixed()
             or not forward_mode.is_extend()
@@ -1835,7 +1827,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             or layer_id != source
             or layer_id >= self.spec.candidate_source
             or len(group) <= 1
-            or total < max(min_queries, len(group))
+            or total < max(dsv41.index_query_split_min_rows(), len(group))
         ):
             return None
         window = self._window(positions, requests, forward_mode)
