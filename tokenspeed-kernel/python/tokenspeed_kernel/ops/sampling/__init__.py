@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.sampling.synthetic import (
     write_synthetic_verify_outputs,
 )
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -187,9 +188,25 @@ def _argmax_torch_fallback(
     return result
 
 
+def _validate_argmax_mask(logits: _torch.Tensor, active_mask: _torch.Tensor) -> None:
+    if logits.ndim != 2 or active_mask.shape != (logits.shape[0],):
+        raise ValueError("active_mask requires 2D logits and one bool per row")
+    if active_mask.dtype != _torch.bool or active_mask.device != logits.device:
+        raise ValueError("active_mask must be bool on the logits device")
+
+
+def _mask_argmax_result(
+    result: _torch.Tensor, active_mask: _torch.Tensor | None
+) -> _torch.Tensor:
+    if active_mask is not None:
+        result.masked_fill_(~active_mask, 0)
+    return result
+
+
 def argmax(
     logits: _torch.Tensor,
     *,
+    active_mask: _torch.Tensor | None = None,
     out: _torch.Tensor | None = None,
     solution: str | None = None,
     override: str | None = None,
@@ -197,6 +214,9 @@ def argmax(
     """Return row-wise argmax indices over the last logits dimension.
 
     Args:
+        active_mask: Optional GPU or CPU bool ``[M]`` mask. Inactive rows return
+            zero; active rows retain the selected leaf's exact result. Omission
+            computes every row. Unsupported leaves compute then mask their result.
         logits: Input logits with shape ``(M, N)``. The argmax is taken
             over the last dimension.
         out: Optional output buffer with shape ``(M,)`` and dtype int32 or
@@ -214,13 +234,15 @@ def argmax(
     Returns:
         A tensor containing argmax indices for each row of ``logits``.
     """
+    if active_mask is not None:
+        _validate_argmax_mask(logits, active_mask)
     if (
         logits.dim() != 2
         or logits.shape[0] == 0
         or not logits.is_cuda
         or logits.dtype not in _SUPPORTED_DTYPES
     ):
-        return _argmax_torch_fallback(logits, out=out)
+        return _mask_argmax_result(_argmax_torch_fallback(logits, out=out), active_mask)
 
     signature = format_signature(logits=dense_tensor_format(logits.dtype))
     try:
@@ -232,7 +254,7 @@ def argmax(
             override=override,
         )
     except NoKernelFoundError:
-        return _argmax_torch_fallback(logits, out=out)
+        return _mask_argmax_result(_argmax_torch_fallback(logits, out=out), active_mask)
 
     shape_params = {
         "M": logits.shape[0],
@@ -245,7 +267,11 @@ def argmax(
     with kernel_scope(
         "sampling", "argmax", logits.dtype, kernel_name=kernel.name, **shape_params
     ):
-        return kernel(logits, out=out)
+        if active_mask is not None:
+            spec = KernelRegistry.get().get_by_name(kernel.name)
+            if spec is not None and "active_mask" in spec.features:
+                return kernel(logits, out=out, active_mask=active_mask)
+        return _mask_argmax_result(kernel(logits, out=out), active_mask)
 
 
 # The CUDA shard top-k's widest launch: 8-CTA clusters of 1024 threads x 32

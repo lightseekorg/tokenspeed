@@ -53,6 +53,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as _dist
 import torch.distributed._symmetric_memory as _symm_mem
+from tokenspeed_kernel.ops.sampling import _mask_argmax_result, _validate_argmax_mask
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -243,7 +244,10 @@ def _convert_to_cute_1d(t: torch.Tensor):
 
 
 def _invoke_kernel(
-    logits: torch.Tensor, out_max: torch.Tensor, out_idx: torch.Tensor
+    logits: torch.Tensor,
+    out_max: torch.Tensor,
+    out_idx: torch.Tensor,
+    active_mask: torch.Tensor | None = None,
 ) -> None:
     """Launch ArgmaxKernel with separate ``(M,)`` max and idx output tensors.
 
@@ -254,6 +258,12 @@ def _invoke_kernel(
     x_tensor = _convert_to_cute(logits)
     max_tensor = _convert_to_cute_1d(out_max)
     idx_tensor = _convert_to_cute_1d(out_idx)
+    mask_tensor = None
+    if active_mask is not None:
+        active_mask = active_mask.contiguous()
+        mask_tensor = from_dlpack(
+            CUDAGraphCompatibleWrapper(active_mask), assumed_align=1
+        ).mark_compact_shape_dynamic(mode=0, stride_order=(0,))
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     # Blackwell (sm_100/103) supports redux.sync.max.f32; Hopper falls back to
@@ -265,14 +275,16 @@ def _invoke_kernel(
     N = logits.shape[1]
     # Cache by index dtype too: the kernel writes the index with the output
     # tensor's element type, so int64 vs int32 produce distinct compiled units.
-    compile_key = (dtype, N, use_redux, out_idx.dtype)
+    compile_key = (dtype, N, use_redux, out_idx.dtype, active_mask is not None)
     compiled = _compile_cache.get(compile_key)
     if compiled is None:
         kernel = ArgmaxKernel(dtype, N, use_redux=use_redux)
-        compiled = cute.compile(kernel, x_tensor, max_tensor, idx_tensor, stream)
+        compiled = cute.compile(
+            kernel, x_tensor, max_tensor, idx_tensor, stream, mask_tensor
+        )
         _compile_cache[compile_key] = compiled
 
-    compiled(x_tensor, max_tensor, idx_tensor, stream)
+    compiled(x_tensor, max_tensor, idx_tensor, stream, mask_tensor)
 
 
 _SUPPORTED_OUT_DTYPES = (torch.int32, torch.int64)
@@ -300,6 +312,7 @@ def _validate_argmax_pair_out(logits: torch.Tensor, out: torch.Tensor) -> None:
 def _argmax_torch_fallback(
     logits: torch.Tensor,
     *,
+    active_mask: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pure-torch implementation of :func:`argmax`.
@@ -309,13 +322,15 @@ def _argmax_torch_fallback(
     per-call from the cute path when the input fails the kernel's
     preconditions (1D / non-CUDA / fp16 / bf16 / small N / unaligned N).
     """
+    if active_mask is not None:
+        _validate_argmax_mask(logits, active_mask)
     if out is not None:
         _validate_argmax_out(logits, out)
     result = torch.argmax(logits, dim=-1)
     if out is not None:
         out.copy_(result)
-        return out
-    return result
+        return _mask_argmax_result(out, active_mask)
+    return _mask_argmax_result(result, active_mask)
 
 
 def _argmax_pair_torch_fallback(
@@ -351,6 +366,7 @@ def _register_cute_argmax(fn):
         "sampling",
         "argmax",
         name="cute_dsl_argmax",
+        features=frozenset({"active_mask"}),
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 0),
@@ -368,9 +384,10 @@ def _register_cute_argmax(fn):
 def cute_dsl_argmax(
     logits: torch.Tensor,
     *,
+    active_mask: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """CuTe DSL fast path for argmax.
+    """CuTe DSL fast path for argmax; optional bool mask returns zero on inactive rows.
 
     Falls back per-call to :func:`_argmax_torch_fallback` when the input
     isn't kernel-eligible (1D / non-CUDA / empty batch / unsupported dtype /
@@ -378,6 +395,8 @@ def cute_dsl_argmax(
     NVIDIA hosts with the cute DSL Python packages available — see the
     module-level dispatch below.
     """
+    if active_mask is not None:
+        _validate_argmax_mask(logits, active_mask)
     if out is not None:
         _validate_argmax_out(logits, out)
 
@@ -387,7 +406,7 @@ def cute_dsl_argmax(
         or logits.shape[0] == 0
         or not _supports_cute(logits.shape[1], logits.dtype)
     ):
-        return _argmax_torch_fallback(logits, out=out)
+        return _mask_argmax_result(_argmax_torch_fallback(logits, out=out), active_mask)
 
     M = logits.shape[0]
     device = logits.device
@@ -399,7 +418,7 @@ def cute_dsl_argmax(
     # never sees it. Allocate a scratch buffer so the kernel has somewhere to
     # write it.
     scratch_max = torch.empty((M,), dtype=torch.float32, device=device)
-    _invoke_kernel(logits, scratch_max, out_idx)
+    _invoke_kernel(logits, scratch_max, out_idx, active_mask)
     return out_idx
 
 

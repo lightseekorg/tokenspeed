@@ -584,3 +584,74 @@ def test_public_binding_dispatch_matches_arch():
     else:
         assert cute_dsl.argmax is cute_dsl._argmax_torch_fallback
         assert cute_dsl.argmax_pair is cute_dsl._argmax_pair_torch_fallback
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("vocab", [4096, 8192, 163840, 163841])
+@pytest.mark.parametrize("out_dtype", [torch.int32, torch.int64])
+def test_masked_argmax_graph_refresh(dtype, vocab, out_dtype):
+    _need_cuda()
+    from tokenspeed_kernel.ops.sampling import argmax
+
+    rows = 35
+    logits = torch.randn(rows, vocab, device="cuda", dtype=dtype)
+    mask_storage = torch.ones(rows + 1, device="cuda", dtype=torch.bool)
+    mask = mask_storage[1:]  # Mask addresses need not be 16-byte aligned.
+    output = torch.empty(rows, device="cuda", dtype=out_dtype)
+    argmax(logits, active_mask=mask, out=output)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        argmax(logits, active_mask=mask, out=output)
+    for step in range(12):
+        logits.normal_()
+        mask.copy_((torch.arange(rows, device="cuda") + step) % 3 == 0)
+        if step % 4 == 0:
+            mask.fill_(True)
+        elif step % 4 == 1:
+            mask.fill_(False)
+        if step == 2:
+            logits.zero_()
+            logits[:, ::2] = -0.0
+        elif step == 3:
+            logits[:, 7] = float("nan")
+        elif step in (4, 6):
+            logits.fill_(float("nan") if step == 4 else float("-inf"))
+        elif step == 7:
+            logits[:, 3] = float("inf")
+        elif step == 8:
+            logits[:, 7] = 100
+            logits[:, -3] = 100
+        expected = torch.where(mask, argmax(logits), 0).to(out_dtype)
+        graph.replay()
+        assert torch.equal(output, expected)
+
+
+def test_masked_argmax_dynamic_rows_and_mask_stride():
+    _need_cuda()
+    from tokenspeed_kernel.ops.sampling import argmax
+    from utils import assert_no_cute_compile
+
+    logits = torch.randn(65, 163840, device="cuda", dtype=torch.bfloat16)
+    masks = torch.ones(65 * 3 + 1, device="cuda", dtype=torch.bool)
+    argmax(logits[:2], active_mask=masks[:2])
+    with assert_no_cute_compile():
+        for rows in (1, 4, 9, 32, 65):
+            for stride in (1, 3):
+                mask = masks[1 : 1 + rows * stride : stride]
+                mask[::2] = False
+                actual = argmax(logits[:rows], active_mask=mask)
+                expected = torch.where(mask, torch.argmax(logits[:rows], -1), 0)
+                assert torch.equal(actual, expected)
+
+
+def test_masked_argmax_far_mask_offset():
+    _need_cuda()
+    from tokenspeed_kernel.ops.sampling import argmax
+
+    stride = 2**31 + 17
+    storage = torch.empty(stride + 1, dtype=torch.bool, device="cuda")
+    mask = storage[::stride]
+    mask.copy_(torch.tensor([False, True], device="cuda"))
+    logits = torch.randn(2, 8192, device="cuda")
+    actual = argmax(logits, active_mask=mask)
+    assert torch.equal(actual, torch.where(mask, torch.argmax(logits, -1), 0))

@@ -304,3 +304,8 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
 * Sampling metadata (`vocab_mask`, `draft_probs`, `top_p`, `min_p`, `top_k`,
   `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
   paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.
+
+The CUDA Top-K/Top-P apply stage retains its 128-thread FP32 reduction and
+per-thread addition order, including when no tokens are cut. Its aligned
+read loop is unrolled to issue independent loads earlier; it does not skip
+renormalization or change the reduction tree.

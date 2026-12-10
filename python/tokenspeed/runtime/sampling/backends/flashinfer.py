@@ -116,8 +116,9 @@ def canonical_greedy_tokens(
     Returns:
         ``[bs]`` tokens in ``token_ids``' dtype.
     """
-    canonical = sampling_argmax(logits)
-    return torch.where(top_ks == 1, canonical.to(token_ids.dtype), token_ids)
+    greedy_rows = top_ks == 1
+    canonical = sampling_argmax(logits, active_mask=greedy_rows)
+    return torch.where(greedy_rows, canonical.to(token_ids.dtype), token_ids)
 
 
 def canonical_greedy_verify(
@@ -144,30 +145,22 @@ def canonical_greedy_verify(
             token is added), rewritten in place.
     """
     bs, n = candidates.shape
-    target_predict = sampling_argmax(logits).reshape(bs, n)
-    # The CUDA chain kernel writes only the accepted prefix and the bonus
-    # slot, but every slot is read (e.g. by the logprob gather): start from
-    # the argmax, which is what an accepted greedy slot holds anyway.
-    greedy_predict = target_predict.reshape(-1).to(predict.dtype)
-    greedy_index = torch.full_like(accept_index, -1)
-    greedy_length = torch.empty_like(accept_length)
+    greedy_positions = top_ks == 1
+    target_predict = sampling_argmax(logits, active_mask=greedy_positions).reshape(
+        bs, n
+    )
+    # Greedy rows need all target slots initialized for the logprob gather;
+    # the GPU mask leaves stochastic rows untouched, including rejected tails.
     _verify_chain_greedy(
-        predicts=greedy_predict,
-        accept_index=greedy_index,
-        accept_token_num=greedy_length,
+        predicts=predict,
+        accept_index=accept_index,
+        accept_token_num=accept_length,
         candidates=candidates.to(torch.int32),
         target_predict=target_predict,
         batch_size=bs,
         num_draft_tokens=n,
+        active_mask=greedy_positions.view(bs, n)[:, 0],
     )
-    greedy_rows = top_ks.view(bs, n)[:, 0] == 1
-    predict.copy_(
-        torch.where(greedy_rows.repeat_interleave(n), greedy_predict, predict)
-    )
-    accept_index.copy_(
-        torch.where(greedy_rows.unsqueeze(1), greedy_index, accept_index)
-    )
-    accept_length.copy_(torch.where(greedy_rows, greedy_length, accept_length))
 
 
 class FlashInferSamplingBackend(SamplingBackend):
