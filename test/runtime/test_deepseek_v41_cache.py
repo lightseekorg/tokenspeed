@@ -21,6 +21,7 @@
 import os
 import random
 import sys
+import time
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple
@@ -2230,6 +2231,8 @@ def _assert_replay_wait_scope(
     unrelated final layer on the load stream. A per-layer wait completes replay
     before the final layer finishes; a whole-load wait stalls until it does.
     """
+    from tokenspeed_kernel.ops.kvcache.host_transfer import wait_layer_ready
+
     from tokenspeed.runtime.utils.common import maybe_inference_mode
 
     tracker = harness.pool.layerwise_load_tracker
@@ -2242,28 +2245,49 @@ def _assert_replay_wait_scope(
     ]
     load_stream = harness.executor.load_stream
     replay_stream = torch.cuda.Stream()
+    use_gate = per_layer and os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != "1"
+    gate = torch.zeros(1, dtype=torch.int32, device="cuda") if use_gate else None
+    release_stream = torch.cuda.Stream() if use_gate else None
     load_stream.wait_stream(torch.cuda.current_stream())
     replay_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(load_stream):
         for layer in range(harness.pool.layer_num):
             if layer == harness.pool.layer_num - 1:
-                torch.cuda._sleep(400_000_000)
+                if gate is not None:
+                    wait_layer_ready(gate, 0)
+                elif per_layer:
+                    for _ in range(3):
+                        torch.cuda._sleep(1_000_000_000)
+                else:
+                    torch.cuda._sleep(400_000_000)
             events.layer_done_events[layer].record()
     late_done = events.layer_done_events[-1]
     tracker.set_consumers(load)
     replay_done = torch.cuda.Event()
-    with torch.cuda.stream(replay_stream), maybe_inference_mode():
-        result = harness.owner.replay(
-            harness.ctx,
-            replay_ids,
-            buckets=(bucket, None),
-        )
-        replay_done.record(replay_stream)
-    replay_done.synchronize()
-    if per_layer:
-        assert not late_done.query()
-    else:
-        assert late_done.query()
+    try:
+        with torch.cuda.stream(replay_stream), maybe_inference_mode():
+            result = harness.owner.replay(
+                harness.ctx,
+                replay_ids,
+                buckets=(bucket, None),
+            )
+            replay_done.record(replay_stream)
+        if gate is not None:
+            deadline = time.monotonic() + 10.0
+            while not replay_done.query() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert replay_done.query(), "per-layer replay stalled on final layer"
+            assert not late_done.query()
+        else:
+            replay_done.synchronize()
+            if per_layer:
+                assert not late_done.query()
+            else:
+                assert late_done.query()
+    finally:
+        if gate is not None and release_stream is not None:
+            with torch.cuda.stream(release_stream):
+                gate.fill_(1)
     torch.cuda.synchronize()
     assert torch.equal(result, expected_result)
 
@@ -2349,11 +2373,12 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
 
         pool.arena.zero_blocks({R1: np.asarray([page])})
-        with torch.cuda.stream(harness.executor.load_stream):
-            torch.cuda._sleep(200_000_000)
-        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
         replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
         expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
+        torch.cuda.synchronize()
+        with torch.cuda.stream(harness.executor.load_stream):
+            torch.cuda._sleep(1_000_000_000)
+        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
         with maybe_inference_mode():
             result = owner.replay(
                 harness.ctx,
