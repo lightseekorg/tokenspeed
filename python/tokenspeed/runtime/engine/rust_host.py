@@ -867,10 +867,12 @@ class HostDataPlane:
         draft_layer_offset: int | None = None,
         *,
         defer_recurrent_state: bool,
+        discard_recurrent_state: bool,
         replica_memory_transitions: bool,
     ) -> None:
         self._device = handle
         self._defer_recurrent_state = defer_recurrent_state
+        self._discard_recurrent_state = discard_recurrent_state
         self._record_cache_observations = record_cache_observations
         self._draft_layer_offset = draft_layer_offset
         # The engine serves its own startup requests (``HostConfig``'s
@@ -1107,13 +1109,13 @@ class HostDataPlane:
             request_admission=self._admission_id,
             record_observations=self._record_cache_observations,
         )
-        retirement_slots = (
+        replay_slots = (
             self._retiring_replay_slots(plan, cache_ops.device)
-            if retirement_id is not None
+            if retirement_id is not None or self._discard_recurrent_state
             else ()
         )
         if (
-            self._defer_recurrent_state
+            (self._defer_recurrent_state or self._discard_recurrent_state)
             and planned is not None
             and planned.forward_op.num_extends() == 0
             and any(request.replay_slot is None for request in requests)
@@ -1129,8 +1131,9 @@ class HostDataPlane:
                 plan,
                 planned,
                 cache_ops=cache_ops.device,
-                retirement_slots=retirement_slots,
+                retirement_slots=replay_slots if retirement_id is not None else (),
                 retirement_id=retirement_id,
+                replay_discard_slots=replay_slots if retirement_id is None else (),
             )
             if idle_forward:
                 self._device.run_idle_forward(dp_metadata)
@@ -1210,7 +1213,7 @@ class HostDataPlane:
         the ones that may read them."""
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
         retirement_slots = []
-        if retirement_id is not None:
+        if retirement_id is not None or self._discard_recurrent_state:
             retirement_slots = [
                 request.replay_slot
                 for _, request in requests
@@ -1229,6 +1232,8 @@ class HostDataPlane:
             self._device.settle()
         if retirement_id is not None:
             self._device.retire_replay(retirement_id, retirement_slots)
+        elif retirement_slots:
+            self._device.discard_replay(retirement_slots)
         for rid, request in requests:
             if self._epd is not None and request.multimodal_inputs is not None:
                 self._epd.retire(
@@ -2134,6 +2139,7 @@ class HostBootstrap:
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=device.specs.replay_retirement_enabled,
+                discard_recurrent_state=device.specs.replay_discard_enabled,
                 draft_layer_offset=(
                     specs.expert_rebalance.num_layers
                     if specs.draft_expert_rebalance is not None

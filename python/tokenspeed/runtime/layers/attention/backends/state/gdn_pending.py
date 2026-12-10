@@ -287,12 +287,15 @@ class GdnPendingState:
         selection: torch.Tensor | None,
         *,
         current_pages: tuple[torch.Tensor, torch.Tensor] | None,
+        fold_pages: torch.Tensor | None = None,
     ) -> None:
         batch = self.capacity if current_pages is None else current_pages[0].shape[1]
         for bank in range(2):
             pages = self.pages[bank]
             read_indices, write_indices = (
-                (pages, pages) if current_pages is None else current_pages
+                (pages, pages if fold_pages is None else fold_pages[bank])
+                if current_pages is None
+                else current_pages
             )
             workspace = self.request_workspaces[bank, : batch + 1]
             accepted = (
@@ -339,6 +342,27 @@ class GdnPendingState:
                 state_dtype=self.state_dtype,
                 rows_aligned=self.rows_aligned,
             )
+
+    def fold_retained(self, pages: torch.Tensor, *, stream: torch.Stream) -> None:
+        """Fold the scheduler's group-by-execution-slot pages and retire their owners."""
+        execution_slots = self.bank_execution_slots
+        assert execution_slots is not None
+        with stream_scope(stream):
+            planned_pages = pages.to(self.pages.device, non_blocking=True)
+            layer_pages = planned_pages.index_select(0, self.group_indices)
+            bank_pages = (
+                layer_pages.index_select(1, execution_slots.flatten())
+                .reshape(self.pages.shape[1], 2, self.capacity)
+                .transpose(0, 1)
+            )
+            # A publication may have replaced a page with a dense cached
+            # copy. Only fold destinations the scheduler still owns.
+            matches = (bank_pages > 0) & (bank_pages == self.pages)
+            self._metadata("materialize", batch=0, requested=0)
+            self.flush.logical_and_(matches.any(dim=1))
+            destinations = torch.where(matches, self.pages, -1).contiguous()
+            self._commit(self.flush, current_pages=None, fold_pages=destinations)
+            self._metadata("retire", batch=0, requested=0)
 
     def materialize(self, slots: torch.Tensor | None) -> None:
         """Write pending state for unique device slots, or for all slots."""

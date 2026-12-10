@@ -3905,9 +3905,9 @@ With retained GDN history, the two banks track ownership, accepted counts
 and each pending row's execution slot. The FP32 records hold normalized
 keys, corrections and one log decay per value head. The cache recipe
 reserves them for `RequestSlotLayout(max_bs).capacity` rows, the same
-execution-slot layout used by KDA. Retirement looks up the old owner by
-request slot and folds its records into the dense State pages before the
-execution slot is reused or those pages are snapshotted or transferred.
+execution-slot layout used by KDA. The retraction plan identifies the live
+State pages by group and execution slot. The runtime folds the matching
+records before snapshot or reuse, then clears the old request's bank ownership.
 
 ## Hybrid recovery eviction
 

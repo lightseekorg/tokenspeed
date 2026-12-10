@@ -3186,9 +3186,9 @@ that would remove the opportunity to share the next WY state read. The runtime
 retires replay before consumers use the live state
 ([Deferred recurrent state](scheduler.md#deferred-recurrent-state)).
 
-Both replay modes advertise request-exit writeback through the backend so
-the host retires pending records before cache reuse.
-At a request exit, the device looks up the affected slots in the same records
+Single-round replay advertises request-exit writeback so the host retires
+pending records before cache reuse.
+At a request exit, the device looks up the affected slots in the records
 to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
 including acceptance and exit operations outside target capture, are warmed
@@ -3212,8 +3212,10 @@ find the old records before a new request takes the slot.
 
 Preparation folds a row's accepted records into its dense page when the
 next full window would exceed capacity. Stopped rows and page moves commit
-immediately. Dropouts, prefill, mixed forwards, and request retirement use
-the existing materialization boundaries. Eager and captured verification
-use the same history and metadata buffers, including execution-slot IDs
-refreshed in place. The arena is reserved with the verify workspace and uses
-the CPU-backed `attention_state` region.
+immediately. Dropouts, prefill, and mixed forwards materialize pending rows
+before execution. At retraction, the scheduler names the pages and execution
+slots to fold, as it does for KDA. Released requests clear bank ownership
+so their old pages can be reused. Eager and captured verification use the
+same history and metadata buffers, including execution-slot IDs refreshed
+in place. The arena is reserved with the verify workspace and uses the
+CPU-backed `attention_state` region.

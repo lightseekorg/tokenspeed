@@ -328,6 +328,8 @@ class DeviceSpecs:
         spec_num_tokens: Verify width, 0 without speculation.
         replay_retirement_enabled: The backend can leave pending recurrent
             replay that must be written back when the request exits.
+        replay_discard_enabled: The backend must clear replay owners when a
+            request releases its slots after scheduler-managed writeback.
         uses_eager_grammar: Grammar masks are filled inline by the forward
             (rather than by the capturable side-stream executor), which is
             what makes a grammar batch depend on the pending commit.
@@ -373,6 +375,7 @@ class DeviceSpecs:
     spec_num_steps: int
     spec_num_tokens: int
     replay_retirement_enabled: bool
+    replay_discard_enabled: bool
     uses_eager_grammar: bool
     supports_disaggregation: bool
     requires_forward_coordination: bool
@@ -589,6 +592,15 @@ class DeviceHandle:
             executor.default_stream.wait_event(event)
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
+    def discard_replay(self, slots: Sequence[int]) -> None:
+        """Clear pending ownership before a plan can reuse the released slots."""
+        executor = self._executor
+        with executor.device_module.stream(executor.execution_stream):
+            device_slots = torch.tensor(
+                slots, dtype=torch.int64, device="cpu", pin_memory=True
+            ).to(executor.device, non_blocking=True)
+            executor.attn_backend.discard_recurrent_state(device_slots)
+
     def execute(
         self,
         execution_plan,
@@ -597,6 +609,7 @@ class DeviceHandle:
         cache_ops: Sequence,
         retirement_slots: Sequence[int] = (),
         retirement_id: int | None = None,
+        replay_discard_slots: Sequence[int] = (),
     ) -> ModelExecutionResult | None:
         """Execute one scheduler plan; never waits for the device on the
         per-round path.
@@ -662,6 +675,8 @@ class DeviceHandle:
             retirement_slots: Slots of old owners to materialize before this
                 plan touches their pages.
             retirement_id: Host fence covering the retirements, if issued.
+            replay_discard_slots: Slots whose replay metadata is cleared after
+                scheduler-managed folds and before their pages are reused.
 
         Returns:
             The launched forward's result, its host copies landing behind its
@@ -712,6 +727,7 @@ class DeviceHandle:
             or folds
             or fence is not None
             or retirement_slots
+            or replay_discard_slots
             or remote_prefill is not None
         ):
             # The round's tasks besides its forward run behind a pending
@@ -727,6 +743,8 @@ class DeviceHandle:
             executor.attn_backend.fold_deferred_state(
                 folds, stream=executor.execution_stream
             )
+        if replay_discard_slots:
+            self.discard_replay(replay_discard_slots)
         if fence is not None:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the endpoints these retractions published once every replica
@@ -2704,6 +2722,7 @@ def build_device_side(
         spec_num_steps=spec_num_steps,
         spec_num_tokens=spec_num_tokens,
         replay_retirement_enabled=executor.attn_backend.replay_retirement_enabled(),
+        replay_discard_enabled=executor.attn_backend.replay_discard_enabled(),
         uses_eager_grammar=executor.eager_grammar_buffers is not None,
         supports_disaggregation=views.token_to_kv_pool.arena.supports_disaggregation,
         requires_forward_coordination=server_args.mapping.requires_forward_coordination,

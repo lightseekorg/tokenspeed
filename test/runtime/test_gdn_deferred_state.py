@@ -102,6 +102,31 @@ def run(case, slots, frontier, stopped, accepted):
     return output
 
 
+def test_retained_history_folds_only_the_pages_listed_by_the_scheduler():
+    reference, retained = case(False), case(False, 16)
+    initial = retained.state[5:7].clone()
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([3, 2], device="cuda", dtype=torch.int32)
+    refresh(reference, [1, 2])
+    refresh(retained, [1, 2], execution_slots=[2, 1])
+    run(reference, slots, frontier, stopped, accepted)
+    run(retained, slots, frontier, stopped, accepted)
+    torch.testing.assert_close(retained.state[5:7], initial)
+
+    assert retained.backend.deferred_decode_state_groups() == {"linear_attention"}
+    # Execution slot 2 owns page 5. Slot 1's own page was replaced, so its
+    # history must not be written to page 5 or its former page 6.
+    folds = {"linear_attention": torch.tensor([[5, 2], [5, 1]], dtype=torch.int32)}
+    for _ in range(2):
+        retained.backend.fold_deferred_state(folds, stream=torch.cuda.current_stream())
+        torch.testing.assert_close(
+            retained.state[5], reference.state[5], rtol=2e-2, atol=1e-3
+        )
+        torch.testing.assert_close(retained.state[6], initial[1])
+
+
 def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
     reference, retained = case(False), case(True, 9)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
@@ -479,7 +504,7 @@ def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill(
 
 
 @pytest.mark.parametrize("history_capacity", [None, 9])
-def test_runtime_release_materializes_replay_on_the_execution_stream(history_capacity):
+def test_runtime_release_retires_replay_on_the_execution_stream(history_capacity):
     from dataclasses import dataclass
     from test.runtime.test_rust_host import _data_plane, _resolved
 
@@ -538,7 +563,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
         result = ForwardEvent.ExtendResult()
         result.request_id, result.tokens = request.request_id, [5, 6, 7, 8]
         decode_results.add_event(result)
-    finish = ForwardEvent.Finish()
+    finish = ForwardEvent.Finish() if history_capacity is None else ForwardEvent.Abort()
     finish.request_id = requests[0].request_id
     abort = ForwardEvent.Abort()
     abort.request_id = requests[1].request_id
@@ -546,6 +571,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     assert scheduler.active_lcm_blocks() == 0
 
     value, reference = case(history_capacity is None, history_capacity), case(False)
+    initial = value.state[5:7].clone()
     request_slots = decode.forward[0].request_pool_indices
     slots = torch.tensor(request_slots, device="cuda", dtype=torch.int32)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
@@ -583,8 +609,11 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     executor.execution_stream.wait_stream(executor.default_stream)
     handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     plane = _data_plane(
-        handle, defer_recurrent_state=value.backend.replay_retirement_enabled()
+        handle,
+        defer_recurrent_state=value.backend.replay_retirement_enabled(),
+        discard_recurrent_state=value.backend.replay_discard_enabled(),
     )
+    assert plane.replay_retirement_enabled() == (history_capacity is None)
     rids = [request.request_id for request in requests]
     plane.admit(
         [
@@ -596,7 +625,18 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
     previous_debug = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        plane.release(rids, retirement_id=1)
+        if history_capacity is not None:
+            handle.execute(
+                scheduler.next_execution_plan(),
+                None,
+                cache_ops=(),
+                replay_discard_slots=request_slots[:1],
+            )
+            # Later forwards may materialize remaining rows. The discarded
+            # owner's page must stay untouched even then.
+            with torch.cuda.stream(executor.execution_stream):
+                value.backend.materialize_recurrent_state(slots[:1])
+        plane.release(rids, retirement_id=1 if history_capacity is None else None)
         # An unscheduled admission can exit without acquiring a slot. Its
         # fence still follows the earlier batch's materialization.
         plane.admit(
@@ -611,15 +651,22 @@ def test_runtime_release_materializes_replay_on_the_execution_stream(history_cap
                 )
             ]
         )
-        plane.release(["waiting"], retirement_id=2)
+        plane.release(
+            ["waiting"], retirement_id=2 if history_capacity is None else None
+        )
     finally:
         torch.cuda.set_sync_debug_mode(previous_debug)
-    executor.default_stream.synchronize()
-    torch.testing.assert_close(
-        value.state[5:7], reference.state[5:7], rtol=2e-2, atol=1e-3
-    )
+    if history_capacity is None:
+        executor.default_stream.synchronize()
+        torch.testing.assert_close(
+            value.state[5:7], reference.state[5:7], rtol=2e-2, atol=1e-3
+        )
+        assert plane.poll_replay_retirement() == 2
+    else:
+        executor.execution_stream.synchronize()
+        torch.testing.assert_close(value.state[5:7], initial)
+        assert plane.poll_replay_retirement() == 0
     assert not value.backend._pending_state.valid.any().item()
-    assert plane.poll_replay_retirement() == 2
     assert handle.poll_cache_results() == []
 
 

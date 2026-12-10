@@ -47,6 +47,8 @@ from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import 
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
         GdnPendingState,
     )
@@ -331,7 +333,38 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._execution_slots = execution_slots
 
     def replay_retirement_enabled(self) -> bool:
-        return self._pending_state is not None
+        return self._pending_state is not None and self._history_capacity is None
+
+    def replay_discard_enabled(self) -> bool:
+        return self._pending_state is not None and self._history_capacity is not None
+
+    def deferred_decode_state_groups(self) -> frozenset[str]:
+        if self.replay_discard_enabled():
+            return frozenset(self._state_groups())
+        return frozenset()
+
+    def fold_deferred_state(
+        self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
+    ) -> None:
+        pending = self._pending_state
+        if pending is None or pending.retained_records is None:
+            return
+        groups = self._state_groups()
+        if not any(group in state_folds for group in groups):
+            return
+
+        pages = torch.full(
+            (len(groups), self._execution_slot_layout.capacity),
+            -1,
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=True,
+        )
+        for index, group in enumerate(groups):
+            pairs = state_folds.get(group)
+            if pairs is not None:
+                pages[index].index_copy_(0, pairs[:, 1].long(), pairs[:, 0])
+        pending.fold_retained(pages, stream=stream)
 
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool

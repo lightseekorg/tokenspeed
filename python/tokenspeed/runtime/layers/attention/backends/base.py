@@ -218,6 +218,12 @@ class CachePoolBinding:
             backend.replay_retirement_enabled() for backend in self.child_backends()
         )
 
+    def replay_discard_enabled(self) -> bool:
+        """Whether releases must clear replay ownership after any scheduler folds."""
+        return any(
+            backend.replay_discard_enabled() for backend in self.child_backends()
+        )
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:
