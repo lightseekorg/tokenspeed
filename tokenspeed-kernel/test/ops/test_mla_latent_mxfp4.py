@@ -852,19 +852,18 @@ def _packed_query_reference(query: torch.Tensor, q_pe: torch.Tensor) -> torch.Te
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("tokens,heads,slots", [(1, 12, 1), (7, 12, 5), (3, 21, 0)])
-def test_store_packs_the_mxfp8_decode_query(tokens, heads, slots):
+def test_store_packs_the_mxfp8_decode_query(tokens, heads, slots, dtype):
     cache = _cache(64, True)
     latent = _latent(tokens, 3)
     g = torch.Generator(device="cuda").manual_seed(4)
     query = torch.randn(tokens, heads, RANK + ROPE, device="cuda", generator=g).to(
-        torch.bfloat16
+        dtype
     )
     query[0, 0, :32] = 0  # an all-zero group takes the floored scale
     query[-1, -1, 32:64] *= 1e4
-    q_pe = torch.randn(tokens, heads, ROPE, device="cuda", generator=g).to(
-        torch.bfloat16
-    )
+    q_pe = torch.randn(tokens, heads, ROPE, device="cuda", generator=g).to(dtype)
     assert mla_mxfp8_query_bytes(RANK, ROPE) == 656
     packed = torch.full((tokens, heads, 656), 0xAA, dtype=torch.uint8, device="cuda")
     unchanged = query.clone()

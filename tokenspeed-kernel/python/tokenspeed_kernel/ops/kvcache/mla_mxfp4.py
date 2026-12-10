@@ -195,7 +195,9 @@ def _quantize_store_mla_latent_mxfp4_kernel(
             r_row = (
                 qmx_ptr + tok * qmx_stride_t + r_heads * qmx_stride_h + RANK + groups
             ).to(tl.pointer_type(tl.bfloat16))
-            tl.store(r_row[:, None] + r_cols[None, :], q_rope, mask=r_mask)
+            tl.store(
+                r_row[:, None] + r_cols[None, :], q_rope.to(tl.bfloat16), mask=r_mask
+            )
         if q_block > 0:
             return
     elif COPY_Q_PE:
