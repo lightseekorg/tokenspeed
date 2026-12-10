@@ -253,6 +253,11 @@ def test_retained_history_copies_or_folds_the_base_when_the_page_moves(capacity)
     torch.testing.assert_close(conv(retained)[7], conv(regular)[7], atol=0, rtol=0)
 
 
+def test_ordinary_decode_without_history_uses_no_verify_workspace():
+    plain = case(False, tokens=1, preallocate_workspace=False)
+    assert plain.backend.preallocate_verify_workspace(2, 4) == 0
+
+
 def test_ordinary_decode_retains_history_until_the_slot_is_folded():
     regular, retained = case(False, tokens=1), case(False, 4, tokens=1)
     reqs = torch.tensor([1, 2], device="cuda", dtype=torch.int32)

@@ -335,7 +335,9 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._pending_state = pending
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
-        if self._history_capacity is not None and not self.is_draft:
+        if not self.deferred_state_commit:
+            return 0
+        if self._history_capacity is not None:
             self._ensure_verify_scratch(max_bs, self.speculative_num_draft_tokens)
             history = self._retained_history
             assert history is not None
