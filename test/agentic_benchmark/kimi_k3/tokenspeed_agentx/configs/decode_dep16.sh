@@ -61,7 +61,7 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --disable-cuda-graph-padding --cudagraph-capture-sizes $(seq 1 64) \
     --disable-kvstore --retraction-snapshot-host-gb 20 --mamba-ssm-dtype bfloat16 \
     --checkpoint-retention-leaf-distance 1 \
-    --kda-history-capacity 4 \
+    --linear-attn-history-capacity 4 \
     --trust-remote-code --language-model-only --mm-encoder-tp-mode weights \
     --attention-backend tokenspeed_mla --kda-backend cutedsl_kda \
     --moe-backend mega_moe --all2all-backend none \

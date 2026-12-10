@@ -24,6 +24,7 @@ import dataclasses
 import json
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -50,7 +51,10 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E
 from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
     _create_attn_config,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.server_args import (  # noqa: E402
+    ServerArgs,
+    prepare_server_args,
+)
 
 
 def _profile(factory, *, linear_attention):
@@ -135,6 +139,147 @@ def _custom_attention(args, model, is_draft):
             kv_cache_mxfp8=True,
         ),
     )
+
+
+@pytest.mark.parametrize("backend", ["gdn", "kda"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_history_capacity_reaches_the_target_linear_attention(
+    model_and_args, backend, legacy
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    option = (
+        f"--{backend}-history-capacity" if legacy else "--linear-attn-history-capacity"
+    )
+    args = [base.model, option, "8"]
+    if backend == "gdn":
+        args += [
+            "--enable-deferred-gdn-state",
+            "--speculative-algorithm",
+            "MTP",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-num-draft-tokens",
+            "4",
+        ]
+    server_args = prepare_server_args(args)
+    server_args.mapping.rank = 0
+    deprecation = (
+        pytest.warns(FutureWarning, match=f"{option} is deprecated")
+        if legacy
+        else nullcontext()
+    )
+    with deprecation:
+        target = _create_attn_config(server_args, model).component(LinearAttnConfig)
+    draft = _create_attn_config(server_args, model, is_draft=True).component(
+        LinearAttnConfig
+    )
+    assert target.history_capacity == 8
+    assert draft.history_capacity is None
+    default = _create_attn_config(base, model).component(LinearAttnConfig)
+    assert default.history_capacity is None
+
+
+@pytest.mark.parametrize("backend", ["gdn", "kda"])
+def test_history_capacity_prefill_worker_skips_retained_history(
+    model_and_args, backend
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    argv = [
+        base.model,
+        "--disaggregation-mode",
+        "prefill",
+        "--linear-attn-history-capacity",
+    ]
+    args = prepare_server_args([*argv, "8"])
+    args.mapping.rank = 0
+    target = _create_attn_config(args, model).component(LinearAttnConfig)
+    assert target.history_capacity is None
+
+    args = prepare_server_args([*argv, "0"])
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match="must be an integer"):
+        _create_attn_config(args, model)
+
+
+@pytest.mark.parametrize(
+    "option", ["--linear-attn-history-capacity", "--gdn-history-capacity"]
+)
+def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
+    model_and_args, option
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    with pytest.raises(
+        ValueError,
+        match=r"Linear-attention history capacity must be an integer.*4 tokens \(got 3\)",
+    ):
+        args = prepare_server_args(
+            [
+                base.model,
+                option,
+                "3",
+                "--enable-deferred-gdn-state",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ]
+        )
+        args.mapping.rank = 0
+        _create_attn_config(args, model)
+
+
+@pytest.mark.parametrize(
+    ("backend", "options", "error"),
+    [
+        ("kda", ["--kda-history-capacity", "4"], "conflicts with"),
+        (
+            "kda",
+            [
+                "--gdn-history-capacity",
+                "8",
+                "--enable-deferred-gdn-state",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ],
+            "requires a GDN target",
+        ),
+        ("gdn", [], "requires speculative verification"),
+        (
+            "gdn",
+            [
+                "--disable-replay-ssm",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ],
+            "requires ReplaySSM",
+        ),
+        (None, [], "requires a GDN or KDA target"),
+    ],
+)
+def test_history_capacity_rejects_incompatible_target_options(
+    model_and_args, backend, options, error
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    args = prepare_server_args(
+        [base.model, "--linear-attn-history-capacity", "8", *options]
+    )
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match=error):
+        _create_attn_config(args, model)
 
 
 @pytest.mark.parametrize("is_draft", [False, True])
