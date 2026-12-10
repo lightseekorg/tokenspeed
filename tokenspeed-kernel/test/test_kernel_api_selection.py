@@ -6531,7 +6531,7 @@ _CASES = [
         _attention_mla_decode_fp8q_unsupported_heads,
     ),
     # Gluon MLA decode takes no window, so a windowed draft block stays on
-    # Triton: the window kernel on CDNA4, the portable kernel on CDNA5.
+    # Triton's window kernel.
     *(
         _case(
             matches,
@@ -6544,7 +6544,7 @@ _CASES = [
         )
         for matches, arch, kernel in (
             (_is_cdna4, "cdna4", "triton_mla_window_decode_with_kvcache"),
-            (_is_cdna5, "cdna5", "triton_mla_decode_with_kvcache"),
+            (_is_cdna5, "cdna5", "triton_mla_window_decode_with_kvcache_gfx1250"),
         )
         for name, q_dtype, kv_dtype in (
             ("fp8xfp8", torch.float8_e4m3fn, torch.float8_e4m3fn),
