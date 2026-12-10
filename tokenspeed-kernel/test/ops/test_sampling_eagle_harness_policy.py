@@ -39,7 +39,7 @@ pytestmark = pytest.mark.skipif(
 _DEVICE = "cuda"
 _MAX_ROWS, _MAX_COLS = 32, 64
 # Indices of the policy state scalars a ranking uses; all others zero make a first unsampled round.
-_RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 21
+_RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 22
 _VERIFY_NUM = 19
 
 

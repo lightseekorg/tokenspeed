@@ -545,7 +545,8 @@ def triton_eagle_harness_policy_begin_round(
     variant (four tiers, then tiny), then the width per tier (unused for a
     chain); ``batch_table`` (int64 ``[max_bs, 5]``) per batch size the cost
     id, chain tier row, interval count, cache step and chain table width
-    (0: the cost rule decides). The round's row of ``cost_f64`` (a tree's
+    (0: the cost rule decides) or tree verify cap, which bounds the verify
+    floor (0: none). The round's row of ``cost_f64`` (a tree's
     interval table, a chain's per-depth stop terms) is copied to
     ``round_f64`` for the decisions. A chain's past verify width is
     ``chain_past_verify_num``; ``verify_num`` and ``min_verify_count`` cap

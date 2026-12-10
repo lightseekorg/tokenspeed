@@ -342,6 +342,9 @@ class Envs:
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
+    # EAGLE-Harness tree rounds' verify width cap by live batch size, "BS:WIDTH,..."
+    # (the entry with the largest BS <= the batch applies; "": EAGLE-4's width).
+    TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP = EnvStr("")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports
