@@ -122,7 +122,7 @@ CLUSTER_TILE_MAX_BATCH = 16
 # The head's value channels in groups of one warp; the norm adds their sums in order.
 NORM_GROUPS = DIM // 32
 # TMEM columns a tensor-core product allocates (the hardware minimum; it uses at most 32).
-TMEM_COLUMNS = 32
+PRODUCT_TMEM_COLUMNS = 32
 
 
 from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained import (
@@ -878,10 +878,10 @@ class FusedVerifyWindow(RecoverSsmVerify):
             # Past the wait and before the trigger, so no neighbouring launch holds every column.
             if live:
                 if warp == 0:
-                    cute.arch.alloc_tmem(TMEM_COLUMNS, shared.tmem_holder)
+                    cute.arch.alloc_tmem(PRODUCT_TMEM_COLUMNS, shared.tmem.iterator)
                     cute.arch.relinquish_tmem_alloc_permit()
                 cute.arch.barrier()
-            tmem = cute.arch.retrieve_tmem_ptr(Float32, 16, shared.tmem_holder)
+            tmem = cute.arch.retrieve_tmem_ptr(Float32, 16, shared.tmem.iterator)
         cute.arch.griddepcontrol_launch_dependents()
 
         if valid_tokens > 0:
@@ -1829,7 +1829,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
         cute.arch.barrier()
         if warp == 0:
             _tcgen05_fence(True)
-            cute.arch.dealloc_tmem(tmem, TMEM_COLUMNS)
+            cute.arch.dealloc_tmem(tmem, PRODUCT_TMEM_COLUMNS)
         return projections
 
     @cute.jit

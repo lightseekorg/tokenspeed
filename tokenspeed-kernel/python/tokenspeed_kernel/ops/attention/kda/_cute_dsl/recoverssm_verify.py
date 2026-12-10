@@ -556,9 +556,8 @@ class _Shared(NamedTuple):
     weight_barrier: object
     norm_barrier: object
     records_barrier: object | None
-    # Subclasses with ``tensor_product``: the MMAs' mbarriers and the TMEM address.
+    # Subclasses with ``tensor_product``: the MMAs' mbarriers.
     mma_barriers: object | None = None
-    tmem_holder: object | None = None
 
 
 class RecoverSsmVerify:
@@ -1517,16 +1516,15 @@ class RecoverSsmVerify:
             )
         tmem = None
         tmem_addr = None
-        if const_expr(self.use_tmem):
+        if const_expr(self.use_tmem or self.tensor_product):
             tmem = smem.allocate_tensor(
                 Int32, cute.make_layout((1,)), byte_alignment=16
             )
             tmem_addr = Int32(tmem.iterator.toint())
         barriers = smem.allocate_array(Int64, num_elems=5 if self.copy_records else 4)
-        mma_barriers = tmem_holder = None
+        mma_barriers = None
         if const_expr(self.tensor_product):
             mma_barriers = smem.allocate_array(Int64, num_elems=2)
-            tmem_holder = smem.allocate_array(Int32, num_elems=1)
         return _Shared(
             tile=tile,
             tile_addr=Int32(tile.iterator.toint()),
@@ -1548,7 +1546,6 @@ class RecoverSsmVerify:
             norm_barrier=barriers + 3,
             records_barrier=barriers + 4 if self.copy_records else None,
             mma_barriers=mma_barriers,
-            tmem_holder=tmem_holder,
         )
 
     @cute.jit

@@ -237,7 +237,8 @@ def _assert_matches(x, expected, actual, capacity):
 # forces the 32-row tile whatever the batch. The gate kind, the state dtype
 # and the retained history specialize the kernel independently of the shape,
 # so each rides on the shapes that select a tile rather than crossing them
-# all: a BF16 state on a 128-row tile stages the base through TMEM.
+# all: a BF16 state on a 128-row tile stages the base through TMEM, and an
+# FP32 one past one wave of 128-row tiles multiplies on tensor cores.
 _SPLIT_PRODUCER_CASES = [
     (1, 2, -5.0, torch.float32, 0),
     (1, 16, None, torch.float32, 0),
@@ -259,6 +260,7 @@ _SPLIT_PRODUCER_CASES = [
     (17, 16, -5.0, torch.bfloat16, 0),
     (40, 3, -5.0, torch.float32, 0),
     (40, 8, -5.0, torch.bfloat16, 10),
+    (40, 8, -5.0, torch.float32, 5),
     (40, 16, None, torch.float32, 0),
 ]
 
@@ -513,7 +515,7 @@ def test_grids_of_one_to_two_ctas_per_sm_spread_over_all_sms():
 
 
 @pytest.mark.parametrize(
-    ("sms", "version"), [(212, ArchVersion(10, 7)), (148, ArchVersion(10, 3))]
+    ("sms", "version"), [(212, ArchVersion(10, 7)), (152, ArchVersion(10, 3))]
 )
 def test_tensor_cores_take_whole_head_grids_of_more_ctas_than_sms(
     sms, version, monkeypatch
