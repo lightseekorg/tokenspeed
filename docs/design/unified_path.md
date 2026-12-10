@@ -3225,3 +3225,8 @@ same release/resume contract as buffers allocated during initialization.
 Retraction images continue to carry q, the request parameters and the committed
 frontier through their existing owners. Batch-local round offsets are rebuilt
 from that frontier before each proposal round, including after a slot move.
+
+The DSA wrapper refreshes mixed-forward indexer metadata through the same
+per-batch-size buffers as decode. Context rows, causal KV lengths and the
+retained plan allocate on first use; later forwards overwrite them in place.
+Only decode rows enter a mixed-forward indexer plan.

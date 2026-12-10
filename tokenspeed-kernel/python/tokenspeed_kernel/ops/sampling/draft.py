@@ -27,6 +27,7 @@ from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 DRAFT_SAMPLE_BLOCK = 1024
+CANONICAL_DRAFT_BLOCK = 2048
 
 
 @dataclass(frozen=True)
@@ -81,7 +82,10 @@ def draft_sample_workspace(
         canonical = CanonicalDraftSampleWorkspace(
             torch.empty(max_rows, dtype=torch.float32, device=device),
             torch.empty(
-                (max_rows, (vocab_size + 2047) // 2048),
+                (
+                    max_rows,
+                    (vocab_size + CANONICAL_DRAFT_BLOCK - 1) // CANONICAL_DRAFT_BLOCK,
+                ),
                 dtype=torch.int32,
                 device=device,
             ),
@@ -92,11 +96,16 @@ def draft_sample_workspace(
             torch.empty(shape, dtype=torch.float32, device=device),
             torch.empty(max_rows, dtype=torch.int64, device=device),
         )
-    tiles = (vocab_size + DRAFT_SAMPLE_BLOCK - 1) // DRAFT_SAMPLE_BLOCK
+    # Canonical sampling uses its own reductions; retain only the row capacity.
+    tiles = (
+        (vocab_size + DRAFT_SAMPLE_BLOCK - 1) // DRAFT_SAMPLE_BLOCK
+        if probability_order == "tiled"
+        else 0
+    )
     return DraftSampleWorkspace(
         torch.empty((max_rows, tiles, 3), dtype=torch.float32, device=device),
         torch.empty((max_rows, tiles), dtype=torch.int32, device=device),
-        torch.empty((max_rows, 2), dtype=torch.float32, device=device),
+        torch.empty((max_rows, 2 if tiles else 0), dtype=torch.float32, device=device),
         probability_order,
         canonical,
     )
@@ -151,6 +160,8 @@ def draft_sample_and_record(
     """
     if logits.ndim not in (2, 3):
         raise ValueError("draft logits must have shape [B, V] or [S, B, V]")
+    if bias is not None and bias.shape != logits.shape:
+        raise ValueError("draft bias must have the same shape as logits")
     bs = logits.shape[-2]
     steps = 1 if logits.ndim == 2 else logits.shape[0]
     expected = (bs,) if logits.ndim == 2 else (bs, steps)

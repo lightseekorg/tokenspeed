@@ -152,6 +152,25 @@ def _check_lazy_buffers():
         )
 
     prepare(2)
+    metadata = dsa.forward_decode_metadata
+    pointers = (
+        metadata._dsa_seq_lens_2d.data_ptr(),
+        metadata._dsa_kv_seq_lens.data_ptr(),
+    )
+    plan = metadata._dsa_plan
+    for num_extends in (1, 0, 2, 1):
+        lengths.add_(1)
+        dsa._publish_k_row_indexer_rows(metadata, lengths, 2, num_extends=num_extends)
+        assert pointers == (
+            metadata._dsa_seq_lens_2d.data_ptr(),
+            metadata._dsa_kv_seq_lens.data_ptr(),
+        )
+        assert metadata._dsa_plan is plan
+        assert torch.equal(
+            metadata._dsa_seq_lens_2d.cpu().view(-1),
+            lengths[:2].cpu().repeat_interleave(8),
+        )
+    prepare(2)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()

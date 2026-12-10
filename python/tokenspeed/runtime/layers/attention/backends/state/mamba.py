@@ -729,6 +729,8 @@ class MambaAttnBackend(AttentionBackend):
         return tables
 
     def _verify_workspace_region(self):
+        # Copy tables and seed rows follow the pool whose state they address.
+        # Shape-only grids use the executor workspace and can exist before binding.
         pool = self.cache_pool
         if pool is None:
             return nullcontext()

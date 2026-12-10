@@ -22,14 +22,15 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.sampling.draft import DraftSampleWorkspace
+from tokenspeed_kernel.ops.sampling.draft import CANONICAL_DRAFT_BLOCK as BLOCK
+from tokenspeed_kernel.ops.sampling.draft import (
+    DraftSampleWorkspace,
+)
 from tokenspeed_kernel.ops.sampling.triton.gumbel import gumbel_sample_from_pools
 from tokenspeed_kernel.ops.sampling.triton.rejection import DRAFT_SAMPLE_OFFSET_SALT
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-
-BLOCK = 2048
 
 
 @triton.jit(do_not_specialize=["bs", "pool_rows", "width", "salt", "step"])

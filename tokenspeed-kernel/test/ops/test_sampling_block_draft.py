@@ -170,3 +170,32 @@ def test_block_matches_serial(
             run(0, count)
             run(1, count)
             check()
+
+
+@pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
+def test_block_bias_rejects_broadcasting(probability_order):
+    rows, steps, vocab = 2, 3, 16
+    logits = torch.zeros(steps, rows, vocab)
+    slots = torch.arange(rows, dtype=torch.int32)
+    workspace = draft_sample_workspace(
+        rows * steps, vocab, "cpu", probability_order=probability_order, pool_rows=rows
+    )
+    with pytest.raises(ValueError, match="same shape"):
+        draft_sample_and_record(
+            logits,
+            slots,
+            slots,
+            torch.ones(rows),
+            torch.ones(rows, dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int64),
+            torch.zeros(rows, dtype=torch.int32),
+            None,
+            torch.empty(rows, steps, vocab),
+            workspace,
+            step=0,
+            offset_scale=steps,
+            sentinel=3.0,
+            inverse_vocab_map=None,
+            bias=torch.zeros(rows, vocab),
+            out=torch.empty(rows, steps, dtype=torch.int64),
+        )

@@ -313,6 +313,9 @@ Gumbel-max and canonical argmax leaves, fusing parameter preparation, finite
 checks, mixed greedy rows and the direct pool write around them. The canonical
 recipe does not change the RNG counter layout or introduce an all-greedy path.
 It supports mapped vocabularies, biased logits and strided output columns.
+Bias must match the logits shape exactly, including the step dimension.
+Canonical workspaces allocate only canonical scratch; tiled reduction storage
+has zero columns and retains only the common row-capacity metadata.
 Both recipes dispatch through the sampling registry; a canonical request
 requires the `canonical_probability` feature, so an override cannot silently
 substitute a different probability reduction.

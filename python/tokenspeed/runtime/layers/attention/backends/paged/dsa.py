@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -1312,79 +1313,61 @@ class DSABackend(PagedAttentionBackend):
             num_extends=num_extends,
             for_graph_replay=for_graph_replay,
         )
-        metadata = self.forward_decode_metadata
-        if metadata._dsa_seq_lens_2d is None:
-            # First refresh at a lazily-built bs (no capture ran): allocate the
-            # per-token rows once on the dense leaf's per-bs view; later
-            # refreshes (and the drafter's re-anchor) rewrite them in place.
-            with persistent_workspace_region():
-                metadata._dsa_seq_lens_2d = _k_row_context_lengths(
-                    seq_lens[:bs], self.spec_num_tokens
-                ).contiguous()
-                metadata._dsa_plan = dsa_plan(
-                    seq_lens_2d=metadata._dsa_seq_lens_2d.view(
-                        bs, self.spec_num_tokens
-                    ),
-                    page_size=self.kernel_page_size,
-                )
-            self._publish_kv_seq_lens(metadata, bs)
-        elif metadata._dsa_kv_seq_lens is None:
-            self._publish_k_row_indexer_rows(metadata, seq_lens, bs, None)
-            self._publish_kv_seq_lens(metadata, bs)
-        else:
-            # A target verify's allocated causal KV rows ride the same launch.
-            self._publish_k_row_indexer_rows(
-                metadata, seq_lens, bs, metadata._dsa_kv_seq_lens
-            )
+        self._publish_k_row_indexer_rows(
+            self.forward_decode_metadata, seq_lens, bs, num_extends=num_extends
+        )
 
     def _publish_k_row_indexer_rows(
         self,
         metadata,
         seq_lens: torch.Tensor,
         bs: int,
-        causal_kv_seq_lens: torch.Tensor | None,
+        *,
+        num_extends: int,
     ) -> None:
-        """Rewrite the per-token indexer rows to ``seq_lens[:bs]`` (``k`` rows
-        per request) and refresh their plan, both in place: fixed shapes and
-        storage, so a captured graph replays the edit. ``causal_kv_seq_lens``,
-        a target verify's rows from :meth:`_publish_kv_seq_lens`, is rewritten
-        in the same launch; None leaves them alone."""
+        """Refresh per-bs context rows, causal KV lengths and the decode plan.
+
+        Decode and mixed forwards share retained storage. Only the first use
+        of a batch size allocates inside the persistent workspace region.
+        """
         k = self.spec_num_tokens
+        if metadata._dsa_seq_lens_2d is None:
+            with persistent_workspace_region():
+                metadata._dsa_seq_lens_2d = torch.empty(
+                    (bs * k, 1), device=seq_lens.device, dtype=torch.int32
+                )
         rows = metadata._dsa_seq_lens_2d
         if rows.shape[0] != bs * k:
             raise RuntimeError(
-                "DSA draft per-token rows do not match the decode batch: "
+                "DSA per-token rows do not match the decode batch: "
                 f"rows={rows.shape[0]}, requests={bs}, width={k}"
             )
+        if not self.is_draft and k > 1 and metadata._dsa_kv_seq_lens is None:
+            with persistent_workspace_region():
+                metadata._dsa_kv_seq_lens = torch.empty(
+                    bs * k, dtype=torch.int32, device=seq_lens.device
+                )
+        causal = metadata._dsa_kv_seq_lens
         expand_k_row_lengths(
             seq_lens[:bs],
-            None if causal_kv_seq_lens is None else metadata.seq_lens_k[:bs],
+            None if causal is None else metadata.seq_lens_k[:bs],
             k=k,
             context_out=rows.view(-1),
-            causal_out=causal_kv_seq_lens,
+            causal_out=causal,
         )
-        dsa_plan(
-            seq_lens_2d=rows.view(bs, k),
-            page_size=self.kernel_page_size,
-            out=metadata._dsa_plan,
+        # Mixed forwards plan only decode rows; all-extend keeps a placeholder.
+        plan_rows = rows.view(bs, k)
+        if num_extends < bs:
+            plan_rows = plan_rows[num_extends:]
+        region = (
+            persistent_workspace_region if metadata._dsa_plan is None else nullcontext
         )
-
-    def _publish_kv_seq_lens(self, metadata, bs: int) -> None:
-        """Publish the sparse decode core's per-token causal KV lengths for a
-        target verify. They derive from the dense leaf's ``seq_lens_k`` (its
-        verify-clamped copy, padded graph rows included), so they equal what
-        ``forward_sparse_decode`` would derive; written in place once
-        allocated, so a captured graph replays the edit."""
-        if self.is_draft or self.spec_num_tokens <= 1:
-            return
-        with persistent_workspace_region():
-            causal = _k_row_causal_lengths(
-                metadata.seq_lens_k[:bs], self.spec_num_tokens
+        with region():
+            metadata._dsa_plan = dsa_plan(
+                seq_lens_2d=plan_rows,
+                page_size=self.kernel_page_size,
+                out=metadata._dsa_plan,
             )
-        if metadata._dsa_kv_seq_lens is None:
-            metadata._dsa_kv_seq_lens = causal
-        else:
-            metadata._dsa_kv_seq_lens.copy_(causal)
 
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
         """Eagle chain step: one query row per request, so the plan is
@@ -1419,7 +1402,7 @@ class DSABackend(PagedAttentionBackend):
             )
         bs = metadata.seq_lens_k.numel()
         metadata.seq_lens_k.copy_(frontier[:bs])
-        self._publish_k_row_indexer_rows(metadata, frontier, bs, None)
+        self._publish_k_row_indexer_rows(metadata, frontier, bs, num_extends=0)
 
     def init_forward_metadata(
         self,
@@ -1501,26 +1484,9 @@ class DSABackend(PagedAttentionBackend):
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
         # after this init (the unified draft contract).
         if forward_mode.is_mixed() and not self.is_draft:
-            metadata = self.forward_decode_metadata
-            with persistent_workspace_region():
-                metadata._dsa_seq_lens_2d = _k_row_context_lengths(
-                    seq_lens, self.spec_num_tokens
-                ).contiguous()
-            self._publish_kv_seq_lens(metadata, bs)
-            if num_extends < bs:
-                # Decode rows only: skip the extend requests' per-token block.
-                seq_lens_2d = metadata._dsa_seq_lens_2d[
-                    num_extends * self.spec_num_tokens :
-                ]
-            else:
-                # The dsa_plan is unused, alias to full-batch seq_lens_2d to
-                # generate dsa_plan as a placeholder
-                seq_lens_2d = metadata._dsa_seq_lens_2d
-            with persistent_workspace_region():
-                metadata._dsa_plan = dsa_plan(
-                    seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
-                    page_size=self.kernel_page_size,
-                )
+            self._publish_k_row_indexer_rows(
+                self.forward_decode_metadata, seq_lens, bs, num_extends=num_extends
+            )
 
         self._prefill_page_table = None
         if num_extends > 0 and forward_mode.is_extend_or_mixed():

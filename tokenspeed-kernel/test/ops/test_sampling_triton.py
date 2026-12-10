@@ -139,7 +139,9 @@ def test_draft_sample_records_biased_rows_without_recompiling(
         for count in (1, 3, rows):
             run(count, 1)
     combined = logits + bias.to(dtype)
-    if probability_order == "canonical":
+    from tokenspeed_kernel.platform import current_platform
+
+    if probability_order == "canonical" and current_platform().is_nvidia:
         from tokenspeed_kernel.ops.sampling.flashinfer import softmax
 
         expected = softmax(combined.contiguous(), temperature=temperatures[slots, None])
