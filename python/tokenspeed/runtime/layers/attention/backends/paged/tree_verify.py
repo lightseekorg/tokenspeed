@@ -63,6 +63,65 @@ class TreeVerifyInputs:
         self.mask = mask
         self.num_nodes = num_nodes
         self.parent = parent
+        # A narrower verify of several requests (``pack``) forwards each
+        # request's leading ``rows`` nodes; their mask words and parents,
+        # request-major and contiguous.
+        self.narrow_mask = torch.zeros_like(mask)
+        self.narrow_parent = torch.full_like(parent, -1)
+        self._packed: tuple[int, int] | None = None
+
+    def _narrow(self, bs: int, rows: int) -> bool:
+        """Whether ``bs`` requests' leading ``rows`` nodes are not a prefix of
+        the window buffers (several requests, fewer rows than the window)."""
+        if rows == self.num_nodes or bs <= 1:
+            return False
+        if self._packed != (bs, rows):
+            raise RuntimeError(
+                f"a {rows}-row verify of {bs} requests reads tree metadata that "
+                f"was not packed (packed: {self._packed})"
+            )
+        return True
+
+    def pack(self, bs: int, rows: int) -> None:
+        """Gather ``bs`` requests' leading ``rows`` nodes' mask words and
+        parents into the narrow buffers (graph-capturable). Rows a request's
+        tree does not fill repeat the root and are never accepted; ancestor
+        order puts every verified node's ancestors among its leading rows."""
+        n = self.num_nodes
+        if rows > n:
+            raise ValueError(f"a {rows}-row verify exceeds the {n}-node window")
+        self.narrow_mask[: bs * rows].view(bs, rows).copy_(
+            self.mask[: bs * n].view(bs, n)[:, :rows]
+        )
+        self.narrow_parent.view(-1)[: bs * rows].view(bs, rows).copy_(
+            self.parent[:bs, :rows]
+        )
+        self._packed = (bs, rows)
+
+    def unpack(self) -> None:
+        """End a narrower verify: the window buffers apply again."""
+        self._packed = None
+
+    def row_mask(self, bs: int, rows: int) -> torch.Tensor:
+        """``[bs * rows]`` int64 mask words of each request's leading ``rows``
+        nodes, request-major."""
+        if self._narrow(bs, rows):
+            return self.narrow_mask[: bs * rows]
+        if rows != self.num_nodes and bs == 1:
+            return self.mask[:rows]
+        return self.mask[: bs * rows]
+
+    def row_ancestors(self, bs: int, rows: int) -> torch.Tensor:
+        """``[bs, rows]`` int64 ancestor masks of the leading ``rows`` nodes."""
+        if self._narrow(bs, rows):
+            return self.narrow_mask[: bs * rows].view(bs, rows)
+        return self.mask.view(-1, self.num_nodes)[:bs, :rows]
+
+    def row_parent(self, bs: int, rows: int) -> torch.Tensor:
+        """``[bs, rows]`` int32 parents of the leading ``rows`` nodes."""
+        if self._narrow(bs, rows):
+            return self.narrow_parent.view(-1)[: bs * rows].view(bs, rows)
+        return self.parent[:bs, :rows]
 
 
 class TreeDraftInputs:

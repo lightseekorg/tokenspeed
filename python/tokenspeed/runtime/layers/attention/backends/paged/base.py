@@ -211,24 +211,20 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         """The verify cascade when a tree is bound and this forward verifies
         (``q_len > 1``), else None; ``seq_lens`` include the window.
 
-        A narrower verify of one request (``q_len`` below the window,
-        ``EagleHarness.decode_graph_query_capacities``) forwards the window's
+        A narrower verify (``q_len`` below the window,
+        ``EagleHarness.decode_graph_query_capacities``) forwards each request's
         first ``q_len`` nodes, which see no later node; the window keys past
-        them, never written this round, are masked out.
+        them, never written this round, are masked out. Several requests read
+        the packed mask words (``TreeVerifyInputs.pack``).
         """
         if self.tree_verify is None or q_len <= 1:
             return None
         nodes = self.tree_verify.num_nodes
-        if q_len != nodes and bs != 1:
-            raise ValueError(
-                f"a {q_len}-row verify of a {nodes}-node window takes one request, "
-                f"not {bs}"
-            )
         return TreeCascadeRows(
             page_table=page_table,
             seq_lens=seq_lens,
             prefix_lens=self.tree_prefix_lens_buf[:bs],
-            mask=self.tree_verify.mask[: bs * q_len],
+            mask=self.tree_verify.row_mask(bs, q_len),
             rows=q_len,
             window=nodes,
         )
