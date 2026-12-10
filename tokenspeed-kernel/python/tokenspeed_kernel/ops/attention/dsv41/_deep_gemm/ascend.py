@@ -75,9 +75,9 @@ def _pack_queries(q, weights):
         packed = cache_pack(q.reshape(-1, 128), "index", None)
         codes = packed[:, :64].contiguous().view(torch.int8).view(tokens, heads, 64)
         scales = packed[:, 64:].contiguous().view(torch.int16)
-    # Ascend MQA loads BF16 weights on a 16-byte row stride.
+    # Ascend MQA reads the logical heads on a 16-byte row stride.
     if weights.stride(0) % 8 or weights.stride(1) != 1:
-        aligned = weights.new_empty((weights.shape[0], (heads + 7) // 8 * 8))
+        aligned = weights.new_zeros((weights.shape[0], (heads + 7) // 8 * 8))
         aligned[:, :heads].copy_(weights)
         weights = aligned[:, :heads]
     return (codes, scales), weights
@@ -466,7 +466,7 @@ def _deepselect(
         value_oob_fill_value=-float("inf"),
     )
     # The scan and scatter share the vector core's on-chip buffer. Cap a tile
-    # at 4096 entries, including when the candidate width grows to 2048.
+    # at 4096 entries. index_topk validates row and block capacities (512/2048).
     cols = triton.next_power_of_2(k)
     rows = min(8, 4096 // cols)
     _write_sorted_picks[(triton.cdiv(len(scores), rows),)](

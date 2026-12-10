@@ -87,9 +87,21 @@ if platform.is_ascend_950 and has_optional_package("tile_kernels"):
     from tokenspeed_kernel.thirdparty.ascend.paged_history import (
         ascend_tile_load_global_histories,
     )
+    from tokenspeed_kernel.thirdparty.ascend.swa_prefill import ascend_swa_prefill
     from tokenspeed_kernel.thirdparty.ascend.tile_kernels import (
         ascend_tile_index_query_rope_quant,
     )
+
+    register_kernel(
+        "attention",
+        "dsv41_swa_prefill_rows",
+        name="ascend_tile_swa_prefill_rows",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        traits={"simd_input": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_swa_prefill)
 
     register_kernel(
         "attention",

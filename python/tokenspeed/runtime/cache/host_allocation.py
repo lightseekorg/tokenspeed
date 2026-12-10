@@ -316,9 +316,11 @@ class _RegisteredHostBuffer(mmap.mmap):
         chunk_bytes: int,
         *,
         serialize: bool,
-        chunk_alignment_bytes: int,
-        min_chunk_bytes: int,
+        chunk_alignment_bytes: int = mmap.PAGESIZE,
+        min_chunk_bytes: int | None = None,
     ) -> None:
+        if min_chunk_bytes is None:
+            min_chunk_bytes = chunk_alignment_bytes
         pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
         with _host_register_lock() if serialize else nullcontext():
             try:
