@@ -81,8 +81,8 @@ it must never keep them from running:
   no load waits on a spinning launch.
 
 **A stuck wait stops the process.** One deadline, from the process groups'
-timeout minus a margin (computed once at startup and passed to the model's
-communication preparation), bounds every wait of a windowed launch together:
+timeout minus a margin (`in_kernel_wait_timeout_ns`, which the sampler
+broadcast's waits use too), bounds every wait of a windowed launch together:
 the barriers with the other ranks' launches at its start and end, and its
 window waits. Past it the launch traps, so a missing producer or a peer that
 never launches gives a GPU error instead of a hang. A launch on a complete

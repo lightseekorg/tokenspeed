@@ -2030,6 +2030,7 @@ def build_device_side(
         prepare_word_max,
         reserve_quantized_allreduce,
     )
+    from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2095,13 +2096,6 @@ def build_device_side(
         quantized_allreduce_widths.add(model_config.hidden_size)
         if draft_model_config is not None:
             quantized_allreduce_widths.add(draft_model_config.hidden_size)
-    timeout_s = (
-        server_args.distributed_timeout_seconds
-        if server_args.distributed_timeout_seconds is not None
-        else DistributedConfig.distributed_timeout_seconds
-    )
-    # In-kernel waits end before the process groups' timeout.
-    wait_timeout_ns = int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9)
     with startup_phase("communication.prepare"):
         # The quantized fused all-reduce's mailboxes join the Iris heap,
         # which the preparations below create.
@@ -2111,13 +2105,9 @@ def build_device_side(
                 hidden_size,
                 max_forward_tokens,
             )
-        target.prepare_communication_runtime(
-            max_forward_tokens, wait_timeout_ns=wait_timeout_ns
-        )
+        target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
-            draft.prepare_communication_runtime(
-                max_forward_tokens, wait_timeout_ns=wait_timeout_ns
-            )
+            draft.prepare_communication_runtime(max_forward_tokens)
         prepare_prefix_history_transport(
             server_args,
             model_config,
@@ -2201,7 +2191,7 @@ def build_device_side(
             one_hop = prepare_broadcast(
                 server_args.mapping.attn.tp_group,
                 cap_bytes,
-                wait_timeout_ns,
+                in_kernel_wait_timeout_ns(server_args.distributed_timeout_seconds),
                 backend=None,
             )
             if global_rank == server_args.mapping.attn.tp_group[0]:

@@ -6061,9 +6061,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
     def peer_weights_controller(self) -> MoEPeerWeights | None:
         return self.model.peer_weights
 
-    def prepare_communication_runtime(
-        self, max_num_tokens: int, *, wait_timeout_ns: int
-    ) -> bool:
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         shared_mlps = [
             layer.block_sparse_moe.shared_experts
             for layer in self.model.layers
@@ -6134,7 +6132,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             prepared = moe_comm.prepare(max_num_tokens) or prepared
         if attn_comm is not None:
             prepared = attn_comm.prepare_staged_projection(max_num_tokens) or prepared
-            prepared = attn_comm.prepare_row_junction(wait_timeout_ns) or prepared
+            prepared = attn_comm.prepare_row_junction() or prepared
             decode_rows = (
                 global_server_args_dict["max_num_seqs"]
                 // self.mapping.attn.dp_size
@@ -6968,14 +6966,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
             raise ValueError("Dense peer weights require a language model")
         return self.language_model.dense_weight_layers()
 
-    def prepare_communication_runtime(
-        self, max_num_tokens: int, *, wait_timeout_ns: int
-    ) -> bool:
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         if self.language_model is None:
             return False
-        return self.language_model.prepare_communication_runtime(
-            max_num_tokens, wait_timeout_ns=wait_timeout_ns
-        )
+        return self.language_model.prepare_communication_runtime(max_num_tokens)
 
     def get_embed_and_head(self):
         return self.language_model.get_embed_and_head()

@@ -415,17 +415,9 @@ def test_greedy_exchange_hook_skips_replicated_head(monkeypatch, cdna4):
     prepare = Mock(side_effect=AssertionError("must not prepare"))
     monkeypatch.setattr(deepseek_v41, "_prepare_iris_greedy_exchange", prepare)
     replicated = SimpleNamespace(weight=None)  # no num_embeddings_per_partition
-    assert (
-        _model_stub(replicated).prepare_communication_runtime(
-            4096, wait_timeout_ns=1770 * 10**9
-        )
-        is False
-    )
+    assert _model_stub(replicated).prepare_communication_runtime(4096) is False
     unsharded = _model_stub(replicated, tp_group=None)
-    assert (
-        unsharded.prepare_communication_runtime(4096, wait_timeout_ns=1770 * 10**9)
-        is False
-    )
+    assert unsharded.prepare_communication_runtime(4096) is False
 
 
 def test_greedy_exchange_hook_is_a_no_op_off_cdna4(monkeypatch):
@@ -436,20 +428,10 @@ def test_greedy_exchange_hook_is_a_no_op_off_cdna4(monkeypatch):
     monkeypatch.setattr(deepseek_v41, "_prepare_iris_greedy_exchange", prepare)
     _server_args(monkeypatch, 32)
     head = _vocab_parallel_head(_TP4_LOCAL_VOCAB)
-    assert (
-        _model_stub(head).prepare_communication_runtime(
-            4096, wait_timeout_ns=1770 * 10**9
-        )
-        is False
-    )
+    assert _model_stub(head).prepare_communication_runtime(4096) is False
     # A single-rank head has nothing to exchange, on CDNA4 too.
     monkeypatch.setattr(deepseek_v41, "current_platform", lambda: _platform(True))
-    assert (
-        _model_stub(head, tp_group=(0,)).prepare_communication_runtime(
-            1, wait_timeout_ns=1770 * 10**9
-        )
-        is False
-    )
+    assert _model_stub(head, tp_group=(0,)).prepare_communication_runtime(1) is False
 
 
 @pytest.mark.parametrize(
@@ -467,9 +449,7 @@ def test_greedy_exchange_hook_sizes_tp4(monkeypatch, requests, graph_requests):
     _server_args(monkeypatch, requests, graph_requests)
     group = (0, 1, 2, 3)
     model = _model_stub(_vocab_parallel_head(_TP4_LOCAL_VOCAB), group)
-    assert (
-        model.prepare_communication_runtime(4096, wait_timeout_ns=1770 * 10**9) is True
-    )
+    assert model.prepare_communication_runtime(4096) is True
     bound = max(requests, graph_requests)
     prepare.assert_called_once_with(
         group,
@@ -563,25 +543,21 @@ def test_greedy_exchange_target_then_draft_through_model_runner(monkeypatch):
 
     target = _model_stub(_vocab_parallel_head(_TP4_LOCAL_VOCAB), group)
     draft = _model_stub(_vocab_parallel_head(_TP4_LOCAL_VOCAB), group)
-    assert ModelRunner.prepare_communication_runtime(
-        runner(target), 4096, wait_timeout_ns=1770 * 10**9
-    )
+    assert ModelRunner.prepare_communication_runtime(runner(target), 4096)
     assert iris._word_maxes[group].max_rows == 32 * _VERIFY_WIDTH
     assert iris._pull_exchanges[group].max_bytes == 32 * _TP4_TILES * 8
     word_max, exchange = iris._word_maxes[group], iris._pull_exchanges[group]
     # The draft reuses the target's exchanges rather than installing again.
-    assert ModelRunner.prepare_communication_runtime(
-        runner(draft), 4096, wait_timeout_ns=1770 * 10**9
-    )
+    assert ModelRunner.prepare_communication_runtime(runner(draft), 4096)
     assert iris._word_maxes[group] is word_max
     assert iris._pull_exchanges[group] is exchange
     # A request that outgrows them fails loudly.
     _server_args(monkeypatch, 64)
     with pytest.raises(RuntimeError, match="Cannot grow"):
-        draft.prepare_communication_runtime(4096, wait_timeout_ns=1770 * 10**9)
+        draft.prepare_communication_runtime(4096)
     # A replaced global backend gets its own exchanges.
     _server_args(monkeypatch, 32)
     fresh, fresh_iris = _stub_backend()
     monkeypatch.setattr(comm_backend, "get_global_backend", lambda: fresh)
-    assert target.prepare_communication_runtime(4096, wait_timeout_ns=1770 * 10**9)
+    assert target.prepare_communication_runtime(4096)
     assert group in fresh_iris._word_maxes and group in fresh_iris._pull_exchanges

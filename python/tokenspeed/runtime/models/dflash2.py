@@ -644,9 +644,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
         return hidden_states
 
-    def prepare_communication_runtime(
-        self, max_num_tokens: int, *, wait_timeout_ns: int
-    ) -> bool:
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Prepare the draft's collectives, before cache sizing and graph
         capture: the fused reduce + norm of the regular layers' boundaries,
         then the draft monokernels' mailbox scratch on the Iris heap
@@ -655,8 +653,6 @@ class DFlash2DraftModel(DFlashDraftModel):
 
         Args:
             max_num_tokens: Most rows a forward carries.
-            wait_timeout_ns: Bound on the prepared kernels' in-kernel waits,
-                before the process groups' timeout; unused.
 
         Returns:
             Whether the draft prepared anything.

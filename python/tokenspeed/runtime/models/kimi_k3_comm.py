@@ -69,6 +69,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     prepare_all_reduce_fusion,
     prepare_all_reduce_lane,
 )
+from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
 from tokenspeed.runtime.layers.layernorm import RMSNorm, _get_process_group
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -379,16 +380,12 @@ class K3AttnComm:
         )
         return True
 
-    def prepare_row_junction(self, wait_timeout_ns: int) -> bool:
+    def prepare_row_junction(self) -> bool:
         """Reserve the buffers of the staged all-reduces whose rows their owners mix.
 
         Collective over the attention group, after ``prepare_staged_projection``,
         whose buffer stages the partials these junctions sum. Only a MoE that
         takes this rank's rows uses them.
-
-        Args:
-            wait_timeout_ns: Bound on a windowed junction launch's waits, past
-                which it traps.
 
         Returns:
             Whether the row junctions serve this group.
@@ -411,7 +408,9 @@ class K3AttnComm:
                 group,
                 staged[1],
                 self.hidden_size,
-                timeout_ns=wait_timeout_ns,
+                timeout_ns=in_kernel_wait_timeout_ns(
+                    global_server_args_dict["distributed_timeout_seconds"]
+                ),
             )
         logger.info(f"K3 AttnRes row junctions prepared through M={staged[1]}")
         return True

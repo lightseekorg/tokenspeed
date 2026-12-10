@@ -2041,7 +2041,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     target = SimpleNamespace(
         model=object(),
         prepare_multimodal_runtime=lambda: None,
-        prepare_communication_runtime=lambda tokens, wait_timeout_ns: None,
+        prepare_communication_runtime=lambda tokens: None,
     )
     monkeypatch.setattr(factory, "create_model_runner", lambda *a: (target, None))
     monkeypatch.setattr(device, "probe_arena_floor", lambda *a, **k: 8)
@@ -2051,8 +2051,6 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         # Read by communication.prepare: no quantized prefill all-reduce here.
         allreduce_quantization="none",
         chunked_prefill_size=8192,
-        # Read by communication.prepare: the default process group timeout.
-        distributed_timeout_seconds=None,
         attention_backend=None,
         drafter_attention_backend=None,
         disable_cudagraph_memory_reserve=not probe,

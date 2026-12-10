@@ -151,16 +151,16 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
     draft.config = config
     draft.model = SimpleNamespace(decoder=SimpleNamespace(block_sparse_moe=moe()))
 
-    assert target.prepare_communication_runtime(128, wait_timeout_ns=1770 * 10**9)
+    assert target.prepare_communication_runtime(128)
     state = K3AttnComm.iris_states[mapping.moe.tp_ep_group]
     for layer in layers:
         assert layer.k3_comm.iris_state is state
         assert layer.block_sparse_moe.iris_state is state
     prepare_tail.assert_called_once_with(128)
-    assert draft.prepare_communication_runtime(8, wait_timeout_ns=1770 * 10**9)
+    assert draft.prepare_communication_runtime(8)
     assert draft.model.decoder.block_sparse_moe.iris_state is state
-    assert target.prepare_communication_runtime(128, wait_timeout_ns=1770 * 10**9)
-    assert draft.prepare_communication_runtime(4, wait_timeout_ns=1770 * 10**9)
+    assert target.prepare_communication_runtime(128)
+    assert draft.prepare_communication_runtime(4)
     assert draft.model.decoder.block_sparse_moe.iris_state is state
     assert prepare.call_count == 1
     assert prepare_tail.call_args_list == [call(128), call(128)]
@@ -1124,7 +1124,13 @@ def test_the_row_junction_takes_every_windowed_partial(monkeypatch):
         (("tp", 8192), 8, 4, 2, False),
     ],
 )
-def test_prepare_row_junction(monkeypatch, staged, attn_tp, moe_tp, moe_ep, prepared):
+@pytest.mark.parametrize(
+    "timeout_s, timeout_ns",
+    [(None, 1770 * 10**9), (600, 570 * 10**9), (60, 30 * 10**9)],
+)
+def test_prepare_row_junction(
+    monkeypatch, staged, attn_tp, moe_tp, moe_ep, prepared, timeout_s, timeout_ns
+):
     from tokenspeed.runtime.distributed.mapping import Mapping
 
     module, comm = _staged_projection_comm(monkeypatch, staged)
@@ -1147,17 +1153,20 @@ def test_prepare_row_junction(monkeypatch, staged, attn_tp, moe_tp, moe_ep, prep
             self.max_rows = max_rows
 
     monkeypatch.setattr(module, "AttnResRowJunction", BuiltJunction)
-    assert comm.prepare_row_junction(1770 * 10**9) == prepared
+    monkeypatch.setitem(
+        module.global_server_args_dict, "distributed_timeout_seconds", timeout_s
+    )
+    assert comm.prepare_row_junction() == prepared
     if not prepared:
         assert not built and module.K3AttnComm.row_junction is None
         return
-    # The junction's waits take the bound the caller passes.
-    assert built == [("tp", 8192, 7168, 1770 * 10**9)]
+    # Window waits end before the process group's timeout: 30 s before, or at half a short one.
+    assert built == [("tp", 8192, 7168, timeout_ns)]
     # Later layers share the buffers; a wider staging buffer cannot grow them.
-    assert comm.prepare_row_junction(1770 * 10**9) and len(built) == 1
+    assert comm.prepare_row_junction() and len(built) == 1
     monkeypatch.setattr(module.K3AttnComm, "staged_projection", ("tp", 16384))
     with pytest.raises(RuntimeError, match="Cannot grow"):
-        comm.prepare_row_junction(1770 * 10**9)
+        comm.prepare_row_junction()
 
 
 if __name__ == "__main__":

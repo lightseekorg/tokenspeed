@@ -198,9 +198,9 @@ def _prepare_muse_backend(
         ),
     )
     prepare = MuseSparkForConditionalGeneration.prepare_communication_runtime
-    assert prepare(owner, max_num_tokens, wait_timeout_ns=1770 * 10**9)
+    assert prepare(owner, max_num_tokens)
     state = owner.model.iris_state
-    assert prepare(owner, max_num_tokens, wait_timeout_ns=1770 * 10**9)
+    assert prepare(owner, max_num_tokens)
     assert owner.model.iris_state is state
     assert projection.iris_state is state and moe.iris_state is state
     assert backend.get_prepared_all_gather(group, torch.bfloat16) is state.gather

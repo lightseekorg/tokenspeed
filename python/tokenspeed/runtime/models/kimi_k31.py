@@ -1184,12 +1184,8 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
         super().load_weights(weights)
         self._prepare_derived_weights()
 
-    def prepare_communication_runtime(
-        self, max_num_tokens: int, *, wait_timeout_ns: int
-    ) -> bool:
-        prepared = super().prepare_communication_runtime(
-            max_num_tokens, wait_timeout_ns=wait_timeout_ns
-        )
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+        prepared = super().prepare_communication_runtime(max_num_tokens)
         if self.language_model is not None:
             for layer in self.language_model.model.layers:
                 if isinstance(layer.self_attn, KimiK31SparseMLAAttention):

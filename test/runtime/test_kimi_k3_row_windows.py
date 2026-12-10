@@ -494,7 +494,7 @@ def _check_row_junction_survives_release() -> None:
         rank=dist.get_rank(), world_size=8, attn_tp_size=8, moe_tp_size=8
     )
     comm.hidden_size = H
-    assert comm.prepare_row_junction(60_000_000_000)
+    assert comm.prepare_row_junction()
     junction = K3AttnComm.row_junction
     with saver.named_region("executor_inputs"):
         cases = [_Junction(world, kind, 8113, 9) for kind in ("attention", "moe")]

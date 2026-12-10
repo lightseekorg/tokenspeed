@@ -789,9 +789,7 @@ class Inkling2ForConditionalGeneration(BaseCausalLM):
     ) -> Inkling2TextModel:
         return Inkling2TextModel(config.text_config, mapping, quant_config)
 
-    def prepare_communication_runtime(
-        self, max_num_tokens: int, *, wait_timeout_ns: int
-    ) -> bool:
+    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Build the decode chain's mailbox and the prefill's sequence-parallel
         buffers, and the decode monokernel's mailbox (eager, before
         capture)."""

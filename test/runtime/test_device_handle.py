@@ -191,7 +191,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
     model = SimpleNamespace(
         model=SimpleNamespace(),
         prepare_multimodal_runtime=lambda: None,
-        prepare_communication_runtime=lambda count, wait_timeout_ns: None,
+        prepare_communication_runtime=lambda count: None,
     )
     pools = []
     group = CacheGroupSpec(
@@ -272,8 +272,6 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         # Read by communication.prepare: no quantized prefill all-reduce here.
         allreduce_quantization="none",
         chunked_prefill_size=8192,
-        # Read by communication.prepare: the default process group timeout.
-        distributed_timeout_seconds=None,
         attention_backend=None,
         drafter_attention_backend=None,
         disable_cudagraph_memory_reserve=not reserve,
