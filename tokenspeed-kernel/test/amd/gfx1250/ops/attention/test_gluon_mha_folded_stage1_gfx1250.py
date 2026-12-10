@@ -134,3 +134,49 @@ def test_few_split_draft_grids_take_the_gluon_stage1(monkeypatch, requests):
         q, k, v, out, table, lens, rows, PAGE, WINDOW_LEFT, 0, DIM**-0.5
     )
     assert calls == ([splits] if routed else [])
+
+
+@pytest.mark.parametrize("rows", [5, 7])
+def test_startup_warmup_prepares_the_stage1_of_every_request_count(rows):
+    # Eager rounds (a prefill round's draft block) decode at their own request
+    # count, up to the speculative --max-num-seqs default of 80, and the counts
+    # choose different stage-1 launches. One warmup decode must compile them
+    # all, over a fixed cache pool and table as the drafter's backend holds.
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx1250.attention.mha import (
+        folded_merge,
+        folded_stage1,
+    )
+    from utils import assert_warmup_covers
+
+    most, seq_len = 80, 2053
+    q_all, k, v, table, lens = _problem([seq_len] * most, rows, seed=rows)
+
+    def run(requests, warm=False):
+        q = q_all[: requests * rows].clone()
+        out = torch.empty_like(q)
+        with kernel_warmup(enabled=warm):
+            decode.decode_attention_fwd_folded(
+                q,
+                k,
+                v,
+                out,
+                table[:requests],
+                lens[:requests],
+                rows,
+                PAGE,
+                WINDOW_LEFT,
+                0,
+                DIM**-0.5,
+            )
+
+    assert_warmup_covers(
+        (
+            decode._fwd_folded_kernel_stage1,
+            folded_stage1.gluon_mha_folded_stage1_gfx1250,
+            folded_merge.gluon_mha_folded_merge_gfx1250,
+        ),
+        lambda: run(8, warm=True),
+        run,
+        range(1, most + 1),
+    )
