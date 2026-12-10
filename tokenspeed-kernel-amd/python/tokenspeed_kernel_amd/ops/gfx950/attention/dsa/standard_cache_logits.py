@@ -1907,6 +1907,7 @@ def _multi_row_index_k_scores_body(
     BATCH_PAD: gl.constexpr = 0,
     RUN_CHUNK_N: gl.constexpr = 0,
     RUN_NUM_STAGES: gl.constexpr = 0,
+    ROW_RELATIVE: gl.constexpr = False,
 ):
     # Program (i, j): rows i on chunk j; positive key scales apply after the head sum.
     # BATCH_PAD (decode rows with explicit lengths): programs take the runs of
@@ -1919,6 +1920,8 @@ def _multi_row_index_k_scores_body(
     # block_table each row's compact pages, which start at column 0 and are a
     # prefix of a later row's of its request. Each request's rows in the block
     # score their last row's pages.
+    # ROW_RELATIVE (prefill rows) stores a row's key starts + j at its logits
+    # column j.
     NUM_WARPS: gl.constexpr = WARPS_M * WARPS_N
     row_block = gl.program_id(0)
     split = gl.program_id(1)
@@ -2113,6 +2116,9 @@ def _multi_row_index_k_scores_body(
         query_scale_1 = query_scale_0
 
     row_offsets = rows.to(gl.int64) * logits_stride
+    if ROW_RELATIVE:
+        tl.static_assert(not IS_DECODE and not ROW_RUNS)
+        row_offsets -= starts.to(gl.int64)
     if ROW_RUNS:
         tl.static_assert(not CHUNK_LOOP and not IS_DECODE)
         no_request = 2147483647
@@ -2533,6 +2539,7 @@ def gluon_dsa_prefill_topk_fp8_rows_gfx950(
     Q_FORMAT: gl.constexpr,
     USE_BUFFER_LOAD: gl.constexpr,
     USE_BUFFER_STORE: gl.constexpr,
+    ROW_RELATIVE: gl.constexpr = False,
 ):
     """Prefill scorer over a scaled (fp8_scaled or mxfp4) paged plane.
 
@@ -2543,7 +2550,8 @@ def gluon_dsa_prefill_topk_fp8_rows_gfx950(
     ``Q_FORMAT`` is ``"fp8_e4m3"`` (FP32 ``q_scales[row, head]``, keys
     multiplied as E4M3), ``"mxfp4"`` (E2M1 ``q`` code bytes and one int32
     word of UE8M0 ``q_scales[row, head]``, over mxfp4 pages) or ``"bf16"``
-    (``q_scales`` unused).
+    (``q_scales`` unused). ``ROW_RELATIVE`` stores row ``i``'s workspace row
+    ``row_starts[i] + j`` at its logits column ``j``.
     """
     _multi_row_index_k_scores_body(
         q,
@@ -2586,6 +2594,7 @@ def gluon_dsa_prefill_topk_fp8_rows_gfx950(
         USE_BUFFER_LOAD,
         USE_BUFFER_STORE,
         False,
+        ROW_RELATIVE=ROW_RELATIVE,
     )
 
 

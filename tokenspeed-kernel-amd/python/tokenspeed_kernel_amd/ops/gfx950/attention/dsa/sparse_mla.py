@@ -172,6 +172,7 @@ _GFX950_XCDS = 8
 # The ascending-order pass ranks 2^18 positions per bitmap segment.
 _SORT_TOPK_SEGMENT_WORDS = 8192
 _SORT_TOPK_NUM_WARPS = 16
+_OFFSET_SELECTED_NUM_WARPS = 4
 # BF16 prefill query rows per program, by head count; 64 KiB LDS fits two per CU.
 _BF16_PREFILL_ROWS = {32: 8, 64: 4}
 _BF16_PREFILL_BLOCK_N = 64
@@ -7593,6 +7594,17 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     )
 
 
+@gluon.jit(do_not_specialize_on_alignment=("row_starts",))
+def _offset_selected_rows_kernel(out, row_starts, out_stride, TOPK: gl.constexpr):
+    """Add each row's first workspace row to its selected columns, -1 kept."""
+    row = gl.program_id(0)
+    layout: gl.constexpr = _vector_layout(gl.num_warps(), TOPK // (64 * gl.num_warps()))
+    selected_ptrs = out + row * out_stride + gl.arange(0, TOPK, layout=layout)
+    selected = gl.load(selected_ptrs)
+    start = gl.load(row_starts + row)
+    gl.store(selected_ptrs, gl.where(selected >= 0, selected + start, selected))
+
+
 def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -7613,6 +7625,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     index_k_format: str = "fp8_scaled",
     warm_variants: bool = False,
     slot_order: str,
+    candidate_lens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score workspace rows of fp8_scaled pages and return top-k row ids.
 
@@ -7625,7 +7638,11 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     ``warm_variants`` also compiles, without launching, the scorer tiles
     and selection kernels other prefill batches pick (startup warmup).
     ``slot_order`` is ``"selection"`` (the selection's own order) or
-    ``"sorted"`` (each row's ids ascending).
+    ``"sorted"`` (each row's ids ascending). ``candidate_lens_cpu``, the
+    host copy of ``row_ends - row_starts``, narrows the logits to the
+    longest row where that is at most half the workspace, as when the rows'
+    sequences each see their own history: ``max_logits_bytes`` then takes
+    as many rows per launch as for one sequence.
     """
     del index_k_fp8, index_k_scale
     _check_slot_order(slot_order)
@@ -7649,9 +7666,19 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
         lens_out.zero_()
         return out, lens_out
 
+    # Row-relative logits store each row's scores from its first workspace row.
+    logits_width = workspace_rows
+    if candidate_lens_cpu is not None:
+        longest = int(candidate_lens_cpu.max())
+        if 0 < longest and 2 * longest <= workspace_rows:
+            logits_width = longest
+    row_relative = logits_width < workspace_rows
+    topk_starts, topk_ends = row_starts, row_ends
+    if row_relative:
+        topk_starts, topk_ends = torch.zeros_like(row_starts), row_ends - row_starts
     max_query_rows = q.shape[0]
     if max_logits_bytes is not None:
-        max_query_rows = max(1, int(max_logits_bytes) // (workspace_rows * 4))
+        max_query_rows = max(1, int(max_logits_bytes) // (logits_width * 4))
         # Even launches, not full ones and a remainder too short to fill the GPU.
         max_query_rows = triton.cdiv(
             q.shape[0], triton.cdiv(q.shape[0], max_query_rows)
@@ -7668,10 +7695,13 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
         logits = torch.empty(
-            (end - start, workspace_rows), dtype=torch.float32, device=q.device
+            (end - start, logits_width), dtype=torch.float32, device=q.device
         )
         tile = _fp8_rows_prefill_tile(tiles, end - start, workspace_rows, q.device)
-        for variant in tiles if warm_variants else (tile,):
+        variants = ((tile, row_relative),)
+        if warm_variants:
+            variants = tuple((t, r) for t in tiles for r in (False, True))
+        for variant, relative in variants:
             rows_per_program, block_n, chunk_n, num_stages = variant
             grid = (
                 triton.cdiv(end - start, rows_per_program),
@@ -7679,7 +7709,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
             )
             launch = (
                 gluon_dsa_prefill_topk_fp8_rows_gfx950[grid]
-                if variant == tile
+                if (variant, relative) == (tile, row_relative)
                 else partial(gluon_dsa_prefill_topk_fp8_rows_gfx950.warmup, grid=grid)
             )
             launch(
@@ -7715,18 +7745,32 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
                 Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
                 USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
                 USE_BUFFER_STORE=logits.nbytes < 2**31,
+                ROW_RELATIVE=relative,
                 num_warps=_BF16_PREFILL_NUM_WARPS,
                 waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
             )
         _dsa_topk_indices(
             logits,
-            row_starts[start:end],
-            row_ends[start:end],
+            topk_starts[start:end],
+            topk_ends[start:end],
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
             warm_variants=warm_variants,
         )
+        if row_relative or warm_variants:
+            offset = (
+                _offset_selected_rows_kernel[(end - start,)]
+                if row_relative
+                else partial(_offset_selected_rows_kernel.warmup, grid=(end - start,))
+            )
+            offset(
+                out[start:end],
+                row_starts[start:end],
+                out.stride(0),
+                TOPK=topk,
+                num_warps=_OFFSET_SELECTED_NUM_WARPS,
+            )
         if slot_order == "sorted" and workspace_rows > topk:
             # A row of at most topk candidates already selects them in order.
             _sort_topk_rows(
