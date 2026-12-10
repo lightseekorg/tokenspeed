@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.attention import gdn as gdn_module
 from tokenspeed_kernel.ops.attention.gdn import (
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
     GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
+    GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16,
     GdnCheckpointLayout,
     GdnChunkPrefillResult,
     GdnStateCheckpoints,
@@ -39,6 +40,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_retained_replay_supported,
+    gdn_tree_verify_chunked_min_nodes,
     gdn_tree_verify_needs_node_states,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import set_total_chunks_hint
@@ -1748,6 +1750,28 @@ def _branch_points(parents: list[int]) -> set[int]:
     return {p for t, p in enumerate(parents) if p >= 0 and t != p + 1}
 
 
+@pytest.mark.parametrize(
+    "state_dtype,q_dtype,minimum",
+    [
+        (torch.bfloat16, torch.bfloat16, GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16),
+        # Only bf16 q and state take the raw-MMA path the bf16 minimum is measured on.
+        (torch.bfloat16, torch.float16, GDN_TREE_VERIFY_CHUNKED_MIN_NODES),
+        (torch.float32, torch.bfloat16, GDN_TREE_VERIFY_CHUNKED_MIN_NODES),
+        (torch.float16, torch.float16, GDN_TREE_VERIFY_CHUNKED_MIN_NODES),
+    ],
+)
+def test_gdn_tree_verify_chunked_min_nodes_keys_on_q_and_state(
+    state_dtype, q_dtype, minimum
+):
+    assert gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype) == minimum
+    assert gdn_tree_verify_needs_node_states(
+        minimum - 1, state_dtype=state_dtype, q_dtype=q_dtype
+    )
+    assert not gdn_tree_verify_needs_node_states(
+        minimum, state_dtype=state_dtype, q_dtype=q_dtype
+    )
+
+
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
     device: str, state_dtype: torch.dtype, require, monkeypatch
@@ -1760,7 +1784,7 @@ def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
     monkeypatch.setattr(
         gdn_module,
         "gdn_tree_verify_chunked_min_nodes",
-        lambda state_dtype: GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1,
+        lambda state_dtype, q_dtype: GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1,
     )
 
     T = 6
@@ -1922,7 +1946,7 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
             out_idx,
         )
     buffer = None
-    if gdn_tree_verify_needs_node_states(T, state_dtype=pool.dtype):
+    if gdn_tree_verify_needs_node_states(T, state_dtype=pool.dtype, q_dtype=q.dtype):
         buffer = torch.empty(B, T, *pool.shape[1:], device=q.device, dtype=pool.dtype)
     return (
         gdn_decode_mtp(

@@ -386,7 +386,9 @@ def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
     reads = torch.arange(bs, device="cuda", dtype=torch.int32)
     chain = torch.tensor([[(2 << t) - 1 for t in range(nodes)]] * bs, device="cuda")
     states = None
-    if gdn_tree_verify_needs_node_states(nodes, state_dtype=state.dtype):
+    if gdn_tree_verify_needs_node_states(
+        nodes, state_dtype=state.dtype, q_dtype=projection.dtype
+    ):
         states = torch.empty(bs, nodes, value_heads, dim, dim, device="cuda")
     written = {
         "rows": projection,
