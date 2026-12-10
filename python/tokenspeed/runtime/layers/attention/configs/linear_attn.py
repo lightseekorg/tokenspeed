@@ -32,9 +32,40 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+import torch
+
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+# The narrowest width a batched draft-tree verify packs (EAGLE-Harness
+# ``_BATCH_MIN_VERIFY_WIDTH``); narrower widths run padded to it.
+PACKED_TREE_VERIFY_MIN_NODES = 4
+
+
+def tree_node_state_nodes(
+    num_nodes: int, *, state_dtype: torch.dtype, q_dtype: torch.dtype
+) -> int:
+    """Node states per request a ReplaySSM draft tree of ``num_nodes`` nodes
+    with ``q_dtype`` q/k over a ``state_dtype`` state keeps: the widest of its
+    full and packed verify widths that verifies step by step
+    (``gdn_tree_verify_needs_node_states``), 0 if none does. Platforms with
+    device-side graph launch verify the full window only (no packed widths)."""
+    from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_device_chain_available,
+    )
+
+    dtypes = dict(state_dtype=state_dtype, q_dtype=q_dtype)
+    if gdn_tree_verify_needs_node_states(num_nodes, **dtypes):
+        return num_nodes
+    if (
+        num_nodes > PACKED_TREE_VERIFY_MIN_NODES
+        and gdn_tree_verify_needs_node_states(PACKED_TREE_VERIFY_MIN_NODES, **dtypes)
+        and not eagle_harness_device_chain_available()
+    ):
+        return PACKED_TREE_VERIFY_MIN_NODES
+    return 0
 
 
 @dataclass(kw_only=True)
