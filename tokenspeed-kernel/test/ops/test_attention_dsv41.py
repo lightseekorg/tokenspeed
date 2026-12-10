@@ -34,6 +34,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
 )
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 _LAYOUTS = {
@@ -48,6 +49,18 @@ def device():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA/ROCm")
     return torch.device("cuda:0")
+
+
+def _kernel_query(q):
+    """The query as the selected attention scores it, in FP32.
+
+    gfx950 rounds it to MXFP8 by the SWA cache's rule (E4M3, a power-of-two
+    scale per 32 dims).
+    """
+    if not current_platform().is_cdna4:
+        return q.float()
+    _, rounded = torch_dsv41_cache_quantize(q.reshape(-1, 512), "swa")
+    return rounded.reshape(q.shape).to(q.device)
 
 
 def _make_cache(x, fmt):
@@ -308,7 +321,7 @@ def test_selected_attention_joint_sink_masking_and_chunking(device, heads, with_
             & (slots < cache.shape[0] * 64)
         )
     kv, valid = torch.cat(parts, dim=1), torch.cat(masks, dim=1)
-    logits = torch.bmm(q.float(), kv.transpose(1, 2)) * 512**-0.5
+    logits = torch.bmm(_kernel_query(q), kv.transpose(1, 2)) * 512**-0.5
     logits.masked_fill_(~valid[:, None], -torch.inf)
     logits = torch.cat((logits, sink[None, :, None].expand(5, -1, 1)), dim=-1)
     expected = torch.bmm(logits.softmax(dim=-1)[..., :-1], kv).bfloat16()
@@ -368,7 +381,7 @@ def test_selected_attention_full_width_online_stability(device):
     kv = (
         torch.cat((swa_ref, global_ref)).to(device=device, dtype=torch.bfloat16).float()
     )
-    logits = (q.float() @ kv.T) * 512**-0.5
+    logits = (_kernel_query(q) @ kv.T) * 512**-0.5
     probabilities = torch.cat(
         (logits, sink[None, :, None].expand(2, -1, 1)), dim=-1
     ).softmax(dim=-1)

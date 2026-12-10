@@ -2465,7 +2465,8 @@ Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
 
 #### Contract
 
-- BF16 queries `(tokens, heads, 512)`, any head count; FP32 sinks. Caches are
+- BF16 queries `(tokens, heads, 512)`, any head count, scored as MXFP8 (see
+  below); FP32 sinks. Caches are
   uint8 `[pages, 64, 528]` / `[pages, 64, 288]` views with contiguous page
   bytes and 16-byte aligned page strides (arena padding allowed).
 - Slots and lengths follow `dsv41.selected_attention`: holes, out-of-range
@@ -2476,13 +2477,24 @@ Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
 #### Algorithm
 
 A four-wave workgroup owns one query row, up to 64 heads and a contiguous share
-of the row's 64-row tiles (SWA tiles, then global tiles). Each wave loads 16
-contiguous bytes of a row per lane, dequantizes with the CDNA4 scaled
-conversions (`v_cvt_scalef32_pk_bf16_fp8`; E2M1 through
-`v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale) into BF16 rows
-in LDS, and the waves split the tile's rows for QK and the head dims for PV
-(16x16x32 BF16 MFMA). Slots are prefetched two tiles ahead and rows one tile
-ahead.
+of the row's 64-row tiles (SWA tiles, then global tiles). The waves split the
+tile's rows for QK and the head dims for PV. Slots are prefetched two tiles
+ahead and rows one tile ahead.
+
+The query is quantized in the kernel to MXFP8, as in ATOM's A8W4 attention:
+E4M3 values and an E8M0 scale `2^ceil(log2(amax / 448))` per 32 dims (amax
+floored at 1e-4, the SWA cache's rule).
+
+- SWA rows load straight into the scaled-MFMA B layout (a lane holds 32
+  contiguous E4M3 bytes of a row and their one E8M0 scale). QK runs on
+  `v_mfma_scale_f32_16x16x128_f8f6f4` with the MXFP8 query. The same
+  registers dequantize to BF16 (`v_cvt_scalef32_pk_bf16_fp8`) for the PV
+  tile in LDS.
+- Global rows load 16 contiguous bytes a lane and dequantize E2M1 through
+  `v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale into BF16 in
+  LDS. The per-16 E4M3 scales do not fit the scaled MFMA, so QK runs on the
+  16x16x32 BF16 MFMA with the MXFP8 query upcast to BF16 (exact).
+- PV runs on the 16x16x32 BF16 MFMA.
 
 The decode layout pads queries to 64/128 heads with zero rows. A 16-head
 group whose query is all zero scores exactly zero, so its output is

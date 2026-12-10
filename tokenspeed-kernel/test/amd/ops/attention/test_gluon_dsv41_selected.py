@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.dsv41 import torch_dsv41_cache_quantize
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
@@ -60,6 +61,18 @@ def test_fused_gluon_is_selected_on_supported_amd(op, traits):
     else:
         pytest.skip("AMD fused selected attention")
     assert _selected_name(op, traits) == f"gluon_{op}_{arch}"
+
+
+def _kernel_query(q):
+    """The query as the selected attention scores it, in FP32.
+
+    gfx950 rounds it to MXFP8 by the SWA cache's rule (E4M3, a power-of-two
+    scale per 32 dims).
+    """
+    if not current_platform().is_cdna4:
+        return q.float()
+    _, rounded = torch_dsv41_cache_quantize(q.reshape(-1, 512), "swa")
+    return rounded.reshape(q.shape).to(q.device)
 
 
 def _make_cache(x, fmt):
@@ -123,7 +136,7 @@ def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
             & (slots < cache.shape[0] * 64)
         )
     kv, valid = torch.cat(parts, dim=1), torch.cat(masks, dim=1)
-    logits = torch.bmm(q.float(), kv.transpose(1, 2)) * 512**-0.5
+    logits = torch.bmm(_kernel_query(q), kv.transpose(1, 2)) * 512**-0.5
     logits.masked_fill_(~valid[:, None], -torch.inf)
     logits = torch.cat((logits, sink[None, :, None].expand(5, -1, 1)), dim=-1)
     expected = torch.bmm(logits.softmax(dim=-1)[..., :-1], kv).bfloat16()
@@ -219,7 +232,7 @@ def _gather_softmax(q, sink, segments):
             & (slots < cache.shape[0] * 64)
         )
     kv, valid = torch.cat(parts, dim=1), torch.cat(masks, dim=1)
-    logits = torch.bmm(q.float(), kv.transpose(1, 2)) * 512**-0.5
+    logits = torch.bmm(_kernel_query(q), kv.transpose(1, 2)) * 512**-0.5
     logits.masked_fill_(~valid[:, None], -torch.inf)
     sinks = sink[None, :, None].expand(q.shape[0], -1, 1)
     probs = torch.cat((logits, sinks), dim=-1).softmax(dim=-1)[..., :-1]

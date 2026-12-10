@@ -754,7 +754,8 @@ def selected_attention(
     """Joint SWA/global softmax with one zero-valued sink, returning BF16.
 
     Args:
-        q: Post-RoPE BF16 [T, H, 512]; used unchanged, without an added Q norm.
+        q: Post-RoPE BF16 [T, H, 512], without an added Q norm. The gfx950
+            paged kernel scores it as MXFP8 (E8M0 scale per 32 dims).
         swa_cache: This layer's strided uint8 [pages, 64, R] SWA field.
         swa_slots: Int32/int64 [T, W_swa] physical slots, normally W_swa=128.
         swa_lens: Int32/int64 [T] active prefix lengths; negative slots within

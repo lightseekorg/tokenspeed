@@ -24,6 +24,11 @@ Reads page-planar SWA (E4M3/E8M0, 528B) and global (E2M1/E4M3, 288B) caches
 directly. One online softmax includes both segments and a single sink. This
 replaces the portable gather-then-``dsv41_dense_prefill`` path.
 
+Like ATOM's A8W4 attention, the query is quantized in the kernel to MXFP8
+(E4M3 values, an E8M0 scale per 32 dims). SWA scores run on the scaled FP8
+MFMA over the cache bytes as stored; global scores run in BF16 on the
+dequantized E2M1 rows and the MXFP8-rounded query. P @ V stays BF16.
+
 A workgroup owns one query row, up to 64 heads and a contiguous share of the
 row's selected tiles, so each selected row is loaded and dequantized once per
 16-head group that needs it. Head groups whose queries are all zero (the
@@ -75,36 +80,115 @@ def _tile_slots(slots, slot_row, tile_idx, length, width, capacity, TILE_K, LAYO
 
 
 @gluon.jit
-def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
-    """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
+def _load_swa_keys(
+    cache,
+    slot,
+    valid,
+    page_stride,
+    KEY_LAYOUT: gl.constexpr,
+    SCALE_LAYOUT: gl.constexpr,
+):
+    """Load SWA rows as scaled-MFMA B operands.
 
-    A lane owns 16 contiguous value bytes of a row (one dwordx4). Chunk ``c``
-    covers dims ``16c..16c+15``, whose E8M0 scale is byte ``c // 2``. Invalid
+    Returns the E4M3 keys [512, TILE_K] and their E8M0 scales [TILE_K, 16].
+    A lane holds 32 contiguous dims of a row and their one scale. Invalid
     rows (clamped to slot 0) load zero values.
     """
-    scale_layout: gl.constexpr = gl.SliceLayout(2, RAW_LAYOUT)
     page_base = (slot // 64).to(tl.int64) * page_stride
     row = slot % 64
-    chunks = gl.arange(0, 32, layout=gl.SliceLayout(0, scale_layout))
-    lanes = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
-    value_offsets = (
-        (page_base + row * 512)[:, None, None]
-        + (chunks * 16)[None, :, None]
-        + lanes[None, None, :]
+    dims = gl.arange(0, 512, layout=gl.SliceLayout(1, KEY_LAYOUT))
+    keys = gl.load(
+        cache + (page_base + row * 512)[None, :] + dims[:, None],
+        mask=valid[None, :],
+        other=0,
     )
-    scale_offsets = (page_base + 64 * 512 + row * 16)[:, None] + (chunks // 2)[None, :]
-    values = gl.load(cache + value_offsets, mask=valid[:, None, None], other=0)
-    return values, gl.load(cache + scale_offsets)
+    scale_base = gl.convert_layout(
+        page_base + 64 * 512 + row * 16, gl.SliceLayout(1, SCALE_LAYOUT)
+    )
+    groups = gl.arange(0, 16, layout=gl.SliceLayout(0, SCALE_LAYOUT))
+    scales = gl.load(cache + scale_base[:, None] + groups[None, :])
+    return keys.to(gl.float8e4nv, bitcast=True), scales
 
 
 @gluon.jit
-def _dequant_swa_rows(values, scales):
-    """E4M3 times E8M0 scale into BF16 [TILE_K, 512]."""
-    scales, values = gl.broadcast(scales[:, :, None], values)
-    kv = gl.amd.cdna4.scaled_upcast(
-        values.to(gl.float8e4nv, bitcast=True), scales, gl.bfloat16
+def _dequant_swa_keys(keys, scales, TILE_K: gl.constexpr):
+    """E4M3 keys [512, TILE_K] times E8M0 scales [TILE_K, 16] into BF16
+    [TILE_K, 512], in the registers the keys were loaded to."""
+    keys = keys.reshape([16, 32, TILE_K])
+    scales = gl.convert_layout(
+        scales.permute([1, 0]), gl.SliceLayout(1, keys.type.layout)
     )
-    return kv.reshape([kv.shape[0], 512])
+    scales, keys = gl.broadcast(scales[:, None, :], keys)
+    kv = gl.amd.cdna4.scaled_upcast(keys, scales, gl.bfloat16)
+    return kv.reshape([512, TILE_K]).permute([1, 0])
+
+
+@gluon.jit
+def _query_mxfp8(q_row, stride_q_h, head0, num_heads, BLOCK_H, GROUP_LAYOUT):
+    """Quantize BF16 query heads [BLOCK_H, 512] to MXFP8 [BLOCK_H, 16, 32].
+
+    The scale is the E8M0 power of two ceil(log2(amax / 448)) of each 32-dim
+    group (amax floored at 1e-4), as the SWA cache rows use. Returns the E4M3
+    codes, the biased exponents and the FP32 scales.
+    """
+    heads = head0 + gl.arange(
+        0, BLOCK_H, layout=gl.SliceLayout(1, gl.SliceLayout(2, GROUP_LAYOUT))
+    )
+    groups = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(2, GROUP_LAYOUT)))
+    dims = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, GROUP_LAYOUT)))
+    x = gl.load(
+        q_row
+        + heads[:, None, None].to(tl.int64) * stride_q_h
+        + (groups * 32)[None, :, None]
+        + dims[None, None, :],
+        mask=(heads < num_heads)[:, None, None],
+        other=0.0,
+    ).to(gl.float32)
+    amax = gl.maximum(gl.max(gl.abs(x), axis=2), 1.0e-4) * (1.0 / 448.0)
+    bits = amax.to(gl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+    inverse = ((254 - exponent) << 23).to(gl.float32, bitcast=True)
+    codes = gl.minimum(gl.maximum(x * inverse[:, :, None], -448.0), 448.0).to(
+        gl.float8e4nv
+    )
+    return codes, exponent, (exponent << 23).to(gl.float32, bitcast=True)
+
+
+@gluon.jit
+def _query_fp8_operands(
+    q_row,
+    stride_q_h,
+    head0,
+    num_heads,
+    BLOCK_H: gl.constexpr,
+    GROUP_LAYOUT: gl.constexpr,
+    Q8_DOT_LAYOUT: gl.constexpr,
+    Q_SCALE_LAYOUT: gl.constexpr,
+):
+    """MXFP8 query codes and E8M0 scales in the scaled-MFMA A layouts."""
+    codes, exponent, _ = _query_mxfp8(
+        q_row, stride_q_h, head0, num_heads, BLOCK_H, GROUP_LAYOUT
+    )
+    q8_dot = gl.convert_layout(codes.reshape([BLOCK_H, 512]), Q8_DOT_LAYOUT)
+    return q8_dot, gl.convert_layout(exponent.to(gl.uint8), Q_SCALE_LAYOUT)
+
+
+@gluon.jit
+def _query_bf16_operand(
+    q_row,
+    stride_q_h,
+    head0,
+    num_heads,
+    BLOCK_H: gl.constexpr,
+    GROUP_LAYOUT: gl.constexpr,
+    Q_DOT_LAYOUT: gl.constexpr,
+):
+    """The MXFP8-rounded query as BF16 (exact) in the BF16 MFMA A layout."""
+    codes, _, scale = _query_mxfp8(
+        q_row, stride_q_h, head0, num_heads, BLOCK_H, GROUP_LAYOUT
+    )
+    rounded = (codes.to(gl.float32) * scale[:, :, None]).to(gl.bfloat16)
+    return gl.convert_layout(rounded.reshape([BLOCK_H, 512]), Q_DOT_LAYOUT)
 
 
 @gluon.jit
@@ -189,8 +273,12 @@ def _dequant_global_rows(values, scales):
 def _attend_tile(
     kv,
     kv_shared,
+    keys,
+    key_scales,
     valid_rows,
     q_dot,
+    q8_dot,
+    q_scale,
     valid_heads,
     softmax_scale,
     max_value,
@@ -203,8 +291,15 @@ def _attend_tile(
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
     MFMA_LAYOUT: gl.constexpr,
+    FP8_KEYS: gl.constexpr,
+    MFMA_FP8_LAYOUT: gl.constexpr,
 ):
-    """Fold one dequantized BF16 tile [TILE_K, 512] into the softmax."""
+    """Fold one dequantized BF16 tile [TILE_K, 512] into the softmax.
+
+    With FP8_KEYS the scores use the tile's E4M3 keys [512, TILE_K] and E8M0
+    key_scales, both in the scaled-MFMA B layouts, with the MXFP8 query;
+    otherwise they use the BF16 tile and the BF16 query.
+    """
     k_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=MFMA_LAYOUT, k_width=8
     )
@@ -214,9 +309,18 @@ def _attend_tile(
     kv_shared.store(kv)
     v_dot = kv_shared.load(k_dot_layout)
     if active:
-        k_dot = kv_shared.permute([1, 0]).load(k_dot_layout)
-        scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=MFMA_LAYOUT)
-        scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores) * softmax_scale
+        if FP8_KEYS:
+            scores = gl.zeros(
+                [BLOCK_H, TILE_K], dtype=gl.float32, layout=MFMA_FP8_LAYOUT
+            )
+            scores = gl.amd.cdna4.mfma_scaled(
+                q8_dot, q_scale, "e4m3", keys, key_scales, "e4m3", scores
+            )
+            scores = gl.convert_layout(scores, MFMA_LAYOUT) * softmax_scale
+        else:
+            k_dot = kv_shared.permute([1, 0]).load(k_dot_layout)
+            scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=MFMA_LAYOUT)
+            scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores) * softmax_scale
         scores = gl.where(
             valid_heads[:, None] & valid_rows[None, :], scores, -float("inf")
         )
@@ -272,7 +376,9 @@ def _selected_attention_metadata(grid, kernel, args):
     output_bytes = heads * _HEAD_DIM * (2 if splits == 1 else 4 * splits)
     return {
         "name": kernel.name,
-        "flops16": 4 * tokens * heads * (swa_width + global_width) * _HEAD_DIM,
+        # SWA scores run in FP8; SWA P @ V and both global products in BF16.
+        "flops8": 2 * tokens * heads * swa_width * _HEAD_DIM,
+        "flops16": 2 * tokens * heads * (swa_width + 2 * global_width) * _HEAD_DIM,
         "bytes": tokens
         * (
             swa_width * (_SWA_ROW_BYTES + 4)
@@ -346,13 +452,9 @@ def gluon_dsv41_selected_attention_gfx950(
     q_block_layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 8], [1, 1, 64], [1, 4, 1], [2, 1, 0]
     )
-    swa_raw_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 16], [2, 32, 1], [4, 1, 1], [2, 1, 0]
-    )
     global_raw_layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 2, 2], [4, 16, 1, 1], [4, 1, 1, 1], [3, 2, 1, 0]
     )
-    swa_row_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, swa_raw_layout))
     global_row_layout: gl.constexpr = gl.SliceLayout(
         1, gl.SliceLayout(2, gl.SliceLayout(3, global_raw_layout))
     )
@@ -363,6 +465,28 @@ def gluon_dsv41_selected_attention_gfx950(
     )
     q_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=mfma, k_width=8
+    )
+    mfma_fp8: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 128],
+        transposed=True,
+        warps_per_cta=[1, 4],
+    )
+    q8_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_fp8, k_width=16
+    )
+    q_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        q8_dot_layout, [BLOCK_H, HEAD_DIM // 32]
+    )
+    k8_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_fp8, k_width=16
+    )
+    key_scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        k8_dot_layout, [TILE_K, HEAD_DIM // 32]
+    )
+    key_row_layout: gl.constexpr = gl.SliceLayout(0, k8_dot_layout)
+    q_group_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 8], [1, 16, 4], [4, 1, 1], [2, 1, 0]
     )
 
     token_idx = gl.program_id(axis=0)
@@ -444,19 +568,17 @@ def gluon_dsv41_selected_attention_gfx950(
         if active or group == 0:
             with_row_sum = need_row_sum and group == 0
             heads = head_base + group * BLOCK_H + q_heads
-            dot_heads = (
-                head_base
-                + group * BLOCK_H
-                + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_dot_layout))
-            )
-            dot_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_dot_layout))
-            q_dot = gl.load(
-                q
-                + token_idx.to(tl.int64) * stride_q_t
-                + dot_heads[:, None].to(tl.int64) * stride_q_h
-                + dot_dims[None, :],
-                mask=(dot_heads < num_heads)[:, None],
-                other=0.0,
+            q_row = q + token_idx.to(tl.int64) * stride_q_t
+            # Each loop builds its own query form, so only one is live at once.
+            q8_dot, q_scale = _query_fp8_operands(
+                q_row,
+                stride_q_h,
+                head_base + group * BLOCK_H,
+                num_heads,
+                BLOCK_H,
+                q_group_layout,
+                q8_dot_layout,
+                q_scale_layout,
             )
             score_heads = (
                 head_base + group * BLOCK_H + gl.arange(0, BLOCK_H, layout=head_layout)
@@ -508,7 +630,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 swa_width,
                 swa_capacity,
                 TILE_K,
-                swa_row_layout,
+                key_row_layout,
             )
             _, s_score = _tile_slots(
                 swa_slots,
@@ -520,8 +642,13 @@ def gluon_dsv41_selected_attention_gfx950(
                 TILE_K,
                 score_row_layout,
             )
-            s_values, s_scales = _load_swa_rows(
-                swa_cache, s_slot, s_valid, swa_page_stride, swa_raw_layout
+            s_keys, s_key_scales = _load_swa_keys(
+                swa_cache,
+                s_slot,
+                s_valid,
+                swa_page_stride,
+                k8_dot_layout,
+                key_scale_layout,
             )
             n_slot, n_valid = _tile_slots(
                 swa_slots,
@@ -531,7 +658,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 swa_width,
                 swa_capacity,
                 TILE_K,
-                swa_row_layout,
+                key_row_layout,
             )
             _, n_score = _tile_slots(
                 swa_slots,
@@ -552,7 +679,7 @@ def gluon_dsv41_selected_attention_gfx950(
                     swa_width,
                     swa_capacity,
                     TILE_K,
-                    swa_row_layout,
+                    key_row_layout,
                 )
                 _, nn_score = _tile_slots(
                     swa_slots,
@@ -564,15 +691,24 @@ def gluon_dsv41_selected_attention_gfx950(
                     TILE_K,
                     score_row_layout,
                 )
-                n_values, n_scales = _load_swa_rows(
-                    swa_cache, n_slot, n_valid, swa_page_stride, swa_raw_layout
+                n_keys, n_key_scales = _load_swa_keys(
+                    swa_cache,
+                    n_slot,
+                    n_valid,
+                    swa_page_stride,
+                    k8_dot_layout,
+                    key_scale_layout,
                 )
-                kv = _dequant_swa_rows(s_values, s_scales)
+                kv = _dequant_swa_keys(s_keys, s_key_scales, TILE_K)
                 max_value, denominator, accumulator, row_sum, row_count = _attend_tile(
                     kv,
                     kv_shared,
+                    s_keys,
+                    s_key_scales,
                     s_score,
-                    q_dot,
+                    None,
+                    q8_dot,
+                    q_scale,
                     valid_heads,
                     softmax_scale,
                     max_value,
@@ -585,10 +721,21 @@ def gluon_dsv41_selected_attention_gfx950(
                     BLOCK_H,
                     TILE_K,
                     mfma,
+                    True,
+                    mfma_fp8,
                 )
-                s_values, s_scales, s_score = n_values, n_scales, n_score
+                s_keys, s_key_scales, s_score = n_keys, n_key_scales, n_score
                 n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
             if HAS_GLOBAL:
+                q_dot = _query_bf16_operand(
+                    q_row,
+                    stride_q_h,
+                    head_base + group * BLOCK_H,
+                    num_heads,
+                    BLOCK_H,
+                    q_group_layout,
+                    q_dot_layout,
+                )
                 n_slot, n_valid = _tile_slots(
                     global_slots,
                     global_row,
@@ -642,8 +789,12 @@ def gluon_dsv41_selected_attention_gfx950(
                         _attend_tile(
                             kv,
                             kv_shared,
+                            None,
+                            None,
                             g_score,
                             q_dot,
+                            None,
+                            None,
                             valid_heads,
                             softmax_scale,
                             max_value,
@@ -656,6 +807,8 @@ def gluon_dsv41_selected_attention_gfx950(
                             BLOCK_H,
                             TILE_K,
                             mfma,
+                            False,
+                            mfma_fp8,
                         )
                     )
                     g_values, g_scales, g_score = n_values, n_scales, n_score

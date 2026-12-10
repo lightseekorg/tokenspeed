@@ -32,6 +32,7 @@ import numpy as np
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.numerics.torch.attention.dsv41 import torch_dsv41_cache_quantize
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.platform import current_platform
@@ -3158,6 +3159,11 @@ def test_gpu_ratio2_prefill_to_decode_including_empty_compressor_step():
     content = torch.randn(10, 512, device="cuda", dtype=torch.float32)
     scores = torch.randn_like(content)
     q = torch.randn(10, 2, 512, device="cuda", dtype=torch.bfloat16)
+    if current_platform().is_cdna4:
+        # gfx950 decode scores the query as MXFP8; an MXFP8 query rounds to
+        # itself, so prefill and decode see the same query.
+        _, rounded = torch_dsv41_cache_quantize(q.reshape(-1, 512), "swa")
+        q = rounded.reshape(q.shape).to(q)
     swa = torch.randn(10, 512, device="cuda", dtype=torch.bfloat16)
     iq = torch.randn(10, 2, 128, device="cuda", dtype=torch.bfloat16)
     iw = torch.rand(10, 2, device="cuda", dtype=torch.bfloat16)
