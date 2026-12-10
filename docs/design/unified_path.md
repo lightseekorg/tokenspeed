@@ -928,7 +928,12 @@ FP8 `o_proj` rows, `output_fp8`). Sequential
 breaks may reuse handoffs after their previous results are consumed, and captures
 that never replay concurrently may share those storage slots across token buckets.
 Tensor inputs keep their weak storage aliases and context arguments are rebound
-to the live forward context, independently of the output structure.
+to the live forward context, independently of the output structure. A
+non-contiguous leaf keeps its strides: its handoff is an `as_strided` view over
+a zero-initialized flat buffer sized for the leaf's span. MN-major leaves whose
+column stride is the row count rounded up (such as 4-row-aligned scales) share
+one slot across token buckets, so widest-first captures reuse the widest
+bucket's buffer.
 
 ### One output layout per forward
 
@@ -1036,6 +1041,12 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+An Engram layer's MXFP8 table rows depend only on the Engram layer's hash IDs.
+In every phase including prefill graph capture, the preceding decoder layer in
+the same stage gathers the Engram layer's rows on the HC stream beside the
+preceding layer's own FFN and joins the fork before returning complete rows.
+The fork opens after the attention break, so this overlap relies on the FFN
+holding no graph break; a decode monokernel launch skips Engram prefetch.
 On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
@@ -3182,8 +3193,9 @@ before serving. Pipeline-parallel execution commits immediately.
 
 ### Retained GDN history
 
-`--gdn-history-capacity` extends deferred replay across verify rounds. The
-same slot and page ownership checks select each row's accepted prefix.
+`--linear-attn-history-capacity` extends deferred replay across verify
+rounds. The same slot and page ownership checks select each row's accepted
+prefix.
 Each verify layer applies that prefix to the current query and key products
 of the dense checkpoint and appends its candidates in FP32. Acceptance
 commits the convolution and advances the shared record count by the
