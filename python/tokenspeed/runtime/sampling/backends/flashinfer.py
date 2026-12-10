@@ -966,13 +966,14 @@ class FlashInferSamplingBackend(SamplingBackend):
             # Chain verification reads DP-local slots directly; block verify
             # still consumes a batch-ordered table.
             use_draft_prob = sampling_info.draft_probs is not None
+            block_path = self._block_verify and not synthetic
             draft_probs = (
                 self._prepare_draft_probs(
                     sampling_info.draft_probs,
                     pool_indices,
                     bs,
                     n,
-                    batch_order=self._block_verify and not synthetic,
+                    batch_order=block_path,
                 )
                 if use_draft_prob
                 else None
@@ -986,7 +987,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             # "synthetic": the standard draft-probability chain rule below runs
             # for its cost, then the forced lengths replace its outcome. The
             # block verifier is a different rejection method and is not run.
-            if self._block_verify and not synthetic:
+            if block_path:
                 block_speculative_sampling(
                     predicts=predict,
                     accept_index=accept_index,
