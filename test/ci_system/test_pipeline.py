@@ -1649,7 +1649,9 @@ def test_scan_drops_model_tasks_for_other_models_changes(
     for name, sources in [("alpha", ["alpha", "alpha_vision"]), ("beta", ["beta"])]:
         listed = "".join(f"  - {_MODELS}/{source}.py\n" for source in sources)
         _write_task_yaml(
-            root, f"{name}.yaml", _model_task_body(name, f"model_sources:\n{listed}")
+            root,
+            f"{name}.yaml",
+            _model_task_body(name, f"model_sources:\n{listed}", "model-test"),
         )
     _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
     changed_file = tmp_path / "changed.txt"
@@ -1717,7 +1719,7 @@ def test_eval_task_without_a_server_runs_only_its_command():
     ]
 
 
-def _model_task_body(name: str, extra: str, stage: str = "model-test") -> str:
+def _model_task_body(name: str, extra: str, stage: str) -> str:
     runner = "amd-mi355-1gpu" if stage == "perf-test" else "b200-1gpu"
     body = _default_body(name, [runner], extra)
     body = body.replace("type: ut", "type: perf")
@@ -1786,7 +1788,7 @@ def test_scan_fails_when_a_listed_module_imports_an_unlisted_model(
     root = tmp_path / "test/ci"
     root.mkdir(parents=True)
     listed = f"model_sources:\n  - {_MODELS}/alpha.py\n"
-    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed))
+    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed, "model-test"))
     # gamma.py defines EntryClass; the shared utils.py need not be listed.
     with pytest.raises(
         ValueError, match=r"imports \['python/tokenspeed/runtime/models/gamma.py'\]"
