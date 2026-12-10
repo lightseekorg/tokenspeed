@@ -39,6 +39,13 @@ the output capacity in the same way as an undercount. `test/nvidia/ops/test_samp
 a producer that signals launch completion before it stores the probabilities,
 and checks the renormalized rows and the Top-P input pointers in both modes.
 
+## CUDA chain verification
+
+CUDA chain verification accepts optional `draft_pool_indices` for read-only
+slot-indexed proposal probabilities. It preserves the acceptance arithmetic and
+residual scan, replacing the batch gather with 64-bit row addressing. The runtime
+uses the existing slot map; block verification retains its batch-ordered input.
+
 ## Packed probability sampling (`packed_verify.py`)
 
 `sample_probs` draws from already filtered and normalized FP32 rows.
