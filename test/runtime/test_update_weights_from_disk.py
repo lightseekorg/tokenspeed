@@ -753,7 +753,6 @@ def _check_disk_refusal_on_rank(rank, root):
         source = qwen3_checkpoint()
         model.load_weights(source.items())
         runner = _runner(model, root / "startup")
-        runner.device = "npu"
         runner.server_args.enable_memory_saver = True
         runner.server_args.weight_memory_policy = "discard"
         runner.mapping = runner.model_config.mapping = mapping
@@ -767,10 +766,7 @@ def _check_disk_refusal_on_rank(rank, root):
         request = UpdateWeightFromDiskReqInput(
             model_path=str(root / f"rank-{rank}"), weight_version="step-2"
         )
-        with mock.patch.object(
-            torch, "npu", SimpleNamespace(synchronize=lambda _: None), create=True
-        ):
-            ok, message = handle.update_weights(request)
+        ok, message = handle.update_weights(request)
         assert not ok, message
         if rank == 0:
             assert "group rank 1" in message
