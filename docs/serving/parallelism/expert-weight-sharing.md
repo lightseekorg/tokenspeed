@@ -3,7 +3,7 @@
 `--moe-weight-sharing-size N` enables distributed weight data parallelism
 (DWDP): each prefill worker stores one of `N` immutable expert shards and
 fetches remote weights while executing its own batch. Execution remains
-TP1/EP1; attention DP still identifies the serving workers. Omitting the option
+TP1/EP1 for dedicated prefill. Attention DP identifies the serving workers. Omitting the option
 keeps resident expert weights.
 
 ## Check configuration requirements
@@ -26,6 +26,18 @@ sizing. Live checkpoint replacement requires restarting these workers.
 
 For more information about storage ownership and stream-ordering invariants,
 see [distributed immutable weights](../../design/distributed-weights.md).
+
+## Share the expert store with NPU decode
+
+An aggregated NPU model that supports both layouts can use local DWDP prefill
+and expert-parallel decode in one worker. For eight ranks, set
+`--disaggregation-mode null --data-parallel-size 8 --attn-tp-size 1
+--dense-tp-size 1 --ep-size 8 --moe-tp-size 1 --moe-weight-sharing-size 8
+--disable-prefill-graph --numerics rl-bitwise --speculative-algorithm DFLASH`.
+Configure the draft model and decode graph capture sizes for the deployment.
+The expert ownership group and the decode EP group must agree. The host
+coordinates forward modes across these ranks. The model adapter selects the
+prefill weight view or the owned decode shard for each forward.
 
 ## Start the K3 DWDP16 prefill role
 

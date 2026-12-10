@@ -1879,7 +1879,22 @@ class ServerArgs:
                 raise ValueError(
                     "Peer expert weights currently require a prefill instance"
                 )
-            if self.mapping.requires_forward_coordination:
+            if self.mapping.uses_shared_expert_decode_ep:
+                if not (
+                    self.device == "npu"
+                    and self.disaggregation_mode == "null"
+                    and self.numerics == "rl-bitwise"
+                    and self.speculative_algorithm == "DFLASH"
+                    and self.disable_prefill_graph
+                    and self.dense_weight_sharing_size is None
+                    and self.mapping.attn.dp_size == self.mapping.moe.ep_size
+                ):
+                    raise ValueError(
+                        "DWDP prefill with owner-aligned EP decode requires an aggregated "
+                        "NPU rl-bitwise DFlash worker, attention DP across all EP ranks, "
+                        "eager prefill and resident dense weights"
+                    )
+            elif self.mapping.requires_forward_coordination:
                 raise ValueError(
                     "Peer expert weights require fully local execution groups"
                 )
@@ -4019,6 +4034,7 @@ class ServerArgs:
         if (
             self.moe_weight_sharing_size is not None
             and self.disaggregation_mode != "prefill"
+            and not self.mapping.uses_shared_expert_decode_ep
             and not self.enforce_eager
         ):
             raise ValueError(

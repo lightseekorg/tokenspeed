@@ -96,7 +96,8 @@ def test_collective_compute_still_requires_coordination():
         moe_ep_size=16,
     )
     assert mapping.requires_forward_coordination
-    with pytest.raises(ValueError, match="local TP1/EP1"):
+    assert not mapping.uses_shared_expert_decode_ep
+    with pytest.raises(ValueError, match="owner-aligned EP"):
         Mapping(
             rank=7,
             world_size=16,
@@ -105,8 +106,27 @@ def test_collective_compute_still_requires_coordination():
             dense_tp_size=1,
             moe_tp_size=1,
             moe_ep_size=16,
-            moe_weight_sharing_size=16,
+            moe_weight_sharing_size=8,
         )
+
+
+@pytest.mark.parametrize("rank", range(8))
+def test_dwdp_prefill_and_ep8_decode_share_the_owner_group(rank):
+    mapping = Mapping(
+        rank=rank,
+        world_size=8,
+        attn_tp_size=1,
+        attn_dp_size=8,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        moe_weight_sharing_size=8,
+    )
+    assert mapping.uses_shared_expert_decode_ep
+    assert mapping.requires_forward_coordination
+    assert mapping.moe.ep_group == mapping.moe_weight_group == tuple(range(8))
+    assert mapping.moe.ep_rank == rank
+    assert mapping.attn.tp_group == (rank,)
 
 
 BASE = [

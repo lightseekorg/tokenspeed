@@ -697,10 +697,10 @@ class Mapping(MappingBase):
                 pp_size != 1
                 or self.attn.tp_size != 1
                 or self.dense.tp_size != 1
-                or self.moe.tp_ep_size != 1
+                or (self.moe.tp_ep_size != 1 and not self.uses_shared_expert_decode_ep)
             ):
                 raise ValueError(
-                    "Peer expert weights currently require local TP1/EP1 execution and PP1"
+                    "Peer expert weights require PP1, TP1 and either local or owner-aligned EP"
                 )
 
         # The vision mapping is local to each attention TP group. With both
@@ -744,6 +744,15 @@ class Mapping(MappingBase):
         size = self.moe_weight_sharing_size or 1
         first = self.rank // size * size
         return tuple(range(first, first + size))
+
+    @property
+    def uses_shared_expert_decode_ep(self) -> bool:
+        """Decode EP ranks own exactly the same slices as the DWDP weight owners."""
+        return (
+            self.moe_weight_sharing_size is not None
+            and self.moe.ep_size == self.moe_weight_sharing_size
+            and self.moe.tp_size == 1
+        )
 
     @property
     def requires_forward_coordination(self) -> bool:
