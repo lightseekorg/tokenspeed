@@ -349,10 +349,14 @@ def test_qwen_replay_tree_matches_staged_tree(state_dtype, parents, paths):
     staged_out = _prepare_verify(staged_backend, staged_pool, inputs)
     torch.cuda.synchronize()
     assert (replay_backend._tree_node_states is not None) == (
-        gdn_tree_verify_needs_node_states(tree.num_nodes, state_dtype=state_dtype)
+        gdn_tree_verify_needs_node_states(
+            tree.num_nodes, state_dtype=state_dtype, q_dtype=torch.bfloat16
+        )
     )
     tol = dict(atol=0.0, rtol=0.0)
-    if not gdn_tree_verify_needs_node_states(tree.num_nodes, state_dtype=state_dtype):
+    if not gdn_tree_verify_needs_node_states(
+        tree.num_nodes, state_dtype=state_dtype, q_dtype=torch.bfloat16
+    ):
         # The chunked ReplaySSM verify and the step-by-step staged one round differently.
         tol = dict(atol=1e-4, rtol=2**-7)
     torch.testing.assert_close(replay_out, staged_out, **tol)
@@ -535,7 +539,7 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
 def test_qwen_replay_tree_keeps_node_states_only_outside_the_chunked_sizes(
     state_dtype, size
 ):
-    low = gdn_tree_verify_chunked_min_nodes(state_dtype)
+    low = gdn_tree_verify_chunked_min_nodes(state_dtype, torch.bfloat16)
     draft_tokens = {
         "below": low - 1,
         "min": low,

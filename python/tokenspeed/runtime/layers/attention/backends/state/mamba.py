@@ -622,7 +622,7 @@ class MambaAttnBackend(AttentionBackend):
                 self.draft_tree
                 and self._tree_node_state_workspace
                 and gdn_tree_verify_needs_node_states(
-                    draft_token_num, state_dtype=ssm.dtype
+                    draft_token_num, state_dtype=ssm.dtype, q_dtype=self.dtype
                 )
             ):
                 self._tree_node_states = torch.zeros(

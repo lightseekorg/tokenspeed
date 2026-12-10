@@ -589,7 +589,9 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         topk > 1
         and replay_enabled
         and replay_supported
-        and gdn_tree_verify_needs_node_states(draft_tokens, state_dtype=torch.float32)
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
     ):
         expected_workspace_bytes += 2 * draft_tokens * 8
     assert setup.fixed_workspace_bytes == expected_workspace_bytes

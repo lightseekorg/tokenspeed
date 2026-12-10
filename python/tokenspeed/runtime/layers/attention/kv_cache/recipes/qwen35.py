@@ -403,7 +403,7 @@ class QwenGDNRecipe(CacheRecipe):
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
             or not gdn_tree_verify_needs_node_states(
-                nodes, state_dtype=self._ssm_dtype()
+                nodes, state_dtype=self._ssm_dtype(), q_dtype=self.attn_config.dtype
             )
         ):
             return 0
