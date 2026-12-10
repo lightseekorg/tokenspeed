@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from math import lcm, prod
 from typing import TYPE_CHECKING, Literal
 
+from tokenspeed.runtime.cache.host_allocation import registered_host_bytes
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
     KVOffloadConfig,
     metadata_element_size,
@@ -92,6 +93,21 @@ class CacheStoragePlan:
     @property
     def host_bytes(self) -> int:
         return sum(r.size_bytes for r in self.regions if r.placement == "host")
+
+    @property
+    def register_host(self) -> bool:
+        if self.offload is None:
+            return False
+        host_sizes = tuple(r.size_bytes for r in self.regions if r.placement == "host")
+        budget = self.offload.host_budget_bytes
+        registered_bytes = sum(registered_host_bytes(size) for size in host_sizes)
+        # Coupled capacity is based on logical bytes. Keep the cached allocator
+        # when OS-page rounding would put explicit registration over budget.
+        return (
+            registered_bytes
+            <= budget
+            < sum(1 << (size - 1).bit_length() for size in host_sizes)
+        )
 
     @property
     def persistent_workspace_bytes(self) -> int:

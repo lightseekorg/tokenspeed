@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import math
+import mmap
 from collections.abc import Mapping, Sequence
 
 import numpy as np
@@ -30,7 +32,11 @@ from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields, zero_page_fields
 
-from tokenspeed.runtime.cache.host_allocation import pages_on_node
+from tokenspeed.runtime.cache.host_allocation import (
+    _RegisteredHostBuffer,
+    allocate_registered_host_buffer,
+    pages_on_node,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
@@ -112,6 +118,14 @@ def _copy_waves(
             )
         waves.append(wave)
     return waves
+
+
+def _host_registration_chunks(page_stride_bytes: int) -> tuple[int, int]:
+    # CUDA DMA cannot span separate registrations. Every boundary must land
+    # on a KV page boundary and on an OS page boundary.
+    alignment = math.lcm(page_stride_bytes, mmap.PAGESIZE)
+    chunk_bytes = max(1, (128 << 20) // alignment) * alignment
+    return chunk_bytes, alignment
 
 
 class CacheArena:
@@ -202,11 +216,25 @@ class CacheArena:
         self.offload_config = self.storage_plan.offload
         self.offload: SparseKVOffload | None = None
         self.regions: dict[str, torch.Tensor] = {}
+        self._registered_host_regions: dict[str, _RegisteredHostBuffer] = {}
         # Only device regions live in the memory saver's pool; pinned Host
         # regions (sparse offload history) are ordinary Host allocations and
         # stay mapped across sleep. An invalidated image clears both on wake.
         host_node = None
-        if any(r.placement == "host" for r in self.storage_plan.regions):
+        host_regions = tuple(
+            r for r in self.storage_plan.regions if r.placement == "host"
+        )
+        register_host = self.storage_plan.register_host
+        host_page_strides = {}
+        if register_host:
+            # The storage planner ensures one contiguous field per Host plane.
+            host_plane_ids = {region.region_id for region in host_regions}
+            host_page_strides = {
+                field.plane_id: field.page_stride_bytes
+                for field in plan.fields
+                if field.plane_id in host_plane_ids
+            }
+        if host_regions:
             target = torch.device(device)
             if target.type == "cuda":
                 device_index = (
@@ -226,6 +254,24 @@ class CacheArena:
         ):
             for region in self.storage_plan.regions:
                 host = region.placement == "host"
+                if host and register_host:
+                    chunk, alignment = _host_registration_chunks(
+                        host_page_strides[region.region_id]
+                    )
+                    with torch.cuda.device(device):
+                        backing = allocate_registered_host_buffer(
+                            region.size_bytes,
+                            register_chunk_bytes=chunk,
+                            serialize=True,
+                            numa_node=host_node,
+                            chunk_alignment_bytes=alignment,
+                            prefault=True,
+                        )
+                    self._registered_host_regions[region.region_id] = backing
+                    self.regions[region.region_id] = torch.frombuffer(
+                        backing, dtype=torch.uint8, count=region.size_bytes
+                    )
+                    continue
                 with pages_on_node(host_node if host else None):
                     self.regions[region.region_id] = torch.zeros(
                         region.size_bytes,
@@ -704,8 +750,12 @@ class CacheArena:
         """
         if self.offload is not None:
             self.offload.release_probe_storage()
-        for buffer in self.regions.values():
-            buffer.untyped_storage().resize_(0)
+        for region_id, buffer in self.regions.items():
+            registered = self._registered_host_regions.get(region_id)
+            if registered is not None:
+                registered.discard()
+            else:
+                buffer.untyped_storage().resize_(0)
 
     @torch.no_grad()
     def clear(self) -> None:

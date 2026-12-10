@@ -20,6 +20,8 @@
 
 """Pinned Host buffers with PyTorch or explicit chunked CUDA registration."""
 
+from __future__ import annotations
+
 import ctypes
 import ctypes.util
 import logging
@@ -28,6 +30,7 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from time import sleep
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
@@ -35,6 +38,11 @@ logger = logging.getLogger(__name__)
 _MPOL_BIND = 2
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
 _NODE_MASK_BITS = 1024
+
+# Allocation, operating-system, and unknown driver errors can be transient
+# while the host reclaims memory. Configuration errors cannot.
+_RETRYABLE_HOST_REGISTER_ERRORS = (2, 304, 999)
+_HOST_REGISTER_RETRY_DELAYS = (0.25, 1.0)
 
 # Keep mappings alive if CUDA refuses to release their registrations.
 _failed_registrations: list[mmap.mmap] = []
@@ -58,6 +66,9 @@ def allocate_host_buffer(
     register_chunk_bytes: int,
     serialize: bool,
     numa_node: int | None,
+    chunk_alignment_bytes: int = mmap.PAGESIZE,
+    min_chunk_bytes: int | None = None,
+    prefault: bool = False,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
@@ -65,7 +76,10 @@ def allocate_host_buffer(
     a dedicated page-aligned mapping whose Tensor storage owns registration.
     Chunked buffers must be used on the allocating worker's CUDA device.
     ``numa_node`` binds the pages this thread pins to that host NUMA node;
-    None keeps the thread's memory policy.
+    None keeps the thread's memory policy. Chunk boundaries, including on
+    retry, respect ``chunk_alignment_bytes``; the last chunk may be shorter.
+    NUMA-bound mappings are prefaulted before pinning. Set ``prefault`` to
+    prefault under the current memory policy when no node is specified.
     """
     import torch
 
@@ -73,16 +87,20 @@ def allocate_host_buffer(
         raise ValueError("Host buffer size must be positive")
     if register_chunk_bytes < 0:
         raise ValueError("Host registration chunk size must be nonnegative")
-    if serialize and not register_chunk_bytes:
-        raise ValueError("Serialized registration requires a positive chunk size")
+    if (serialize or prefault) and not register_chunk_bytes:
+        raise ValueError(
+            "Serialized or prefaulted registration requires a positive chunk size"
+        )
     if register_chunk_bytes:
-        if torch.version.cuda is None:
-            raise ValueError("Chunked Host registration requires NVIDIA CUDA")
-        if register_chunk_bytes % mmap.PAGESIZE:
-            raise ValueError("Host registration chunks must be OS-page aligned")
-        with pages_on_node(numa_node):
-            backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
-            backing.register(register_chunk_bytes, serialize=serialize)
+        backing = allocate_registered_host_buffer(
+            nbytes,
+            register_chunk_bytes=register_chunk_bytes,
+            serialize=serialize,
+            numa_node=numa_node,
+            chunk_alignment_bytes=chunk_alignment_bytes,
+            min_chunk_bytes=min_chunk_bytes,
+            prefault=prefault,
+        )
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
@@ -91,6 +109,65 @@ def allocate_host_buffer(
         return backing
     offset = (-backing.data_ptr()) % HOST_BUFFER_ALIGNMENT_BYTES
     return backing[offset : offset + nbytes]
+
+
+def allocate_registered_host_buffer(
+    nbytes: int,
+    *,
+    register_chunk_bytes: int,
+    serialize: bool,
+    numa_node: int | None,
+    chunk_alignment_bytes: int,
+    min_chunk_bytes: int | None = None,
+    prefault: bool = False,
+) -> _RegisteredHostBuffer:
+    """Allocate the page-aligned mapping retained by a registered Host tensor.
+
+    The arena retains this owner to discard a quiesced graph probe in place.
+    Ordinary callers use ``allocate_host_buffer`` to bind a tensor to the mapping.
+    """
+    import torch
+
+    if nbytes <= 0 or register_chunk_bytes <= 0:
+        raise ValueError("Registered Host size and chunk size must be positive")
+    if torch.version.cuda is None:
+        raise ValueError("Chunked Host registration requires NVIDIA CUDA")
+    if (
+        chunk_alignment_bytes <= 0
+        or chunk_alignment_bytes % mmap.PAGESIZE
+        or register_chunk_bytes % chunk_alignment_bytes
+    ):
+        raise ValueError(
+            "Host registration chunks must respect OS-page and DMA alignment"
+        )
+    if min_chunk_bytes is None:
+        min_chunk_bytes = chunk_alignment_bytes
+    if (
+        not chunk_alignment_bytes <= min_chunk_bytes <= register_chunk_bytes
+        or min_chunk_bytes % chunk_alignment_bytes
+    ):
+        raise ValueError(
+            "Minimum Host registration chunk must be aligned and fit the initial chunk"
+        )
+    prefault = prefault or numa_node is not None
+    node = "default" if numa_node is None else numa_node
+    lock = (
+        _host_register_lock(f"tokenspeed-host-prefault-node-{node}.lock")
+        if prefault
+        else nullcontext()
+    )
+    with lock, pages_on_node(numa_node):
+        backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
+        if prefault:
+            address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
+            ctypes.memset(address, 0, len(backing))
+        backing.register(
+            register_chunk_bytes,
+            serialize=serialize,
+            chunk_alignment_bytes=chunk_alignment_bytes,
+            min_chunk_bytes=min_chunk_bytes,
+        )
+    return backing
 
 
 @contextmanager
@@ -140,7 +217,7 @@ def registered_host_bytes(nbytes: int) -> int:
 
 
 @contextmanager
-def _host_register_lock():
+def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
     """Keep one lock inode in a private directory shared by local workers."""
     import fcntl
 
@@ -161,7 +238,7 @@ def _host_register_lock():
                 "Check the process umask: it must preserve owner read, write, and search permissions."
             )
         fd = os.open(
-            "tokenspeed-host-register.lock",
+            filename,
             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o600,
             dir_fd=directory_fd,
@@ -208,29 +285,63 @@ class _RegisteredHostBuffer(mmap.mmap):
         self._runtime = torch.cuda.cudart()
         self._device = torch.cuda.current_device()
 
-    def register(self, chunk_bytes: int, *, serialize: bool) -> None:
+    def register(
+        self,
+        chunk_bytes: int,
+        *,
+        serialize: bool,
+        chunk_alignment_bytes: int,
+        min_chunk_bytes: int,
+    ) -> None:
         pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
-        # This is host-memory lifetime management, not a kernel dispatch. The
-        # CUDA-only option deliberately bypasses the caching host allocator.
         with _host_register_lock() if serialize else nullcontext():
             try:
-                for offset in range(0, len(self), chunk_bytes):
+                offset = 0
+                while offset < len(self):
                     size = min(chunk_bytes, len(self) - offset)
-                    result = self._runtime.cudaHostRegister(pointer + offset, size, 0)
-                    if int(result):
-                        raise RuntimeError(
-                            f"cudaHostRegister failed: offset={offset}, bytes={size}, "
-                            f"total={len(self)}, status={result}"
-                        )
-                    self._registered.append(pointer + offset)
+                    result = self._register_chunk(pointer + offset, size)
+                    status = int(result)
+                    if not status:
+                        self._registered.append(pointer + offset)
+                        offset += size
+                        continue
+                    error = (
+                        f"cudaHostRegister failed on device {self._device}: "
+                        f"offset={offset}, bytes={size}, total={len(self)}, "
+                        f"status={status} ({result})"
+                    )
+                    if (
+                        status not in _RETRYABLE_HOST_REGISTER_ERRORS
+                        or size <= min_chunk_bytes
+                    ):
+                        raise RuntimeError(error)
+                    chunk_bytes = max(
+                        min_chunk_bytes,
+                        size // (2 * chunk_alignment_bytes) * chunk_alignment_bytes,
+                    )
+                    logger.warning(f"{error}; retrying with {chunk_bytes} byte chunks")
             except BaseException:
-                self._unregister()
+                try:
+                    self._unregister()
+                except Exception:
+                    logger.exception(
+                        "Could not release partially registered Host mapping"
+                    )
                 raise
         logger.info(
             f"Registered Host buffer: bytes={len(self)}, "
             f"chunk_bytes={chunk_bytes}, chunks={len(self._registered)}, "
             f"serialize={serialize}"
         )
+
+    def _register_chunk(self, address: int, size: int):
+        result = self._runtime.cudaHostRegister(address, size, 0)
+        for delay in _HOST_REGISTER_RETRY_DELAYS:
+            if int(result) not in _RETRYABLE_HOST_REGISTER_ERRORS:
+                break
+            sleep(delay)
+            result = self._runtime.cudaHostRegister(address, size, 0)
+        return result
 
     def _unregister(self) -> None:
         if not self._registered:
@@ -241,8 +352,15 @@ class _RegisteredHostBuffer(mmap.mmap):
                 pointer = self._registered[-1]
                 result = self._runtime.cudaHostUnregister(pointer)
                 if int(result):
-                    raise RuntimeError(f"cudaHostUnregister failed: status={result}")
+                    raise RuntimeError(
+                        f"cudaHostUnregister failed: status={int(result)} ({result})"
+                    )
                 self._registered.pop()
+
+    def discard(self) -> None:
+        """Release pinned physical pages while retired tensor views still exist."""
+        self._unregister()
+        self.madvise(mmap.MADV_DONTNEED)
 
     def close(self) -> None:
         self._unregister()

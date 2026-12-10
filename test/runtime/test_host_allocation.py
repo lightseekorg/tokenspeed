@@ -284,3 +284,219 @@ def test_host_buffer_pages_land_on_the_bound_node(register_chunk_bytes):
     page = buffers[-1][: mmap.PAGESIZE]
     page.fill_(23)
     assert torch.all(page.to("cuda", non_blocking=True) == 23).item()
+
+
+class _CudaStatus(int):
+    def __str__(self):
+        return "cudaError.???"
+
+
+class _MockCudaRegistration:
+    def __init__(self):
+        self.registrations = []
+        self.releases = []
+        self.register_status = lambda address, size: 0
+        self.unregister_status = 0
+
+    def cudaHostRegister(self, address, size, flags):
+        self.registrations.append((address, size))
+        return _CudaStatus(self.register_status(address, size))
+
+    def cudaHostUnregister(self, address):
+        self.releases.append(address)
+        return _CudaStatus(self.unregister_status)
+
+
+@pytest.fixture
+def cuda_registration(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    runtime = _MockCudaRegistration()
+    monkeypatch.setattr(torch.version, "cuda", "mock")
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: runtime)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "locks"))
+    return runtime
+
+
+@pytest.mark.parametrize("page_stride", [1152, 147456])
+def test_host_kv_registration_chunks_cover_whole_pages(page_stride):
+    from math import lcm
+
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import (
+        _host_registration_chunks,
+    )
+
+    chunk, alignment = _host_registration_chunks(page_stride)
+    assert alignment == lcm(page_stride, mmap.PAGESIZE)
+    assert chunk % alignment == 0
+    assert (128 << 20) - alignment < chunk <= 128 << 20
+
+
+@pytest.mark.parametrize("page_stride", [1152, 147456])
+def test_register_retries_with_backoff_and_aligned_smaller_chunks(
+    cuda_registration, monkeypatch, page_stride
+):
+    from math import lcm
+
+    from tokenspeed.runtime.cache import host_allocation
+
+    alignment = lcm(page_stride, mmap.PAGESIZE)
+    chunk = 5 * alignment
+    size = chunk + page_stride
+    delays = []
+    monkeypatch.setattr(host_allocation, "sleep", delays.append)
+    cuda_registration.register_status = lambda address, size: 2 if size == chunk else 0
+
+    buffer = allocate_host_buffer(
+        size,
+        align=True,
+        register_chunk_bytes=chunk,
+        serialize=True,
+        numa_node=None,
+        chunk_alignment_bytes=alignment,
+    )
+    start = buffer.data_ptr()
+    assert delays == [0.25, 1.0]
+    assert cuda_registration.registrations == [
+        (start, chunk),
+        (start, chunk),
+        (start, chunk),
+        (start, 2 * alignment),
+        (start + 2 * alignment, 2 * alignment),
+        (
+            start + 4 * alignment,
+            host_allocation.registered_host_bytes(size) - 4 * alignment,
+        ),
+    ]
+    assert all(
+        (address - start) % alignment == 0
+        for address, _ in cuda_registration.registrations
+    )
+    assert buffer.numel() == size
+    del buffer
+    assert cuda_registration.releases == [
+        start + 4 * alignment,
+        start + 2 * alignment,
+        start,
+    ]
+
+
+def test_register_failure_reports_numeric_code_and_unwinds(
+    cuda_registration, monkeypatch
+):
+    from tokenspeed.runtime.cache import host_allocation
+
+    monkeypatch.setattr(host_allocation, "sleep", lambda delay: None)
+    chunk = 2 * mmap.PAGESIZE
+
+    def register_status(address, size):
+        first_address, _ = cuda_registration.registrations[0]
+        return 0 if address == first_address else 999
+
+    cuda_registration.register_status = register_status
+    with pytest.raises(
+        RuntimeError, match=r"cudaHostRegister.*status=999 \(cudaError\.\?\?\?\)"
+    ):
+        allocate_host_buffer(
+            2 * chunk,
+            align=False,
+            register_chunk_bytes=chunk,
+            serialize=True,
+            numa_node=None,
+        )
+    first, second = (address for address, _ in cuda_registration.registrations[:2])
+    assert cuda_registration.registrations[1:] == (
+        [(second, chunk)] * 3 + [(second, mmap.PAGESIZE)] * 3
+    )
+    assert cuda_registration.releases == [first]
+
+
+def test_unregister_failure_reports_numeric_code(cuda_registration):
+    from tokenspeed.runtime.cache.host_allocation import allocate_registered_host_buffer
+
+    chunk = mmap.PAGESIZE
+    owner = allocate_registered_host_buffer(
+        chunk,
+        register_chunk_bytes=chunk,
+        serialize=True,
+        numa_node=None,
+        chunk_alignment_bytes=chunk,
+    )
+    cuda_registration.unregister_status = 713
+    try:
+        with pytest.raises(
+            RuntimeError, match=r"cudaHostUnregister.*status=713 \(cudaError\.\?\?\?\)"
+        ):
+            owner.close()
+    finally:
+        cuda_registration.unregister_status = 0
+        owner.close()
+
+
+@pytest.mark.parametrize("numa_node", [None, 3])
+def test_registered_host_prefault_is_serialized_by_numa_node(
+    cuda_registration, monkeypatch, tmp_path, numa_node
+):
+    import fcntl
+    from contextlib import contextmanager
+
+    from tokenspeed.runtime.cache import host_allocation
+
+    lock_dir = tmp_path / "locks"
+    node = "default" if numa_node is None else numa_node
+    node_lock = lock_dir / f"tokenspeed-host-prefault-node-{node}.lock"
+    cuda_lock = lock_dir / "tokenspeed-host-register.lock"
+    numa_policy = []
+    faulted = []
+    memset = ctypes.memset
+
+    @contextmanager
+    def pages_on_node(node):
+        assert node == numa_node
+        numa_policy.append(node)
+        try:
+            yield
+        finally:
+            numa_policy.pop()
+
+    def assert_locked(path):
+        with path.open("rb") as file:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def prefault(address, value, size):
+        assert numa_policy == [numa_node]
+        assert_locked(node_lock)
+        assert not cuda_lock.exists()
+        faulted.append((address, size))
+        return memset(address, 37, size)
+
+    def register_status(address, size):
+        assert numa_policy == [numa_node]
+        assert_locked(node_lock)
+        assert_locked(cuda_lock)
+        assert faulted == [(address, size)]
+        assert ctypes.string_at(address, size) == bytes([37]) * size
+        return 0
+
+    monkeypatch.setattr(host_allocation, "pages_on_node", pages_on_node)
+    monkeypatch.setattr(host_allocation.ctypes, "memset", prefault)
+    cuda_registration.register_status = register_status
+    chunk = mmap.PAGESIZE
+    owner = host_allocation.allocate_registered_host_buffer(
+        chunk,
+        register_chunk_bytes=chunk,
+        serialize=True,
+        numa_node=numa_node,
+        chunk_alignment_bytes=chunk,
+        prefault=numa_node is None,
+    )
+    buffer = torch.frombuffer(owner, dtype=torch.uint8)
+    assert not numa_policy
+    assert buffer[-1].item() == 37
+    owner.discard()
+    assert cuda_registration.releases == [buffer.data_ptr()]
+    assert buffer[-1].item() == 0
