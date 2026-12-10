@@ -394,6 +394,12 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
             DeepseekV41AttentionBackend=type(backend),
             is_breakable_capture_active=lambda: False,
         )
+        _splits_prefill_attention = load_symbol(
+            path,
+            "_splits_prefill_attention",
+            owner=owner,
+            is_breakable_capture_active=lambda: False,
+        )
         _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
         _attention = load_symbol(
             path,
@@ -790,7 +796,7 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
     )
     backend = SimpleNamespace(
         device="cpu",
-        spec=SimpleNamespace(compress_ratios=(0,)),
+        spec=SimpleNamespace(compress_ratios=(0, 1, 2)),
         cache_pool=SimpleNamespace(
             arena=SimpleNamespace(
                 memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cpu")
@@ -808,7 +814,15 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
     )
     backend._window = lambda *args: methods["_window"](backend, *args)
     mode = object()
-    view = methods["_build_decoder_view"](backend, metadata, [True], 128, mode)
+    view = methods["_build_decoder_view"](
+        backend,
+        metadata,
+        [True],
+        [min(count, 128)],
+        count <= 128 and prefix == 0,
+        None,
+        mode,
+    )
     backend._decoder_view = view
     plan = methods["_swa_query_plan"](
         backend,
@@ -821,8 +835,16 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
     # Even an unchanged row set must not inherit the encoder's older SWA keys.
     assert request.prefix_slots.numel() == 0
     batch = methods["_canonical_workspace_rows"](
-        backend, [(request, 0, request.rows, 0)], plan.request_indices
+        backend,
+        [(request, 0, request.rows, 0)],
+        plan.request_indices,
+        plan.positions,
+        paged_global=True,
     )
+    for ratio in (1, 2):
+        assert batch.history_spans[ratio].tolist() == [
+            [0, 0, (prefix + count) // ratio]
+        ]
     indices = batch.swa_indices
     assert indices[0][indices[0] >= 0].tolist() == [0]
     assert indices[-1][indices[-1] >= 0].tolist() == list(range(min(count, 128)))

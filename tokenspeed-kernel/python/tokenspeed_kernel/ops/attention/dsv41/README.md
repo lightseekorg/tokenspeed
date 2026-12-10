@@ -133,8 +133,11 @@ logical rows against the global table and applies the per-query causal
 bound, including when the index and global fields have different page IDs.
 The candidate-producing layer copies each dense index page in 32-bit words
 and keeps the original row and block coordinates across missing pages.
-Each query's causal end bounds the row and block selections. Unaligned or
-byte-strided index fields retain the layout-aware gather.
+Each query's causal end bounds the row and block selections. The shared
+indexer accepts up to 512 rows and 2048 candidate blocks. For a shorter
+history DeepSelect selects at most the available columns and pads the output
+with -1. The word copy requires contiguous page bytes, a 4-byte-aligned field
+address and a page stride divisible by 4. Other fields use the byte-wise gather.
 For native sparse prefill, candidate blocks are deduplicated and compacted
 before MQA. The last block may end partway through a page. DeepSelect
 receives the exact valid row count; its finishing kernel restores selected
@@ -177,6 +180,13 @@ bytes with the indexer when their projections share the same latent input.
 For supported shapes, one TileKernels launch computes the reciprocal RMS,
 applies the norm weight, rounds to BF16, and writes E4M3 values and exponents.
 
+On Ascend 950, prefill uploads the request spans in one packet. A single
+kernel expands token positions and request indices, resolves SWA and both
+compressor-tail slots against the scheduler's LCM tables, and emits the
+decoder's retained rows alongside the full coordinates. Extend and verify
+rows can share a batch. Missing pages resolve to -1. Standalone compressor
+and page-table queries use the same address rules.
+
 For each unsharded prefill batch, `prefill_workspace_rows` expands compact
 scheduler spans in one launch into SWA prefix and current-row maps, query
 windows and per-ratio global history bases. SWA rows are relative to the
@@ -194,9 +204,11 @@ When fused FlashMLA also needs RoPE positions, the first column tile gathers
 the same query rows and writes contiguous int32 positions with padding mapped
 to zero.
 
-For a mapped prefill workspace, Ascend processes several SWA rows per vector
-tile. The same kernel computes the FP32 reciprocal RMS, applies the norm
-weight and RoPE, encodes the retained cache rows, and writes restored BF16
-values to the attention workspace. Each row keeps its own cache slot and
-workspace target. Both SWA formats retain their rounding boundaries. The
-FP32 reduction order can change values close to a rounding boundary.
+For mapped SWA prefill, Ascend's TileLang solution uses the four-accumulator
+FP32 RMSNorm and FP8 round trip from DeepInfer. The projection and norm
+weight are BF16 with contiguous channels. RoPE operates on the last 64
+channels. The kernel writes each mapped BF16 workspace row and copies the
+retained payload and scales to separate planes in the existing LCM page.
+The 584-byte format preserves the final 64 channels in BF16. Projections with a non-unit channel
+stride are packed before the vector transfer. Other norm-weight types use
+the Triton implementation.
