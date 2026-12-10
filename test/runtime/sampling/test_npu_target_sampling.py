@@ -89,6 +89,9 @@ def test_prefill_sampling_state_incomplete_rows_flag_cpu():
 def test_npu_prepare_sampling_scores_audited_bitwise_parity(bs, dtype):
     import flash_ops  # noqa: F401
 
+    if not hasattr(torch.ops.custom, "npu_prepare_sampling_scores_audited"):
+        pytest.skip("custom::npu_prepare_sampling_scores_audited not available")
+
     device = torch.device("npu")
     width, vocab = 8, 163840 if bs == 4 else 2053
     pool_rows = bs + 2
@@ -161,46 +164,6 @@ def test_npu_prepare_sampling_scores_audited_bitwise_parity(bs, dtype):
     view_t = torch.int16 if dtype == torch.bfloat16 else torch.int32
     assert torch.equal(logits_npu.cpu().view(view_t), ref_logits.view(view_t))
     assert torch.equal(out.cpu().view(torch.int32), ref_scores.cpu().view(torch.int32))
-
-
-@pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
-def test_npu_post_topk_regressions_and_nan_rejection():
-    import flash_ops  # noqa: F401
-
-    device = torch.device("npu")
-    # FP32 min_p cutoff keeps index 1 at 6 * float32(1/3) == 2.0f.
-    p_min = torch.ops.custom.npu_post_topk_min_p(
-        torch.tensor([[0.0, 2.0, 6.0, 1.0]], dtype=torch.float32, device=device),
-        torch.tensor([1 / 3], dtype=torch.float32, device=device),
-    )
-    assert torch.equal(
-        p_min.cpu(), torch.tensor([[0.0, 0.25, 0.75, 0.0]], dtype=torch.float32)
-    )
-
-    # NaN probability rejection across widths (including non-multiple-of-8).
-    for width in (1, 2, 4, 8):
-        p_nan = torch.zeros((2, width, 8), dtype=torch.float32, device=device)
-        p_nan[:, 0, 1] = float("nan")
-        p_nan[:, 0, 3] = 1.0
-        pr = torch.full((2 * width,), -7, dtype=torch.int32, device=device)
-        ix = torch.full((2, width), -1, dtype=torch.int32, device=device)
-        ln = torch.full((2,), -7, dtype=torch.int32, device=device)
-        cand = torch.zeros((2, width), dtype=torch.int32, device=device)
-        if width > 1:
-            cand[:, 1] = 1
-        torch.ops.custom.npu_post_topk_chain(
-            pr,
-            ix,
-            ln,
-            cand,
-            torch.full((2, width), 1e-6, dtype=torch.float32, device=device),
-            torch.full((2,), 0.5, dtype=torch.float32, device=device),
-            p_nan,
-            1.0,
-            1.0,
-        )
-        assert ln.cpu().tolist() == [0, 0]
-        assert pr.view(2, width)[:, 0].cpu().tolist() == [3, 3]
 
 
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
@@ -353,14 +316,8 @@ def test_npu_incomplete_chunked_prefill_skips_count_increment():
 
 
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
-def test_npu_gather_expand_scalars_and_minp_chain_parity():
-    from tokenspeed_kernel.ops.sampling.ascend import (
-        SamplingWorkspace,
-        chain_speculative_sampling_minp_target_only,
-        chain_speculative_sampling_target_only,
-        gather_and_expand_scalars,
-        min_p_renorm_prob,
-    )
+def test_npu_gather_expand_scalars_parity():
+    from tokenspeed_kernel.ops.sampling.ascend import gather_and_expand_scalars
 
     dev = torch.device("npu")
     idx = torch.tensor([3, 0, 5, 2], dtype=torch.int64, device=dev)
@@ -388,45 +345,6 @@ def test_npu_gather_expand_scalars_and_minp_chain_parity():
     assert torch.equal(
         got[5], offs.index_select(0, idx).repeat_interleave(8).to(torch.int64)
     )
-
-    vocab, width, bs = 163840, 8, 4
-    ws = SamplingWorkspace.create(max_rows=16, vocab_size=vocab, device=dev)
-    torch.manual_seed(42)
-    raw = torch.rand((bs, width, vocab), dtype=torch.float32, device=dev)
-    raw = raw.masked_fill(raw < 0.9995, 0.0)
-    raw[:, :, 10] = 0.6
-    raw[:, :, 20] = 0.35
-    raw[:, :, 30] = 0.05
-    raw = raw / raw.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-    minps = torch.full((bs * width,), 0.05, dtype=torch.float32, device=dev)
-    cands = torch.full((bs, width), 10, dtype=torch.int32, device=dev)
-    cands[:, 3:] = 999
-    coins = torch.full((bs, width), 0.5, dtype=torch.float32, device=dev)
-    fcoins = torch.rand((bs,), dtype=torch.float32, device=dev)
-
-    p_ref = torch.empty((bs * width,), dtype=torch.int32, device=dev)
-    i_ref = torch.full((bs, width), -1, dtype=torch.int32, device=dev)
-    l_ref = torch.empty((bs,), dtype=torch.int32, device=dev)
-    renorm = min_p_renorm_prob(raw.view(bs * width, vocab), minps).view(
-        bs, width, vocab
-    )
-    chain_speculative_sampling_target_only(
-        p_ref, i_ref, l_ref, cands, coins, fcoins, renorm, ws
-    )
-
-    p_got = torch.empty((bs * width,), dtype=torch.int32, device=dev)
-    i_got = torch.full((bs, width), -1, dtype=torch.int32, device=dev)
-    l_got = torch.empty((bs,), dtype=torch.int32, device=dev)
-    chain_speculative_sampling_minp_target_only(
-        p_got, i_got, l_got, cands, coins, fcoins, raw, minps, ws
-    )
-    torch.npu.synchronize()
-    assert torch.equal(l_got, l_ref) and torch.equal(i_got, i_ref)
-    for r in range(bs):
-        n_out = int(l_ref[r].item()) + 1
-        assert torch.equal(
-            p_got[r * width : r * width + n_out], p_ref[r * width : r * width + n_out]
-        )
 
 
 def test_accumulate_fallbacks_fixed_shape_and_oov_safe(monkeypatch):

@@ -57,29 +57,17 @@ class SamplingWorkspace:
     residuals: torch.Tensor
     rejected_ids: torch.Tensor
     sample_positions: torch.Tensor
-    coop_scratch: torch.Tensor | None = None
-    coop_sync: torch.Tensor | None = None
     mega_scratch: torch.Tensor | None = None
 
     @classmethod
     def create(cls, max_rows: int, vocab_size: int, device: torch.device | str):
         dev = torch.device(device)
         base = torch.ops.custom.npu_sampling_workspace(max_rows, vocab_size, dev)
-        coop_rows = max(int(max_rows), 1)
-        bursts = max((int(vocab_size) - 1) // 4096 + 1, 1)
-        coop_scratch = torch.empty(
-            (coop_rows, bursts * 8), dtype=torch.float32, device=dev
-        )
-        coop_sync = torch.zeros((coop_rows, 256), dtype=torch.int64, device=dev)
+        mega_rows = max(int(max_rows), 1)
         mega_scratch = torch.empty(
-            (max(48 * 256, coop_rows * 64),), dtype=torch.float32, device=dev
+            (max(48 * 256, mega_rows * 64),), dtype=torch.float32, device=dev
         )
-        return cls(
-            *base,
-            coop_scratch=coop_scratch,
-            coop_sync=coop_sync,
-            mega_scratch=mega_scratch,
-        )
+        return cls(*base, mega_scratch=mega_scratch)
 
 
 def fused_topk_topp_renorm(probs, top_ks, top_ps, *, out=None):
@@ -147,89 +135,6 @@ def chain_speculative_sampling_target_only(
     )
 
 
-def supports_fused_minp_chain(workspace: SamplingWorkspace, batch_size: int) -> bool:
-    """Return whether cooperative fused min_p + chain verify is available."""
-    return (
-        getattr(torch.ops.custom, "npu_post_topk_minp_chain", None) is not None
-        and workspace.coop_scratch is not None
-        and workspace.coop_sync is not None
-        and batch_size <= workspace.coop_scratch.shape[0]
-        and batch_size <= workspace.coop_sync.shape[0]
-    )
-
-
-def chain_speculative_sampling_minp_target_only(
-    predicts,
-    accept_index,
-    accept_token_num,
-    candidates,
-    uniform_samples,
-    uniform_samples_for_final_sampling,
-    target_probs,
-    min_ps,
-    workspace,
-    *,
-    threshold_single=1.0,
-    threshold_acc=1.0,
-):
-    """Fused 48-AIV cooperative min_p renorm + chain speculative verify (0-bit exact).
-
-    Args:
-        predicts: Caller-owned output buffer receiving sampled/accepted tokens
-            (mutated in place).
-        accept_index: Caller-owned per-step accepted index table (mutated in place).
-        accept_token_num: Caller-owned per-request accepted count tensor (mutated in place).
-        candidates: Draft candidate token matrix of shape ``[bs, width]``.
-        uniform_samples: Uniform draws for draft acceptance checks.
-        uniform_samples_for_final_sampling: Uniform draws for bonus/rejection sampling.
-        target_probs: Target probability tensor of shape ``[bs, width, vocab]``.
-        min_ps: Per-score-row ``min_p`` thresholds of shape ``[bs * width]``.
-        workspace: ``SamplingWorkspace`` holding cooperative scratch/sync buffers
-            (``coop_scratch`` / ``coop_sync``) for the fused AscendC kernel.
-        threshold_single: Single-token acceptance threshold.
-        threshold_acc: Cumulative acceptance threshold.
-    """
-    fused_op = getattr(torch.ops.custom, "npu_post_topk_minp_chain", None)
-    if (
-        fused_op is not None
-        and target_probs.device.type == "npu"
-        and workspace.coop_scratch is not None
-        and workspace.coop_sync is not None
-        and candidates.shape[0] <= workspace.coop_scratch.shape[0]
-        and candidates.shape[0] <= workspace.coop_sync.shape[0]
-    ):
-        fused_op(
-            predicts,
-            accept_index,
-            accept_token_num,
-            candidates,
-            uniform_samples,
-            uniform_samples_for_final_sampling,
-            target_probs,
-            min_ps.float(),
-            workspace.coop_scratch,
-            workspace.coop_sync,
-            threshold_single,
-            threshold_acc,
-        )
-        return
-    renorm = min_p_renorm_prob(
-        target_probs.view(-1, target_probs.shape[-1]), min_ps.float()
-    ).view_as(target_probs)
-    chain_speculative_sampling_target_only(
-        predicts,
-        accept_index,
-        accept_token_num,
-        candidates,
-        uniform_samples,
-        uniform_samples_for_final_sampling,
-        renorm,
-        workspace,
-        threshold_single=threshold_single,
-        threshold_acc=threshold_acc,
-    )
-
-
 def gather_and_expand_scalars(
     index: torch.Tensor,
     *,
@@ -242,24 +147,7 @@ def gather_and_expand_scalars(
     n: int = 1,
     enable_pdl: bool | None = None,
 ):
-    """Native AscendC gather-and-broadcast for per-request sampling scalars.
-
-    Args:
-        index: 1D request-slot index tensor of shape ``[bs]``.
-        temperature: Per-slot sampling temperature table.
-        top_k: Per-slot top-k table.
-        top_p: Per-slot top-p table.
-        min_p: Optional per-slot min-p table.
-        seed: Optional per-slot RNG seed table.
-        offsets: Optional per-slot RNG offset table (returned as ``int64``).
-        n: Repeat factor per request (``1`` for decode, verify width for spec verify).
-        enable_pdl: Accepted only for CUDA-signature compatibility and ignored on Ascend.
-
-    Returns:
-        A 6-tuple ``(temperature, top_k, top_p, min_p, seed, offsets)`` gathered
-        by ``index`` and repeated ``n`` times per request; optional entries remain
-        ``None`` when their input table is ``None``.
-    """
+    """Gather per-request sampling scalars by ``index`` and repeat ``n`` times."""
     del enable_pdl
     native_op = getattr(torch.ops.custom, "npu_gather_and_expand_scalars", None)
     if native_op is not None and index.device.type == "npu":
@@ -566,36 +454,7 @@ def prepare_sampling_scores_audited(
     writeback_logits: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply NaN audit/sanitization, pooled penalties, logit bias, and temperature scaling.
-
-    Args:
-        logits: 2D float tensor ``[bs * width, vocab]`` of raw model logits.
-        pool_indices: 1D request-slot index tensor of shape ``[bs]``.
-        counts: Token-frequency history table ``[req_pool_size, vocab]``.
-        logit_bias: Per-slot additive logit bias table ``[req_pool_size, vocab]``.
-        repetition_penalty: Per-slot repetition penalty vector.
-        frequency_penalty: Per-slot frequency penalty vector.
-        presence_penalty: Per-slot presence penalty vector.
-        temperature: Per-slot temperature vector.
-        candidates: Optional ``[bs, width]`` draft candidate ids (``width > 1``
-            applies incremental prefix counts per verify position).
-        nan_flags: Optional per-request ``int32`` flag buffer; required when
-            ``audit_nan=True``.
-        sanitize_nan_inf: Replace ``NaN``/``-inf`` with ``-1e30`` and ``+inf``
-            with ``+1e30`` before applying penalties and temperature.
-        audit_nan: When ``True``, ORs a non-zero bit into ``nan_flags[:bs]``
-            (where ``bs = logits.shape[0] // width``) for every request that had
-            any ``NaN`` logit row.
-        writeback_logits: When ``True`` and ``sanitize_nan_inf=True``, mutates
-            ``logits`` in place with the sanitized values; when ``False``,
-            sanitizes only the fp32 score output and leaves ``logits`` untouched.
-        out: Optional caller-owned ``float32`` output buffer of shape
-            ``logits.shape`` written in place and returned.
-
-    Returns:
-        The ``float32`` prepared score tensor of shape ``logits.shape`` (``out``
-        when provided).
-    """
+    """Apply NaN audit/sanitization, pooled penalties, logit bias, and temperature scaling."""
     if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
         raise ValueError(
             f"prepare_sampling_scores_audited requires 2D float logits, "
@@ -740,7 +599,6 @@ __all__ = [
     "SamplingWorkspace",
     "accumulate_accepted_prefix_npu",
     "accumulate_counts_single_npu",
-    "chain_speculative_sampling_minp_target_only",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
     "gather_and_expand_scalars",
@@ -751,6 +609,5 @@ __all__ = [
     "prepare_sampling_scores",
     "prepare_sampling_scores_audited",
     "sample_from_probs",
-    "supports_fused_minp_chain",
     "verify_chain_greedy",
 ]

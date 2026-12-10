@@ -30,7 +30,6 @@ from tokenspeed_kernel.ops.sampling.ascend import (
     SamplingWorkspace,
     accumulate_accepted_prefix_npu,
     accumulate_counts_single_npu,
-    chain_speculative_sampling_minp_target_only,
     chain_speculative_sampling_target_only,
     fused_topk_topp_renorm,
     gather_and_expand_scalars,
@@ -40,7 +39,6 @@ from tokenspeed_kernel.ops.sampling.ascend import (
     prepare_sampling_scores,
     prepare_sampling_scores_audited,
     sample_from_probs,
-    supports_fused_minp_chain,
 )
 
 from tokenspeed.runtime.execution.nan_guard import NanGuard
@@ -208,7 +206,49 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         scaled_logits = logits.float() / temperatures.float().unsqueeze(-1)
         return self._filter_probs(scaled_logits, top_ks, top_ps, min_ps)
 
-    def _prepare_topk_topp_probs(
+    @staticmethod
+    def _materialize_3d_logits(logits_output: LogitsProcessorOutput) -> torch.Tensor:
+        raw_logits = logits_output.next_token_logits
+        if raw_logits.ndim == 3:
+            vocab = logits_output.untransposed_vocab_size
+            raw_logits = raw_logits.reshape(raw_logits.shape[0], -1)
+            if vocab is not None and vocab < raw_logits.shape[1]:
+                raw_logits = raw_logits[:, :vocab].contiguous()
+            logits_output.next_token_logits = raw_logits
+            logits_output.untransposed_vocab_size = None
+        return raw_logits
+
+    def _prepare_fallback_logits(
+        self,
+        logits_output: LogitsProcessorOutput,
+        sampling_info: SamplingBatchInfo,
+        pending_audit,
+        vocab_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, dict]:
+        raw_logits = self._materialize_3d_logits(logits_output)
+        if (
+            pending_audit is not None
+            and vocab_mask is None
+            and logits_output.input_token_logprobs is None
+            and raw_logits.device.type == "npu"
+            and raw_logits.dtype in (torch.bfloat16, torch.float32)
+        ):
+            guard, _ = pending_audit
+            return raw_logits, {
+                "nan_flags": guard.flags,
+                "sanitize_nan_inf": True,
+                "audit_nan": logits_output.logits_layout_plan is None,
+                "writeback_logits": self.config.enable_output_logprobs,
+            }
+        if pending_audit is not None:
+            pending_audit[0]._audit_logits_eager(logits_output, pending_audit[1])
+        if vocab_mask is not None:
+            logits = raw_logits.float()
+            sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
+            return logits, {}
+        return raw_logits, {}
+
+    def _prepare_probs(
         self,
         logits: torch.Tensor,
         pool_indices: torch.Tensor,
@@ -218,7 +258,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         sanitize_nan_inf: bool = False,
         audit_nan: bool = False,
         writeback_logits: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         if sanitize_nan_inf or audit_nan or writeback_logits:
             scaled_logits = prepare_sampling_scores_audited(
                 logits,
@@ -252,34 +292,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             pool_indices,
             num_tokens_per_req=width,
         )
-        probs = fused_topk_topp_renorm(
-            scaled_logits,
-            top_ks.to(torch.int32),
-            top_ps.float(),
-        )
-        return probs, min_ps
-
-    def _prepare_probs(
-        self,
-        logits: torch.Tensor,
-        pool_indices: torch.Tensor,
-        candidates: torch.Tensor | None = None,
-        *,
-        nan_flags: torch.Tensor | None = None,
-        sanitize_nan_inf: bool = False,
-        audit_nan: bool = False,
-        writeback_logits: bool = False,
-    ) -> torch.Tensor:
-        probs, min_ps = self._prepare_topk_topp_probs(
-            logits,
-            pool_indices,
-            candidates=candidates,
-            nan_flags=nan_flags,
-            sanitize_nan_inf=sanitize_nan_inf,
-            audit_nan=audit_nan,
-            writeback_logits=writeback_logits,
-        )
-        return min_p_renorm_prob(probs, min_ps.float())
+        return self._filter_probs(scaled_logits, top_ks, top_ps, min_ps)
 
     @staticmethod
     def _accepted_prefix_mask(
@@ -329,43 +342,11 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         # The executor's NanGuard audits and sanitizes these logits before
         # sampling (or defers decode audit/sanitization into prepare_sampling_scores_audited).
         pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
-        raw_logits = logits_output.next_token_logits
-        if raw_logits.ndim == 3:
-            vocab = logits_output.untransposed_vocab_size
-            raw_logits = raw_logits.reshape(raw_logits.shape[0], -1)
-            if vocab is not None and vocab < raw_logits.shape[1]:
-                raw_logits = raw_logits[:, :vocab].contiguous()
-            logits_output.next_token_logits = raw_logits
-            logits_output.untransposed_vocab_size = None
         pool_indices = sampling_info.req_pool_indices
-        if (
-            pending_audit is not None
-            and sampling_info.vocab_mask is None
-            and logits_output.input_token_logprobs is None
-            and raw_logits.device.type == "npu"
-            and raw_logits.dtype in (torch.bfloat16, torch.float32)
-        ):
-            guard, _ = pending_audit
-            logits = raw_logits
-            probs = self._prepare_probs(
-                logits,
-                pool_indices,
-                nan_flags=guard.flags,
-                sanitize_nan_inf=True,
-                audit_nan=(logits_output.logits_layout_plan is None),
-                writeback_logits=self.config.enable_output_logprobs,
-            )
-        else:
-            if pending_audit is not None:
-                pending_audit[0]._audit_logits_eager(logits_output, pending_audit[1])
-            if sampling_info.vocab_mask is not None:
-                logits = raw_logits.float()
-                sampling_info.apply_vocab_mask(
-                    logits=logits, vocab_mask=sampling_info.vocab_mask
-                )
-            else:
-                logits = raw_logits
-            probs = self._prepare_probs(logits, pool_indices)
+        logits, audit_kwargs = self._prepare_fallback_logits(
+            logits_output, sampling_info, pending_audit, sampling_info.vocab_mask
+        )
+        probs = self._prepare_probs(logits, pool_indices, **audit_kwargs)
 
         bs = logits.shape[0]
         row0 = sampling_info.batch_row_offset
@@ -573,84 +554,28 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 )
             return predict, accept_length
 
-        if raw_logits.ndim == 3:
-            vocab = logits_output.untransposed_vocab_size
-            raw_logits = raw_logits.reshape(raw_logits.shape[0], -1)
-            if vocab is not None and vocab < raw_logits.shape[1]:
-                raw_logits = raw_logits[:, :vocab].contiguous()
-            logits_output.next_token_logits = raw_logits
-            logits_output.untransposed_vocab_size = None
-        accept_index_local.fill_(-1)
-        fuse_minp_chain = (
-            not self.config.enable_output_logprobs
-            and raw_logits.device.type == "npu"
-            and supports_fused_minp_chain(self._sampling_workspace, local_bs)
+        logits, audit_kwargs = self._prepare_fallback_logits(
+            logits_output, sampling_info, pending_audit, vocab_mask
         )
-        if (
-            pending_audit is not None
-            and vocab_mask is None
-            and logits_output.input_token_logprobs is None
-            and raw_logits.device.type == "npu"
-            and raw_logits.dtype in (torch.bfloat16, torch.float32)
-        ):
-            guard, _ = pending_audit
-            logits = raw_logits
-            audit_kwargs = {
-                "nan_flags": guard.flags,
-                "sanitize_nan_inf": True,
-                "audit_nan": logits_layout_plan is None,
-                "writeback_logits": self.config.enable_output_logprobs,
-            }
-        else:
-            if pending_audit is not None:
-                pending_audit[0]._audit_logits_eager(logits_output, pending_audit[1])
-            if vocab_mask is not None:
-                logits = raw_logits.float()
-                sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
-            else:
-                logits = raw_logits
-            audit_kwargs = {}
-
-        if fuse_minp_chain:
-            target_probs, min_ps_for_chain = self._prepare_topk_topp_probs(
-                logits,
-                pool_indices_local,
-                candidates=candidates_i32,
-                **audit_kwargs,
-            )
-            target_probs = target_probs.view(local_bs, num_tokens_per_req, -1)
-            chain_speculative_sampling_minp_target_only(
-                predict_local,
-                accept_index_local,
-                accept_length_local,
-                candidates_i32,
-                coins,
-                final_coins,
-                target_probs,
-                min_ps_for_chain,
-                self._sampling_workspace,
-                threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-                threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
-            )
-        else:
-            target_probs = self._prepare_probs(
-                logits,
-                pool_indices_local,
-                candidates=candidates_i32,
-                **audit_kwargs,
-            ).view(local_bs, num_tokens_per_req, -1)
-            chain_speculative_sampling_target_only(
-                predict_local,
-                accept_index_local,
-                accept_length_local,
-                candidates_i32,
-                coins,
-                final_coins,
-                target_probs,
-                self._sampling_workspace,
-                threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-                threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
-            )
+        accept_index_local.fill_(-1)
+        target_probs = self._prepare_probs(
+            logits,
+            pool_indices_local,
+            candidates=candidates_i32,
+            **audit_kwargs,
+        ).view(local_bs, num_tokens_per_req, -1)
+        chain_speculative_sampling_target_only(
+            predict_local,
+            accept_index_local,
+            accept_length_local,
+            candidates_i32,
+            coins,
+            final_coins,
+            target_probs,
+            self._sampling_workspace,
+            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+        )
         accept_length_local += 1
         if self.config.enable_output_logprobs and num_tokens_per_req > 1:
             emitted = self._accepted_prefix_mask(
