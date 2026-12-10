@@ -1,5 +1,14 @@
 # Communication kernels
 
+## Iris staged two-shot all-reduce
+
+The CDNA4 four-rank staged path uses two peer waits for BF16 matrices with
+width 4,096. The partition-ready wait orders reuse of the staged input because
+every peer has read that workgroup's tiles. The next collective's entry wait
+orders reuse of the partition scratch after the previous gather. Ranks must
+issue matching collectives and serialize use of the same state on a stream or
+with events between streams.
+
 ## Peer buffers across nodes
 
 Native shared-buffer collectives and fused TP projections support cross-node
