@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.ple import (
     ple_page_gather_pair,
     prepare_ngram_reciprocals,
 )
+from tokenspeed_kernel.platform import current_platform
 from transformers import PretrainedConfig
 
 import tokenspeed.runtime.distributed.comm_manager as comm_module
@@ -4445,13 +4446,26 @@ def test_hyperconnection_attention_residual_rows(
 @_requires_cuda
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA graph ordering check")
 @pytest.mark.parametrize(
-    "hidden_size,num_heads,num_kv_heads,head_dim,index_heads,index_dim,bs",
+    "hidden_size,num_heads,num_kv_heads,head_dim,index_heads,index_dim,bs,width",
     [
-        (64, 2, 1, 32, 1, 32, 1),
-        (2560, 24, 4, 256, 4, 128, 1),
-        (2560, 24, 4, 256, 4, 128, 128),
+        (64, 2, 1, 32, 1, 32, 1, 4),
+        (2560, 24, 4, 256, 4, 128, 1, 4),
+        (2560, 24, 4, 256, 4, 128, 128, 4),
+        pytest.param(
+            256,
+            2,
+            1,
+            256,
+            1,
+            128,
+            2,
+            6,
+            marks=pytest.mark.skipif(
+                not current_platform().is_ppu, reason="PPU verify width"
+            ),
+        ),
     ],
-    ids=["small", "tp1-full-width", "tp1-bs128"],
+    ids=["small", "tp1-full-width", "tp1-bs128", "ppu-six-row-verify"],
 )
 @torch.inference_mode()
 def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
@@ -4463,6 +4477,7 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
     index_heads,
     index_dim,
     bs,
+    width,
 ):
     """Exercise the real layer and stream fork with tensor-only GPU kernels.
 
@@ -4503,8 +4518,8 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         ).to(dtype=torch.bfloat16)
     for parameter in layer.parameters():
         parameter.normal_(std=0.05)
-    rows = bs * 4
-    backend = _qsa_root(kernel_page_size=64, max_bs=bs, spec=4, is_draft=False)
+    rows = bs * width
+    backend = _qsa_root(kernel_page_size=64, max_bs=bs, spec=width, is_draft=False)
 
     class Pool:
         def __init__(self):
@@ -4515,7 +4530,7 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
         token_to_kv_pool=Pool(),
         bs=bs,
         num_extends=0,
-        output_layout=ForwardOutputLayout(0, 0, bs, 4),
+        output_layout=ForwardOutputLayout(0, 0, bs, width),
         input_num_tokens=rows,
         forward_mode=ForwardMode.DECODE,
     )
@@ -4555,10 +4570,10 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
     oversized_ctx = replace(
         ctx,
         bs=129,
-        input_num_tokens=129 * 4,
-        output_layout=ForwardOutputLayout(0, 0, 129, 4),
+        input_num_tokens=129 * width,
+        output_layout=ForwardOutputLayout(0, 0, 129, width),
     )
-    oversized = hidden.new_empty((129 * 4, hidden_size))
+    oversized = hidden.new_empty((129 * width, hidden_size))
     assert not layer._can_overlap_qsa(oversized, oversized_ctx)
     for _ in range(3):
         layer.self_attention(positions, hidden, ctx)
