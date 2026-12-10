@@ -50,6 +50,7 @@ The leaf contract (``register_kernel("sampling", "block_sumexp", ...)``):
 A leaf may also declare ``row_max`` and a ``logits`` / ``row_max`` signature.
 Then it accepts raw logits and keyword ``row_max`` (FP32 [rows]), widens each
 logit to FP32 and subtracts that maximum before the same exp/reduction tree.
+Raw logits may be non-contiguous; the leaf must honor their strides.
 Omitting ``row_max`` retains the shifted-input contract. This capability is
 checked only on the already selected leaf, so overrides keep their tree.
 
