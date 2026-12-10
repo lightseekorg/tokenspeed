@@ -3647,6 +3647,25 @@ hot partition throughout PD landing and execution, so request-slot allocation
 and history-page admission provide the admission checks. Null and padding
 requests are masked before installing tags or writing KV.
 
+**Independent Host history.** With `independent_host_groups: true` in the
+Lite offload config, a completely offloaded `full_attention` group has a
+contiguous Host-only page ID space. Its budget covers page zero and OS-page
+rounding of each field's mapping. C++ admission checks each independent pool
+alongside the GPU LCM pool, including reclaimable prefix pages in each.
+The normal scheduler tables and PD transfer manifests carry the pages of
+each group, so the prefill and decode ranks may use different placements.
+Device history, hot rows and metadata fit the ordinary device budget.
+
+The arena uses explicit CUDA registration for independent groups. Coupled
+capacity uses logical Host bytes, including the null parent. Coupled arenas
+use explicit registration when the power-of-two allocations exceed the
+budget and the OS-page-rounded mappings fit. Otherwise they keep the cached
+pinned allocator and its allocation rounding. Workers prefault
+pages under the GPU's NUMA policy, with one worker faulting pages per node,
+then serialize CUDA registration across the local workers. Every interior
+registration boundary, including after a retry, aligns to both an OS page
+and a KV page so a DMA operation never spans two registrations.
+
 **Router access.** `KVOffloadAdapter` in `paged/offload_adapter.py` binds
 router layers to offloaded fields and groups. It selects the group's kernel
 page table and uses `seed_locations` to produce physical history/hot row

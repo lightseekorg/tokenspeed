@@ -74,6 +74,7 @@ def cache_group_config(
     *,
     total_pages: int,
     cache_blocks_per_lcm_block: int,
+    independent_pool: bool = False,
 ) -> CacheGroupConfig:
     """One spec as the scheduler reads it.
 
@@ -81,9 +82,10 @@ def cache_group_config(
         spec: The recipe's declaration.
         total_pages: Virtual block count including the null block, as the
             runtime contract publishes it -- or 0 while the pool is still
-            being sized; ``CapacityModel`` never reads it.
+            being sized; the parent calculation needs no page bound.
         cache_blocks_per_lcm_block: Virtual packing (physical packing times
             ``spec.shard_count``).
+        independent_pool: Give this group its own physical page capacity.
 
     Raises:
         ValueError: A kind or transfer policy the scheduler has no enum for.
@@ -123,6 +125,8 @@ def cache_group_config(
     # Always stated, False included: a group silently left cached when its
     # recipe declared it replayable would change what the prefix hit means.
     kwargs["replayable"] = bool(spec.replayable)
+    if independent_pool:
+        kwargs["independent_pool"] = True
     config = CacheGroupConfig(**kwargs)
     if spec.sink_tokens:
         try:
@@ -160,6 +164,7 @@ def capacity_model(
     prefix_granularity: int,
     virtual_packing: Mapping[str, int],
     limits: SchedulerLimits,
+    independent_group_ids: tuple[str, ...] = (),
 ) -> CapacityModel:
     """The scheduler's capacity model over these groups, before any pool exists.
 
@@ -173,6 +178,7 @@ def capacity_model(
             for.
         virtual_packing: Virtual children per LCM block by group id.
         limits: The concurrency and reserve widths to size for.
+        independent_group_ids: Groups excluded from shared parent sizing.
     """
     config = SchedulerConfig()
     config.role = limits.role
@@ -188,6 +194,7 @@ def capacity_model(
             spec,
             total_pages=0,
             cache_blocks_per_lcm_block=virtual_packing[spec.group_id],
+            independent_pool=spec.group_id in independent_group_ids,
         )
         for spec in specs
     ]

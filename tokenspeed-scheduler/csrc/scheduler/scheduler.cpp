@@ -68,7 +68,7 @@ std::vector<std::int32_t> slotsPerParentByGroup(const SchedulerConfig& config) {
     std::vector<std::int32_t> slots_per_group;
     slots_per_group.reserve(config.cache_groups.size());
     for (const CacheGroupConfig& group : config.cache_groups) {
-        slots_per_group.push_back(group.cache_blocks_per_lcm_block);
+        slots_per_group.push_back(group.independent_pool ? 1 : group.cache_blocks_per_lcm_block);
     }
     return slots_per_group;
 }

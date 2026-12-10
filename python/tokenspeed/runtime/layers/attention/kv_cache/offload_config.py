@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -62,6 +62,7 @@ class KVOffloadPolicy:
     cyclic_tokens: int
     # Producer field -> fields consuming that producer's selection.
     selection_consumers: tuple[tuple[str, str], ...]
+    independent_group_ids: tuple[str, ...] = field(default=(), kw_only=True)
 
     def bind(self, *, request_slots: int, device_rows: int):
         return KVOffloadConfig(

@@ -127,7 +127,13 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             "a Disk tier needs a Host tier under the write-back policy");
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();
-        pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
+        if (spec.independent_pages) {
+            _assert(spec.attn_kind == AttnKind::kFull && spec.shard_count == 1,
+                    "independent pools require an unsharded Full group");
+            pool_.RegisterIndependentGroup(group.Id(), spec.independent_pages);
+        } else {
+            pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
+        }
         if (host_pool_ != nullptr) {
             host_pool_->RegisterGroup(group.Id(), host_pool_->Packing(group.Id()), spec.shard_count);
         }
@@ -147,7 +153,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         // Only admissions without State groups read them
         // (AdmissionPlanner::candidatesThroughParentFit), and a replayable
         // group publishes nothing for its parents to hold.
-        if (metadata_.num_state_groups == 0 && !spec.replayable) {
+        if (metadata_.num_state_groups == 0 && !spec.replayable && !spec.independent_pages) {
             group.Index().TrackParentEntries(pool_);
         }
     }

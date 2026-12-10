@@ -55,6 +55,8 @@ pub struct GroupLayout {
     pub cache_blocks_per_lcm_block: i64,
     /// Local pages, the null page included.
     pub page_count: i64,
+    /// Whether the group has a private physical page pool.
+    pub independent: bool,
 }
 
 /// One plane of the arena.
@@ -66,6 +68,8 @@ pub struct PlaneLayout {
     pub bytes_per_lcm_block: i64,
     /// Where it starts in the arena.
     pub arena_offset_bytes: i64,
+    /// Fixed bytes of an independent plane.
+    pub independent_size_bytes: i64,
 }
 
 /// One field's geometry.
@@ -404,7 +408,7 @@ fn parse_group(value: &Value) -> Result<GroupLayout, LayoutError> {
         value,
         name,
         &["group_id", "cache_blocks_per_lcm_block", "page_count"],
-        &[],
+        &["independent"],
     )?;
     Ok(GroupLayout {
         group_id: string(key(object, name, "group_id")?, "group_id")?,
@@ -413,6 +417,12 @@ fn parse_group(value: &Value) -> Result<GroupLayout, LayoutError> {
             "cache_blocks_per_lcm_block",
         )?,
         page_count: int(key(object, name, "page_count")?, "page_count")?,
+        independent: match object.get("independent") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| LayoutError::new("independent must be a boolean"))?,
+        },
     })
 }
 
@@ -422,7 +432,7 @@ fn parse_plane(value: &Value) -> Result<PlaneLayout, LayoutError> {
         value,
         name,
         &["plane_id", "bytes_per_lcm_block", "arena_offset_bytes"],
-        &[],
+        &["independent_size_bytes"],
     )?;
     Ok(PlaneLayout {
         plane_id: string(key(object, name, "plane_id")?, "plane_id")?,
@@ -434,6 +444,7 @@ fn parse_plane(value: &Value) -> Result<PlaneLayout, LayoutError> {
             key(object, name, "arena_offset_bytes")?,
             "arena_offset_bytes",
         )?,
+        independent_size_bytes: opt_int(object, "independent_size_bytes")?.unwrap_or(0),
     })
 }
 
@@ -789,11 +800,15 @@ impl Contract {
             .get(&field.plane_id)
             .map(|&index| &self.plan.planes[index])
             .ok_or_else(|| LayoutError::new(format!("unknown cache plane {:?}", field.plane_id)))?;
-        Ok(
-            plane.arena_offset_bytes + plane.bytes_per_lcm_block - field.page_stride_bytes
-                + page_id * field.page_stride_bytes
-                + field.field_offset_bytes,
-        )
+        let null_page_offset = if group.independent {
+            0
+        } else {
+            plane.bytes_per_lcm_block - field.page_stride_bytes
+        };
+        Ok(plane.arena_offset_bytes
+            + null_page_offset
+            + page_id * field.page_stride_bytes
+            + field.field_offset_bytes)
     }
 
     /// Where a field's page 0 lands for an arena at `base`: its advertised
@@ -948,6 +963,30 @@ pub(crate) mod tests {
             .unwrap()
             .block_granularity()
             .is_err());
+    }
+
+    #[test]
+    fn independent_history_lands_at_its_contiguous_page_offsets() {
+        let shared = Contract::from_wire(wire().as_bytes()).unwrap();
+        let mut value: Value = serde_json::from_str(&wire()).unwrap();
+        value["plan"]["groups"][0]["independent"] = true.into();
+        value["plan"]["groups"][0]["page_count"] = 64.into();
+        value["plan"]["planes"][0]["bytes_per_lcm_block"] = 0.into();
+        value["plan"]["planes"][0]["independent_size_bytes"] = (64 * 32).into();
+        value["plan"]["planes"][0]["arena_offset_bytes"] = 512.into();
+        let independent = Contract::from_wire(value.to_string().as_bytes()).unwrap();
+
+        validate_peer(&shared, &independent).unwrap();
+        assert_eq!(independent.virtual_block_count("history").unwrap(), 64);
+        assert_eq!(
+            independent.field_address(0x1000, "layer.0.kv").unwrap(),
+            0x1000 + 512
+        );
+        assert_eq!(
+            independent.field_page_byte_offset("layer.0.kv", 63).unwrap(),
+            512 + 63 * 32
+        );
+        assert!(independent.field_page_byte_offset("layer.0.kv", 64).is_err());
     }
 
     #[test]

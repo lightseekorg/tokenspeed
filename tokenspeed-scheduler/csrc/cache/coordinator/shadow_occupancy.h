@@ -69,7 +69,10 @@ public:
         const GroupAllocator& allocator = groups_[group_id].Allocator();
         std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
-        if (occupied == 1) {
+        if (pool_.IsIndependentParent(location.lcm_block_id)) [[unlikely]] {
+            --occupied;
+            ++holes[bucket];
+        } else if (occupied == 1) {
             const std::int64_t per_bucket = pool_.Packing(group_id) / allocator.ShardCount();
             for (std::int64_t& bucket_holes : holes) {
                 bucket_holes -= per_bucket;
@@ -91,7 +94,11 @@ public:
         const std::int32_t slots = pool_.Packing(group_id);
         std::vector<std::int64_t>& holes = holes_by_bucket_[group_id];
         const auto bucket = static_cast<std::size_t>(allocator.BucketOf(location));
-        if (occupied == 0) {
+        if (pool_.IsIndependentParent(location.lcm_block_id)) [[unlikely]] {
+            _assert(occupied < slots, "restoring a location overflowed its independent pool");
+            ++occupied;
+            --holes[bucket];
+        } else if (occupied == 0) {
             _assert(empty_parent_count_ > 0, "restoring a location underflowed the empty parents");
             --empty_parent_count_;
             occupied = 1;
@@ -111,8 +118,8 @@ public:
     // pool's empty parents, respecting fixed buckets and same-bucket pairs.
     bool Fits(std::span<const BlockPlacementDemand> block_demands) const { return ParentShortfall(block_demands) == 0; }
 
-    // The empty parents the demand needs beyond those the shadow has: zero
-    // exactly when it fits. A Remove lowers it by at most one. It either adds
+    // The missing shared parents plus the missing independent pages: zero
+    // exactly when the demand fits. A Remove lowers it by at most one. It either adds
     // one hole, which shortens any bucket's and the total shortfall by at
     // most one block, or it empties its parent: one more empty parent, and
     // only holes leave. With pairs too, as NextPairBucket's buckets need the
@@ -121,7 +128,13 @@ public:
     std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
         _assert(block_demands.size() == groups_.size(), "a shadow fit takes one demand per group");
         std::int64_t parents_needed = 0;
+        std::int64_t independent_shortfall = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
+            if (pool_.IsIndependentGroup(static_cast<std::uint32_t>(i))) [[unlikely]] {
+                independent_shortfall +=
+                    std::max<std::int64_t>(block_demands[i].TotalBlocks() - holes_by_bucket_[i].front(), 0);
+                continue;
+            }
             const std::span<std::int64_t> scratch =
                 block_demands[i].same_bucket_pairs == 0
                     ? std::span<std::int64_t>{}
@@ -129,7 +142,7 @@ public:
             parents_needed += ParentsNeededForBucketsAndPairs(block_demands[i], holes_by_bucket_[i],
                                                               pool_.Packing(static_cast<std::uint32_t>(i)), scratch);
         }
-        return std::max<std::int64_t>(parents_needed - empty_parent_count_, 0);
+        return std::max<std::int64_t>(parents_needed - empty_parent_count_, 0) + independent_shortfall;
     }
 
     // Group i's holes per bucket as the tentative victims would leave them.

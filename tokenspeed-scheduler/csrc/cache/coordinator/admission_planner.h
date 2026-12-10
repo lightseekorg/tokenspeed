@@ -975,6 +975,10 @@ protected:
             const std::int64_t removable =
                 static_cast<std::int64_t>(groups_[i].Index().PotentiallyEvictableEntries(pool_)) + request_reclaim;
             const std::int64_t excess = need - pool_.NumFreeSlots(static_cast<std::uint32_t>(i)) - removable;
+            if (pool_.IsIndependentGroup(static_cast<std::uint32_t>(i))) [[unlikely]] {
+                if (excess > 0) return false;
+                continue;
+            }
             const std::int64_t packing = pool_.Packing(static_cast<std::uint32_t>(i));
             // Existing holes cannot move to another group by themselves.
             // Emptying any parent requires releasing at least the smallest
@@ -1059,6 +1063,7 @@ protected:
     // override returns nullopt or this function's result.
     virtual std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
         std::span<const BlockPlacementDemand> block_demands, const AdmissionCandidateConstraints& constraints) const {
+        if (pool_.HasIndependentGroups()) return std::nullopt;
         ProfileSpan profile_span{"AdmissionPlanner::candidatesThroughParentFit"};
         if (evicts_segments_ || store_.NumStateGroups() > 0) {
             return std::nullopt;

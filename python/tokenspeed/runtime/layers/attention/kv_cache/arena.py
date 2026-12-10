@@ -320,6 +320,9 @@ class CacheArena:
                 spec.group_id: plan_groups[spec.group_id].cache_blocks_per_lcm_block
                 for spec in cache_group_specs
             },
+            independent_group_ids=frozenset(
+                group.group_id for group in plan.groups if group.independent
+            ),
         )
         logger.info(
             f"Allocated cache arena: device_bytes={self.allocated_device_bytes:d}, "
@@ -363,15 +366,11 @@ class CacheArena:
 
     @property
     def size(self) -> int:
-        """Token slots the most finely packed group addresses.
-
-        The plan's parent count times the tightest packing. One definition
-        here, so compute views no longer re-derive it and disagree.
-        """
-        max_packing = max(
-            group.cache_blocks_per_lcm_block for group in self.plan.groups
+        """Token slots addressed by the largest physical page pool."""
+        return (
+            max(group.page_count - 1 for group in self.plan.groups)
+            * self.prefix_granularity
         )
-        return self.plan.num_lcm_blocks * max_packing * self.plan.prefix_granularity
 
     def _bind(self, field) -> torch.Tensor:
         """Stride one planned field's view over the arena bytes.

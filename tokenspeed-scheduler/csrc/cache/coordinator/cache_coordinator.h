@@ -392,7 +392,11 @@ public:
     //
     // Number of LCM blocks that become reclaimable after dropping the exact
     // request-owned refs in tables. Used only to rank Retraction victims.
-    std::int32_t NumNewlyReleasableLcmBlocks(std::span<const BlockTable> tables) const;
+    struct ReleasableCapacity {
+        std::int32_t shared_lcm_blocks{0};
+        std::int64_t independent_pages{0};
+    };
+    ReleasableCapacity EstimateReleasableCapacity(std::span<const BlockTable> tables) const;
     // Empty parents plus parents whose every child is an unpinned cache entry.
     // Scans the pool and every group's index: a diagnostic, not a per-step
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and

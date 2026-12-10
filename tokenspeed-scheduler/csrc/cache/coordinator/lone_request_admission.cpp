@@ -75,6 +75,12 @@ public:
                 block_demand.blocks_by_bucket[b] += bucket_pinned[i][b];
             }
             block_demand.any_bucket_blocks += free_movers[i];
+            if (pool_.IsIndependentGroup(groups_[i].Id())) {
+                if (block_demand.TotalBlocks() > pool_.Packing(groups_[i].Id())) {
+                    return std::numeric_limits<std::int64_t>::max();
+                }
+                continue;
+            }
             const std::vector<std::int64_t> holes(bucket_pinned[i].size(), 0);
             std::vector<std::int64_t> scratch(bucket_pinned[i].size(), 0);
             parents += ParentsNeededForBucketsAndPairs(block_demand, holes, pool_.Packing(groups_[i].Id()), scratch);
@@ -247,8 +253,8 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         const PrefixCacheIndex& index = store.Groups()[i].Index();
         const BlockTable& table = *demands[i].table;
         bucket_pinned[i].assign(static_cast<std::size_t>(allocator.ShardCount()), 0);
-        const bool compacts =
-            store.Geometry()[i].HasTokenSpan() && store.DevicePool().Packing(store.Groups()[i].Id()) > 1;
+        const bool compacts = !store.DevicePool().IsIndependentGroup(allocator.Id()) &&
+                              store.Geometry()[i].HasTokenSpan() && store.DevicePool().Packing(allocator.Id()) > 1;
         // The copy-in blocks the request holds, each with the block it serves
         // (Admit reserves them so): that block keeps its bucket as well.
         std::vector<bool> copy_in_beside(static_cast<std::size_t>(table.NumBlocks()), false);
@@ -349,6 +355,9 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
                 const std::vector<CacheBlockLocation> state_blocks = index.MatchedLocations(
                     store.DevicePool(), state->group_keys[i], /*begin_block=*/0, state->per_group[i]);
                 probe_blocks.insert(probe_blocks.end(), state_blocks.begin(), state_blocks.end());
+            }
+            if (store.DevicePool().IsIndependentGroup(allocator.Id())) {
+                bucket_pinned[i][0] += static_cast<std::int64_t>(probe_blocks.size());
             }
             for (const CacheBlockLocation location : probe_blocks) {
                 hit_pins.push_back(index.Find(store.DevicePool(), *index.KeyOf(store.DevicePool(), location)));

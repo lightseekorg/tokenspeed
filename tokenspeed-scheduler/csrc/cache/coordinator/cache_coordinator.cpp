@@ -921,7 +921,9 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
                 if (!block_ref) {
                     continue;
                 }
-                std::uint8_t& parent_seen = seen[static_cast<std::size_t>(block_ref->Location().lcm_block_id)];
+                const std::int32_t parent_id = block_ref->Location().lcm_block_id;
+                if (store_.DevicePool().IsIndependentParent(parent_id)) continue;
+                std::uint8_t& parent_seen = seen[static_cast<std::size_t>(parent_id)];
                 if (!parent_seen) {
                     parent_seen = 1;
                     ++active;
@@ -935,13 +937,11 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
 std::int32_t CacheCoordinator::GroupAvailablePages(std::int32_t group_index) const {
     _assert(group_index >= 0 && static_cast<std::size_t>(group_index) < store_.Groups().size(),
             "cache group index out of range");
-    const std::int32_t slots_per_parent =
-        store_.Groups()[static_cast<std::size_t>(group_index)].Allocator().CacheBlocksPerLcmBlock();
-    return store_.DevicePool().NumEmptyLcmBlocks() * slots_per_parent +
-           store_.DevicePool().NumFreeSlots(static_cast<std::uint32_t>(group_index));
+    return store_.DevicePool().NumAvailableSlots(static_cast<std::uint32_t>(group_index));
 }
 
-std::int32_t CacheCoordinator::NumNewlyReleasableLcmBlocks(std::span<const BlockTable> tables) const {
+CacheCoordinator::ReleasableCapacity CacheCoordinator::EstimateReleasableCapacity(
+    std::span<const BlockTable> tables) const {
     _assert(tables.size() == store_.Groups().size(), "release estimate requires one table per cache group");
 
     struct ReleasedRefs {
@@ -960,11 +960,25 @@ std::int32_t CacheCoordinator::NumNewlyReleasableLcmBlocks(std::span<const Block
             ReleasedRefs& refs = released_by_group[group_id][location];
             refs.block_ref = &block_ref;
             ++refs.count;
-            referenced_parents.insert(location.lcm_block_id);
+            if (!store_.DevicePool().IsIndependentParent(location.lcm_block_id)) {
+                referenced_parents.insert(location.lcm_block_id);
+            }
         }
     }
 
-    std::int32_t count = 0;
+    ReleasableCapacity capacity;
+    if (store_.DevicePool().HasIndependentGroups()) {
+        for (std::uint32_t group_id = 0; group_id < tables.size(); ++group_id) {
+            if (!store_.DevicePool().IsIndependentGroup(group_id)) continue;
+            const PrefixCacheIndex& index = store_.Groups()[group_id].Index();
+            for (const auto& [location, refs] : released_by_group[group_id]) {
+                const std::uint32_t cached = index.Contains(store_.DevicePool(), location) ? 1U : 0U;
+                const std::uint32_t owners = refs.block_ref->use_count();
+                _assert(owners >= refs.count, "request-owned reference count exceeds total owners");
+                if (owners - refs.count == cached) ++capacity.independent_pages;
+            }
+        }
+    }
     for (std::int32_t parent_id : referenced_parents) {
         const std::optional<std::uint32_t> group_id = store_.DevicePool().BoundGroup(parent_id);
         _assert(group_id.has_value(), "request table references an unbound LCM block");
@@ -986,10 +1000,10 @@ std::int32_t CacheCoordinator::NumNewlyReleasableLcmBlocks(std::span<const Block
             }
         }
         if (parent_becomes_reclaimable) {
-            ++count;
+            ++capacity.shared_lcm_blocks;
         }
     }
-    return count;
+    return capacity;
 }
 
 void CacheCoordinator::CacheFullBlocks(std::span<BlockTable> tables, std::span<const std::string> content_hashes,

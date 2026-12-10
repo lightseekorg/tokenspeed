@@ -20,6 +20,7 @@
 
 """Fixed hot reservation and the existing scheduler admission gate."""
 
+import mmap
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     OffloadFieldWorkspace,
     compute_offload_capacity,
+    independent_offload_page_counts,
     plan_cache_storage,
 )
 from tokenspeed.runtime.layers.attention.registry import _narrow_spec_for_pp
@@ -122,6 +124,27 @@ def test_host_cap_leaves_spare_device_budget_unallocated():
     assert plan.host_bytes == cfg.host_budget_bytes
     assert actual.device_rows == 544
     assert plan.device_budget_bytes < 1 << 20
+
+
+@pytest.mark.parametrize(
+    ("host_budget", "register_host"),
+    [(3 * 512, False), (mmap.PAGESIZE + 2 * 512, False), (3 * mmap.PAGESIZE, True)],
+)
+def test_coupled_host_budget_preserves_capacity_with_allocator_rounding(
+    host_budget, register_host
+):
+    layout, groups, cfg = geometry()
+    parents, cfg = compute_offload_capacity(
+        layout,
+        groups,
+        offload=replace(cfg, host_budget_bytes=host_budget),
+        device_budget_bytes=1 << 22,
+        max_lcm_blocks=host_budget // 512,
+        probe_lcm_blocks=None,
+    )
+    storage = plan_cache_storage(layout.bind(parents), groups, offload=cfg)
+    assert storage.host_bytes == host_budget
+    assert storage.register_host is register_host
 
 
 @pytest.mark.parametrize("budget_rows", [208, 215, 256, 543, 544, 1000])
@@ -364,6 +387,104 @@ def test_all_host_history_uses_the_joint_row_cost():
     assert actual.device_rows == 544
     assert plan.device_budget_bytes <= budget
     assert {w.device_rows for w in plan.workspaces} == {actual.device_rows}
+
+
+def independent_geometry():
+    history = CacheGroupSpec(
+        group_id="history",
+        attn_kind="full_history",
+        rows_per_page=8,
+        entry_stride_tokens=1,
+        transfer_policy="full_suffix",
+        replayable=False,
+    )
+    device = replace(history, group_id="device")
+    layout = pack(
+        (
+            (history, (CacheFieldSpec("host", "host", (8, 32), "bfloat16"),)),
+            (device, (CacheFieldSpec("device", "device", (8, 32), "bfloat16"),)),
+        ),
+        prefix_granularity=8,
+        cache_blocks_per_lcm_block={"history": 1, "device": 1},
+        max_padding_fraction=1,
+    )
+    cfg = KVOffloadPolicy(
+        ("host",),
+        64,
+        4,
+        16,
+        1,
+        4096 + 511,
+        True,
+        0,
+        (),
+        independent_group_ids=("history",),
+    ).bind(request_slots=8, device_rows=544)
+    return layout, (history, device), cfg
+
+
+def test_independent_host_budget_does_not_limit_device_parents():
+    layout, groups, cfg = independent_geometry()
+    counts = independent_offload_page_counts(layout, cfg)
+    assert counts == {"history": 8}
+    unit = layout.bind(1, independent_group_page_counts=counts)
+    workspace = plan_cache_storage(unit, groups, offload=cfg).fixed_device_bytes
+    parents, cfg = compute_offload_capacity(
+        layout,
+        groups,
+        offload=cfg,
+        device_budget_bytes=workspace + 17 * 512,
+        max_lcm_blocks=32,
+        probe_lcm_blocks=None,
+    )
+    assert parents == 16
+    plan = layout.bind(parents, independent_group_page_counts=counts)
+    storage = plan_cache_storage(plan, groups, offload=cfg)
+    assert plan.group("device").page_count == 17
+    assert plan.lcm_block_bytes == 512
+    assert storage.host_bytes == 8 * 512
+    assert storage.device_history_bytes == 17 * 512
+    assert plan.arena_bytes == storage.host_bytes + storage.device_history_bytes
+    with pytest.raises(ValueError, match="entire host-only group"):
+        independent_offload_page_counts(layout, replace(cfg, field_ids=("device",)))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires pinned host memory")
+def test_independent_host_arena_binds_sparse_rows():
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    layout, groups, cfg = independent_geometry()
+    cfg = replace(cfg, host_budget_bytes=4096)
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    storage = plan_cache_storage(plan, groups, offload=cfg, device="cuda:0")
+    arena = CacheArena(
+        plan, device="cuda:0", cache_group_specs=groups, storage_plan=storage
+    )
+    history = arena.field("host")
+    assert history.is_pinned() and history.is_contiguous()
+    assert arena.runtime_contract.virtual_block_counts == {"history": 5, "device": 3}
+    assert arena.allocated_host_bytes == storage.host_bytes
+    assert (
+        arena.allocated_device_bytes
+        == storage.device_history_bytes + storage.persistent_workspace_bytes
+    )
+    assert history.shape == (5 * 8, 32)
+    history[-1].fill_(3)
+    offload = arena.offload
+    offload.begin(
+        torch.tensor([1], device="cuda:0", dtype=torch.int32),
+        num_extends=0,
+        stream=torch.cuda.current_stream(),
+    )
+    hot_row = cfg.buffer_tokens
+    offload.seed(
+        "host",
+        torch.tensor([[history.shape[0] - 1]], device="cuda:0", dtype=torch.int64),
+        torch.tensor([[hot_row]], device="cuda:0", dtype=torch.int64),
+    )
+    torch.testing.assert_close(
+        offload.fields["host"].device[hot_row].cpu(), history[-1]
+    )
 
 
 def test_large_query_hash_scratch_is_prepaid():

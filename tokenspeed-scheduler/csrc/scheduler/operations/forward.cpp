@@ -1490,7 +1490,7 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
     std::vector<Request*> ranked;
     struct DecodeCandidate {
         Request* request;
-        std::int32_t releasable_blocks;
+        CacheCoordinator::ReleasableCapacity capacity;
     };
     std::vector<DecodeCandidate> decodes;
     Request* newest = nullptr;
@@ -1503,13 +1503,14 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
             ranked.push_back(request);
         } else {
             decodes.push_back(
-                DecodeCandidate{request, coordinator_.NumNewlyReleasableLcmBlocks(request->BlockTablesRef())});
+                DecodeCandidate{request, coordinator_.EstimateReleasableCapacity(request->BlockTablesRef())});
         }
     }
     std::ranges::stable_sort(ranked,
                              [](const Request* a, const Request* b) { return a->TokenSize() > b->TokenSize(); });
     const auto decode_rank = [](const DecodeCandidate& candidate) {
-        return std::tuple{-candidate.releasable_blocks, candidate.request->GeneratedTokens(), candidate.request->Id()};
+        return std::tuple{-candidate.capacity.shared_lcm_blocks, -candidate.capacity.independent_pages,
+                          candidate.request->GeneratedTokens(), candidate.request->Id()};
     };
     std::ranges::stable_sort(decodes, [&decode_rank](const DecodeCandidate& a, const DecodeCandidate& b) {
         return decode_rank(a) < decode_rank(b);

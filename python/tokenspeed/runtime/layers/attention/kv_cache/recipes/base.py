@@ -55,6 +55,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     compute_offload_capacity,
+    independent_offload_page_counts,
     plan_cache_storage,
 )
 
@@ -168,6 +169,8 @@ class CacheRecipe(ABC):
                 "num_lcm_blocks: resident memory limits are owned by the runtime"
             )
         specs = tuple(spec for spec, _ in groups)
+        policy = self.offload_policy()
+        independent_ids = () if policy is None else policy.independent_group_ids
         probe_parents = None
         if self.probe_batch_rows is not None:
             probe_parents = max(
@@ -179,9 +182,9 @@ class CacheRecipe(ABC):
                         // (packing * self._shard_counts[group_id])
                     )
                     for group_id, packing in layout.group_packing
+                    if group_id not in independent_ids
                 ),
             )
-        policy = self.offload_policy()
         offload = (
             None
             if policy is None
@@ -199,6 +202,7 @@ class CacheRecipe(ABC):
         unit = layout.bind(1).narrow_to_layers(*resident_cache_window)
         workspace_bytes = self.workspace_bytes()
         local_limit, error = 0, None
+        independent_counts = {}
         try:
             if offload is not None:
                 # Offload policies currently bind complete model field sets.
@@ -206,6 +210,7 @@ class CacheRecipe(ABC):
                 # as if they were resident-only allocations.
                 if unit.fields != layout.fields:
                     raise ValueError("PP offload requires stage-local storage policies")
+                independent_counts = independent_offload_page_counts(layout, offload)
                 local_limit, offload = compute_offload_capacity(
                     layout,
                     specs,
@@ -239,7 +244,9 @@ class CacheRecipe(ABC):
         )
         if not 1 <= num_lcm_blocks <= capacity:
             raise ValueError("recipe capacity must fit the agreed parent limit")
-        memory_plan = layout.bind(num_lcm_blocks)
+        memory_plan = layout.bind(
+            num_lcm_blocks, independent_group_page_counts=independent_counts
+        )
         storage_plan = plan_cache_storage(
             memory_plan, specs, offload=offload, device=offload_device
         )
@@ -580,6 +587,7 @@ class CacheRecipe(ABC):
                 for group_id, packing in layout.group_packing
             },
             limits=self.scheduler_limits,
+            independent_group_ids=self.independent_group_ids,
         )
         return model.lcm_blocks_needed_for(
             model.concurrent_group_pages(
@@ -615,6 +623,11 @@ class CacheRecipe(ABC):
         return low
 
     @cached_property
+    def independent_group_ids(self) -> tuple[str, ...]:
+        policy = self.offload_policy()
+        return () if policy is None else policy.independent_group_ids
+
+    @cached_property
     def _group_specs(self) -> tuple[CacheGroupSpec, ...]:
         return tuple(spec for spec, _ in self.groups())
 
@@ -627,6 +640,7 @@ class CacheRecipe(ABC):
         return max(
             count * self._shard_counts[group_id]
             for group_id, count in layout.group_packing
+            if group_id not in self.independent_group_ids
         )
 
     # ------------------------------------------------------------------

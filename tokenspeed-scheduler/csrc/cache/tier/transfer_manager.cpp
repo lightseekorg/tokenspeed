@@ -353,7 +353,8 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
             in_flight = std::make_shared<StoreInFlight>();
         }
         transfers.push_back(CacheTransfer{.group_id = member.key.group_id,
-                                          .source_page = allocator.ResolveDeviceCacheBlockId(member.device_location),
+                                          .source_page = coordinator_.Store().DevicePool().ResolveCacheBlockId(
+                                              member.key.group_id, member.device_location),
                                           .destination_page = allocator.ResolveCacheBlockId(*destination),
                                           .content_hash = member.key.content_hash.ToString(),
                                           .page_offset = member.key.page_offset});

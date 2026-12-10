@@ -72,8 +72,12 @@ public:
     ParentRef(ActiveParents* parents, const CacheBlockRef& block) noexcept {
         if (parents != nullptr && block) {
             FatalCheck(&block->OwnerPool() == parents->pool_, "a bound table holds a block of another pool");
+            const std::int32_t id = block->Location().lcm_block_id;
+            if (parents->pool_->IsIndependentParent(id)) [[unlikely]] {
+                return;
+            }
             parents_ = parents;
-            lcm_block_id_ = block->Location().lcm_block_id;
+            lcm_block_id_ = id;
             retain();
         }
     }

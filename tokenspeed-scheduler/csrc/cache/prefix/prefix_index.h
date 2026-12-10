@@ -1298,7 +1298,8 @@ private:
             return *cache_index;
         }
         return *cache_entries_by_pool_
-                    .emplace_back(&pool, std::make_unique<CacheEntries>(pool.Packing(group_id_), pool.NumLcmBlocks()))
+                    .emplace_back(&pool, std::make_unique<CacheEntries>(pool.Packing(group_id_),
+                                                                        pool.MaxLocationParentId(group_id_)))
                     .second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {
