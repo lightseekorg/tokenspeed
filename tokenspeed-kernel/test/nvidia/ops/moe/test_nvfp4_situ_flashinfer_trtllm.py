@@ -333,14 +333,13 @@ def test_flashinfer_nvfp4_situ_routed_moe_matches_dequant_reference(
         router_logits=None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     torch.testing.assert_close(quantized_result, actual, atol=0, rtol=0)
 
     # Caller-owned output buffer (K3 fused-AR lane): the kernel must write
     # the identical result in place (zero-copy join).
-    w._situ_output_buffer = torch.empty(
-        num_tokens, HIDDEN, dtype=torch.bfloat16, device="cuda"
-    )
+    out = torch.empty(num_tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
     buffered = flashinfer_trtllm_nvfp4_situ_routed_moe_apply(
         {},
         hidden_states,
@@ -348,9 +347,10 @@ def test_flashinfer_nvfp4_situ_routed_moe_matches_dequant_reference(
         router_logits=None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=out,
     )
     torch.cuda.synchronize()
-    assert buffered.data_ptr() == w._situ_output_buffer.data_ptr()
+    assert buffered.data_ptr() == out.data_ptr()
     assert torch.equal(buffered, actual)
     quantized_buffered = flashinfer_trtllm_nvfp4_situ_routed_moe_apply(
         {},
@@ -359,10 +359,10 @@ def test_flashinfer_nvfp4_situ_routed_moe_matches_dequant_reference(
         router_logits=None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        out=out,
     )
-    assert quantized_buffered.data_ptr() == w._situ_output_buffer.data_ptr()
+    assert quantized_buffered.data_ptr() == out.data_ptr()
     torch.testing.assert_close(quantized_buffered, actual, atol=0, rtol=0)
-    del w._situ_output_buffer
 
     # Anchor: the SwiGLU/silu variant of the same kernel on the same weights
     # is the production-validated path; SiTU must sit in the same in-kernel
@@ -579,6 +579,7 @@ def test_nvfp4_silu_plan_executes_and_replays(
             router_logits=logits,
             topk_weights=weights if routing_mode == "precomputed_topk" else None,
             topk_ids=ids if routing_mode == "precomputed_topk" else None,
+            routing_staged=False,
         )
 
     stream = torch.cuda.Stream()

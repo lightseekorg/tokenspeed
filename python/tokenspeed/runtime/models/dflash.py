@@ -20,17 +20,23 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.attention.prologue import (
+    KVCacheFormat,
+    RopeStyle,
+    Rotary,
+    gqa_prologue,
+)
 from tokenspeed_kernel.ops.embedding import apply_k_rope as _apply_k_rope
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.gemm import plan_dense_gemm
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import KernelPlan
+from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.dflash_profile import (
@@ -61,8 +67,8 @@ from tokenspeed.runtime.layers.paged_attention import (
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
-    RopeScaling,
     RotaryEmbedding,
+    deepseek_yarn_native_positions,
     get_rope,
 )
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
@@ -86,19 +92,19 @@ if TYPE_CHECKING:
 _FUSED_REDUCE_NORM_MAX_ROWS = 128
 
 
-def _draft_rope_cache_positions(rope_scaling: dict[str, Any] | None) -> int | None:
-    if (
-        rope_scaling is None
-        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
-    ):
-        return None
-    context = global_server_args_dict.get("max_model_len")
+def _draft_rope_cache_positions(
+    rope_scaling: dict[str, Any] | None, target_context_len: int | None = None
+) -> int | None:
+    context = (
+        target_context_len
+        if target_context_len is not None
+        else global_server_args_dict.get("max_model_len")
+    )
     verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
     if context is None or context <= 0 or verify_width is None or verify_width <= 0:
         return None
-    scaling = RopeScaling.from_dict(rope_scaling)
-    native_rows = math.ceil(scaling.original_max_position_embeddings * scaling.factor)
-    if native_rows < context:
+    native_rows = deepseek_yarn_native_positions(rope_scaling)
+    if native_rows is None or native_rows < context:
         return None
     # Raw draft positions can extend past the last admitted token.
     positions = spec_rope_positions(context, verify_width)
@@ -189,7 +195,9 @@ class DFlashAttention(nn.Module):
             max_position=int(getattr(config, "max_position_embeddings", 32768)),
             base=rope_theta,
             rope_scaling=rope_scaling,
-            cache_position_count=_draft_rope_cache_positions(rope_scaling),
+            cache_position_count=_draft_rope_cache_positions(
+                rope_scaling, getattr(config, "dflash_target_context_len", None)
+            ),
         )
 
         sliding_window_size = _get_dflash_layer_sliding_window(config, layer_id)
@@ -537,6 +545,9 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         # The draft's prepared fusions (prepare_communication_runtime).
         self.fused_reduce_norm: LamportResidualRMSNorm | None = None
         self.allreduce_fusion = False
+        self.context_kv_weight: torch.Tensor | None = None
+        self.context_kv_bias: torch.Tensor | None = None
+        self.context_kv_plan: KernelPlan | None = None
         target_layer_ids = (getattr(config, "dflash_config", {}) or {}).get(
             "target_layer_ids"
         ) or (getattr(config, "target_layer_ids", None) or [])
@@ -625,14 +636,125 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         *,
         attn_backend,
     ) -> None:
+        projected = None
+        if self.context_kv_plan is not None:
+            assert self.context_kv_weight is not None
+            projected = kernel_mm(
+                ctx_hidden,
+                self.context_kv_weight,
+                bias=self.context_kv_bias,
+                plan=self.context_kv_plan,
+            )
+        offset = 0
         for layer in self.layers:
             attn = layer.self_attn
-            k, v = attn.kv_proj_only(ctx_hidden)
+            if projected is None:
+                k, v = attn.kv_proj_only(ctx_hidden)
+            else:
+                width = 2 * attn.kv_size
+                k, v = projected[:, offset : offset + width].split(attn.kv_size, dim=-1)
+                offset += width
             k = attn.apply_k_norm(k)
-            k = attn.apply_k_rope(positions, k)
-            k = k.view(-1, attn.num_kv_heads, attn.head_dim)
-            v = v.view(-1, attn.num_kv_heads, attn.head_dim)
-            token_to_kv_pool.set_kv_buffer(attn.attn, cache_locs, k, v)
+            try:
+                target = token_to_kv_pool.kv_write_target(
+                    attn.attn.layer_id, cache_locs, None
+                )
+            except NotImplementedError:
+                # Pools without a prologue target retain their scatter implementation.
+                target = None
+            if (
+                target is not None
+                and target.format is KVCacheFormat.NATIVE
+                and target.k_cache.dtype == k.dtype
+            ):
+                gqa_prologue(
+                    k.new_empty((k.shape[0], 0)),
+                    k,
+                    v,
+                    norm=None,
+                    # Match apply_k_rope: use raw cache positions, including for
+                    # RoPE subclasses; as_rotary may remap them and change bits.
+                    rotary=Rotary(
+                        attn.rotary_emb.cos_sin_cache,
+                        positions,
+                        (
+                            RopeStyle.NEOX
+                            if attn.rotary_emb.is_neox_style
+                            else RopeStyle.GPTJ
+                        ),
+                        None,
+                    ),
+                    cache=target,
+                    query_dtype=k.dtype,
+                    return_kv=False,
+                    solution=None,
+                    override=None,
+                )
+            else:
+                # Cache conversion must keep the separate RoPE rounding first.
+                k = attn.apply_k_rope(positions, k)
+                k = k.view(-1, attn.num_kv_heads, attn.head_dim)
+                v = v.view(-1, attn.num_kv_heads, attn.head_dim)
+                token_to_kv_pool.set_kv_buffer(attn.attn, cache_locs, k, v)
+
+    def _refresh_context_kv_projection(
+        self, weight: torch.Tensor | None, bias: torch.Tensor | None
+    ) -> None:
+        """Refresh derived weights in place; captured graphs retain their addresses."""
+        if weight is None:
+            return
+        offset = 0
+        for layer in self.layers:
+            attn = layer.self_attn
+            width = 2 * attn.kv_size
+            source = slice(attn.q_size, attn.q_size + width)
+            weight[offset : offset + width].copy_(attn.qkv_proj.weight[source])
+            if bias is not None:
+                bias[offset : offset + width].copy_(attn.qkv_proj.bias[source])
+            offset += width
+
+    def _prepare_context_kv_projection(self) -> bool:
+        """Plan one shared-input GEMM before its retained weights enter the KV budget."""
+        if self.context_kv_weight is not None:
+            return True
+        # Combining output columns preserves the GEMM bits only with the
+        # batch-invariant projection plan used by the per-layer reference.
+        if not self.layers or any(
+            type(layer.self_attn) is not DFlashAttention
+            or layer.self_attn.kv_proj_plan is None
+            or not isinstance(
+                layer.self_attn.qkv_proj.quant_method, UnquantizedLinearMethod
+            )
+            for layer in self.layers
+        ):
+            return False
+        first = self.layers[0].self_attn
+        has_bias = first.qkv_proj.bias is not None
+        if any(
+            (layer.self_attn.qkv_proj.bias is not None) != has_bias
+            or layer.self_attn.qkv_proj.weight.dtype != first.qkv_proj.weight.dtype
+            for layer in self.layers
+        ):
+            return False
+        width = sum(2 * layer.self_attn.kv_size for layer in self.layers)
+        plan = plan_dense_gemm(
+            mode="mm",
+            input_size=self.hidden_norm.weight.numel(),
+            output_size=width,
+            dtype=first.qkv_proj.weight.dtype,
+            batch_size=None,
+            batch_invariant=True,
+        )
+        with persistent_workspace_region():
+            weight = first.qkv_proj.weight.new_empty(
+                (width, self.hidden_norm.weight.numel())
+            )
+            bias = first.qkv_proj.bias.new_empty(width) if has_bias else None
+            self._refresh_context_kv_projection(weight, bias)
+        self.context_kv_weight = weight
+        self.context_kv_bias = bias
+        self.context_kv_plan = plan
+        return True
 
     def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
         """The residual stream the layers accumulate into, cleared in place.
@@ -653,7 +775,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         ):
             if is_current_stream_capturing(template.device):
                 return torch.zeros_like(template)
-            self._residual_buffer = torch.zeros_like(template)
+            with persistent_workspace_region():
+                self._residual_buffer = torch.zeros_like(template)
             return self._residual_buffer
         residual = buffer[:rows]
         residual.zero_()
@@ -728,9 +851,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         return hidden_states
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
-        """Prepare the fusions of the draft's layer boundaries, before cache
-        sizing and graph capture: the draft's own reduce + norm, then the
-        fused all-reduce + norm's workspace over the draft's groups.
+        """Prepare context projection weights and draft layer-boundary fusions
+        before cache sizing and graph capture.
 
         Args:
             max_num_tokens: Most rows a forward carries.
@@ -738,7 +860,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         Returns:
             Whether the draft prepared anything.
         """
-        prepared = self._prepare_fused_reduce_norm(max_num_tokens)
+        prepared = self._prepare_context_kv_projection()
+        prepared = self._prepare_fused_reduce_norm(max_num_tokens) or prepared
         self.allreduce_fusion = prepare_reduce_norm_fusion(
             self.mapping, int(self.config.hidden_size)
         )
@@ -844,6 +967,9 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                 param = params_dict[resolved]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
+        self._refresh_context_kv_projection(
+            self.context_kv_weight, self.context_kv_bias
+        )
 
 
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
@@ -933,6 +1059,25 @@ def get_dflash_attention_window_sink(config: Any) -> int:
     if sink is None:
         return 0
     return int(sink)
+
+
+def get_dflash_window_tokens(config: Any, num_layers: int) -> int | None:
+    """The tokens a draft whose ``num_layers`` layers all slide reads: its
+    window and the row reading it.
+
+    None when a layer reads the whole history, the window keeps a sink, or
+    ``layer_types`` does not label every layer: such a draft needs its full
+    history kept.
+    """
+    layer_types = get_dflash_layer_types(config)
+    if (
+        not layer_types
+        or len(layer_types) != num_layers
+        or any(layer_type != "sliding_attention" for layer_type in layer_types)
+        or get_dflash_attention_window_sink(config)
+    ):
+        return None
+    return get_dflash_attention_sliding_window_size(config) + 1
 
 
 def _get_dflash_layer_sliding_window(config, layer_id: int) -> int:

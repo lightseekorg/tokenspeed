@@ -145,7 +145,7 @@ class QSAVerifyState:
             ),
             position_values=positions.new_empty((*shape, *positions.shape[1:])),
             logical_positions=torch.empty(shape, dtype=torch.int64, device=self.device),
-            recent_locs=torch.empty(shape, dtype=torch.int32, device=self.device),
+            recent_locs=torch.empty(shape, dtype=torch.int64, device=self.device),
             raw_addresses=torch.tensor(
                 [tensor.data_ptr() for tensor in raw_fields],
                 dtype=torch.uint64,

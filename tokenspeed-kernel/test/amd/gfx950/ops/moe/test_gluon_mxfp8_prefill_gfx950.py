@@ -968,7 +968,6 @@ def test_public_prefill_strides_duplicates_empty_and_input_preservation(
     if m > 1:
         ids[1].fill_(2)
     saved = [t.clone() for t in (x, ids, weights)]
-    module._situ_output_buffer = output
     if m == 0:
 
         def fail(*args, **kwargs):
@@ -983,6 +982,8 @@ def test_public_prefill_strides_duplicates_empty_and_input_preservation(
         torch.empty((m, 0), device="cuda"),
         topk_ids=ids,
         topk_weights=weights,
+        out=output,
+        routing_staged=False,
     )
     assert result is output
     for actual, expected in zip((x, ids, weights), saved, strict=True):
@@ -1063,7 +1064,6 @@ def test_public_prefill_reuses_compiled_handles_across_rows(
             ids[1].fill_(2)
         weights.fill_(1 / 16)
         saved = [t.clone() for t in (x, ids, weights)]
-        module._situ_output_buffer = output
         result = kernel_moe_apply(
             plan,
             x,
@@ -1071,6 +1071,8 @@ def test_public_prefill_reuses_compiled_handles_across_rows(
             torch.empty((m, 0), device="cuda"),
             topk_ids=ids,
             topk_weights=weights,
+            out=output,
+            routing_staged=False,
         )
         assert result is output
         _assert_rms(result, _expert_math(x, raw, ids, weights, 2))
@@ -1114,11 +1116,18 @@ def test_public_prefill_graph_replay_changed_routes_and_values(m):
     ids = torch.full((m, 16), 2, device="cuda", dtype=torch.int32)
     weights = torch.full((m, 16), 1 / 16, device="cuda", dtype=torch.float32)
     logits = torch.empty((m, 0), device="cuda")
-    module._situ_output_buffer = torch.empty_like(x)
+    routed_out = torch.empty_like(x)
 
     def apply():
         return kernel_moe_apply(
-            plan, x, module, logits, topk_ids=ids, topk_weights=weights
+            plan,
+            x,
+            module,
+            logits,
+            topk_ids=ids,
+            topk_weights=weights,
+            out=routed_out,
+            routing_staged=False,
         )
 
     apply()
@@ -1394,7 +1403,6 @@ def test_public_a16_reuses_compiled_handles_across_rows(
             w13_interleaved=False,
         )
         output = torch.empty_like(x)
-        monkeypatch.setattr(module, "_situ_output_buffer", output, raising=False)
         saved = [t.clone() for t in (x, ids, weights)]
         with monkeypatch.context() as context:
             calls = _record_compiled_calls(context, (_stage2_a16w4_warp_gemv_combine,))
@@ -1405,6 +1413,8 @@ def test_public_a16_reuses_compiled_handles_across_rows(
                 torch.empty((m, 0), device="cuda"),
                 topk_ids=ids,
                 topk_weights=weights,
+                out=output,
+                routing_staged=False,
             )
         called = calls["_stage2_a16w4_warp_gemv_combine"]
         assert len(called) == 1
@@ -1434,4 +1444,5 @@ def test_explicit_fp8_rejects_unclamped_and_unprepared_banks():
             torch.empty((1, 0), device="cuda"),
             topk_ids=ids,
             topk_weights=torch.ones_like(ids, dtype=torch.float32),
+            routing_staged=False,
         )

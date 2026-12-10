@@ -20,6 +20,11 @@
 
 """Generic CUDA-graph replay metadata prep (the "prep tape")."""
 
+from collections.abc import Sequence
+from typing import NamedTuple
+
+import tokenspeed_kernel.ops.metadata.ascend  # noqa: F401
+import torch
 from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
 from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
@@ -34,15 +39,22 @@ from tokenspeed_kernel.ops.metadata.k_row_lengths import (
 from tokenspeed_kernel.ops.metadata.prep_tape import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.stop_conditions import (
     REQUEST_ENDED,
-    REQUEST_ENDED_INCOMPLETE,
     apply_stop_conditions,
 )
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
+    "reset_request_rows",
+    "bind_stop_rows",
+    "prefill_input_rows",
+    "uses_packed_prefill_metadata",
+    "PrefillAdmission",
+    "PrefillTokenIds",
     "PrepTape",
     "REQUEST_ENDED",
-    "REQUEST_ENDED_INCOMPLETE",
     "Reg",
     "advance_accepted_frontier",
     "apply_stop_conditions",
@@ -52,3 +64,123 @@ __all__ = [
     "expand_k_row_requests",
     "gather_last_accepted_rows",
 ]
+
+
+def uses_packed_prefill_metadata(device):
+    """Whether the device consumes compact host descriptors for prefill setup."""
+    return torch.device(device).type == "npu" and current_platform().is_ascend_950
+
+
+def reset_request_rows(rows, lengths, valid, ready, stopped, tail, seed):
+    """Reset admitted slots in place, including their optional Engram history.
+
+    Rows and lengths are contiguous scheduler vectors with one entry per slot.
+    The state vectors and optional row-major tail belong to the request pool.
+    """
+    kernel = select_kernel(
+        "metadata",
+        "reset_request_rows",
+        format_signature(rows=dense_tensor_format(rows.dtype)),
+    )
+    return kernel(rows, lengths, valid, ready, stopped, tail, seed)
+
+
+def bind_stop_rows(slots, criteria, token_ids, token_limits):
+    """Upload changed slot IDs, limits and stop IDs together, returning live slot IDs.
+
+    Token limits and stop IDs must fit signed int32. The output stop table sets
+    every unused column to -1 so a slot can be rebound to a shorter stop list.
+    """
+    kernel = select_kernel(
+        "metadata",
+        "bind_stop_rows",
+        format_signature(token_ids=dense_tensor_format(token_ids.dtype)),
+    )
+    return kernel(slots, criteria, token_ids, token_limits)
+
+
+class PrefillAdmission(NamedTuple):
+    """Request state to rebind with the packed extend on the execution stream."""
+
+    stops: Sequence[tuple[int, int, Sequence[int]]]
+    ready: torch.Tensor
+    stopped: torch.Tensor
+    tail: torch.Tensor | None
+    seed: torch.Tensor | None
+    stop_ids: torch.Tensor
+    limits: torch.Tensor
+
+
+class PrefillTokenIds(NamedTuple):
+    """Host int32 prompt and shifted IDs and their distinct device destinations."""
+
+    prompt: Sequence[int]
+    shifted: Sequence[int]
+    out: torch.Tensor
+    shifted_out: torch.Tensor
+
+
+def prefill_input_rows(
+    counts,
+    request_slots,
+    execution_slots,
+    fresh_slots,
+    prefixes,
+    prompts,
+    row_slots,
+    lengths,
+    valid,
+    prefix_out,
+    extends_out,
+    prompt_out,
+    last_rows,
+    positions,
+    seqs,
+    ids,
+    mrope,
+    writable,
+    tokens,
+    pad_slot,
+    execution_pad,
+    *,
+    admission: PrefillAdmission | None = None,
+    token_ids: PrefillTokenIds | None = None,
+):
+    """Stage a packed extend/mixed batch and refresh all active and padding rows.
+
+    Host sequences describe the scheduler's request order. Prefixes and prompts
+    cover the leading extends. Trailing decode rows read their committed length.
+    The fresh execution-slot prefix is densely packed. All other destination
+    input buffers keep their addresses. Optional last_rows receives each request's
+    final packed token index for logits selection. Active IDs and MRoPE stay intact.
+    """
+    kernel = select_kernel(
+        "metadata",
+        "prefill_input_rows",
+        format_signature(positions=dense_tensor_format(positions.dtype)),
+    )
+    return kernel(
+        counts,
+        request_slots,
+        execution_slots,
+        fresh_slots,
+        prefixes,
+        prompts,
+        row_slots,
+        lengths,
+        valid,
+        prefix_out,
+        extends_out,
+        prompt_out,
+        last_rows,
+        positions,
+        seqs,
+        ids,
+        mrope,
+        writable,
+        tokens,
+        pad_slot,
+        execution_pad,
+        admission=admission,
+        token_ids=token_ids,
+    )

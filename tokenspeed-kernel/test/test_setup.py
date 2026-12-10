@@ -158,8 +158,14 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
         "nvtx",
         "torch",
         "tokenspeed-deepgemm",
+        "tokenspeed-mooncake",
     } <= requirements.keys()
-    assert {"tokenspeed-kernel-amd", "tokenspeed-iris"}.isdisjoint(requirements)
+    # The ROCm Mooncake build installs the same mooncake package.
+    assert {
+        "tokenspeed-kernel-amd",
+        "tokenspeed-iris",
+        "tokenspeed-mooncake-rocm",
+    }.isdisjoint(requirements)
     assert "torch-npu-memory-saver" not in requirements
     assert "tokenspeed-triton-kernels" not in requirements
     assert requirements["nvidia-cutlass-dsl"].extras == {"cu13"}
@@ -191,6 +197,7 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-triton",
         "tokenspeed-kernel-amd",
         "tokenspeed-iris",
+        "tokenspeed-mooncake-rocm",
         "torch",
     } <= requirements.keys()
     assert {
@@ -199,6 +206,8 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
     } == {">="}
     assert {
         "flashinfer-python",
+        # Mooncake's CUDA build, which would overwrite the ROCm build's files.
+        "tokenspeed-mooncake",
         "torch-npu-memory-saver",
         "nvidia-cutlass-dsl",
         "nvidia-cutlass-dsl-libs-cu13",
@@ -221,7 +230,9 @@ def test_npu_install_requires_use_ascend_provider(monkeypatch) -> None:
     requirements = _requirements_by_name(install_requires)
     assert {"torch", "triton-ascend", "apache-tvm-ffi"} <= requirements.keys()
     assert str(requirements["triton-ascend"].specifier) == "==3.2.1"
-    assert str(requirements["torch-npu-memory-saver"].specifier) == "==0.1.6"
+    assert str(requirements["torch-npu-memory-saver"].specifier) == "==0.1.7"
+    # Ascend PD needs an Ascend build of Mooncake; neither GPU build loads there.
+    assert {"tokenspeed-mooncake", "tokenspeed-mooncake-rocm"}.isdisjoint(requirements)
     assert not any(
         name.startswith("nvidia-")
         or name
@@ -321,6 +332,14 @@ def test_sdist_includes_requirements_and_python_sources(
             "tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py",
         }
     )
+    expected_files.update(
+        f"tokenspeed_kernel/thirdparty/cuda/csrc/{name}"
+        for name in (
+            "full_vocab_scoring.cu",
+            "full_vocab_scoring_topk.cuh",
+            "full_vocab_scoring_LICENSE",
+        )
+    )
     assert expected_files <= archived_files
 
 
@@ -352,6 +371,14 @@ def test_wheel_includes_python_sources(tmp_path, monkeypatch, backend) -> None:
         path.relative_to(source).as_posix()
         for path in (source / "tokenspeed_kernel").rglob("*.py")
     }
+    expected_files.update(
+        f"tokenspeed_kernel/thirdparty/cuda/csrc/{name}"
+        for name in (
+            "full_vocab_scoring.cu",
+            "full_vocab_scoring_topk.cuh",
+            "full_vocab_scoring_LICENSE",
+        )
+    )
     assert expected_files <= archived_files
 
 

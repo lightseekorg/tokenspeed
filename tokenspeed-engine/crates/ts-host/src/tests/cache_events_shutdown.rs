@@ -148,6 +148,7 @@ class CpuConfig:
     grammar: object = None
     eplb: object = None
     epd_receive_enabled: bool = False
+    epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
     metrics_prometheus_dir: object = None
@@ -158,6 +159,7 @@ class CpuConfig:
     disk_metrics: bool = False
     metrics_model_name: str = 'cpu-boundary'
     metrics_app_key: str = ''
+    prefill_execution_time_new_tokens_buckets: tuple = ()
     dp_rank: int = 0
     attn_tp_rank: int = 0
     engine_role: str = 'null'
@@ -168,7 +170,6 @@ class CpuConfig:
     log_spec_accept_lengths: bool = False
     finish_log: bool = False
     log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     otlp_traces_endpoint: object = None
     kv_events: bool = False
     kv_events_publisher: object = None

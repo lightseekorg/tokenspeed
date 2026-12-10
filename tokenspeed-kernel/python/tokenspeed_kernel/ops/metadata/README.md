@@ -9,20 +9,36 @@ all passed positionally. Device leaves must preserve EOS, token budgets,
 speculative width truncation, stopped requests, unfinished prefill and padding
 semantics, without host tensor reads during graph capture or replay. Every row
 also gets its `request_ends` entry: `REQUEST_ENDED` once the device ended its
-request (in this forward or an earlier one), else 0, padding included. A commit
-that defers decode state raises a row whose state it could not complete to
-`REQUEST_ENDED_INCOMPLETE`; the control plane publishes such a state only on
-`REQUEST_ENDED` and stops on the incomplete report.
+request (in this forward or an earlier one), else 0, padding included; the
+control plane publishes a deferred decode state only on `REQUEST_ENDED`.
+
+Masked gathers use an in-range input address for inactive lanes, including
+the short prompt-length slice and the packed output tokens. Predicated
+slot writes retain the original indices so gather substitutes never
+alias a live request's stopped state.
+
+# Accepted frontier
+
+The frontier advances each live slot by its extend input length or its
+accepted decode length. On Ascend, a device branch skips padding rows
+before computing a cache address, so they cannot access the cache or
+alias a live row's update. The update stays on the execution stream for
+graph capture and replay.
 
 # Block-table rows
 
 `expand_block_table_rows` rebuilds the scheduler's block-table rows on the
 device from the span each row uploads: null holes (0) before it, its entries,
 and -1 padding after. A sliding-window row at a long context is mostly holes,
-so the bridge uploads spans instead of whole rows. CUDA runs the Triton kernel,
-whose programs stride over a row's tiles; other devices run the same fill in
-tensor ops. The reference is `torch_expand_block_table_rows` in
-`numerics/torch/metadata.py`.
+so the bridge uploads spans instead of whole rows. CUDA runs the Triton
+kernel, whose programs stride over a row's tiles; other devices (including
+Ascend) run the same fill in tensor ops. The reference is
+`torch_expand_block_table_rows` in `numerics/torch/metadata.py`.
+
+The scheduler bridge on Ascend writes holes, windows and padding directly
+into the shared pinned host buffer before one upload. Short batches and
+ragged windows use slices of the destination, avoiding a table-sized
+temporary even when a long sliding-window prefix is mostly holes.
 
 # Last accepted rows
 
@@ -59,8 +75,41 @@ run a clamp and a copy or subtraction.
 # Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.
+On Ascend, int32 page tables select a registered `metadata / prepare_decode_tables`
+implementation (`npu_prepare_decode_tables` via `tokenspeed_kernel_npu` when
+`flash_ops` provides `custom::npu_prepare_decode_tables`, falling back to the
+Torch reference otherwise). Other non-CUDA devices call the Torch reference
+directly.
 The Torch implementation gathers each request's pages along its own table row,
 keeping page holes and padded requests zero. Positions and physical-slot
 arithmetic use int64; destinations retain their existing integer dtypes and
 storage addresses. Query width changes the columns gathered for each row and
 does not introduce per-request Python work.
+
+# Engram seed validation
+
+When Engram rebuilds a slot's accepted history, its device cache length must
+equal the snapshot position or be one token ahead. An existing accepted tail
+can be used at any position. The same Triton kernel on CUDA, ROCm and Ascend
+checks that condition while reading the three lookbacks and computes the hash
+IDs. Ascend uses unsigned integer remainder for the hash. GPUs use a
+precomputed reciprocal and a high multiply. Both implement exact integer
+modulo. An uncovered seed raises a device error which may surface at a later
+synchronization and invalidate the device context.
+
+After verification, the same Triton operation on Ascend and CUDA commits
+each request's three accepted lookback IDs, seed flag and cache length.
+On Ascend without a drafter, it also writes the sampled IDs for the next
+forward to the request's slot. Only completing prefill requests have a
+sampled row. Decode requests use their packed output span. Padding slots
+receive no writes, and zero accepted inputs preserve the prepared history.
+
+## Ascend prefill setup
+
+A packed extend or mixed batch uploads its request spans, stop criteria and
+prompt/shifted token IDs together. One device operation stages these inputs,
+refreshes logits rows and padding, resets admitted slots and binds stop criteria
+only for changed owners. Decode rows retain their committed lengths. Each
+upload owns its pinned source until the asynchronous copy completes.
+Engram reads the raw IDs for lookbacks and hashes. The same operation writes
+the bounded IDs used by the embedding to separate storage.

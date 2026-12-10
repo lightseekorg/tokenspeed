@@ -20,14 +20,13 @@
 
 """Offline-tuned BLAS solutions (TunableOp) for dense GEMMs on ROCm.
 
-The runtime entry point. The committed tuned files (in ``_hipblaslt/configs/``:
-one architecture file per GPU architecture, and device files that add rows
-for one GPU model), loading, the stack checks and the tuning tool live in
-``tokenspeed_kernel.ops.gemm._hipblaslt.tuning``; this module makes the calls
-no-ops on non-ROCm builds.
+The runtime entry point. The committed tuned files (in ``_hipblaslt/configs/``,
+one per GPU architecture), loading, the stack checks and the tuning tool live
+in ``tokenspeed_kernel.ops.gemm._hipblaslt.tuning``; this module makes the
+calls no-ops on non-ROCm builds.
 
 With ``TOKENSPEED_HIPBLASLT_AUTOTUNE=1`` (off by default), serving also tunes
-the GEMMs of its warmup decode steps that the loaded files do not list,
+the GEMMs of its warmup decode steps that the loaded file does not list,
 before graph capture, and keeps the picks in the process
 (``hipblaslt_online_tuning``).
 """
@@ -47,6 +46,7 @@ __all__ = [
     "AUTOTUNE_ENV",
     "hipblaslt_autotune_enabled",
     "hipblaslt_online_tuning",
+    "hipblaslt_replays_tuned_mm",
     "load_hipblaslt_tuned_solutions",
 ]
 
@@ -61,15 +61,15 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
     See ``tokenspeed_kernel.ops.gemm._hipblaslt.tuning.load_hipblaslt_tuned_solutions``.
 
     Args:
-        path: TunableOp results CSV made on the same software stack and GPU
-            architecture. When omitted, the committed files of the current
-            GPU (its architecture file, then its device file) are loaded, at
-            most once per process; on a non-ROCm build or a GPU without a
-            file this is a no-op.
+        path: Tuned file for the GPU architecture, with a section made on
+            the running software stack. When omitted, the committed file of
+            the current GPU's architecture is loaded, at most once per
+            process; on a non-ROCm build or an architecture without a file
+            this is a no-op.
 
     Returns:
-        Whether any file was loaded. False on a non-ROCm build or when the
-        implementation rejects every file.
+        Whether a section was loaded. False on a non-ROCm build or when the
+        implementation rejects the file.
     """
     if path is None:
         return _load_default()
@@ -86,6 +86,34 @@ def _load_default() -> bool:
     if torch.version.hip is None:
         return False
     return tuning.load_hipblaslt_tuned_solutions()
+
+
+_TUNABLE_OPS = {
+    torch.bfloat16: "GemmTunableOp_BFloat16_TN",
+    torch.float16: "GemmTunableOp_Half_TN",
+}
+
+
+def hipblaslt_replays_tuned_mm(
+    m: int, n: int, k: int, dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    """Whether ``torch.mm(x, weight.t())`` replays a tuned BLAS solution here.
+
+    Args:
+        m: Rows of ``x`` (``m x k``, row-major).
+        n: Rows of ``weight`` (``n x k``, row-major).
+        k: Shared dimension.
+        dtype: Operand dtype.
+
+    Returns:
+        True when this process loaded (``load_hipblaslt_tuned_solutions``) or
+        tuned online (``hipblaslt_online_tuning``) a solution for that GEMM.
+        False on a non-ROCm build.
+    """
+    op = _TUNABLE_OPS.get(dtype)
+    if torch.version.hip is None or op is None:
+        return False
+    return tuning.replays_hipblaslt_tuned_solution(op, f"tn_{n}_{m}_{k}_ld_{k}_{k}_{n}")
 
 
 def hipblaslt_autotune_enabled() -> bool:

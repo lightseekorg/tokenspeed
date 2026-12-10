@@ -1260,7 +1260,7 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
     ).flatten()
     request = torch.arange(requests, device=dev).repeat_interleave(chain)
 
-    def launch(state, row, n, step, staging):
+    def launch(state, row, n, step, staging, recent_pages):
         # Rows by index: the kernel writes copies, and the code below scatters
         # them back.
         h_out = torch.empty(len(row), WIDTH, dtype=torch.bfloat16, device=dev)
@@ -1279,7 +1279,7 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
             k_cache=state["k_cache"],
             v_cache=state["v_cache"],
             qsa_table=qsa_table[request[row].view(-1, n)[:, 0]],
-            recent_table=recent_table[request[row].view(-1, n)[:, 0]],
+            recent_table=recent_pages[request[row].view(-1, n)[:, 0]],
             compressed=state["compressed"],
             raw_key=state["raw_key"],
             rope_position=state["rope_position"],
@@ -1305,11 +1305,37 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
         torch.zeros(rows, 128, dtype=torch.bfloat16, device=dev),
         torch.zeros(rows, 3, dtype=torch.int64, device=dev),
         torch.zeros(rows, dtype=torch.int64, device=dev),
-        torch.zeros(rows, dtype=torch.int32, device=dev),
+        torch.zeros(rows, dtype=torch.int64, device=dev),
     )
-    launch(verify, torch.arange(rows, device=dev), chain, 5, staged)
+    verify_ring = verify.copy()
+    page_bias = 0
+    if requests == 1 and starts[0] // 64 == (starts[0] + chain - 1) // 64:
+        # Verify only reads this ring page. Alias it at a high page ID to
+        # exercise slots above INT32_MAX without allocating the intervening rows.
+        page_bias = 1 << 25
+        page_id = int(recent_table[0, starts[0] // 64])
+        for name in ("raw_key", "rope_position"):
+            ring_data = verify[name][page_id : page_id + 1]
+            verify_ring[name] = ring_data.expand(
+                page_bias + ring_pages, *ring_data.shape[1:]
+            )
+    launch(
+        verify_ring,
+        torch.arange(rows, device=dev),
+        chain,
+        5,
+        staged,
+        recent_table + page_bias,
+    )
     for t in range(chain):
-        launch(steps, torch.arange(requests, device=dev) * chain + t, 1, 100 + t, None)
+        launch(
+            steps,
+            torch.arange(requests, device=dev) * chain + t,
+            1,
+            100 + t,
+            None,
+            recent_table,
+        )
 
     for name in ("h_out", "k_cache", "v_cache", "compressed") + (
         ("mixed",) if final else ()
@@ -1322,7 +1348,7 @@ def test_qsa_layer_verify_equals_decode_steps(starts, chain, final, kv_dtype):
     assert torch.equal(staged[0], steps["raw_key"][ring, L % 4, 0])
     assert torch.equal(staged[1], L[:, None].expand(-1, 3))
     assert torch.equal(staged[2], L)
-    assert torch.equal(staged[3], (ring * 64 + L % 64).int())
+    assert torch.equal(staged[3], (ring + page_bias) * 64 + L % 64)
 
 
 # Four draft positions from a block's first token (before and past the top-k),

@@ -36,8 +36,10 @@ from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
     empty_owned_symmetric,
 )
 from tokenspeed_kernel.ops.communication.fabric import group_has_fabric, host_identity
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.registry import register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 
 class TokenSpeedA2ALamportState:
@@ -107,23 +109,25 @@ class TokenSpeedA2ALamportState:
                 (3 * self.words + 2 * self.tp_size,), dtype=torch.int64, device=device
             )
         self.scratch.zero_()
-        self.handle = symm.rendezvous(self.scratch, group=group)
-        self.peers = torch.tensor(
-            [
-                self.handle.get_buffer(
-                    r, self.scratch.shape, self.scratch.dtype
-                ).data_ptr()
-                for r in range(self.tp_size)
-            ],
-            dtype=torch.int64,
-            device=device,
-        )
-        self.control = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
-        self.output = torch.empty(
-            max_rows * channels, dtype=torch.bfloat16, device=device
-        )
+        # Rendezvous retains GPU pointer tables in addition to the visible tensors.
+        with persistent_workspace_region():
+            self.handle = symm.rendezvous(self.scratch, group=group)
+            self.peers = torch.tensor(
+                [
+                    self.handle.get_buffer(
+                        r, self.scratch.shape, self.scratch.dtype
+                    ).data_ptr()
+                    for r in range(self.tp_size)
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            self.control = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+            self.output = torch.empty(
+                max_rows * channels, dtype=torch.bfloat16, device=device
+            )
         self.module = build_cuda_module(
-            "tokenspeed_lamport_a2a_v3",
+            "tokenspeed_lamport_a2a_v4",
             [Path(__file__).with_name("lamport_a2a.cu")],
         )
         torch.cuda.synchronize(device)
@@ -191,31 +195,32 @@ class TokenSpeedA2ALamportState:
                 (3 * self.tp_size * self.blocks,), dtype=torch.int64, device=device
             )
         self.chunk_flags.zero_()
-        self.chunk_handle = symm.rendezvous(self.chunk_scratch, group=self.group)
-        self.chunk_flag_handle = symm.rendezvous(self.chunk_flags, group=self.group)
-        self.chunk_peers = torch.tensor(
-            [
-                self.chunk_handle.get_buffer(
-                    r, self.chunk_scratch.shape, torch.int64
-                ).data_ptr()
-                for r in range(self.tp_size)
-            ],
-            dtype=torch.int64,
-            device=device,
-        )
-        self.chunk_flag_peers = torch.tensor(
-            [
-                self.chunk_flag_handle.get_buffer(
-                    r, self.chunk_flags.shape, torch.int64
-                ).data_ptr()
-                for r in range(self.tp_size)
-            ],
-            dtype=torch.int64,
-            device=device,
-        )
-        self.chunk_control = torch.tensor([1, 0], dtype=torch.int64, device=device)
+        with persistent_workspace_region():
+            self.chunk_handle = symm.rendezvous(self.chunk_scratch, group=self.group)
+            self.chunk_flag_handle = symm.rendezvous(self.chunk_flags, group=self.group)
+            self.chunk_peers = torch.tensor(
+                [
+                    self.chunk_handle.get_buffer(
+                        r, self.chunk_scratch.shape, torch.int64
+                    ).data_ptr()
+                    for r in range(self.tp_size)
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            self.chunk_flag_peers = torch.tensor(
+                [
+                    self.chunk_flag_handle.get_buffer(
+                        r, self.chunk_flags.shape, torch.int64
+                    ).data_ptr()
+                    for r in range(self.tp_size)
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            self.chunk_control = torch.tensor([1, 0], dtype=torch.int64, device=device)
         self.chunk_module = build_cuda_module(
-            "tokenspeed_chunk_a2a_v3",
+            "tokenspeed_chunk_a2a_v4",
             [Path(__file__).with_name("chunk_a2a.cu")],
         )
         torch.cuda.synchronize(device)
@@ -340,6 +345,7 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
             state.rank,
             state.blocks,
             inverse,
+            pdl_enabled(),
         )
         return output
     state.module.exchange(
@@ -354,6 +360,7 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
         state.rank,
         state.blocks,
         inverse,
+        pdl_enabled(),
     )
     return output
 
@@ -414,6 +421,7 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
             state.channels,
             state.rank,
             state.blocks,
+            pdl_enabled(),
         )
     else:
         state.module.exchange_fp8(
@@ -428,6 +436,7 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
             state.channels,
             state.rank,
             state.blocks,
+            pdl_enabled(),
         )
     return values, scales
 
@@ -501,5 +510,6 @@ def tokenspeed_a2a_lamport_fp8(state, inputs, input_scales, rows):
         state.channels,
         state.rank,
         state.blocks,
+        pdl_enabled(),
     )
     return values, scales

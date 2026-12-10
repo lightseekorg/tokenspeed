@@ -113,6 +113,8 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
 
     executor = HostCacheExecutor(
         Pool(),
+        host_register_chunk_bytes=0,
+        host_register_serialize=False,
         l2_tier=True,
         host_ratio=1,
         host_size_gb=0,

@@ -1094,6 +1094,19 @@ class TestModelNumericsPolicy:
 class TestDraftForwardBatchInvariantFlag:
     """``--enable-draft-forward-batch-invariant`` is an opt-in for DFLASH."""
 
+    @staticmethod
+    def dflash(**overrides):
+        """DFLASH drafting with the rejection sampling the flag is for."""
+        options = dict(
+            model="x",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            sampling_backend="flashinfer",
+            enable_speculative_sampling=True,
+        )
+        options.update(overrides)
+        return ServerArgs(**options)
+
     def test_off_by_default_also_under_the_bitwise_envelope(self):
         import argparse
 
@@ -1115,55 +1128,37 @@ class TestDraftForwardBatchInvariantFlag:
         ):
             ServerArgs(model="x", enable_draft_forward_batch_invariant=True)
 
-    def test_a_non_batch_invariant_envelope_is_refused(self):
-        """The flag covers two operators only; the rest need the envelope."""
-        with pytest.raises(
-            ValueError, match="needs a batch-invariant --numerics envelope"
-        ):
-            ServerArgs(
-                model="x",
-                numerics="auto",
-                speculative_algorithm="DFLASH",
-                enable_draft_forward_batch_invariant=True,
-                enable_speculative_sampling=True,
-            )
+    def test_without_a_bitwise_envelope_it_is_refused(self):
+        """The flag replaces two operators only. The draft's other GEMMs plan
+        batch-invariantly under a bitwise envelope alone, so ``auto`` would
+        start and still draft tokens that follow the co-batch."""
+        with pytest.raises(ValueError, match="needs a bitwise numerics envelope"):
+            self.dflash(enable_draft_forward_batch_invariant=True, numerics="auto")
 
     def test_sampled_proposals_are_required_on_a_drafting_role(self):
         base = dict(
-            model="x",
             numerics="rl-bitwise",
-            speculative_algorithm="DFLASH",
             enable_draft_forward_batch_invariant=True,
         )
         with pytest.raises(ValueError, match="covers sampled draft"):
-            ServerArgs(**base, disaggregation_mode="decode")
-        ServerArgs(
+            self.dflash(
+                **base, disaggregation_mode="decode", enable_speculative_sampling=False
+            )
+        self.dflash(
             **base, disaggregation_mode="decode", enable_speculative_sampling=True
         )
         # Prefill proposes candidate ids but never verifies a chain, and encode
         # never runs the draft, so a shared preset may carry the flag for both.
-        ServerArgs(**base, disaggregation_mode="prefill")
-        ServerArgs(**base, disaggregation_mode="encode")
+        self.dflash(
+            **base, disaggregation_mode="prefill", enable_speculative_sampling=False
+        )
+        self.dflash(
+            **base, disaggregation_mode="encode", enable_speculative_sampling=False
+        )
 
-    def test_mixed_batching_is_refused(self):
-        """A prefill row beside a decode row switches the draft's K|V writer."""
-        with pytest.raises(ValueError, match="needs one draft K"):
-            ServerArgs(
-                model="x",
-                numerics="rl-bitwise",
-                speculative_algorithm="DFLASH",
-                enable_draft_forward_batch_invariant=True,
-                enable_speculative_sampling=True,
-                enable_mixed_batch=True,
-            )
-
-    def test_the_bitwise_envelope_is_accepted(self):
-        args = ServerArgs(
-            model="x",
-            numerics="rl-bitwise",
-            speculative_algorithm="DFLASH",
-            enable_draft_forward_batch_invariant=True,
-            enable_speculative_sampling=True,
+    def test_under_the_bitwise_envelope_it_is_accepted(self):
+        args = self.dflash(
+            enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"
         )
         assert args.enable_draft_forward_batch_invariant
 
@@ -1178,5 +1173,11 @@ class TestDraftForwardBatchInvariantFlag:
         try:
             global_server_args_dict_update(ServerArgs(model="x"))
             assert global_server_args_dict[key] is False
+            global_server_args_dict_update(
+                self.dflash(
+                    enable_draft_forward_batch_invariant=True, numerics="rl-bitwise"
+                )
+            )
+            assert global_server_args_dict[key] is True
         finally:
             global_server_args_dict[key] = previous

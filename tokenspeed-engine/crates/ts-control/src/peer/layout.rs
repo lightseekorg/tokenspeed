@@ -280,12 +280,14 @@ impl<'a> PeerReadPlan<'a> {
         readers: usize,
         reader: usize,
     ) -> Result<Self, LayoutError> {
-        if readers != 8 || !matches!(holders, 1 | 8) || reader >= readers {
+        if holders == 0 || reader >= readers {
             return Err(LayoutError::new("unsupported peer read topology"));
         }
         for (layout, width) in [(source, holders), (dest, readers)] {
             if !layout.group_specs.iter().any(|g| {
-                g.attn_kind == "full_history" && g.full_suffix() && g.shard_count == width as i64
+                g.attn_kind == "full_history"
+                    && g.full_suffix()
+                    && (g.shard_count == 1 || g.shard_count == width as i64)
             }) || layout.group_specs.iter().any(|g| {
                 g.replayable
                     || match g.attn_kind.as_str() {
@@ -294,7 +296,10 @@ impl<'a> PeerReadPlan<'a> {
                                 || g.transfer_policy.as_deref() != Some("latest_snapshot")
                         }
                         "sliding_window" => !g.full_suffix() || g.shard_count != 1,
-                        "full_history" => !g.full_suffix() || g.shard_count != width as i64,
+                        "full_history" => {
+                            !g.full_suffix()
+                                || (g.shard_count != 1 && g.shard_count != width as i64)
+                        }
                         _ => true,
                     }
             }) {
@@ -310,7 +315,26 @@ impl<'a> PeerReadPlan<'a> {
             .map(|(i, g)| (g.group_id.as_str(), i))
             .collect();
         let mut groups = vec![Vec::new(); indices.len()];
-        for (rank, fragments) in route.fragments_by_prefill_rank {
+        for (rank, mut fragments) in route.fragments_by_prefill_rank {
+            // PD represents its identity route by an empty fragment list. Peer
+            // memory registrations and Host packing still need per-field spans.
+            if fragments.is_empty() {
+                for group in &dest.group_specs {
+                    for field in dest.fields_for_group(&group.group_id) {
+                        let bytes = field.payload_bytes();
+                        fragments.push(Fragment {
+                            group_id: group.group_id.clone(),
+                            field_id: field.field_id.clone(),
+                            src_byte_offset: 0,
+                            dst_byte_offset: 0,
+                            src_row_stride_bytes: bytes,
+                            dst_row_stride_bytes: bytes,
+                            bytes_per_row: bytes,
+                            rows_per_page: 1,
+                        });
+                    }
+                }
+            }
             for f in fragments {
                 groups[indices[f.group_id.as_str()]].push((rank as usize, f));
             }
@@ -340,13 +364,13 @@ impl<'a> PeerReadPlan<'a> {
         let mut blocks = BTreeSet::new();
         let mut destinations = Vec::new();
         let mut batches = BTreeMap::<usize, Spans>::new();
-        // Partition Disk push items by `(rank, group, block, dst_region_idx)` so
+        // Partition Disk push items by `(rank, group, block, slot_gen, dst_region_idx)` so
         // every `PushItem` lies strictly inside one registered reader MR and
         // holder-side destination coalescing can never merge across adjacent MRs.
-        let mut push_spans = BTreeMap::<(usize, u32, i32, usize), Vec<PushSpan>>::new();
+        let mut push_spans = BTreeMap::<(usize, u32, i32, u64, usize), Vec<PushSpan>>::new();
         for &(src, dst) in pages {
             if (src.group_id, src.slot) != (dst.group_id, dst.slot)
-                || dst.tier != PeerTier::Device
+                || !matches!(dst.tier, PeerTier::Device | PeerTier::Host)
                 || !slots.insert((dst.group_id, dst.slot))
                 || !blocks.insert((dst.group_id, dst.block_id))
             {
@@ -398,7 +422,7 @@ impl<'a> PeerReadPlan<'a> {
                             .or_default()
                             .push((to - dst_base, len));
                         push_spans
-                            .entry((*rank, src.group_id, src.block_id, dst_region))
+                            .entry((*rank, src.group_id, src.block_id, src.slot_gen, dst_region))
                             .or_default()
                             .push(PushSpan {
                                 offset: block_offset,
@@ -465,9 +489,10 @@ impl<'a> PeerReadPlan<'a> {
             ));
         }
         let mut pushes = BTreeMap::<usize, Vec<PushItem>>::new();
-        for ((rank, group, block, _dst_region), spans) in push_spans {
+        for ((rank, group, block, slot_gen, _dst_region), spans) in push_spans {
             if !spans.is_empty() {
                 pushes.entry(rank).or_default().push(PushItem {
+                    slot_gen,
                     group,
                     block,
                     spans,
@@ -659,12 +684,14 @@ mod disk_tests {
                     slot: 0,
                     tier: PeerTier::Disk,
                     block_id: 14,
+                    slot_gen: 1,
                 },
                 PeerPageView {
                     group_id: 0,
                     slot: 0,
                     tier: PeerTier::Device,
                     block_id: 4,
+                    slot_gen: 0,
                 },
             ),
             (
@@ -673,12 +700,14 @@ mod disk_tests {
                     slot: 1,
                     tier: PeerTier::Host,
                     block_id: 10,
+                    slot_gen: 0,
                 },
                 PeerPageView {
                     group_id: 0,
                     slot: 1,
                     tier: PeerTier::Device,
                     block_id: 12,
+                    slot_gen: 0,
                 },
             ),
             (
@@ -687,12 +716,14 @@ mod disk_tests {
                     slot: 1,
                     tier: PeerTier::Disk,
                     block_id: 7,
+                    slot_gen: 1,
                 },
                 PeerPageView {
                     group_id: 1,
                     slot: 1,
                     tier: PeerTier::Device,
                     block_id: 2,
+                    slot_gen: 0,
                 },
             ),
         ];
@@ -715,6 +746,7 @@ mod disk_tests {
         assert_eq!(
             planned.pushes[&5],
             vec![PushItem {
+                slot_gen: 1,
                 group: 0,
                 block: 14,
                 spans: vec![PushSpan {
@@ -727,6 +759,7 @@ mod disk_tests {
         assert_eq!(
             planned.pushes[&3],
             vec![PushItem {
+                slot_gen: 1,
                 group: 1,
                 block: 7,
                 spans: vec![PushSpan {
@@ -758,12 +791,14 @@ mod disk_tests {
                     slot,
                     tier: PeerTier::Disk,
                     block_id: slot + 1,
+                    slot_gen: 1,
                 },
                 PeerPageView {
                     group_id: 0,
                     slot,
                     tier: PeerTier::Device,
                     block_id: slot + 1,
+                    slot_gen: 0,
                 },
             ));
         }
@@ -773,12 +808,14 @@ mod disk_tests {
                 slot: 1,
                 tier: PeerTier::Disk,
                 block_id: 5,
+                slot_gen: 1,
             },
             PeerPageView {
                 group_id: 1,
                 slot: 1,
                 tier: PeerTier::Device,
                 block_id: 3,
+                slot_gen: 0,
             },
         ));
 
@@ -794,6 +831,7 @@ mod disk_tests {
             assert_eq!(
                 items[0],
                 PushItem {
+                    slot_gen: 1,
                     group: 0,
                     block: (rank + 1) as i32,
                     spans: vec![PushSpan {
@@ -806,6 +844,7 @@ mod disk_tests {
             assert_eq!(
                 items[1],
                 PushItem {
+                    slot_gen: 1,
                     group: 1,
                     block: 5,
                     spans: vec![PushSpan {
@@ -880,6 +919,7 @@ mod tests {
             slot,
             block_id,
             tier: PeerTier::Device,
+            slot_gen: 0,
         }
     }
 
@@ -928,7 +968,8 @@ mod tests {
             regions: vec![(100, 4096)],
         };
         let wire = contract_wire(1).to_string();
-        let source = Replica::register([1; 32], wire.as_bytes(), &[member.encode(0)]).unwrap();
+        let source =
+            Replica::register([1; 32], wire.as_bytes(), &[member.encode(0)], false).unwrap();
         let received = Replica::decode(source.semantic, source.descriptor).unwrap();
         let endpoint = received.members[0].endpoint();
         assert!(endpoint.geometry.host.is_none());
@@ -1162,6 +1203,7 @@ mod tests {
                 slot: 4,
                 block_id: 3,
                 tier: PeerTier::Disk,
+                slot_gen: 1,
             };
             let dst_page = page(2, 4, 6);
             for reader in 0..8 {
@@ -1286,12 +1328,14 @@ mod tests {
             slot: 0,
             tier: PeerTier::Disk,
             block_id: 1,
+            slot_gen: 1,
         };
         let dst_page = PeerPageView {
             group_id: 2,
             slot: 0,
             tier: PeerTier::Device,
             block_id: 1,
+            slot_gen: 0,
         };
         let planned = plan
             .plan(&[src_ep], &dst_ep, &[(src_page, dst_page)])

@@ -29,6 +29,7 @@ processor produces (gather, scale + softcap, then the in-place mask).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib.util
 import os
@@ -45,7 +46,13 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
+from tokenspeed_kernel._optional import has_optional_package  # noqa: E402
 from tokenspeed_kernel.ops.sampling import vocab_shard_topk  # noqa: E402
+from tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk import (  # noqa: E402
+    _encode_vocab_keys,
+    _pack_vocab_topk,
+    _refine_vocab_cutoff,
+)
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (  # noqa: E402
     _top_k_top_p_candidates_stage1_kernel,
     _top_k_top_p_gumbel_stage2_kernel,
@@ -110,6 +117,7 @@ def _config() -> SamplingBackendConfig:
         tp_group=tuple(range(RANKS)),
         # One process stands in for the group: nothing to broadcast.
         enable_tp_sync=False,
+        enable_packed_verify=False,
     )
 
 
@@ -333,7 +341,7 @@ def _kernel_test_utils():
 
 
 @requires_cuda
-@pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900)])
+@pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900), (False, 50512)])
 def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> None:
     """After the startup warmup, sample and verify compile nothing at either
     candidate count, with or without a grammar mask.
@@ -383,13 +391,14 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
         dataclasses.replace(_config(), vocab_size=vocab, tp_group=tuple(range(ranks)))
     )
     q = DraftTreeQ.zeros(POOL + 1, N - 1, 16, N, "cuda") if with_q else None
-    backend.warmup_vocab_shard_sampling(
-        shard_of(N),
-        torch.zeros((1, N), dtype=torch.int32, device="cuda"),
-        draft_q=q,
-        with_vocab_mask=True,
-        draft_probs=None,
-    )
+    with kernel_warmup(enabled=True):
+        backend.warmup_vocab_shard_sampling(
+            shard_of(N),
+            torch.zeros((1, N), dtype=torch.int32, device="cuda"),
+            draft_q=q,
+            with_vocab_mask=True,
+            draft_probs=None,
+        )
     # Every token allowed.
     mask = torch.full(
         (BS * N, (vocab + 31) // 32), -1, dtype=torch.int32, device="cuda"
@@ -398,8 +407,17 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
         _vocab_shard_topk_kernel,
         _vocab_topk_merge_kernel,
         _top_k_top_p_gumbel_stage2_kernel,
+        _encode_vocab_keys,
+        _refine_vocab_cutoff,
+        _pack_vocab_topk,
     )
-    with _kernel_test_utils().assert_no_triton_compile(*kernels):
+    kernel_utils = _kernel_test_utils()
+    cute_check = (
+        kernel_utils.assert_no_cute_compile()
+        if has_optional_package("cutlass")
+        else contextlib.nullcontext()
+    )
+    with cute_check, kernel_utils.assert_no_triton_compile(*kernels):
         for step, top_k in enumerate(([5, 64, 1], [100, 3, 128])):
             for masked in (False, True):
                 # New requests each time, so the backend picks the count again.

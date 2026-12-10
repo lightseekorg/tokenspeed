@@ -239,10 +239,13 @@ def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) 
     if speculative:
         assert qsa_raw_key_field(2) in fields
     if speculative and width > 1:
-        # PLE: eight 64-byte rows, 64 bytes of commit indices and one int64
-        # destination element stride per layer (2 * 8). QSA: two layers'
-        # 192-byte keys, 216 shared bytes and 32 address bytes.
-        assert setup.fixed_workspace_bytes == 576 + 440 + 2 * 8
+        # PLE has eight 64-byte rows, 64 bytes of commit indices and two strides.
+        ple_bytes = 8 * 64 + 64 + 2 * 8
+        # QSA stages two layers' BF16 keys and shares five int64 values per row:
+        # three RoPE positions, the logical position and the recent write slot.
+        rows = recipe.attn_config.max_bs * width
+        qsa_bytes = 2 * rows * 8 * 2 + rows * 5 * 8 + 2 * 2 * 8
+        assert setup.fixed_workspace_bytes == ple_bytes + qsa_bytes
     else:
         assert setup.fixed_workspace_bytes == 0
 

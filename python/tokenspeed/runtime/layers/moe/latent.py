@@ -22,9 +22,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 
 import torch
 from tokenspeed_kernel.ops.gemm import (
@@ -52,6 +53,8 @@ from tokenspeed.runtime.execution.forward_step import get_is_cuda_graph_phase
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+logger = logging.getLogger(__name__)
 
 TensorReducer = Callable[[torch.Tensor], torch.Tensor]
 # Projects hidden states to router logits, routed latent, and the unreduced
@@ -126,6 +129,14 @@ def latent_moe_expert_shared_all_reduce(
     return routed_out, shared_out
 
 
+@cache
+def _log_decode_chain_needs_ep1(ep_size: int) -> None:
+    logger.info(
+        f"K3 decode MoE chain not bound: it requires MoE EP size 1, got {ep_size}; "
+        "small decode batches take the regular MoE path"
+    )
+
+
 @dataclass(frozen=True)
 class Kimi3MoEExecutionPlan:
     """Construction-time orchestration selected for Kimi-K3 latent MoE.
@@ -194,6 +205,14 @@ class Kimi3MoEExecutionPlan:
             and not use_marlin
             and moe_backend.is_flashinfer_cake()
         )
+        if (
+            mapping.moe.ep_size > 1
+            and use_trtllm
+            and current_platform().is_blackwell
+            and mapping.pp_size == 1
+            and mapping.attn.dp_size == 1
+        ):
+            _log_decode_chain_needs_ep1(mapping.moe.ep_size)
         return cls(
             use_native=use_native,
             use_trtllm=use_trtllm,
@@ -404,6 +423,14 @@ class Kimi3LatentProjection(ReplicatedLinear):
         if not self.narrowed or self.column_group is None:
             return local
         return all_gather(local.contiguous(), self.column_group, dim=-1)
+
+    def gathers_columns(self, num_tokens: int) -> bool:
+        """Whether ``forward`` projects this rank's columns and all-gathers them at this width."""
+        return (
+            self.narrowed
+            and self.column_group is not None
+            and not self.multicast_down.handles(num_tokens)
+        )
 
     def project_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's ``output_size/tp`` columns, ungathered.
@@ -786,19 +813,14 @@ class LatentMoELayer(nn.Module):
             if routed_input.ndim != 2 or routed_input.shape[0] != num_tokens:
                 raise ValueError("routed_down_proj must return [T, L]")
             latent_shape = tuple(routed_input.shape)
-            previous_output = getattr(self.experts, "_situ_output_buffer", None)
-            if routed_target is not None:
-                self.experts._situ_output_buffer = routed_target
-            try:
-                routed_latent = self.experts(
-                    hidden_states=routed_input,
-                    topk_output=topk_output,
-                    num_global_tokens=num_global_tokens,
-                    max_num_tokens_per_gpu=max_num_tokens_per_gpu,
-                )
-            finally:
-                if routed_target is not None:
-                    self.experts._situ_output_buffer = previous_output
+            routed_latent = self.experts(
+                hidden_states=routed_input,
+                topk_output=topk_output,
+                num_global_tokens=num_global_tokens,
+                max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+                out=routed_target if self.experts.supports_out else None,
+                routing_staged=False,
+            )
             _check_shape(routed_latent, latent_shape, "routed experts")
 
         # Spin-wait collectives cannot safely overlap an all-device GEMM.

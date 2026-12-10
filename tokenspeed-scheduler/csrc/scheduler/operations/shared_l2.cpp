@@ -46,7 +46,11 @@ std::vector<SharedL2Lookup> Scheduler::StartSharedL2Lookups() {
             .prefix_hashes = hashes, .tokens = request->TokenSlice(0, max_tokens), .max_tokens = max_tokens};
         // The Device alone: a proxy entry another prompt's lookup holds may
         // be gone by this prompt's admission.
-        if (max_tokens == 0 || coordinator_.Prober().ProbePromptPrefix(prompt).device_only_hit_tokens >= max_tokens) {
+        const std::int32_t device_hit = max_tokens == 0 || config_.disable_prefix_cache
+                                            ? 0
+                                            : coordinator_.Prober().ProbePromptPrefix(prompt).device_only_hit_tokens;
+        admission->cached_prefix_tokens = device_hit;
+        if (max_tokens == 0 || device_hit >= max_tokens) {
             // Nothing the pool could add.
             admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
             continue;
@@ -82,14 +86,18 @@ std::vector<SharedL2ProxyBlock> Scheduler::ApplySharedL2Answers(const std::vecto
             (answer.num_tokens - tail_tokens) % config_.prefix_granularity != 0) {
             throw std::invalid_argument("a shared L2 answer lies outside the prompt it answers");
         }
+        const std::int32_t full_pages = (answer.num_tokens - tail_tokens) / config_.prefix_granularity;
         ContentHash tail_prior;
-        if (const std::int32_t full_pages = (answer.num_tokens - tail_tokens) / config_.prefix_granularity;
-            answer.tail && full_pages > 0) {
+        if (answer.tail && full_pages > 0) {
             tail_prior = ContentHash{request->PromptPrefixHashes()[static_cast<std::size_t>(full_pages - 1)]};
         }
         std::vector<SharedL2ProxyBlock> created =
             shared_l2_proxy_->MirrorAnswer(answer, tail_prior, admission->shared_l2_hit_blocks);
+        if (!config_.disable_prefix_cache) {
+            admission->cached_prefix_tokens = std::max(admission->cached_prefix_tokens, answer.num_tokens);
+        }
         admission->shared_l2_kv_tokens = answer.kv_tokens;
+        admission->shared_l2_hit_prefix_pages = full_pages;
         admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
         proxy_blocks.insert(proxy_blocks.end(), created.begin(), created.end());
     }

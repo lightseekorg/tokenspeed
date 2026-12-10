@@ -55,8 +55,8 @@ REPEAT_TOLERANCE = 3e-3
 def _runtime_reason() -> str | None:
     if not torch.cuda.is_available():
         return "requires CUDA"
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        return "FlashInfer's Cake MXFP4 MoE targets SM100/SM103"
+    if torch.cuda.get_device_capability() != (10, 3):
+        return "FlashInfer builds the Cake MXFP4 MoE kernels for SM103 only"
     if not cake_mxfp4_moe.available():
         return "FlashInfer without the Cake MXFP4 MoE kernels"
     return None
@@ -164,6 +164,7 @@ def _apply(plan, w, hidden_states, topk_ids, topk_weights):
         num_tokens_global=hidden_states.shape[0],
         max_num_tokens_per_gpu=hidden_states.shape[0],
         do_finalize=True,
+        routing_staged=False,
     )
 
 

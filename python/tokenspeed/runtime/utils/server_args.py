@@ -27,6 +27,7 @@ import math
 import os
 import random
 import socket
+import warnings
 from collections.abc import Sequence
 from typing import Literal
 
@@ -54,6 +55,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
+from tokenspeed.runtime.models.engram_group_store import tcp_store_address
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,
     STATIC_EP_DISPATCH_ALGORITHMS,
@@ -79,17 +81,23 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+
 # Sampling backends whose verify runs a draft-prob chain kernel
-# (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP): the
-# FlashInfer backends over whole rows, sonic over its top-128 candidates.
-# greedy verifies by exact match and the Triton backends by target-sampled
-# exact match; the step drafters' dense recorded distribution never enters
-# either.
-SPECULATIVE_SAMPLING_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
+# (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
+# DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
+# sonic over its top-128 candidates. greedy verifies by exact match and
+# triton_full by target-sampled exact match; the step drafters' dense
+# recorded distribution never enters either.
+SPECULATIVE_SAMPLING_BACKENDS = frozenset(
+    {"flashinfer", "flashinfer_full", "sonic", "triton"}
+)
 # The one backend whose verify reads the DFlash2 candidate selector's sparse
 # draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
-# draft records the dense q and takes SPECULATIVE_SAMPLING_BACKENDS; DFlash.
-# bind_sampling_backend checks the pairing once the draft is loaded.
+# draft or a v2 Domino corrector records the dense q and takes
+# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
+# records the dense q, on either. DFlash.bind_sampling_backend checks the
+# pairing once the draft is loaded.
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -144,7 +152,10 @@ STEP_SPEC_ALGORITHMS = ("EAGLE3", "EAGLE4", "MTP")
 EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 # Drafters whose topk=1 chain can record sampled proposals for block
 # verification (flashinfer or triton) or synthetic rejection (flashinfer).
-BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3")
+# Block verification reads a dense q, which every DFLASH draft records under
+# it: a base draft's rows, a v2 Domino corrector's candidate pool and a DFlash2
+# walk's candidates.
+BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
 # Draft sampling, named as vLLM's draft_sample_method; "probabilistic" is
@@ -235,6 +246,7 @@ def _checkpoint_architectures(
 # Checkpoint architectures with decode monokernels (--decode-monokernel). A
 # model adds its architecture here with its monokernel seam.
 DECODE_MONOKERNEL_ARCHITECTURES = (
+    "DeepseekV41ForCausalLM",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -244,10 +256,13 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 # Target architectures whose MTP drafts take --speculative-draft-lm-head-
-# quantization and --speculative-draft-moe-quantization.
+# quantization and --speculative-draft-moe-quantization. Qwen4 MoE targets
+# run the Qwen4-Exp runtime and share its MTP draft.
 DRAFT_QUANTIZATION_ARCHITECTURES = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
 )
 # Draft architectures with decode monokernels, and the target architectures
 # whose drafts they serve. Under --decode-monokernel such a draft of such a
@@ -408,6 +423,20 @@ OWNED_ATTENTION_OUTPUTS = ("reduce-scatter", "all-to-all")
 # Muse Spark's --prefill-collective-payload choices (the Iris state's
 # MUSE_PAYLOADS; a test checks they match).
 PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
+# --allreduce-quantization choices: the payload formats of the quantized fused
+# all-reduce + residual + RMSNorm (tokenspeed_kernel's
+# QUANTIZED_ALL_REDUCE_FORMATS), or none.
+ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
+
+
+def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -> int:
+    """Return a capacity large enough for a full verify window and its int32 count."""
+    if type(capacity) is not int or not verify_width <= capacity < (1 << 31):
+        raise ValueError(
+            "Linear-attention history capacity must be an integer less than 2**31 "
+            f"and at least the verify window of {verify_width} tokens (got {capacity!r})"
+        )
+    return capacity
 
 
 def _require_choice(flag: str, value: str, choices: tuple[str, ...]) -> None:
@@ -491,7 +520,7 @@ class ServerArgs:
     tokenizer_mode: str = "auto"
     load_format: str = "auto"
     model_loader_extra_config: str | dict | None = None
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
     kv_cache_quant_method: str = "none"
@@ -550,6 +579,7 @@ class ServerArgs:
     # None preserves the legacy short-prefill flag and its default FIFO order.
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
+    short_prefill_aging: str = "bypass"
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -605,7 +635,6 @@ class ServerArgs:
     log_level: str = "info"
     enable_async_logging: bool = False
     enable_log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     enable_metrics: bool = False
     decode_log_interval: int = 40
     metrics_reporters: list[str] | None = None
@@ -617,6 +646,9 @@ class ServerArgs:
     # Bind host for the /metrics endpoint. None binds the engine's --host.
     metrics_host: str | None = None
     app_key: str | None = None
+    # Optional positive integer upper bounds for bucketing prefill execution
+    # time by uncached prompt tokens (prompt_tokens - cached_tokens).
+    prefill_execution_time_new_tokens_buckets: list[int] | None = None
 
     # Cache events
     kv_events_config: str | None = None
@@ -672,10 +704,12 @@ class ServerArgs:
     # 'stat': int64 route counters per physical expert, read by the
     # EXPERT_LOAD profile activity and by --enable-eplb.
     expert_distribution_recorder_mode: Literal["stat"] | None = None
-    # Online expert rebalancing; the two knobs below are required with it.
+    # Online expert rebalancing requires a positive snapshot interval.
     enable_eplb: bool = False
     eplb_rebalance_num_iterations: int | None = None
     eplb_rebalance_layers_per_chunk: int | None = None
+    eplb_window_size: int | None = None
+    eplb_balance_draft: bool | None = None
 
     # Dense GEMM selection is independent of routed-expert kernels.
     dense_gemm_backend: str = "auto"
@@ -698,11 +732,14 @@ class ServerArgs:
     enable_kvstore: bool = False
     kvstore_ratio: float = 2.0
     kvstore_size: int = 0
+    kvstore_host_register_chunk_size: float = 0.0
+    kvstore_host_register_serialize: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
+    kvstore_evict_tail_checkpoints_first: bool = False
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
     kvstore_storage_backend_extra_config: str | None = None
@@ -722,6 +759,7 @@ class ServerArgs:
     # pages) or "host" (Host blocks before its admission). Required with
     # peer sharing; no default.
     peer_prefix_landing_tier: str | None = None
+    peer_prefix_max_host_landing_size: float | None = None
     # The Disk tier: the node's local SSD below Host L2
     # (docs/rfcs/0006-disk-tier.md). One directory per drive; None turns it
     # off. The I/O backend and the write budget have no default.
@@ -765,8 +803,9 @@ class ServerArgs:
     attention_backend: str | None = None
     min_kv_split: int | None = None
     kda_backend: str = "auto"
-    # Records a request keeps per KDA layer between dense-state folds,
-    # including the verify window; None keeps 16. At least the draft tokens.
+    # Records kept per history slot and layer, including the verify window.
+    linear_attn_history_capacity: int | None = None
+    # Compatibility input for KDA targets.
     kda_history_capacity: int | None = None
     drafter_attention_backend: str | None = None
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950). 0.0
@@ -813,6 +852,8 @@ class ServerArgs:
     deepseek_v4_indexer_prefill_max_logits_mb: int = 512
     # DeepSeek V4.1 Engram host tables. Off by default (GPU-sharded).
     engram_host_table: bool = False
+    engram_group_size: int | None = None
+    engram_group_store: str | None = None
     engram_host_table_dir: str | None = None
     engram_host_table_layout: str = "auto"
     engram_host_table_alloc: str = "auto"
@@ -887,6 +928,7 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
+    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -900,7 +942,6 @@ class ServerArgs:
     enable_output_logprobs: bool = False
     # Fixed graph width for opt-in full-vocabulary binary output; 0 disables it.
     full_vocab_top_k: int = 0
-    full_vocab_top_k_solution: str | None = None
     # Optional diagnostics over the same distribution as output logprobs.
     enable_output_cumulative_probs: bool = False
     # Sizing knob for prompt (input) logprobs: prompt rows pushed through the
@@ -984,6 +1025,7 @@ class ServerArgs:
     # Storage of Kimi-K3.1's DSA indexer key plane; None keeps its default.
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
+    indexer_logits_dtype: str = "float32"
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -992,8 +1034,13 @@ class ServerArgs:
     prefill_graph_max_tokens: int | None = None
     # Explicit prefill bucket list; unset = the relative-stride ladder (see get_prefill_token_buckets).
     prefill_graph_capture_sizes: list[int] | None = None
+    # CED decoder token rows. An empty or omitted list uses window-based sizes.
+    prefill_graph_decoder_capture_token_sizes: list[int] | None = None
     # Request capacities for inline attention; unset keeps the minimum per bucket.
     prefill_graph_capture_batch_sizes: list[int] | None = None
+    # Eager prefills pad to the row tile their model's fast paths take; refused
+    # where none does.
+    enable_eager_prefill_padding: bool = False
     cudagraph_capture_sizes: list[int] | None = None
     enable_nan_detection: bool = False
     enable_nvtx: bool = False
@@ -1028,6 +1075,7 @@ class ServerArgs:
     dense_tp_size: int | None = None
     moe_tp_size: int | None = None
     moe_weight_sharing_size: int | None = None
+    dense_weight_sharing_size: int | None = None
     mapping: Mapping | None = None
     emulate_rank_zero: bool = False
 
@@ -1037,9 +1085,13 @@ class ServerArgs:
 
     # For PD/EPD disaggregation: "null", "prefill", "decode", or "encode" (vision-tower-only).
     enable_external_encoder: bool = False
+    epd_admission_max_waiting: int | None = None
+    epd_embedding_budget_mib: int | None = None
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
+    # None keeps waiting for a remote-write fence after cancellation.
+    disaggregation_retirement_timeout: float | None = None
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -1048,6 +1100,10 @@ class ServerArgs:
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
     enable_allreduce_fusion: bool = False
+    # Payload format of the fused all-reduce + residual + RMSNorm launches
+    # past comm_fusion_max_num_tokens rows (ALLREDUCE_QUANTIZATIONS); "none"
+    # keeps those rows on the exact, unfused reduction.
+    allreduce_quantization: str = "none"
 
     enable_expert_parallel: bool = False
 
@@ -1093,6 +1149,14 @@ class ServerArgs:
     def validate_prefix_cache_eviction(self) -> None:
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
+        if self.kvstore_evict_tail_checkpoints_first and (
+            self.kvstore_write_policy != "write_back"
+            or self.prefix_cache_evict_policy != "lru"
+            or not self.enable_prefix_caching
+        ):
+            raise ValueError(
+                "--kvstore-evict-tail-checkpoints-first requires write_back, lru and prefix caching"
+            )
         cost = self.prefix_cache_gds_prefill_cost
         disk_cost = self.prefix_cache_gds_disk_read_cost
         if disk_cost is not None:
@@ -1195,13 +1259,17 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
-        if self.sampling_backend != "greedy" and not self.enable_dsv41_adaptive_dspark:
+        if (
+            self.sampling_backend not in ("greedy", "sonic")
+            and not self.enable_dsv41_adaptive_dspark
+        ):
             raise ValueError(
-                "DP-local CUDA graphs require greedy sampling "
+                "DP-local CUDA graphs require greedy, sonic, "
                 "or adaptive DSpark sampling"
             )
 
-    def validate_dsv41_adaptive_dspark(self):
+    def validate_dsv41_adaptive_dspark(self) -> None:
+        """Validate adaptive DeepSeek-V4.1 DSpark flags and backend pairing."""
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
             or self.dsv41_dspark_min_batch_size < 1
@@ -1218,10 +1286,11 @@ class ServerArgs:
         if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
             "greedy",
             "flashinfer",
+            "sonic",
         ):
             raise ValueError(
-                "V4.1 adaptive verification requires DSPARK and greedy "
-                "or flashinfer sampling"
+                "V4.1 adaptive verification requires DSPARK and greedy, "
+                "flashinfer, or sonic sampling"
             )
         if self.sampling_backend == "flashinfer" and (
             not self.enable_speculative_sampling
@@ -1261,7 +1330,10 @@ class ServerArgs:
                 "--enable-output-cumulative-probs"
             )
         if (
-            (self.enable_speculative_sampling and self.sampling_backend == "greedy")
+            (
+                self.enable_speculative_sampling
+                and self.sampling_backend in ("greedy", "sonic")
+            )
             or self.speculative_draft_tree
             or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
             or self.disable_sampling_tp_sync
@@ -1279,10 +1351,6 @@ class ServerArgs:
             return
         if not 1 <= self.full_vocab_top_k <= 128:
             raise ValueError("--full-vocab-top-k must be 0 (off) or between 1 and 128")
-        if not self.full_vocab_top_k_solution:
-            raise ValueError(
-                "--full-vocab-top-k requires an explicit --full-vocab-top-k-solution"
-            )
         if (
             not self.enable_output_logprobs
             or self.logprob_order not in BLOCKWISE_LOGPROB_ORDERS
@@ -1381,6 +1449,14 @@ class ServerArgs:
             download,
             download_dir=self.download_dir,
         )
+        if (
+            self.engram_group_size is not None
+            and architectures is not None
+            and "DeepseekV41ForCausalLM" not in architectures
+        ):
+            raise ValueError(
+                f"Engram group shards require a DeepSeek V4.1 target, got {architectures}"
+            )
         if (
             (
                 self.owned_attention_output != "reduce-scatter"
@@ -1587,10 +1663,6 @@ class ServerArgs:
         if self.gpu_memory_utilization is None:
             self.gpu_memory_utilization = 0.95
 
-        # Set the chunked prefill token budget.
-        if self.chunked_prefill_size is None:
-            self.chunked_prefill_size = 8192
-
         # Set CUDA graph max capture size.
         if self.max_cudagraph_capture_size is None:
             # Based on detailed statistics, when serving TP1/TP2 models on lower-end GPUs with HBM<25G, you can either disable CUDA graph or set max_cudagraph_capture_size to a very small value to reduce graph memory overhead, with almost no impact on performance. TP4/TP8 serving still needs CUDA graph for high performance, and 80 is enough for lower-end GPUs.
@@ -1643,6 +1715,11 @@ class ServerArgs:
             ("--logprob-order", self.logprob_order, LOGPROB_ORDERS),
             ("--moe-combine-order", self.moe_combine_order, MOE_COMBINE_ORDERS),
             ("--dsa-slot-order", self.dsa_slot_order, DSA_SLOT_ORDERS),
+            (
+                "--allreduce-quantization",
+                self.allreduce_quantization,
+                ALLREDUCE_QUANTIZATIONS,
+            ),
         ):
             _require_choice(flag, value, choices)
         if self.sampling_backend is None:
@@ -1785,6 +1862,7 @@ class ServerArgs:
             moe_ep_size=moe_ep_size,
             moe_dp_size=moe_dp_size,
             moe_weight_sharing_size=self.moe_weight_sharing_size,
+            dense_weight_sharing_size=self.dense_weight_sharing_size,
             vision_tp_size=vision_tp_size,
             vision_dp_size=vision_dp_size,
             pp_size=pp_size,
@@ -1795,21 +1873,17 @@ class ServerArgs:
             gpu_id_step=self.gpu_id_step,
         )
 
-        if self.moe_weight_sharing_size is not None:
-            allowed_load_formats = (
-                ("auto", "safetensors", "dummy")
-                if self.device == "npu"
-                else ("auto", "safetensors")
-            )
-            if self.load_format not in allowed_load_formats:
+        if self.dense_weight_sharing_size is not None:
+            if self.device != "cuda":
+                raise ValueError("Dense weight sharing requires CUDA peer storage")
+            if not self.enforce_eager or not self.disable_prefill_graph:
                 raise ValueError(
-                    "Peer expert weights require auto, safetensors, or dummy loading on NPU"
-                    if self.device == "npu"
-                    else "Peer expert weights require auto or safetensors checkpoint loading"
+                    "Dense weight sharing currently requires eager prefill"
                 )
-            if self.enable_memory_saver and self.device != "npu":
+        if self.moe_weight_sharing_size is not None:
+            if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
-                    "Peer expert weights memory saver is currently supported on NPU only"
+                    "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
             if self.device == "npu":
                 if self.disaggregation_mode not in ("prefill", "decode", "null"):
@@ -1866,8 +1940,16 @@ class ServerArgs:
             moe_tp_ep_size=self.mapping.moe.tp_ep_size,
             enable_mixed_batch=self.enable_mixed_batch,
         )
-        if self.mapping.moe.has_tp and self.mapping.moe.has_ep:
-            raise ValueError("MoE TP and EP cannot be both > 1")
+        # Mixed MoE TP x EP masks experts, so every rank must hold every token.
+        if (
+            self.mapping.moe.has_tp
+            and self.mapping.moe.has_ep
+            and (self.all2all_backend != "none" or self.mapping.attn.has_dp)
+        ):
+            raise ValueError(
+                "MoE TP and EP can both be > 1 only with --all2all-backend none "
+                "and without attention DP"
+            )
         self._validate_decode_tp_layouts()
 
         if self.mm_encoder_tp_mode == "data":
@@ -1971,15 +2053,16 @@ class ServerArgs:
         resolved_quantization: str | None,
         disable_quant_module: Sequence[str],
     ) -> None:
-        """``--tp-batch-invariant`` needs an unquantized ``o_proj`` (and
-        ``down_proj`` for ``attn+dense``): the column-parallel GEMM's full-K
-        result is the point, and the quantized layouts do not offer it.
+        """``--tp-batch-invariant`` needs an unquantized ``o_proj`` and, for
+        ``attn+dense``, an unquantized or weight-only block FP8 ``down_proj``.
+        Both dense layouts preserve the full-K reduction with BF16 activations;
+        activation-quantized layouts do not.
 
         ``resolved_quantization`` is the checkpoint's method after
         ``ModelConfig`` has merged ``--quantization`` with the checkpoint's own
-        declaration; a quantized checkpoint passes only when its
-        ``disable_quant_module`` keeps those modules in the loading dtype
-        (``self_attn`` for o_proj; ``dense_mlp`` or ``mlps`` for down_proj).
+        declaration. A quantized checkpoint must exclude ``self_attn`` in
+        ``disable_quant_module``; ``attn+dense`` also requires ``dense_mlp`` or
+        ``mlps`` there unless the resolved method is ``w8a16_fp8_block``.
         The layers check their own ``quant_config`` once built; this is the
         early, whole-deployment form of that check.
         """
@@ -1992,8 +2075,10 @@ class ServerArgs:
                 f"unquantized o_proj, but the {resolved_quantization} checkpoint "
                 "quantizes attention (disable_quant_module lacks 'self_attn')"
             )
-        if self.tp_batch_invariant == "attn+dense" and not (
-            {"dense_mlp", "mlps"} & excluded
+        if (
+            self.tp_batch_invariant == "attn+dense"
+            and resolved_quantization != "w8a16_fp8_block"
+            and not ({"dense_mlp", "mlps"} & excluded)
         ):
             raise ValueError(
                 "--tp-batch-invariant attn+dense needs an unquantized dense "
@@ -2312,10 +2397,10 @@ class ServerArgs:
                 raise ValueError(
                     "--synthetic-acceptance-length does not support draft trees"
                 )
-            if self.dp_sampling or self.enable_output_logprobs:
+            if self.enable_output_logprobs:
                 raise ValueError(
                     "--synthetic-acceptance-length does not support "
-                    "--dp-sampling or --enable-output-logprobs"
+                    "--enable-output-logprobs"
                 )
             logger.warning(
                 f"Synthetic acceptance length {length:.4f} enabled for benchmarking. "
@@ -2419,19 +2504,15 @@ class ServerArgs:
                     self.sampling_backend == "flashinfer"
                     or self._block_verifies_on_triton
                 )
-                or self.dp_sampling
-                or self.mapping.has_attn_dp
                 or self.pipeline_parallel_size != 1
-                or self.disaggregation_mode != "null"
             ):
                 raise ValueError(
                     f"--speculative-rejection-sample-method "
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
-                    "requires a DSPARK or EAGLE3 chain "
+                    "requires a DSPARK, EAGLE3 or DFLASH chain "
                     "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
                     "the flashinfer sampling backend (or triton for block), and "
-                    "aggregate TP without attention DP, DP sampling, pipeline "
-                    "parallelism, or PD disaggregation"
+                    "no pipeline parallelism"
                 )
             if self.speculative_rejection_sample_method == "synthetic":
                 # vLLM's draft_sample_method=probabilistic with
@@ -2520,29 +2601,19 @@ class ServerArgs:
         distribution q, so the drafter must propose one token per step from
         its own logits (the Eagle family, the multi-depth MTP drafter, and
         DSpark's Markov steps) and the verifier must be a backend that runs
-        the draft-prob chain kernel:
-        ``greedy`` verifies by exact match, so a dense q never enters it, and
-        ``triton`` by a target-sampled exact match unless it runs block
-        verification, which reads the dense q. DFLASH is admitted with either
-        ``triton`` (a DFlash2 draft's sparse q) or a draft-prob backend (a base
-        draft's dense q); only the loaded checkpoint says which, so the drafter
-        refuses the wrong pairing when it binds the verifier. The prefill role of a
-        disaggregated deployment never verifies a chain of its own and its
-        drafted candidates ship to the decode node without q, so there the
-        flag would only allocate the per-slot distribution buffer; it is
-        refused. The sentinel threshold is validated here once for every
-        layer below: at least 1.0 so no real probability reads as the
-        sentinel, and at most 2**20 so the fp32 sentinel ``threshold + 1.0``
-        stays distinguishable from it.
+        the draft-prob chain rule:
+        ``greedy`` verifies by exact match and ``triton_full`` by a
+        target-sampled exact match, so a dense q never enters either. DFLASH
+        is admitted with either ``triton`` (a DFlash2 draft's sparse q, or
+        under block verification the dense q every DFLASH draft then records)
+        or a draft-prob backend (a dense q); only the loaded checkpoint says
+        which, so the drafter refuses the wrong pairing when it binds the
+        verifier. The prefill role accepts these settings but disables
+        verification state in its runtime configs. The sentinel threshold is
+        validated here once for every layer below: at least 1.0 so no real
+        probability reads as the sentinel, and at most 2**20 so the fp32
+        sentinel ``threshold + 1.0`` stays distinguishable from it.
         """
-        if self.disaggregation_mode == "prefill":
-            raise ValueError(
-                "--enable-speculative-sampling has no effect on the prefill role "
-                "of a disaggregated deployment: it never verifies a chain and its "
-                "candidates reach the decode node without their draft "
-                "distribution, so the flag would only cost the draft_probs "
-                "buffer. Pass it to the decode role only."
-            )
         if self.speculative_algorithm is None:
             raise ValueError(
                 "--enable-speculative-sampling needs speculative decoding: pass "
@@ -2565,18 +2636,13 @@ class ServerArgs:
                     f"(DFlash2) or one of {sorted(SPECULATIVE_SAMPLING_BACKENDS)} "
                     f"(base draft); got --sampling-backend {self.sampling_backend}"
                 )
-        elif (
-            self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS
-            and not self._block_verifies_on_triton
-        ):
+        elif self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS:
             if self.sampling_backend == "greedy":
                 why = "verifies by exact match, so the draft distribution never enters"
-            elif self.sampling_backend in ("triton", "triton_full"):
+            elif self.sampling_backend == "triton_full":
                 why = (
                     "verifies by target-sampled exact match and has no dense "
-                    "draft-prob rejection kernel (triton reads only the DFlash2 "
-                    "selector's sparse q, under DFLASH, and the dense q under "
-                    "--speculative-rejection-sample-method block)"
+                    "draft-prob rejection rule"
                 )
             else:
                 why = "has no draft-prob rejection kernel"
@@ -2719,28 +2785,20 @@ class ServerArgs:
                 "proposals; enable --enable-speculative-sampling on the role "
                 "that verifies a chain (decode, or a fused engine)"
             )
-        if self.enable_draft_forward_batch_invariant and self.enable_mixed_batch:
-            # A round that carries a prefill row writes the same decode row's
-            # context K|V through the per-layer writer instead of the fused
-            # one, and the two store different K bits (the fused scatter keeps
-            # normalized K in FP32 through RoPE). One writer is the flag's
-            # contract, so mixed batching is refused until they agree.
-            raise ValueError(
-                "--enable-draft-forward-batch-invariant needs one draft K|V "
-                "writer per row, but --enable-mixed-batch switches between the "
-                "fused and per-layer writers; drop --enable-mixed-batch"
-            )
         if (
             self.enable_draft_forward_batch_invariant
             and self.numerics not in BITWISE_ENVELOPES
         ):
-            # The flag covers the draft's decode attention and context K|V
-            # write only; its projections, MLP and head stay batch varying
-            # without the envelope, so the flag would promise what this launch
-            # cannot deliver.
+            # The flag replaces the draft's decode attention and context K|V
+            # slice. The draft's other GEMMs (fc, the query side of qkv_proj,
+            # o_proj, the MLP, the head projection) plan batch-invariantly only
+            # under a bitwise envelope, and a library GEMM's row bits follow the
+            # batch's row count, so the drafted tokens would still depend on it.
             raise ValueError(
-                "--enable-draft-forward-batch-invariant needs a batch-invariant "
-                f"--numerics envelope such as rl-bitwise, not {self.numerics!r}"
+                "--enable-draft-forward-batch-invariant needs a bitwise numerics "
+                f"envelope ({', '.join(sorted(BITWISE_ENVELOPES))}), not "
+                f"--numerics {self.numerics}: the draft's other GEMMs are "
+                "batch-invariant only under one"
             )
         _require_choice(
             "--speculative-draft-lm-head-quantization",
@@ -2888,6 +2946,16 @@ class ServerArgs:
             )
 
     def resolve_disaggregation(self):
+        timeout = self.disaggregation_retirement_timeout
+        if timeout is not None:
+            if not 0 < timeout < float("inf"):
+                raise ValueError(
+                    "--disaggregation-retirement-timeout must be finite and positive"
+                )
+            if self.disaggregation_mode != "decode":
+                raise ValueError(
+                    "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
+                )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -2963,6 +3031,28 @@ class ServerArgs:
         elif self.pp_layer_partition is not None:
             raise ValueError(
                 "--pp-layer-partition requires --pipeline-parallel-size > 1"
+            )
+        if self.epd_admission_max_waiting is not None:
+            if not 0 < self.epd_admission_max_waiting <= 65536:
+                raise ValueError("--epd-admission-max-waiting must be in [1, 65536]")
+            if self.disaggregation_mode not in ("prefill", "decode"):
+                raise ValueError("EPD admission requires a prefill or decode worker")
+            if self.disaggregation_decode_allocation_policy == "deferred":
+                raise ValueError("EPD admission requires early PD")
+            if (
+                self.disaggregation_mode == "prefill"
+                and not self.epd_embedding_budget_mib
+            ):
+                raise ValueError(
+                    "EPD admission on prefill requires --epd-embedding-budget-mib"
+                )
+        if self.epd_embedding_budget_mib is not None and (
+            self.epd_admission_max_waiting is None
+            or self.disaggregation_mode != "prefill"
+            or self.epd_embedding_budget_mib <= 0
+        ):
+            raise ValueError(
+                "--epd-embedding-budget-mib requires EPD admission on prefill"
             )
         if self.enable_external_encoder and self.disaggregation_mode not in (
             "null",
@@ -3073,27 +3163,81 @@ class ServerArgs:
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
         if self.peer_prefix_port is None:
+            if self.peer_prefix_max_host_landing_size is not None:
+                raise ValueError(
+                    "--peer-prefix-max-host-landing-size requires --peer-prefix-port"
+                )
             if self.peer_prefix_landing_tier is not None:
                 raise ValueError(
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        _require_choice(
-            "--peer-prefix-landing-tier",
-            self.peer_prefix_landing_tier,
-            ("device", "host"),
-        )
+        decode_only = self.disaggregation_mode == "decode"
+        # Decode only exports cached prefixes. Accept tier values from older launchers.
+        if not decode_only or self.peer_prefix_landing_tier is not None:
+            _require_choice(
+                "--peer-prefix-landing-tier",
+                self.peer_prefix_landing_tier,
+                ("device", "host") if decode_only else ("host",),
+            )
+        if self.peer_prefix_max_host_landing_size is not None and (
+            not math.isfinite(self.peer_prefix_max_host_landing_size)
+            or self.peer_prefix_max_host_landing_size < 1e-9
+            or decode_only
+        ):
+            raise ValueError(
+                "--peer-prefix-max-host-landing-size requires a reader and a finite size of at least one byte (in decimal GB)"
+            )
+        if self.enable_memory_saver:
+            weight_version = self.weight_version.strip()
+            missing = [
+                requirement
+                for supported, requirement in (
+                    (
+                        self.disaggregation_mode in ("null", "prefill", "decode"),
+                        "a unified, Prefill or Decode worker",
+                    ),
+                    (
+                        self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
+                        "one member per replica (attention TP1/KVP1)",
+                    ),
+                    (
+                        self.speculative_algorithm in (None, "DFLASH"),
+                        "target-only or DFlash cache layout",
+                    ),
+                    (
+                        self.speculative_algorithm is None
+                        or self.model_update_draft_weights != "refresh",
+                        "retained draft weights",
+                    ),
+                    (
+                        weight_version not in ("", "default"),
+                        "an explicit --weight-version",
+                    ),
+                    (
+                        self.model_update_config is not None
+                        or self.load_format != "dummy",
+                        "checkpoint-backed target weights",
+                    ),
+                    (
+                        self.disk_tier_paths is None and self.shared_l2_config is None,
+                        "local Device/Host cache tiers",
+                    ),
+                )
+                if not supported
+            ]
+            if missing:
+                raise ValueError("Peer memory saver requires " + ", ".join(missing))
         unsupported = [
             setting
             for setting, refused in (
                 (
                     "--disable-kvstore (device-only peer sharing requires decode "
-                    "TP1/KVP1 with --peer-prefix-landing-tier device)",
+                    "TP1/KVP1)",
                     not self.enable_kvstore
                     # Match the Decode transfer-contract topology in build_device_side.
                     and not (
-                        self.disaggregation_mode == "decode"
-                        and self.peer_prefix_landing_tier == "device"
+                        decode_only
                         and self.mapping.attn.tp_size == 1
                         and self.mapping.attn.kvp_size == 1
                     ),
@@ -3110,10 +3254,6 @@ class ServerArgs:
                 (
                     "--query-context-parallel-size > 1",
                     self.query_context_parallel_size > 1,
-                ),
-                (
-                    "--enable-memory-saver (Peer Mooncake MRs do not yet re-register across TorchMemorySaver HBM unmap/remap)",
-                    self.enable_memory_saver,
                 ),
             )
             if refused
@@ -3179,6 +3319,30 @@ class ServerArgs:
         DiskTierTuning.from_json(self.disk_tier_config)
 
     def validate_cache_options(self):
+        import math
+        import mmap
+
+        chunk_gib = self.kvstore_host_register_chunk_size
+        if not math.isfinite(chunk_gib) or chunk_gib < 0:
+            raise ValueError(
+                "--kvstore-host-register-chunk-size must be finite and nonnegative"
+            )
+        if chunk_gib > 0:
+            chunk_bytes = chunk_gib * 1024**3
+            if not self.enable_kvstore:
+                raise ValueError("--kvstore-host-register-chunk-size requires KVStore")
+            if (
+                not math.isfinite(chunk_bytes)
+                or chunk_bytes != int(chunk_bytes)
+                or int(chunk_bytes) % mmap.PAGESIZE
+            ):
+                raise ValueError(
+                    "--kvstore-host-register-chunk-size must specify whole OS pages"
+                )
+        elif self.kvstore_host_register_serialize:
+            raise ValueError(
+                "--kvstore-host-register-serialize requires a positive chunk size"
+            )
         self.validate_peer_prefix_options()
         self.validate_disk_tier_options()
         if self.kvstore_storage_backend is not None and self.pipeline_parallel_size > 1:
@@ -3296,15 +3460,28 @@ class ServerArgs:
                     "--prefill-chunk-yield-tokens is for prefill servers "
                     "(--disaggregation-mode prefill; a decode server ignores it)"
                 )
-            if (
-                self.disaggregation_mode == "prefill"
-                and self.prefill_chunk_yield_tokens > self.chunked_prefill_size // 2
-            ):
-                raise ValueError(
-                    "--prefill-chunk-yield-tokens must be at most half of "
-                    f"--chunked-prefill-size ({self.chunked_prefill_size}); got "
-                    f"{self.prefill_chunk_yield_tokens}"
-                )
+
+    def validate_chunked_prefill_size(self):
+        """Refuse a --chunked-prefill-size the rest of the launch cannot use."""
+        if self.chunked_prefill_size is None:
+            return
+        if (
+            self.mapping.has_attn_dp
+            and self.chunked_prefill_size > self.max_prefill_tokens
+        ):
+            raise ValueError(
+                f"chunked_prefill_size must be <= max_prefill_tokens: {self.chunked_prefill_size=} > {self.max_prefill_tokens=}"
+            )
+        if (
+            self.prefill_chunk_yield_tokens > 0
+            and self.disaggregation_mode == "prefill"
+            and self.prefill_chunk_yield_tokens > self.chunked_prefill_size // 2
+        ):
+            raise ValueError(
+                "--prefill-chunk-yield-tokens must be at most half of "
+                f"--chunked-prefill-size ({self.chunked_prefill_size}); got "
+                f"{self.prefill_chunk_yield_tokens}"
+            )
 
     def validate_forward_reload(self):
         """A forward reload recaptures graphs, which tagged pools cannot, and spans one engine, which PD roles are not."""
@@ -3346,7 +3523,10 @@ class ServerArgs:
                     raise ValueError(
                         "Weight discard requires memory saver and Model Updater configuration"
                     )
-                if self.model_update_draft_weights not in ("retain", "refresh"):
+                if (
+                    self.peer_prefix_port is None
+                    or self.speculative_algorithm is not None
+                ) and self.model_update_draft_weights not in ("retain", "refresh"):
                     raise ValueError(
                         "Weight discard requires an explicit draft update policy"
                     )
@@ -3384,9 +3564,10 @@ class ServerArgs:
         """Require the Model Updater SDK flags together, or none of them.
 
         The config alone cannot select the SDK module, the engine type, or
-        the draft policy, so those three are mandatory with it and
-        meaningless without it.
+        the policy for an installed draft. Target-only peers do
+        not load or restore a draft.
         """
+        peer_saver = self.enable_memory_saver and self.peer_prefix_port is not None
         companions = {
             "--model-update-sdk-module": self.model_update_sdk_module,
             "--model-update-engine-type": self.model_update_engine_type,
@@ -3394,9 +3575,11 @@ class ServerArgs:
         }
         if self.model_update_config is None:
             if (
-                self.device == "npu"
-                and self.enable_memory_saver
-                and self.weight_memory_policy == "discard"
+                self.enable_memory_saver
+                and (
+                    self.peer_prefix_port is not None
+                    or self.weight_memory_policy == "discard"
+                )
                 and self.model_update_draft_weights == "retain"
             ):
                 companions.pop("--model-update-draft-weights")
@@ -3404,6 +3587,12 @@ class ServerArgs:
             if given:
                 raise ValueError(f"{', '.join(given)} require --model-update-config")
             return
+        if (
+            peer_saver
+            and self.speculative_algorithm is None
+            and self.model_update_draft_weights is None
+        ):
+            companions.pop("--model-update-draft-weights")
         missing = [flag for flag, value in companions.items() if value is None]
         if missing:
             raise ValueError(f"--model-update-config requires {', '.join(missing)}")
@@ -3413,7 +3602,7 @@ class ServerArgs:
             raise ValueError("--model-update-config must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("--model-update-config must be a JSON object")
-        if self.model_update_draft_weights not in ("retain", "refresh"):
+        if self.model_update_draft_weights not in (None, "retain", "refresh"):
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
@@ -3534,31 +3723,10 @@ class ServerArgs:
                 raise ValueError(
                     "Gluon Petit MegaMoE requires attention TP1 and dense TP1"
                 )
-            decode_tokens_per_request = (
-                self.speculative_num_draft_tokens
-                if self.speculative_algorithm is not None
-                else 1
-            )
-            decode_tokens_per_rank = (
-                self.max_num_seqs // self.mapping.attn.dp_size
-            ) * decode_tokens_per_request
-            if decode_tokens_per_rank > 1024:
+            if self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
                 raise ValueError(
-                    "Gluon Petit MegaMoE supports at most 1024 decode tokens "
-                    "per rank; reduce --max-num-seqs or the speculative draft "
-                    f"token count (configured {decode_tokens_per_rank} tokens "
-                    "per rank)"
-                )
-            if (
-                self.chunked_prefill_size <= 0
-                or self.chunked_prefill_size > 1024
-                or self.max_prefill_tokens > 1024
-            ):
-                raise ValueError(
-                    "Gluon Petit MegaMoE supports at most 1024 prefill tokens "
-                    "per rank; set --chunked-prefill-size to a positive value "
-                    "no greater than 1024 and --max-prefill-tokens no greater "
-                    "than 1024"
+                    "Gluon Petit MegaMoE sizes its workspace from "
+                    "--chunked-prefill-size; set it to a positive value"
                 )
 
     def validate_rank_emulation(self):
@@ -3602,15 +3770,18 @@ class ServerArgs:
                 f"--emulate-rank-zero does not support {', '.join(unsupported)}"
             )
 
+    def effective_eplb_layers_per_chunk(self, num_layers: int) -> int:
+        """Resolve the default once the target's MoE layer count is known."""
+        return self.eplb_rebalance_layers_per_chunk or min(8, num_layers)
+
     def validate_expert_placement_options(self):
         """Check the expert placement flags (redundant experts, recorded load).
 
         A placement needs an explicit dispatch algorithm, and under rl-bitwise
         a deterministic one: the replicated-input EP path relies on every rank
         choosing the same replica for a route. Online rebalancing
-        (``--enable-eplb``) spells out every choice it depends on -- the load
-        counters, a static dispatch algorithm, the snapshot interval and the
-        layers switched per round -- rather than auto-setting any of them.
+        (``--enable-eplb``) requires the load counters, a static dispatch
+        algorithm and the snapshot interval.
         """
         if self.enable_eplb:
             if self.expert_distribution_recorder_mode != "stat":
@@ -3633,11 +3804,11 @@ class ServerArgs:
                     "the forwards between two load snapshots."
                 )
             if (
-                self.eplb_rebalance_layers_per_chunk is None
-                or self.eplb_rebalance_layers_per_chunk < 1
+                self.eplb_rebalance_layers_per_chunk is not None
+                and self.eplb_rebalance_layers_per_chunk < 1
             ):
                 raise ValueError(
-                    "--enable-eplb requires --eplb-rebalance-layers-per-chunk L >= 1: "
+                    "--eplb-rebalance-layers-per-chunk must be positive: "
                     "the MoE layers whose experts move in one scheduling round "
                     "(at most the model's MoE layer count)."
                 )
@@ -3646,6 +3817,12 @@ class ServerArgs:
                     "--enable-eplb balances expert load across expert-parallel "
                     f"ranks, but the MoE layers run with ep_size="
                     f"{self.mapping.moe.ep_size}; enable expert parallelism."
+                )
+            if self.eplb_window_size is not None and not (
+                1 <= self.eplb_window_size <= self.eplb_rebalance_num_iterations
+            ):
+                raise ValueError(
+                    "--eplb-window-size must be in [1, --eplb-rebalance-num-iterations]"
                 )
             if self.numerics != "auto" and self.moe_combine_order != "slot":
                 # Under a bitwise envelope the rank-order MoE combine makes the
@@ -3661,11 +3838,11 @@ class ServerArgs:
         elif (
             self.eplb_rebalance_num_iterations is not None
             or self.eplb_rebalance_layers_per_chunk is not None
+            or self.eplb_window_size is not None
+            or self.eplb_balance_draft is not None
         ):
             raise ValueError(
-                "--eplb-rebalance-num-iterations and "
-                "--eplb-rebalance-layers-per-chunk have no effect without "
-                "--enable-eplb."
+                "Online EPLB options have no effect without --enable-eplb."
             )
         if self.expert_distribution_recorder_mode not in (None, "stat"):
             raise ValueError(
@@ -3707,19 +3884,177 @@ class ServerArgs:
                 "--init-expert-location or --expert-distribution-recorder-mode)."
             )
 
+    def validate_engram_group(self) -> None:
+        if self.engram_group_size is None and self.engram_group_store is None:
+            return
+        if (
+            type(self.engram_group_size) is not int
+            or self.engram_group_size < 2
+            or (self.device != "npu" and not self.engram_group_store)
+        ):
+            raise ValueError(
+                "Engram group shards need --engram-group-size >= 2 and --engram-group-store"
+            )
+        if self.device == "npu":
+            if (
+                self.engram_group_size != self.mapping.nprocs_per_node
+                or self.mapping.nnodes != 1
+            ):
+                raise ValueError(
+                    "Ascend Engram shards require one engine in one scale-up domain"
+                )
+            if (
+                self.engram_group_store is not None
+                or self.engram_host_table
+                or self.engram_host_table_alloc != "auto"
+            ):
+                raise ValueError(
+                    "Ascend Engram shards use the device process group and NPU HBM"
+                )
+        if self.engram_group_store is not None:
+            # Reject malformed tcp://HOST:PORT before the model starts loading.
+            tcp_store_address(self.engram_group_store)
+        if self.engram_group_size < self.mapping.world_size:
+            raise ValueError(
+                "Engram group size must include all GPUs of the participating engines"
+            )
+        if self.disaggregation_mode == "encode":
+            raise ValueError("An encoder-only engine has no Engram tables to share")
+        if self.enable_memory_saver or self.model_update_config is not None:
+            raise ValueError(
+                "Engram group shards are immutable and stay mapped while peers serve"
+            )
+        # Apart from dummy weights, each format loads only this rank's Engram
+        # table rows: the safetensors paths use get_slice, and runai_streamer
+        # range-reads those rows from object-store checkpoints.
+        if self.load_format not in ("auto", "safetensors", "runai_streamer", "dummy"):
+            raise ValueError(
+                "Engram group shards require safetensors, auto, runai_streamer "
+                "or dummy loading"
+            )
+        if (
+            self.engram_host_table_layout != "auto"
+            or self.engram_host_table_alloc == "mmap"
+            or self.engram_host_table_dir is not None
+            or self.engram_host_table_numa != "interleave"
+        ):
+            raise ValueError(
+                "Engram group shards use one cuMem slice per GPU; use --engram-host-table to place it in host NUMA memory"
+            )
+
+    def validate_allreduce_quantization(self):
+        """--allreduce-quantization quantizes the fused all-reduce + residual
+        + RMSNorm, so it needs that fusion after every veto, on gfx950, and
+        no fused caller that asks for an output the quantized kernel lacks."""
+        if self.allreduce_quantization == "none":
+            return
+        if not current_platform().is_cdna4:
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} runs on "
+                "AMD gfx950 (Iris), not on this platform"
+            )
+        if not self.enable_allreduce_fusion or self.comm_fusion_max_num_tokens < 0:
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} quantizes "
+                "the fused all-reduce + residual + RMSNorm, which this "
+                "configuration disables (--enable-allreduce-fusion, auto-enabled "
+                "for single-node attention TP, and the numerics switches that "
+                "veto it)"
+            )
+        if self.speculative_algorithm in ("EAGLE3", "EAGLE4"):
+            # Eagle3DecoderLayer (EAGLE-4's base) asks its fused
+            # post-attention norm for block-FP8 rows whenever its MLP is
+            # quantized, at any row count; RMSNorm refuses that on quantized
+            # rows only once a prefill chunk passes the exact kernels' range.
+            raise ValueError(
+                f"--allreduce-quantization {self.allreduce_quantization} cannot "
+                f"serve --speculative-algorithm {self.speculative_algorithm}: "
+                "the EAGLE draft layer fuses its post-attention all-reduce + "
+                "norm with a block-FP8 output, which the quantized fused "
+                "all-reduce does not produce"
+            )
+
+    def _validate_gdn_history_capacity(
+        self, capacity: int, *, verify_width: int
+    ) -> int:
+        if self.speculative_algorithm is None or verify_width < 2:
+            raise ValueError(
+                "GDN history requires speculative verification with a verify width of at least 2 tokens"
+            )
+        if (
+            self.speculative_draft_tree
+            or self.decode_monokernel
+            or self.pipeline_parallel_size != 1
+        ):
+            raise ValueError(
+                "GDN history requires chain verify with one pipeline stage and no monokernel"
+            )
+        return validate_linear_attn_history_capacity(
+            capacity, verify_width=verify_width
+        )
+
+    def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
+        """Resolve the target's explicit history capacity after model selection."""
+        capacity = self.linear_attn_history_capacity
+        for family, legacy_capacity in (
+            ("gdn", self.gdn_history_capacity),
+            ("kda", self.kda_history_capacity),
+        ):
+            if legacy_capacity is None:
+                continue
+            if backend != family:
+                raise ValueError(
+                    f"--{family}-history-capacity requires a {family.upper()} target"
+                )
+            if capacity is not None and capacity != legacy_capacity:
+                raise ValueError(
+                    f"--{family}-history-capacity conflicts with --linear-attn-history-capacity"
+                )
+            warnings.warn(
+                f"--{family}-history-capacity is deprecated. "
+                "Use --linear-attn-history-capacity instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            capacity = legacy_capacity
+        if capacity is None:
+            return None
+        if backend not in ("gdn", "kda"):
+            raise ValueError(
+                "--linear-attn-history-capacity requires a GDN or KDA target"
+            )
+        if self.disaggregation_mode == "prefill":
+            validate_linear_attn_history_capacity(capacity, verify_width=1)
+            return None
+
+        width = (
+            (self.speculative_num_draft_tokens or 1)
+            if self.speculative_algorithm
+            else 1
+        )
+        if backend == "gdn":
+            if not self.enable_replay_ssm:
+                raise ValueError("GDN history requires ReplaySSM")
+            return self._validate_gdn_history_capacity(capacity, verify_width=width)
+        return validate_linear_attn_history_capacity(capacity, verify_width=width)
+
     def validate(self):
         # Disaggregation resolution can disable caching (the encode role).
         self.validate_prefix_cache_eviction()
+        self.validate_engram_group()
         self.validate_decode_extra_slots()
-        if (
-            type(self.ttft_trace_sampling_percentage) is not int
-            or not 0 <= self.ttft_trace_sampling_percentage <= 100
-        ):
-            raise ValueError(
-                "--ttft-trace-sampling-percentage must be an integer in [0, 100]"
-            )
+        self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if self.gdn_history_capacity is not None:
+            if not self.enable_replay_ssm:
+                raise ValueError(
+                    "--gdn-history-capacity requires ReplaySSM for speculative verification"
+                )
+            width = self.speculative_num_draft_tokens or 1
+            self._validate_gdn_history_capacity(
+                self.gdn_history_capacity, verify_width=width
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -3746,6 +4081,18 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
+            raise ValueError(
+                f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
+            )
+        if (
+            self.short_prefill_aging != "bypass"
+            and not self.enable_short_prefill_first
+            and self.prefill_scheduling_policy != "short-prefill-first"
+        ):
+            raise ValueError(
+                f"--short-prefill-aging {self.short_prefill_aging} requires short-prefill-first scheduling"
+            )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
         if self.prefill_decode_interval and self.disaggregation_mode != "null":
@@ -3864,11 +4211,7 @@ class ServerArgs:
                 "--speculative-draft-model-quantization"
             )
 
-        if self.mapping.has_attn_dp:
-            if self.chunked_prefill_size > self.max_prefill_tokens:
-                raise ValueError(
-                    f"chunked_prefill_size must be <= max_prefill_tokens: {self.chunked_prefill_size=} > {self.max_prefill_tokens=}"
-                )
+        self.validate_chunked_prefill_size()
 
         self.validate_expert_placement_options()
 
@@ -4029,7 +4372,6 @@ class ServerArgs:
                 "auto",
                 "pt",
                 "safetensors",
-                "instanttensor",
                 "runai_streamer",
                 "npcache",
                 "dummy",
@@ -4041,9 +4383,6 @@ class ServerArgs:
             "is not available. "
             '"pt" will load the weights in the pytorch bin format. '
             '"safetensors" will load the weights in the safetensors format. '
-            '"instanttensor" accelerates safetensors loading on NVIDIA GPUs '
-            "via distributed loading, pipelined prefetching, and direct I/O "
-            "(with optional GPUDirect Storage support). "
             '"runai_streamer" streams safetensors weights from local storage '
             "or cloud object stores (gs://, s3://) via Run:ai Model Streamer. "
             '"npcache" will load the weights in pytorch format and store '
@@ -4061,7 +4400,7 @@ class ServerArgs:
         parser.add_argument(
             "--trust-remote-code",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=ServerArgs.trust_remote_code,
             help="Whether or not to allow for custom models defined on the Hub in their own modeling files.",
         )
         parser.add_argument(
@@ -4082,13 +4421,16 @@ class ServerArgs:
             "--kv-cache-dtype",
             type=str,
             default=ServerArgs.kv_cache_dtype,
-            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8"],
+            choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
             help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
             'rows (fp16 activations convert on write). "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
-            "requires an MHA attention backend.",
+            "requires an MHA attention backend. "
+            '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
+            "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
+            "stores the scales inline. The plane-based layout uses separate scales.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",
@@ -4214,7 +4556,7 @@ class ServerArgs:
             default=ServerArgs.prefill_scheduling_policy,
             help="Local prefill scheduling policy: fifo preserves submission "
             "order; short-prefill-first ranks remaining work after Device/Host "
-            "prefix reuse, including replay, with stable ties. The oldest "
+            "prefix reuse, including replay, with stable ties. By default, the oldest "
             "waiting request gains priority after eight successful bypasses; "
             "resident chunks retain priority. Applies to fused and prefill "
             "roles. Omitted by default to preserve the legacy selector. "
@@ -4230,6 +4572,16 @@ class ServerArgs:
             "oldest-request starvation protection. Off by default; resident "
             "chunks retain priority. Applies to fused and prefill roles. "
             "Cannot be combined with --prefill-scheduling-policy.",
+        )
+        parser.add_argument(
+            "--short-prefill-aging",
+            choices=_SHORT_PREFILL_AGING_MODES,
+            default=ServerArgs.short_prefill_aging,
+            help="With short-prefill-first scheduling, bypass promotes the oldest "
+            "prompt after eight later admissions. From its fourth eligible "
+            "prefill round, wait-rounds ranks each waiting prompt at no more "
+            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
@@ -4394,6 +4746,18 @@ class ServerArgs:
             "Capped, with a warning, to what fits in this rank's share of the Host memory its node has available.",
         )
         parser.add_argument(
+            "--kvstore-host-register-chunk-size",
+            type=float,
+            default=ServerArgs.kvstore_host_register_chunk_size,
+            help="NVIDIA L2 registration chunk size in GiB. Positive values register a "
+            "continuous mapping in sequential chunks; 0 keeps the PyTorch allocator.",
+        )
+        parser.add_argument(
+            "--kvstore-host-register-serialize",
+            action="store_true",
+            help="Serialize chunked L2 registration across this node's worker processes.",
+        )
+        parser.add_argument(
             "--kvstore-size",
             type=int,
             default=ServerArgs.kvstore_size,
@@ -4437,6 +4801,12 @@ class ServerArgs:
             "--pipeline-parallel-size > 1 or --query-context-parallel-size > 1, "
             "and at startup for a model with more than 64 cache groups; see "
             "docs/configuration/server.md.",
+        )
+        parser.add_argument(
+            "--kvstore-evict-tail-checkpoints-first",
+            action="store_true",
+            help="Under local Host write-back pressure, evict dirty Host-only partial-page "
+            "State checkpoints before other dirty Host-only entries. Requires LRU and prefix caching.",
         )
         parser.add_argument(
             "--shared-l2-config",
@@ -4507,19 +4877,22 @@ class ServerArgs:
             "--peer-prefix-min-fetch-tokens",
             type=int,
             default=ServerArgs.peer_prefix_min_fetch_tokens,
-            help="The fewest tokens past the local prefix hit worth reading from "
-            "a peer holder; a shorter peer hit is computed instead.",
+            help="Minimum possible gain over the local prefix required to issue a peer lookup.",
         )
         parser.add_argument(
             "--peer-prefix-landing-tier",
             type=str,
             choices=["device", "host"],
             default=ServerArgs.peer_prefix_landing_tier,
-            help="Where a peer prefix lands: 'device' reads it into the Device "
-            "pages the request's admission allocates, which wait out the "
-            "transfer; 'host' reads it into Host blocks before the admission, "
-            "which then takes it as a Host hit at the cost of Host capacity and "
-            "one host-to-device copy. Required with --peer-prefix-port.",
+            help="Prefill and fused readers require 'host'. Omit this option on "
+            "decode-only holders, which export from their available cache tiers.",
+        )
+        parser.add_argument(
+            "--peer-prefix-max-host-landing-size",
+            type=float,
+            default=ServerArgs.peer_prefix_max_host_landing_size,
+            help="Maximum decimal GB per rank held by in-flight and ready peer landings. "
+            "Defaults to half the usable Host L2 size.",
         )
         parser.add_argument(
             "--disk-tier-paths",
@@ -4764,12 +5137,6 @@ class ServerArgs:
             help="The logging level of all loggers.",
         )
         parser.add_argument(
-            "--ttft-trace-sampling-percentage",
-            type=int,
-            default=ServerArgs.ttft_trace_sampling_percentage,
-            help="Log engine TTFT phases for this percentage of PD bootstrap rooms (0 disables).",
-        )
-        parser.add_argument(
             "--enable-log-request-stats",
             "--enable-request-time-stats-logging",
             action=argparse.BooleanOptionalAction,
@@ -4813,6 +5180,18 @@ class ServerArgs:
             type=str,
             default=ServerArgs.metrics_host,
             help="Bind host for the /metrics endpoint. Defaults to --host.",
+        )
+        parser.add_argument(
+            "--prefill-execution-time-new-tokens-buckets",
+            type=str,
+            default=ServerArgs.prefill_execution_time_new_tokens_buckets,
+            help=(
+                "Comma-separated positive integer upper bounds for bucketing "
+                "prefill execution time by uncached prompt tokens "
+                "(prompt_tokens - cached_tokens), e.g. "
+                "'1024,4096,16384,65536,131072'. Requests above the largest "
+                "bound are recorded under gt_<max>."
+            ),
         )
 
         parser.add_argument(
@@ -4945,7 +5324,7 @@ class ServerArgs:
             "--enable-eplb",
             action="store_true",
             help="Online expert rebalancing: every --eplb-rebalance-num-iterations "
-            "forwards the routing load since the previous snapshot is balanced "
+            "forwards the sampled routing load is balanced "
             "with the EPLB algorithm and the expert weights move between slots, "
             "--eplb-rebalance-layers-per-chunk layers per scheduling round. "
             "Requires --expert-distribution-recorder-mode stat and a static "
@@ -4963,9 +5342,22 @@ class ServerArgs:
             "--eplb-rebalance-layers-per-chunk",
             type=int,
             default=ServerArgs.eplb_rebalance_layers_per_chunk,
-            help="MoE layers whose experts move in one scheduling round under "
-            "--enable-eplb (required with it; at most the MoE layer count). "
-            "Fewer layers per chunk bound the per-round stall.",
+            help="Maximum MoE layers moved per scheduling round under --enable-eplb. "
+            "Defaults to 8 or the target's MoE layer count, whichever is smaller.",
+        )
+        parser.add_argument(
+            "--eplb-window-size",
+            type=int,
+            default=ServerArgs.eplb_window_size,
+            help="Take the first snapshot after W forwards and sample the last W "
+            "forwards of each subsequent interval (default: the full interval).",
+        )
+        parser.add_argument(
+            "--eplb-balance-draft",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.eplb_balance_draft,
+            help="Choose whether to rebalance the draft. Required with --enable-eplb "
+            "when the draft supports online expert placement.",
         )
         parser.add_argument(
             "--enable-fp8-attn-proj",
@@ -5103,29 +5495,34 @@ class ServerArgs:
         parser.add_argument(
             "--kda-backend",
             type=str,
-            choices=["auto", "fla", "flashkda", "cutedsl_kda", "cudnn"],
+            choices=["auto", "triton", "flashkda", "cutedsl_kda", "cudnn"],
             default=ServerArgs.kda_backend,
             help="KDA (Kimi Delta Attention) prefill kernel policy. On AMD, "
             "this setting is ignored and compatible kernels are selected using "
             "registry priority. On NVIDIA, 'auto' selects the fastest available "
             "backend "
-            "(cutedsl_kda > flashkda > fla). Named backends are NVIDIA-specific: "
-            "'fla' uses the portable FLA scan, 'flashkda' uses the optional "
+            "(cutedsl_kda > flashkda > triton). Named backends are NVIDIA-specific: "
+            "'triton' uses the portable Triton scan from flash-linear-attention "
+            "(fla), 'flashkda' uses the optional "
             "FlashKDA library (source build, SM90+), and 'cutedsl_kda' uses the "
-            "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103. 'cudnn' uses FlashInfer's "
+            "FlashInfer CuTe DSL KDA prefill kernel on SM100/SM103/SM107. 'cudnn' uses FlashInfer's "
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",
         )
         parser.add_argument(
+            "--linear-attn-history-capacity",
+            type=int,
+            default=ServerArgs.linear_attn_history_capacity,
+            help="FP32 decode records per history slot and GDN or KDA layer, "
+            "including the full verify window. KDA defaults to 16.",
+        )
+        legacy_history_args = parser.add_argument_group(
+            "Deprecated linear-attention capacity options"
+        )
+        legacy_history_args.add_argument(
             "--kda-history-capacity",
             type=int,
             default=ServerArgs.kda_history_capacity,
-            help="Accepted KDA records each request keeps per layer between "
-            "dense-state folds, counting the verify window (the speculative draft "
-            "tokens). Default: 16; it must be at least the draft tokens, so a "
-            "window wider than 16 needs this option. A smaller capacity shrinks "
-            "the per-request verify workspace but folds the records into the "
-            "dense state more often: at the draft tokens themselves, every round "
-            "that accepts any.",
+            help="Compatibility alias for --linear-attn-history-capacity on KDA targets.",
         )
         parser.add_argument(
             "--drafter-attention-backend",
@@ -5170,6 +5567,10 @@ class ServerArgs:
             "holds one maximum-length context plus one --chunked-prefill-size "
             "chunk, with that chunk's remapped slots and attention output, and "
             "is reserved from the KV cache budget before the pool is sized. "
+            "On SM107 with 16 or 24 query heads and two KV heads per rank, such "
+            "calls of up to --chunked-prefill-size rows read the FP8 cache "
+            "directly, without the copy's context limits, and only the "
+            "attention output is reserved. "
             "Startup fails for a model without QSA layers, another KV cache "
             "dtype (mxfp8 included), chunked prefill below 2048 tokens or "
             "disabled, or a GPU without the CuTe QSA kernel. The decode role, "
@@ -5190,10 +5591,10 @@ class ServerArgs:
             action=argparse.BooleanOptionalAction,
             dest="qwen4_exp_flat_kv",
             default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp layout (on by default): target/draft KV, recurrent, PLE "
-            "and QSA caches share one plane, preserving logical groups. "
-            "Full-history block IDs translate to contiguous atom pages; state "
-            "and recent windows use explicit strides. Requires PP=1 and non-MXFP8 KV. "
+            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
+            "one plane per pipeline stage by default. Full-history block IDs "
+            "translate to contiguous atom pages. State and recent windows use "
+            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
             "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(
@@ -5304,6 +5705,21 @@ class ServerArgs:
                 "memory and gather rows through UVA. Frees HBM for KV cache. "
                 "See --engram-host-table-layout. Requires enough host RAM."
             ),
+        )
+        parser.add_argument(
+            "--engram-group-size",
+            type=int,
+            default=ServerArgs.engram_group_size,
+            help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "NVLink workers require a shared IMEX channel and --engram-group-store.",
+        )
+        parser.add_argument(
+            "--engram-group-store",
+            default=ServerArgs.engram_group_store,
+            help="Startup rendezvous of the Engram group, fresh for each launch: "
+            "tcp://HOST:PORT of a store served by `python -m "
+            "tokenspeed.runtime.models.engram_group_store --serve HOST:PORT`, or "
+            "a directory on a filesystem every worker sees.",
         )
         parser.add_argument(
             "--engram-host-table-dir",
@@ -5483,8 +5899,8 @@ class ServerArgs:
             default=ServerArgs.enable_dp_local_cuda_graph,
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
-            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy or adaptive "
-            "DSpark sampling.",
+            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy, sonic, or "
+            "adaptive DSpark sampling.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",
@@ -5546,21 +5962,21 @@ class ServerArgs:
             type=str,
             default=ServerArgs.speculative_draft_lm_head_quantization,
             choices=["none", "fp8_weight_only"],
-            help="Qwen3.8 MTP: the draft steps project through a copy of the "
-            "target's LM head with E4M3 rows and one FP32 scale per vocabulary "
-            "row (fp8_weight_only), made at startup; the target's verify keeps "
-            "its BF16 head. A draft numerics change. none shares the target's "
-            "head.",
+            help="Qwen3.8 and Qwen4 MoE MTP: the draft steps project through a "
+            "copy of the target's LM head with E4M3 rows and one FP32 scale per "
+            "vocabulary row (fp8_weight_only), made at startup; the target's "
+            "verify keeps its BF16 head. A draft numerics change. none shares "
+            "the target's head.",
         )
         parser.add_argument(
             "--speculative-draft-moe-quantization",
             type=str,
             default=ServerArgs.speculative_draft_moe_quantization,
             choices=["none", "mxfp4"],
-            help="Qwen3.8 MTP: quantize the draft layer's BF16 routed experts "
-            "to MXFP4 at load, with the Quark scheme of the target's experts "
-            "(mxfp4), so the draft runs the target's MXFP4 MoE kernels. A "
-            "draft numerics change. none keeps them BF16.",
+            help="Qwen3.8 and Qwen4 MoE MTP: quantize the draft layer's BF16 "
+            "routed experts to MXFP4 at load, with the Quark scheme of the "
+            "target's experts (mxfp4), so the draft runs the target's MXFP4 MoE "
+            "kernels. A draft numerics change. none keeps them BF16.",
         )
         parser.add_argument(
             "--speculative-num-steps",
@@ -5657,18 +6073,17 @@ class ServerArgs:
             help="Make a DFLASH draft's rows independent of the batch they run "
             "in: its decode attention folds a row's keys in index order (the "
             "default leaf splits them by batch size and SM count) and its "
-            "context K|V write uses a batch-invariant GEMM plan. Requires a "
-            "batch-invariant --numerics envelope (such as rl-bitwise) and "
-            "--enable-speculative-sampling on decode or a fused engine: the "
-            "flag does not cover the draft's other operators, and only locally "
-            "sampled proposals enter the served trajectory. Disaggregated "
-            "prefill refuses that option; the ids it proposes arrive without "
-            "their distribution and stay outside this guarantee. Mixed "
-            "prefill/decode batching is refused: it switches the draft's K|V "
-            "writer. Supported and "
+            "context K|V write uses a batch-invariant GEMM plan. Supported and "
             "verified only for a DFLASH GQA draft whose layers all use a "
             "sliding window, unquantized; any other draft "
-            "fails at startup. The attention leaf costs time where the batch "
+            "fails at startup. Requires a bitwise --numerics envelope "
+            "(rl-bitwise) and --enable-speculative-sampling on decode or a "
+            "fused engine: the draft's other GEMMs are batch-invariant only "
+            "under a bitwise envelope, and only locally sampled proposals "
+            "enter the served trajectory (disaggregated prefill refuses that "
+            "option; the ids it proposes arrive without their distribution and "
+            "stay outside this guarantee). The attention leaf costs time where "
+            "the batch "
             "leaves the device underfilled. Off by default, also under "
             "--numerics rl-bitwise.",
         )
@@ -5700,6 +6115,13 @@ class ServerArgs:
             default=ServerArgs.enable_deferred_gdn_state,
             help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
         )
+        legacy_history_args.add_argument(
+            "--gdn-history-capacity",
+            type=int,
+            default=ServerArgs.gdn_history_capacity,
+            help="Keep this many GDN recurrent records per request and layer, "
+            "including the verify window. Requires --enable-deferred-gdn-state.",
+        )
         parser.add_argument(
             "--disable-replay-ssm",
             dest="enable_replay_ssm",
@@ -5720,12 +6142,6 @@ class ServerArgs:
             type=int,
             default=ServerArgs.full_vocab_top_k,
             help="Fixed K (1..128) for opt-in binary full-vocabulary head/tail output; 0 disables it.",
-        )
-        parser.add_argument(
-            "--full-vocab-top-k-solution",
-            type=str,
-            default=ServerArgs.full_vocab_top_k_solution,
-            help="Explicit block-sum-exp solution for full-vocabulary binary scores.",
         )
         parser.add_argument(
             "--enable-output-logprobs",
@@ -5857,14 +6273,15 @@ class ServerArgs:
             "--disable-kda-prefill-graph",
             action="store_true",
             help="Disable KDA prefill CUDA graphs while retaining ordinary "
-            "prefill and decode graph settings. Supported cutedsl_kda prefill "
-            "attention is included in prefill graphs by default.",
+            "prefill and decode graph settings. KDA prefill attention whose "
+            "kernel plans from capacity (cutedsl_kda, cudnn, AMD gfx950) is "
+            "included in prefill graphs by default.",
         )
         parser.add_argument(
             "--prefill-graph-max-tokens",
             type=int,
             default=ServerArgs.prefill_graph_max_tokens,
-            help="Largest token bucket captured by the breakable prefill CUDA "
+            help="Largest encoder or ordinary prefill token bucket captured by the CUDA "
             "graph. Default (unset) = min(8192, chunked-prefill size); "
             "0 disables.",
         )
@@ -5891,19 +6308,35 @@ class ServerArgs:
             "Specify only one spelling.",
         )
         parser.add_argument(
+            "--prefill-graph-decoder-capture-token-sizes",
+            metavar="ROWS",
+            type=int,
+            nargs="+",
+            help="CED decoder CUDA graph capacities in retained token rows. "
+            "Explicit sizes are independent of the encoder buckets. By default, "
+            "capture powers of two below the decoder window, then window-sized "
+            "steps with coarser spacing for larger batches.",
+        )
+        parser.add_argument(
             "--prefill-graph-capture-batch-sizes",
             metavar="BS",
             type=int,
             nargs="+",
             help="Request capacities for inline prefill attention capture; "
             "replay rounds up to the smallest fitting captured batch size. "
-            "Unset: 4, capped by --max-num-seqs per data-parallel rank and the "
-            "token bucket, and at least the request count that fits each token "
-            "bucket within the model context. KDA captures a fixed request count, "
-            "so each token bucket needs one inline variant per request count. "
-            "Adding request counts increases capture time and memory. "
-            "This does not replace the scheduler's --max-num-seqs limit. "
+            "Indexed GDN captures one capacity per token bucket, capped by its "
+            "token count. It uses the largest configured capacity or defaults to "
+            "--max-num-seqs per data-parallel rank. Empty slots consume zero tokens. "
+            "Other recurrent scans capture one variant per compatible count and "
+            "default to 4 within the bucket's valid range. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
+        )
+        parser.add_argument(
+            "--enable-eager-prefill-padding",
+            action="store_true",
+            help="Pad an eager prefill to whole row tiles where the model's fast "
+            "paths take only those (Kimi-K3's TP8 Iris MoE tail on gfx950), the "
+            "way a prefill graph replay pads. Refused where no such path runs.",
         )
         parser.add_argument(
             "--enable-nan-detection",
@@ -6158,6 +6591,14 @@ class ServerArgs:
             "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
         )
         parser.add_argument(
+            "--dense-weight-sharing-size",
+            type=int,
+            default=ServerArgs.dense_weight_sharing_size,
+            help="Share processed dense weights across the expert DWDP group. "
+            "Requires the same --moe-weight-sharing-size and eager prefill; "
+            "omission keeps dense weights resident.",
+        )
+        parser.add_argument(
             "--moe-tp-size",
             type=int,
             default=ServerArgs.moe_tp_size,
@@ -6375,6 +6816,14 @@ class ServerArgs:
             "refused under bitwise numerics.",
         )
         parser.add_argument(
+            "--indexer-logits-dtype",
+            choices=["float32", "bfloat16"],
+            default=ServerArgs.indexer_logits_dtype,
+            help="DSA indexer score precision. 'float32' preserves FP32 head "
+            "reduction and logits. 'bfloat16' uses BF16 head reduction and "
+            "logits with supported DeepGEMM FP8/MXFP4 index-K kernels.",
+        )
+        parser.add_argument(
             "--disable-sampling-tp-sync",
             action="store_true",
             help="Skip broadcasting sampler outputs across the attention TP "
@@ -6438,6 +6887,26 @@ class ServerArgs:
             help='Used for PD/EPD disaggregation. "prefill" for prefill-only server, "decode" for decode-only server, and "encode" for a vision-tower-only server that ships image embeddings to a prefill server. If not specified, it is not disaggregated',
         )
         parser.add_argument(
+            "--disaggregation-retirement-timeout",
+            type=float,
+            default=ServerArgs.disaggregation_retirement_timeout,
+            help="Decode only: seconds to wait for a failed receive's remote-write "
+            "fence before failing the engine. Does not release unfenced KV pages. "
+            "Requires an external restart supervisor. Omitted: keep waiting.",
+        )
+        parser.add_argument(
+            "--epd-admission-max-waiting",
+            type=int,
+            help="Enable embedding-gated admission for an external encoder pool using early PD. "
+            "Maximum waiting requests per replica. Configure on both P and D.",
+        )
+        parser.add_argument(
+            "--epd-embedding-budget-mib",
+            type=int,
+            help="Per-prefill-rank MiB available for outstanding embedding tensors, "
+            "in addition to the fixed receive pool.",
+        )
+        parser.add_argument(
             "--disaggregation-decode-allocation-policy",
             type=str,
             choices=["early", "deferred"],
@@ -6461,6 +6930,22 @@ class ServerArgs:
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
             help="Max num tokens for communication fusion workspace",
+        )
+        parser.add_argument(
+            "--allreduce-quantization",
+            type=str,
+            choices=list(ALLREDUCE_QUANTIZATIONS),
+            default=ServerArgs.allreduce_quantization,
+            help="Payload format of fused tensor-parallel all-reduce + residual "
+            "+ RMSNorm launches with more rows than --comm-fusion-max-num-tokens "
+            "(prefill chunks): 'int8' or 'fp8' (E4M3) codes with an FP32 scale "
+            "per 32 elements, in both halves of a two-shot exchange, about 1.1 "
+            "instead of 2 bytes per element on the fabric. Changes numerics "
+            "(the reduced rows carry two quantization errors; int8 is the more "
+            "accurate) but keeps every rank's residual stream identical. "
+            "'none' (default) keeps those rows on the exact, unfused "
+            "reduction. AMD gfx950, TP4/TP8, with --enable-allreduce-fusion; "
+            "not with EAGLE3/EAGLE4 drafts.",
         )
         parser.add_argument(
             "--enable-allreduce-fusion",

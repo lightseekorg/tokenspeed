@@ -67,6 +67,7 @@ __all__ = [
     "prepare_grouped_bf16_projection",
     "prepare_linear_attnres_partials",
     "prepare_mm",
+    "prepare_mxfp4_linear",
     "prepare_mxfp8_mm",
     "prepare_prepared_fp32_router_gemv",
 ]
@@ -929,6 +930,91 @@ def prepare_mv(
             "x_layout": "MK",
             "weight_layout": "NK",
             "out_layout": "MN",
+        },
+    )
+
+
+# UE8M0 exponents [low, high) of the generated MXFP4 weight scales (2^-3 to
+# 2^0); 255 would encode NaN.
+_MXFP4_SCALE_EXPONENTS = (124, 128)
+_MXFP4_GROUP_SIZE = 32
+
+
+def prepare_mxfp4_linear(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare a dense MXFP4 linear with dynamic MXFP4 activations.
+
+    The case computes ``mxfp4(x) @ W.T`` into a BF16 ``out[M, N]`` from BF16
+    ``x[M, K]`` and a packed E2M1 ``W[N, K/2]`` with UE8M0 ``[N, K/32]``
+    scales, reordered once into the layout the selected kernel reads, as the
+    dense and shared-expert projections of MXFP4 checkpoints run
+    (``Mxfp4LinearMethod``). Selection uses ``mxfp4_linear``'s own traits.
+    """
+
+    _reject_unknown_parameters(request, {"M", "N", "K"})
+    M = _positive_int(request.parameters.get("M"), "M")
+    N = _positive_int(request.parameters.get("N"), "N")
+    K = _positive_int(request.parameters.get("K"), "K")
+    if K % _MXFP4_GROUP_SIZE:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"MXFP4 gemm.mxfp4_linear K must be a multiple of {_MXFP4_GROUP_SIZE}",
+        )
+
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    load_builtin_kernels()
+    # The traits prepare_mxfp4_linear selects the weight's kernel with.
+    spec, selected = _select_registration(
+        request,
+        platform,
+        gemm_ops.MXFP4_LINEAR_SIGNATURE,
+        gemm_ops._mxfp4_linear_traits(N, K, None),
+        {"M": M, "N": N, "K": K},
+    )
+    (layout,) = spec.traits["weight_layout"]
+
+    generator = torch.Generator(device="cuda").manual_seed(request.seed)
+    # Every E2M1 code is finite, so random code bytes are valid weights.
+    weight = torch.randint(
+        0,
+        256,
+        (N, K // 2),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=generator,
+    )
+    weight_scale = torch.randint(
+        *_MXFP4_SCALE_EXPONENTS,
+        (N, K // _MXFP4_GROUP_SIZE),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=generator,
+    )
+    # The reordering prepare_mxfp4_linear applies for this layout.
+    prepared_weight = gemm_ops._prepare_mxfp4_weight_layout(layout, weight)
+    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda", generator=generator)
+    out = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+
+    def invoke() -> torch.Tensor:
+        # mxfp4_linear's own call of the selected kernel.
+        return selected(x, prepared_weight, weight_scale, out=out)
+
+    return _prepared_timing(
+        spec,
+        invoke,
+        {
+            "M": M,
+            "N": N,
+            "K": K,
+            "x_dtype": "bfloat16",
+            "activation_quant": "mxfp4",
+            "weight_dtype": "mxfp4",
+            "group_size": _MXFP4_GROUP_SIZE,
+            "weight_layout": layout,
+            "out_dtype": "bfloat16",
         },
     )
 

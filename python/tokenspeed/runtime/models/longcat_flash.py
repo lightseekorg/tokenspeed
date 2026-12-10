@@ -473,6 +473,7 @@ class _RuntimeLongcatMoE(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not deferred_finalize,
+                routing_staged=False,
             )
 
         if deferred_finalize:

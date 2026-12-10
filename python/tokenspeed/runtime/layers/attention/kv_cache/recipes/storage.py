@@ -24,16 +24,24 @@ All capacities are bytes of actual regions, including null parents. Host
 placement describes authoritative storage and never creates an L2 owner.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
 from math import lcm, prod
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadConfig
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+    KVOffloadConfig,
+    metadata_element_size,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheLayout,
     CacheMemoryPlan,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(frozen=True)
@@ -63,7 +71,9 @@ class OffloadFieldWorkspace:
 
     @property
     def persistent_bytes(self) -> int:
-        return self.device_rows * self.row_bytes + sum(n * 4 for _, n in self.metadata)
+        return self.device_rows * self.row_bytes + sum(
+            n * metadata_element_size(name) for name, n in self.metadata
+        )
 
 
 @dataclass(frozen=True)
@@ -133,6 +143,7 @@ def compute_offload_capacity(
     device_budget_bytes: int,
     max_lcm_blocks: int,
     probe_lcm_blocks: int | None,
+    device: torch.device | str | None = None,
 ) -> tuple[int, KVOffloadConfig]:
     """Compute history capacity after reserving every configured hot partition.
 
@@ -143,7 +154,9 @@ def compute_offload_capacity(
     Returns the history LCM block count (excluding the null parent) and the
     offload configuration with page-aligned device rows. No buffers are allocated.
     """
-    unit = plan_cache_storage(layout.bind(1), group_specs, offload=offload)
+    unit = plan_cache_storage(
+        layout.bind(1), group_specs, offload=offload, device=device
+    )
     specs = {s.group_id: s for s in group_specs}
     alignment = lcm(
         *(
@@ -154,13 +167,14 @@ def compute_offload_capacity(
     )
     row_bytes = sum(w.row_bytes for w in unit.workspaces)
     overhead = unit.temporary_workspace_bytes + sum(
-        sum(n * 4 for _, n in w.metadata) for w in unit.workspaces
+        sum(n * metadata_element_size(name) for name, n in w.metadata)
+        for w in unit.workspaces
     )
     device_parent = unit.device_history_bytes // 2
     host_parent = unit.host_bytes // 2
     rows = ((offload.minimum_device_rows + alignment - 1) // alignment) * alignment
-    if rows >= 2**31:
-        raise ValueError("KV offload fixed hot row IDs must fit int32")
+    if rows > 2**63:
+        raise ValueError("KV offload fixed hot row IDs must fit int64")
     history_budget = device_budget_bytes - overhead - rows * row_bytes
     if probe_lcm_blocks is None:
         limits = [max_lcm_blocks, offload.host_budget_bytes // host_parent - 1]
@@ -186,6 +200,7 @@ def plan_cache_storage(
     group_specs: tuple[CacheGroupSpec, ...],
     *,
     offload: KVOffloadConfig | None,
+    device: torch.device | str | None = None,
 ) -> CacheStoragePlan:
     """Bind placements and exact persistent allocations; validate row geometry."""
     if offload is None:
@@ -260,12 +275,12 @@ def plan_cache_storage(
                         // spec.rows_per_page
                     )
                     * spec.rows_per_page,
-                    tuple(offload.metadata_counts().items()),
+                    tuple(offload.metadata_counts(device=device).items()),
                     offload.temporary_bytes(),
                 )
             )
-            if plan.group(f.group_id).page_count * spec.rows_per_page >= 2**31:
-                raise ValueError("KV offload history row IDs must fit int32")
+            if plan.group(f.group_id).page_count * spec.rows_per_page > 2**63:
+                raise ValueError("KV offload history row IDs must fit int64")
     result = CacheStoragePlan(
         tuple(regions), tuple(bindings), tuple(workspaces), offload
     )

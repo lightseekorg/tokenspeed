@@ -23,6 +23,7 @@ use super::{geometry::RankGeometry, layout::ReadEndpoint, v1::Digest};
 use crate::codec::{Reader, Writer};
 use sha2::{Digest as _, Sha256};
 use ts_pd::layout::contract::Contract;
+use ts_scheduler::PeerTier;
 
 /// Registered memory of a single source or destination rank.
 #[derive(Debug, Clone)]
@@ -79,7 +80,18 @@ impl Member {
             return None;
         }
         let geometry = RankGeometry::decode(r.bytes()?)?;
-        if geometry.session.is_empty() || geometry.device.len() != layout.plan.fields.len() {
+        let group_count = layout.group_specs.len();
+        if geometry.session.is_empty()
+            || geometry.device.len() != layout.plan.fields.len()
+            || geometry
+                .device
+                .iter()
+                .any(|field| !usize::try_from(field.group_id).is_ok_and(|id| id < group_count))
+            || geometry
+                .host
+                .as_ref()
+                .is_some_and(|pool| pool.groups.len() != group_count)
+        {
             return None;
         }
         let n = r.count()?;
@@ -136,8 +148,14 @@ pub struct Replica {
     pub descriptor: Vec<u8>,
     /// Rank-independent field contract.
     pub contract: Contract,
-    /// Members in attention TP order. Width uniquely identifies the v1 role.
+    /// Whether this replica accepts peer offers for its own requests.
+    pub accepts_reads: bool,
+    /// Members in attention TP order.
     pub members: Vec<Member>,
+    /// Precomputed total Device bytes per group across all replica members.
+    device_bytes_by_group: Vec<u64>,
+    /// Precomputed total Host/Disk block bytes per group across all replica members.
+    host_bytes_by_group: Vec<u64>,
 }
 
 impl Replica {
@@ -148,14 +166,30 @@ impl Replica {
             .is_some_and(|m| !m.disk_bounds.is_empty())
     }
 
+    /// Conservative upper bound on transfer bytes for one offered page across
+    /// all source members of this replica. Returns `None` if `group_id` is out
+    /// of range for this replica's contract.
+    pub fn page_bytes(&self, group_id: u32, tier: PeerTier) -> Option<u64> {
+        let table = match tier {
+            PeerTier::Host | PeerTier::Disk => &self.host_bytes_by_group,
+            _ => &self.device_bytes_by_group,
+        };
+        table.get(group_id as usize).copied()
+    }
+
     /// Construct a descriptor from a common contract and registered rank contributions.
-    pub fn register(semantic: Digest, wire: &[u8], ranks: &[Vec<u8>]) -> Option<Self> {
-        if !matches!(ranks.len(), 1 | 8) {
+    pub fn register(
+        semantic: Digest,
+        wire: &[u8],
+        ranks: &[Vec<u8>],
+        accepts_reads: bool,
+    ) -> Option<Self> {
+        if ranks.is_empty() || ranks.len() > 256 {
             return None;
         }
         let mut w = Writer::new();
-        w.u8(2);
-        w.u8(if ranks.len() == 8 { 0 } else { 1 });
+        w.u8(3);
+        w.flag(accepts_reads);
         w.bytes(wire);
         w.count(ranks.len());
         for rank in ranks {
@@ -169,13 +203,13 @@ impl Replica {
             return None;
         }
         let mut r = Reader::new(&descriptor);
-        if r.u8()? != 2 {
+        if r.u8()? != 3 {
             return None;
         }
-        let role = r.u8()?;
+        let accepts_reads = r.flag()?;
         let contract = Contract::from_wire(r.bytes()?).ok()?;
         let n = r.count()?;
-        if !matches!((role, n), (0, 8) | (1, 1)) {
+        if n == 0 || n > 256 {
             return None;
         }
         let members = (0..n)
@@ -205,13 +239,35 @@ impl Replica {
         {
             return None;
         }
+        let group_count = contract.group_specs.len();
+        let mut device_bytes_by_group = vec![0u64; group_count];
+        let mut host_bytes_by_group = vec![0u64; group_count];
+        for member in &members {
+            for field in &member.geometry.device {
+                let group_id = usize::try_from(field.group_id).ok()?;
+                let slot = device_bytes_by_group.get_mut(group_id)?;
+                *slot = slot.saturating_add(field.bytes);
+            }
+            if let Some(pool) = &member.geometry.host {
+                if pool.groups.len() != group_count {
+                    return None;
+                }
+                for (group_id, group) in pool.groups.iter().enumerate() {
+                    let slot = &mut host_bytes_by_group[group_id];
+                    *slot = slot.saturating_add(group.block_bytes);
+                }
+            }
+        }
         let digest = Sha256::digest(&descriptor).into();
         Some(Self {
             semantic,
+            accepts_reads,
             digest,
             descriptor,
             contract,
             members,
+            device_bytes_by_group,
+            host_bytes_by_group,
         })
     }
 }
@@ -346,41 +402,69 @@ mod tests {
         let ranks_disk: Vec<Vec<u8>> = (0..8)
             .map(|r| member(r, 8, vec![257, 33], Some(format!("10.0.0.1:{}", 7000 + r))).encode(r))
             .collect();
-        let rep8 = Replica::register(sem, &wire8, &ranks_disk).expect("valid TP8 Disk replica");
+        let rep8 =
+            Replica::register(sem, &wire8, &ranks_disk, true).expect("valid TP8 Disk replica");
         assert!(rep8.can_push_disk());
         assert_eq!(rep8.members[0].disk_bounds, vec![257, 33]);
         assert_eq!(rep8.members[7].endpoint().disk_virtual_bounds, &[257, 33]);
 
         // 1-member TP1/KVP1 with Disk disabled -> can_push_disk() == false
         let ranks_no_disk = vec![member(0, 1, vec![], None).encode(0)];
-        let rep1 = Replica::register(sem, &wire1, &ranks_no_disk).expect("valid TP1 replica");
+        let rep1 = Replica::register(sem, &wire1, &ranks_no_disk, true).expect("valid TP1 replica");
         assert!(!rep1.can_push_disk());
 
         // Mismatched disk_bounds across members rejected
         let mut mixed = ranks_disk.clone();
         mixed[3] = member(3, 8, vec![], Some("10.0.0.1:7003".into())).encode(3);
-        assert!(Replica::register(sem, &wire8, &mixed).is_none());
+        assert!(Replica::register(sem, &wire8, &mixed, true).is_none());
 
         // Duplicate push endpoint across members when Disk enabled rejected
         let mut dup_push = ranks_disk.clone();
         dup_push[2] = member(2, 8, vec![257, 33], Some("10.0.0.1:7000".into())).encode(2);
-        assert!(Replica::register(sem, &wire8, &dup_push).is_none());
+        assert!(Replica::register(sem, &wire8, &dup_push, true).is_none());
 
         // Disk bounds without push endpoint or without Host geometry rejected
         let no_push = vec![member(0, 1, vec![33, 33], None).encode(0)];
-        assert!(Replica::register(sem, &wire1, &no_push).is_none());
+        assert!(Replica::register(sem, &wire1, &no_push, true).is_none());
 
         let mut no_host = member(0, 1, vec![33, 33], Some("10.0.0.1:7000".into()));
         no_host.geometry.host = None;
-        assert!(Replica::register(sem, &wire1, &[no_host.encode(0)]).is_none());
+        assert!(Replica::register(sem, &wire1, &[no_host.encode(0)], true).is_none());
 
         // Disk bound < 2 (cannot hold even block 1) rejected
         let too_small = vec![member(0, 1, vec![1, 33], Some("10.0.0.1:7000".into())).encode(0)];
-        assert!(Replica::register(sem, &wire1, &too_small).is_none());
+        assert!(Replica::register(sem, &wire1, &too_small, true).is_none());
 
         // Legacy descriptor version byte 1 rejected
         let mut old_ver = rep8.descriptor.clone();
         old_ver[0] = 1;
         assert!(Replica::decode(sem, old_ver).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_out_of_range_device_group_id_and_incompatible_host_groups() {
+        let sem = [0x42; 32];
+        let wire1 = test_contract_wire(1);
+
+        // Device field group_id just outside contract.group_specs.len() (2) is rejected.
+        let mut just_outside = member(0, 1, vec![], None);
+        just_outside.geometry.device[1].group_id = 2;
+        assert!(Replica::register(sem, &wire1, &[just_outside.encode(0)], true).is_none());
+
+        // Malformed huge device group_id is rejected without large table allocation.
+        let mut huge_id = member(0, 1, vec![], None);
+        huge_id.geometry.device[0].group_id = u32::MAX;
+        assert!(Replica::register(sem, &wire1, &[huge_id.encode(0)], true).is_none());
+
+        // Host pool with fewer groups than the contract is rejected.
+        let mut short_host = member(0, 1, vec![], None);
+        short_host.geometry.host.as_mut().unwrap().groups.pop();
+        assert!(Replica::register(sem, &wire1, &[short_host.encode(0)], true).is_none());
+
+        // Host pool with more groups than the contract is rejected.
+        let mut long_host = member(0, 1, vec![], None);
+        let extra = long_host.geometry.host.as_ref().unwrap().groups[0].clone();
+        long_host.geometry.host.as_mut().unwrap().groups.push(extra);
+        assert!(Replica::register(sem, &wire1, &[long_host.encode(0)], true).is_none());
     }
 }

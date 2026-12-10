@@ -29,6 +29,7 @@ pytest.importorskip(
     reason="tokenspeed-kernel-amd is required for Gluon latent input tests",
 )
 
+import tokenspeed_kernel.ops.moe.gluon  # noqa: E402, F401
 from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
 from tokenspeed_kernel.selection import (  # noqa: E402
     spec_matches_shape_traits,
@@ -45,12 +46,22 @@ requires_cdna4 = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("block_m", [16, 64])
 @pytest.mark.parametrize("hidden_size", [64, 128, 192, 256, 7168])
-def test_split_k_covers_every_tile(hidden_size: int) -> None:
+def test_split_k_covers_every_tile(hidden_size: int, block_m: int) -> None:
     split_k = latent_input_small_batch._split_k(
-        tokens=2, total_n=6016, hidden=hidden_size, block_m=16
+        tokens=2,
+        total_n=6016,
+        hidden=hidden_size,
+        block_m=block_m,
     )
     assert (hidden_size // latent_input_small_batch._BLOCK_K) % split_k == 0
+
+
+def test_split_k_uses_seven_parts_above_one_row_tile() -> None:
+    assert not latent_input_small_batch._seven_way(16)
+    assert latent_input_small_batch._seven_way(17)
+    assert latent_input_small_batch._split_k(17, 6016, 7168, 64) == 7
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -66,8 +67,11 @@ def _record_loaded_names(load_weights: Callable) -> Callable:
             if depth == 0:
                 rejected = self._weight_update_non_unit_kv_scales
                 complete = self._weight_update_required_names is not None
-                if rejected is not None or complete:
+                normalize = self.canonical_checkpoint_items
+                if rejected is not None or complete or normalize is not None:
                     weights = args[0] if args else kwargs["weights"]
+                    if normalize is not None:
+                        weights = normalize(weights)
                     if complete:
                         weights = self._record_weight_update_sources(weights)
                     if rejected is not None:
@@ -113,6 +117,63 @@ def _derive_once(post_load_weights: Callable) -> Callable:
         post_load_weights(self, *args, **kwargs)
 
     return wrapper
+
+
+def tied_lm_head_logits_processor(
+    processor_cls: type[LogitsProcessor],
+    config: PretrainedConfig,
+    mapping: Mapping,
+    *,
+    do_argmax: bool,
+) -> LogitsProcessor:
+    """The logits processor of an LM head tied to the vocab-parallel embedding.
+
+    The head is the embedding, vocab-sharded over attention TP, and the ranks
+    of that group hold the same rows with or without attention DP, so the
+    vocabulary is gathered over it as without DP. ``mapping.lm_head``
+    (replicated under attention DP by default) does not describe this head.
+
+    Raises:
+        ValueError: ``mapping.lm_head`` is vocab-sharded over a group other
+            than attention TP (``--lm-head-tp-size``), which cannot reshard
+            the embedding.
+    """
+    attn, lm_head = mapping.attn, mapping.lm_head
+    if lm_head.has_tp and lm_head.tp_group != attn.tp_group:
+        raise ValueError(
+            "a tied LM head is the embedding, sharded over the attention TP "
+            f"group; --lm-head-tp-size {lm_head.tp_size} cannot reshard it "
+            f"(attention TP {attn.tp_size})"
+        )
+    return processor_cls(
+        config,
+        skip_all_gather=False,
+        do_argmax=do_argmax,
+        tp_rank=attn.tp_rank,
+        tp_size=attn.tp_size,
+        tp_group=attn.tp_group,
+        attn_tp_size=attn.tp_size,
+        dp_lm_head_tp=False,
+    )
+
+
+@dataclass(frozen=True)
+class RoutedExpertShape:
+    """The routed-expert shape a model passes to MoELayer, reported before the
+    model is built by its ``get_routed_expert_shape(config)`` classmethod.
+
+    Attributes:
+        num_experts: Routed experts per MoE layer, across all EP ranks.
+        top_k: Routed experts each token is sent to.
+        hidden_size: Width of the routed experts' input and output rows; a
+            latent MoE's routed width, not the model's hidden size.
+        intermediate_size: Each routed expert's intermediate width.
+    """
+
+    num_experts: int
+    top_k: int
+    hidden_size: int
+    intermediate_size: int
 
 
 class BaseCausalLM(nn.Module):
@@ -168,6 +229,10 @@ class BaseCausalLM(nn.Module):
     # refuses the placement flags for a model that does not, so a placement
     # is never installed only to be ignored.
     supports_expert_placement: ClassVar[bool] = False
+    # Whether the placed layers route rank-local rows through their own EP transport.
+    expert_placement_local_rows: ClassVar[bool] = False
+    # A heterogeneous draft that handles placement, load counters and weight moves.
+    supports_draft_eplb: ClassVar[bool] = False
     # Opt in only when complete checkpoint loading and non-parameter state
     # restoration are both defined for this model.
     supports_weight_discard: ClassVar[bool] = False
@@ -314,6 +379,10 @@ class BaseCausalLM(nn.Module):
 
     def resolve_logits_processor(self, config: PretrainedConfig) -> LogitsProcessor:
 
+        if getattr(config, "tie_word_embeddings", False):
+            return tied_lm_head_logits_processor(
+                self.logits_processor_cls, config, self.mapping, do_argmax=False
+            )
         return self.logits_processor_cls(
             config,
             skip_all_gather=self.mapping.attn.has_dp,
@@ -446,6 +515,12 @@ class BaseCausalLM(nn.Module):
         return model_kwargs
 
     # Weight loading.
+
+    # Models with alternate checkpoint namespaces use the same names for
+    # tensor writes, complete-update accounting and safetensors shape checks.
+    canonical_checkpoint_items: ClassVar[
+        Callable[[Iterable[tuple[str, Any]]], Iterable[tuple[str, Any]]] | None
+    ] = None
 
     def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
 
@@ -717,10 +792,8 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__} shares the target embedding and cannot "
                 "keep its own; it is not a pipeline-capable draft."
             )
-        del self.model.embed_tokens.weight
         del self.lm_head.weight
-
-        self.model.embed_tokens.weight = embed
+        self.model.embed_tokens.alias_weight(embed)
         self.lm_head.weight = head
 
         if embed.device.type == "npu":

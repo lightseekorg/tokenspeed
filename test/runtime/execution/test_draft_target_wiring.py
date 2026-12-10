@@ -905,7 +905,7 @@ def test_device_weight_update_notifies_drafter_before_returning():
         device="cpu",
         complete_pending_drafting=lambda: None,
     )
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     request = UpdateWeightsFromDistributedReqInput(
         names=[],
         dtype_names=[],
@@ -979,7 +979,7 @@ def _sink_dflash(
     drafter.attn_backend = _draft_locations()
     drafter.spec_num_tokens = 2
     drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int64)
     return drafter
 
 
@@ -1146,9 +1146,9 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     drafter.runtime_states = SimpleNamespace(valid_cache_lengths=torch.tensor([10]))
     drafter.draft_seq_lens_buf = torch.zeros(1, dtype=torch.int32)
     drafter.context_starts_buf = torch.zeros(1, dtype=torch.int64)
-    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int32)
+    drafter.context_locs_buf = torch.zeros(4, dtype=torch.int64)
     drafter._write_native_cache = mock.Mock()
-    locations = torch.arange(4, dtype=torch.int32)
+    locations = torch.arange(4, dtype=torch.int64)
     backend = SimpleNamespace(
         draft_write_locations_uniform=lambda out, starts, width: out.copy_(locations),
         extend_span_locations=lambda: locations,

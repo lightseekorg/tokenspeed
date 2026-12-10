@@ -162,8 +162,10 @@ def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
         return recipe.setup().spec.memory_plan.arena_bytes
 
     assert arena_bytes(8) == arena_bytes(512)
-    # A cap, not a floor: a server smaller than the probe's batch stays smaller.
-    assert arena_bytes(1) < arena_bytes(512)
+    # The arena is floored by the rows the probe fabricates, not by
+    # max_num_seqs: a one-request server still has to admit the probe's two
+    # rows, so it cannot come out smaller.
+    assert arena_bytes(1) == arena_bytes(512)
 
 
 @pytest.mark.skipif(
@@ -171,6 +173,7 @@ def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
     reason="requires an NVIDIA GPU",
 )
 def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
+    from dataclasses import replace
     from test.runtime.test_cache_setup import _mla_config
 
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -181,6 +184,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         OrdinaryRecipe,
     )
 
+    attn_config = replace(_mla_config(), device=f"cuda:{torch.cuda.current_device()}")
     recipe = OrdinaryRecipe(
         family="mla",
         server_args=SimpleNamespace(
@@ -193,7 +197,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         model_config=SimpleNamespace(
             num_attention_layers=2, hf_config=SimpleNamespace()
         ),
-        attn_config=_mla_config(),
+        attn_config=attn_config,
         draft_model_config=None,
         draft_attn_config=None,
         cache_budget_bytes=0,
@@ -216,7 +220,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
     setup = recipe.setup()
     arena = CacheArena(
         setup.spec.memory_plan,
-        "cuda",
+        attn_config.device,
         cache_group_specs=setup.spec.cache_group_specs,
         storage_plan=setup.spec.storage_plan,
     )
@@ -245,12 +249,11 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
     assert serving.spec.storage_plan.device_budget_bytes < recipe.cache_budget_bytes
     serving_arena = CacheArena(
         serving.spec.memory_plan,
-        "cuda",
+        attn_config.device,
         cache_group_specs=serving.spec.cache_group_specs,
         storage_plan=serving.spec.storage_plan,
     )
     assert serving_arena.compute_field("layer.0.latent_kv").shape[0] == rows
-    from dataclasses import replace
 
     recipe.attn_config = replace(recipe.attn_config, context_len=131072)
     longer = recipe.setup()
@@ -361,11 +364,56 @@ def test_the_boot_floor_reads_both_knobs(
     )
     floor = device.probe_arena_floor(
         server_args,
-        SimpleNamespace(context_len=context),
+        SimpleNamespace(
+            context_len=context,
+            hf_config=SimpleNamespace(architectures=[]),
+            model_profile=None,
+        ),
         8192,
         decoder_rows_per_request=rows_per_request,
     )
     assert floor == expected
+
+
+@pytest.mark.parametrize(
+    "chunked_prefill_size,capture_batch_sizes,expected",
+    [(2048, None, 64), (32, None, 32), (2048, [1, 8], 8)],
+)
+def test_gdn_probe_floor_covers_its_default_inline_capacity(
+    tmp_path, chunked_prefill_size, capture_batch_sizes, expected
+) -> None:
+    from tokenspeed.runtime.configs import Qwen3_5MoeConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    Qwen3_5MoeConfig(
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+    ).save_pretrained(tmp_path)
+    server_args = ServerArgs(
+        model=str(tmp_path),
+        device="cpu",
+        max_num_seqs=64,
+        chunked_prefill_size=chunked_prefill_size,
+        prefill_graph_max_tokens=2048,
+        prefill_graph_capture_batch_sizes=capture_batch_sizes,
+        disable_kvstore=True,
+    )
+    model_config = ModelConfig(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_override_args="{}",
+        context_length=8192,
+        server_args=server_args,
+    )
+    assert (
+        device.probe_arena_floor(
+            server_args,
+            model_config,
+            chunked_prefill_size,
+            decoder_rows_per_request=None,
+        )
+        == expected
+    )
 
 
 def _callee(node: ast.Call) -> str | None:
@@ -444,7 +492,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         )
 
     target = SimpleNamespace(
-        model=SimpleNamespace(),
+        model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda _tokens: None,
     )
@@ -468,6 +516,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         memory_reserved=lambda: 0,
         memory_allocated=lambda: 0,
         mem_get_info=lambda gpu: reads.append(gpu) or (free[0], 1 << 40),
+        memory_snapshot=lambda: [],
     )
     monkeypatch.setattr(torch, "get_device_module", lambda _device: driver)
     monkeypatch.setattr(
@@ -503,6 +552,8 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         disaggregation_mode="null",
         mapping=Mapping(rank=0, world_size=1),
         enable_external_encoder=False,
+        # Read by communication.prepare: no quantized prefill all-reduce here.
+        allreduce_quantization="none",
         chunked_prefill_size=8192,
         attention_backend=None,
         drafter_attention_backend=None,
@@ -757,14 +808,13 @@ def test_each_refusal_turns_the_probe_off_and_names_itself() -> None:
     assert "tagged CUDA-graph probe pool" in refusal(memory_saver=True)
 
 
-def test_the_roles_that_replay_prefill_graphs_agree_on_and_release_them() -> None:
+def test_the_roles_that_replay_prefill_graphs_agree_on_the_plan() -> None:
     """The prefill role, and the aggregated role of a model that declares
     the DSA padded-replay contract (Kimi-K3.1's DSA prefill graph is
     admitted on both), agree on the prefill graph plan before any capture,
     keyed on the role and the checkpoint so every rank enters the
-    collective, and return the capture stream's allocator cache after the
-    serving capture when they captured prefill graphs. The decode role, and
-    other models' aggregated role, do neither."""
+    collective. The decode role and other models' aggregated role do not
+    enter that collective."""
     build = _function("execution/device.py", "build_device_side")
     (assigned,) = [
         node.value
@@ -781,10 +831,8 @@ def test_the_roles_that_replay_prefill_graphs_agree_on_and_release_them() -> Non
         "(server_args.disaggregation_mode == 'null' and "
         "model_config.dsa_padded_prefill_replay)"
     )
-    # The serving capture, which a forward reload repeats, gets the boot's verdict.
-    capture = _function("execution/device.py", "_capture_serving_graphs")
-    guards: dict[str, list[str]] = {}
-    for node in (*ast.walk(build), *ast.walk(capture)):
+    guards = []
+    for node in ast.walk(build):
         if not isinstance(node, ast.If):
             continue
         called = {
@@ -793,13 +841,55 @@ def test_the_roles_that_replay_prefill_graphs_agree_on_and_release_them() -> Non
             for call in ast.walk(statement)
             if isinstance(call, ast.Call)
         }
-        for name in ("check_rank_uniform_prefill_plan", "empty_cache"):
-            if name in called:
-                guards.setdefault(name, []).append(ast.unparse(node.test))
-    assert guards["check_rank_uniform_prefill_plan"] == ["replays_prefill_graphs"]
-    assert guards["empty_cache"] == [
-        "replays_prefill_graphs and (not executor.prefill_graph.disable)"
-    ]
+        if "check_rank_uniform_prefill_plan" in called:
+            guards.append(ast.unparse(node.test))
+    assert guards == ["replays_prefill_graphs"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU allocator")
+@pytest.mark.parametrize("capture_graph", [False, True], ids=["eager", "graph"])
+def test_startup_releases_unused_allocator_cache(capture_graph):
+    class Executor:
+        def __init__(self):
+            self.drafter = None
+            self.live = torch.arange(32, device="cuda")
+            self.graph = torch.cuda.CUDAGraph() if capture_graph else None
+            self.output = None
+            self.cached_before_cleanup = 0
+
+        def capture_graphs(self, *, entries, observer):
+            if self.graph is not None:
+                self.output = self.live + 1
+                torch.cuda.synchronize()
+                with torch.cuda.graph(self.graph):
+                    self.output = self.live + 1
+            unused = torch.empty(32 << 20, dtype=torch.uint8, device="cuda")
+            del unused
+            self.cached_before_cleanup = (
+                torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            )
+
+    torch.cuda.empty_cache()
+    executor = Executor()
+    pointer = executor.live.data_ptr()
+    device._capture_serving_graphs(
+        executor,
+        SimpleNamespace(
+            device="cuda",
+            enforce_eager=not capture_graph,
+            disable_prefill_graph=not capture_graph,
+        ),
+    )
+    cached_after_cleanup = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    assert cached_after_cleanup < executor.cached_before_cleanup
+    assert executor.live.data_ptr() == pointer
+    torch.testing.assert_close(executor.live.cpu(), torch.arange(32), rtol=0, atol=0)
+    if executor.graph is not None:
+        executor.live.add_(2)
+        executor.graph.replay()
+        torch.testing.assert_close(
+            executor.output.cpu(), torch.arange(32) + 3, rtol=0, atol=0
+        )
 
 
 if __name__ == "__main__":

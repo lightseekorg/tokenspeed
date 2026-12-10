@@ -8,6 +8,12 @@ The DSA operators separate sparse-history selection from attention:
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
 
+The DeepGEMM prefill fallback sizes query chunks from the longest visible
+history, rather than the concatenated KV workspace. Its logits budget
+is per scoring tile; DeepGEMM additionally pads its row and column dimensions.
+The fused scoring/top-k selector uses that same query-tile capacity when
+comparing the two implementations.
+
 AMD CDNA4/gfx950 and CDNA5/gfx1250 provide Gluon implementations for full
 selected attention. The gfx1250 implementation supports BF16, E4M3, and E5M2
 queries; dense or packed KV rows; page size 64; latent ranks 128 and 512; and
@@ -26,7 +32,7 @@ without a matching native registration.
 
 ## FlashInfer Prims-TS FP8 D576
 
-The optional `flashinfer_prims` solution consumes native E4M3 queries and KV
+The default `flashinfer_prims` solution consumes native E4M3 queries and KV
 without a BF16 conversion. It supports SM100/SM103, 1–128 local query heads,
 latent dimension 512 with a 64-channel QK-only tail, page size 64, top-k
 512/1024/2048, and decode widths 1–8. Both prefill and decode return BF16;
@@ -34,15 +40,13 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. Select
-`solution="flashinfer_prims"` in the kernel API, or set
-`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill`
-and `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode`
-for serving. TRTLLM keeps its higher default priority, and also returns the
-LSE that decode context parallelism merges. The indexer is unchanged.
+The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. It has
+priority over TRTLLM for supported FP8 prefill and decode, with or without
+KVP. Explicit solution pins and kernel plans are preserved; use
+`solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
 
-The upstream plan owns PDL scheduling. This adapter requires PDL enabled and
-rejects an explicit disable request. The caller prepares Q and the selected
+FlashInfer owns internal PDL scheduling; `--disable-pdl` does not alter this
+backend's launches. The caller prepares Q and the selected
 indices. `k_scale` multiplies the logit scale, as in the existing D576 facade;
 native MLA value storage stays at unit scale.
 
@@ -52,6 +56,10 @@ row count on the capture stream before capture, inside the normal runtime
 warmup. Use `tokenspeed_kernel.workspace.capture_session(graph)` when capturing
 standalone calls. Captured plans live with their graph owner. Graphs sharing
 a plan must replay in order; concurrent streams need their own warmed plans.
+The runtime registers its CPU-backed workspace allocation region for retained
+plans and their lazily created row metadata. Weight release/resume preserves
+these buffers' addresses and contents; standalone kernel calls use the ordinary
+Torch allocator unless they register a region.
 
 The adapter tests check both solutions against an FP32 reference. From the
 repo root:
@@ -86,18 +94,22 @@ excludes the unused logits tail. Empty shards keep length zero
 for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
 length. Selectors are tried in this order:
 
+- On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
+  `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
+  with unit column stride, a 16-byte aligned base and rows padded to four
+  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
   variant of its survivor capacity before CUDA-graph capture; later batch
   shapes use those compiled variants.
-- Otherwise, including on Blackwell, the CUDA `persistent_topk` ragged
-  selector serves `topk` 512, 1024 or 2048 when the logits width is at
-  least `topk`. It needs the same aligned FP32 rows and reads them in place:
-  DeepGEMM's padded logits rows are widened rather than copied. The kernel
-  pads short rows with `-1`; gathering drops those and `-inf` candidates.
+- Otherwise the CUDA `persistent_topk` ragged selector serves `topk` 512,
+  1024 or 2048 when the logits width is at least `topk`. It needs the same
+  aligned FP32 rows and reads them in place: DeepGEMM's padded logits rows are
+  widened rather than copied. The kernel pads short rows with `-1`; gathering
+  drops those and `-inf` candidates.
 - Unsupported layouts or top-k sizes, tables narrower than `topk`, and
-  installations without either selector retain the existing `torch.topk`
+  installations without these selectors retain the existing `torch.topk`
   selection.
 
 Scoring and logits capacity follow the compact page table's width. Decode
@@ -132,8 +144,7 @@ in int32, but past 2048 rows of a 1M-wide table their products do not. The
 runtime also keeps one tile below 2^31 logits elements, because the
 persistent top-k and the portable scorer offset rows in 32-bit arithmetic.
 The mask preserves mandatory
-global windows as `+inf`; do not apply the ordinary decode non-finite cleanup
-after those markings. Gathering bounds every selected offset before reading
+global windows as `+inf`. Gathering bounds every selected offset before reading
 positions or logits, then emits interleaved int32 position/FP32-score-bit views
 that runtime can exchange without repacking. Tie order remains unspecified,
 and gathering drops candidates scoring `-inf`. Attention-core selection and
@@ -218,6 +229,62 @@ distinct under CUDA fast math. Cluster ranks reduce every refinement histogram
 together before collecting candidates. Equal reduced histograms and counts keep
 every rank's refinement rounds and cluster barriers in sync.
 
+## GVR top-k
+
+On SM 10.0, 10.3 and 10.7 the DeepGEMM decode leaves (`deep_gemm_dsa_decode_topk`
+and its mxfp4 twin) select each row with `gvr_decode_topk`, and the DeepGEMM
+prefill leaves select each logits tile with `gvr_prefill_topk`: TensorRT-LLM's
+self-sampling Guess-Verify-Refine top-k vendored under
+`thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). Both read FP32 or
+BF16 logits in place. Decode rows take the causal row lengths of the other
+length-aware selectors and get unordered local offsets that
+`local_topk_to_global_slots` maps to slots; prefill rows take their
+`[row_start, row_end)` candidate range and get offsets relative to its start,
+as `indexer_topk_prefill` gives. The DeepGEMM KVP candidate leaves
+(`deep_gemm_dsa_index_candidates` and its mxfp4 twin) select each row's owned
+`[0, length)` range with `gvr_prefill_topk` too, in decode and prefill: their
+widths change with every prefill forward, and the prefill plans cover any width
+(below). The KPool dense decode selects pools with `gvr_decode_topk` as well.
+The selected values are exact; equal scores at the threshold may select any of
+the tied keys, so batch-invariant selection keeps its own path. Elsewhere the
+leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
+candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
+prefill scorer, which never materializes logits, is unchanged.
+
+Decode, prefill, KVP candidate selection and the decode fallback use the
+process PDL setting. With PDL enabled, each CTA waits before reading scores
+or row bounds and signals the next grid, including on empty and short rows.
+Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
+
+GVR samples each row to place a threshold bracket, counts the whole row into
+256 bins in one pass and refines only the bin that crosses rank K, so most rows
+take one or two reads. A launch plan compiles in about a second. Which plans
+are ready for serving depends on the leaves reached during startup:
+
+- A decode plan is fixed by the row count, the row stride, K and the envelope
+  (`max_seq_len`, the block-table capacity, which stays fixed while the server
+  runs). A warmup decode forward at the largest batch first runs every smaller
+  multiple of `q_len_per_req` rows. CUDA graph capture also runs eager decode
+  for each capture size. A serving batch without a decode plan uses the
+  prefill plans below; an eager decode that compiles a plan also warms them.
+  When startup runs only prefill (aggregated, `--disable-cuda-graph`, no
+  drafter), KPool prefill warms its FP32 fallback for the configured pool count.
+  DSA warms the fallback only if startup reaches GVR: a short prefill that
+  selects all candidates without scoring bypasses it. In that case the first
+  eager serving call that needs an unwarmed prefill plan can compile it.
+- A prefill plan is fixed by the row count's tier (up to one wave of CTAs,
+  148 on B200, up to two waves, more), K and a power-of-two bucket of the
+  longest row; the bucket stops at 32K. BF16 rows strided past 64K take a
+  32-bit staging plan. The first prefill top-k under warmup compiles all of
+  them, whatever the context length.
+
+Rows of a multi-CTA plan publish partial counts in a 20 MB per-device workspace
+and restore its zeros afterwards. The workspace is allocated once, zero-filled,
+inside the zeroed state region of `tokenspeed_kernel.workspace` (the runtime
+registers its memory saver's `workspace` region there, which keeps the contents
+across a release), and stored as GVR's own per-device default so that its
+warmup launches share it.
+
 ## Index-K plane formats
 
 `dsa_prefill_topk` and `dsa_decode_topk` read the storage of the index-key
@@ -271,6 +338,16 @@ KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
 
+`--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
+logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
+The default is `float32`. Top-k reads BF16 directly, and tiling counts two
+bytes per logit; KVP communicates only the selected scores, still in FP32.
+Explicit BF16 uses separate scoring and top-k because the fused FP8 scorers
+have fixed FP32 numerics.
+Scorers declare supported precisions through the `logits_dtype` trait and
+receive that dtype explicitly. The DSA entry points enforce it even for
+forced kernel overrides.
+
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history
 gather over page-sharded caches assembles them): `index_k_fp8` +
@@ -292,6 +369,25 @@ skips traits but not required features). The failure is a
 rows probes that selection at construction with
 `dsa.select_dsa_prefill_topk_for_rows(index_k_format=, ...)`, which makes a
 platform without a declaring leaf a startup error.
+
+On the SM100 family the DeepGEMM `dsa_prefill_topk` leaf hands a chunk to the
+fused scoring + top-k kernel (`thirdparty/cuda/fused_mqa_topk.py`, vendored
+from vLLM, JIT-built against the installed DeepGEMM headers by the first
+chunk), which selects each row's top-k without materializing the
+`[rows, keys]` scores. It takes the chunks it is built for and measured
+faster on: FP8 queries of 32 heads by 128, top-k 512, 1024 or 2048, at most
+2^20 gathered keys, a longest row of at least 32K keys (64K for top-2048), and
+a last wave of 8-row blocks on at least half the SMs unless the separate path
+needs several scoring launches. It ranks every candidate by score (no forced
+initial or local tokens) and breaks ties at the k-th score in launch order, so
+`batch_invariant` selections and forced selections stay on the separate
+scoring and top-k. The selection is exact up to ties at the k-th score to the
+24 bits of score the kernel ranks.
+
+DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
+On SM100 it flattens these lengths for the vendor API but repeats each
+request ID across its query rows in both planning and scoring, allowing KV
+reuse across a speculative window. Top-k still applies each row's causal bound.
 
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
@@ -337,7 +433,18 @@ need not declare the trait); `sorted` reduces them in ascending slot order,
 so the reduction is batch-invariant whenever the selected set is, and is
 served only by cores declaring `slot_order={"sorted", ...}`, which receive
 the choice as the `slot_order` keyword. Asking a silent core for `sorted`
-is a `ValueError`, not a silent fallback.
+is a `ValueError`, not a silent fallback. gfx950's Gluon cores declare both
+orders since they reduce the slots as they arrive; they split a token's keys
+by batch size, so `sorted` fixes their order without making them
+batch-invariant. With ascending positions, a request's verify rows gather the
+keys they share at about the same time, which the 64-key-tile decode core
+turns into L2 hits.
+
+The top-k leaves establish the order: besides the CuTe DSL decode leaf, the
+gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
+`gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
+and order a row's selection by position in one extra launch (see the
+tokenspeed-kernel-amd ops README).
 
 ## Hopper BF16 paged scoring
 
@@ -366,13 +473,13 @@ On SM100-SM103 the `cute_dsl` leaf runs a decode step's indexer tail in two
 PDL-chained launches (`thirdparty/cute_dsl/k3_decode/dsa/indexer.py`) after the
 shared query quantization: a persistent tcgen05 scorer and a one-CTA-per-row
 select. It replaces the DeepGEMM leaf's block-table expansion, paged MQA logits,
-non-finite scrub, radix top-k and slot mapping, and ignores the `dsa_plan`.
+radix top-k and slot mapping, and ignores the `dsa_plan`.
 
 - Logits are bit-identical to `deep_gemm.fp8_paged_mqa_logits` on the same FP8
   query and FP32 weights: the same FP8 MMA (K 128 in four K 32 steps, FP32
   accumulator, keys as operand A) and DeepGEMM's FP32 head sum (`x + |x|`, two
   FMA chains over the head pairs, their sum halved, times the key's scale), with
-  NaN and `+inf` stored as `-inf` as the scrub would. They live in a
+  NaN and `+inf` stored as `-inf`. They live in a
   request-compact FP32 scratch no larger than DeepGEMM's `[tokens, block-table
   capacity]` output.
 - Selection is exact over FP32 order keys (`-0` ranks as `+0`): a row's top-k is
@@ -402,6 +509,27 @@ same order) and of `quantize_index_query_weights`, so the plane's bytes and
 the query and weights are bit-identical to the two separate launches. Mixed
 rounds and prefill keep the separate write; decode rounds of the K3 decode
 chain, KV-parallel or not, run the fused decode front below instead.
+
+A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
+LayerNorm and its key and query RoPE to the write:
+`index_k_layernorm_rope_fp8_scatter` (`kvcache/triton.py`) runs, per row,
+`index_k_layernorm_fp8_scatter`'s LayerNorm (one warp), then `apply_rope`'s
+rotation of the leading `rotary_dim` lanes of the key (rounded to the key
+dtype) and of every query head, then the same quantization and scatter. One
+launch replaces the LayerNorm, the dtype casts, the RoPE launch and the
+quantize and scatter launches, in decode and prefill rounds alike. A token's
+key runs in one program and its query heads in others beside it (blocks of
+four heads), so the query adds no latency to the key's chain.
+
+Where the platform registers both paged top-k scorers for E4M3 queries (AMD),
+GLM-DSA hands them FP8 index queries (`index_query_fp8`), as DeepSeek-V3.2's
+indexer quantizes its query: one FP32 scale `max(amax, 1e-10) / 448` per
+(token, head), codes `RNE(x / scale)`. A decode round quantizes them in the
+same launch, `index_k_layernorm_rope_fp8_scatter_and_quantize_query`, from the
+rotated BF16 values (bit-identical to `quantize_fp8`'s token-group-128
+division path); prefill and mixed rounds quantize the rotated query with
+`quantize_fp8`. On NVIDIA the BF16 query goes to the top-k leaf, which
+quantizes it itself.
 
 ## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
 
@@ -446,11 +574,12 @@ On SM100-SM103 a Kimi-K3.1 TP8 decode round of the K3 decode chain runs, after
 its packed input projection, one cluster launch
 (`thirdparty/cute_dsl/k3_decode/dsa/front.py`) in place of three:
 `rmsnorm_fused_parallel` (q_a into `q_norm`, kv_a in place), the stacked
-[q_b; wq_b] GEMM over `q_norm`, and
-`index_k_layernorm_fp8_scatter_and_quantize_query`. It is the
-`dsa_decode_front` operator (`solution="cute_dsl"`; traits q_lora_rank 1536,
+[q_b; wq_b] GEMM over `q_norm`, and the fused index-K write with query
+quantization (`index_k_layernorm_fp8_scatter_and_quantize_query` for
+`fp8_scaled`, or `index_k_layernorm_scatter_and_pack_query` for `mxfp4`). It is
+the `dsa_decode_front` operator (`solution="cute_dsl"`; traits q_lora_rank 1536,
 kv_lora_rank 512, 2304 q_b rows, 32 index heads of 128, 64-slot packed
-`fp8_scaled` planes) and serves 1-64 rows (`decode_front_rows_supported`).
+`fp8_scaled` or `mxfp4` planes) and serves 1-64 rows (`decode_front_rows_supported`).
 Kimi-K3.1 takes it up to 32 rows: on GB300 it saves about 2 us per DSA layer
 at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
 
@@ -468,10 +597,12 @@ at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
   arithmetic), normalizes its quarter in place and runs BF16 `mma.sync` with FP32
   accumulators. The FP32 partials overwrite the weight buffer; after a cluster
   barrier the owner of a row adds the four K quarters in rank order, rounds to
-  BF16, writes the projection and quantizes the head as
-  `quantize_index_query_weights` does.
+  BF16, writes the projection and quantizes the head (`quantize_index_query_weights`
+  for `fp8_scaled`, or per-32 E2M1 + UE8M0 matching `dsa_quantize_index_query_mxfp4`
+  plus `head_weights * softmax_scale` in `weights_dtype` for `mxfp4`).
 - A ninth warp writes token `4 h + p`'s index key with the Triton write's
-  instruction sequence and normalizes its kv_a row in place.
+  instruction sequence (132 B/slot for `fp8_scaled`, 68 B/slot for `mxfp4`) and
+  normalizes its kv_a row in place.
 
 Numerics: `q_norm`, the normalized latent, the plane bytes and the quantized
 query (of the front's own BF16 projection) are bit-identical to the separate
@@ -480,10 +611,11 @@ library's, so a projected value may differ from the unfused GEMM's by one BF16
 step, and its FP8 query and scale follow it. Rows are a runtime value: one
 compile per 16-row tile and slot / LayerNorm dtype.
 
-Kimi-K3.1 selects the front at construction only with the fused decode top-k
-(`index_k_write_quantizes_query`) and takes it for decode rounds of the decode
-chain without a breakable capture; the front runs inside the layer's eager
-break, and `forward_dsa_core` takes its outputs as `written_index_query`. Under
+Kimi-K3.1 selects the front at construction with the fused decode top-k
+(`index_k_write_quantizes_query`) or MXFP4 index queries (`index_query_mxfp4`)
+and takes it for decode rounds of the decode chain without a breakable capture;
+the front runs inside the layer's eager break, and `forward_dsa_core` takes its
+outputs as `written_index_query`. Under
 a KVP placement the round's slots are virtual: `slot_owner` hands the front
 `virtual_slots_to_local`'s geometry, and the front writes only this rank's
 index keys, at their local slots. Prefill and mixed rounds, the non-chain
@@ -551,9 +683,10 @@ DeepGEMM's FP8 logits kernels take no query scale, so
 `quantize_index_query_weights` quantizes each (token, head) query to E4M3
 with the 1x128 token-group quantizer's arithmetic and folds that scale and
 `softmax_scale` into the head weights in one launch, bit-exact with NVIDIA's
-`quantize_fp8` followed by `combine_topk_weights`. Before the decode top-k,
-`scrub_nonfinite_logits` reads the per-request lengths and derives each
-verify row's causal candidate count itself.
+`quantize_fp8` followed by `combine_topk_weights`. DeepGEMM scores pass directly
+to top-k: ordinary prefill and decode selectors use each row's candidate
+length, including the causal window of each verify row. Batch-invariant
+selection masks the unused columns before its full-row top-k.
 
 FlashMLA sparse prefill (regular BF16 KV) and sparse decode (packed FP8 KV)
 also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`
@@ -620,8 +753,7 @@ and cache only supply the selection signature and traits. The result is a
 `dsa_index_candidates(..., pages=...)` hands them only to declaring leaves.
 It refuses pages planned for another leaf or for a different row or column
 count. Planned pages are fixed-shape device tensors derived from the table
-and causal lengths, so a captured plan refreshes them on replay. The
-DeepGEMM scoring schedule is still built per call.
+and causal lengths, so a captured plan refreshes them on replay.
 
 The portable selected-slot kernel groups query heads into tensor-core tiles
 and gathers each latent KV tile for both scoring and value accumulation.
@@ -660,13 +792,83 @@ when lengths or ownership change during graph replay. Partially valid tiles
 keep the per-entry mask and global forced-window policy. This avoids redundant
 arithmetic without changing the launch grid, logits capacity, or Top-K scan.
 
+### Dense matrix cores on gfx950
+
+`gluon_dsa_decode_gfx950` and `gluon_dsa_prefill_gfx950` run one of two
+matrix cores over a latent of 512 (all heads of a row in one 16-row MFMA
+block, keys split across programs, partials merged afterwards):
+
+- the 32-key-tile core (`_dsa_dense_mfma_kv_kernel`), double buffered: decode
+  batches below 32 rows, DCP records, mixed query/cache dtypes, and caches
+  without RoPE;
+- the 64-key-tile core (`_dsa_sparse_prefill_fp8_kernel`), one tile in flight
+  and four CTAs a CU: native-FP8 prefill, and native-FP8 decode batches from
+  32 rows (`_WIDE_TILE_DECODE_MIN_ROWS`; an MTP verify of 8 requests of 6
+  rows is 48 decode rows), which split for about 512 CTAs below 128 rows and
+  1024 from 128 (a projected decode splits as below). From 32 rows it is
+  faster than the 32-key core, and from about 256 rows it streams the
+  selected rows at the HBM limit when rows share no keys. It places
+  consecutive rows (a request's verify rows) on one XCD at about the same
+  time, so keys they share hit its L2, the more so when those rows list their
+  keys in one order (ascending, as under `slot_order="sorted"`).
+
+Both gather key rows by slot, and a layer's pool can pass 2**31 bytes (4.1M
+FP8 latent rows of 576 bytes, 2.36 GB, at GLM-5.3 TP8). Below 2**32 bytes
+they take buffer copies at unsigned 32-bit row offsets, whose masked lanes
+read zero; a pool spanning more takes 64-bit pointers
+(`_kv_needs_wide_offsets`). Query, selection, output and LSE offsets stay
+32-bit and the launcher refuses tensors past 2**31 bytes.
+
+### Projected decode values
+
+`dsa_decode_projected_value` merges a key-split decode's partials straight
+into the per-head value projection (`w_vc`), one launch for the split
+reduction and the projection after the dense core. On gfx950 the leaf
+(`gluon_dsa_decode_projected_value_gfx950`) serves every key-split decode of
+a 512-wide latent whose value heads are whole 64-column blocks: Kimi-K3.1's
+12 x 128 projection over the 32 splits whose reduction it repeats bit for
+bit, and any other shape (GLM-5.3's 8 or 16 heads of 256 values) with one
+FMA chain over the splits and one MFMA chain over the latent, within a BF16
+step of a library GEMM's projection. Those other shapes split the keys more
+than the plain decode, since the merged projection costs less than the
+reduction and a GEMM after it. Over the native-FP8 cores the split count is
+a power of two, so every split runs the same number of key tiles, and the
+largest whose CTAs fit one a CU over the 32-key core or two over the 64-key
+core (half as many again for at most 8 heads), at two to four 32-key or two
+to eight 64-key tiles a split. More splits leave the merge more partials to
+read: its programs take fewer rows each (the partials share LDS with the
+value columns) and spill into a second wave. This count measured close to
+the fastest power of two and mostly faster than the occupancy-only counts it
+replaced. An unsplit decode has nothing to merge, and past 256 rows a library
+GEMM projects faster, so both keep the separate projection. A program merges
+up to 16 rows of one head, as many as its staged partials and value columns
+fit in 128 KB of LDS. GLM-5.3 hands its `w_vc` through
+`owned_decode_value_weight`; on gfx950 this replaces the reduction and a
+hipBLASLt batched GEMM.
+
+Given `fp8_out` and `fp8_scales_out`, the same launch also quantizes the
+projected BF16 rows for the FP8 block-scale GEMM after it (`o_proj`): E4M3
+codes and one FP32 scale a row and 128-column group, bit for bit as the
+standalone token-group quantizer's reciprocal form computes them from the
+stored BF16 values (scale `max(amax, 1e-10) / 448`, codes
+`clamp(y * (1 / scale))`), so no quantization launch follows. The BF16 rows
+are the same with or without them. On gfx950 a program then owns one
+128-column group of its rows rather than 32 or 64 columns. Its partials and
+the group's 128 value columns do not fit LDS together, so it projects two
+64-column halves in turn, the second half's columns loading into the LDS the
+partials leave once the merge has read them. As each such program holds a CU
+on its own, it merges as many rows as keep the bytes each CU stages lowest
+(waves of programs times each one's partials and value columns). Since a
+program reads its rows' partials once for all 128 columns, the fused
+quantization costs less than the standalone quantizer launch it replaces.
+
 ### Partial records written by the core
 
 The head-sharded KVP prefill gathers every rank's query heads, attends the
 rank's pages with all of them, and sends each head's output and LSE to the
 rank owning the head. Through `dsa_prefill` that takes a relayout of the
 gathered heads to `[tokens, ranks * heads]` and a repack of the partials by
-`dispatch_dcp_attention_partials` (`dsv4/_triton/dcp.py`).
+`dispatch_dcp_attention_partials` (`mla/_triton/dcp.py`).
 `dsa_prefill_dcp_records` skips both. It reads the query rank-major,
 `[ranks, tokens, heads, dim]`, as an all-gather lands it, and returns the
 int32 records `[ranks, tokens, heads, kv_lora_rank / 2 + 1]` that the

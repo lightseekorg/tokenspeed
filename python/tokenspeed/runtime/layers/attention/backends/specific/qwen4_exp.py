@@ -71,6 +71,7 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend = attention_backend
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
+        self.uses_logical_qsa_prefill = False
 
     @classmethod
     def from_cache_view(
@@ -207,7 +208,9 @@ class Qwen4ExpBackend(AttentionBackend):
                 "the QSA BF16 prefill scratch needs one QSA attention leaf, "
                 f"found {len(leaves)}"
             )
-        return leaves[0].preallocate_bf16_scratch(plan)
+        allocated = leaves[0].preallocate_bf16_scratch(plan)
+        self.uses_logical_qsa_prefill = plan.reads_fp8_cache
+        return allocated
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         for backend in self.child_backends():
@@ -242,6 +245,11 @@ class Qwen4ExpBackend(AttentionBackend):
     # Prefill graphs capture the attention child's GDN layers inline. PLE and
     # the QSA indexer keep their breaks over their own live metadata, and the
     # full-attention layers keep theirs (HybridLinearAttnBackend.forward).
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether the attention backend permits zero-token prefill slots."""
+        return self.attention_backend.prefill_graph_allows_empty_slots
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:

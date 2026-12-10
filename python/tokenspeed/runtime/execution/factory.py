@@ -223,7 +223,6 @@ def configure_draft_target(
         with weights_region(
             draft_model_runner.memory_saver_adapter,
             server_args,
-            device=draft_model_runner.device,
             is_draft_worker=True,
         ):
             draft_model.quantize_lm_head(
@@ -247,8 +246,8 @@ def pipeline_stage_builds_draft(spec_algo: str | None, mapping) -> bool:
     reads only the last stage's final hidden states, so the other stages skip
     its construction, weights and memory: nothing is wired there and
     ``ModelExecutor`` takes ``draft_model_runner=None``. The skip leaves no
-    collective the other stages would have to join: the draft's weight loading
-    synchronizes within its stage (``checkpoint_load_group``), the cache
+    collective the other stages would have to join: the draft's checkpoint
+    reads are scoped to its stage (``checkpoint_load_group``), the cache
     budget's world all-reduce runs with or without a draft, and the layer
     communicators a draft reuses are the target's, scoped to the stage.
     """

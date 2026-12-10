@@ -334,7 +334,7 @@ def _worker(rank: int, port: int, length: int, full: bool, rows: int) -> None:
                 h_out=h_whole if whole_rows else h_next,
                 a_out=a_out,
                 seq_len=(pos + 1).to(torch.int32).to(dev),
-                slot=slots.to(torch.int32).to(dev),
+                slot=slots.to(dev),
                 page_table=sh["table"].to(dev),
                 k_cache=k_cache,
                 v_cache=v_cache,
@@ -551,7 +551,7 @@ def test_one_binary_serves_every_layer_step_and_length():
             h_out=torch.empty(rows, OWNED, device=dev),
             a_out=torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev),
             seq_len=(pos + 1).to(torch.int32).to(dev),
-            slot=slots.to(torch.int32).to(dev),
+            slot=slots.to(dev),
             page_table=table.to(dev),
             k_cache=k_cache,
             v_cache=v_cache,
@@ -660,7 +660,7 @@ def _tap_context_worker(rank: int, port: int) -> None:
                     h_out=h_next,
                     a_out=torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev),
                     seq_len=(pos + 1).to(torch.int32).to(dev),
-                    slot=slots.to(torch.int32).to(dev),
+                    slot=slots.to(dev),
                     page_table=sh["table"].to(dev),
                     k_cache=w["k_cache"].to(dev),
                     v_cache=w["v_cache"].to(dev),
@@ -823,7 +823,7 @@ def _zero_shard_worker(
             h_out=h_next,
             a_out=a_out,
             seq_len=(pos + 1).to(torch.int32).to(dev),
-            slot=slots.to(torch.int32).to(dev),
+            slot=slots.to(dev),
             page_table=sh["table"].to(dev),
             k_cache=w["k_cache"].to(dev),
             v_cache=w["v_cache"].to(dev),
@@ -1050,7 +1050,7 @@ def _two_requests_worker(rank: int, port: int, full: bool, rows: int, present) -
         for b, r in enumerate(reqs):
             pos = torch.arange(lengths[b] - 1, lengths[b] - 1 + rows)
             r["seq_len"] = (pos + 1).to(torch.int32)
-            r["slot"] = (r["table"][pos // 64].long() * 64 + pos % 64).to(torch.int32)
+            r["slot"] = r["table"][pos // 64].long() * 64 + pos % 64
 
         def launch(rs, step, k_cache, v_cache):
             n = len(rs) * rows
@@ -1216,7 +1216,7 @@ def _shift_worker(rank: int, port: int, kinds: tuple[bool, ...]) -> None:
             )
         own = slice(rank * OWNED, (rank + 1) * OWNED)
         pos = torch.arange(length - 1, length - 1 + rows)
-        slots = (sh["table"][pos // 64].long() * 64 + pos % 64).to(torch.int32)
+        slots = sh["table"][pos // 64].long() * 64 + pos % 64
         cos_sin = ref.rope_table(end + 1).to(dev)
         proj = torch.zeros(2, rows, int(PROJ_WORDS), dtype=torch.int32, device=dev)
 
@@ -1348,7 +1348,7 @@ def _serving_order_worker(rank: int, port: int) -> None:
             )
         own = slice(rank * OWNED, (rank + 1) * OWNED)
         pos = torch.arange(length - 1, length - 1 + rows)
-        slots = (sh["table"][pos // 64].long() * 64 + pos % 64).to(torch.int32)
+        slots = sh["table"][pos // 64].long() * 64 + pos % 64
         seq_len = (pos + 1).to(torch.int32).to(dev)
         slot = slots.to(dev)
         page_table = sh["table"].to(dev)
@@ -1477,7 +1477,7 @@ def _graph_worker(rank: int, port: int, length: int) -> None:
         # refreshes in place, as in serving.
         step = torch.zeros(1, dtype=torch.int32, device=dev)
         seq_len = torch.empty(1, dtype=torch.int32, device=dev)
-        slot = torch.empty(1, dtype=torch.int32, device=dev)
+        slot = torch.empty(1, dtype=torch.int64, device=dev)
         page_table = sh["table"].to(dev)
         cos_sin = ref.rope_table(length + 1).to(dev)
 
@@ -1789,7 +1789,7 @@ def _absent_ranks_worker(
                 h_out=torch.empty(n, OWNED, device=dev),
                 a_out=torch.empty(n, HIDDEN, dtype=torch.bfloat16, device=dev),
                 seq_len=(pos + 1).to(torch.int32).to(dev),
-                slot=slot.to(torch.int32).to(dev),
+                slot=slot.to(dev),
                 page_table=table.to(dev),
                 k_cache=w["k_cache"].to(dev),
                 v_cache=w["v_cache"].to(dev),
@@ -1949,7 +1949,7 @@ def test_the_launcher_refuses_a_stuck_buffer_without_a_record_per_wave():
             h_out=torch.zeros(1, 1024, dtype=f32),
             a_out=torch.zeros(1, 8192, dtype=bf16),
             seq_len=torch.ones(1, dtype=i32),
-            slot=torch.zeros(1, dtype=i32),
+            slot=torch.zeros(1, dtype=torch.int64),
             page_table=torch.zeros(1, 16, dtype=i32),
             k_cache=torch.zeros(16, 64, 2, 64, dtype=bf16),
             v_cache=torch.zeros(16, 64, 2, 64, dtype=bf16),

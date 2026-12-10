@@ -35,7 +35,7 @@ except ModuleNotFoundError as exc:
     if exc.name != "torch_npu_memory_saver":
         raise
     raise ModuleNotFoundError(
-        "Install Ascend Memory Saver with 'python -m pip install torch-npu-memory-saver==0.1.6'.",
+        "Install Ascend Memory Saver with 'python -m pip install torch-npu-memory-saver==0.1.7'.",
         name=exc.name,
     ) from exc
 
@@ -57,7 +57,7 @@ _named_region = _NamedRegion()
 
 
 class AscendMemorySaverAdapter(NpuMemorySaver, TorchMemorySaverAdapter):
-    supports_replica_memory_transitions: ClassVar[bool] = True
+    requires_replica_memory_transitions: ClassVar[bool] = True
 
     @classmethod
     def configure_node_hccl(

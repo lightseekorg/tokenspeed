@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,16 @@
 #include "cache/core/cache_types.h"
 
 namespace tokenspeed {
+
+// Saturating `now_us + lifetime_us` without signed-overflow UB, including when
+// `now_us` is negative.
+inline std::int64_t PeerDeadline(std::int64_t now_us, std::int64_t lifetime_us) noexcept {
+    std::int64_t deadline_us{};
+    if (__builtin_add_overflow(now_us, lifetime_us, &deadline_us)) {
+        return lifetime_us > 0 ? std::numeric_limits<std::int64_t>::max() : std::numeric_limits<std::int64_t>::min();
+    }
+    return deadline_us;
+}
 
 // Canonicalize DP0's non-canonical "<host>:<port>/0", "/00", "/+0", etc.
 // aliases to "<host>:<port>", matching Rust `u32::parse() == Ok(0)`.
@@ -52,13 +63,11 @@ inline std::string_view CanonicalPeerEndpoint(std::string_view endpoint) {
 // Sharing cached prefixes between engine replicas
 // (docs/rfcs/0004-peer-prefix-sharing.md). A reader asks a holder for a
 // prefix (lookup), pins what the holder still has (pin), reads it into its
-// own Device pages and lets the pin go (release). The holder's scheduler owns
+// reserved Host blocks and lets the pin go (release). The holder's scheduler owns
 // every pin as lease state; the reader's scheduler owns the landing.
 
-// Where a reader lands a peer prefix (docs/rfcs/0006-disk-tier.md, Peer
-// sharing): in the Device pages its admission allocates, the request
-// waiting out of forward candidates (RFC 0004); or in Host blocks before
-// its admission, the request then admitted as an ordinary Host hit.
+// Readers receive into Host. A decode-only exporter without a Host pool
+// may select kDevice to serve its resident history.
 enum class PeerLandingTier { kDevice, kHost };
 
 // Explicit at the runtime/scheduler boundary; nothing here has a default.
@@ -82,12 +91,14 @@ struct PeerConfig {
     std::int32_t min_fetch_tokens;
     // Reader: where landings go.
     PeerLandingTier landing_tier;
-    // Reader, Host landings: the Host blocks landings hold at once, and how
+    // Reader, Host landings: the bytes landings hold per rank, and how
     // long a landed prefix is held for its request's admission. Zero with
-    // Device landings, which use neither.
-    std::int32_t max_host_landing_blocks;
+    // a Device-only exporter.
+    std::int64_t max_host_landing_bytes;
     std::int64_t host_ready_timeout_us;
     bool versioned_shards{false};
+    std::vector<std::int64_t> host_block_bytes;
+    std::int32_t host_rank_count;
     void Validate() const;
 };
 
@@ -106,7 +117,7 @@ struct PeerLeaseIdHash {
 };
 
 // One block of a prefix: on the holder, a cached block a pin holds (its tier
-// and block id there); on the reader, a destination block (tier kDevice).
+// and block id there); on the reader, a reserved destination block (tier kHost).
 // `slot` is the block's position in the group's request table, so a holder's
 // page and a reader's destination of the same group and slot pair up. A
 // State group's checkpoint fills the reader's live slot, 1.
@@ -115,6 +126,7 @@ struct PeerPage {
     std::int32_t slot{0};
     CacheTier tier{CacheTier::kDevice};
     std::int32_t block_id{0};
+    std::uint64_t slot_gen{0};  // Disk allocation identity.
 
     bool operator==(const PeerPage&) const = default;
 };
@@ -156,7 +168,7 @@ struct PeerAnswer {
     bool operator==(const PeerAnswer&) const = default;
 };
 
-// Reader: an admitted prompt's landing. Tokens [begin_tokens, end_tokens)
+// Reader: a Host reservation made before Device admission. Tokens [begin_tokens, end_tokens)
 // come from the holder into `destinations`; the runtime pins, reads and
 // releases, then reports the boundary it confirmed (PeerFetchDone).
 struct PeerFetchOperation {
@@ -213,15 +225,11 @@ struct PeerRelease {
 struct PeerLookupAnswered {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
-    unsigned source_mask{0};  // Device=1, Host=2, Disk=4; mixed sources combine bits.
     std::vector<std::uint8_t> checkpoint;
 };
 struct PeerFetchDone {
     std::string request_id;
     std::int32_t num_tokens{0};
-    std::int64_t dispatch_us{0};
-    std::int64_t writable_us{0};
-    std::int64_t terminal_us{0};
     PeerLeaseId lease;
     bool frozen{false};
 };

@@ -34,8 +34,10 @@ from tokenspeed_kernel.ops.sampling.triton.full_vocab import _full_vocab_active_
 from tokenspeed_kernel.thirdparty.cuda import full_vocab_scoring
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not full_vocab_scoring.available(),
-    reason="requires the built Torch 2.9.0 selected-row CUDA library",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (9, 0)
+    or not full_vocab_scoring.available(),
+    reason="requires SM90 and CUDA Torch 2.9.0",
 )
 
 
@@ -251,6 +253,9 @@ def test_graph_replay_refreshes_acceptance_without_host_sync():
 
     def run():
         pending = scorer.begin(logits, defer_head=True)
+        assert (
+            pending.ids is None
+        )  # Exercise accepted-row CUDA scoring, not its fallback.
         ordinary = pending.sampled_logprobs(targets, prediction_rows=None)
         active = full_vocab_active_rows(lengths, pools, **kwargs)
         complete = pending.complete_accepted(lengths, pools, **kwargs)
@@ -352,3 +357,24 @@ def test_native_selected_rows_preserve_zero_logprob_bits(form, zero_bits):
             scores.logprobs[:, 0].contiguous().view(torch.int32), expected
         )
         assert torch.equal(packed[:, 130], expected)
+
+
+@pytest.mark.parametrize("form", ["direct", "negative-cross-entropy"])
+def test_auto_selected_normalizer_matches_ordinary_logprobs(form):
+    from tokenspeed_kernel.ops.sampling import blockwise_logprobs
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    logits = torch.randn((8, 65536), device="cuda")
+    tokens = torch.arange(8, device="cuda")
+    scorer = FullVocabTopK(k=128, vocab_block=32768, form=form, solution=None)
+    ordinary_kernel = select_kernel(
+        "sampling",
+        "block_sumexp",
+        format_signature(shifted=dense_tensor_format(torch.float32)),
+        features=frozenset({"batch_invariant"}),
+    )
+    assert scorer.plan.kernel.name == ordinary_kernel.name
+    scores = scorer.prepare(logits)
+    expected = blockwise_logprobs(logits, tokens, vocab_block=32768, form=form)
+    _bits(scores.sampled_logprobs(tokens, prediction_rows=None), expected)

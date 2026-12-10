@@ -211,10 +211,8 @@ def _inputs(
         positions[q * chain : (q + 1) * chain] = 0
     request_of = torch.arange(rows, device=device) // chain
     locations = (
-        (table.long()[request_of, positions // PAGE] * PAGE + positions % PAGE)
-        .int()
-        .to(device)
-    )
+        table.long()[request_of, positions // PAGE] * PAGE + positions % PAGE
+    ).to(device)
     ring_rows, width, c0 = _ring_rows(chain), d.ring_width, d.attn_channel0
     ring = rnd(requests + 2, ring_rows, width).bfloat16()
     # The ATTN and MLP streams are replicated state: the same on every rank.

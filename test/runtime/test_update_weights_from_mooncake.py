@@ -116,7 +116,7 @@ def test_device_dispatches_the_model_list_by_draft_policy(
     draft_policy, with_draft, expected, snapshot
 ):
     executor = _executor(draft_policy=draft_policy, with_draft=with_draft)
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     req = _mooncake_req(3)
     req.snapshot = snapshot
 
@@ -134,7 +134,7 @@ def test_device_dispatches_the_model_list_by_draft_policy(
 def test_device_does_not_notify_the_drafter_on_failure():
     executor = _executor(draft_policy="retain", with_draft=True)
     executor.model_runner.update_weights_from_mooncake.return_value = (False, "no")
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
 
     assert handle.update_weights(_mooncake_req(3)) == (False, "no")
     executor.drafter.on_target_weights_updated.assert_not_called()
@@ -143,7 +143,7 @@ def test_device_does_not_notify_the_drafter_on_failure():
 def test_device_still_notifies_after_a_distributed_update():
     executor = _executor(draft_policy="retain", with_draft=True)
     executor.model_runner.update_weights_from_distributed.return_value = (True, "ok")
-    handle = DeviceHandle(executor)
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
     req = UpdateWeightsFromDistributedReqInput(
         names=[], dtype_names=[], shapes=[], flush_cache=True, weight_version=None
     )
@@ -174,6 +174,7 @@ class _FakeSdk(ModuleType):
         self.updates: list = []
         self.fail_with: Exception | None = None
         self.result: object | None = None
+        self.partial = False
 
         class EngineType:
             members = {"FLUENT_LLM": "fluent-llm"}
@@ -204,7 +205,8 @@ class _FakeSdk(ModuleType):
                     raise sdk.fail_with
                 for model in models:
                     model.load_weights([("a", torch.ones(1))])
-                    model.load_weights([("b", torch.ones(1))])
+                    if not sdk.partial:
+                        model.load_weights([("b", torch.ones(1))])
                 sdk.updates.append((models, version))
                 return {"version": version} if sdk.result is None else sdk.result
 
@@ -320,6 +322,8 @@ def _runner(server_args, global_rank=3, is_draft_worker=False):
 
 def _model_update_args(**overrides):
     args = dict(
+        peer_prefix_port=None,
+        load_format="auto",
         enable_memory_saver=False,
         model_update_config=json.dumps(_CONFIG),
         model_update_sdk_module="fake_model_updater",
@@ -341,8 +345,9 @@ def test_runner_uses_the_global_rank_as_reader_rank_and_wraps_a_session(
     if backend == "npu":
         monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
 
-    class _Model:
+    class _Model(torch.nn.Module):
         def __init__(self):
+            super().__init__()
             self.calls: list = []
 
         def load_weights(self, weights):
@@ -361,8 +366,12 @@ def test_runner_uses_the_global_rank_as_reader_rank_and_wraps_a_session(
     torch.cuda.synchronize.assert_called_once()
 
 
-def test_runner_turns_an_sdk_error_into_a_failed_result(sdk, monkeypatch):
-    monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock())
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_runner_turns_an_sdk_error_into_a_failed_result(
+    sdk, monkeypatch, cleanup_fails
+):
+    cleanup_error = RuntimeError("cache cleanup failed") if cleanup_fails else None
+    monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock(side_effect=cleanup_error))
     monkeypatch.setattr(torch.cuda, "synchronize", mock.Mock())
     sdk.fail_with = RuntimeError("store unreachable")
     runner = _runner(_model_update_args())
@@ -377,10 +386,16 @@ def test_runner_turns_an_sdk_error_into_a_failed_result(sdk, monkeypatch):
     torch.cuda.empty_cache.assert_called_once_with()
 
 
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("peer_port", [None, 7100])
 @pytest.mark.parametrize("sdk_fails", [False, True])
-def test_ascend_saver_preserves_first_mooncake_error(sdk, monkeypatch, sdk_fails):
-    runner = _runner(_model_update_args(enable_memory_saver=True))
-    runner.device = "npu"
+def test_saver_preserves_first_mooncake_error(
+    sdk, monkeypatch, sdk_fails, device, peer_port
+):
+    runner = _runner(
+        _model_update_args(enable_memory_saver=True, peer_prefix_port=peer_port)
+    )
+    runner.device = device
     backend = mock.Mock()
     if sdk_fails:
         sdk.fail_with = RuntimeError("SDK submission failed")
@@ -396,7 +411,7 @@ def test_ascend_saver_preserves_first_mooncake_error(sdk, monkeypatch, sdk_fails
     monkeypatch.setattr(torch, "get_device_module", lambda _: backend)
 
     assert runner.update_weights_from_mooncake(
-        4, [mock.MagicMock()], require_complete=False
+        4, [_TinyDiscardModel()], require_complete=False
     ) == (False, expected)
     backend.empty_cache.assert_called_once_with()
 
@@ -416,7 +431,7 @@ def test_gpu_sdk_cleanup_failure_still_propagates(sdk, monkeypatch):
 
 
 def test_runner_without_model_update_config_fails_the_request():
-    runner = _runner(SimpleNamespace(model_update_config=None))
+    runner = _runner(_model_update_args(model_update_config=None))
     ok, message = runner.update_weights_from_mooncake(
         4, [mock.MagicMock()], require_complete=False
     )
@@ -536,7 +551,15 @@ def _discard_device(monkeypatch, *, backend):
         monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
     executor = _executor(draft_policy="retain", with_draft=False)
     executor.model_runner = runner
-    return DeviceHandle(executor, weight_memory=state), state, model
+    return (
+        DeviceHandle(
+            executor,
+            weight_memory=state,
+            fence_l2_transfers_before_forward=False,
+        ),
+        state,
+        model,
+    )
 
 
 def _lose_weight_pages(state, model):
@@ -561,7 +584,9 @@ def test_ascend_saver_requires_cache_flush_before_weight_update(policy, request_
     state = WeightMemoryState(policy=policy, models=[model])
     state.mark_kv_released()
     executor = _executor(draft_policy="retain", with_draft=False)
-    handle = AscendMemorySaverDeviceHandle(executor, weight_memory=state)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, weight_memory=state, fence_l2_transfers_before_forward=False
+    )
     fields = {"model_path": "/checkpoint-b"}
     if request_type is UpdateWeightsFromMooncakeReqInput:
         fields = {"version": 2, "weight_version": None}
@@ -709,6 +734,28 @@ def test_discarded_device_rejects_update_before_kv_release_or_weight_remap(
     assert (model.a.item(), model.b.item(), model.total.item()) == (1, 1, 2)
 
 
+def test_peer_owner_without_owned_updates_is_refused_at_admission(monkeypatch):
+    handle, state, _ = _discard_device(monkeypatch, backend="cuda")
+    controller = mock.Mock(released=False, owned_updates_enabled=False)
+    monkeypatch.setattr(handle, "_peer_weight_controllers", lambda: [controller])
+    request = _mooncake_req(11)
+
+    ready, reason = handle.check_weight_update(request)
+    assert not ready
+    assert "immutable" in reason
+    assert not state.failed and not state.updating
+
+    # The direct call refuses before begin_update, so serving stays usable.
+    assert handle.update_weights(request) == (False, reason)
+    assert not state.failed and not state.updating
+    state.require_usable()
+
+    # The model's declaration admits the same request once its storage is ready.
+    controller.owned_updates_enabled = True
+    state.mark_kv_released()
+    assert handle.check_weight_update(request)[0]
+
+
 def test_discarded_device_refuses_partial_non_sdk_updates(sdk, monkeypatch):
     handle, state, model = _discard_device(monkeypatch, backend="cuda")
     _lose_weight_pages(state, model)
@@ -774,7 +821,9 @@ def test_ascend_mooncake_stream_reaches_npu_with_shared_draft(
     models = [target, draft] if policy == "refresh" else [target]
     state = WeightMemoryState(policy="discard", models=models)
     state.mark_kv_released()
-    handle = AscendMemorySaverDeviceHandle(executor, weight_memory=state)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, weight_memory=state, fence_l2_transfers_before_forward=False
+    )
     if policy == "refresh":
         ok, reason = handle.check_weight_update(
             UpdateWeightFromDiskReqInput(model_path=".")
@@ -802,6 +851,55 @@ def test_ascend_mooncake_stream_reaches_npu_with_shared_draft(
             draft.a.data_ptr(),
             draft.b.data_ptr(),
         )
+
+
+@pytest.mark.parametrize(
+    "partial,global_commit", [(True, False), (False, False), (False, True)]
+)
+@pytest.mark.parametrize("startup_format", ["dummy", "safetensors"])
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+def test_peer_weightstore_load_requires_complete_replica_commit(
+    sdk, monkeypatch, startup_format, partial, global_commit, device
+):
+    monkeypatch.setattr(torch.cuda, "empty_cache", mock.Mock())
+    monkeypatch.setattr(torch.cuda, "synchronize", mock.Mock())
+    monkeypatch.setattr(torch, "get_device_module", lambda _: torch.cuda)
+    sdk.partial = partial
+    args = _model_update_args(
+        enable_memory_saver=True, peer_prefix_port=7100, load_format=startup_format
+    )
+    runner = _runner(args)
+    runner.peer_checkpoint_id = "bootstrap-id"
+    runner.model = _TinyDiscardModel()
+    runner.device = device
+    state = WeightMemoryState(policy="cpu_backup", models=[runner.model])
+    state.mark_kv_released()
+    executor = _executor(draft_policy="retain", with_draft=False)
+    executor.model_runner = runner
+    handle_type = AscendMemorySaverDeviceHandle if device == "npu" else DeviceHandle
+    handle = handle_type(
+        executor,
+        weight_memory=state,
+        rebuild_peer_geometry=lambda _: None,
+        fence_l2_transfers_before_forward=False,
+    )
+
+    success, message = handle.update_weights(_mooncake_req(11))
+    assert success is not partial, message
+    if partial:
+        assert "missing checkpoint weights" in message
+    assert runner.peer_checkpoint_id == "bootstrap-id"
+    handle.commit_weight_update(global_commit)
+    if global_commit:
+        assert runner.peer_checkpoint_id is None
+        sdk.partial = True
+        success, message = handle.update_weights(_mooncake_req(12))
+        assert not success and "missing checkpoint weights" in message
+        handle.commit_weight_update(False)
+        with pytest.raises(RuntimeError, match="restart"):
+            state.require_usable()
+    else:
+        assert runner.peer_checkpoint_id == "bootstrap-id"
 
 
 def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(
@@ -834,7 +932,9 @@ def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(
     runner.model = model
     executor = _executor(draft_policy="retain", with_draft=False)
     executor.model_runner = runner
-    handle = AscendMemorySaverDeviceHandle(executor, weight_memory=state)
+    handle = AscendMemorySaverDeviceHandle(
+        executor, weight_memory=state, fence_l2_transfers_before_forward=False
+    )
     ok, message = handle.update_weights(_mooncake_req(12))
     assert ok, message
     handle.commit_weight_update(True)
@@ -845,7 +945,10 @@ def test_ascend_backup_sdk_accepts_partial_updates_without_a_discard_contract(
 
 
 def test_device_without_memory_saver_admits_every_weight_load():
-    handle = DeviceHandle(_executor(draft_policy="retain", with_draft=False))
+    handle = DeviceHandle(
+        _executor(draft_policy="retain", with_draft=False),
+        fence_l2_transfers_before_forward=False,
+    )
     assert handle.check_weight_update(_mooncake_req(3)) == (
         True,
         "ready for weight update",
@@ -900,7 +1003,7 @@ def test_host_protocol_and_capability_agree_before_device_build(
         module = ModuleType("tokenspeed.runtime.utils.ascend_memory_saver_adapter")
 
         class NpuSaver:
-            supports_replica_memory_transitions = True
+            requires_replica_memory_transitions = True
 
         module.AscendMemorySaverAdapter = NpuSaver
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -908,7 +1011,7 @@ def test_host_protocol_and_capability_agree_before_device_build(
     expected = memory_saver and device == "npu" and role != "encode"
     assert TorchMemorySaverAdapter.adapter_class(
         memory_saver, device=device
-    ).supports_replica_memory_transitions is (device == "npu" and memory_saver)
+    ).requires_replica_memory_transitions is (device == "npu" and memory_saver)
     built = object()
     build = mock.Mock(return_value=built)
     monkeypatch.setattr(
@@ -943,9 +1046,10 @@ def test_host_protocol_and_capability_agree_before_device_build(
                 assert build.call_args.kwargs["replica_memory_transitions"] is expected
 
 
+@pytest.mark.parametrize("memory_saver", [False, True])
 @pytest.mark.parametrize("has_peer_outbox", [False, True])
 def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
-    monkeypatch, has_peer_outbox
+    monkeypatch, has_peer_outbox, memory_saver
 ):
     from tokenspeed.runtime.engine import rust_host
 
@@ -956,7 +1060,10 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         model="x",
         device="cuda",
         peer_prefix_port=7100,
-        peer_prefix_landing_tier="device",
+        peer_prefix_landing_tier="host",
+        enable_memory_saver=memory_saver,
+        weight_memory_policy="cpu_backup" if memory_saver else None,
+        weight_version="v1",
     )
     peer_outbox = object() if has_peer_outbox else None
     shared_l2_handle = object()
@@ -965,11 +1072,13 @@ def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(
         sender.send((args, None, None))
         fd = os.dup(receiver.fileno())
         capability, start = rust_host.prepare_bootstrap(fd)
-        assert not capability
+        assert capability is memory_saver
         build.assert_not_called()
 
         def invoke():
-            return start(None, 2, None, peer_outbox, shared_l2_handle)
+            return start(
+                None, 3 if memory_saver else 2, None, peer_outbox, shared_l2_handle
+            )
 
         if has_peer_outbox:
             assert invoke() is built

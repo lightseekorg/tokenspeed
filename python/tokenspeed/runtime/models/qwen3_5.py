@@ -30,8 +30,11 @@ import torch
 import torch.nn as nn
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
+from tokenspeed_kernel.ops.gemm.cublaslt import warmup_gdn_projection
 from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.qwen3_5_config import (
     Qwen3_5Config,
@@ -50,6 +53,7 @@ from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (
     RMSNorm as RMSNormGated,
 )
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 
 # Layers - Others
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
@@ -61,7 +65,6 @@ from tokenspeed.runtime.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     MoECheckpointLoader,
@@ -590,6 +593,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # BA is allocated on aux but consumed on main after the join.
             projected_states_ba.record_stream(main_stream)
             return projected_states_qkvz, projected_states_ba
+        if is_warming_up():
+            method = self.in_proj_qkvzba.quant_method
+            if (
+                isinstance(method, UnquantizedLinearMethod)
+                and not method.batch_invariant
+            ):
+                warmup_gdn_projection(projection_input, self.in_proj_qkvzba.weight)
         projected_all, _ = self.in_proj_qkvzba(projection_input)
         projected_states_qkvz, projected_states_ba = projected_all.split(
             [self._qkvz_dim, self._ba_dim], dim=-1
@@ -1253,14 +1263,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         input_embeds: torch.Tensor | None = None,
         pp_proxy_tensors=None,
         input_deepstack_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, None]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
         # Initialize hidden states
         if input_embeds is None:
             # Only skip embedding allreduce when the first layer's fused
             # allreduce+residual+norm will handle it
             if self.embed_tokens.tp_size > 1 and self.layers[
                 0
-            ].comm_manager.should_fuse(input_ids.shape[0]):
+            ].comm_manager.should_fuse_input(input_ids.shape[0]):
                 hidden_states = self.embed_tokens(input_ids, reduce_results=False)
                 residual = torch.zeros_like(hidden_states)
             else:
@@ -1270,7 +1280,8 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states = input_embeds
             residual = None
 
-        aux_hidden_states = [] if self.layers_to_capture else None
+        # EAGLE3/DFLASH taps: the inputs of ``layers_to_capture``.
+        aux_hidden_states: list[torch.Tensor] = []
 
         # Pass through decoder layers
         for layer_idx in range(len(self.layers)):
@@ -1309,7 +1320,9 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states, residual, ctx, self.norm
         )
 
-        return hidden_states, aux_hidden_states
+        if self.layers_to_capture:
+            return hidden_states, aux_hidden_states
+        return hidden_states, None
 
 
 class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
@@ -1507,6 +1520,19 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
+    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
+        # The forward taps only layer inputs, so explicit id i (captured at
+        # i + 1) must leave a next layer; there is no post-loop final-norm tap.
+        if layer_ids is not None:
+            num_layers = len(self.model.layers)
+            invalid = [val for val in layer_ids if val + 1 >= num_layers]
+            if invalid:
+                raise ValueError(
+                    "Qwen3.5 taps layer i + 1's input for EAGLE3 target layer "
+                    f"i; got ids {invalid} for {num_layers} target layers."
+                )
+        super().set_eagle3_layers_to_capture(layer_ids)
+
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         self.require_aux_capture()
         # DFLASH checkpoints name 0-indexed target layer outputs. A layer
@@ -1527,49 +1553,31 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
         }
 
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
+    @override
+    def prepare_model_kwargs(
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
+        multimodal_context = kwargs.get("multimodal_context")
         if (
             multimodal_context is None
             or not multimodal_context.has_extend_inputs()
             or ctx.forward_mode.is_decode_or_idle()
         ):
-            return super().forward(
-                ctx,
-                input_ids,
-                positions,
-                **kwargs,
+            return model_kwargs
+        if self.vision_embedder is None:
+            raise RuntimeError(
+                "Qwen3.5 received image or video input while its vision encoder "
+                "is disabled."
             )
-
-        input_embeds, model_kwargs = self.vision_embedder.apply(
+        input_embeds, embed_kwargs = self.vision_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.get_input_embeddings(),
             ctx=multimodal_context,
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids,
-            positions,
-            ctx,
-            input_embeds=input_embeds,
-            **model_kwargs,
-        )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            logits_metadata,
-            aux_hidden_states,
-        )
+        return {**model_kwargs, **embed_kwargs, "input_embeds": input_embeds}
 
     def resolve_model(
         self,

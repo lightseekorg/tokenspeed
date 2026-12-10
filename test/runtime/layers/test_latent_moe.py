@@ -111,6 +111,7 @@ class _TopK(nn.Module):
 
 class _Experts(nn.Module):
     hidden_size = 2
+    supports_out = True
 
     def forward(
         self,
@@ -118,15 +119,18 @@ class _Experts(nn.Module):
         topk_output: StandardTopKOutput,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        out: torch.Tensor | None,
+        *,
+        routing_staged: bool,
     ) -> torch.Tensor:
+        assert not routing_staged
         assert topk_output.topk_ids.shape == (hidden_states.shape[0], 1)
         assert num_global_tokens == hidden_states.shape[0]
         assert max_num_tokens_per_gpu == hidden_states.shape[0]
         result = hidden_states + 1
-        output = getattr(self, "_situ_output_buffer", None)
-        if output is not None:
-            output.copy_(result)
-            return output
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
 
@@ -1036,6 +1040,34 @@ def test_kimi3_latent_projection_hands_wide_batches_back_to_the_replicated_route
     assert calls == []
     assert replicated == [9]
     torch.testing.assert_close(output, hidden @ weight.T)
+
+
+def test_kimi3_latent_projection_gathers_columns_only_past_the_mailbox() -> None:
+    """Only the narrowed column route gathers, and only at widths the mailbox declines."""
+    column = latent_module.Kimi3LatentProjection(
+        64,
+        16,
+        params_dtype=torch.float32,
+        column_group=(0, 1),
+        shard_rank=0,
+        shard_size=2,
+        multicast_down=_FakeMulticastDown(0, 8, 16, [], max_m=8),
+    )
+    assert [column.gathers_columns(m) for m in (1, 8, 9, 8192)] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    replicated_columns = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, column_group=(0, 1), shard_size=2
+    )
+    shards = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, shard_group=(0, 1), shard_size=2
+    )
+    replicated = latent_module.Kimi3LatentProjection(64, 16, params_dtype=torch.float32)
+    for proj in (replicated_columns, shards, replicated):
+        assert not proj.gathers_columns(9)
 
 
 def test_kimi3_latent_projection_rejects_a_multicast_op_that_disagrees() -> None:

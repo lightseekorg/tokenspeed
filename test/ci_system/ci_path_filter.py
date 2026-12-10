@@ -42,7 +42,7 @@ SHARED_DIRECTORIES = (
 )
 SHARED_FILES = frozenset(
     {
-        ".github/workflows/run-ci-task-matrix.yml",
+        ".github/actions/run-arc/action.yml",
     }
 )
 
@@ -73,7 +73,7 @@ VENDOR_PATHS = {
     "npu": (
         "test/ci/npu",
         "test/ci_system/npu",
-        "test/ci_system/install_triton_ascend.sh",
+        "test/ci_system/install_deps_npu.sh",
         "test/ci_system/verify_triton_ascend.py",
     ),
     "nvidia": (
@@ -106,7 +106,13 @@ RUNNER_GROUP_PATHS = {
     # The lint workflow runs this test on every pull request; no runner group
     # needs to.
     "test/ci_system/test_mi450_sim_report_digest.py": frozenset(),
+    "test/ci_system/slurm_pack_admission.py": frozenset({"nvidia-x86"}),
+    ".github/workflows/nvidia-b200-tests-pack.yml": frozenset({"nvidia-x86"}),
+    ".github/actions/run-slurm-pack": frozenset({"nvidia-x86"}),
     "test/ci/run_slurm.sh": frozenset({"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
+    ".github/actions/run-slurm": frozenset(
+        {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}
+    ),
     "test/ci_system/slurm_submit.py": frozenset(
         {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}
     ),

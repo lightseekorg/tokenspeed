@@ -86,7 +86,11 @@ class UnloadedExperts(nn.Module):
         num_global_tokens,
         max_num_tokens_per_gpu,
         do_finalize,
+        out=None,
+        defer_topk_reduce=False,
+        routing_staged,
     ):
+        assert out is None and not defer_topk_reduce and not routing_staged
         factor = (
             topk_output.topk_weights.float()
             * (1.0 + topk_output.topk_ids.float() / self.num_experts)
@@ -139,6 +143,25 @@ def build_layer(monkeypatch, *, alt_stream):
     return layer
 
 
+def test_repacking_after_a_live_update_keeps_the_packed_storage(monkeypatch):
+    layer = build_layer(monkeypatch, alt_stream=None)
+    packed = layer.packed_input_projection_weight
+    gate_rows = layer.gate.weight.shape[0]
+    shared = layer.shared_experts.gate_up_proj
+    updated_shared = torch.randn_like(shared.weight)
+    with torch.no_grad():
+        # One loader writes its row view in place, another rebinds the data.
+        layer.gate.weight.fill_(0.5)
+        shared.weight.data = updated_shared
+
+    layer.pack_input_projection_weights()
+
+    assert layer.packed_input_projection_weight is packed
+    assert torch.equal(packed[:gate_rows], torch.full_like(packed[:gate_rows], 0.5))
+    assert torch.equal(packed[-shared.weight.shape[0] :], updated_shared)
+    assert shared.weight.data_ptr() == packed[-shared.weight.shape[0] :].data_ptr()
+
+
 def forward_context(rows):
     return ForwardContext(
         attn_backend=None,
@@ -189,6 +212,7 @@ def test_attention_dp_front_preserves_routing_and_output(monkeypatch, rows):
                 num_global_tokens=2 * rows,
                 max_num_tokens_per_gpu=rows,
                 do_finalize=True,
+                routing_staged=False,
             )
             if layer.routed_expert_norm is not None:
                 routed = layer.routed_expert_norm(routed)
@@ -265,6 +289,7 @@ def test_attention_dp_front_and_shared_work_finish_before_their_consumers(monkey
             num_global_tokens=2 * rows,
             max_num_tokens_per_gpu=rows,
             do_finalize=True,
+            routing_staged=False,
         )
         if layer.routed_expert_norm is not None:
             routed = layer.routed_expert_norm(routed)

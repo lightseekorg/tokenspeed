@@ -97,6 +97,37 @@ def test_kimi3_router_projection_auto_splits_on_token_count() -> None:
     assert solution_for(kimi3_module._ROUTER_CUDA_MAX_TOKENS + 1) == "cublas"
 
 
+@pytest.mark.parametrize("width", [112, 56, 100])
+def test_kimi3_router_projection_sends_expert_blocks_to_cublas(width: int) -> None:
+    """A column-split rank's block of the router takes the tensor-core GEMM past M=4."""
+    hidden_states = torch.randn(1, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
+    weight = torch.randn(width, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
+    platform = SimpleNamespace(is_cdna4=False, is_cdna5=False, is_hopper_plus=True)
+
+    def takes_cublas(m: int) -> bool:
+        x = hidden_states.expand(m, -1).contiguous()
+        with (
+            mock.patch.object(kimi3_module.Platform, "get", return_value=platform),
+            mock.patch.object(
+                kimi3_module, "_mm_out_dtype_supported", return_value=True
+            ),
+            mock.patch.object(
+                type(x), "is_cuda", new_callable=mock.PropertyMock
+            ) as is_cuda,
+            mock.patch.object(torch, "mm", return_value=torch.empty(0)) as mm,
+        ):
+            is_cuda.return_value = True
+            try:
+                kimi3_router_projection(x, weight)
+            except Exception:
+                pass  # the mocked/CPU terminal paths need not succeed
+            return mm.called
+
+    divides = kimi3_module.KIMI3_ROUTER_SIZE % width == 0
+    assert not takes_cublas(kimi3_module._ROUTER_CUDA_MAX_TOKENS)
+    assert takes_cublas(kimi3_module._ROUTER_CUDA_MAX_TOKENS + 1) is divides
+
+
 def test_kimi3_router_projection_cublas_requires_out_dtype_support() -> None:
     hidden_states = torch.randn(8, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
     weight = torch.randn(
@@ -130,37 +161,24 @@ def test_kimi3_shared_projection_falls_back_for_noncanonical_shape() -> None:
     torch.testing.assert_close(projected, expected)
 
 
-def test_kimi3_mla_projection_owns_schedule_selection() -> None:
+@pytest.mark.parametrize("is_cdna4", [True, False])
+def test_kimi3_mla_projection_owns_schedule_selection(is_cdna4: bool) -> None:
     weight = torch.randn(10, 5)
     with mock.patch.object(
         kimi3_module.Platform,
         "get",
-        return_value=SimpleNamespace(is_cdna4=True, is_cdna5=False),
+        return_value=SimpleNamespace(is_cdna4=is_cdna4, is_cdna5=False),
     ):
         decode = kimi3_mla_qkv_gate_projection(torch.ones(1, 5), weight, 6)
-        prefill = kimi3_mla_qkv_gate_projection(torch.ones(33, 5), weight, 6)
+        verify = kimi3_mla_qkv_gate_projection(torch.ones(512, 5), weight, 6)
+        prefill = kimi3_mla_qkv_gate_projection(torch.ones(513, 5), weight, 6)
 
     assert decode.packed is not None
+    assert verify.packed is not None
     assert prefill.packed is None
-    expected = torch.nn.functional.linear(torch.ones(33, 5), weight)
+    expected = torch.nn.functional.linear(torch.ones(513, 5), weight)
     torch.testing.assert_close(prefill.qkv, expected[:, :6])
     torch.testing.assert_close(prefill.gate, expected[:, 6:])
-
-
-def test_kimi3_mla_projection_preserves_non_cdna_prefill_schedule() -> None:
-    hidden_states = torch.ones(33, 5)
-    weight = torch.randn(10, 5)
-    with mock.patch.object(
-        kimi3_module.Platform,
-        "get",
-        return_value=SimpleNamespace(is_cdna4=False, is_cdna5=False),
-    ):
-        projection = kimi3_mla_qkv_gate_projection(hidden_states, weight, 6)
-
-    assert projection.packed is None
-    expected = torch.nn.functional.linear(hidden_states, weight)
-    torch.testing.assert_close(projection.qkv, expected[:, :6])
-    torch.testing.assert_close(projection.gate, expected[:, 6:])
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

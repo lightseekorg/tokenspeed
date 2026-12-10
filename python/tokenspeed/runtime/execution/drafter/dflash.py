@@ -24,20 +24,27 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
-from tokenspeed_kernel.ops.gemm import plan_dense_gemm
 from tokenspeed_kernel.ops.kvcache.triton import (
     LatentPlanes,
     check_mla_latent_geometry,
     mla_latent_norm_rope_scatter,
 )
+from tokenspeed_kernel.ops.sampling.cute_dsl import (
+    DistArgmaxState,
+)
 from tokenspeed_kernel.ops.sampling.cute_dsl import distributed_argmax as _dist_argmax
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     supports_dist_argmax_shape as _supports_dist_argmax_shape,
 )
-from tokenspeed_kernel.selection import KernelPlan
 from typing_extensions import override
 
-from tokenspeed.runtime.distributed.comm_ops import all_gather, all_gather_single
+from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
+from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_gather,
+    all_gather_single,
+    token_all_gather_rows,
+)
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     HandoffSlot,
@@ -73,6 +80,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
@@ -123,8 +131,8 @@ def _resolve_block_geometry(
         ``(verify_width, draft_block_size)``.
 
     Raises:
-        ValueError: The verify width leaves no room for a draft, or drafts
-            more than the checkpoint's block.
+        ValueError: The verify width leaves no room for a draft, or a DSpark
+            one drafts more than the checkpoint's block.
     """
     verify_width = int(spec_num_tokens)
     if verify_width < 2:
@@ -151,8 +159,6 @@ def _resolve_draft_query_width(verify_width: int, sample_from_anchor: bool) -> i
     return verify_width - 1 if sample_from_anchor else verify_width
 
 
-_UNSET = object()
-
 # A short context projection that warmup_extend also compiles: the column
 # all-gather picks its subgroup layout by the rank-local payload size, so a
 # short chunk (here one 8-row draft block's verify rows) takes another
@@ -166,6 +172,35 @@ _SHORT_CONTEXT_PROJECTION_ROWS = 8
 # rows need their scales applied first. Adding a dtype means verifying that
 # much, not just that the cast succeeds.
 _REPLICABLE_HEAD_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
+
+
+def _gqa_fused_kv_rows(layers) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Each GQA draft layer's K|V projection rows and k_norm weight."""
+    attns = [layer.self_attn for layer in layers]
+    return (
+        [
+            attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            for attn in attns
+        ],
+        [attn.k_norm.weight for attn in attns],
+    )
+
+
+def _mla_fused_kv_rows(
+    layers, kv_width: int
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Each MLA draft layer's latent KV down-projection rows and
+    kv_a_layernorm weight."""
+    attns = [layer.self_attn for layer in layers]
+    return (
+        [
+            attn.fused_qkv_a_proj_with_mqa.weight[
+                int(attn.q_lora_rank) : int(attn.q_lora_rank) + kv_width
+            ]
+            for attn in attns
+        ],
+        [attn.kv_a_layernorm.weight for attn in attns],
+    )
 
 
 class DFlash(BaseDrafter):
@@ -240,11 +275,14 @@ class DFlash(BaseDrafter):
         self._init_native_buffers()
         self._validate_draft_attention_window()
         self._validate_draft_window_sink()
+        self._validate_draft_forward_batch_invariance()
         self._greedy_gathered_max: torch.Tensor | None = None
         # Set by wire_target, which binds the embedding.
         self._first_layer_input = "full"
         self._greedy_gathered_ids: torch.Tensor | None = None
         self._greedy_gather_cap = 0
+        self._shares_dp_head = False
+        self._head_max_bs = int(self.input_buffers.max_bs)
         self._init_fused_kv_helper()
         self._init_context_taps()
         # Prefill rounds' block drafts, one graph per request count.
@@ -286,9 +324,12 @@ class DFlash(BaseDrafter):
                 kind = "sparse" if self.records_sparse_draft_q else "dense"
                 raise ValueError(
                     f"{type(self).__name__} records a {kind} draft q that "
-                    f"{type(sampling_backend).__name__} does not read: use "
-                    "--sampling-backend triton for DFlash2, and flashinfer, "
-                    "flashinfer_full or sonic for a base DFLASH draft"
+                    f"{type(sampling_backend).__name__} does not read: a "
+                    "DFlash2 draft needs --sampling-backend triton, and a base "
+                    "DFLASH draft or a Domino corrector flashinfer, "
+                    "flashinfer_full or sonic, unless "
+                    "--speculative-rejection-sample-method block, under which "
+                    "every DFLASH draft records a dense q"
                 )
         # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)
@@ -300,8 +341,10 @@ class DFlash(BaseDrafter):
         The base method reads ``draft_model_runner.model.logits_processor``,
         which a DFLASH draft model does not have: ``wire_target`` binds the
         target's head and processor here instead.
+        DP-shared heads request full logits per call, preserving the target's policy.
         """
-        self.logits_processor.require_full_vocab_logits()
+        if not self._shares_dp_head:
+            self.logits_processor.require_full_vocab_logits()
 
     @override
     def idle_forward_global_num_tokens(
@@ -383,6 +426,36 @@ class DFlash(BaseDrafter):
             "sliding_window_sink."
         )
 
+    def _validate_draft_forward_batch_invariance(self) -> None:
+        """Reject a drafter backend that never reads the batch-invariance flag.
+
+        ``--enable-draft-forward-batch-invariant`` is read by the MHA leaf, which
+        then selects the batch-invariant decode kernel. A backend that does not
+        read it (for example ``trtllm``) launches without error and keeps a
+        batch-dependent decode, while the K|V GEMM plan and the per-layer write
+        already follow the flag, so the launch would look right.
+
+        Raises:
+            ValueError: The flag is on and the backend cannot honour it.
+        """
+        if not global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            return
+        if self.attn_backend.supports_draft_forward_batch_invariance:
+            return
+        backend_name = (
+            self.draft_model_runner.server_args.drafter_attention_backend
+            or type(self.attn_backend).__name__
+        )
+        raise ValueError(
+            "--enable-draft-forward-batch-invariant needs a drafter attention "
+            f"backend that decodes batch-invariantly, but the {backend_name!r} "
+            "backend cannot: it either does not read the flag or is pinned to a "
+            "kernel solution with no batch-invariant decode leaf (only Triton "
+            "has one). Launch with --drafter-attention-backend mha or triton; "
+            "the target's --attention-backend sets the drafter's only when the "
+            "drafter's is unset."
+        )
+
     def _init_native_buffers(self) -> None:
         if self.input_buffers is None:
             raise ValueError("Native DFLASH requires input buffers.")
@@ -397,8 +470,8 @@ class DFlash(BaseDrafter):
         self.draft_block_end_lens_buf = torch.zeros(
             (max_bs,), dtype=torch.int32, device=self.device
         )
-        # None means probed-and-unavailable; unset means not probed yet.
-        self._dist_argmax_state: object = _UNSET
+        # Set by prepare_communication; None gathers the shard maxima.
+        self._dist_argmax_state: DistArgmaxState | None = None
         self.draft_input_lengths_buf = torch.full(
             (max_bs,),
             self.draft_query_width,
@@ -443,7 +516,7 @@ class DFlash(BaseDrafter):
         )
         # Context writes' verify-row slots.
         self.context_locs_buf = torch.zeros(
-            (max_bs * self.spec_num_tokens,), dtype=torch.int32, device=self.device
+            (max_bs * self.spec_num_tokens,), dtype=torch.int64, device=self.device
         )
 
     def wire_target(self, target_model) -> None:
@@ -478,7 +551,7 @@ class DFlash(BaseDrafter):
             )
         self.lm_head = target_model.lm_head
         self.logits_processor = language_model.logits_processor
-        self._replicate_head_over_attention_dp()
+        self._configure_target_head()
 
     def _first_layer_embeds(self, flat_ids: torch.Tensor) -> torch.Tensor:
         """This rank's embedding input to the draft's first layer.
@@ -530,23 +603,28 @@ class DFlash(BaseDrafter):
             )
         return "partial"
 
+    def _configure_target_head(self) -> None:
+        """Keep the target's head layout and size the draft's collective rows."""
+        processor = self.logits_processor
+        self._shares_dp_head = processor.dp_lm_head_tp
+        if not self._shares_dp_head:
+            return
+        if not isinstance(self.lm_head, VocabParallelEmbedding):
+            raise ValueError(
+                "Shared drafting requires a vocabulary-sharded target head"
+            )
+        if self.lm_head.weight.dtype not in _REPLICABLE_HEAD_DTYPES:
+            raise ValueError("Shared drafting requires an unquantized target head")
+        self._head_max_bs = int(self.input_buffers.max_bs) * processor.tp_size
+        logger.info(
+            f"Block draft shares the target's {processor.tp_size}-way LM-head shards"
+        )
+
     def _replicate_head_over_attention_dp(self) -> None:
-        """Replace the wired head and processor with replicated ones when the
-        target's head is vocab-sharded over attention-DP ranks.
+        """Replicate a DP-sharded head for candidate-selection runtimes.
 
-        Every route from a vocab-sharded head to a token is a collective over
-        the head's TP group (this drafter's argmax all-gathers the per-shard
-        maxima; ``LogitsProcessor._get_logits`` all-gathers the rows). Under
-        ``dp_lm_head_tp`` that group spans attention-DP ranks holding DIFFERENT
-        rows, and the target's forward keeps every one of them in the exchange.
-        A drafter has no such guarantee: only the rank holding a request
-        drafts, while its peers' idle forward skips the drafter
-        (``ModelExecutor.execute_idle_forward``), so a collective one rank
-        enters and the rest skip never completes.
-
-        The shards are therefore gathered ONCE here, at setup, where every rank
-        is running, into a rank-local full-vocabulary copy. Drafting then needs
-        no collective, and the target keeps its ``--lm-head-tp-size``.
+        DFlash2's selector consumes rank-local full-vocabulary rows. Its head
+        setup calls this before cache profiling, while every rank is running.
         """
         processor = self.logits_processor
         if not processor.dp_lm_head_tp:
@@ -619,9 +697,18 @@ class DFlash(BaseDrafter):
             "whose collectives a single drafting rank cannot complete"
         )
 
-    def _probe_dist_argmax_state(self, dtype: torch.dtype, device: torch.device):
+    @override
+    def prepare_communication(self) -> None:
+        """Prepare the greedy head's distributed argmax; sampling never runs it."""
+        if self.draft_sampler is None:
+            self._dist_argmax_state = self._probe_dist_argmax_state()
+
+    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
         """Ask for a drafting state, once the head's shard is a fit for one."""
         head = self.lm_head
+        if not isinstance(head, VocabParallelEmbedding):
+            return None  # no vocab shard to reduce over
+        dtype = head.weight.dtype
         shard = int(head.shard_indices.num_org_elements)
         tp_size = int(self.logits_processor.tp_size)
         if (
@@ -634,20 +721,12 @@ class DFlash(BaseDrafter):
             return None
         return self.logits_processor.acquire_dist_argmax_state(
             head,
-            max_M=self.input_buffers.max_bs * max(self.spec_num_tokens - 1, 1),
+            max_M=self._head_max_bs * max(self.spec_num_tokens - 1, 1),
             # Back-to-back walk rounds carry no cross-rank sync between them,
             # which skip_ping_pong would require.
             skip_ping_pong=False,
             dtype=dtype,
         )
-
-    def _ensure_dist_argmax_state(self, dtype: torch.dtype, device: torch.device):
-        """Probe once, before capture, and reuse the verdict for the process."""
-        if self._dist_argmax_state is _UNSET:
-            if is_current_stream_capturing(device):
-                return None  # rendezvous is collective; leave it to warmup
-            self._dist_argmax_state = self._probe_dist_argmax_state(dtype, device)
-        return self._dist_argmax_state
 
     def _greedy_gather_capacity(self) -> int:
         """Max element count for the greedy head's tensor-parallel all-gather
@@ -658,7 +737,7 @@ class DFlash(BaseDrafter):
         worst case is ``tp_size * max_bs * (spec_num_tokens - 1)``.
         """
         tp_size = int(self.logits_processor.tp_size)
-        return tp_size * self.input_buffers.max_bs * max(self.spec_num_tokens - 1, 1)
+        return tp_size * self._head_max_bs * max(self.spec_num_tokens - 1, 1)
 
     def _ensure_greedy_gather_buffers(
         self,
@@ -691,21 +770,35 @@ class DFlash(BaseDrafter):
             or self._greedy_gathered_max.device != device
             or self._greedy_gathered_ids.dtype != ids_dtype
         ):
-            self._greedy_gathered_max = torch.empty(
-                (cap,), dtype=max_dtype, device=device
-            )
-            self._greedy_gathered_ids = torch.empty(
-                (cap,), dtype=ids_dtype, device=device
+            self._greedy_gathered_max, self._greedy_gathered_ids = (
+                self._allocate_greedy_gather_buffers(cap, max_dtype, ids_dtype, device)
             )
             self._greedy_gather_cap = cap
         return self._greedy_gathered_max, self._greedy_gathered_ids
+
+    def _allocate_greedy_gather_buffers(
+        self,
+        capacity: int,
+        max_dtype: torch.dtype,
+        ids_dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
+            return (
+                torch.empty(capacity, dtype=max_dtype, device=device),
+                torch.empty(capacity, dtype=ids_dtype, device=device),
+            )
 
     def _greedy_sample_from_vocab_parallel_head(
         self,
         hidden_states: torch.Tensor,
         out: torch.Tensor | None = None,
+        *,
+        base_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self._greedy_argmax_vocab_parallel(hidden_states, out=out)
+        return self._greedy_argmax_vocab_parallel(
+            hidden_states, out=out, base_logits=base_logits
+        )
 
     def _greedy_argmax_vocab_parallel(
         self,
@@ -751,9 +844,7 @@ class DFlash(BaseDrafter):
         added_vocab_start = int(shard.added_vocab_start_index)
 
         chunk_len = int(hidden_states.shape[0])
-        # The collective probe must sit outside every rank-local branch: a rank
-        # with an empty org shard skipping it would strand the rest.
-        dist_state = self._ensure_dist_argmax_state(weight.dtype, weight.device)
+        dist_state = self._dist_argmax_state
         if num_org > 0:
             if base_logits is None:
                 base_logits = torch.matmul(hidden_states, weight[:num_org].T)
@@ -900,7 +991,7 @@ class DFlash(BaseDrafter):
             ctx: The target forward's context.
 
         Returns:
-            ``[ctx.input_num_tokens]`` int32 cache slots.
+            ``[ctx.input_num_tokens]`` int64 cache slots.
         """
         backend = self.attn_backend
         if ctx.num_extends == ctx.bs:
@@ -996,19 +1087,31 @@ class DFlash(BaseDrafter):
             )
         with torch.inference_mode():
             ctx_hidden = model.project_target_hidden(target_hidden)
-            if decode_only and self._fused_kv_enabled:
-                self._write_native_cache_fused(
-                    ctx_hidden, target_positions, target_cache_locs
-                )
-                return
-            # The draft model owns its KV layout (GQA k/v vs MLA latent).
-            model.write_context_kv(
-                ctx_hidden,
-                target_positions,
-                target_cache_locs,
-                self.token_to_kv_pool,
-                attn_backend=self.attn_backend,
+            self._write_context(
+                ctx_hidden, target_positions, target_cache_locs, decode_only
             )
+
+    def _write_context(
+        self,
+        ctx_hidden: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_cache_locs: torch.Tensor,
+        decode_only: bool,
+    ) -> None:
+        """Write projected context rows to the draft's KV cache."""
+        if decode_only and self._fused_kv_enabled:
+            self._write_native_cache_fused(
+                ctx_hidden, target_positions, target_cache_locs
+            )
+            return
+        # The draft model owns its KV layout (GQA k/v vs MLA latent).
+        self.draft_model_runner.model.write_context_kv(
+            ctx_hidden,
+            target_positions,
+            target_cache_locs,
+            self.token_to_kv_pool,
+            attn_backend=self.attn_backend,
+        )
 
     def warmup_extend(self, num_tokens: int) -> None:
         """Write the context of ``num_tokens`` rows of zero taps, as an extend
@@ -1026,7 +1129,7 @@ class DFlash(BaseDrafter):
             device=self.device,
         )
         positions = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
-        slots = torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
+        slots = torch.zeros(num_tokens, dtype=torch.int64, device=self.device)
         self._write_native_cache(taps, positions, slots)
         if num_tokens > _SHORT_CONTEXT_PROJECTION_ROWS:
             rows = _SHORT_CONTEXT_PROJECTION_ROWS
@@ -1059,6 +1162,35 @@ class DFlash(BaseDrafter):
             for group_id in pool.history_group_by_layer().values()
         )
 
+    @override
+    def on_target_weights_updated(self) -> None:
+        """Re-stack the fused context write's copies of the draft's K|V
+        weights: a ``--model-update-draft-weights refresh`` rewrites them."""
+        super().on_target_weights_updated()
+        self._restack_fused_kv_weights()
+
+    def _restack_fused_kv_weights(self) -> None:
+        """Rewrite the stacked K|V projection rows and norm weights from the
+        draft's current weights, in place: captured graphs read them."""
+        if not self._fused_kv_enabled:
+            return
+        layers = self.draft_model_runner.model.layers
+        if self._fused_kv_is_mla:
+            weight_rows, norm_rows = _mla_fused_kv_rows(
+                layers, self._fused_kv_layer_out_dim
+            )
+            self._fused_kv_flat_weight_t = bind_or_copy(
+                self._fused_kv_flat_weight_t, torch.cat(weight_rows, dim=0).t()
+            )
+        else:
+            weight_rows, norm_rows = _gqa_fused_kv_rows(layers)
+            self._fused_kv_flat_weight = bind_or_copy(
+                self._fused_kv_flat_weight, torch.cat(weight_rows, dim=0)
+            )
+        self._fused_kv_k_norm_weight = bind_or_copy(
+            self._fused_kv_k_norm_weight, torch.stack(norm_rows, dim=0)
+        )
+
     def _init_fused_kv_helper(self) -> None:
         """Pre-stack KV weights, k_norm, eps, and cos_sin_cache for the bound pool."""
         self._fused_kv_enabled = False
@@ -1066,13 +1198,24 @@ class DFlash(BaseDrafter):
         self._fused_kv_workspace_capacity = 0
         self._fused_kv_workspace_dtype = None
         self._fused_kv_proj_workspace = None
-        # The stacked K|V GEMM's plan under --enable-draft-forward-batch-invariant.
-        self._fused_kv_plan: KernelPlan | None = None
         self._fused_kv_latent_planes: LatentPlanes | None = None
         # The projection writes into a workspace pre-allocated at warmup.
         self._fused_kv_k_buffers = []
         self._fused_kv_v_buffers = []
         if not self.uses_shared_context_projection:
+            return
+        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+            # A round takes the stacked write only when no prefill shares it
+            # (decode_only), and that write rounds K once where the per-layer write
+            # rounds it after the norm and again after the rotation. Left on, a
+            # request's cache rows would follow whether another request prefills in
+            # its round. Every round takes the per-layer write instead, whose K|V
+            # projection DFlashAttention planned at construction.
+            logger.info(
+                "DFLASH fused KV materialization disabled: "
+                "--enable-draft-forward-batch-invariant writes every round's context "
+                "through the per-layer path."
+            )
             return
         if self._draft_cache_page_sharded():
             # The fused scatter takes physical slots and has no ownership
@@ -1132,16 +1275,10 @@ class DFlash(BaseDrafter):
             self._fused_kv_n_layers = n_layers
             self._fused_kv_layer_out_dim = 2 * kv_size
 
-            kv_weight_rows = []
-            k_norm_rows = []
-            eps_values = []
-            for layer in layers:
-                attn = layer.self_attn
-                kv_weight_rows.append(
-                    attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
-                )
-                k_norm_rows.append(attn.k_norm.weight)
-                eps_values.append(float(attn.k_norm.variance_epsilon))
+            kv_weight_rows, k_norm_rows = _gqa_fused_kv_rows(layers)
+            eps_values = [
+                float(layer.self_attn.k_norm.variance_epsilon) for layer in layers
+            ]
 
             self._fused_kv_flat_weight = torch.cat(kv_weight_rows, dim=0).contiguous()
             self._fused_kv_k_norm_weight = torch.stack(k_norm_rows, dim=0).contiguous()
@@ -1189,28 +1326,6 @@ class DFlash(BaseDrafter):
             )
             self._fused_kv_enabled = False
             self._fused_kv_is_mla = False
-            return
-        if self._fused_kv_enabled and not self._fused_kv_is_mla:
-            self._fused_kv_plan = self._plan_fused_kv_gemm()
-
-    def _plan_fused_kv_gemm(self) -> KernelPlan | None:
-        """Plan the stacked K|V GEMM under ``--enable-draft-forward-batch-invariant``.
-
-        Runs outside the ``try`` of ``_init_fused_kv_helper``, which falls back to
-        the per-layer write on any error: a flag that cannot be honored must stop
-        the launch.
-        """
-        if not global_server_args_dict["enable_draft_forward_batch_invariant"]:
-            return None
-        weight = self._fused_kv_flat_weight
-        return plan_dense_gemm(
-            mode="mm",
-            input_size=int(weight.shape[1]),
-            output_size=int(weight.shape[0]),
-            dtype=weight.dtype,
-            batch_size=None,
-            batch_invariant=True,
-        )
 
     def _init_fused_kv_helper_mla(self, layers) -> None:
         """Stack the MLA draft's latent KV projection and cache planes.
@@ -1243,7 +1358,7 @@ class DFlash(BaseDrafter):
             return decline("the RoPE table does not cover the whole latent tail")
 
         ws_dtype = self.draft_model_runner.model.fc.weight.dtype
-        weight_rows, norm_rows, eps_values, latent_buffers = [], [], [], []
+        eps_values, latent_buffers = [], []
         for layer in layers:
             attn = layer.self_attn
             fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
@@ -1260,9 +1375,6 @@ class DFlash(BaseDrafter):
                 # The fused write norms the latent but applies no runtime
                 # scale (--mla-lora-scale runtime); the per-layer path does.
                 return decline("the latent carries a runtime LoRA norm scale")
-            start = int(attn.q_lora_rank)
-            weight_rows.append(weight[start : start + kv_width])
-            norm_rows.append(attn.kv_a_layernorm.weight)
             eps_values.append(float(attn.kv_a_layernorm.variance_epsilon))
             latent_buffers.append(pool.get_key_buffer(attn.attn_mqa.layer_id))
 
@@ -1280,6 +1392,7 @@ class DFlash(BaseDrafter):
         n_layers = len(layers)
         self._fused_kv_n_layers = n_layers
         self._fused_kv_layer_out_dim = kv_width
+        weight_rows, norm_rows = _mla_fused_kv_rows(layers, kv_width)
         self._fused_kv_flat_weight_t = torch.cat(weight_rows, dim=0).t().contiguous()
         self._fused_kv_k_norm_weight = torch.stack(norm_rows, dim=0).contiguous()
         self._fused_kv_eps = torch.tensor(
@@ -1487,12 +1600,7 @@ class DFlash(BaseDrafter):
         self._ensure_fused_workspace(total_ctx, ctx_hidden.dtype)
 
         proj_out_2d = self._fused_kv_proj_workspace[:total_ctx]
-        kernel_mm(
-            ctx_hidden,
-            self._fused_kv_flat_weight,
-            out=proj_out_2d,
-            plan=self._fused_kv_plan,
-        )
+        kernel_mm(ctx_hidden, self._fused_kv_flat_weight, out=proj_out_2d)
 
         proj_out = proj_out_2d.view(
             total_ctx, self._fused_kv_n_layers, self._fused_kv_layer_out_dim
@@ -1543,14 +1651,18 @@ class DFlash(BaseDrafter):
             ]
         return current
 
-    def draft(self, current_tokens: torch.Tensor) -> torch.Tensor:
-        return self._draft_native(current_tokens)
+    def draft(
+        self, current_tokens: torch.Tensor, *, base_ctx: ForwardContext | None = None
+    ) -> torch.Tensor:
+        return self._draft_native(current_tokens, base_ctx=base_ctx)
 
     @nvtx_range("dflash_native_draft", color="purple")
     def _draft_native(
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        *,
+        base_ctx: ForwardContext | None = None,
     ) -> torch.Tensor:
         bs = current_tokens.shape[0]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -1571,9 +1683,7 @@ class DFlash(BaseDrafter):
             )
 
         is_capturing = is_current_stream_capturing(block_positions.device)
-        # MLA block rows are all decode rows. Treating them as extends makes
-        # MLA backends slice the entire block out of their decode metadata.
-        metadata_num_extends = 0 if self.attention_kind == "kimi_mla" else bs
+        metadata_num_extends = self._block_num_extends(bs)
         if not is_capturing:
             # Same unified refresh the wrapper's decode path uses; a captured
             # graph instead re-derives the block-end seq_lens in-graph.
@@ -1625,7 +1735,94 @@ class DFlash(BaseDrafter):
         draft_hidden = draft_hidden.view(bs, self.draft_query_width, self.hidden_size)
 
         next_tokens = self.next_tokens_buf[:bs]
-        return self._sample_block(draft_hidden, block_ids, next_tokens)
+        return self._sample_native_block(
+            draft_hidden, block_ids, next_tokens, base_ctx=base_ctx
+        )
+
+    def _sample_native_block(
+        self,
+        draft_hidden: torch.Tensor,
+        block_ids: torch.Tensor,
+        next_tokens: torch.Tensor,
+        *,
+        base_ctx: ForwardContext | None,
+    ) -> torch.Tensor:
+        if not self._shares_dp_head:
+            return self._sample_block(draft_hidden, block_ids, next_tokens)
+        if base_ctx is None:
+            raise ValueError(
+                "Shared drafting requires the target forward's batch counts"
+            )
+        processor = self.logits_processor
+        group = processor.tp_group
+        rows, positions, hidden = draft_hidden.shape
+        counts = dp_group_row_counts(
+            base_ctx.global_bs, group, group[processor.tp_rank], rows
+        )
+        total = sum(counts)
+        if total == 0:
+            return next_tokens
+        if self.draft_sampler is not None:
+            first_query = 0 if self.sample_from_anchor else 1
+            proposal_hidden = draft_hidden[:, first_query:, :]
+            proposal_positions = proposal_hidden.shape[1]
+            metadata = LogitsMetadata(
+                forward_mode=ForwardMode.DECODE,
+                query_shard=None,
+                all_decode_or_idle=True,
+                global_num_tokens=[
+                    count * proposal_positions for count in base_ctx.global_bs
+                ],
+            )
+            logits = self.logits_processor._get_logits(
+                proposal_hidden.transpose(0, 1).reshape(
+                    rows * proposal_positions, hidden
+                ),
+                self.lm_head,
+                metadata,
+                require_full_vocab=True,
+            )
+            if rows == 0:
+                return next_tokens
+            return self._sample_block(
+                draft_hidden,
+                block_ids,
+                next_tokens,
+                block_logits=logits.view(proposal_positions, rows, -1),
+            )
+        backend = get_global_backend()
+        gathered_hidden = token_all_gather_rows(
+            draft_hidden.view(rows * positions, hidden),
+            group,
+            [count * positions for count in counts],
+            backend=backend,
+        )
+        gathered_ids = token_all_gather_rows(block_ids, group, counts, backend=backend)
+        gathered_tokens = next_tokens.new_empty((total, self.spec_num_tokens))
+        self._sample_block(
+            gathered_hidden.view(total, positions, hidden),
+            gathered_ids,
+            gathered_tokens,
+        )
+        start = sum(counts[: processor.tp_rank])
+        next_tokens.copy_(gathered_tokens[start : start + rows])
+        return next_tokens
+
+    @override
+    def finish_idle_forward(self, ctx: ForwardContext) -> None:
+        if self._shares_dp_head:
+            hidden = self.lm_head.weight.new_empty(
+                (0, self.draft_query_width, self.hidden_size)
+            )
+            self._sample_native_block(
+                hidden, self.block_ids_buf[:0], self.next_tokens_buf[:0], base_ctx=ctx
+            )
+
+    def _block_num_extends(self, bs: int) -> int:
+        """The block forward's extend count, the same in every round."""
+        # MLA block rows are all decode rows. Treating them as extends makes
+        # MLA backends slice the entire block out of their decode metadata.
+        return 0 if self.attention_kind == "kimi_mla" else bs
 
     def _block_context(self, bs: int, num_extends: int) -> ForwardContext:
         """The block forward's context: ``bs`` requests of the draft query width."""
@@ -1650,16 +1847,26 @@ class DFlash(BaseDrafter):
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
+        *,
+        block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
         next_tokens[:, 0] = block_ids[:, 0]
         if self.draft_sampler is None:
+            projected = (
+                None
+                if block_logits is None
+                else block_logits.transpose(0, 1).reshape(-1, block_logits.shape[-1])
+            )
             self._greedy_sample_from_vocab_parallel_head(
                 draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
                 out=next_tokens[:, 1:],
+                base_logits=projected,
             )
         else:
-            self._sample_block_from_q(draft_hidden, self.draft_sampler, next_tokens)
+            self._sample_block_from_q(
+                draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
+            )
         next_tokens.clamp_(min=0)
         return next_tokens
 
@@ -1668,6 +1875,8 @@ class DFlash(BaseDrafter):
         draft_hidden: torch.Tensor,
         sampler: DraftProposalSampler,
         next_tokens: torch.Tensor,
+        *,
+        block_logits: torch.Tensor | None = None,
     ) -> None:
         """Sample each block row from ``softmax(logits / T)`` and record its q.
 
@@ -1688,19 +1897,19 @@ class DFlash(BaseDrafter):
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1
         # Step-major, so each step's logits are one contiguous [bs, V] block.
-        rows = draft_hidden[:, 1:, :].transpose(0, 1).reshape(-1, self.hidden_size)
-        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
-        logits = self.logits_processor._get_logits(
-            rows,
-            self.lm_head,
-            metadata,
-            embedding_bias=None,
-            plan=None,
-            require_full_vocab=True,
-        )
-        logits = logits.view(num_steps, bs, logits.shape[-1])
-        for step in range(num_steps):
-            next_tokens[:, step + 1].copy_(sampler.propose(logits[step], step=step))
+        if block_logits is None:
+            rows = draft_hidden[:, 1:, :].transpose(0, 1).reshape(-1, self.hidden_size)
+            metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+            logits = self.logits_processor._get_logits(
+                rows,
+                self.lm_head,
+                metadata,
+                embedding_bias=None,
+                plan=None,
+                require_full_vocab=True,
+            )
+            block_logits = logits.view(num_steps, bs, logits.shape[-1])
+        sampler.propose(block_logits, step=0, out=next_tokens[:, 1:])
 
     # ------------------------------------------------------------------
     # Prefill-round block graphs
@@ -1709,18 +1918,14 @@ class DFlash(BaseDrafter):
     def _block_graphs_supported(self) -> bool:
         """Whether a pure extend round can replay its block draft as a graph.
 
-        The block rows of an MLA draft are decode rows whatever the round
+        The block forward reads the draft's decode metadata whatever the round
         (``_draft_native``), so one graph per request count serves every
         prefill round of that count. Every rank running the drafter's
         collectives must reach the same replay decision: attention DP decides
         per rank, and pipeline stages are not validated.
         """
         mapping = self.draft_model_runner.mapping
-        return (
-            self.attention_kind == "kimi_mla"
-            and mapping.attn.dp_size == 1
-            and mapping.pp_size == 1
-        )
+        return mapping.attn.dp_size == 1 and mapping.pp_size == 1
 
     @override
     def extend_graph_plan(
@@ -1779,12 +1984,13 @@ class DFlash(BaseDrafter):
         observer: AbstractContextManager[None],
     ) -> _BlockGraph:
         """Warm up and capture the block draft for ``bs`` requests."""
-        ctx = self._block_context(bs, 0)
+        ctx = self._block_context(bs, self._block_num_extends(bs))
         current_tokens = self.block_ids_buf[:bs, 0]
         cap = BreakableCapture(
             pool=self._block_graph_pool,
             stream=capture.stream,
             handoff_storage=self._block_graph_handoffs,
+            memory_saver_adapter=capture.memory_saver_adapter,
             run_segments_while_capturing=True,
         )
         cap.stream.wait_stream(torch.cuda.current_stream())
@@ -1823,7 +2029,7 @@ class DFlash(BaseDrafter):
             seq_lens_after,
             forward_mode=ForwardMode.DECODE,
             block_tables=self.round_block_tables,
-            num_extends=0,
+            num_extends=self._block_num_extends(bs),
             for_graph_replay=True,
         )
 
@@ -1887,7 +2093,7 @@ class DFlash(BaseDrafter):
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
             )
-            return self._draft_native(current_tokens, prepared=True)
+            return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
 
         self._current_tokens_from_output(
             output_tokens,
@@ -1902,4 +2108,4 @@ class DFlash(BaseDrafter):
             with active_forward(graph.ctx):
                 graph.capture.replay()
             return self.next_tokens_buf[:bs]
-        return self.draft(current_tokens)
+        return self.draft(current_tokens, base_ctx=base_ctx)

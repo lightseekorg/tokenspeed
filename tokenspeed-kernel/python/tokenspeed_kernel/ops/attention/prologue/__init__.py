@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.attention.prologue.checks import (
 from tokenspeed_kernel.ops.attention.prologue.types import (
     ConvBatch,
     ConvStream,
+    FP4BlockScales,
     FP8TensorScales,
     GQAPrologueOutput,
     HeadKVCache,
@@ -68,6 +69,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     RelativeHeadNorm,
     RopeStyle,
     Rotary,
+    packed_mxfp8_row_bytes,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -172,7 +174,8 @@ def gqa_prologue(
             f"not {query_dtype}"
         )
     num_tokens = q.shape[0]
-    num_kv_heads, head_dim = cache.k_cache.shape[-2:]
+    num_kv_heads = cache.k_cache.shape[-2]
+    head_dim = cache.head_dim
     num_q_heads = q.shape[1:].numel() // head_dim
 
     traits = {
@@ -356,7 +359,10 @@ def mla_prologue(
         query: ``[num_tokens, num_heads, q_nope_dim + rope_dim]`` buffer whose
             leading channels already hold the query's non-RoPE part: the
             absorbed latent query (``q_nope_dim == kv_lora_rank``) or a
-            per-head query that attends expanded keys. For absorbed attention
+            per-head query that attends expanded keys. An FP8 query holds a
+            prepared absorbed NoPE prefix; its tail is filled in place from
+            activation-dtype ``q_pe`` while writing the FP8 latent cache.
+            For absorbed attention
             with a non-FP8 cache (not planes) its RoPE channels receive the
             rotated ``q_pe``; otherwise the returned query is a fresh tensor.
         q_pe: Unrotated query RoPE part ``[num_tokens, num_heads, rope_dim]``;
@@ -464,6 +470,7 @@ def latent_store(
 __all__ = [
     "ConvBatch",
     "ConvStream",
+    "FP4BlockScales",
     "FP8TensorScales",
     "GQAPrologueOutput",
     "HeadKVCache",
@@ -476,6 +483,7 @@ __all__ = [
     "MRope",
     "MXFP8Scales",
     "PackedMXFP8Rows",
+    "packed_mxfp8_row_bytes",
     "PerTokenHeadPlanes",
     "RelativeHeadNorm",
     "RopeStyle",

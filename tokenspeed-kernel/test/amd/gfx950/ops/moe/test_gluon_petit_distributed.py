@@ -38,9 +38,13 @@ import pytest
 import tokenspeed_kernel
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.moe import gluon as petit
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from utils import is_cdna4
 
 
@@ -225,6 +229,17 @@ class _TestMoeLayer(torch.nn.Module):
             self.register_parameter("w2_weight_bias", None)
 
 
+def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
+    """The per-rank token capacity a server sizes this profile's workspace to."""
+    return gluon_petit_capacity(
+        profile.experts,
+        profile.top_k,
+        profile.hidden,
+        profile.logical_intermediate,
+        ep_size,
+    ).max_tokens_per_rank
+
+
 def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
     return kernel_moe_plan(
         "mxfp4",
@@ -252,6 +267,7 @@ def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
         features=frozenset(),
         deepep_mode=None,
         deepep_low_latency_max_num_tokens_per_gpu=None,
+        persistent_max_num_tokens_per_gpu=_capacity(profile, ep_size),
         solution="gluon",
     )
 
@@ -408,6 +424,7 @@ def test_distributed_petit_reference(profile_name):
     device = torch.device("cuda", local_rank)
     ws = _WORLD_SIZE
     layer = _TestMoeLayer(profile, ws, device)
+    capacity = _capacity(profile, ws)
     _weights(layer, profile, rank, ws)
     plan = _make_plan(profile, ws)
     kernel_moe_process_weights(plan, layer)
@@ -425,7 +442,10 @@ def test_distributed_petit_reference(profile_name):
         # For both DSv4.1 profiles, 640 tokens take the 4-warp 64-row stage-1 tile
         # (Flash 480-1,007 tokens, DSpark 352-703).
         ("stage1_m64_w4", [640] * ws),
-        ("capacity", [1024] + [1] * (ws - 1)),
+        ("capacity", [capacity] + [1] * (ws - 1)),
+        # Refreshed steps route every rank's tokens to one destination, which
+        # fills its worst-case receive pool.
+        ("full", [capacity] * ws),
     ):
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
@@ -468,6 +488,7 @@ def test_distributed_petit_reference(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -499,6 +520,100 @@ def test_distributed_petit_reference(profile_name):
             dist.barrier()
 
 
+_PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 4 or not is_cdna4(),
+    reason="requires torchrun with four gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("dsv41_flash", "dsv41_flash_dspark"))
+def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
+    """After one Petit call under startup warmup, no serving count compiles.
+
+    The warmup call compiles (without launching) every kernel variant a rank
+    can launch at this capacity; afterwards Triton's in-process cache must
+    hit for every count, including the 848-row tail of a 50,000-token prompt
+    that once compiled for 27-28 s inside a serving step.
+    """
+    profile = _PROFILES[profile_name]
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    ws = _WORLD_SIZE
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    capacity = _capacity(profile, ws)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    state = layer._moe_backend_state
+    workspace = petit._get_workspace(device, state.profile)
+    # Another test in this process may have compiled this workspace already.
+    workspace.variants_compiled = False
+
+    def run(counts, do_finalize):
+        count = counts[rank]
+        x = torch.zeros((count, profile.hidden), device=device, dtype=torch.bfloat16)
+        ids, weights = _routing(count, rank, profile, ws, device)
+        out = kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((count, 0)),
+            topk_weights=weights,
+            routing_staged=False,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max(counts),
+            do_finalize=do_finalize,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        return out
+
+    run([16] * ws, do_finalize=True)
+    assert not workspace.variants_compiled, "compiled outside startup warmup"
+    with kernel_warmup(enabled=True):
+        run([16] * ws, do_finalize=True)
+    assert workspace.variants_compiled
+    counts = workspace.config.variant_token_counts()
+    expected = {
+        "dsv41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
+        "dsv41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
+    }
+    assert counts == expected[profile_name]
+
+    compiled = []
+    previous = triton.knobs.runtime.jit_cache_hook
+
+    def cache_hook(**kwargs):
+        # Triton calls this on every in-process cache miss, before it compiles
+        # or loads a kernel from its disk cache.
+        if kwargs["fn"].name in _PETIT_KERNELS:
+            compiled.append((kwargs["fn"].name, kwargs["key"]))
+        return previous(**kwargs) if previous is not None else None
+
+    triton.knobs.runtime.jit_cache_hook = cache_hook
+    try:
+        for count in sorted({*counts, 848, 849, 1023, 1024, capacity - 1, capacity}):
+            for do_finalize in (True, False):
+                run([count] * ws, do_finalize=do_finalize)
+        # Uneven ranks, as data-parallel attention produces them.
+        run([848, 0, 1, capacity], do_finalize=True)
+        run([3, 848, 1009, 0], do_finalize=False)
+    finally:
+        triton.knobs.runtime.jit_cache_hook = previous
+    assert not compiled, f"rank {rank} compiled Petit kernels in serving: {compiled}"
+
+
 @pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != 8 or not is_cdna4(),
     reason="requires torchrun with eight gfx950 GPUs",
@@ -526,7 +641,7 @@ def test_distributed_petit_deferred_routes(profile_name):
     for counts in (
         [0, 1, 15, 16, 31, 32, 63, 64],
         [128] * 8,
-        [1024] + [0] * 7,
+        [_capacity(profile, 8)] + [0] * 7,
     ):
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
@@ -563,6 +678,7 @@ def test_distributed_petit_deferred_routes(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -660,6 +776,7 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
             sums[step].copy_(routes.float().sum(-1))
 

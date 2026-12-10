@@ -22,8 +22,17 @@
 
 import pytest
 import torch
-from kda_retained_reference import check_prefix, commit, make_case, reference, verify
-from tokenspeed_kernel.ops.metadata import REQUEST_ENDED
+from kda_retained_reference import (
+    check_prefix,
+    commit,
+    endpoint,
+    make_case,
+    materialize,
+    reference,
+    retained_slot_state,
+    ring_taps,
+    verify,
+)
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -44,7 +53,7 @@ def test_retained_commit_matches_every_accepted_prefix(width, cross_page):
     expected = reference(case)
     output = verify(case)
     torch.testing.assert_close(output[0].float(), expected[0], atol=2e-4, rtol=1e-2)
-    accepted = torch.arange(width + 2, device="cuda", dtype=torch.int32)
+    accepted = torch.arange(1, width + 3, device="cuda", dtype=torch.int32)
     commit(case, accepted, ended_slots=())
     check_prefix(case, accepted, expected)
 
@@ -52,30 +61,59 @@ def test_retained_commit_matches_every_accepted_prefix(width, cross_page):
 @pytest.mark.parametrize("width", [1, 4])
 @pytest.mark.parametrize("cross_page", [False, True])
 def test_ended_request_commit_leaves_a_dense_endpoint(width, cross_page):
-    """The forward that ends a request folds its records into its live page.
-
-    Rows 0 and 2 end: their pages alone hold the accepted endpoint and their
-    slots count no record. Row 1 keeps its records.
-    """
+    """Ended-request commit folds records and ring taps into the live page and clears slot state."""
     case = make_case(3, width, cross_page=cross_page, strided=True)
     expected = reference(case)
     verify(case)
-    accepted = torch.tensor([width, 1, 0], device="cuda", dtype=torch.int32)
-    ends = commit(case, accepted, ended_slots=(0, 2))
-    # Both ended requests' states are complete, so their finishes may publish.
-    assert ends.tolist() == [REQUEST_ENDED, 0, REQUEST_ENDED]
+    accepted = torch.tensor([width, 1, 1], device="cuda", dtype=torch.int32)
+    commit(case, accepted, ended_slots=(0, 2))
     history = case["records"].history
     # Before a cross-page verify, the prepare copied row 1's dense base to its
     # new live page; its two accepted records stay valid on top of it.
     assert history.length[:, 0].tolist() == [0, 2 + 1, 0]
+    assert retained_slot_state(history)[:, 1].tolist() == [
+        0,
+        (3 + 1) % (width + 3) + 1,
+        0,
+    ]
     # Each live page plus its slot's remaining records is the endpoint.
-    check_prefix(case, accepted, expected)
+    check_prefix(case, accepted, expected, ended_slots=(0, 2))
+
+
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("cross_page", [False, True])
+def test_retraction_writes_the_rings_window_into_the_live_page(width, cross_page):
+    """Retraction fold writes the slot's ring window into the live page and unseeds the ring."""
+    case = make_case(4, width, cross_page=cross_page, strided=True)
+    for round_index, take in enumerate((width, max(1, width - 1))):
+        expected = reference(case)
+        verify(case)
+        accepted = torch.full((4,), take, device="cuda", dtype=torch.int32)
+        accepted[round_index] = 1
+        commit(case, accepted, ended_slots=())
+        check_prefix(case, accepted, expected)
+        case["raw"].mul_(0.9)
+    history = case["records"].history
+    endpoints = [
+        endpoint(case["state"][page], history, row)
+        for row, page in enumerate(history.live_state_indices.tolist())
+    ]
+    taps = [
+        ring_taps(history, case["records"].qkv_ring, row).clone() for row in range(4)
+    ]
+    materialize(case)
+    assert retained_slot_state(history).tolist() == [[0, 0]] * 4
+    for row, page in enumerate(history.live_state_indices.tolist()):
+        torch.testing.assert_close(case["conv"][page], taps[row], atol=0, rtol=0)
+        torch.testing.assert_close(
+            case["state"][page].float(), endpoints[row], atol=2e-6, rtol=2e-5
+        )
 
 
 @pytest.mark.parametrize("accepted_history,width", [(12, 4), (13, 4), (15, 1)])
 def test_retained_capacity_boundary_and_rejected_slot_reuse(accepted_history, width):
     case = make_case(3, width, accepted_history=accepted_history)
-    for take in (0, 1, width):
+    for take in (1, width):
         expected = reference(case)
         output = verify(case)
         torch.testing.assert_close(output[0].float(), expected[0], atol=2e-4, rtol=1e-2)
@@ -85,26 +123,12 @@ def test_retained_capacity_boundary_and_rejected_slot_reuse(accepted_history, wi
         case["raw"].mul_(0.9)
 
 
-def test_retained_commit_rejects_stale_candidate_stamps():
-    case = make_case(3, 4)
-    verify(case)
-    history = case["records"].history
-    before_conv, before_length = case["conv"].clone(), history.length.clone()
-    case["records"].stamps[..., 1].fill_(-1)
-    commit(case, torch.ones(3, device="cuda", dtype=torch.int32), ended_slots=())
-    torch.testing.assert_close(case["conv"], before_conv, atol=0, rtol=0)
-    # Every layer shares the count, which the commit publishes whatever one
-    # layer's stamps say: a stale stamp means that layer's verify did not
-    # run, which serving never does.
-    torch.testing.assert_close(history.length, before_length + 1, atol=0, rtol=0)
-
-
 def test_in_place_commit_full_pool_accounting():
     case = make_case(4, 4, ragged=True, strided=True)
     expected = reference(case)
     before_state, before_conv = case["state"].clone(), case["conv"].clone()
     verify(case)
-    accepted = torch.tensor([0, 1, 9, 0], device="cuda", dtype=torch.int32)
+    accepted = torch.tensor([1, 2, 9, 1], device="cuda", dtype=torch.int32)
     commit(case, accepted, ended_slots=())
     check_prefix(case, accepted, expected)
     torch.testing.assert_close(case["state"], before_state, atol=0, rtol=0)

@@ -299,21 +299,10 @@ class TestAutoBackendTopology:
         backend._iris.all_reduce.return_value = "iris"
         backend._nccl.all_reduce.return_value = "nccl"
 
-        backend._iris.can_acquire_outputs.return_value = True
-        backend._iris.acquire_all_reduce_outputs.return_value = "iris"
-
         assert backend.can_prepare_all_reduce_buffers(group, torch.bfloat16) is (
             expected == "iris"
         )
         assert backend.all_reduce(torch.empty(1), group) == expected
-        # Producer-direct outputs create the heap on first use, and stay
-        # node-local even where Iris reduces across nodes.
-        acquires = expected == "iris" and group == (0, 1, 2, 3)
-        like = torch.empty(1)
-        assert backend.can_acquire_all_reduce_outputs(((1,),), like, group) is acquires
-        assert (
-            backend.acquire_all_reduce_outputs(((1,),), like, group) == "iris"
-        ) is acquires
 
     def test_routing_off_amd_leaves_the_iris_module_unloaded(
         self, backend, monkeypatch
@@ -950,8 +939,22 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     tokens_per_rank = 64
     scattered = [tokens_per_rank] * world_size
     inp = torch.randn(tokens_per_rank, hidden_size, dtype=torch.bfloat16, device=device)
+    expected = torch.empty(
+        tokens_per_rank * world_size, hidden_size, dtype=inp.dtype, device=device
+    )
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
     result = token_all_gather(inp, group, scattered_num_tokens=scattered)
-    assert result.shape[0] == tokens_per_rank * world_size
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    # The gathered rows own their storage after the caller reuses its input.
+    inp.zero_()
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = token_all_gather(inp, group, scattered_num_tokens=scattered)
+    inp.fill_(rank + 1)
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
+    graph.replay()
+    assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
 
     # Even reduce_scatter
     total_tokens = tokens_per_rank * world_size
@@ -1048,7 +1051,8 @@ class _RowGatherBackend:
         self.world = world
         self.payloads: list[torch.Tensor] = []
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         assert tensor.dtype == torch.bfloat16
         assert tensor.numel() % 8 == 0, "payload is not 16-byte aligned"
         self.payloads.append(tensor)

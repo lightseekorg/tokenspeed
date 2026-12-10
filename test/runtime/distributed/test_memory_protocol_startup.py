@@ -32,7 +32,7 @@ from tokenspeed.runtime.engine.memory_protocol import (
 )
 
 # CPU regressions use the runtime job's complete dependency environment.
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 def _rendezvous(rank, rendezvous, protocols):
@@ -53,7 +53,13 @@ def _rendezvous(rank, rendezvous, protocols):
                     dist.group.WORLD,
                     replica_memory_transitions=protocols[rank] == 3,
                 )
-            assert str(list(protocols)) in str(refused.value)
+            message = str(refused.value)
+            # The traceback keeps check_memory_protocol's frame, and with it
+            # the Gloo process group, alive past destroy_process_group. Freed
+            # at interpreter exit instead, the group can abort the process
+            # ("terminate called without an active exception").
+            del refused
+            assert str(list(protocols)) in message
         else:
             check_memory_protocol(
                 dist.group.WORLD,

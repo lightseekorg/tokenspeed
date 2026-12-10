@@ -40,8 +40,10 @@ reserved once before the first forward, so captured graphs hold its address.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import contextmanager
 
 import torch
+from tokenspeed_kernel.ops.moe import record_expert_load
 
 from tokenspeed.runtime.distributed.comm_manager import moe_input_row_segments
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -53,14 +55,18 @@ class ExpertLoadRowMask:
     """The live-row mask of the MoE input, shared by every MoE layer.
 
     Args:
+        local_rows: This model routes only its own rank's token rows.
         mapping: The parallel layout; it decides how the ranks' rows are laid
             out in the MoE input (``moe_input_row_segments``).
     """
 
-    def __init__(self, mapping: Mapping) -> None:
+    def __init__(self, mapping: Mapping, *, local_rows: bool) -> None:
         self._mapping = mapping
+        self.local_rows = local_rows
         # [max_rows] bool on the placement's device; None until reserved.
         self.mask: torch.Tensor | None = None
+        # Optional device scalar shared by every captured layer of this bank.
+        self.recording_enabled: torch.Tensor | None = None
 
     @property
     def max_rows(self) -> int:
@@ -96,6 +102,23 @@ class ExpertLoadRowMask:
             )
         return self.mask[:num_rows]
 
+    def mark_local(self, capacity: int, live: int) -> None:
+        """Mark the live prefix of a rank-local batch before graph replay."""
+        if not 0 <= live <= capacity:
+            raise ValueError(f"{live} live expert-load rows exceed capacity {capacity}")
+        rows = self.rows(capacity)
+        rows[:live].fill_(True)
+        rows[live:].fill_(False)
+
+    @contextmanager
+    def local_replay(self, capacity: int, live: int):
+        """Expose this graph's live prefix to its captured routing counters."""
+        self.mark_local(capacity, live)
+        try:
+            yield
+        finally:
+            self.clear()
+
     def mark_padded(
         self,
         *,
@@ -109,6 +132,12 @@ class ExpertLoadRowMask:
                 global rank (uniform under a graph replay).
             live_global_num_tokens: Real token rows per global rank.
         """
+        if self.local_rows:
+            rank = self._mapping.rank
+            self.mark_local(
+                padded_global_num_tokens[rank], live_global_num_tokens[rank]
+            )
+            return
         segments = moe_input_row_segments(
             self._mapping,
             padded_global_num_tokens=padded_global_num_tokens,
@@ -153,15 +182,18 @@ class LayerExpertLoad:
         """Count every real route of ``topk_ids`` into the counters.
 
         ``-1`` marks zero-expert and masked routes; filler rows are not
-        routes either. One ``scatter_add_`` with a zero weight for those keeps
-        this graph-capturable.
+        routes either. A single fused kernel update honors both the live-row
+        mask and optional ``recording_enabled`` gate while staying
+        graph-capturable.
 
         Args:
             topk_ids: ``[rows, top_k]`` physical ids of this layer's routing.
         """
-        valid = (topk_ids >= 0) & self.rows.rows(topk_ids.shape[0]).unsqueeze(1)
-        self.physical_load.scatter_add_(
-            0,
-            topk_ids.masked_fill(~valid, 0).reshape(-1).long(),
-            valid.reshape(-1).to(self.physical_load.dtype),
+        record_expert_load(
+            topk_ids,
+            self.rows.rows(topk_ids.shape[0]),
+            self.physical_load,
+            recording_enabled=self.rows.recording_enabled,
+            override=None,
+            solution=None,
         )

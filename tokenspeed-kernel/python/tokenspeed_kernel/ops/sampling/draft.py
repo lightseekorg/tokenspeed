@@ -1,0 +1,205 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Draft sampling with pool-indexed FP32 proposal recording."""
+
+from dataclasses import dataclass
+
+import torch
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+DRAFT_SAMPLE_BLOCK = 1024
+CANONICAL_DRAFT_BLOCK = 2048
+
+
+@dataclass(frozen=True)
+class CanonicalDraftSampleWorkspace:
+    temperatures: torch.Tensor
+    finite_partials: torch.Tensor
+    slots_i32: torch.Tensor
+    offsets: torch.Tensor
+    tokens: torch.Tensor
+    local_ids: torch.Tensor
+    local_scores: torch.Tensor
+    seeds: torch.Tensor
+
+
+@dataclass(frozen=True)
+class DraftSampleWorkspace:
+    partial_stats: torch.Tensor
+    partial_ids: torch.Tensor
+    normalizers: torch.Tensor
+    probability_order: str
+    canonical: CanonicalDraftSampleWorkspace | None
+
+
+def draft_sample_workspace(
+    max_rows: int,
+    vocab_size: int,
+    device: torch.device | str,
+    *,
+    probability_order: str,
+    pool_rows: int,
+) -> DraftSampleWorkspace:
+    """Allocate reusable sampling scratch for up to ``max_rows`` logits rows.
+
+    Args:
+        max_rows: Maximum batch rows served by the sampler.
+        vocab_size: Number of draft vocabulary columns.
+        device: Device holding the logits and recorded probabilities.
+        probability_order: ``canonical`` preserves the existing softmax,
+            Gumbel and argmax leaves; ``tiled`` uses the tiled fused recipe.
+        pool_rows: Number of slots in the parameter pools.
+
+    Returns:
+        Tile reductions and row normalizers; no vocabulary-sized temporary.
+    """
+    if probability_order not in ("canonical", "tiled"):
+        raise ValueError(f"Unknown draft probability order: {probability_order}")
+    canonical = None
+    if probability_order == "canonical":
+        from tokenspeed_kernel.ops.sampling.triton.gumbel import gumbel_scratch_shape
+
+        shape = gumbel_scratch_shape(max_rows, vocab_size)
+        canonical = CanonicalDraftSampleWorkspace(
+            torch.empty(max_rows, dtype=torch.float32, device=device),
+            torch.empty(
+                (
+                    max_rows,
+                    (vocab_size + CANONICAL_DRAFT_BLOCK - 1) // CANONICAL_DRAFT_BLOCK,
+                ),
+                dtype=torch.int32,
+                device=device,
+            ),
+            torch.empty(max_rows, dtype=torch.int32, device=device),
+            torch.zeros(max(pool_rows, max_rows), dtype=torch.int64, device=device),
+            torch.empty(max_rows, dtype=torch.int32, device=device),
+            torch.empty(shape, dtype=torch.int32, device=device),
+            torch.empty(shape, dtype=torch.float32, device=device),
+            torch.empty(max_rows, dtype=torch.int64, device=device),
+        )
+    # Canonical sampling uses its own reductions; retain only the row capacity.
+    tiles = (
+        (vocab_size + DRAFT_SAMPLE_BLOCK - 1) // DRAFT_SAMPLE_BLOCK
+        if probability_order == "tiled"
+        else 0
+    )
+    return DraftSampleWorkspace(
+        torch.empty((max_rows, tiles, 3), dtype=torch.float32, device=device),
+        torch.empty((max_rows, tiles), dtype=torch.int32, device=device),
+        torch.empty((max_rows, 2 if tiles else 0), dtype=torch.float32, device=device),
+        probability_order,
+        canonical,
+    )
+
+
+def draft_sample_and_record(
+    logits: torch.Tensor,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    seed: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    round_offsets: torch.Tensor | None,
+    q: torch.Tensor,
+    workspace: DraftSampleWorkspace,
+    *,
+    step: int,
+    offset_scale: int,
+    sentinel: float,
+    inverse_vocab_map: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Sample one proposal per row and record its FP32 distribution in place.
+
+    Args:
+        logits: Floating-point ``[B, V_draft]`` logits, or step-major
+            ``[S, B, V_draft]`` independent proposals starting at ``step``.
+        slots: ``[B]`` read slots for the parameter pools.
+        write_slots: ``[B]`` destination request slots; padding uses its sink.
+        temperature: Per-slot temperatures.
+        top_k: Per-slot sampling flags; 1 denotes a greedy proposal.
+        seed: Per-slot int64 random seeds.
+        valid_cache_lengths: Per-slot committed positions for the batch stream.
+        round_offsets: Per-row salted round offsets for the per-request stream,
+            or None to derive offsets from ``valid_cache_lengths``.
+        q: FP32 ``[pool, N, V_record]`` recorded distributions.
+        workspace: Startup-allocated tile and row scratch.
+        step: Proposal column in ``q`` and offset within the draft round.
+        offset_scale: Verify width used by the draft RNG stream.
+        sentinel: Value marking an invalid proposal distribution.
+        inverse_vocab_map: ``[V_record]`` draft column for each recorded column,
+            -1 for absent columns, or None for identical vocabularies.
+        bias: Optional additive logits bias, rounded to the logits dtype.
+        out: Int32 or int64 ``[B]`` destination, or ``[B, S]`` for a block;
+            both dimensions may be strided.
+
+    Returns:
+        ``out``, with IDs in the draft vocabulary. Greedy rows record a point
+        mass; invalid distributions record the existing sentinel.
+    """
+    if logits.ndim not in (2, 3):
+        raise ValueError("draft logits must have shape [B, V] or [S, B, V]")
+    if bias is not None and bias.shape != logits.shape:
+        raise ValueError("draft bias must have the same shape as logits")
+    bs = logits.shape[-2]
+    steps = 1 if logits.ndim == 2 else logits.shape[0]
+    expected = (bs,) if logits.ndim == 2 else (bs, steps)
+    if tuple(out.shape) != expected or slots.numel() != bs or write_slots.numel() != bs:
+        raise ValueError("draft output and slot shapes must match the proposal rows")
+    if step < 0 or steps < 1 or step + steps > q.shape[1]:
+        raise ValueError("draft steps exceed the recorded probability table")
+    if bs * steps > workspace.partial_ids.shape[0]:
+        raise ValueError("draft workspace is smaller than the proposal block")
+    if bs == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "draft_sample_and_record",
+        format_signature(
+            logits=dense_tensor_format(logits.dtype), q=dense_tensor_format(q.dtype)
+        ),
+        traits={"probability_order": workspace.probability_order},
+        features=(
+            {"canonical_probability"}
+            if workspace.probability_order == "canonical"
+            else set()
+        ),
+    )(
+        logits,
+        slots,
+        write_slots,
+        temperature,
+        top_k,
+        seed,
+        valid_cache_lengths,
+        round_offsets,
+        q,
+        workspace,
+        step=step,
+        offset_scale=offset_scale,
+        sentinel=sentinel,
+        inverse_vocab_map=inverse_vocab_map,
+        bias=bias,
+        out=out,
+    )

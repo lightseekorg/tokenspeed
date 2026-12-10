@@ -46,7 +46,6 @@ add_library(tokenspeed_scheduler_core STATIC
 
     csrc/fsm/forward_events.cpp
     csrc/fsm/pd_events.cpp
-    csrc/fsm/peer_events.cpp
 
     csrc/scheduler/operations/admission.cpp
     csrc/scheduler/operations/forward.cpp
@@ -152,6 +151,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
 endif()
 
 if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
+    enable_testing()
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git

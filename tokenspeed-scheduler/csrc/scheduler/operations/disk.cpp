@@ -60,6 +60,15 @@ DiskStats Scheduler::GetDiskStats() const {
     return stats;
 }
 
+void Scheduler::DisableDisk() {
+    if (disk_transfers_) disk_transfers_->Disable();
+}
+
+void Scheduler::QuarantineDiskOperation(std::uint64_t op_id) {
+    if (!disk_transfers_) throw std::invalid_argument("Disk quarantine without a configured Disk tier");
+    disk_transfers_->Quarantine(op_id);
+}
+
 void Scheduler::handleEvent(const cache::DiskDone& event) {
     if (!disk_transfers_) throw std::invalid_argument("a Disk completion without a configured Disk tier");
     disk_transfers_->Complete(event);
@@ -79,7 +88,9 @@ void Scheduler::prepareDisk(Request& request) {
             request.Apply(fsm::FinishPrefetchEvent{deadline});
             return;
         }
-        if (storage_now_us_ >= state->deadline_us) {
+        if (disk_transfers_->Disabled()) {
+            releaseStorage(request);
+        } else if (storage_now_us_ >= state->deadline_us) {
             expireStorage(request);
         }
         return;

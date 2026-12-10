@@ -30,7 +30,7 @@ use std::{
 
 use ts_disk::{
     Backend, Direction, DiskFile, Executor, ExecutorConfig, Io, IoError, Job, JobReport, Memory,
-    SubmitError, ALIGNMENT,
+    RowOutcome, SubmitError, ALIGNMENT,
 };
 
 const FILE_BYTES: u64 = 1 << 20;
@@ -367,4 +367,513 @@ fn closing_cancels_queued_jobs_and_refuses_new_ones() {
         ),
         Err(SubmitError::Closed)
     );
+}
+
+#[test]
+fn submit_batch_round_trips_both_backends() {
+    for backend in [Backend::Psync, Backend::IoUring] {
+        let scratch = ScratchFile::new(&format!("batch-roundtrip-{backend:?}"));
+        let mut memory = Memory::map(8 * ALIGNMENT).unwrap();
+        let executor = start(&scratch, &memory, config(backend));
+        for page in 0..4 {
+            let fill = (page as u8).wrapping_mul(37).wrapping_add(11);
+            memory.write_at(page * ALIGNMENT, &vec![fill; ALIGNMENT]);
+        }
+
+        let (write_tx, write_rx) = mpsc::channel();
+        let write_ids = executor
+            .submit_batch((0..4).map(|page| {
+                let tx = write_tx.clone();
+                (
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: (page * ALIGNMENT) as u64,
+                            address: memory.address() + page * ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| tx.send((page, report.outcome)).unwrap(),
+                )
+            }))
+            .unwrap();
+        assert_eq!(write_ids.len(), 4);
+        for _ in 0..4 {
+            let (_, outcome) = write_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(outcome, Ok(()));
+        }
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let read_ids = executor
+            .submit_batch((0..4).map(|page| {
+                let tx = read_tx.clone();
+                (
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: (page * ALIGNMENT) as u64,
+                            address: memory.address() + (page + 4) * ALIGNMENT,
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report: JobReport| tx.send((page, report.outcome)).unwrap(),
+                )
+            }))
+            .unwrap();
+        assert_eq!(read_ids.len(), 4);
+        for _ in 0..4 {
+            let (_, outcome) = read_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(outcome, Ok(()));
+        }
+
+        let mut actual = vec![0u8; ALIGNMENT];
+        for page in 0..4 {
+            let fill = (page as u8).wrapping_mul(37).wrapping_add(11);
+            memory.read_at((page + 4) * ALIGNMENT, &mut actual);
+            assert_eq!(actual, vec![fill; ALIGNMENT]);
+        }
+        executor.close(Duration::from_secs(30)).unwrap();
+    }
+}
+
+#[test]
+fn submit_batch_validates_atomically_and_handles_empty_and_closed() {
+    let scratch = ScratchFile::new("batch-validate");
+    let memory = Memory::map(4 * ALIGNMENT).unwrap();
+    let executor = start(&scratch, &memory, config(Backend::Psync));
+
+    let empty_ids = executor
+        .submit_batch(std::iter::empty::<(Job, fn(JobReport))>())
+        .unwrap();
+    assert!(empty_ids.is_empty());
+
+    let bad = Io {
+        file_offset: 0,
+        address: memory.address() + 1,
+        len: ALIGNMENT,
+    };
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_cb = ran.clone();
+    let err = executor
+        .submit_batch([
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: memory.address(),
+                        len: ALIGNMENT,
+                    }],
+                },
+                Box::new(move |_| {
+                    ran_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                }) as Box<dyn FnOnce(JobReport) + Send>,
+            ),
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![bad],
+                },
+                Box::new(|_| {}) as Box<dyn FnOnce(JobReport) + Send>,
+            ),
+        ])
+        .unwrap_err();
+    assert_eq!(err, SubmitError::Misaligned(bad));
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(executor.stats().read_jobs, 0);
+
+    executor.close(Duration::from_secs(30)).unwrap();
+    assert!(executor
+        .submit_batch(std::iter::empty::<(Job, fn(JobReport))>())
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        executor.submit_batch([(
+            Job {
+                direction: Direction::Read,
+                ios: vec![Io {
+                    file_offset: 0,
+                    address: memory.address(),
+                    len: ALIGNMENT,
+                }],
+            },
+            |_| {},
+        )]),
+        Err(SubmitError::Closed)
+    );
+}
+
+#[test]
+fn submit_batch_wakes_multiple_parked_psync_workers_and_supports_cancel() {
+    let scratch = ScratchFile::new("batch-wake-cancel");
+    let memory = Memory::map(4 * ALIGNMENT).unwrap();
+    let executor = start(
+        &scratch,
+        &memory,
+        ExecutorConfig {
+            queue_depth: 2,
+            write_queue_depth: 2,
+            max_io_bytes: ALIGNMENT,
+            write_bytes_per_second: ALIGNMENT as u64,
+            ..config(Backend::Psync)
+        },
+    );
+
+    // Two concurrent read callbacks block on a 2-thread barrier; only succeeds
+    // if one submit_batch wake-up wakes both parked psync workers.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (done_tx, done_rx) = mpsc::channel();
+    executor
+        .submit_batch((0..2).map(|page| {
+            let barrier = barrier.clone();
+            let tx = done_tx.clone();
+            (
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: (page * ALIGNMENT) as u64,
+                        address: memory.address() + page * ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report: JobReport| {
+                    barrier.wait();
+                    tx.send(report.outcome).unwrap();
+                },
+            )
+        }))
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            Ok(())
+        );
+    }
+
+    // Batch-submitted writes can be cancelled individually or on close.
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let ids = executor
+        .submit_batch((0..3).map(|page| {
+            let tx = cancel_tx.clone();
+            (
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: (page * ALIGNMENT) as u64,
+                        address: memory.address() + page * ALIGNMENT,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report: JobReport| tx.send((page, report.outcome)).unwrap(),
+            )
+        }))
+        .unwrap();
+    executor.cancel(ids[2]);
+    executor.close(Duration::from_secs(30)).unwrap();
+    let mut outcomes = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let (page, outcome) = cancel_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        outcomes.insert(page, outcome);
+    }
+    assert_eq!(outcomes.get(&2), Some(&Err(IoError::Cancelled)));
+}
+
+#[test]
+fn multi_row_split_reads_isolate_eof_fault_across_backends() {
+    let mib = 1 << 20;
+    let row_bytes = 2 * mib;
+    let data_bytes = 3 * row_bytes + 2 * ALIGNMENT;
+    let io = |file_offset: usize, address: usize, len: usize| Io {
+        file_offset: file_offset as u64,
+        address,
+        len,
+    };
+
+    for backend in [Backend::IoUring, Backend::Psync] {
+        let scratch = ScratchFile::new(&format!("multi-row-split-fault-isolation-{backend:?}"));
+        let file = DiskFile::create(&scratch.0, data_bytes as u64).expect("a direct-I/O file");
+        let mut memory = Memory::map(data_bytes).unwrap();
+        let base = memory.address();
+        let executor = Executor::start(
+            file,
+            &[(base, memory.size())],
+            ExecutorConfig {
+                backend,
+                queue_depth: 16,
+                write_queue_depth: 8,
+                max_io_bytes: row_bytes,
+                write_bytes_per_second: 1 << 30,
+            },
+        )
+        .expect("an executor");
+
+        let expected = pattern(data_bytes, 41);
+        memory.write_at(0, &expected);
+        run(
+            &executor,
+            Job {
+                direction: Direction::Write,
+                ios: vec![io(0, base, data_bytes)],
+            },
+        )
+        .unwrap();
+
+        // Truncate to `3 MiB + 4 KiB` so Row 1 (`[2..4 MiB)`) hits short EOF on its
+        // second 1 MiB chunk while sibling Rows 0, 2, and contiguous 4 KiB Rows 3 & 4
+        // lie completely before EOF.
+        let eof_split = row_bytes + mib;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.0)
+            .unwrap()
+            .set_len((eof_split + ALIGNMENT) as u64)
+            .unwrap();
+        memory.write_at(0, &vec![0u8; data_bytes]);
+
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![
+                        io(0, base, row_bytes),
+                        io(row_bytes, base + row_bytes, row_bytes),
+                        io(mib, base + 2 * row_bytes, row_bytes),
+                        io(0, base + 3 * row_bytes, ALIGNMENT),
+                        io(ALIGNMENT, base + 3 * row_bytes + ALIGNMENT, ALIGNMENT),
+                    ],
+                },
+                move |report| tx.send(report).unwrap(),
+            )
+            .unwrap();
+        let eof_rep = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            eof_rep.outcome,
+            Err(IoError::Short {
+                expected: mib,
+                done: ALIGNMENT,
+                eof: true,
+            })
+        );
+        assert!(!executor.degraded());
+        assert_eq!(eof_rep.rows[1], RowOutcome::Failed);
+
+        let mut actual = vec![0u8; data_bytes];
+        memory.read_at(0, &mut actual);
+        if backend == Backend::IoUring {
+            assert_eq!(
+                eof_rep.rows,
+                [
+                    RowOutcome::Ok,
+                    RowOutcome::Failed,
+                    RowOutcome::Ok,
+                    RowOutcome::Ok,
+                    RowOutcome::Ok,
+                ]
+            );
+            assert_eq!(&actual[..eof_split], &expected[..eof_split]);
+            assert_eq!(
+                &actual[2 * row_bytes..3 * row_bytes],
+                &expected[mib..mib + row_bytes]
+            );
+            assert_eq!(
+                &actual[3 * row_bytes..3 * row_bytes + 2 * ALIGNMENT],
+                &expected[..2 * ALIGNMENT]
+            );
+        } else {
+            for idx in [0, 2, 3, 4] {
+                assert_ne!(eof_rep.rows[idx], RowOutcome::Failed);
+            }
+            if eof_rep.rows[0] == RowOutcome::Ok {
+                assert_eq!(&actual[..row_bytes], &expected[..row_bytes]);
+            }
+            if eof_rep.rows[2] == RowOutcome::Ok {
+                assert_eq!(
+                    &actual[2 * row_bytes..3 * row_bytes],
+                    &expected[mib..mib + row_bytes]
+                );
+            }
+        }
+        executor.close(Duration::from_secs(30)).unwrap();
+    }
+}
+
+#[test]
+fn coalesced_reads_isolate_eof_fault_across_backends() {
+    let mib = 1 << 20;
+    let block = 16 * 1024;
+    let rows_per_mib = mib / block;
+    let total_bytes = 4 * mib;
+    let total_rows = 4 * rows_per_mib;
+    let io = |file_offset: usize, address: usize, len: usize| Io {
+        file_offset: file_offset as u64,
+        address,
+        len,
+    };
+    let submit_report = |executor: &Executor, job: Job| {
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(job, move |rep| tx.send(rep).unwrap())
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap()
+    };
+
+    for backend in [Backend::IoUring, Backend::Psync] {
+        let scratch = ScratchFile::new(&format!("coalesced-fault-isolation-{backend:?}"));
+        let file = DiskFile::create(&scratch.0, total_bytes as u64).expect("a direct-I/O file");
+        let mut memory = Memory::map(total_bytes).unwrap();
+        let base = memory.address();
+        let executor = Executor::start(
+            file,
+            &[(base, memory.size())],
+            ExecutorConfig {
+                backend,
+                queue_depth: 8,
+                write_queue_depth: 4,
+                max_io_bytes: total_bytes,
+                write_bytes_per_second: 1 << 30,
+            },
+        )
+        .expect("an executor");
+
+        let expected = pattern(total_bytes, 67);
+        memory.write_at(0, &expected);
+        let all_ios: Vec<_> = (0..total_rows)
+            .map(|i| io(i * block, base + i * block, block))
+            .collect();
+
+        // 1. Coalesced 4 MiB write & 4 x 1 MiB read round-trip through `Executor::submit`.
+        let w_rep = submit_report(
+            &executor,
+            Job {
+                direction: Direction::Write,
+                ios: all_ios.clone(),
+            },
+        );
+        assert_eq!(w_rep.outcome, Ok(()));
+        assert_eq!(w_rep.rows, vec![RowOutcome::Ok; total_rows]);
+
+        memory.write_at(0, &vec![0u8; total_bytes]);
+        let r_rep = submit_report(
+            &executor,
+            Job {
+                direction: Direction::Read,
+                ios: all_ios,
+            },
+        );
+        assert_eq!(r_rep.outcome, Ok(()));
+        assert_eq!(r_rep.rows, vec![RowOutcome::Ok; total_rows]);
+        let mut actual = vec![0u8; total_bytes];
+        memory.read_at(0, &mut actual);
+        assert_eq!(actual, expected);
+
+        // 2. Truncate inside a coalesced 1 MiB read (`64 x 16 KiB`): prefix rows
+        // succeed with exact payload bytes while EOF rows fail.
+        let bad_row = rows_per_mib / 2;
+        let bad_off = bad_row * block;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.0)
+            .unwrap()
+            .set_len((bad_off + ALIGNMENT) as u64)
+            .unwrap();
+        memory.write_at(0, &vec![0u8; mib]);
+        let one_mib_ios: Vec<_> = (0..rows_per_mib)
+            .map(|i| io(i * block, base + i * block, block))
+            .collect();
+        let eof_rep = submit_report(
+            &executor,
+            Job {
+                direction: Direction::Read,
+                ios: one_mib_ios,
+            },
+        );
+        assert!(matches!(
+            eof_rep.outcome,
+            Err(IoError::Short { eof: true, .. })
+        ));
+        assert!(!executor.degraded());
+        let want_eof: Vec<_> = (0..rows_per_mib)
+            .map(|r| {
+                if r < bad_row {
+                    RowOutcome::Ok
+                } else {
+                    RowOutcome::Failed
+                }
+            })
+            .collect();
+        assert_eq!(eof_rep.rows, want_eof);
+        let mut actual = vec![0u8; mib];
+        memory.read_at(0, &mut actual);
+        assert_eq!(&actual[..bad_off], &expected[..bad_off]);
+        executor.close(Duration::from_secs(30)).unwrap();
+    }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn uring_keeps_dontfork_pages_across_fork_and_closes_twice() {
+    let scratch = ScratchFile::new("uring-fork");
+    let mut memory = Memory::map(2 * ALIGNMENT).unwrap();
+    let executor = start(&scratch, &memory, config(Backend::IoUring));
+    let flags = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let address = memory.address();
+    let mut in_mapping = false;
+    let flag_line = flags
+        .lines()
+        .find(|line| {
+            if let Some((start, end)) = line
+                .split_whitespace()
+                .next()
+                .and_then(|range| range.split_once('-'))
+            {
+                if let (Ok(start), Ok(end)) = (
+                    usize::from_str_radix(start, 16),
+                    usize::from_str_radix(end, 16),
+                ) {
+                    in_mapping = (start..end).contains(&address);
+                }
+            }
+            in_mapping && line.starts_with("VmFlags:")
+        })
+        .expect("mapping flags");
+    assert!(flag_line.split_whitespace().any(|flag| flag == "dc"));
+
+    // SAFETY: the child invokes only mincore and _exit.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        let mut residency = 0;
+        unsafe {
+            let rc = libc::mincore(address as *mut libc::c_void, ALIGNMENT, &mut residency);
+            libc::_exit(i32::from(rc != -1));
+        }
+    }
+    let source = pattern(ALIGNMENT, 11);
+    memory.write_at(0, &source);
+    for (direction, offset) in [(Direction::Write, 0), (Direction::Read, ALIGNMENT)] {
+        run(
+            &executor,
+            Job {
+                direction,
+                ios: vec![Io {
+                    file_offset: 0,
+                    address: address + offset,
+                    len: ALIGNMENT,
+                }],
+            },
+        )
+        .unwrap();
+    }
+    let mut actual = vec![0; ALIGNMENT];
+    memory.read_at(ALIGNMENT, &mut actual);
+    assert_eq!(actual, source);
+    let mut status = 0;
+    // SAFETY: wait for the child created by this test.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0);
+    let stats = executor.stats();
+    assert_eq!(stats.actual_bounce_io_bytes_total, 0);
+    executor.close(Duration::from_secs(5)).unwrap();
+    executor.close(Duration::ZERO).unwrap();
 }

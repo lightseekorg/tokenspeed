@@ -31,10 +31,6 @@
 namespace tokenspeed {
 namespace {
 
-std::int64_t Deadline(std::int64_t now_us, std::int64_t lifetime_us) {
-    return now_us + std::min(lifetime_us, std::numeric_limits<std::int64_t>::max() - now_us);
-}
-
 PromptPrefix Prompt(std::span<const std::string> prefix_hashes, std::span<const std::int32_t> tokens,
                     std::int32_t max_tokens) {
     return PromptPrefix{.prefix_hashes = prefix_hashes, .tokens = tokens, .max_tokens = max_tokens};
@@ -55,10 +51,10 @@ void PeerConfig::Validate() const {
         throw std::invalid_argument("peer sharing needs a name, and positive lease limits, lifetimes and minimum");
     }
     const bool host = landing_tier == PeerLandingTier::kHost;
-    if (host != (max_host_landing_blocks > 0) || host != (host_ready_timeout_us > 0) || max_host_landing_blocks < 0 ||
+    if (host != (max_host_landing_bytes > 0) || host != (host_ready_timeout_us > 0) || max_host_landing_bytes < 0 ||
         host_ready_timeout_us < 0) {
         throw std::invalid_argument(
-            "peer Host landings need positive Host block credits and a ready timeout, and Device landings neither");
+            "peer Host landings need a positive Host byte budget and a ready timeout, and Device landings neither");
     }
     // Lease ids count up from incarnation << 32: a wider incarnation would lose
     // the bits that tell two runs of the reader apart.
@@ -110,8 +106,11 @@ std::vector<PeerPage> Pages(const PrefixProber::PrefixListing& listing) {
     std::vector<PeerPage> pages;
     pages.reserve(listing.pages.size());
     for (const PrefixProber::ListedPage& page : listing.pages) {
-        pages.push_back(
-            PeerPage{.group_id = page.key.group_id, .slot = page.slot, .tier = page.tier, .block_id = page.block_id});
+        pages.push_back(PeerPage{.group_id = page.key.group_id,
+                                 .slot = page.slot,
+                                 .tier = page.tier,
+                                 .block_id = page.block_id,
+                                 .slot_gen = page.slot_gen});
     }
     return pages;
 }
@@ -206,7 +205,7 @@ void PeerExports::Lookup(CacheCoordinator& coordinator, const cache::PeerLookup&
     const auto full_pages = boundary / static_cast<std::size_t>(coordinator.PrefixGranularity());
     leases_.emplace(
         lookup.lease,
-        Lease{.deadline_us = Deadline(now_us, soft_pin_us_),
+        Lease{.deadline_us = PeerDeadline(now_us, soft_pin_us_),
               .prefix_hashes = {lookup.prefix_hashes.begin(),
                                 lookup.prefix_hashes.begin() + static_cast<std::ptrdiff_t>(full_pages)},
               .tokens = {lookup.tokens.begin(), lookup.tokens.begin() + static_cast<std::ptrdiff_t>(boundary)},
@@ -258,6 +257,7 @@ void PeerExports::Pin(CacheCoordinator& coordinator, const cache::PeerPin& pin, 
             .tier = block.tier,
             .block_id =
                 coordinator.Allocator(static_cast<std::int32_t>(block.key.group_id)).ResolveCacheBlockId(*block.block),
+            .slot_gen = block.tier == CacheTier::kDisk ? block.block->Generation() : 0,
         });
     }
     if (exported.num_tokens != pin.num_tokens || acquired != pin.pages) {
@@ -266,7 +266,7 @@ void PeerExports::Pin(CacheCoordinator& coordinator, const cache::PeerPin& pin, 
     }
     lease.phase = Phase::kHard;
     lease.pinned_us = now_us;
-    lease.deadline_us = Deadline(now_us, hard_pin_us_);
+    lease.deadline_us = PeerDeadline(now_us, hard_pin_us_);
     lease.access_epoch = exported.access_epoch;
     for (CacheCoordinator::ExportedBlock& block : exported.blocks) {
         lease.pins.blocks.push_back(std::move(block.block));
@@ -312,7 +312,7 @@ void PeerExports::Expire(std::int64_t now_us, bool retain_hard) {
         lease.phase = Phase::kExpired;
         lease.pins.Close();
         lease.pins.blocks.clear();
-        lease.deadline_us = Deadline(now_us, hard_pin_us_);
+        lease.deadline_us = PeerDeadline(now_us, hard_pin_us_);
         ++it;
     }
 }

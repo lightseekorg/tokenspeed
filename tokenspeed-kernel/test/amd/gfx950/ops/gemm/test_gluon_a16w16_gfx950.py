@@ -54,6 +54,10 @@ from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd._triton import triton  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import (  # noqa: E402
+    skinny as skinny_module,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
     launch_gluon_mm_a16w16_prefill_gfx950,
     launch_gluon_mm_a16w16_prefill_publish_rows_gfx950,
@@ -61,8 +65,17 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (  # noqa: E402
     supports_gluon_mm_a16w16_prefill_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
+    DECODE_M_BUCKETS,
+    DECODE_MIN_M,
+    SPLITK_COUNTER_STRIDE,
+    _choose_decode_bucket,
     _choose_mfma_lds_mediumm_config,
+    _decode_configs,
+    _decode_tile_rows,
+    _decode_weight_nt,
+    _derived_decode_config,
     _get_partial_scratch,
+    _launch_decode_config,
     _supports_mfma_lds_smallm,
     gluon_grouped_mm_a16w16_decode_num_counters_gfx950,
     gluon_mm_a16w16_decode_num_counters_gfx950,
@@ -242,7 +255,8 @@ def test_choose_mfma_lds_mediumm_config_falls_back_for_slow_shapes() -> None:
     assert _choose_mfma_lds_mediumm_config(576, 7168, 3584) is None
 
 
-@pytest.mark.parametrize("m,k", [(8192, 1536), (2048, 768)])
+# Whole 256-row owner tiles, one tile per owner, and a 255-row partial last tile.
+@pytest.mark.parametrize("m,k", [(8192, 1536), (2048, 768), (6136, 768)])
 def test_largem_publish_rows_keeps_bits_and_counts_column_tiles(m, k) -> None:
     torch.manual_seed(m + k)
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
@@ -260,13 +274,14 @@ def test_largem_publish_rows_keeps_bits_and_counts_column_tiles(m, k) -> None:
             is out
         )
         torch.testing.assert_close(out, full, atol=0, rtol=0)
-        tiles = m // 2048
+        # Owner ranges tile from their own first row; the last tile may be partial.
+        tiles = -(-(m // 8) // 256)
         expected = [-3 + call * 8 * 28] * tiles + [-3] * (5 - tiles)
         assert counters.tolist() == expected
-    # Owner ranges of partial tiles, or too few counters, launch nothing.
-    for rows, width in ((m - 8, 7168), (m, 7168)):
+    # Rows that split unevenly over the owners, or too few counters, launch nothing.
+    for rows, width in ((m - 4, 7168), (m, 7168)):
         operand = a[:rows]
-        short = counters[: m // 2048 - 1] if rows == m else counters
+        short = counters[: tiles - 1] if rows == m else counters
         assert (
             launch_gluon_mm_a16w16_prefill_publish_rows_gfx950(
                 operand, b, out[:rows, :width], short, heaps, rank=3
@@ -356,6 +371,30 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     # Unmeasured or losing shapes keep hipBLASLt at any token count.
     assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 4096, 4096)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(7168, 2304, 1536)
+
+
+def test_prefill_routes_qwen4_in_proj_and_qkv_with_busy_cus() -> None:
+    # GDN in_proj spans 49 workgroups across N: 6144 tokens launch 1176
+    # workgroups over five rounds (92% busy); 3072 tokens launch 588 over
+    # three, 76.6% busy, just under the bound.
+    n, k = 12352, 2048
+    assert supports_gluon_mm_a16w16_prefill_gfx950(6144, n, k)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, n, k)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, n, k)
+    # QKV spans 36: 1536 tokens launch 216 workgroups in one round (84%).
+    assert supports_gluon_mm_a16w16_prefill_gfx950(1536, 9216, k)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(2048, 9216, k)
+    # The PLE key/value projection keeps hipBLASLt.
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(8192, 10240, k)
+    # mm takes the kernel there, with one BF16 rounding of the FP32 product.
+    torch.manual_seed(0)
+    a = torch.randn((6144, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    expected = launch_gluon_mm_a16w16_prefill_gfx950(a, b, torch.bfloat16)
+    torch.testing.assert_close(
+        expected, torch_mm(a, b, None, None, torch.bfloat16), atol=_ATOL, rtol=_RTOL
+    )
+    assert torch.equal(mm(a, b), expected)
 
 
 # Kimi K3 TP8 decode shapes covering split-K (router with FP32 output, shared
@@ -483,13 +522,36 @@ def test_decode_gemm_supports_only_measured_buckets() -> None:
     assert supports_gluon_mm_a16w16_decode_gfx950(9, 1024, 8192)
     assert supports_gluon_mm_a16w16_decode_gfx950(32, 1024, 8192)
     assert not supports_gluon_mm_a16w16_decode_gfx950(33, 1024, 8192)
-    assert not supports_gluon_mm_a16w16_decode_gfx950(129, 1536, 7168)
+    # Row-tail entries serve only the rows their tiles cover.
+    assert supports_gluon_mm_a16w16_decode_gfx950(144, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(145, 6288, 7168)
+    assert supports_gluon_mm_a16w16_decode_gfx950(192, 1536, 7168)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(193, 1536, 7168)
+    assert supports_gluon_mm_a16w16_decode_gfx950(288, 2112, 7168)
+    assert not supports_gluon_mm_a16w16_decode_gfx950(289, 2112, 7168)
     assert not supports_gluon_mm_a16w16_decode_gfx950(65, 20480, 7168)
     # The Qwen3.8 attention q|gate|k|v 256-row bucket starts at 193 rows.
     assert not supports_gluon_mm_a16w16_decode_gfx950(192, 13312, 2560)
     assert supports_gluon_mm_a16w16_decode_gfx950(193, 13312, 2560)
     assert supports_gluon_mm_a16w16_decode_gfx950(256, 13312, 2560)
     assert not supports_gluon_mm_a16w16_decode_gfx950(257, 13312, 2560)
+    # Qwen4 out_proj / o_proj: the measured 17-64 rows only. The MTP fc keeps
+    # hipBLASLt.
+    assert [
+        rows
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+        if supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 4096)
+    ] == [17, 32, 33, 64]
+    assert not any(
+        supports_gluon_mm_a16w16_decode_gfx950(rows, 2048, 2048)
+        for rows in (2, 16, 17, 32, 33, 64, 65, 128, 129, 256)
+    )
+    # Its large projections keep hipBLASLt at every row count.
+    for n in (12352, 9216, 10240, 248320):
+        assert not any(
+            supports_gluon_mm_a16w16_decode_gfx950(rows, n, 2048)
+            for rows in (2, 16, 17, 64, 128, 256)
+        )
 
 
 # The K3.1 TP8 speculative-verify buckets at ragged and full row counts, twice
@@ -529,6 +591,13 @@ _QWEN38_TP1_BUCKETS = [
     ((13312, 2560), (193, 196, 256)),
 ]
 
+# Qwen4-35B-A3B TP1 buckets, whose configs follow from the shape
+# (_DERIVED_DECODE_BUCKETS): MoE router at verify rows (four a request) and
+# draft rows, at both edges of each bucket.
+_QWEN4_TP1_BUCKETS = [
+    ((256, 2048), (17, 40, 64, 65, 129, 200, 256)),
+]
+
 
 @pytest.mark.parametrize(
     "n,k,rows",
@@ -537,6 +606,7 @@ _QWEN38_TP1_BUCKETS = [
         for (n, k), rows in _K31_VERIFY_BUCKETS
         + _K31_DSPARK_BUCKETS
         + _QWEN38_TP1_BUCKETS
+        + _QWEN4_TP1_BUCKETS
     ],
 )
 def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
@@ -554,10 +624,46 @@ def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
             )
 
 
+# Row-tail configs (ninth element): split and unsplit, a tail narrower than
+# the eight-wave row pass, and row counts that end inside the main block,
+# inside the tail, exactly at it, and in a second row tile.
+@pytest.mark.parametrize(
+    "n,k,config",
+    [
+        pytest.param(6288, 7168, (128, 128, 64, 2, 4, 4, 4, 8, 32), id="split-tail32"),
+        pytest.param(3648, 7168, (128, 64, 64, 1, 4, 5, 2, 8, 16), id="split-tail16"),
+        pytest.param(7168, 1536, (128, 64, 64, 1, 4, 4, 1, 1, 64), id="tail64"),
+    ],
+)
+@pytest.mark.parametrize("m", [100, 129, 144, 160, 161, 300])
+def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
+    torch.manual_seed(0)
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    rows_per_tile = config[0] + config[8]
+    counters = zeroed_state(
+        -(-m // rows_per_tile) * -(-n // config[1]) * SPLITK_COUNTER_STRIDE,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    for _ in range(2):
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+        # Rows past M guard against stores of a partial last row tile.
+        out = torch.full((m + 64, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+        # Both weight cache hints: one row tile reads the weight once.
+        _launch_decode_config(
+            a, b, out[:m], counters, config, m <= rows_per_tile, warm=False
+        )
+        torch.testing.assert_close(
+            out[:m], _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+        )
+        assert out[m:].isnan().all()
+    assert not counters.any()
+
+
 # Kimi K3 shared gate/up, the Muse TP8 pre-expert projection, whose 64-row
-# bucket splits K, and the indexer wq_b, which has only a 32-row and a 64-row
-# tile.
-@pytest.mark.parametrize("n,k", [(1536, 7168), (512, 8192), (4096, 1536)])
+# bucket splits K, the indexer wq_b, which has only a 32-row and a 64-row
+# tile, and the Qwen4 MoE router, whose configs are derived from its shape.
+@pytest.mark.parametrize("n,k", [(1536, 7168), (512, 8192), (4096, 1536), (256, 2048)])
 def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
     torch.manual_seed(0)
     a = torch.randn((64, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -587,6 +693,96 @@ def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
     )
 
 
+# Kimi K3 shared gate/up (32-row tiles up to 128 rows, then row tails), the
+# Qwen3.8 MTP fc (a 32-row tile for 64 rows), the Kimi K3 KDA projection (a
+# tile per bucket), the Qwen4 router (derived, 64-row tiles to 256 rows) and
+# the Kimi K3 shared down (two 64-row tiles measured faster non-temporal).
+@pytest.mark.parametrize(
+    "n,k,cached",
+    [
+        (1536, 7168, {64, 128, 288}),
+        (2560, 2560, {64}),
+        (6288, 7168, set()),
+        (256, 2048, {128, 256}),
+        (7168, 768, {256}),
+    ],
+)
+def test_decode_gemm_weight_hint_follows_row_tiles_and_measurements(
+    n: int, k: int, cached: set[int]
+) -> None:
+    configs = _decode_configs(n, k)
+    row_tiles: dict[int, set[int]] = {}
+    for m in range(DECODE_MIN_M, DECODE_M_BUCKETS[-1] + 1):
+        bucket = _choose_decode_bucket(m, n, k)
+        if bucket is not None:
+            tiles = triton.cdiv(m, _decode_tile_rows(configs[bucket]))
+            row_tiles.setdefault(bucket, set()).add(tiles)
+    assert set(row_tiles) == set(configs)
+    hints = {bucket: _decode_weight_nt(n, k, bucket) for bucket in configs}
+    # A bucket whose launches all read the weight once copies it non-temporally;
+    # one that re-reads it for a second row tile does only where that measured
+    # faster.
+    assert all(hints[bucket] for bucket, tiles in row_tiles.items() if tiles == {1})
+    assert {bucket for bucket, hint in hints.items() if not hint} == cached
+
+
+# Shapes and CU counts beyond the measured ones: ragged N, a K that is not a
+# power of two, a long K that splits deep, and GPUs with fewer CUs. The
+# derived config must launch and keep one BF16 rounding of the FP32 sum.
+@pytest.mark.parametrize(
+    "n,k,bucket,cus",
+    [
+        (1000, 2560, 32, 256),
+        (2048, 4096, 128, 256),
+        (640, 2048, 64, 80),
+        (3000, 1536, 128, 304),
+        (256, 16384, 256, 256),
+        (512, 7168, 32, 104),
+    ],
+)
+def test_derived_decode_configs_launch_on_other_shapes_and_cu_counts(
+    n: int, k: int, bucket: int, cus: int
+) -> None:
+    torch.manual_seed(0)
+    config = _derived_decode_config(bucket, n, k, cus)
+    block_m, block_n, _, _, _, _, split_k, _ = config
+    # At most one program per CU, unless the tiles alone exceed the CUs.
+    tiles = triton.cdiv(bucket, block_m) * triton.cdiv(n, block_n)
+    assert split_k == 1 or tiles * split_k <= cus
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    counters = zeroed_state(
+        tiles * SPLITK_COUNTER_STRIDE, dtype=torch.int32, device=b.device
+    )
+    for m in (bucket // 2 + 1, bucket):
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+        out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        _launch_decode_config(
+            a, b, out, counters, config, bucket <= block_m, warm=False
+        )
+        torch.testing.assert_close(
+            out, _decode_reference(a, b, torch.bfloat16), atol=1e-4, rtol=_RTOL
+        )
+        assert not bool(counters.any())
+
+
+def test_qwen4_decode_row_count_does_not_recompile() -> None:
+    # The router's four derived buckets (17-32, 33-64, 65-128, 129-256 rows).
+    torch.manual_seed(0)
+    n, k = 256, 2048
+    a = torch.randn((256, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+
+    def run(rows):
+        out = _decode(a[:rows], b, torch.bfloat16)
+        torch.testing.assert_close(out, torch.mm(a[:rows], b.T), atol=1e-4, rtol=_RTOL)
+
+    for rows in (17, 32, 33, 64, 65, 128, 129, 256):
+        run(rows)
+    with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
+        for rows in (20, 27, 40, 61, 72, 100, 160, 200, 255):
+            run(rows)
+
+
 @pytest.mark.parametrize("m", [2, 7, 16, 24, 32])
 def test_decode_add3_matches_single_rounding_reference(m: int) -> None:
     torch.manual_seed(0)
@@ -613,6 +809,8 @@ def test_decode_add3_supports_only_single_pass_buckets() -> None:
     assert not supports_gluon_mm_a16w16_decode_add3_gfx950(33, 7168, 3584)
     assert not supports_gluon_mm_a16w16_decode_add3_gfx950(16, 3584, 7168)
     assert not supports_gluon_mm_a16w16_decode_add3_gfx950(1, 7168, 3584)
+    # A ninth config element is a row tail, whose addends are not fused.
+    assert not supports_gluon_mm_a16w16_decode_add3_gfx950(288, 4096, 1536)
 
 
 def test_decode_add3_row_count_does_not_recompile() -> None:
@@ -648,9 +846,17 @@ _QWEN38_DECODE_CASES = [
     pytest.param((21, 2560, 2560), id="mtp-fc-all-tiles-in-flight"),
 ]
 
+# Qwen4-35B-A3B TP1 verify rows of 5-16 requests.
+_QWEN4_DECODE_CASES = [
+    pytest.param((20, 256, 2048), id="qwen4-router"),
+    pytest.param((64, 640, 2048), id="qwen4-indexer"),
+    pytest.param((28, 2048, 4096), id="qwen4-out-proj"),
+    pytest.param((52, 2048, 4096), id="qwen4-out-proj-64-row-tile"),
+]
 
-@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES)
-def test_qwen38_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
+
+@pytest.mark.parametrize("shape", _QWEN38_DECODE_CASES + _QWEN4_DECODE_CASES)
+def test_qwen_decode_gemm_matches_reference(shape: tuple[int, int, int]) -> None:
     torch.manual_seed(0)
     m, n, k = shape
     assert supports_gluon_mm_a16w16_decode_gfx950(m, n, k)
@@ -790,6 +996,17 @@ def test_value_projection_bmm_row_count_does_not_recompile() -> None:
     with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
         for rows in (3, 5, 8, 9, 15, 24, 31, 40, 48, 61):
             run(rows)
+
+
+@pytest.mark.parametrize("rows", [2, 4, 37, 128, 256])
+def test_glm_indexer_key_projection_matches_reference(rows: int) -> None:
+    # GLM-5.3's fused indexer wk + weights_proj: 160 rows over hidden 6144.
+    torch.manual_seed(0)
+    a = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((160, 6144), device="cuda", dtype=torch.bfloat16) * 0.02
+    assert supports_gluon_mm_a16w16_decode_gfx950(rows, 160, 6144)
+    out = _decode(a, b, torch.bfloat16)
+    torch.testing.assert_close(out, torch.mm(a, b.T), atol=1e-3, rtol=_RTOL)
 
 
 def test_grouped_bmm_without_a_config_matches_reference() -> None:
@@ -1069,8 +1286,8 @@ def test_column_shard_row_count_does_not_recompile() -> None:
 # A shape the skinny GEMM takes, its measured row range, and rows on both
 # sides of the row-tile boundary and at the ends of each tile.
 _SKINNY_N, _SKINNY_K = 1024, 8192
-_SKINNY_FIRST_M, _SKINNY_LAST_M = 33, 128
-_SKINNY_ROWS = [33, 48, 63, 64, 65, 96, 127, 128]
+_SKINNY_FIRST_M, _SKINNY_LAST_M = 33, 160
+_SKINNY_ROWS = [33, 48, 63, 64, 65, 96, 127, 128, 129, 136, 160]
 
 
 def _skinny_problem(rows: int = _SKINNY_LAST_M):
@@ -1165,6 +1382,85 @@ def test_skinny_gemm_writes_only_its_rows(m: int):
         buffer[:m].view(torch.int16), _skinny(a, weight).view(torch.int16)
     )
     assert bool((buffer[m:].view(torch.int16) == guard).all())
+
+
+# Rows past the largest row tile: one more row, served counts (8 x running
+# requests), the last rows before Muse's owned-rows layout, and a full second tile.
+_SKINNY_WIDE_ROWS = [129, 136, 160, 192, 199, 255, 256]
+
+
+@pytest.fixture
+def wide_skinny(monkeypatch):
+    """Let the (1024, 8192) skinny config take up to SKINNY_MAX_M rows.
+
+    The served entry ends at 160; this also covers 161-256, a full second
+    row tile."""
+    key = (_SKINNY_N, _SKINNY_K)
+    config = skinny_module._SKINNY_CONFIGS[key]
+    monkeypatch.setitem(
+        skinny_module._SKINNY_CONFIGS,
+        key,
+        config._replace(last_m=skinny_module.SKINNY_MAX_M),
+    )
+
+
+@pytest.mark.parametrize("m", _SKINNY_WIDE_ROWS)
+def test_skinny_gemm_rounds_the_exact_product_once_past_one_row_tile(
+    wide_skinny, m: int
+):
+    """As the one-tile test: every partial sum is exact, one BF16 rounding."""
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    a = torch.randint(-8, 9, (m, _SKINNY_K), device="cuda", generator=generator)
+    weight = torch.randint(
+        -8, 9, (_SKINNY_N, _SKINNY_K), device="cuda", generator=generator
+    )
+    actual = _skinny(a.to(torch.bfloat16), weight.to(torch.bfloat16))
+    expected = (a.double() @ weight.double().T).to(torch.bfloat16)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_skinny_gemm_rows_do_not_depend_on_the_row_tile(wide_skinny):
+    """A row has the same bits in either row tile and in a one-tile launch.
+
+    The K split and its summation order never depend on M or the row tile."""
+    a, weight = _skinny_problem(rows=skinny_module.SKINNY_MAX_M)
+
+    def run(rows: torch.Tensor) -> torch.Tensor:
+        return _skinny(rows.contiguous(), weight).view(torch.int16)
+
+    full = run(a)
+    assert torch.equal(full[:128], run(a[:128]))
+    assert torch.equal(full[128:], run(a[128:]))
+    for m in _SKINNY_WIDE_ROWS:
+        assert torch.equal(run(a[:m]), full[:m]), f"rows differ at M={m}"
+
+
+@pytest.mark.parametrize("m", [136, 199])
+def test_skinny_gemm_writes_only_its_rows_past_one_row_tile(wide_skinny, m: int):
+    a, weight = _skinny_problem(rows=m)
+    guard = 0x7FC1  # a NaN no product yields
+    buffer = torch.full(
+        (skinny_module.SKINNY_MAX_M + 16, _SKINNY_N),
+        guard,
+        dtype=torch.int16,
+        device="cuda",
+    ).view(torch.bfloat16)
+    _skinny(a, weight, out=buffer[:m])
+    assert torch.equal(
+        buffer[:m].view(torch.int16), _skinny(a, weight).view(torch.int16)
+    )
+    assert bool((buffer[m:].view(torch.int16) == guard).all())
+
+
+def test_skinny_gemm_row_count_past_one_row_tile_does_not_recompile(wide_skinny):
+    """M and the row-tile count are runtime.
+
+    Rows 129-256 reuse the 128-row tile's binary."""
+    a, weight = _skinny_problem(rows=skinny_module.SKINNY_MAX_M)
+    _skinny(a[:129].contiguous(), weight)
+    with assert_no_triton_compile(gluon_mm_a16w16_skinny_gfx950):
+        for m in range(130, skinny_module.SKINNY_MAX_M + 1, 7):
+            _skinny(a[:m].contiguous(), weight)
 
 
 def test_skinny_gemm_refuses_strided_and_unaligned_tensors():
@@ -1390,7 +1686,7 @@ def test_tp4_pre_expert_projection_selects_by_row_count(m: int, kernel: str | No
     """The Muse TP4 pre-expert projection's kernels by row count.
 
     In any mm call it takes the decode GEMM at 9-32 rows and the skinny GEMM
-    at 33-128 rows; outside those rows mm selects neither."""
+    at 33-160 rows; outside those rows mm selects neither."""
     name = _select_mv(
         m, _SKINNY_N, _SKINNY_K, True, torch.bfloat16, torch.bfloat16, False, True, True
     ).__name__

@@ -20,9 +20,9 @@
 
 """Verify wiring for draft-prob rejection sampling.
 
-With ``SamplingBatchInfo.draft_probs`` set, the FlashInfer backends gather the
-recorded distributions by pool index into their persistent buffer and run the
-chain kernel's draft-prob rule; without it the target-only call is unchanged.
+With ``SamplingBatchInfo.draft_probs`` set, the FlashInfer backends pass the
+recorded distributions and their slot mapping, or gather them into batch order,
+for the chain kernel's draft-prob rule. Without it target-only is unchanged.
 CPU: the sampling kernels are replaced by torch stand-ins that record their
 arguments.
 """
@@ -57,6 +57,7 @@ def _config(enable: bool) -> SamplingBackendConfig:
         vocab_size=VOCAB,
         device="cpu",
         spec_reject_draft_prob_threshold=1.5,
+        enable_packed_verify=False,
     )
 
 
@@ -76,6 +77,10 @@ def _fake_kernels(monkeypatch, module, seen: dict) -> None:
 
     def chain(**kwargs):
         seen.update(kwargs)
+        seen["draft_probs_arg"] = kwargs["draft_probs"]
+        mapping = kwargs.get("draft_pool_indices")
+        if mapping is not None:
+            seen["draft_probs"] = kwargs["draft_probs"].index_select(0, mapping)
         kwargs["accept_token_num"].zero_()
 
     monkeypatch.setattr(module, "_FUSED_TOPK_TOPP_AVAILABLE", False)
@@ -141,7 +146,13 @@ def test_verify_gathers_recorded_rows_and_selects_the_draft_prob_rule(
     assert draft.shape == (2, N, VOCAB)
     assert torch.equal(draft, recorded[[4, 1]])
     # The gather lands in the persistent buffer the captured graph records.
-    assert draft.data_ptr() == backend._draft_probs_gather_buf.data_ptr()
+    if module is ff:
+        assert draft.data_ptr() == backend._draft_probs_gather_buf.data_ptr()
+    else:
+        assert seen["draft_probs_arg"] is recorded
+        assert torch.equal(
+            seen["draft_pool_indices"], torch.tensor([4, 1], dtype=torch.int32)
+        )
     assert seen["target_probs"].shape == (2, N, VOCAB)
 
     # Without recorded distributions the target-only call is unchanged.
@@ -236,11 +247,18 @@ def test_verify_refuses_draft_probs_on_a_backend_built_without_the_flag(monkeypa
     assert "use_draft_prob" not in seen
 
 
-def test_gather_refuses_a_chain_width_the_buffer_was_not_sized_for(monkeypatch):
+@pytest.mark.parametrize("batch_order", [False, True])
+def test_gather_refuses_a_chain_width_the_buffer_was_not_sized_for(
+    monkeypatch, batch_order
+):
     backend = fi.FlashInferSamplingBackend(_config(enable=True))
     with pytest.raises(RuntimeError, match="geometry"):
-        backend._gather_draft_probs(
-            torch.zeros(POOL + 1, N + 1, VOCAB), torch.tensor([0, 1]), 2, N + 1
+        backend._prepare_draft_probs(
+            torch.zeros(POOL + 1, N + 1, VOCAB),
+            torch.tensor([0, 1]),
+            2,
+            N + 1,
+            batch_order=batch_order,
         )
 
 

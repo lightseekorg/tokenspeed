@@ -22,12 +22,14 @@
 model config, the process groups, the request length limits and the C++
 scheduler's config. The native host runs these steps during rank startup."""
 
+import json
 from collections.abc import Callable
 
 import torch
 from tokenspeed_engine.scheduler import (
     DiskConfig,
     PeerConfig,
+    SchedulerConfig,
     SharedL2Config,
     StorageConfig,
 )
@@ -38,6 +40,11 @@ from tokenspeed.runtime.execution.distributed_initializer import (
     DistributedConfig,
     DistributedInitializer,
 )
+from tokenspeed.runtime.layers.moe.utils import (
+    decode_tokens_per_rank,
+    gluon_petit_model_capacity,
+)
+from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
 from tokenspeed.runtime.utils.server_args import (
@@ -115,12 +122,24 @@ def load_model_config(
     quantization = server_args.quantization
     dtype = server_args.dtype
     revision = server_args.revision
+    model_override_args = server_args.hf_overrides
+    context_length = server_args.max_model_len
+    dflash = draft_of is not None and server_args.speculative_algorithm == "DFLASH"
+    if dflash:
+        # Target sets the context; draft capacity is checked against it below.
+        context_length = None
     if draft_of is not None:
         quantization = server_args.speculative_draft_model_quantization
         # A revision is a branch, tag, or commit of one repository, so only a
         # draft inside the target checkpoint can use the target's.
         if not server_args.draft_model_path_use_base:
             revision = server_args.speculative_draft_model_revision
+            # An independent draft owns its checkpoint's quantization metadata.
+            # Target overrides must not replace it or quantize a BF16 draft.
+            draft_overrides = json.loads(model_override_args)
+            if draft_overrides is not None:
+                draft_overrides.pop("quantization_config", None)
+                model_override_args = json.dumps(draft_overrides)
         if dtype == "auto":
             # A draft is fed the target's hidden states and borrows its
             # embedding and LM head, so the two dtypes have to agree.
@@ -129,13 +148,27 @@ def load_model_config(
         model_path,
         trust_remote_code=server_args.trust_remote_code,
         revision=revision,
-        context_length=server_args.max_model_len,
-        model_override_args=server_args.hf_overrides,
+        context_length=context_length,
+        model_override_args=model_override_args,
         dtype=dtype,
         quantization=quantization,
         server_args=server_args,
         is_draft_worker=draft_of is not None,
     )
+    if dflash:
+        # A DeepSeek YaRN draft covers its native table, whatever it declares.
+        hf_config = config.hf_config
+        rope_scaling = getattr(hf_config, "rope_parameters", None)
+        if rope_scaling is None:
+            rope_scaling = getattr(hf_config, "rope_scaling", None)
+        capacity = deepseek_yarn_native_positions(rope_scaling) or config.context_len
+        if capacity < draft_of.context_len:
+            raise ValueError(
+                f"DFlash draft covers {capacity} positions, but the target "
+                f"context is {draft_of.context_len} tokens."
+            )
+        config.context_len = draft_of.context_len
+        hf_config.dflash_target_context_len = draft_of.context_len
     if draft_of is not None:
         # Declared on every draft's config (a draft has no config class that
         # declares it). Only a draft with decode monokernels of a target they
@@ -187,6 +220,56 @@ def init_distributed(
     return DistributedInitializer.initialize(
         distributed_config, before_memory_profile=before_memory_profile
     )
+
+
+DEFAULT_CHUNKED_PREFILL_SIZE = 8192
+
+
+def resolve_chunked_prefill_size(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+) -> None:
+    """Fill an unset --chunked-prefill-size for the served models, then validate it.
+
+    With Gluon Petit the default is capped at its per-rank capacity, and an
+    explicit size or a decode batch above that capacity is refused.
+
+    Raises:
+        ValueError: With Gluon Petit, an explicit --chunked-prefill-size above
+            its per-rank capacity, or a decode batch (--max-num-seqs per
+            attention-DP rank times the speculative verify tokens) above it.
+    """
+    capacity = gluon_petit_model_capacity(server_args, model_config, draft_model_config)
+    if server_args.chunked_prefill_size is None:
+        server_args.chunked_prefill_size = (
+            DEFAULT_CHUNKED_PREFILL_SIZE
+            if capacity is None
+            else min(DEFAULT_CHUNKED_PREFILL_SIZE, capacity.max_tokens_per_rank)
+        )
+        # ServerArgs.validate ran before the size was filled in.
+        server_args.validate_chunked_prefill_size()
+    if capacity is None:
+        return
+    fits = (
+        f"Gluon Petit MegaMoE fits at most {capacity.max_tokens_per_rank} tokens "
+        f"per rank for {capacity.profile} at EP{server_args.mapping.moe.ep_size}"
+    )
+    if server_args.chunked_prefill_size > capacity.max_tokens_per_rank:
+        raise ValueError(
+            f"--chunked-prefill-size {server_args.chunked_prefill_size}: {fits}"
+        )
+    decode_tokens = decode_tokens_per_rank(
+        server_args.max_num_seqs,
+        server_args.mapping.attn.dp_size,
+        server_args.speculative_algorithm,
+        server_args.speculative_num_draft_tokens,
+    )
+    if decode_tokens > capacity.max_tokens_per_rank:
+        raise ValueError(
+            f"{fits}; the decode batch needs {decode_tokens} per rank; "
+            "reduce --max-num-seqs or --speculative-num-draft-tokens"
+        )
 
 
 def request_length_limits(
@@ -341,6 +424,7 @@ def scheduler_config_from_args(
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
         prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
         prefix_cache_gds_disk_block_costs=(
             [
@@ -357,4 +441,8 @@ def scheduler_config_from_args(
         shared_l2_config=shared_l2_config,
     )
     config.peer_config = peer_config
+    if server_args.short_prefill_aging == "wait-rounds":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitRounds
+    elif server_args.short_prefill_aging == "none":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.Disabled
     return config

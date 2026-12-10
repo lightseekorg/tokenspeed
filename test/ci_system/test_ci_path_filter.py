@@ -341,7 +341,7 @@ def test_nvidia_owned_paths_require_only_nvidia_groups(path):
     "path",
     [
         f"{KERNEL}/ops/layernorm/ascend.py",
-        "test/ci_system/install_triton_ascend.sh",
+        "test/ci_system/install_deps_npu.sh",
         "test/ci_system/npu/changes.py",
         "test/ci/npu/manifest.json",
         "test/ci/npu/tests/scatter-test.py",
@@ -389,10 +389,18 @@ def test_deleted_kernel_solution_file_keeps_its_vendor(tmp_path):
     [
         (["amd-mi35x-1gpu-test", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
         (["amd-mi450-1gpu", "amd-mi45x-cpu-test"], {"amd-mi450"}),
-        (["tokenspeed-npu-arm64"], set()),
-        (["tokenspeed-npu-arm64", "b200-1gpu"], {"nvidia-x86"}),
         (
-            ["tokenspeed-npu-arm64", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+            set(),
+        ),
+        (["tokenspeed-npu-arm64-1npu", "b200-1gpu"], {"nvidia-x86"}),
+        (
+            ["tokenspeed-npu-arm64-1npu", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
             {"amd-mi350", "amd-mi450"},
         ),
         (["b200-4gpu", "h100-1gpu"], {"nvidia-x86"}),
@@ -443,9 +451,9 @@ def test_unreadable_task_yaml_requires_every_group(tmp_path, text):
     [
         ["b200-1gpu"],
         ["gb200-4gpu"],
-        ["tokenspeed-npu-arm64"],
+        ["tokenspeed-npu-arm64-1npu"],
         ["amd-mi355-1gpu", "b200-1gpu"],
-        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64"],
+        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64-1npu"],
     ],
 )
 def test_unsupported_import_runners_fail_matrix_validation(tmp_path, labels):
@@ -470,6 +478,8 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
     ("path", "expected"),
     [
         ("test/ci/deepswe/run_deepswe.sh", set()),
+        (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
+        (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),
         ("test/ci/run_slurm.sh", {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
         (
             "test/ci_system/slurm_submit.py",
@@ -543,6 +553,13 @@ def test_workflow_classifies_the_checkout_after_installing_pyyaml(
     runner_group, workflow_path
 ):
     workflow = load_yaml(REPO_ROOT / workflow_path)
+    plan_job = workflow["jobs"].get("plan")
+    if plan_job is not None:
+        names = [step.get("name") for step in plan_job["steps"]]
+        assert names.index("Install plan dependency") < names.index("Plan tasks")
+        plan_step = plan_job["steps"][names.index("Plan tasks")]
+        assert f"--runner-group {runner_group}" in plan_step["run"]
+        return
     steps = next(
         job["steps"]
         for job in workflow["jobs"].values()

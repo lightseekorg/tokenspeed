@@ -44,10 +44,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
-from tokenspeed_kernel.platform import current_platform  # noqa: E402
-
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
-from tokenspeed.runtime.execution.drafter import dflash as drafter_module  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
 from tokenspeed.runtime.execution.drafter.speculative_sampling import (  # noqa: E402
     DraftProposalSampler,
@@ -79,12 +76,7 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
-# The flag's two replaced operators are verified on NVIDIA (H200, SM90); the
-# AMD registry has no batch-invariant BF16 dense GEMM to plan the K|V write.
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or current_platform().is_amd,
-    reason="the draft batch-invariance path is verified on NVIDIA GPUs",
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
 PROVIDER = "test_row_ordered_mm"
 HEADS = 32
@@ -145,8 +137,8 @@ HIDDEN = 2048
 ROWS = (1, 2, 8, 16, 64, 128, 256, 512)
 
 
-def _config(**overrides) -> PretrainedConfig:
-    fields = dict(
+def _config() -> PretrainedConfig:
+    return PretrainedConfig(
         hidden_size=HIDDEN,
         num_hidden_layers=2,
         num_attention_heads=HEADS,
@@ -162,8 +154,6 @@ def _config(**overrides) -> PretrainedConfig:
         sliding_window_sink=16,
         dflash_config={"target_layer_ids": [1, 2, 3, 4], "block_size": 8},
     )
-    fields.update(overrides)
-    return PretrainedConfig(**fields)
 
 
 def _build(config=None, **kwargs) -> DFlashDraftModel:
@@ -243,74 +233,120 @@ def test_the_per_layer_write_projects_with_the_planned_leaf(flag, count) -> None
     assert torch.equal(torch.cat([k, v], dim=-1), expected)
 
 
-def _stacked_projections(drafter: DFlash, monkeypatch) -> list[torch.Tensor]:
-    """What ``_write_native_cache_fused`` hands its scatter for each row count.
+class _WritePool:
+    """Per-layer ``[pages, page, heads, dim]`` K and V planes that the stacked
+    scatter and the per-layer ``set_kv_buffer`` both write, as the paged pool does."""
 
-    The scatter needs a real paged pool, so it is replaced; the projection it
-    receives is the object under test.
-    """
-    seen = []
-    monkeypatch.setattr(
-        drafter_module,
-        "_fused_norm_rope_stacked_scatter",
-        lambda proj, *args, **kwargs: seen.append(proj.clone()),
-    )
-    rows = _rows()
-    positions = torch.zeros(max(ROWS), dtype=torch.int64, device="cuda")
-    locs = torch.zeros(max(ROWS), dtype=torch.int32, device="cuda")
-    for count in ROWS:
-        drafter._write_native_cache_fused(
-            rows[:count].contiguous(), positions[:count], locs[:count]
+    PAGES = 4
+
+    def __init__(self, layers: int):
+        shape = (self.PAGES, 128, KV_HEADS, HEAD_DIM)
+        self.k = [
+            torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+            for _ in range(layers)
+        ]
+        self.v = [torch.zeros_like(plane) for plane in self.k]
+
+    def get_key_buffer(self, layer_id):
+        return self.k[layer_id]
+
+    def get_value_buffer(self, layer_id):
+        return self.v[layer_id]
+
+    def kv_write_target(self, layer_id, slots, write_mask):
+        from tokenspeed_kernel.ops.attention.prologue import HeadKVCache
+
+        assert write_mask is None
+        return HeadKVCache(self.k[layer_id], self.v[layer_id], None, slots)
+
+    def set_kv_buffer(self, layer, loc, cache_k, cache_v):
+        from tokenspeed_kernel.ops.kvcache.triton import store_kv_cache
+
+        store_kv_cache(
+            cache_k, cache_v, self.k[layer.layer_id], self.v[layer.layer_id], loc
         )
-    return seen
 
 
-def test_the_fused_write_projects_with_the_planned_leaf(flag, monkeypatch) -> None:
+def _written_rows(drafter: DFlash, count: int, *, decode_only: bool):
+    """The K and V rows ``_write_native_cache`` leaves for ``count`` context rows
+    when the round is ``decode_only`` (no prefill shares it) or not."""
+    layers = drafter.draft_model_runner.model.layers
+    pool = _WritePool(len(layers))
+    drafter.token_to_kv_pool = pool
+    # The GQA per-layer write takes no attention backend; it is only passed along.
+    drafter.attn_backend = None
+    drafter._init_fused_kv_helper()
+    rows = _rows()[:count]
+    taps = torch.zeros(
+        count,
+        drafter.draft_model_runner.model.context_in_features,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    # Positions inside one page of the pool and distinct, so every row is its own slot.
+    positions = torch.arange(count, device="cuda", dtype=torch.int64) + 5
+    slots = torch.arange(count, device="cuda", dtype=torch.int64)
+    model = drafter.draft_model_runner.model
+    # Hand both writes the same projected context rows: only the K|V write differs.
+    model.project_target_hidden = lambda _taps: rows
+    drafter._write_native_cache(taps, positions, slots, decode_only=decode_only)
+    # [layers, pages * page rows, heads, dim]: every row written, not only page 0.
+    flat = (
+        lambda planes: torch.stack(planes).flatten(1, 2)[:, :count].clone()
+    )  # noqa: E731
+    return flat(pool.k), flat(pool.v)
+
+
+def test_the_flag_writes_every_round_through_the_per_layer_path(flag) -> None:
+    """The stacked write rounds K once and the per-layer write rounds it after the
+    norm and again after the rotation, and a round takes the stacked one only when no
+    prefill shares it. With the flag on the fused write stays off."""
     drafter = _drafter()
     drafter._init_fused_kv_helper()
-    assert drafter._fused_kv_enabled
-    assert drafter._fused_kv_plan.kernel.name == PROVIDER
-    stacked = drafter._fused_kv_flat_weight
-    rows = _rows()
-    for count, seen in zip(
-        ROWS, _stacked_projections(drafter, monkeypatch), strict=True
-    ):
-        expected = row_ordered_mm(
-            rows[:count],
-            stacked,
-            None,
-            None,
-            torch.bfloat16,
-            alpha=None,
-            block_size=None,
-        )
-        assert torch.equal(seen.reshape(count, -1), expected), count
+    assert not drafter._fused_kv_enabled
 
 
-def test_the_fused_write_is_unplanned_without_the_flag(flag) -> None:
+def test_the_fused_write_stays_on_without_the_flag(flag) -> None:
     flag(False)
     drafter = _drafter()
     drafter._init_fused_kv_helper()
     assert drafter._fused_kv_enabled
-    assert drafter._fused_kv_plan is None
+
+
+@pytest.mark.parametrize("count", (1, 3, 8, 64, 512))
+def test_a_context_row_is_written_the_same_in_a_decode_round_and_a_mixed_round(
+    flag, count
+) -> None:
+    """``decode_only`` is ``num_extends == 0``: whether a prefill shares the round
+    must not change the bits a decode request's context rows leave in the cache."""
+    drafter = _drafter()
+    decode_k, decode_v = _written_rows(drafter, count, decode_only=True)
+    mixed_k, mixed_v = _written_rows(drafter, count, decode_only=False)
+    assert torch.equal(decode_v, mixed_v)
+    assert torch.equal(decode_k, mixed_k)
+
+
+def test_a_context_row_is_written_the_same_whatever_rows_ride_with_it(flag) -> None:
+    drafter = _drafter()
+    alone_k, alone_v = _written_rows(drafter, 1, decode_only=True)
+    for count in (2, 8, 64, 512):
+        k, v = _written_rows(drafter, count, decode_only=True)
+        assert torch.equal(k[:, :1], alone_k), count
+        assert torch.equal(v[:, :1], alone_v), count
 
 
 def test_no_batch_invariant_leaf_stops_the_launch_instead_of_slowing_it(
     flag, monkeypatch
 ) -> None:
-    """``_init_fused_kv_helper`` degrades to the per-layer write on any error
-    inside it, which is right for a pool or a layout the fusion cannot serve.
-    A flag whose GEMM has no batch-invariant leaf is not that: serving on
-    would break what the flag promises, so the planning error must reach the
-    launch."""
+    """A flag whose GEMM has no batch-invariant leaf must stop the launch when the
+    draft is built, not serve on with a library GEMM."""
 
     def no_leaf(**kwargs):
         raise NoKernelFoundError("no batch-invariant leaf")
 
-    drafter = _drafter()
-    monkeypatch.setattr(drafter_module, "plan_dense_gemm", no_leaf)
+    monkeypatch.setattr(model_module, "plan_dense_gemm", no_leaf)
     with pytest.raises(NoKernelFoundError):
-        drafter._init_fused_kv_helper()
+        _model()
 
 
 def test_the_draft_stays_reloadable_in_place(flag) -> None:
@@ -353,9 +389,9 @@ class _Cache:
         return self.v
 
 
-def _backend(*, is_draft: bool) -> MHAAttnBackend:
+def _backend(*, is_draft: bool, backend_name: str = "triton") -> MHAAttnBackend:
     spec = MHAConfig(
-        backend_name="triton",
+        backend_name=backend_name,
         num_attention_heads=HEADS,
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
@@ -377,11 +413,11 @@ def _backend(*, is_draft: bool) -> MHAAttnBackend:
     return MHAAttnBackend(config, spec, kernel_page_size=PAGE)
 
 
-def _block_decode(bs: int) -> torch.Tensor:
+def _block_decode(bs: int, backend_name: str = "triton") -> torch.Tensor:
     """The block rows of the first ``bs`` requests, decoded through the real
     attention backend of a block draft with a sliding window and a sink."""
     spec = MHAConfig(
-        backend_name="triton",
+        backend_name=backend_name,
         num_attention_heads=HEADS,
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
@@ -453,66 +489,94 @@ def test_the_flag_reaches_the_draft_backend_only(flag) -> None:
     assert not _backend(is_draft=False).batch_invariant
 
 
-def test_a_draft_solution_without_the_invariant_leaf_stops_the_launch(flag) -> None:
-    """The flag decodes through the Triton leaf, so a pinned solution that
-    cannot select it fails when the backend is built, not at the first
-    decode."""
-    spec = MHAConfig(
-        backend_name="flashinfer",
-        num_attention_heads=HEADS,
-        num_kv_heads=KV_HEADS,
-        head_dim=HEAD_DIM,
-        attn_tp_size=1,
+def _drafter_with(backend, *, name: str) -> DFlash:
+    """A drafter stub holding ``backend``, as the launch check sees it."""
+    drafter = DFlash.__new__(DFlash)
+    drafter.attn_backend = backend
+    drafter.draft_model_runner = SimpleNamespace(
+        server_args=SimpleNamespace(drafter_attention_backend=name)
     )
-    config = AttnConfig(
-        device="cuda",
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        context_len=CONTEXT,
-        max_bs=1,
-        max_resident_requests=1,
-        speculative_num_draft_tokens=8,
-        is_draft=True,
-        draft_block_decode=True,
-        components=(spec,),
+    return drafter
+
+
+def test_the_mha_backend_declares_it_reads_the_flag(flag) -> None:
+    """The drafter check trusts this declaration, so the backend that sets
+    ``batch_invariant`` from the flag is the one that makes it."""
+    assert MHAAttnBackend.supports_draft_forward_batch_invariance
+    assert _backend(is_draft=True).batch_invariant
+
+
+def test_a_backend_that_never_reads_the_flag_stops_the_launch(flag) -> None:
+    """``trtllm`` keeps its batch-dependent decode under the flag, with a K|V
+    plan and a write that already follow it, so the launch must not look right."""
+    drafter = _drafter_with(
+        SimpleNamespace(supports_draft_forward_batch_invariance=False), name="trtllm"
     )
-    with pytest.raises(ValueError, match="cannot select"):
-        MHAAttnBackend(config, spec, kernel_page_size=PAGE)
-    # Without the flag the same draft keeps its adaptive leaf.
+
+    with pytest.raises(ValueError, match="'trtllm'.*does not read the flag"):
+        drafter._validate_draft_forward_batch_invariance()
+
+
+@pytest.mark.parametrize(
+    "module,name",
+    [
+        ("paged.base", "PagedAttentionBackend"),
+        ("paged.trtllm", "TRTLLMMHAAttnBackend"),
+        ("paged.qsa", "QSAAttnBackend"),
+    ],
+)
+def test_only_the_leaf_that_reads_the_flag_declares_it(module, name) -> None:
+    """The drafter check trusts the declaration, so a leaf that does not read the
+    flag must say so: ``trtllm``, and QSA whose sparse decode skips the call sites."""
+    import importlib
+
+    cls = getattr(
+        importlib.import_module(
+            f"tokenspeed.runtime.layers.attention.backends.{module}"
+        ),
+        name,
+    )
+
+    assert not cls.supports_draft_forward_batch_invariance
+
+
+@pytest.mark.parametrize("backend_name", ["mha", "triton", "fa3", "fa4", "flashinfer"])
+def test_a_pinned_backend_is_accepted_exactly_when_its_decode_selects_a_kernel(
+    flag, backend_name
+) -> None:
+    """The one decode kernel declaring ``batch_invariant`` is Triton's, so a
+    backend pinned to another solution fails kernel selection at its first draft
+    decode. Its launch check must refuse it up front, not accept and then fail."""
+    try:
+        _block_decode(1, backend_name)
+        decodes = True
+    except NoKernelFoundError:
+        decodes = False
+    drafter = _drafter_with(
+        _backend(is_draft=True, backend_name=backend_name), name=backend_name
+    )
+
+    if decodes:
+        drafter._validate_draft_forward_batch_invariance()
+    else:
+        with pytest.raises(ValueError, match=f"{backend_name!r}.*cannot"):
+            drafter._validate_draft_forward_batch_invariance()
+    assert decodes == (backend_name in ("mha", "triton"))
+
+
+def test_a_backend_that_reads_the_flag_is_accepted(flag) -> None:
+    drafter = _drafter_with(_backend(is_draft=True), name="mha")
+
+    drafter._validate_draft_forward_batch_invariance()
+
+
+def test_without_the_flag_any_drafter_backend_is_accepted(flag) -> None:
     flag(False)
-    assert not MHAAttnBackend(config, spec, kernel_page_size=PAGE).batch_invariant
-
-
-def test_the_trtllm_draft_backend_is_refused(flag) -> None:
-    """The trtllm draft backend decodes through its own leaf, which the flag
-    cannot make batch invariant, so it stops the launch."""
-    from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
-        TRTLLMMHAAttnBackend,
+    drafter = _drafter_with(
+        SimpleNamespace(supports_draft_forward_batch_invariance=False), name="trtllm"
     )
 
-    spec = MHAConfig(
-        backend_name="trtllm",
-        num_attention_heads=HEADS,
-        num_kv_heads=KV_HEADS,
-        head_dim=HEAD_DIM,
-        attn_tp_size=1,
-    )
-    config = AttnConfig(
-        device="cuda",
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_cache_quant_method="none",
-        context_len=CONTEXT,
-        max_bs=1,
-        max_resident_requests=1,
-        speculative_num_draft_tokens=8,
-        is_draft=True,
-        draft_block_decode=True,
-        components=(spec,),
-    )
-    with pytest.raises(ValueError, match="trtllm backend has none"):
-        TRTLLMMHAAttnBackend(config, spec, kernel_page_size=128)
+    drafter._validate_draft_forward_batch_invariance()
 
 
 def test_a_batch_invariant_draft_builds(flag) -> None:
@@ -530,7 +594,9 @@ def test_a_batch_invariant_draft_builds(flag) -> None:
     ids=["a full-attention layer", "no layer types", "mla"],
 )
 def test_another_draft_structure_stops_the_launch(flag, change, reason) -> None:
-    config = _config(**change)
+    config = _config()
+    for name, value in change.items():
+        setattr(config, name, value)
     with pytest.raises(ValueError, match=reason):
         _build(config)
     # Without the flag the same draft builds: the limit belongs to the flag.

@@ -70,6 +70,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
     chain_table_width,
     check_chain_cost_domain,
+    check_cost_tp_size,
     first_rank_value,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import load_cost_data
@@ -262,8 +263,9 @@ class EagleHarness(Eagle4):
         if self.harness.sampled_trees:
             if not eagle_harness_sampled_trees_available():
                 raise ValueError(
-                    "EAGLE-Harness sampled trees need the CUDA build of the "
-                    "sampled-tree kernels; this platform runs greedy trees only"
+                    "EAGLE-Harness sampled trees need the sampled-tree kernels, "
+                    "which this platform does not register; it runs greedy "
+                    "trees only"
                 )
             self._allocate_sampled(max_bs, topk, depth, config.num_nodes, pool_nodes)
 
@@ -283,7 +285,6 @@ class EagleHarness(Eagle4):
             "round": torch.zeros((1,), dtype=torch.int64, device=device),
             "temperature": torch.zeros((max_bs,), dtype=torch.float32, device=device),
             "top_k": torch.ones((max_bs,), dtype=torch.int32, device=device),
-            "top_p": torch.ones((max_bs,), dtype=torch.float32, device=device),
         }
         self.runtime_states.init_draft_tree_q(num_nodes, num_slots, num_candidates)
 
@@ -349,8 +350,6 @@ class EagleHarness(Eagle4):
             tokens,
             scores,
             sampled["temperature"],
-            sampled["top_k"],
-            sampled["top_p"],
             self._sampled_q.q,
             self._sampled_q.q_ids,
             self._sampled_q.slot,
@@ -414,6 +413,10 @@ class EagleHarness(Eagle4):
                 device=self.device,
             )
         cost_dir = f"{harness.data_path}/cost"
+        first_rank_value(
+            lambda: check_cost_tp_size(harness.data_path, mapping.attn.tp_size),
+            file_group,
+        )
         cost_data = first_rank_value(lambda: load_cost_data(cost_dir), file_group)
         if harness.compute_intensity == "chain_intensity":
             check_chain_cost_domain(
@@ -559,7 +562,6 @@ class EagleHarness(Eagle4):
         pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
         top_k = sampled["top_k"][:bs]
         torch.index_select(pools.top_k, 0, pool_indices, out=top_k)
-        torch.index_select(pools.top_p, 0, pool_indices, out=sampled["top_p"][:bs])
         temperature = sampled["temperature"][:bs]
         torch.index_select(pools.temperature, 0, pool_indices, out=temperature)
         temperature.masked_fill_(top_k == 1, 0.0)

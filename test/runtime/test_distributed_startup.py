@@ -24,9 +24,11 @@ from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.distributed_initializer import (
     DistributedConfig,
     DistributedInitializer,
+    trtllm_workspace_groups,
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
@@ -129,3 +131,29 @@ def test_startup_arms_the_complete_selected_fusion_window(
     else:
         for group in groups:
             assert backend.trtllm_ar.capacities[group] == (expected_capacity, 8192)
+
+
+# (attn_tp, moe_tp, moe_ep) on 16 ranks: EP16 across two attention-TP8
+# replicas, pure DEP16, and TP16 with a shared attention/MoE group.
+@pytest.mark.parametrize(
+    "attn_tp,moe_tp,moe_ep,expected_sizes",
+    [(8, 1, 16, [16, 8]), (1, 1, 16, [16]), (16, 16, 1, [16])],
+)
+def test_workspace_groups_arm_in_the_same_role_order_on_every_rank(
+    attn_tp: int, moe_tp: int, moe_ep: int, expected_sizes: list[int]
+) -> None:
+    orders = []
+    for rank in range(16):
+        mapping = Mapping(
+            rank=rank,
+            world_size=16,
+            attn_tp_size=attn_tp,
+            moe_tp_size=moe_tp,
+            moe_ep_size=moe_ep,
+        )
+        groups = trtllm_workspace_groups(mapping)
+        assert all(rank in group for group in groups)
+        orders.append([len(group) for group in groups])
+    # Ranks of different attention replicas own different attention-TP
+    # groups, yet every rank arms the same sequence of group roles.
+    assert orders == [expected_sizes] * 16

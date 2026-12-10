@@ -67,6 +67,9 @@ if TYPE_CHECKING:
         TreeDraftInputs,
         TreeVerifyInputs,
     )
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
+    )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
         SoftmaxAttnConfig,
@@ -342,38 +345,41 @@ class CachePoolBinding:
         del slot
         return []
 
-    def bind_request_stop_flags(
-        self, stopped: torch.Tensor, request_ends: torch.Tensor
-    ) -> None:
-        """Share the request-end flags with the nodes that read them.
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        """Share the request-end stop flags with the nodes that read them.
 
         ``stopped`` is ``RuntimeStates.stopped``, one bool per request slot.
         The sampling epilogue sets it in the forward that ends a request,
-        before the decode commit runs. ``request_ends`` is the executor's
-        INT32 per-row report of a forward's requests (``apply_stop_conditions``
-        writes it in the sampling epilogue): a commit that cannot complete
-        the deferred decode state of a request that ended raises its row to
-        ``REQUEST_ENDED_INCOMPLETE``, and the control plane then stops rather
-        than publish it. The executor binds both once; their storage lives as
-        long as the executor. Broadcast to child backends; a node whose
-        commit leaves no deferred state ignores them.
+        before the decode commit runs. The executor binds it once; its storage
+        lives as long as the executor. Broadcast to child backends; a node
+        whose commit leaves no deferred state ignores it.
         """
         for child in self.child_backends():
-            child.bind_request_stop_flags(stopped, request_ends)
+            child.bind_request_stop_flags(stopped)
+
+    def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
+        """Bind the per-row device INT64 execution slots buffer; broadcast to children."""
+        for child in self.child_backends():
+            child.bind_execution_slots(execution_slots)
+
+    def reset_execution_workspace(
+        self, execution_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Clear execution-slot workspace for fresh rows on ``stream``; broadcast to children."""
+        for child in self.child_backends():
+            child.reset_execution_workspace(execution_slots, stream=stream)
 
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
         """Fold retraction victims' deferred decode state into their live blocks.
 
-        ``state_folds`` is the plan's ``state_folds``: per State group id in
-        ``deferred_decode_state_groups``, an ``(n, 2)`` int32 CPU tensor of
-        (request slot, page id), each a victim's live block, which its image
-        and every reader of the endpoint its retraction published read. The
-        data plane calls this on ``stream`` ahead of the plan's stores, device
-        copies, zeroing and forward. Broadcast to child backends; a node whose
-        pages always hold complete state does nothing. KDA folds each slot's
-        accepted decode records into the block.
+        ``state_folds`` maps each State group id in
+        ``deferred_decode_state_groups`` to an ``(n, 2)`` int32 CPU tensor of
+        (page id, execution slot). The data plane calls this on
+        ``stream`` ahead of the plan's stores, device copies, zeroing and
+        forward. Broadcast to child backends; a node whose pages always hold
+        complete state does nothing.
         """
         for child in self.child_backends():
             child.fold_deferred_state(state_folds, stream=stream)
@@ -542,6 +548,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
+    # This leaf reads --enable-draft-forward-batch-invariant and then decodes
+    # a draft's rows independently of the batch. Left False, the flag is
+    # never read: the launch would look right while the draft's decode
+    # attention stays batch-dependent, so a drafter refuses the pairing.
+    supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
         self.device = config.device
@@ -594,9 +605,20 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Post-load configuration hook (information unavailable at
         construction, e.g. sliding window sizes). Default: no-op."""
 
+    @contextmanager
+    def prefill_graph_scope(self):
+        """Keep per-forward scratch alive across encoder/narrowing/decoder replay."""
+        yield
+
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate static buffers the breakable prefill graphs bake.
         Default: no-op — attention stays eager at the break points."""
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: no-op."""
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate graph-stable target verify buffers and return their bytes.
@@ -635,6 +657,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     @property
     def prefill_metadata_is_capture_ready(self) -> bool:
         """Whether the current execution metadata supports a captured forward."""
+        return False
+
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether unused request slots can have zero scan tokens."""
         return False
 
     def admits_prefill_graph(
@@ -963,6 +990,22 @@ class AttentionBackend(CachePoolBinding, ABC):
         """
         return self.write_locations(layer, forward_mode)
 
+    def offloads_sparse_kv(self, layer: PagedAttention) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        del layer
+        return False
+
+    def sparse_kv_read_indices(
+        self, layer: PagedAttention, selection: torch.Tensor
+    ) -> torch.Tensor:
+        """Return prepared hot-buffer read slots for an offloaded layer.
+
+        Non-offloaded layers return ``selection`` unchanged. Offloaded layers
+        require a matching :meth:`prepare_sparse_kv_access` for the current step.
+        """
+        del layer
+        return selection
+
     # ------------------------------------------------------------------
     # PD / speculative side state
     # ------------------------------------------------------------------
@@ -970,6 +1013,17 @@ class AttentionBackend(CachePoolBinding, ABC):
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear model-specific restore state before remote cache admission."""
         del slot_indices
+
+    @property
+    def needs_remote_cache_admissions(self) -> bool:
+        """Whether remote landing needs request frontiers and destination page tables."""
+        return False
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        """Prepare before transfer. Slot-only backends keep their existing hook."""
+        self.prepare_remote_cache_slots(list(admissions))
 
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm model-specific hydration after a remote cache transfer succeeds."""

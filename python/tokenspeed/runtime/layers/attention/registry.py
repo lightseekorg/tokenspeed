@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -65,6 +66,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.base import (
 from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    OrdinaryRecipe,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
@@ -103,6 +107,8 @@ logger = logging.getLogger(__name__)
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -140,6 +146,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -298,9 +305,7 @@ _HYBRID_GDN_ARCHITECTURES = {
     "Qwen3_5ForConditionalGenerationNextN",
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForCausalLMNextN",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForCausalLMNextN",
+    *QWEN4_ARCHITECTURES,
 }
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
@@ -408,7 +413,7 @@ def _resolve_attn_side(
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
-            is_dspark=False,
+            is_dspark=any(a in _DSPARK_DRAFT_ARCHITECTURES for a in architectures),
             model_profile=model_config.model_profile,
         )
     text_config = getattr(hf_config, "text_config", hf_config)
@@ -434,6 +439,11 @@ def _resolve_attn_side(
         is_dspark=is_dspark,
         model_profile=None,
     )
+
+
+def resolve_model_linear_attention(model_config: ModelConfig) -> str | None:
+    """Resolve the linear-attention backend name from a profile or architecture."""
+    return _resolve_attn_side(model_config, requested_backend=None).linear_attention
 
 
 def _check_pd_support(
@@ -800,6 +810,17 @@ def _create_attn_config(
     # composed into config.components (consumers look them up by class via
     # ``component()``).
     linear_attn = _linear_attn_component(server_args, model_config, is_draft)
+    if not is_draft:
+        history_capacity = server_args.resolve_linear_attn_history_capacity(
+            resolve_model_linear_attention(model_config)
+            if linear_attn is not None
+            else None
+        )
+        if history_capacity is not None:
+            assert linear_attn is not None
+            linear_attn = dataclasses.replace(
+                linear_attn, history_capacity=history_capacity
+            )
     if linear_attn is not None:
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
@@ -909,6 +930,7 @@ def _kda_linear_attn_backend(
         config.component(SoftmaxAttnConfig),
         enable_prefill_graph=not server_args.disable_kda_prefill_graph,
         kda_backend=resolve_kda_backend(server_args.kda_backend.strip().lower()),
+        writes_state_checkpoints_in_forward=server_args.writes_state_checkpoints_in_forward,
     )
 
 
@@ -1258,7 +1280,10 @@ def _prepare_fixed_workspaces(
 
 # ---------- public API ----------
 def _narrow_spec_for_pp(
-    spec: CachePoolSpec, ownership: CacheLayerOwnership
+    spec: CachePoolSpec,
+    ownership: CacheLayerOwnership,
+    *,
+    device: torch.device | str | None = None,
 ) -> CachePoolSpec:
     """Chunk-pipeline stage: physically allocate only this stage's layers'
     planes. The logical geometry (parents, packing, page math) stays the
@@ -1276,7 +1301,7 @@ def _narrow_spec_for_pp(
         spec,
         memory_plan=memory_plan,
         storage_plan=plan_cache_storage(
-            memory_plan, spec.cache_group_specs, offload=offload
+            memory_plan, spec.cache_group_specs, offload=offload, device=device
         ),
     )
 
@@ -1339,8 +1364,9 @@ def _validate_unsharded_draft_storage(
 ) -> None:
     """A draft configured without KVP must not land in a page-sharded group.
 
-    Its K/V head rows cannot be transferred out of one by PD (ts-pd
-    layout/route.rs), and its attention reads every page as local.
+    Its attention reads every page as local. PD cannot transfer a GQA draft's
+    K/V head rows out of one (ts-pd layout/route.rs), and MLA DCP decode reads
+    no sliding window.
     """
     shard_counts = {
         group.group_id: group.shard_count for group in spec.cache_group_specs
@@ -1351,11 +1377,11 @@ def _validate_unsharded_draft_storage(
         if shard_counts[field.group_id] > 1:
             raise ValueError(
                 "--kv-parallel-size > 1 page-shards cache group "
-                f"{field.group_id!r}, which holds this draft's K/V head rows; "
-                "PD cannot transfer those from a page-sharded group. Launch "
-                "with --kv-parallel-size 1, or use a draft its recipe hosts "
-                "in an unsharded group (Kimi-K3: a GQA block draft whose every "
-                "layer slides)"
+                f"{field.group_id!r}, which holds the cache of a draft "
+                "configured without KVP (K/V head rows, or a sliding-window "
+                "MLA latent). Launch with --kv-parallel-size 1, or use a draft "
+                "its recipe hosts in an unsharded group (Kimi-K3: a block "
+                "draft whose every layer slides)"
             )
 
 
@@ -1602,7 +1628,7 @@ def create_attn_components(
     logical_plan = None
     if server_args.mapping.has_pp:
         logical_plan = spec.memory_plan
-        spec = _narrow_spec_for_pp(spec, layer_ownership)
+        spec = _narrow_spec_for_pp(spec, layer_ownership, device=config.device)
         target_spec = dataclasses.replace(target_spec, memory_plan=spec.memory_plan)
         if draft_view_spec is not None:
             draft_view_spec = dataclasses.replace(
@@ -1722,6 +1748,8 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=draft_model_config is None
+        and type(recipe) is OrdinaryRecipe,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),

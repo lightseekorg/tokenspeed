@@ -32,7 +32,14 @@ from tokenspeed_kernel.ops.kvcache.offload import (
     seed_rows,
 )
 
-from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadConfig
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import (
+    KVOffloadConfig,
+    metadata_element_size,
+)
+
+_INVALID_INDEX_FIELDS = frozenset(
+    {"keys", "miss_ids", "miss_dst", "indices", "current_full", "accepted_full"}
+)
 
 
 @dataclass
@@ -45,7 +52,7 @@ class OffloadField:
     seeded: torch.Tensor  # Per-request flag preventing repeated history preload.
     miss_ids: torch.Tensor  # Miss history IDs at first occurrences; -1 otherwise.
     miss_dst: torch.Tensor  # GPU destination rows paired with miss_ids.
-    indices: torch.Tensor  # Top-K GPU read rows, preserving order and duplicates.
+    indices: torch.Tensor  # Int32 Top-K read rows; order/duplicates are preserved.
     entry_dest: torch.Tensor  # GPU row per first selection occurrence (scratch).
     hash_keys: torch.Tensor  # Global hash IDs; empty when using a shared table.
     hash_owners: torch.Tensor  # Global hash owner indices; empty for shared tables.
@@ -98,8 +105,10 @@ class SparseKVOffload:
         self.write_done = torch.cuda.Event()
         self.requests: torch.Tensor | None = None
         self.valid_requests: torch.Tensor | None = None
+        self.valid_queries: torch.Tensor | None = None
         self.batch_size = 0
         self.execution_stream: torch.cuda.Stream | None = None
+
         for workspace in workspaces:
             name = workspace.field_id
             host = arena.field(name)
@@ -110,25 +119,15 @@ class SparseKVOffload:
             ):
                 raise ValueError("offloaded fields require contiguous pinned host rows")
 
-            def ints(n, fill=0):
-                return torch.full((n,), fill, dtype=torch.int32, device=arena.device)
-
+            # Initialize index buffers with the invalid-row sentinel.
             metadata = {
-                key: ints(
-                    count,
-                    (
-                        -1
-                        if key
-                        in {
-                            "keys",
-                            "miss_ids",
-                            "miss_dst",
-                            "indices",
-                            "current_full",
-                            "accepted_full",
-                        }
-                        else 0
+                key: torch.full(
+                    (count,),
+                    -1 if key in _INVALID_INDEX_FIELDS else 0,
+                    dtype=(
+                        torch.int64 if metadata_element_size(key) == 8 else torch.int32
                     ),
+                    device=arena.device,
                 )
                 for key, count in workspace.metadata
             }
@@ -165,34 +164,22 @@ class SparseKVOffload:
         if requests.numel() > self.config.request_slots:
             raise ValueError("batch exceeds offload admission capacity")
         self.batch_size = requests.numel()
-        with torch.cuda.stream(stream):
+        with torch.cuda.stream(self.execution_stream):
+            # Null and graph padding cannot install tags or copy KV.
             self.valid_requests = (requests > 0) & (
                 requests < self.config.request_slots - 1
             )
-            # Null and graph padding cannot install tags or copy KV.
             self.requests = torch.where(self.valid_requests, requests, 0)
+            self.valid_queries = (
+                self.valid_requests
+                if self.config.queries == 1
+                else self.valid_requests.repeat_interleave(self.config.queries)
+            )
             for state in self.fields.values():
                 state.prefetched = False
                 state.active_tokens = 0
 
-    def reset_requests(self, requests: torch.Tensor, *, stream: torch.cuda.Stream):
-        """Invalidate KV offloading slots when their history view is reset.
-
-        Used before PD landing reassigns a recycled request slot.
-        After PD, the scheduler waits for transfer completion before decode;
-        only then may the hot buffer be seeded from the new history.
-        """
-        # GPU fences preserve slot ownership without blocking the forward
-        # thread on unrelated requests' side-stream work.
-        stream.wait_stream(self.prefetch_stream)
-        stream.wait_stream(self.write_stream)
-        with torch.cuda.stream(stream):
-            for state in self.fields.values():
-                state.keys.view(self.config.request_slots, -1)[requests.long()] = -1
-                state.seeded[requests.long()] = 0
-                reset_lru(state.lru_slots, requests, hot=self.config.hot_tokens)
-
-    def seed(self, name, history_rows, hot_rows):
+    def seed(self, name, history_rows, hot_rows, *, stream=None):
         """Copy initial offloading history rows and install their hot tags.
 
         The GPU seed flags avoid reinitializing established request slots.
@@ -200,8 +187,12 @@ class SparseKVOffload:
         if name not in self.fields:
             return
         state = self.fields[name]
-        with torch.cuda.stream(self.execution_stream):
-            history_rows = torch.where(self.valid_requests[:, None], history_rows, -1)
+        target_stream = self.execution_stream if stream is None else stream
+        if target_stream is not self.execution_stream:
+            target_stream.wait_stream(self.execution_stream)
+
+        with torch.cuda.stream(target_stream):
+            # The kernel skips reads and writes for request slot zero.
             seed_rows(
                 state.host,
                 state.device,
@@ -211,8 +202,12 @@ class SparseKVOffload:
                 history_rows,
                 hot_rows,
             )
+        if target_stream is not self.execution_stream:
+            self.requests.record_stream(target_stream)
+            history_rows.record_stream(target_stream)
+            hot_rows.record_stream(target_stream)
 
-    def _prepare(self, state, positions, full):
+    def _prepare(self, state, positions, full, *, stream=None):
         """Install current-token history tags and reserve GPU write rows.
 
         This prepares offloading metadata, not the consumer's KV projection.
@@ -225,14 +220,14 @@ class SparseKVOffload:
             raise ValueError(
                 "offload query width differs from the configured verify width"
             )
-        with torch.cuda.stream(self.execution_stream):
+        target_stream = self.execution_stream if stream is None else stream
+        with torch.cuda.stream(target_stream):
             if not self.config.cyclic_tokens:
                 state.keys.view(self.config.request_slots, -1)[
                     :, self.config.hot_tokens :
                 ].index_fill_(0, self.requests.long(), -1)
-            full = torch.where(
-                self.valid_requests.repeat_interleave(self.config.queries), full, -1
-            )
+
+            full = torch.where(self.valid_queries, full, -1)
             state.current_full[:n].copy_(full)
             state.active_tokens = n
             current_slots(
@@ -254,14 +249,10 @@ class SparseKVOffload:
         order, and duplicates while coalescing physical loads internally.
         """
         n = topk.numel()
-        topk = torch.where(
-            self.valid_requests.repeat_interleave(self.config.queries)[:, None],
-            topk,
-            -1,
-        )
         with torch.profiler.record_function(f"kv_offload.swap_in.{name}"):
+            # The resolver returns invalid indices for request slot zero.
             materialize(
-                topk.contiguous(),
+                topk,
                 self.requests,
                 state.keys,
                 state.current_hot,
@@ -291,12 +282,18 @@ class SparseKVOffload:
         if not self.config.overlap or name not in self.fields:
             return
         state = self.fields[name]
-        self._prepare(state, positions, full)
+        # seed -> _prepare -> _load on prefetch_stream overlaps
+        # q_b_proj + w_kc on execution_stream before attention waits on ready.
         self.prefetch_stream.wait_stream(self.execution_stream)
         with torch.cuda.stream(self.prefetch_stream):
+            self._prepare(state, positions, full, stream=self.prefetch_stream)
             self._load(name, state, topk)
             state.ready.record()
+        self.requests.record_stream(self.prefetch_stream)
+        self.valid_queries.record_stream(self.prefetch_stream)
         topk.record_stream(self.prefetch_stream)
+        positions.record_stream(self.prefetch_stream)
+        full.record_stream(self.prefetch_stream)
         state.prefetched = True
 
     def resolve(self, name: str, topk, positions, full):
@@ -348,6 +345,24 @@ class SparseKVOffload:
         self.prefetch_stream.synchronize()
         self.write_stream.synchronize()
 
+    def reset_requests(self, requests: torch.Tensor, *, stream: torch.cuda.Stream):
+        """Invalidate KV offloading slots when their history view is reset.
+
+        Used before PD landing reassigns a recycled request slot.
+        After PD, the scheduler waits for transfer completion before decode;
+        only then may the hot buffer be seeded from the new history.
+        """
+        # GPU fences preserve slot ownership without blocking the forward
+        # thread on unrelated requests' side-stream work.
+        stream.wait_stream(self.prefetch_stream)
+        stream.wait_stream(self.write_stream)
+
+        with torch.cuda.stream(stream):
+            for state in self.fields.values():
+                state.keys.view(self.config.request_slots, -1)[requests.long()] = -1
+                state.seeded[requests.long()] = 0
+                reset_lru(state.lru_slots, requests, hot=self.config.hot_tokens)
+
     def release_probe_storage(self) -> None:
         """Discard a quiesced probe's hot KV, metadata and prepared batch storage.
 
@@ -357,8 +372,8 @@ class SparseKVOffload:
         for state in self.fields.values():
             for buffer in state.device_buffers:
                 buffer.untyped_storage().resize_(0)
-        for buffer in (self.requests, self.valid_requests):
-            if buffer is not None:
+        for buffer in (self.requests, self.valid_requests, self.valid_queries):
+            if buffer is not None and buffer.untyped_storage().size() > 0:
                 buffer.untyped_storage().resize_(0)
 
     def clear(self):
@@ -367,3 +382,5 @@ class SparseKVOffload:
             state.seeded.zero_()
             reset_lru(state.lru_slots, None, hot=self.config.hot_tokens)
             state.device.zero_()
+            state.prefetched = False
+            state.active_tokens = 0

@@ -174,12 +174,21 @@ def _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_si
     hidden = hidden / attn_tp
 
     dbg("post_attn_comm")
+    # The fused all-reduce paths name the group only when the attention leg is
+    # a plain all-reduce.
+    assert (cm.post_attn_all_reduce_group(batch) is not None) == is_all_reduce
     hidden, residual = cm.post_attn_comm(hidden, residual, batch)
     dbg(f"post_attn_comm done, shape={hidden.shape}")
 
     dbg("pre_dense_comm")
+    keeps_rows = cm.pre_mlp_comm_keeps_rows(batch)
+    dense_input = hidden
     hidden = cm.pre_dense_comm(hidden, batch)
+    assert keeps_rows == (hidden is dense_input)
     dbg(f"pre_dense_comm done, shape={hidden.shape}")
+    assert (cm.post_mlp_all_reduce_group(batch) is not None) == (
+        mapping.dense.has_tp and cm.use_all_reduce(is_moe=False)
+    )
 
     hidden = hidden / dense_tp
 
@@ -380,7 +389,7 @@ def _qcp_main(rank: int, port: int) -> None:
     assert moe.gather_residual(mine, ctx) is mine
     assert moe.post_attn_comm(mine, mine, ctx) == (mine, mine)
     assert dense.post_final_norm_comm(mine, mine, ctx) == (mine, mine)
-    assert not moe.use_all_reduce_norm_fusion() and not moe.should_fuse(4)
+    assert not moe.use_all_reduce_norm_fusion(is_moe=True) and not moe.should_fuse(4)
 
     # MoE: gather the shards to every rank of the EP group (rank by rank,
     # the shard's gather order), apply this rank's "experts" (a per-rank

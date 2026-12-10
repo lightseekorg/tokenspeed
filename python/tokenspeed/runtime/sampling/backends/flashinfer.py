@@ -61,12 +61,23 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
     SpeculativeSamplingPools,
+    padded_sampling_rows,
+)
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    _FUSED_TOPK_TOPP_MIN_VOCAB,
+)
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    dspark_topk_topp_workspace_size as _dspark_topk_topp_workspace_size,
+)
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    renorm_dspark_probabilities as _renorm_dspark_probabilities,
 )
 from tokenspeed.runtime.sampling.backends.greedy import _verify_chain_greedy
 from tokenspeed.runtime.sampling.dp_sampling_config import (
     DpSamplingRuntimeConfig,
     slice_dp_vocab_mask,
 )
+from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
 )
@@ -105,8 +116,9 @@ def canonical_greedy_tokens(
     Returns:
         ``[bs]`` tokens in ``token_ids``' dtype.
     """
-    canonical = sampling_argmax(logits)
-    return torch.where(top_ks == 1, canonical.to(token_ids.dtype), token_ids)
+    greedy_rows = top_ks == 1
+    canonical = sampling_argmax(logits, active_mask=greedy_rows)
+    return torch.where(greedy_rows, canonical.to(token_ids.dtype), token_ids)
 
 
 def canonical_greedy_verify(
@@ -133,30 +145,22 @@ def canonical_greedy_verify(
             token is added), rewritten in place.
     """
     bs, n = candidates.shape
-    target_predict = sampling_argmax(logits).reshape(bs, n)
-    # The CUDA chain kernel writes only the accepted prefix and the bonus
-    # slot, but every slot is read (e.g. by the logprob gather): start from
-    # the argmax, which is what an accepted greedy slot holds anyway.
-    greedy_predict = target_predict.reshape(-1).to(predict.dtype)
-    greedy_index = torch.full_like(accept_index, -1)
-    greedy_length = torch.empty_like(accept_length)
+    greedy_positions = top_ks == 1
+    target_predict = sampling_argmax(logits, active_mask=greedy_positions).reshape(
+        bs, n
+    )
+    # Greedy rows need all target slots initialized for the logprob gather;
+    # the GPU mask leaves stochastic rows untouched, including rejected tails.
     _verify_chain_greedy(
-        predicts=greedy_predict,
-        accept_index=greedy_index,
-        accept_token_num=greedy_length,
+        predicts=predict,
+        accept_index=accept_index,
+        accept_token_num=accept_length,
         candidates=candidates.to(torch.int32),
         target_predict=target_predict,
         batch_size=bs,
         num_draft_tokens=n,
+        active_mask=greedy_positions.view(bs, n)[:, 0],
     )
-    greedy_rows = top_ks.view(bs, n)[:, 0] == 1
-    predict.copy_(
-        torch.where(greedy_rows.repeat_interleave(n), greedy_predict, predict)
-    )
-    accept_index.copy_(
-        torch.where(greedy_rows.unsqueeze(1), greedy_index, accept_index)
-    )
-    accept_length.copy_(torch.where(greedy_rows, greedy_length, accept_length))
 
 
 class FlashInferSamplingBackend(SamplingBackend):
@@ -222,12 +226,12 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._uses_legacy_coins = not self._dspark_sampling and (
             config.sampling_stream != "per-request" or config.draft_tree
         )
+        if self._uses_legacy_coins:
+            self._prefill_state = PrefillSamplingState(count_weights=None)
         self._init_dp_sampling(config)
         self._init_shared_buffers(config)
         self._init_pool_scalars(config)
-        self._tree_sampler = TreeRejectionSampler(
-            self.speculative_sampling_pools(), self._dp_max_pad_bs, config.device
-        )
+        self._tree_sampler = TreeRejectionSampler(self._dp_max_pad_bs, config.device)
         if _FUSED_TOPK_TOPP_AVAILABLE:
             # Pre-create the fused renorm side stream: cudaStreamCreate is
             # illegal inside capture, and verify() runs from the captured graph.
@@ -247,9 +251,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             self._dp_max_reqs_per_rank = config.max_bs
             return
 
-        self._dp_max_pad_bs = (
-            (config.max_bs + self._dp_tp_size - 1) // self._dp_tp_size
-        ) * self._dp_tp_size
+        self._dp_max_pad_bs = padded_sampling_rows(config.max_bs, self._dp_tp_size)
         self._dp_max_reqs_per_rank = self._dp_max_pad_bs // self._dp_tp_size
 
     def configure_dp_sampling(self, runtime: DpSamplingRuntimeConfig) -> None:
@@ -434,8 +436,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._accept_index_local_buf: torch.Tensor | None = None
         self._accept_length_local_buf: torch.Tensor | None = None
 
-        # The native chain verifier reads batch-ordered [bs,N,V] rows. The
-        # CuTe verifier addresses the RuntimeStates proposal pool directly.
+        # Block verification and the full backend need batch-ordered [bs,N,V]
+        # rows; native chain and CuTe verification read the proposal pool.
         self._draft_probs_gather_buf: torch.Tensor | None = None
         if config.enable_speculative_sampling:
             if config.vocab_size <= 0:
@@ -456,14 +458,16 @@ class FlashInferSamplingBackend(SamplingBackend):
             (max_pad_bs,), dtype=torch.int32, device=config.device
         )
 
-    def _gather_draft_probs(
+    def _prepare_draft_probs(
         self,
         draft_probs: torch.Tensor,
         pool_indices: torch.Tensor,
         bs: int,
         num_tokens_per_req: int,
+        *,
+        batch_order: bool,
     ) -> torch.Tensor:
-        """Batch-order the recorded draft distributions for this verify.
+        """Validate recorded distributions and optionally gather batch rows.
 
         Args:
             draft_probs: ``[pool_rows, N, V]`` fp32 ``RuntimeStates.draft_probs``.
@@ -471,9 +475,10 @@ class FlashInferSamplingBackend(SamplingBackend):
                 carry slot 0; their outputs are discarded).
             bs: Verify rows, padded under graph replay or DP sharding.
             num_tokens_per_req: The chain width N.
+            batch_order: Whether the verifier needs a contiguous batch copy.
 
         Returns:
-            The ``[bs, N, V]`` leading slice of the persistent gather buffer.
+            The batch-ordered gather buffer or the original read-only pool.
         """
         buf = self._draft_probs_gather_buf
         if buf is None:
@@ -487,6 +492,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                 f"{num_tokens_per_req} does not match the verify buffer "
                 f"{tuple(buf.shape[1:])}"
             )
+        if not batch_order:
+            return draft_probs
         out = buf[:bs]
         torch.index_select(draft_probs, 0, pool_indices, out=out)
         return out
@@ -599,6 +606,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         cpu_coins = torch.empty((bs, n), dtype=torch.float32, pin_memory=True)
         cpu_final = torch.empty((bs,), dtype=torch.float32, pin_memory=True)
 
+        assert self._prefill_state is not None
         for i, pool_idx in enumerate(request_pool_indices):
             gen = self._cpu_generator_per_slot[pool_idx]
             if gen is None:
@@ -606,6 +614,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                     f"sampling slot {pool_idx} was not initialized before "
                     "coin-buffer refill"
                 )
+            gen = self._prefill_state.generator_for_row(i, gen)
             cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
             cpu_final[i].uniform_(lo, 1.0, generator=gen)
 
@@ -779,6 +788,12 @@ class FlashInferSamplingBackend(SamplingBackend):
         vocab_mask = sampling_info.vocab_mask
         logits_layout_plan = getattr(logits_output, "logits_layout_plan", None)
         dp_sampling = logits_layout_plan is not None
+        synthetic = self.config.synthetic_acceptance_length is not None
+        synthetic_lengths = (
+            self.synthetic_lengths(candidates, sampling_info.batch_row_offset)
+            if synthetic
+            else None
+        )
 
         if dp_sampling:
             if self._dp_comm is None:
@@ -816,9 +831,15 @@ class FlashInferSamplingBackend(SamplingBackend):
                 pool_indices = torch.nn.functional.pad(
                     sampling_info.req_pool_indices, (0, pad_bs - effective_bs)
                 )[shard]
+                if synthetic_lengths is not None:
+                    synthetic_lengths = torch.nn.functional.pad(
+                        synthetic_lengths, (0, pad_bs - effective_bs), value=1
+                    )
             else:
                 candidates = candidates[shard]
                 pool_indices = sampling_info.req_pool_indices[shard]
+            if synthetic_lengths is not None:
+                synthetic_lengths = synthetic_lengths[shard]
             vocab_mask = slice_dp_vocab_mask(
                 vocab_mask,
                 full_bs=effective_bs,
@@ -935,15 +956,21 @@ class FlashInferSamplingBackend(SamplingBackend):
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.
                 predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-            # Draft-prob rule when the drafter recorded its distributions (the
-            # DP shard gathers its own rows); target-only otherwise.
+            # Chain verification reads DP-local slots directly; block verify
+            # still consumes a batch-ordered table.
             use_draft_prob = sampling_info.draft_probs is not None
+            block_path = self._block_verify and not synthetic
             draft_probs = (
-                self._gather_draft_probs(sampling_info.draft_probs, pool_indices, bs, n)
+                self._prepare_draft_probs(
+                    sampling_info.draft_probs,
+                    pool_indices,
+                    bs,
+                    n,
+                    batch_order=block_path,
+                )
                 if use_draft_prob
                 else None
             )
-            synthetic = self.config.synthetic_acceptance_length is not None
             if (self._block_verify or synthetic) and draft_probs is None:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
@@ -953,7 +980,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             # "synthetic": the standard draft-probability chain rule below runs
             # for its cost, then the forced lengths replace its outcome. The
             # block verifier is a different rejection method and is not run.
-            if self._block_verify and not synthetic:
+            if block_path:
                 block_speculative_sampling(
                     predicts=predict,
                     accept_index=accept_index,
@@ -979,6 +1006,11 @@ class FlashInferSamplingBackend(SamplingBackend):
                     threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
                     deterministic=per_request_stream or not dp_sampling,
                     use_draft_prob=use_draft_prob,
+                    draft_pool_indices=(
+                        self._req_pool_indices_for_kernels(pool_indices, bs)
+                        if use_draft_prob
+                        else None
+                    ),
                     reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
                 )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
@@ -991,13 +1023,16 @@ class FlashInferSamplingBackend(SamplingBackend):
                     accept_length=accept_length,
                 )
             if synthetic:
-                lengths = self.synthetic_lengths(
-                    candidates, sampling_info.batch_row_offset
-                )
                 self.write_synthetic_outputs(
                     candidates,
-                    self.sample_synthetic_targets(target_probs, lengths, final_coins),
-                    lengths,
+                    self.sample_synthetic_targets(
+                        target_probs,
+                        synthetic_lengths,
+                        pool_indices,
+                        self._seed_pool,
+                        sampling_info.valid_cache_lengths,
+                    ),
+                    synthetic_lengths,
                     predict,
                     accept_index,
                     accept_length,
@@ -1063,6 +1098,70 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         return predict, accept_length
 
+    def dspark_topk_topp_workspace_size(self, max_rows: int, vocab_size: int) -> int:
+        """Byte size of static scratch for in-place DSpark Top-K/Top-P renorm."""
+        return _dspark_topk_topp_workspace_size(
+            max_rows, vocab_size, device=self._temperature_pool.device
+        )
+
+    def renorm_dspark_probabilities(
+        self,
+        probs: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        *,
+        workspace: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Apply request Top-K / Top-P filtering to normalized DSpark probabilities.
+
+        Callers must pass probabilities whose ``top_k == 1`` rows are already
+        canonical one-hot argmax (lowest-index tie-broken):
+        ``fused_topk_topp_renorm(..., in_place_skip=True)`` and the
+        sub-1024-vocab fallback both leave ``top_k == 1`` rows untouched rather
+        than recomputing ``argmax`` from ``logits``.
+        """
+        return _renorm_dspark_probabilities(
+            probs,
+            top_ks,
+            top_ps,
+            workspace=workspace,
+            small_vocab_renorm=lambda p, k, top_p: self._apply_small_vocab_topk_topp(
+                p,
+                k,
+                top_p,
+                greedy_one_hot=p,
+                in_place=True,
+            ),
+        )
+
+    @staticmethod
+    def _apply_small_vocab_topk_topp(
+        probabilities: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        *,
+        greedy_one_hot: torch.Tensor | None,
+        logits: torch.Tensor | None = None,
+        in_place: bool,
+    ) -> torch.Tensor:
+        """Apply generic Top-K/Top-P renorm and pin greedy rows to one-hot argmax."""
+        filtered = top_p_renorm_prob(
+            top_k_renorm_prob(probabilities, top_ks), top_ps, is_deterministic=True
+        )
+        greedy = top_ks == 1
+        if greedy_one_hot is not None:
+            result = torch.where(greedy[:, None], greedy_one_hot, filtered)
+            if in_place and result.is_cuda:
+                probabilities.copy_(result)
+                return probabilities
+            return result
+        maximum = sampling_argmax(logits).view(-1, 1)
+        values = filtered.gather(1, maximum)
+        values = torch.where(greedy[:, None], 1.0, values)
+        filtered.mul_((~greedy)[:, None])
+        filtered.scatter_(1, maximum, values)
+        return filtered
+
     def _dspark_probabilities(self, logits, pool_indices):
         """Normalize the target and proposal with the same request filters."""
         if logits.shape[0] == 0:
@@ -1078,22 +1177,18 @@ class FlashInferSamplingBackend(SamplingBackend):
         probabilities = softmax(logits, temperature=temperatures)
         # Sub-tile vocabularies need the generic filter; the fused radix
         # implementation can leave those probability rows empty.
-        if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= 1024:
+        if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB:
             return fused_topk_topp_renorm(
                 probabilities, top_ks, top_ps, in_place_skip=False
             )
-        probabilities = top_p_renorm_prob(
-            top_k_renorm_prob(probabilities, top_ks), top_ps, is_deterministic=True
+        return self._apply_small_vocab_topk_topp(
+            probabilities,
+            top_ks,
+            top_ps,
+            greedy_one_hot=None,
+            logits=logits,
+            in_place=False,
         )
-        # Generic threshold filtering can retain tied maxima. A top-k=1
-        # request has the same canonical point mass as the fused filter.
-        greedy = top_ks == 1
-        maximum = sampling_argmax(logits).view(-1, 1)
-        values = probabilities.gather(1, maximum)
-        values = torch.where(greedy[:, None], 1.0, values)
-        probabilities.mul_((~greedy)[:, None])
-        probabilities.scatter_(1, maximum, values)
-        return probabilities
 
     def sample_dspark_proposals(
         self,
@@ -1212,11 +1307,36 @@ class FlashInferSamplingBackend(SamplingBackend):
         predict = self._predict_buf[: bs * n]
         path = self._accept_index_buf[: bs * n].view(bs, n)
         accept_length = self._accept_length_buf[:bs]
+        temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
+            sampling_info.req_pool_indices,
+            temperature=self._temperature_pool,
+            top_k=self._top_k_pool,
+            top_p=self._top_p_pool,
+            n=n,
+        )
+        # The target p': the softmax at the request's temperature, cut to its
+        # top-k and top-p and renormalized (a row that cuts nothing keeps its
+        # softmax values). The unfused cut reads every row, so only the fused
+        # one lets greedy rows skip the softmax and the cut.
+        probs = softmax(
+            logits,
+            temperature=temperatures,
+            skip_greedy_top_ks=top_ks if _FUSED_TOPK_TOPP_AVAILABLE else None,
+        )
+        if _FUSED_TOPK_TOPP_AVAILABLE:
+            probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
+        else:
+            cut = top_k_renorm_prob(probs, top_ks)
+            cut = top_p_renorm_prob(cut, top_ps, is_deterministic=True)
+            uncut = (top_ks >= probs.shape[1]) & (top_ps >= 1.0)
+            probs = torch.where(uncut[:, None], probs, cut)
         self._tree_sampler(
+            probs,
             logits,
             candidates,
             tree,
             sampling_info.req_pool_indices,
+            top_ks,
             coins=self._coins_buf[row0 : row0 + bs, :n],
             final_coins=self._final_coins_buf[row0 : row0 + bs],
             path=path,

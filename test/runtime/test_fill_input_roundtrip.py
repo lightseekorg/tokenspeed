@@ -42,6 +42,7 @@ from tokenspeed_engine.scheduler import (
 from tokenspeed.runtime.execution import input_buffer
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -173,6 +174,8 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert len(op.request_ids) == 2
     _fill(ib, runtime, op)
     assert ib.all_extends_mid_chunk is False
+    assert list(op.execution_slot_fresh) == [True, False]
+    assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
 def test_tokens_and_extend_facts_land_intact(buffers):
@@ -205,6 +208,26 @@ def test_tokens_and_extend_facts_land_intact(buffers):
     assert ib.input_ids_buf[total:].tolist() == [1] * (ib.max_num_tokens - total)
 
 
+def test_draft_ids_take_media_substitutes_and_target_ids_keep_hashes(buffers):
+    ib, runtime = buffers
+    image = MultimodalDataItem(modality=Modality.IMAGE, hash=7)
+    audio = MultimodalDataItem(modality=Modality.AUDIO, hash=8)
+    image.set_pad_value()
+    audio.set_pad_value()
+    ib.set_mm_pad_substitute_ids(
+        {Modality.IMAGE: 9, Modality.AUDIO: 10}, vocab_size=VOCAB_SIZE
+    )
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    tokens = [30, image.pad_value, image.pad_value, audio.pad_value, 31]
+    _submit(scheduler, "a", tokens)
+    op = scheduler.next_execution_plan().forward[0]
+    total = _fill(ib, runtime, op)
+
+    assert ib.input_ids_buf[:total].tolist() == tokens
+    assert ib.shifted_prefill_ids_buf[:total].tolist() == [9, 9, 10, 31, -1]
+    assert op.shifted_input_ids.tolist() == tokens[1:] + [-1]
+
+
 def test_shorter_chunk_clears_previous_token_tail(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=8, mixed=False)
@@ -228,6 +251,11 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     """A graph replays padded rows too; their state writes land on the sink
     row, whatever a previous, larger batch left in the buffer."""
     ib, runtime = buffers
+    pad = ib.execution_slot_padding
+    assert pad == MAX_BS + 1
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0
+
     scheduler = _scheduler(token_budget=32, mixed=False)
     for rid in ("a", "b"):
         _submit(scheduler, rid, [300, 301, 302, 303])
@@ -240,3 +268,15 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     rows = ib.state_write_req_pool_indices_buf.tolist()
     assert rows[:2] == list(op.request_pool_indices)
     assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+    assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [pad] * (
+        MAX_BS - 2
+    )
+    assert ib.req_pool_indices_buf.tolist() == list(op.request_pool_indices) + [0] * (
+        MAX_BS - 2
+    )
+    assert ib.fresh_execution_slots().numel() == 0
+
+    ib.fill_dummy_decode_buffers(batch_size=1, total_tokens=1)
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0

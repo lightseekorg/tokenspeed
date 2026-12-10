@@ -55,6 +55,58 @@ def _kpool_cache_views(
     return values.view(torch.float8_e4m3fn), scales.view(index_k_scale_dtype())
 
 
+def _select_prefill_pools(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    pool_workspace_slots: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    max_num_pools: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    max_logits_bytes: int | None,
+) -> torch.Tensor:
+    """Request-local prefill pool ids; rows of at most ``topk_pools`` pools
+    are left unset, as the expansion takes every pool of such a row."""
+    if max_num_pools <= topk_pools:
+        return torch.empty((q.shape[0], topk_pools), dtype=torch.int32, device=q.device)
+
+    # Rows that select every pool above do not need the native scoring backend.
+    from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
+        deep_gemm_dsa_prefill_topk,
+    )
+
+    values, scales = _kpool_cache_views(pooled_k_cache, page_size, q.shape[-1])
+    pages = torch.div(pool_workspace_slots, page_size, rounding_mode="floor")
+    rows = torch.remainder(pool_workspace_slots, page_size)
+    workspace_indices, _ = deep_gemm_dsa_prefill_topk(
+        q,
+        weights,
+        pool_workspace_slots,
+        row_starts,
+        row_ends,
+        topk=topk_pools,
+        softmax_scale=softmax_scale,
+        index_k_fp8=values[pages, rows],
+        index_k_scale=scales[pages, rows],
+        max_logits_bytes=max_logits_bytes,
+        max_seqlen_k=max(max_num_pools, 1),
+        logits_dtype=torch.float32,
+    )
+    return (
+        torch.where(
+            workspace_indices >= 0,
+            workspace_indices - row_starts.unsqueeze(1),
+            workspace_indices,
+        )
+        .to(torch.int32)
+        .contiguous()
+    )
+
+
 if current_platform().is_hopper_plus:
 
     @register_kernel(
@@ -148,61 +200,21 @@ if current_platform().is_hopper_plus:
                     f"{name} must have {num_tokens} entries, got {tensor.numel()}"
                 )
 
-        max_num_pools = int(max_num_pools)
-        if max_num_pools <= int(topk_pools):
-            pool_indices = torch.empty(
-                (num_tokens, int(topk_pools)),
-                dtype=torch.int32,
-                device=device,
-            )
-            return expand_kpool_to_flat_kv(
-                pool_indices,
-                causal_lens,
-                req_ids,
-                kv_block_table,
-                pool_size=int(pool_size),
-                kv_page_size=int(kv_page_size),
-                append_tail=append_tail,
-                out=out,
-                lens_out=lens_out,
-            )
-
-        # The all-pools path above does not need the native scoring backend.
-        from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
-            deep_gemm_dsa_prefill_topk,
-        )
-
-        values, scales = _kpool_cache_views(
-            pooled_k_cache,
-            int(page_size),
-            q.shape[-1],
-        )
-        pages = torch.div(pool_workspace_slots, int(page_size), rounding_mode="floor")
-        rows = torch.remainder(pool_workspace_slots, int(page_size))
-        index_k_fp8 = values[pages, rows]
-        index_k_scale = scales[pages, rows]
-
-        workspace_indices, _ = deep_gemm_dsa_prefill_topk(
+        pool_indices = _select_prefill_pools(
             q,
+            pooled_k_cache,
             weights,
             pool_workspace_slots,
             row_starts,
             row_ends,
-            topk=int(topk_pools),
+            max_num_pools=int(max_num_pools),
+            page_size=int(page_size),
+            topk_pools=int(topk_pools),
             softmax_scale=softmax_scale,
-            index_k_fp8=index_k_fp8,
-            index_k_scale=index_k_scale,
             max_logits_bytes=max_logits_bytes,
-            max_seqlen_k=max(max_num_pools, 1),
         )
-        valid = workspace_indices >= 0
-        pool_indices = torch.where(
-            valid,
-            workspace_indices - row_starts.unsqueeze(1),
-            workspace_indices,
-        ).to(torch.int32)
         return expand_kpool_to_flat_kv(
-            pool_indices.contiguous(),
+            pool_indices,
             causal_lens,
             req_ids,
             kv_block_table,
@@ -211,4 +223,67 @@ if current_platform().is_hopper_plus:
             append_tail=append_tail,
             out=out,
             lens_out=lens_out,
+        )
+
+    @register_kernel(
+        "attention",
+        "kpool_prefill_select_pools",
+        name="deep_gemm_kpool_prefill_select_pools",
+        solution="deep_gemm",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 0),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
+        traits={
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({16, 64}),
+            "pool_size": frozenset({4}),
+            "topk_pools": frozenset({512, 1024, 2048}),
+            "has_prefill_plan": frozenset({True}),
+            "index_k_format": frozenset({"fp8_scaled"}),
+            "score_activation": frozenset({"relu"}),
+            "topk_layout": frozenset({"pool_ids"}),
+        },
+        priority=Priority.PERFORMANT,
+    )
+    def deep_gemm_kpool_prefill_select_pools(
+        q: torch.Tensor,
+        pooled_k_cache: torch.Tensor,
+        weights: torch.Tensor,
+        index_block_table: torch.Tensor,
+        *,
+        req_ids: torch.Tensor,
+        causal_lens: torch.Tensor,
+        pool_workspace_slots: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        max_num_pools: int,
+        pool_size: int,
+        page_size: int,
+        topk_pools: int,
+        softmax_scale: float,
+        apply_relu: bool,
+        max_logits_bytes: int | None,
+    ) -> torch.Tensor:
+        """Planned KPool pool selection with DeepGEMM scoring and TRT-LLM
+        top-k, without the FlatKV expansion (``kpool_prefill_select_pools``)."""
+        del index_block_table, req_ids, causal_lens, pool_size
+        if not apply_relu:
+            raise ValueError("DeepGEMM KPool prefill requires apply_relu=True")
+        if not q.is_cuda:
+            raise RuntimeError("DeepGEMM KPool prefill requires CUDA tensors")
+        device = q.device
+        return _select_prefill_pools(
+            q,
+            pooled_k_cache,
+            weights,
+            pool_workspace_slots.to(device=device, dtype=torch.int64).contiguous(),
+            row_starts.to(device=device, dtype=torch.int32).contiguous(),
+            row_ends.to(device=device, dtype=torch.int32).contiguous(),
+            max_num_pools=int(max_num_pools),
+            page_size=int(page_size),
+            topk_pools=int(topk_pools),
+            softmax_scale=softmax_scale,
+            max_logits_bytes=max_logits_bytes,
         )

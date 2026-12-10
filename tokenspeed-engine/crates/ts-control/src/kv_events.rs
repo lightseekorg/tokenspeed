@@ -30,14 +30,17 @@
 //! sequence -1.
 
 use std::{
-    collections::VecDeque,
-    sync::mpsc as std_mpsc,
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{BuildHasher, Hasher},
+    ops::ControlFlow,
+    sync::{mpsc as std_mpsc, Arc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
-use ts_scheduler::{profile, KvEventBatch, KvEventMedium};
+use parking_lot::Mutex;
+use ts_scheduler::{profile, KvEvent, KvEventBatch, KvEventColumns, KvEventMedium};
 use zeromq::{PubSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqError, ZmqMessage};
 
 mod stats;
@@ -48,8 +51,32 @@ pub use stats::{KvEventProgress, KvEventStats};
 /// (`ZmqEventPublisher.SHUTDOWN_TIMEOUT`).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Portion of [`SHUTDOWN_TIMEOUT`] reserved for graceful queue draining before
+/// cancelling an in-flight stalled PUB send so socket/runtime teardown still
+/// completes inside the 1s shutdown budget.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Minimum grace window given to `ts-kv-replay` teardown during `Drop` even if
+/// a stalled PUB peer consumed the entire [`SHUTDOWN_TIMEOUT`] budget.
+const REPLAY_JOIN_MIN_GRACE: Duration = Duration::from_millis(50);
+
 /// The replay stream's end marker.
 const END_SEQ: [u8; 8] = (-1i64).to_be_bytes();
+
+/// Per-frame send timeout on the dedicated replay thread so a stalled replay
+/// client cannot hold up queued replay requests indefinitely.
+const REPLAY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Total wall-clock budget per replay request so a slowly draining peer cannot
+/// keep resetting the per-frame timeout and starve healthy replay clients.
+const REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Initial backoff after a `RouterSocket::recv` error on `ts-kv-replay` so a
+/// persistently failing socket cannot spin at 100% CPU or flood logs.
+const REPLAY_RECV_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+
+/// Upper bound on exponential backoff between consecutive replay `recv` errors.
+const REPLAY_RECV_ERROR_BACKOFF_MAX: Duration = Duration::from_millis(200);
 
 /// A publisher that could not start.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +90,9 @@ pub enum KvEventsError {
     /// The endpoint is not one this publisher serves.
     #[error("KV event publisher: unsupported endpoint {0}")]
     Endpoint(String),
+    /// An environment-configured KV event knob is malformed or out of range.
+    #[error("KV event publisher configuration: {0}")]
+    Config(String),
 }
 
 /// `KVEventsConfig`'s publishing fields.
@@ -102,28 +132,583 @@ pub fn offset_endpoint_port(endpoint: &str, dp_rank: i64) -> Result<String, KvEv
 }
 
 /// The medium of a Host event, as vLLM's events name the pinned Host cache.
+#[cfg(test)]
 const MEDIUM_HOST: &str = "CPU_PINNED";
 /// The medium of a Disk tier event, as routers name local disk.
+#[cfg(test)]
 const MEDIUM_DISK: &str = "DISK";
+
+/// Pre-encoded msgpack fixstr tags matching `Encoder::str` byte for byte.
+const TAG_BLOCK_STORED: &[u8] = b"\xabBlockStored";
+const TAG_BLOCK_REMOVED: &[u8] = b"\xacBlockRemoved";
+const TAG_MEDIUM_HOST: &[u8] = b"\xaaCPU_PINNED";
+const TAG_MEDIUM_DISK: &[u8] = b"\xa4DISK";
+
+/// Default maximum blocks merged into one wire `BlockStored` or `BlockRemoved`
+/// event (aligned with Dynamo's `DEFAULT_MAX_BATCH_BLOCKS = 128`).
+///
+/// Override via `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` (`0` or `1` disables
+/// coalescing; valid range `0..=1024`).
+pub const DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS: usize = 128;
+const MAX_KV_EVENT_COALESCE_MAX_BLOCKS: usize = 1024;
+
+fn parse_kv_event_coalesce_max_blocks_value(raw: &str) -> Result<usize, String> {
+    let parsed = raw.trim().parse::<usize>().map_err(|_| {
+        format!(
+            "TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS must be an integer in 0..={MAX_KV_EVENT_COALESCE_MAX_BLOCKS} (0 or 1 disables coalescing), got {raw:?}"
+        )
+    })?;
+    if parsed > MAX_KV_EVENT_COALESCE_MAX_BLOCKS {
+        return Err(format!(
+            "TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS must be an integer in 0..={MAX_KV_EVENT_COALESCE_MAX_BLOCKS} (0 or 1 disables coalescing), got {parsed}"
+        ));
+    }
+    Ok(parsed.max(1))
+}
+
+fn kv_event_coalesce_max_blocks_from_env() -> Result<usize, KvEventsError> {
+    match std::env::var("TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS") {
+        Ok(raw) => parse_kv_event_coalesce_max_blocks_value(&raw).map_err(KvEventsError::Config),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS),
+        Err(error) => Err(KvEventsError::Config(format!(
+            "TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS: {error}"
+        ))),
+    }
+}
+
+#[inline]
+fn encode_medium(encoder: &mut ts_wire::msgpack::Encoder, medium: KvEventMedium) {
+    // vLLM's layout: nil is the GPU cache.
+    match medium {
+        KvEventMedium::Device => encoder.nil(),
+        KvEventMedium::Host => encoder.raw_bytes(TAG_MEDIUM_HOST),
+        KvEventMedium::Disk => encoder.raw_bytes(TAG_MEDIUM_DISK),
+    }
+}
+
+#[inline]
+fn medium_slot(medium: KvEventMedium) -> u8 {
+    match medium {
+        KvEventMedium::Device => 0,
+        KvEventMedium::Host => 1,
+        KvEventMedium::Disk => 2,
+    }
+}
+
+/// Fast non-cryptographic hasher for internal `(medium_slot, u64_hash)` and
+/// `u64` lookup tables. Keys still compare by exact equality.
+#[derive(Default)]
+struct FastHash(u64);
+
+impl Hasher for FastHash {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(value);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        let mut x = value ^ self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        self.0 = x;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct BuildFastHash;
+
+impl BuildHasher for BuildFastHash {
+    type Hasher = FastHash;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHash(0)
+    }
+}
+
+trait EventSource<'a> {
+    fn len(&self) -> usize;
+    fn is_stored(&self, index: usize) -> bool;
+    fn get(&self, index: usize) -> KvEvent<'a>;
+}
+
+impl<'a> EventSource<'a> for KvEventColumns<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        KvEventColumns::len(self)
+    }
+
+    #[inline]
+    fn is_stored(&self, index: usize) -> bool {
+        KvEventColumns::is_stored(self, index)
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> KvEvent<'a> {
+        KvEventColumns::get(self, index)
+    }
+}
+
+#[cfg(test)]
+impl<'a> EventSource<'a> for [KvEvent<'a>] {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn is_stored(&self, index: usize) -> bool {
+        self[index].stored
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> KvEvent<'a> {
+        self[index]
+    }
+}
+
+#[cfg(test)]
+enum WireEvent {
+    Removed {
+        medium: KvEventMedium,
+        hashes: Vec<u64>,
+    },
+    Stored {
+        medium: KvEventMedium,
+        parent: Option<u64>,
+        hashes: Vec<u64>,
+        total_tokens: usize,
+    },
+}
+
+/// Chain length at which duplicate-hash tracking promotes from linear scan over
+/// linked events to a pooled `HashSet<u64>`, avoiding per-chain heap
+/// allocations for standalone and short chains.
+const STORED_CHAIN_SEEN_SET_THRESHOLD: usize = 16;
+
+const NO_NEXT: u32 = u32::MAX;
+const NO_SEEN_SET: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+enum WireEventRef {
+    Removed {
+        medium: KvEventMedium,
+        start: usize,
+        len: usize,
+    },
+    Stored {
+        chain_idx: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct StoredChainMeta {
+    medium: KvEventMedium,
+    has_parent: bool,
+    parent: u64,
+    block_size: i32,
+    head_ev: u32,
+    tail_ev: u32,
+    hash_count: usize,
+    token_count: usize,
+    seen_pool_idx: u32,
+}
+
+/// Reusable scratch buffers for zero-per-chain-allocation per-round coalescing.
+#[derive(Default)]
+struct CoalesceScratch {
+    wire_events: Vec<WireEventRef>,
+    removed_hashes: Vec<u64>,
+    chains: Vec<StoredChainMeta>,
+    next_ev: Vec<u32>,
+    open_tail: HashMap<(u8, u64), u32, BuildFastHash>,
+    seen_pool: Vec<HashSet<u64, BuildFastHash>>,
+    seen_free: Vec<u32>,
+    seen_used: usize,
+    multi_hash_seen: HashSet<u64, BuildFastHash>,
+}
+
+impl CoalesceScratch {
+    fn reset_seen_pool(&mut self) {
+        for set in &mut self.seen_pool[..self.seen_used] {
+            set.clear();
+        }
+        self.seen_free.clear();
+        self.seen_used = 0;
+    }
+
+    fn alloc_seen_set(&mut self, capacity: usize) -> u32 {
+        if let Some(idx) = self.seen_free.pop() {
+            let set = &mut self.seen_pool[idx as usize];
+            set.clear();
+            if set.capacity() < capacity {
+                set.reserve(capacity);
+            }
+            return idx;
+        }
+        let idx = self.seen_used;
+        self.seen_used += 1;
+        if idx == self.seen_pool.len() {
+            self.seen_pool
+                .push(HashSet::with_capacity_and_hasher(capacity, BuildFastHash));
+        } else {
+            let set = &mut self.seen_pool[idx];
+            set.clear();
+            if set.capacity() < capacity {
+                set.reserve(capacity);
+            }
+        }
+        idx as u32
+    }
+
+    #[inline]
+    fn release_seen_set(&mut self, chain_idx: usize) {
+        let seen_idx = self.chains[chain_idx].seen_pool_idx;
+        if seen_idx != NO_SEEN_SET {
+            self.chains[chain_idx].seen_pool_idx = NO_SEEN_SET;
+            self.seen_free.push(seen_idx);
+        }
+    }
+
+    fn has_unique_store_hashes(&mut self, parent: Option<u64>, block_hashes: &[u64]) -> bool {
+        if let [h] = block_hashes {
+            return parent != Some(*h);
+        }
+        self.multi_hash_seen.clear();
+        if let Some(p) = parent {
+            self.multi_hash_seen.insert(p);
+        }
+        block_hashes.iter().all(|&h| self.multi_hash_seen.insert(h))
+    }
+
+    fn is_coalesceable_store(&mut self, event: &KvEvent<'_>) -> bool {
+        let Ok(block_size) = usize::try_from(event.block_size) else {
+            return false;
+        };
+        if block_size == 0 || event.block_hashes.is_empty() {
+            return false;
+        }
+        if event.block_hashes.len().checked_mul(block_size) != Some(event.token_ids.len()) {
+            return false;
+        }
+        let parent = event.has_parent.then_some(event.parent_block_hash);
+        self.has_unique_store_hashes(parent, event.block_hashes)
+    }
+
+    fn chain_contains_hash_linear<'a, S: EventSource<'a> + ?Sized>(
+        next_ev: &[u32],
+        chain: &StoredChainMeta,
+        raw: &S,
+        hash: u64,
+    ) -> bool {
+        if chain.has_parent && chain.parent == hash {
+            return true;
+        }
+        let mut cur = chain.head_ev;
+        while cur != NO_NEXT {
+            if raw.get(cur as usize).block_hashes.contains(&hash) {
+                return true;
+            }
+            cur = next_ev[cur as usize];
+        }
+        false
+    }
+
+    fn promote_seen_set<'a, S: EventSource<'a> + ?Sized>(
+        &mut self,
+        chain_idx: usize,
+        raw: &S,
+        max_blocks: usize,
+    ) {
+        let hash_count = self.chains[chain_idx].hash_count;
+        if hash_count < STORED_CHAIN_SEEN_SET_THRESHOLD {
+            return;
+        }
+        let has_parent = self.chains[chain_idx].has_parent;
+        let parent = self.chains[chain_idx].parent;
+        let head_ev = self.chains[chain_idx].head_ev;
+        let target_cap = (max_blocks.min(1024) + usize::from(has_parent))
+            .max(hash_count + usize::from(has_parent));
+        let new_idx = self.alloc_seen_set(target_cap);
+        let set = &mut self.seen_pool[new_idx as usize];
+        if has_parent {
+            set.insert(parent);
+        }
+        let mut cur = head_ev;
+        while cur != NO_NEXT {
+            set.extend(raw.get(cur as usize).block_hashes.iter().copied());
+            cur = self.next_ev[cur as usize];
+        }
+        self.chains[chain_idx].seen_pool_idx = new_idx;
+    }
+
+    /// Coalesces one round's KV cache mutations into bounded multi-block wire
+    /// event descriptors in `self.wire_events` without per-chain heap
+    /// allocations.
+    ///
+    /// Strict invariants preserved:
+    /// - Never reorders across contiguous `Removed` / `Stored` phase boundaries.
+    /// - Within a contiguous `Removed` phase, merges only contiguous same-medium
+    ///   runs (chunked to `max_blocks`), strictly preserving the scheduler's
+    ///   depth-primary leaf-first ordering (`(depth DESC, medium DESC)`) even in
+    ///   multi-tier batches.
+    /// - Within a contiguous `Stored` phase, scans in native order and emits
+    ///   same-medium linear `parent -> child` chains ordered by each chain's first
+    ///   event's native index. Because every parent's store natively precedes its
+    ///   child's (`(depth ASC, medium ASC)`), the parent's chain always starts
+    ///   strictly earlier and is emitted first even when parent and child reside on
+    ///   different media (e.g. `Device -> Disk -> Host`). Only events with
+    ///   identical positive `block_size`, exact `block_hashes.len() * block_size
+    ///   == token_ids.len()`, and zero duplicate/self-referencing hashes merge.
+    fn plan<'a, S: EventSource<'a> + ?Sized>(&mut self, raw: &S, max_blocks: usize) {
+        let max_blocks = max_blocks.max(1);
+        let max_merge_blocks = max_blocks.min(u32::MAX as usize);
+        let total = raw.len();
+        assert!(
+            total < NO_NEXT as usize,
+            "KV event batch length {total} exceeds coalescer index limit"
+        );
+        self.wire_events.clear();
+        self.removed_hashes.clear();
+        self.chains.clear();
+        self.next_ev.clear();
+        self.next_ev.resize(total, NO_NEXT);
+
+        let mut idx = 0;
+        while idx < total {
+            let is_stored = raw.is_stored(idx);
+            let seg_start = idx;
+            while idx < total && raw.is_stored(idx) == is_stored {
+                idx += 1;
+            }
+            let seg_end = idx;
+
+            if !is_stored {
+                let mut run_idx = seg_start;
+                while run_idx < seg_end {
+                    let first = raw.get(run_idx);
+                    let medium = first.medium;
+                    if first.block_hashes.is_empty() {
+                        self.wire_events.push(WireEventRef::Removed {
+                            medium,
+                            start: 0,
+                            len: 0,
+                        });
+                        run_idx += 1;
+                        continue;
+                    }
+                    let run_start = self.removed_hashes.len();
+                    while run_idx < seg_end {
+                        let ev = raw.get(run_idx);
+                        if ev.medium != medium || ev.block_hashes.is_empty() {
+                            break;
+                        }
+                        self.removed_hashes.extend_from_slice(ev.block_hashes);
+                        run_idx += 1;
+                    }
+                    let mut pos = run_start;
+                    let run_end = self.removed_hashes.len();
+                    while pos < run_end {
+                        let chunk_len = (run_end - pos).min(max_blocks);
+                        self.wire_events.push(WireEventRef::Removed {
+                            medium,
+                            start: pos,
+                            len: chunk_len,
+                        });
+                        pos += chunk_len;
+                    }
+                }
+                continue;
+            }
+
+            self.open_tail.clear();
+            self.reset_seen_pool();
+            let seg_len = seg_end - seg_start;
+            if self.chains.capacity() < self.chains.len() + (seg_len / max_blocks).max(1) {
+                self.chains.reserve((seg_len / max_blocks).max(1));
+            }
+
+            for ev_idx in seg_start..seg_end {
+                let ev = raw.get(ev_idx);
+                let slot = medium_slot(ev.medium);
+                let coalesceable = self.is_coalesceable_store(&ev);
+                let mut merged_chain: Option<u32> = None;
+
+                if coalesceable && ev.has_parent {
+                    let parent_key = (slot, ev.parent_block_hash);
+                    if let std::collections::hash_map::Entry::Occupied(occ) =
+                        self.open_tail.entry(parent_key)
+                    {
+                        let chain_idx_u32 = *occ.get();
+                        let chain_idx = chain_idx_u32 as usize;
+                        let chain = self.chains[chain_idx];
+                        let fits = chain.block_size == ev.block_size
+                            && chain
+                                .hash_count
+                                .checked_add(ev.block_hashes.len())
+                                .is_some_and(|n| n <= max_merge_blocks)
+                            && chain
+                                .token_count
+                                .checked_add(ev.token_ids.len())
+                                .is_some_and(|n| n <= u32::MAX as usize);
+                        if fits {
+                            let accepted = if chain.seen_pool_idx != NO_SEEN_SET {
+                                if let [h] = ev.block_hashes {
+                                    // Single-probe uniqueness check + record for the 1-block hot path.
+                                    self.seen_pool[chain.seen_pool_idx as usize].insert(*h)
+                                } else {
+                                    let set = &mut self.seen_pool[chain.seen_pool_idx as usize];
+                                    if ev.block_hashes.iter().all(|h| !set.contains(h)) {
+                                        set.extend(ev.block_hashes.iter().copied());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                let next_ev = &self.next_ev;
+                                ev.block_hashes.iter().all(|&h| {
+                                    !Self::chain_contains_hash_linear(next_ev, &chain, raw, h)
+                                })
+                            };
+                            if accepted {
+                                occ.remove();
+                                merged_chain = Some(chain_idx_u32);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(chain_idx_u32) = merged_chain {
+                    let chain_idx = chain_idx_u32 as usize;
+                    let prev_tail = self.chains[chain_idx].tail_ev as usize;
+                    self.next_ev[prev_tail] = ev_idx as u32;
+                    let chain = &mut self.chains[chain_idx];
+                    chain.tail_ev = ev_idx as u32;
+                    chain.hash_count += ev.block_hashes.len();
+                    chain.token_count += ev.token_ids.len();
+                    let new_len = chain.hash_count;
+                    if new_len < max_merge_blocks {
+                        if chain.seen_pool_idx == NO_SEEN_SET {
+                            self.promote_seen_set(chain_idx, raw, max_merge_blocks);
+                        }
+                        let new_tail = *ev.block_hashes.last().expect("non-empty chain");
+                        self.open_tail
+                            .entry((slot, new_tail))
+                            .or_insert(chain_idx_u32);
+                    } else {
+                        // Chain is closed forever; recycle its seen set immediately.
+                        self.release_seen_set(chain_idx);
+                    }
+                } else {
+                    let chain_idx_u32 = self.chains.len() as u32;
+                    self.chains.push(StoredChainMeta {
+                        medium: ev.medium,
+                        has_parent: ev.has_parent,
+                        parent: ev.parent_block_hash,
+                        block_size: ev.block_size,
+                        head_ev: ev_idx as u32,
+                        tail_ev: ev_idx as u32,
+                        hash_count: ev.block_hashes.len(),
+                        token_count: ev.token_ids.len(),
+                        seen_pool_idx: NO_SEEN_SET,
+                    });
+                    self.wire_events.push(WireEventRef::Stored {
+                        chain_idx: chain_idx_u32,
+                    });
+                    if coalesceable
+                        && ev.block_hashes.len() < max_merge_blocks
+                        && ev.token_ids.len() <= u32::MAX as usize
+                    {
+                        let tail = *ev.block_hashes.last().expect("non-empty store");
+                        self.open_tail.entry((slot, tail)).or_insert(chain_idx_u32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn coalesce_wire_events(raw: &[KvEvent<'_>], max_blocks: usize) -> Vec<WireEvent> {
+    let mut scratch = CoalesceScratch::default();
+    scratch.plan(raw, max_blocks);
+    let mut out = Vec::with_capacity(scratch.wire_events.len());
+    for &item in &scratch.wire_events {
+        match item {
+            WireEventRef::Removed { medium, start, len } => {
+                let end = start + len;
+                out.push(WireEvent::Removed {
+                    medium,
+                    hashes: scratch.removed_hashes[start..end].to_vec(),
+                });
+            }
+            WireEventRef::Stored { chain_idx } => {
+                let chain = scratch.chains[chain_idx as usize];
+                let mut hashes = Vec::with_capacity(chain.hash_count);
+                let mut cur = chain.head_ev;
+                while cur != NO_NEXT {
+                    let ev = raw[cur as usize];
+                    hashes.extend_from_slice(ev.block_hashes);
+                    cur = scratch.next_ev[cur as usize];
+                }
+                out.push(WireEvent::Stored {
+                    medium: chain.medium,
+                    parent: chain.has_parent.then_some(chain.parent),
+                    hashes,
+                    total_tokens: chain.token_count,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn estimate_encoded_bytes(wire_events: usize, total_hashes: usize, total_tokens: usize) -> usize {
+    total_tokens
+        .saturating_mul(4)
+        .saturating_add(total_hashes.saturating_mul(9))
+        .saturating_add(wire_events.saturating_mul(32))
+        .saturating_add(32)
+}
 
 /// One round's events as the publisher's payload (`KVEventBatch`): the
 /// time, the events and this rank's attention-DP rank.
 pub fn encode_batch(timestamp: f64, events: &KvEventBatch, dp_rank: i64) -> Vec<u8> {
-    let mut encoder = ts_wire::msgpack::Encoder::new();
+    let cols = events.columns();
+    let mut encoder = ts_wire::msgpack::Encoder::with_capacity(estimate_encoded_bytes(
+        cols.len(),
+        cols.total_hashes(),
+        cols.total_tokens(),
+    ));
     encoder.array_len(3);
     encoder.float(timestamp);
-    encoder.array_len(events.len());
-    for event in events.iter() {
+    encoder.array_len(cols.len());
+    for i in 0..cols.len() {
+        let event = cols.get(i);
         // vLLM's layout: a store's `lora_id` (always nil) and `medium`, a
         // removal's `medium`; nil is the GPU cache.
-        let medium = |encoder: &mut ts_wire::msgpack::Encoder| match event.medium {
-            KvEventMedium::Device => encoder.nil(),
-            KvEventMedium::Host => encoder.str(MEDIUM_HOST),
-            KvEventMedium::Disk => encoder.str(MEDIUM_DISK),
-        };
         if event.stored {
             encoder.array_len(7);
-            encoder.str("BlockStored");
+            encoder.raw_bytes(TAG_BLOCK_STORED);
             hashes(&mut encoder, event.block_hashes);
             if event.has_parent {
                 encoder.uint(event.parent_block_hash);
@@ -131,28 +716,119 @@ pub fn encode_batch(timestamp: f64, events: &KvEventBatch, dp_rank: i64) -> Vec<
                 encoder.nil();
             }
             encoder.array_len(event.token_ids.len());
-            for &token in event.token_ids {
-                encoder.int(i64::from(token));
-            }
+            encoder.write_i32_elements(event.token_ids);
             encoder.int(i64::from(event.block_size));
             encoder.nil();
-            medium(&mut encoder);
+            encode_medium(&mut encoder, event.medium);
         } else {
             encoder.array_len(3);
-            encoder.str("BlockRemoved");
+            encoder.raw_bytes(TAG_BLOCK_REMOVED);
             hashes(&mut encoder, event.block_hashes);
-            medium(&mut encoder);
+            encode_medium(&mut encoder, event.medium);
         }
     }
     encoder.int(dp_rank);
     encoder.into_single_frame()
 }
 
+fn encode_coalesced_batch_with_scratch(
+    timestamp: f64,
+    events: &KvEventBatch,
+    dp_rank: i64,
+    max_blocks: usize,
+    scratch: &mut CoalesceScratch,
+) -> Vec<u8> {
+    if max_blocks <= 1 || events.is_empty() {
+        return encode_batch(timestamp, events, dp_rank);
+    }
+    let cols = events.columns();
+    if cols.len() == 1 {
+        let ev = cols.get(0);
+        if ev.stored || ev.block_hashes.len() <= max_blocks {
+            return encode_batch(timestamp, events, dp_rank);
+        }
+    }
+    scratch.plan(&cols, max_blocks);
+
+    let mut encoder = ts_wire::msgpack::Encoder::with_capacity(estimate_encoded_bytes(
+        scratch.wire_events.len(),
+        cols.total_hashes(),
+        cols.total_tokens(),
+    ));
+    encoder.array_len(3);
+    encoder.float(timestamp);
+    encoder.array_len(scratch.wire_events.len());
+    for &event in &scratch.wire_events {
+        match event {
+            WireEventRef::Stored { chain_idx } => {
+                let chain = scratch.chains[chain_idx as usize];
+                encoder.array_len(7);
+                encoder.raw_bytes(TAG_BLOCK_STORED);
+                if chain.head_ev == chain.tail_ev {
+                    let ev = cols.get(chain.head_ev as usize);
+                    hashes(&mut encoder, ev.block_hashes);
+                    if chain.has_parent {
+                        encoder.uint(chain.parent);
+                    } else {
+                        encoder.nil();
+                    }
+                    encoder.array_len(ev.token_ids.len());
+                    encoder.write_i32_elements(ev.token_ids);
+                } else {
+                    encoder.array_len(chain.hash_count);
+                    let mut cur = chain.head_ev;
+                    while cur != NO_NEXT {
+                        encoder.write_u64_elements(cols.get(cur as usize).block_hashes);
+                        cur = scratch.next_ev[cur as usize];
+                    }
+                    if chain.has_parent {
+                        encoder.uint(chain.parent);
+                    } else {
+                        encoder.nil();
+                    }
+                    encoder.array_len(chain.token_count);
+                    let mut cur = chain.head_ev;
+                    while cur != NO_NEXT {
+                        encoder.write_i32_elements(cols.get(cur as usize).token_ids);
+                        cur = scratch.next_ev[cur as usize];
+                    }
+                }
+                encoder.int(i64::from(chain.block_size));
+                encoder.nil();
+                encode_medium(&mut encoder, chain.medium);
+            }
+            WireEventRef::Removed { medium, start, len } => {
+                let end = start + len;
+                encoder.array_len(3);
+                encoder.raw_bytes(TAG_BLOCK_REMOVED);
+                hashes(&mut encoder, &scratch.removed_hashes[start..end]);
+                encode_medium(&mut encoder, medium);
+            }
+        }
+    }
+    encoder.int(dp_rank);
+    encoder.into_single_frame()
+}
+
+/// Encodes one round's events after per-round coalescing into multi-block
+/// `BlockStored` / `BlockRemoved` wire events. Merged events carry at most
+/// `max_blocks` blocks, while an individual raw `BlockStored` event already
+/// exceeding `max_blocks` passes through unsplit. Passing `max_blocks <= 1`
+/// produces the exact raw encoding of [`encode_batch`].
+pub fn encode_coalesced_batch(
+    timestamp: f64,
+    events: &KvEventBatch,
+    dp_rank: i64,
+    max_blocks: usize,
+) -> Vec<u8> {
+    let mut scratch = CoalesceScratch::default();
+    encode_coalesced_batch_with_scratch(timestamp, events, dp_rank, max_blocks, &mut scratch)
+}
+
+#[inline]
 fn hashes(encoder: &mut ts_wire::msgpack::Encoder, hashes: &[u64]) {
     encoder.array_len(hashes.len());
-    for &hash in hashes {
-        encoder.uint(hash);
-    }
+    encoder.write_u64_elements(hashes);
 }
 
 /// Bind addresses as libzmq reads them: `*` is every interface.
@@ -165,17 +841,66 @@ struct Publication {
     events: KvEventBatch,
 }
 
+struct ReplayRing {
+    entries: VecDeque<(u64, Bytes)>,
+    max_steps: usize,
+}
+
+impl ReplayRing {
+    fn new(max_steps: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_steps,
+        }
+    }
+
+    fn push(&mut self, seq: u64, payload: Bytes) {
+        if self.max_steps == 0 {
+            return;
+        }
+        self.entries.push_back((seq, payload));
+        while self.entries.len() > self.max_steps {
+            self.entries.pop_front();
+        }
+    }
+
+    fn snapshot_from(&self, start_seq: u64) -> Vec<(u64, Bytes)> {
+        let first_idx = self.entries.partition_point(|(seq, _)| *seq < start_seq);
+        self.entries.iter().skip(first_idx).cloned().collect()
+    }
+}
+
+struct ReplayThread {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    done: std_mpsc::Receiver<()>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+/// Reclaims material excess allocation slack (such as the 4-byte-per-token
+/// MsgPack pre-reservation when tokens encode smaller) before retaining a
+/// payload inside the replay ring.
+#[inline]
+fn compact_for_replay(buf: &mut Vec<u8>) {
+    if buf.capacity() > buf.len().saturating_mul(2) && buf.capacity() - buf.len() >= 1024 {
+        buf.shrink_to_fit();
+    }
+}
+
 /// One rank's publisher; dropping it sends what is queued, for up to a
 /// second.
 pub struct KvEventPublisher {
     queue: Option<tokio::sync::mpsc::Sender<PendingBatch<Publication>>>,
+    pub_shutdown: Option<tokio::sync::watch::Sender<bool>>,
     progress: KvEventProgress,
     done: std_mpsc::Receiver<()>,
+    worker: Option<thread::JoinHandle<()>>,
+    replay: Option<ReplayThread>,
 }
 
 impl KvEventPublisher {
     /// Start publishing for attention-DP rank `dp_rank`.
     pub fn start(config: &KvEventsConfig, dp_rank: i64) -> Result<Self, KvEventsError> {
+        let coalesce_max_blocks = kv_event_coalesce_max_blocks_from_env()?;
         let endpoint = offset_endpoint_port(&config.endpoint, dp_rank)?;
         let replay_endpoint = config
             .replay_endpoint
@@ -198,38 +923,68 @@ impl KvEventPublisher {
                 publisher.connect(&endpoint).await
             }
         })?;
-        let replay = match &replay_endpoint {
+        // Bind the optional replay ROUTER synchronously on its own runtime
+        // before spawning either thread so bind errors propagate cleanly and
+        // live PUB stays isolated from replay peers.
+        let (replay_setup, publisher_replay_ring) = match &replay_endpoint {
             Some(address) => {
+                let replay_runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
                 let mut router = RouterSocket::new();
-                runtime.block_on(router.bind(&bind_address(address)))?;
-                Some(router)
+                replay_runtime.block_on(router.bind(&bind_address(address)))?;
+                let ring = Arc::new(Mutex::new(ReplayRing::new(config.buffer_steps)));
+                let publisher_ring = (config.buffer_steps > 0).then(|| Arc::clone(&ring));
+                (Some((replay_runtime, router, ring)), publisher_ring)
             }
-            None => None,
+            None => (None, None),
         };
         tracing::info!(endpoint, replay = ?replay_endpoint, "publishing KV cache events");
         let (queue, batches) =
             tokio::sync::mpsc::channel::<PendingBatch<Publication>>(config.max_queue_size.max(1));
         let (done_tx, done) = std_mpsc::channel();
+        let (pub_shutdown_tx, pub_shutdown_rx) = tokio::sync::watch::channel(false);
         let state = PublisherState {
             publisher,
-            replay,
+            replay_ring: publisher_replay_ring,
             topic: Bytes::from(config.topic.clone().into_bytes()),
-            buffer: VecDeque::new(),
-            buffer_steps: config.buffer_steps,
             dp_rank,
             next_seq: 0,
+            coalesce_max_blocks,
+            scratch: CoalesceScratch::default(),
         };
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("ts-kv-events".to_owned())
             .spawn(move || {
-                runtime.block_on(state.run(batches));
+                runtime.block_on(state.run(batches, pub_shutdown_rx));
+                drop(runtime);
                 let _ = done_tx.send(());
             })?;
-        Ok(Self {
+        let mut this = Self {
             queue: Some(queue),
+            pub_shutdown: Some(pub_shutdown_tx),
             progress: KvEventProgress::default(),
             done,
-        })
+            worker: Some(worker),
+            replay: None,
+        };
+        if let Some((replay_runtime, router, replay_ring)) = replay_setup {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (replay_done_tx, replay_done) = std_mpsc::channel();
+            let replay_handle = thread::Builder::new()
+                .name("ts-kv-replay".to_owned())
+                .spawn(move || {
+                    replay_runtime.block_on(run_replay(router, replay_ring, shutdown_rx));
+                    drop(replay_runtime);
+                    let _ = replay_done_tx.send(());
+                })?;
+            this.replay = Some(ReplayThread {
+                shutdown: shutdown_tx,
+                done: replay_done,
+                handle: Some(replay_handle),
+            });
+        }
+        Ok(this)
     }
 
     /// Observe queued and in-flight data without extending worker lifetime.
@@ -252,11 +1007,19 @@ impl KvEventPublisher {
             let pending = self
                 .progress
                 .track(Publication { timestamp, events }, bytes);
-            let start = Instant::now();
-            let result = queue.blocking_send(pending);
-            self.progress.enqueued(start.elapsed());
-            if result.is_err() {
-                tracing::warn!("the KV event publisher stopped; dropping a batch");
+            match queue.try_send(pending) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(pending)) => {
+                    let start = Instant::now();
+                    let result = queue.blocking_send(pending);
+                    self.progress.enqueued(start.elapsed());
+                    if result.is_err() {
+                        tracing::warn!("the KV event publisher stopped; dropping a batch");
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!("the KV event publisher stopped; dropping a batch");
+                }
             }
         }
     }
@@ -264,111 +1027,358 @@ impl KvEventPublisher {
 
 impl Drop for KvEventPublisher {
     fn drop(&mut self) {
-        // The thread sends what is queued once the channel closes.
+        // Close the publish queue so `ts-kv-events` drains queued batches, and
+        // wake `ts-kv-replay` concurrently so shutdown never waits on idle recv
+        // or a stalled replay peer.
         self.queue = None;
-        if self.done.recv_timeout(SHUTDOWN_TIMEOUT).is_err() {
-            tracing::warn!("KV event batches still queued at shutdown");
+        if let Some(replay) = &self.replay {
+            let _ = replay.shutdown.send(true);
+        }
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        match self.done.recv_timeout(SHUTDOWN_DRAIN_TIMEOUT) {
+            Ok(()) => {
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    "KV event batches still queued at shutdown; cancelling in-flight PUB send"
+                );
+                if let Some(pub_shutdown) = &self.pub_shutdown {
+                    let _ = pub_shutdown.send(true);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.done.recv_timeout(remaining) {
+                    Ok(()) => {
+                        if let Some(handle) = self.worker.take() {
+                            let _ = handle.join();
+                        }
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                        tracing::warn!(
+                            "KV event publisher thread did not stop before shutdown timeout"
+                        );
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                        tracing::warn!(
+                            "KV event publisher thread exited unexpectedly before shutdown"
+                        );
+                        if let Some(handle) = self.worker.take() {
+                            let _ = handle.join();
+                        }
+                    }
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::warn!("KV event publisher thread exited unexpectedly before shutdown");
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        if let Some(mut replay) = self.replay.take() {
+            let done = match replay.done.try_recv() {
+                Ok(()) => Ok(()),
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    Err(std_mpsc::RecvTimeoutError::Disconnected)
+                }
+                Err(std_mpsc::TryRecvError::Empty) => {
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(REPLAY_JOIN_MIN_GRACE);
+                    replay.done.recv_timeout(wait)
+                }
+            };
+            match done {
+                Ok(()) => {
+                    if let Some(handle) = replay.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    tracing::warn!("KV event replay thread did not stop before shutdown timeout");
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    tracing::warn!("KV event replay thread exited unexpectedly before shutdown");
+                    if let Some(handle) = replay.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
         }
     }
 }
 
 struct PublisherState {
     publisher: PubSocket,
-    replay: Option<RouterSocket>,
+    replay_ring: Option<Arc<Mutex<ReplayRing>>>,
     topic: Bytes,
-    buffer: VecDeque<(u64, Bytes)>,
-    buffer_steps: usize,
     dp_rank: i64,
     next_seq: u64,
+    coalesce_max_blocks: usize,
+    scratch: CoalesceScratch,
 }
 
 impl PublisherState {
-    async fn run(mut self, mut batches: tokio::sync::mpsc::Receiver<PendingBatch<Publication>>) {
+    async fn run(
+        mut self,
+        mut batches: tokio::sync::mpsc::Receiver<PendingBatch<Publication>>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
         loop {
-            tokio::select! {
-                batch = batches.recv() => match batch {
-                    Some(PendingBatch {payload, lease}) => {
-                        let Publication {timestamp, events} = payload;
-                        let encoded = {
-                            let _span = profile::span("KvEvents::encode");
-                            encode_batch(timestamp, &events, self.dp_rank)
-                        };
-                        {
-                            let _span = profile::span("KvEvents::releaseBatch");
-                            drop(events);
-                        }
-                        {
-                            let _span = profile::span("KvEvents::send");
-                            self.send(encoded).await;
-                        }
-                        lease.complete();
-                    },
-                    None => return,
-                },
-                request = recv_replay(&mut self.replay) => match request {
-                    Ok(request) => self.serve_replay(request).await,
-                    Err(error) => tracing::warn!(%error, "KV event replay socket failed"),
-                },
+            let next = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => break,
+                next = batches.recv() => next,
+            };
+            let Some(PendingBatch { payload, lease }) = next else {
+                break;
+            };
+            let Publication { timestamp, events } = payload;
+            let encoded = {
+                let _span = profile::span("KvEvents::encode");
+                encode_coalesced_batch_with_scratch(
+                    timestamp,
+                    &events,
+                    self.dp_rank,
+                    self.coalesce_max_blocks,
+                    &mut self.scratch,
+                )
+            };
+            {
+                let _span = profile::span("KvEvents::releaseBatch");
+                drop(events);
+            }
+            let flow = {
+                let _span = profile::span("KvEvents::send");
+                self.send(encoded, &mut shutdown).await
+            };
+            lease.complete();
+            if flow.is_break() {
+                break;
             }
         }
     }
 
-    async fn send(&mut self, payload: Vec<u8>) {
+    async fn send(
+        &mut self,
+        mut payload: Vec<u8>,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> ControlFlow<()> {
         let seq = self.next_seq;
         self.next_seq += 1;
+        if self.replay_ring.is_some() {
+            compact_for_replay(&mut payload);
+        }
         let payload = Bytes::from(payload);
         let mut message = ZmqMessage::from(self.topic.clone());
         message.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-        message.push_back(payload.clone());
-        if let Err(error) = self.publisher.send(message).await {
-            tracing::warn!(%error, "publishing a KV event batch failed");
+        if let Some(replay_ring) = &self.replay_ring {
+            // Commit to the replay ring before publishing on PUB so a fast
+            // subscriber observing `seq` while PUB is still flushing to slower
+            // peers can never race ahead of the replay buffer.
+            replay_ring.lock().push(seq, payload.clone());
         }
-        self.buffer.push_back((seq, payload));
-        while self.buffer.len() > self.buffer_steps {
-            self.buffer.pop_front();
-        }
-    }
-
-    async fn serve_replay(&mut self, request: ZmqMessage) {
-        let frames = request.into_vec();
-        let [client, _, start] = frames.as_slice() else {
-            tracing::warn!(frames = frames.len(), "invalid KV event replay request");
-            return;
-        };
-        let mut start_seq = [0u8; 8];
-        let tail = start.len().min(8);
-        start_seq[8 - tail..].copy_from_slice(&start[start.len() - tail..]);
-        let start_seq = u64::from_be_bytes(start_seq);
-        let Some(router) = self.replay.as_mut() else {
-            return;
-        };
-        let reply = |seq: Bytes, payload: Bytes| {
-            let mut message = ZmqMessage::from(client.clone());
-            message.push_back(Bytes::new());
-            message.push_back(seq);
-            message.push_back(payload);
-            message
-        };
-        for (seq, payload) in &self.buffer {
-            if *seq >= start_seq {
-                let message = reply(Bytes::copy_from_slice(&seq.to_be_bytes()), payload.clone());
-                if let Err(error) = router.send(message).await {
-                    tracing::warn!(%error, "replaying KV event batches failed");
-                    return;
+        message.push_back(payload);
+        tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => {
+                tracing::warn!("cancelling in-flight KV event PUB send for shutdown");
+                ControlFlow::Break(())
+            }
+            result = self.publisher.send(message) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "publishing a KV event batch failed");
                 }
+                ControlFlow::Continue(())
             }
         }
-        let _ = router
-            .send(reply(Bytes::copy_from_slice(&END_SEQ), Bytes::new()))
-            .await;
     }
 }
 
-async fn recv_replay(replay: &mut Option<RouterSocket>) -> Result<ZmqMessage, ZmqError> {
-    match replay {
-        Some(router) => router.recv().await,
-        None => std::future::pending().await,
+async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
     }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+fn replay_recv_error_backoff(consecutive_errors: u32) -> Duration {
+    let shift = consecutive_errors.saturating_sub(1).min(16);
+    REPLAY_RECV_ERROR_BACKOFF_INITIAL
+        .saturating_mul(1u32 << shift)
+        .min(REPLAY_RECV_ERROR_BACKOFF_MAX)
+}
+
+async fn wait_replay_recv_backoff(
+    delay: Duration,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> ControlFlow<()> {
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => ControlFlow::Break(()),
+        () = tokio::time::sleep(delay) => ControlFlow::Continue(()),
+    }
+}
+
+/// Serves replay requests sequentially on an unsplit `RouterSocket` inside its
+/// own single-threaded runtime. Keeping `recv()` and `send()` strictly
+/// sequential avoids `zeromq 0.6`'s `RouterSendHalf::send` / `peer_disconnected`
+/// lock inversion on disconnect during backpressure while keeping queued valid
+/// requests in ZMQ's receive buffer instead of dropping them.
+async fn run_replay(
+    mut router: RouterSocket,
+    replay_ring: Arc<Mutex<ReplayRing>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut consecutive_errors: u32 = 0;
+    loop {
+        let request = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            request = router.recv() => request,
+        };
+        match request {
+            Ok(request) => {
+                consecutive_errors = 0;
+                if handle_replay(
+                    &mut router,
+                    &replay_ring,
+                    request,
+                    &mut shutdown,
+                    REPLAY_SEND_TIMEOUT,
+                    REPLAY_REQUEST_TIMEOUT,
+                )
+                .await
+                .is_break()
+                {
+                    break;
+                }
+            }
+            Err(error) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                let backoff = replay_recv_error_backoff(consecutive_errors);
+                tracing::warn!(
+                    %error,
+                    consecutive_errors,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "KV event replay socket failed"
+                );
+                if wait_replay_recv_backoff(backoff, &mut shutdown)
+                    .await
+                    .is_break()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Drops a replay peer from `zeromq 0.6.0`'s router backend after a timed-out
+/// or failed `RouterSocket::send` (whose future has already been dropped).
+/// Cancelling `send` leaves any unflushed partial frame bytes in the peer's
+/// `asynchronous_codec::FramedWrite` write buffer; tearing down the peer closes
+/// its socket so a retrying client reconnects on a clean stream instead of
+/// receiving stale bytes ahead of its retry's replies.
+fn disconnect_replay_peer(router: &RouterSocket, client: &Bytes) {
+    if client.is_empty() {
+        return;
+    }
+    if let Ok(peer_id) = zeromq::util::PeerIdentity::try_from(client.clone()) {
+        router.backend().peer_disconnected(&peer_id);
+    }
+}
+
+async fn handle_replay(
+    router: &mut RouterSocket,
+    replay_ring: &Mutex<ReplayRing>,
+    request: ZmqMessage,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    send_timeout: Duration,
+    request_timeout: Duration,
+) -> ControlFlow<()> {
+    let frames = request.into_vec();
+    let [client, _, start] = frames.as_slice() else {
+        tracing::warn!(frames = frames.len(), "invalid KV event replay request");
+        return ControlFlow::Continue(());
+    };
+    let mut start_seq = [0u8; 8];
+    let tail = start.len().min(8);
+    start_seq[8 - tail..].copy_from_slice(&start[start.len() - tail..]);
+    let start_seq = u64::from_be_bytes(start_seq);
+    let client = client.clone();
+    let snapshot = replay_ring.lock().snapshot_from(start_seq);
+    let request_deadline = tokio::time::Instant::now() + request_timeout;
+
+    let reply = |seq: Bytes, payload: Bytes| {
+        let mut message = ZmqMessage::from(client.clone());
+        message.push_back(Bytes::new());
+        message.push_back(seq);
+        message.push_back(payload);
+        message
+    };
+
+    for (seq, payload) in snapshot {
+        let remaining = request_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!("KV event replay request exceeded total duration budget");
+            disconnect_replay_peer(router, &client);
+            return ControlFlow::Continue(());
+        }
+        let frame_timeout = send_timeout.min(remaining);
+        let message = reply(Bytes::copy_from_slice(&seq.to_be_bytes()), payload);
+        let send_res = tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => return ControlFlow::Break(()),
+            res = tokio::time::timeout(frame_timeout, router.send(message)) => res,
+        };
+        match send_res {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "replaying KV event batches failed");
+                disconnect_replay_peer(router, &client);
+                return ControlFlow::Continue(());
+            }
+            Err(_) => {
+                tracing::warn!("replaying KV event batches timed out");
+                disconnect_replay_peer(router, &client);
+                return ControlFlow::Continue(());
+            }
+        }
+    }
+
+    let remaining = request_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        tracing::warn!("KV event replay request exceeded total duration budget before end marker");
+        disconnect_replay_peer(router, &client);
+        return ControlFlow::Continue(());
+    }
+    let end_timeout = send_timeout.min(remaining);
+    let end_msg = reply(Bytes::copy_from_slice(&END_SEQ), Bytes::new());
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => return ControlFlow::Break(()),
+        res = tokio::time::timeout(end_timeout, router.send(end_msg)) => {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "sending KV event replay end marker failed");
+                    disconnect_replay_peer(router, &client);
+                }
+                Err(_) => {
+                    tracing::warn!("sending KV event replay end marker timed out");
+                    disconnect_replay_peer(router, &client);
+                }
+            }
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -429,8 +1439,11 @@ mod tests {
         let (done_tx, done) = std_mpsc::channel();
         let publisher = KvEventPublisher {
             queue: Some(queue),
+            pub_shutdown: None,
             progress: KvEventProgress::default(),
             done,
+            worker: None,
+            replay: None,
         };
         let progress = publisher.progress();
         publisher.publish(batch(11));
@@ -466,5 +1479,920 @@ mod tests {
         assert_eq!(progress.snapshot().peak_pending_batches, 2);
         done_tx.send(()).unwrap();
         drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn coalesces_long_linear_chains_into_bounded_chunks() {
+        use ts_scheduler::KvEventView;
+        let mut views = Vec::new();
+        for i in 1..=300u64 {
+            views.push(KvEventView {
+                stored: true,
+                block_hashes: vec![i],
+                has_parent: i > 1,
+                parent_block_hash: i.saturating_sub(1),
+                token_ids: vec![(i * 2) as i32, (i * 2 + 1) as i32],
+                block_size: 2,
+                medium: 0,
+            });
+        }
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+        assert_eq!(coalesced.len(), 3);
+        let lens: Vec<usize> = coalesced
+            .iter()
+            .map(|e| match e {
+                WireEvent::Stored { hashes, .. } => hashes.len(),
+                WireEvent::Removed { .. } => panic!("expected stored"),
+            })
+            .collect();
+        assert_eq!(lens, [128, 128, 44]);
+        let parents: Vec<Option<u64>> = coalesced
+            .iter()
+            .map(|e| match e {
+                WireEvent::Stored { parent, .. } => *parent,
+                WireEvent::Removed { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(parents, [None, Some(128), Some(256)]);
+
+        // max_blocks = 0 or 1 disables coalescing safely and matches encode_batch byte-for-byte.
+        assert_eq!(coalesce_wire_events(&raw, 0).len(), 300);
+        assert_eq!(
+            encode_coalesced_batch(1.5, &batch, 0, 0),
+            encode_batch(1.5, &batch, 0)
+        );
+        assert_eq!(
+            encode_coalesced_batch(1.5, &batch, 0, 1),
+            encode_batch(1.5, &batch, 0)
+        );
+    }
+
+    #[test]
+    fn coalesces_depth_interleaved_multi_request_and_multi_tier_events() {
+        use ts_scheduler::KvEventView;
+        let store = |h, parent: Option<u64>, medium| KvEventView {
+            stored: true,
+            block_hashes: vec![h],
+            has_parent: parent.is_some(),
+            parent_block_hash: parent.unwrap_or(0),
+            token_ids: vec![h as i32, (h + 1000) as i32],
+            block_size: 2,
+            medium,
+        };
+        let remove = |h, medium| KvEventView {
+            stored: false,
+            block_hashes: vec![h],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium,
+        };
+        // Mimics KvEventPrefixView::ApplyMutations output:
+        // Removed sorted (depth DESC, medium DESC), then Stored sorted (depth ASC, medium ASC)
+        // across two concurrent chains (10->11->12 and 20->21) plus a branch (11->32).
+        let views = vec![
+            remove(92, 2),
+            remove(92, 1),
+            remove(91, 2),
+            remove(91, 1),
+            remove(90, 0),
+            store(10, None, 0),
+            store(10, None, 1),
+            store(20, None, 0),
+            store(11, Some(10), 0),
+            store(11, Some(10), 1),
+            store(21, Some(20), 0),
+            store(12, Some(11), 0),
+            store(12, Some(11), 2),
+            store(32, Some(11), 0),
+        ];
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+
+        // Expect 5 Removed (preserving exact leaf-first depth ordering across alternating media:
+        //   92(Disk), 92(Host), 91(Disk), 91(Host), 90(Device))
+        // + 5 Stored chains in first-event native order:
+        //   Device: [10,11,12] (parent=None),
+        //   Host:   [10,11] (parent=None),
+        //   Device: [20,21] (parent=None),
+        //   Disk:   [12] (parent=11),
+        //   Device: [32] (parent=11).
+        assert_eq!(coalesced.len(), 10);
+        assert!(matches!(
+            &coalesced[0],
+            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[92]
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[92]
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[91]
+        ));
+        assert!(matches!(
+            &coalesced[3],
+            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[91]
+        ));
+        assert!(matches!(
+            &coalesced[4],
+            WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &[90]
+        ));
+        match &coalesced[5] {
+            WireEvent::Stored {
+                medium,
+                parent,
+                hashes,
+                total_tokens,
+                ..
+            } => {
+                assert_eq!(*medium, KvEventMedium::Device);
+                assert_eq!(*parent, None);
+                assert_eq!(hashes, &[10, 11, 12]);
+                assert_eq!(*total_tokens, 6);
+            }
+            _ => panic!("expected Device chain 1"),
+        }
+        match &coalesced[6] {
+            WireEvent::Stored {
+                medium,
+                parent,
+                hashes,
+                ..
+            } => {
+                assert_eq!(*medium, KvEventMedium::Host);
+                assert_eq!(*parent, None);
+                assert_eq!(hashes, &[10, 11]);
+            }
+            _ => panic!("expected Host chain"),
+        }
+        match &coalesced[7] {
+            WireEvent::Stored {
+                medium,
+                parent,
+                hashes,
+                ..
+            } => {
+                assert_eq!(*medium, KvEventMedium::Device);
+                assert_eq!(*parent, None);
+                assert_eq!(hashes, &[20, 21]);
+            }
+            _ => panic!("expected Device chain 2"),
+        }
+        match &coalesced[8] {
+            WireEvent::Stored {
+                medium,
+                parent,
+                hashes,
+                ..
+            } => {
+                assert_eq!(*medium, KvEventMedium::Disk);
+                assert_eq!(*parent, Some(11));
+                assert_eq!(hashes, &[12]);
+            }
+            _ => panic!("expected Disk continuation"),
+        }
+        match &coalesced[9] {
+            WireEvent::Stored {
+                medium,
+                parent,
+                hashes,
+                ..
+            } => {
+                assert_eq!(*medium, KvEventMedium::Device);
+                assert_eq!(*parent, Some(11));
+                assert_eq!(hashes, &[32]);
+            }
+            _ => panic!("expected Device branch after parent chain"),
+        }
+    }
+
+    #[test]
+    fn preserves_multi_tier_parent_first_and_leaf_first_ordering() {
+        use ts_scheduler::KvEventView;
+        let store = |h, parent: Option<u64>, medium| KvEventView {
+            stored: true,
+            block_hashes: vec![h],
+            has_parent: parent.is_some(),
+            parent_block_hash: parent.unwrap_or(0),
+            token_ids: vec![h as i32, (h + 1000) as i32],
+            block_size: 2,
+            medium,
+        };
+        let remove = |h, medium| KvEventView {
+            stored: false,
+            block_hashes: vec![h],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium,
+        };
+
+        // Regression test for cross-medium depth-primary ordering:
+        // 1) Removed (leaf-first): deeper Device children (202, 201) coalesce as a contiguous
+        //    same-medium run and precede shallower Disk parent (200) — never inverted.
+        // 2) Stored (parent-first): Device grandparent G(100) -> Disk-only parent P(101, parent=100)
+        //    -> Host-only children C1(102, parent=101) -> C2(103, parent=102).
+        //    P(Disk) MUST precede [C1, C2](Host) on the wire while C1->C2 still coalesces.
+        let views = vec![
+            remove(202, 0),
+            remove(201, 0),
+            remove(200, 2),
+            store(100, None, 0),
+            store(101, Some(100), 2),
+            store(102, Some(101), 1),
+            store(103, Some(102), 1),
+        ];
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+
+        assert_eq!(coalesced.len(), 5);
+        assert!(matches!(
+            &coalesced[0],
+            WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &[202, 201]
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[200]
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            WireEvent::Stored { medium: KvEventMedium::Device, parent: None, hashes, .. }
+                if hashes == &[100]
+        ));
+        assert!(matches!(
+            &coalesced[3],
+            WireEvent::Stored { medium: KvEventMedium::Disk, parent: Some(100), hashes, .. }
+                if hashes == &[101]
+        ));
+        assert!(matches!(
+            &coalesced[4],
+            WireEvent::Stored { medium: KvEventMedium::Host, parent: Some(101), hashes, .. }
+                if hashes == &[102, 103]
+        ));
+
+        // Verify sequential consumer invariant: every stored event's parent is already known.
+        let mut known = HashSet::new();
+        for ev in &coalesced {
+            if let WireEvent::Stored { parent, hashes, .. } = ev {
+                if let Some(p) = parent {
+                    assert!(
+                        known.contains(p),
+                        "parent {p} must be stored before child {:?}",
+                        hashes
+                    );
+                }
+                known.extend(hashes.iter().copied());
+            }
+        }
+    }
+
+    #[test]
+    fn never_merges_short_tails_duplicate_hashes_or_across_phases() {
+        use ts_scheduler::KvEventView;
+        let views = vec![
+            KvEventView {
+                stored: true,
+                block_hashes: vec![1],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: vec![10, 11],
+                block_size: 2,
+                medium: 0,
+            },
+            // Short tail (1 token vs block_size=2): must stay standalone.
+            KvEventView {
+                stored: true,
+                block_hashes: vec![2],
+                has_parent: true,
+                parent_block_hash: 1,
+                token_ids: vec![12],
+                block_size: 2,
+                medium: 0,
+            },
+            // Phase boundary: Remove after Store must NOT be hoisted before Store.
+            KvEventView {
+                stored: false,
+                block_hashes: vec![2],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 0,
+            },
+            // Self-referencing / duplicate hash chain must not merge into itself.
+            KvEventView {
+                stored: true,
+                block_hashes: vec![5],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: vec![50, 51],
+                block_size: 2,
+                medium: 0,
+            },
+            KvEventView {
+                stored: true,
+                block_hashes: vec![5],
+                has_parent: true,
+                parent_block_hash: 5,
+                token_ids: vec![50, 51],
+                block_size: 2,
+                medium: 0,
+            },
+        ];
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+        assert_eq!(coalesced.len(), 5);
+        assert!(matches!(coalesced[0], WireEvent::Stored { ref hashes, .. } if hashes == &[1]));
+        assert!(
+            matches!(coalesced[1], WireEvent::Stored { ref hashes, total_tokens: 1, .. } if hashes == &[2])
+        );
+        assert!(matches!(coalesced[2], WireEvent::Removed { ref hashes, .. } if hashes == &[2]));
+        assert!(matches!(coalesced[3], WireEvent::Stored { ref hashes, .. } if hashes == &[5]));
+        assert!(matches!(coalesced[4], WireEvent::Stored { ref hashes, .. } if hashes == &[5]));
+    }
+
+    #[test]
+    fn kv_event_coalesce_env_parser_validates_bounds_and_zero_disable() {
+        assert_eq!(parse_kv_event_coalesce_max_blocks_value("0").unwrap(), 1);
+        assert_eq!(parse_kv_event_coalesce_max_blocks_value("1").unwrap(), 1);
+        assert_eq!(
+            parse_kv_event_coalesce_max_blocks_value("128").unwrap(),
+            128
+        );
+        assert_eq!(
+            parse_kv_event_coalesce_max_blocks_value("1024").unwrap(),
+            1024
+        );
+        assert!(parse_kv_event_coalesce_max_blocks_value("").is_err());
+        assert!(parse_kv_event_coalesce_max_blocks_value("abc").is_err());
+        assert!(parse_kv_event_coalesce_max_blocks_value("-1").is_err());
+        assert!(parse_kv_event_coalesce_max_blocks_value("1025").is_err());
+    }
+
+    #[test]
+    fn send_skips_replay_buffer_retention_when_replay_is_disabled() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut state = PublisherState {
+                publisher: PubSocket::new(),
+                replay_ring: None,
+                topic: Bytes::from_static(b"kv"),
+                dp_rank: 0,
+                next_seq: 0,
+                coalesce_max_blocks: DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+                scratch: CoalesceScratch::default(),
+            };
+            for i in 0..16u8 {
+                assert!(state
+                    .send(vec![i; 1024], &mut shutdown_rx)
+                    .await
+                    .is_continue());
+            }
+            assert_eq!(state.next_seq, 16);
+            assert!(
+                state.replay_ring.is_none(),
+                "replay buffer must stay disabled when replay_endpoint is None"
+            );
+
+            // With a replay ring present, it retains up to max_steps.
+            let ring = Arc::new(Mutex::new(ReplayRing::new(4)));
+            state.replay_ring = Some(Arc::clone(&ring));
+            for i in 0..10u8 {
+                assert!(state
+                    .send(vec![i; 64], &mut shutdown_rx)
+                    .await
+                    .is_continue());
+            }
+            let guard = ring.lock();
+            assert_eq!(guard.entries.len(), 4);
+            let seqs: Vec<u64> = guard.entries.iter().map(|(seq, _)| *seq).collect();
+            assert_eq!(seqs, [22, 23, 24, 25]);
+        });
+    }
+
+    #[test]
+    fn reused_coalesce_scratch_matches_fresh_encoding_across_mixed_batches() {
+        use ts_scheduler::KvEventView;
+        let long_chain: Vec<KvEventView> = (1..=40u64)
+            .map(|i| KvEventView {
+                stored: true,
+                block_hashes: vec![i],
+                has_parent: i > 1,
+                parent_block_hash: i.saturating_sub(1),
+                token_ids: vec![(i * 4) as i32, (i * 4 + 1) as i32],
+                block_size: 2,
+                medium: 0,
+            })
+            .collect();
+        let mixed: Vec<KvEventView> = vec![
+            KvEventView {
+                stored: false,
+                block_hashes: vec![100, 101],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 1,
+            },
+            KvEventView {
+                stored: false,
+                block_hashes: vec![102],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 1,
+            },
+            KvEventView {
+                stored: true,
+                block_hashes: vec![200],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: vec![300, 301],
+                block_size: 2,
+                medium: 0,
+            },
+            KvEventView {
+                stored: true,
+                block_hashes: vec![201],
+                has_parent: true,
+                parent_block_hash: 200,
+                token_ids: vec![302], // short tail: must not merge
+                block_size: 2,
+                medium: 0,
+            },
+        ];
+        let batches = [
+            KvEventBatch::from_events(&long_chain),
+            KvEventBatch::from_events(&mixed),
+            KvEventBatch::from_events(&long_chain),
+        ];
+        let mut scratch = CoalesceScratch::default();
+        for (step, batch) in batches.iter().enumerate() {
+            let reused =
+                encode_coalesced_batch_with_scratch(step as f64, batch, 1, 20, &mut scratch);
+            let fresh = encode_coalesced_batch(step as f64, batch, 1, 20);
+            assert_eq!(reused, fresh, "reused scratch diverged at step {step}");
+        }
+        // Long chain promoted one seen set and reused it rather than growing unboundedly.
+        assert!(
+            scratch.seen_pool.len() <= 2,
+            "expected pooled seen sets to be reused, got {}",
+            scratch.seen_pool.len()
+        );
+    }
+
+    #[test]
+    fn alloc_seen_set_reserves_requested_capacity_after_clear() {
+        let mut scratch = CoalesceScratch::default();
+        let idx = scratch.alloc_seen_set(4);
+        assert!(scratch.seen_pool[idx as usize].capacity() >= 4);
+        scratch.seen_free.push(idx);
+
+        // Request a slightly larger capacity than current capacity; reserving
+        // `capacity` after `clear()` must grow to at least `requested`.
+        let prev_cap = scratch.seen_pool[idx as usize].capacity();
+        let requested = prev_cap + 1;
+        let reused_idx = scratch.alloc_seen_set(requested);
+        assert_eq!(reused_idx, idx);
+        assert!(
+            scratch.seen_pool[reused_idx as usize].capacity() >= requested,
+            "seen_free branch under-reserved: cap={} < requested={requested}",
+            scratch.seen_pool[reused_idx as usize].capacity()
+        );
+
+        // Same check for the reset-pool (`seen_used` reuse) branch.
+        scratch.reset_seen_pool();
+        let prev_cap2 = scratch.seen_pool[0].capacity();
+        let requested2 = prev_cap2 + 1;
+        let reused_idx2 = scratch.alloc_seen_set(requested2);
+        assert_eq!(reused_idx2, 0);
+        assert!(
+            scratch.seen_pool[0].capacity() >= requested2,
+            "seen_pool reuse branch under-reserved: cap={} < requested={requested2}",
+            scratch.seen_pool[0].capacity()
+        );
+    }
+
+    #[test]
+    fn publisher_commits_seq_to_replay_ring_before_pub_send_completes() {
+        use zeromq::SubSocket;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut publisher = PubSocket::new();
+            publisher
+                .bind(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let mut slow_sub = SubSocket::new();
+            slow_sub
+                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            slow_sub.subscribe("").await.unwrap();
+
+            let ring = Arc::new(Mutex::new(ReplayRing::new(256)));
+            let mut state = PublisherState {
+                publisher,
+                replay_ring: Some(Arc::clone(&ring)),
+                topic: Bytes::from_static(b"kv"),
+                dp_rank: 0,
+                next_seq: 0,
+                coalesce_max_blocks: DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+                scratch: CoalesceScratch::default(),
+            };
+
+            let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            // Wait for ZMQ subscription propagation before filling TCP buffers.
+            loop {
+                assert!(state
+                    .send(b"handshake".to_vec(), &mut shutdown_rx)
+                    .await
+                    .is_continue());
+                if tokio::time::timeout(Duration::from_millis(50), slow_sub.recv())
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+
+            // Send large payloads without reading from `slow_sub` until PUB
+            // blocks on TCP backpressure. While `state.send()` is still pending,
+            // the sequence number MUST already be visible in `replay_ring`.
+            let chunk = vec![0xABu8; 256 * 1024];
+            let mut observed_pending_in_ring = false;
+            for _ in 0..256 {
+                let target_seq = state.next_seq;
+                let mut send_fut = std::pin::pin!(state.send(chunk.clone(), &mut shutdown_rx));
+                tokio::select! {
+                    biased;
+                    _ = &mut send_fut => {}
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        let snapshot = ring.lock().snapshot_from(target_seq);
+                        assert_eq!(
+                            snapshot.len(),
+                            1,
+                            "seq {target_seq} must be in replay_ring before PUB send completes"
+                        );
+                        assert_eq!(snapshot[0].0, target_seq);
+                        assert_eq!(snapshot[0].1.len(), chunk.len());
+                        observed_pending_in_ring = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                observed_pending_in_ring,
+                "expected slow_sub TCP buffer to backpressure PUB send"
+            );
+        });
+    }
+
+    #[test]
+    fn replay_timeout_disconnects_stalled_peer_without_affecting_healthy_peers() {
+        use zeromq::DealerSocket;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut router = RouterSocket::new();
+            router
+                .bind(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+
+            let mut ring = ReplayRing::new(128);
+            let payload = Bytes::from(vec![0xCDu8; 160 * 1024]);
+            for seq in 0..120u64 {
+                ring.push(seq, payload.clone());
+            }
+            let ring = Mutex::new(ring);
+            let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let mut stalled_client = DealerSocket::new();
+            stalled_client
+                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let mut req_msg = ZmqMessage::from(Bytes::new());
+            req_msg.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+            stalled_client.send(req_msg).await.unwrap();
+
+            let incoming = tokio::time::timeout(Duration::from_secs(2), router.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let stalled_id = incoming.get(0).unwrap().clone();
+            let flow = handle_replay(
+                &mut router,
+                &ring,
+                incoming,
+                &mut shutdown_rx,
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(flow.is_continue());
+
+            // The timed-out peer must have been torn down from the router
+            // backend so its partial FramedWrite buffer cannot leak into later
+            // replies on the same connection.
+            let mut probe = ZmqMessage::from(stalled_id);
+            probe.push_back(Bytes::new());
+            assert!(
+                router.send(probe).await.is_err(),
+                "timed-out replay peer should be disconnected from router backend"
+            );
+
+            // A healthy peer on the same RouterSocket must still receive an
+            // uncorrupted replay stream + END_SEQ.
+            let mut healthy_client = DealerSocket::new();
+            healthy_client
+                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let mut healthy_req = ZmqMessage::from(Bytes::new());
+            healthy_req.push_back(Bytes::copy_from_slice(&118u64.to_be_bytes()));
+            healthy_client.send(healthy_req).await.unwrap();
+
+            let incoming2 = tokio::time::timeout(Duration::from_secs(2), router.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let server_task = handle_replay(
+                &mut router,
+                &ring,
+                incoming2,
+                &mut shutdown_rx,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            );
+            let client_task = async {
+                let mut seqs = Vec::new();
+                loop {
+                    let frames =
+                        tokio::time::timeout(Duration::from_secs(5), healthy_client.recv())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .into_vec();
+                    assert_eq!(frames.len(), 3);
+                    let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+                    if seq == -1 {
+                        return seqs;
+                    }
+                    assert_eq!(frames[2].len(), payload.len());
+                    seqs.push(seq as u64);
+                }
+            };
+            let (flow2, seqs) = tokio::join!(server_task, client_task);
+            assert!(flow2.is_continue());
+            assert_eq!(seqs, [118, 119]);
+        });
+    }
+
+    #[test]
+    fn single_event_block_removed_respects_max_blocks_chunk_limit() {
+        use ts_scheduler::KvEventView;
+
+        let max_blocks = 128usize;
+        let all_hashes: Vec<u64> = (1..=(max_blocks as u64 + 1)).collect();
+        let batch = KvEventBatch::from_events(&[KvEventView {
+            stored: false,
+            block_hashes: all_hashes.clone(),
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium: 1,
+        }]);
+        let payload = encode_coalesced_batch(1.5, &batch, 0, max_blocks);
+
+        let frames = [Bytes::from(payload)];
+        let mut dec = ts_wire::msgpack::Decoder::new(&frames);
+        assert_eq!(dec.array_len().unwrap(), 3);
+        let _ts = dec.float().unwrap();
+        assert_eq!(
+            dec.array_len().unwrap(),
+            2,
+            "129 removed hashes with max_blocks=128 must split into 2 BlockRemoved events"
+        );
+
+        let mut decoded_chunks = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(dec.array_len().unwrap(), 3);
+            assert_eq!(dec.str().unwrap(), "BlockRemoved");
+            let n = dec.array_len().unwrap();
+            let mut hashes = Vec::with_capacity(n);
+            for _ in 0..n {
+                hashes.push(dec.integer().unwrap().narrow::<u64>("block_hash").unwrap());
+            }
+            assert_eq!(dec.str().unwrap(), MEDIUM_HOST);
+            decoded_chunks.push(hashes);
+        }
+        assert_eq!(dec.int32().unwrap(), 0);
+        dec.finish().unwrap();
+        assert_eq!(decoded_chunks[0].len(), 128);
+        assert_eq!(decoded_chunks[1].len(), 1);
+        assert_eq!(decoded_chunks[0], &all_hashes[..128]);
+        assert_eq!(decoded_chunks[1], &all_hashes[128..]);
+    }
+
+    #[test]
+    fn compact_for_replay_reclaims_material_excess_capacity() {
+        let mut over = Vec::with_capacity(16 * 1024);
+        over.extend_from_slice(&[7u8; 2048]);
+        assert!(over.capacity() >= 16 * 1024);
+        compact_for_replay(&mut over);
+        assert!(
+            over.capacity() <= over.len().saturating_mul(2),
+            "expected material excess slack to be compacted, got cap={} len={}",
+            over.capacity(),
+            over.len()
+        );
+        assert_eq!(over.len(), 2048);
+
+        // Small buffers below 1024 bytes of slack should not reallocate.
+        let mut small = Vec::with_capacity(512);
+        small.extend_from_slice(&[3u8; 100]);
+        let before = small.capacity();
+        compact_for_replay(&mut small);
+        assert_eq!(small.capacity(), before);
+    }
+
+    #[test]
+    fn replay_request_deadline_disconnects_slow_draining_peer() {
+        use zeromq::DealerSocket;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut router = RouterSocket::new();
+            router
+                .bind(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+
+            let mut ring = ReplayRing::new(256);
+            let payload = Bytes::from(vec![0xEFu8; 160 * 1024]);
+            for seq in 0..160u64 {
+                ring.push(seq, payload.clone());
+            }
+            let ring = Mutex::new(ring);
+            let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let mut slow_client = DealerSocket::new();
+            slow_client
+                .connect(&format!("tcp://127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let mut req_msg = ZmqMessage::from(Bytes::new());
+            req_msg.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+            slow_client.send(req_msg).await.unwrap();
+
+            let incoming = tokio::time::timeout(Duration::from_secs(2), router.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let slow_id = incoming.get(0).unwrap().clone();
+
+            // Per-frame timeout is generous (500ms), while total request budget
+            // is tight (120ms). Slowly draining one frame every 30ms never trips
+            // the per-frame timeout, so the total request deadline must bound it.
+            let start = Instant::now();
+            let server = handle_replay(
+                &mut router,
+                &ring,
+                incoming,
+                &mut shutdown_rx,
+                Duration::from_millis(500),
+                Duration::from_millis(120),
+            );
+            let trickle_reader = async {
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(20), slow_client.recv()).await;
+                }
+            };
+            let (flow, ()) = tokio::join!(server, trickle_reader);
+            assert!(flow.is_continue());
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "slow-draining peer exceeded bounded replay request duration"
+            );
+
+            let mut probe = ZmqMessage::from(slow_id);
+            probe.push_back(Bytes::new());
+            assert!(
+                router.send(probe).await.is_err(),
+                "slow-draining peer exceeding total replay budget must be disconnected"
+            );
+        });
+    }
+
+    #[test]
+    fn replay_recv_error_backoff_doubles_and_caps_safely() {
+        let schedule: Vec<Duration> = (1..=7).map(replay_recv_error_backoff).collect();
+        assert_eq!(
+            schedule,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(80),
+                Duration::from_millis(160),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+            ]
+        );
+        assert_eq!(
+            replay_recv_error_backoff(u32::MAX),
+            REPLAY_RECV_ERROR_BACKOFF_MAX
+        );
+    }
+
+    #[test]
+    fn replay_recv_error_backoff_waits_and_exits_immediately_on_shutdown() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+            // Without shutdown, backoff sleeps for the bounded delay and continues.
+            let delay = replay_recv_error_backoff(1);
+            let start = Instant::now();
+            let flow = wait_replay_recv_backoff(delay, &mut shutdown_rx).await;
+            assert!(flow.is_continue());
+            assert!(
+                start.elapsed() >= delay.saturating_sub(Duration::from_millis(2)),
+                "expected backoff to wait ~{delay:?}, elapsed {:?}",
+                start.elapsed()
+            );
+
+            // Shutdown signaled mid-backoff interrupts the sleep immediately.
+            let start = Instant::now();
+            let waiter = wait_replay_recv_backoff(Duration::from_secs(2), &mut shutdown_rx);
+            let trigger = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = shutdown_tx.send(true);
+            };
+            let (flow, ()) = tokio::join!(waiter, trigger);
+            assert!(flow.is_break());
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "mid-backoff shutdown took too long: {:?}",
+                start.elapsed()
+            );
+
+            // Already-signaled shutdown exits immediately without sleeping.
+            let start = Instant::now();
+            let flow =
+                wait_replay_recv_backoff(REPLAY_RECV_ERROR_BACKOFF_MAX, &mut shutdown_rx).await;
+            assert!(flow.is_break());
+            assert!(
+                start.elapsed() < Duration::from_millis(50),
+                "already-signaled shutdown must not sleep: {:?}",
+                start.elapsed()
+            );
+        });
     }
 }

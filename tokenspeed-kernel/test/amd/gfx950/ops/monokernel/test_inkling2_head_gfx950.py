@@ -210,7 +210,7 @@ def _regular_head(dims, qkvr, weights, ring, slots, positions, locations, chain)
     return tuple(x.cpu() for x in (out.q, out.rel_logits, cache[0], cache[1], ring))
 
 
-def _run_head(dims, rows, chain, g, spread):
+def _run_head(dims, rows, chain, g, spread, *, first_slot=0):
     """One head-stage launch over random rows: ``(inputs, outputs)``. With
     ``spread`` the projection rows' magnitudes vary over ``[0.5, 4)``, so
     some clips cut and some do not."""
@@ -231,9 +231,13 @@ def _run_head(dims, rows, chain, g, spread):
         (torch.randn(kv, 4, generator=g) / 2).bfloat16(),  # k taps
         (torch.randn(kv, 4, generator=g) / 2).bfloat16(),  # v taps
     )
-    k_cache = torch.zeros(CACHE_SLOTS, hkv, 128, dtype=torch.bfloat16, device="cuda")
-    v_cache = torch.zeros_like(k_cache)
-    locations = torch.randperm(CACHE_SLOTS, generator=g)[:rows].int()
+    # K and V write adjacent, disjoint rows at the end of this allocation.
+    cache = torch.empty(
+        first_slot + 2 * CACHE_SLOTS, hkv, 128, dtype=torch.bfloat16, device="cuda"
+    )
+    cache[first_slot:].zero_()
+    k_cache, v_cache = cache[:-CACHE_SLOTS], cache[CACHE_SLOTS:]
+    locations = torch.randperm(CACHE_SLOTS, generator=g)[:rows]
     requests = rows // chain
     ring = torch.randn(
         requests + 3, _ring_rows(chain), dims.ring_width, generator=g
@@ -247,7 +251,7 @@ def _run_head(dims, rows, chain, g, spread):
         scratch,
         torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
         tuple(t.cuda() for t in weights),
-        (k_cache, v_cache, locations.cuda()),
+        (k_cache, v_cache, (locations + first_slot).cuda()),
         (
             ring_gpu,
             torch.tensor(slots, dtype=torch.int32, device="cuda"),
@@ -269,11 +273,23 @@ def _run_head(dims, rows, chain, g, spread):
         region("q", dims.q_dim),
         region("rel", hq * 1024),
         region("kv", 2 * kv).view(rows, 2 * hkv, 128),
-        k_cache.cpu(),
-        v_cache.cpu(),
+        k_cache[first_slot:].cpu(),
+        v_cache[first_slot:].cpu(),
         ring_gpu.cpu(),
     )
     return inputs, outputs
+
+
+def test_head_store_past_int32_word_offsets():
+    # At 2^32 words an int32 multiply wraps to the low rows of the same allocation.
+    words_per_slot = DIMS.kv_heads * 128 // 2
+    first_slot = (1 << 32) // words_per_slot
+    inputs, (_, _, _, k, v, _) = _run_head(
+        DIMS, 1, 1, torch.Generator().manual_seed(42), False, first_slot=first_slot
+    )
+    _, _, expected_k, expected_v, _ = _regular_head(DIMS, *inputs, chain=1)
+    assert torch.equal(k, expected_k)
+    assert torch.equal(v, expected_v)
 
 
 @pytest.mark.parametrize("dims,rows,chain", HEAD_ROWS)

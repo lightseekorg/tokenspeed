@@ -31,6 +31,7 @@ from cutlass.cute.nvgpu import warp
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
+from tokenspeed_kernel.platform import pdl_enabled
 
 from ..common.host import architecture, stream, to_cute
 
@@ -607,8 +608,10 @@ def check_tactic(tactic: WarpSplitKTactic, n: int, k: int) -> None:
 
 
 @functools.cache
-def compile_warp_splitk(n: int, k: int, tactic: WarpSplitKTactic, arch: str):
-    """Code for an [n, k] weight with dynamic M (at most 32 rows), PDL on; the
+def compile_warp_splitk(
+    n: int, k: int, tactic: WarpSplitKTactic, arch: str, enable_pdl: bool
+):
+    """Code for an [n, k] weight with dynamic M (at most 32 rows); the
     operand types match the views ``PreparedWarpSplitK.run`` passes.
 
     Args:
@@ -626,7 +629,7 @@ def compile_warp_splitk(n: int, k: int, tactic: WarpSplitKTactic, arch: str):
     x = make_fake_tensor(bf16, (cute.sym_int(), k), (k, 1), assumed_align=32)
     bias = make_fake_tensor(bf16, (n,), (1,), assumed_align=32)
     out = make_fake_tensor(bf16, (cute.sym_int(), n), (n, 1), assumed_align=32)
-    kernel = CpAsyncWarpSplitKKernel(tactic, True, False)
+    kernel = CpAsyncWarpSplitKKernel(tactic, enable_pdl, False)
     args = (weight, x, bias, out, make_fake_stream())
     return cute_ext.compile(kernel, *args, options=f"--gpu-arch={arch}")
 
@@ -642,9 +645,11 @@ class PreparedWarpSplitK:
         if weight.data_ptr() % 32 or any(m > _MAX_M for m in tactics):
             raise ValueError("warp split-K: 32 B aligned weight, M <= 32")
         self.weight, self.tactics = weight, dict(tactics)
+        self.enable_pdl = pdl_enabled()
         arch = architecture(weight.device)
         self.codes = {
-            m: compile_warp_splitk(n, k, t, arch) for m, t in self.tactics.items()
+            m: compile_warp_splitk(n, k, t, arch, self.enable_pdl)
+            for m, t in self.tactics.items()
         }
         self.weight_view = to_cute(weight, 32)
         # The kernel never reads its bias argument; the weight's first N fill it.

@@ -47,7 +47,10 @@ use std::{
     time::Duration,
 };
 
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
     batch_log::BatchLogConfig,
@@ -133,7 +136,8 @@ enum HostError {
 }
 
 /// The data plane's `DiskSettings` (`cache/disk.py`), or None without the
-/// Disk tier.
+/// Disk tier. Storage mismatches raise ValueError. Python inspection
+/// exceptions propagate to the caller.
 fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::disk::DiskSettings>> {
     if settings.is_none() {
         return Ok(None);
@@ -165,6 +169,70 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             tp_rank: settings.getattr("tp_rank")?.extract()?,
         })
     };
+    let host_buffer: usize = settings.getattr("host_buffer")?.extract()?;
+    let host_buffer_bytes: usize = settings.getattr("host_buffer_bytes")?.extract()?;
+    let host_owner = settings.getattr("host_owner")?;
+    let matches_host_buffer =
+        || -> PyResult<bool> {
+            let torch = settings.py().import("torch")?;
+            if !host_owner.is_instance(&torch.getattr("Tensor")?)?
+                || host_owner
+                    .getattr("device")?
+                    .getattr("type")?
+                    .extract::<String>()?
+                    != "cpu"
+                || !host_owner
+                    .getattr("layout")?
+                    .eq(torch.getattr("strided")?)?
+                || !host_owner
+                    .call_method0("is_contiguous")?
+                    .extract::<bool>()?
+                || host_owner.call_method0("is_neg")?.extract::<bool>()?
+                || host_owner.call_method0("is_conj")?.extract::<bool>()?
+            {
+                return Ok(false);
+            }
+            let address = host_owner.call_method0("data_ptr")?.extract::<usize>()?;
+            let elements = host_owner.call_method0("numel")?.extract::<usize>()?;
+            let element_bytes = host_owner
+                .call_method0("element_size")?
+                .extract::<usize>()?;
+            Ok(address == host_buffer
+                && elements.checked_mul(element_bytes) == Some(host_buffer_bytes))
+        };
+    if !matches_host_buffer()? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner must be a contiguous CPU tensor matching host_buffer and host_buffer_bytes",
+        ));
+    }
+    // The tensor can be rebound independently of the registered address.
+    let untyped_storage = host_owner.call_method0("untyped_storage")?;
+    let storage_nbytes = untyped_storage.call_method0("nbytes")?.extract::<usize>()?;
+    if storage_nbytes < host_buffer_bytes {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner storage is smaller than host_buffer_bytes",
+        ));
+    }
+    if host_buffer_bytes > 0 {
+        let storage_ptr = untyped_storage
+            .call_method0("data_ptr")?
+            .extract::<usize>()?;
+        let in_storage = host_buffer != 0
+            && storage_ptr != 0
+            && host_buffer >= storage_ptr
+            && host_buffer
+                .checked_add(host_buffer_bytes)
+                .zip(storage_ptr.checked_add(storage_nbytes))
+                .is_some_and(|(buffer_end, storage_end)| buffer_end <= storage_end);
+        if !in_storage {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "host_buffer byte range must lie within host_owner storage",
+            ));
+        }
+    }
+    let host_owner = PyTuple::new(settings.py(), [&host_owner, &untyped_storage])?
+        .into_any()
+        .unbind();
     Ok(Some(ts_control::disk::DiskSettings {
         file: std::path::PathBuf::from(settings.getattr("file")?.extract::<String>()?),
         file_bytes: settings.getattr("file_bytes")?.extract()?,
@@ -176,9 +244,10 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             write_bytes_per_second: settings.getattr("write_bytes_per_second")?.extract()?,
         },
         host: ts_l3::HostBuffer {
-            base: settings.getattr("host_buffer")?.extract()?,
-            len: settings.getattr("host_buffer_bytes")?.extract()?,
+            base: host_buffer,
+            len: host_buffer_bytes,
         },
+        host_owner: Arc::new(host_owner),
         host_layout: layout(settings.getattr("num_host_lcm_blocks")?.extract()?)?,
         disk_layout: layout(settings.getattr("num_disk_lcm_blocks")?.extract()?)?,
         max_operations: settings.getattr("max_operations")?.extract()?,
@@ -340,6 +409,7 @@ struct HostConfig {
     /// An EPD prefill node: it receives image embeddings from encode
     /// workers.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, std::time::Duration)>,
     /// Grammar-constrained decoding's settings, if it is on.
     grammar: Option<GrammarConfig>,
     /// The data plane fills bitmasks from the matchers' committed state.
@@ -358,12 +428,8 @@ struct Eplb {
 }
 
 impl Eplb {
-    fn from_python(eplb: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
-        if eplb.is_none() {
-            return Ok(None);
-        }
-        let specs = eplb.getattr("specs")?;
-        let specs = EplbSpecs {
+    fn specs(specs: &Bound<'_, PyAny>) -> PyResult<EplbSpecs> {
+        Ok(EplbSpecs {
             num_layers: specs.getattr("num_layers")?.extract()?,
             num_logical_experts: specs.getattr("num_logical_experts")?.extract()?,
             num_physical_experts: specs.getattr("num_physical_experts")?.extract()?,
@@ -373,7 +439,15 @@ impl Eplb {
             all_to_all_ep: specs.getattr("all_to_all_ep")?.extract()?,
             num_groups: specs.getattr("num_groups")?.extract()?,
             num_nodes: specs.getattr("num_nodes")?.extract()?,
-        };
+        })
+    }
+
+    fn from_python(eplb: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        if eplb.is_none() {
+            return Ok(None);
+        }
+        let specs = Self::specs(&eplb.getattr("specs")?)?;
+        let draft_specs = eplb.getattr("draft_specs")?;
         let algorithm: String = eplb.getattr("algorithm")?.extract()?;
         let algorithm = Algorithm::resolve(
             &algorithm,
@@ -385,7 +459,13 @@ impl Eplb {
         Ok(Some(Self {
             config: EplbConfig {
                 specs,
+                draft_specs: if draft_specs.is_none() {
+                    None
+                } else {
+                    Some(Self::specs(&draft_specs)?)
+                },
                 rebalance_num_iterations: eplb.getattr("rebalance_num_iterations")?.extract()?,
+                window_size: eplb.getattr("window_size")?.extract()?,
                 layers_per_chunk: eplb.getattr("layers_per_chunk")?.extract()?,
                 algorithm,
                 commit_delay_forwards: COMMIT_DELAY_FORWARDS,
@@ -401,12 +481,23 @@ fn reasoning_grammar(reasoning: &Bound<'_, PyAny>) -> PyResult<Option<ReasoningG
         return Ok(None);
     }
     let boundary = reasoning.getattr("boundary")?;
+    let markers: Option<(i32, i32)> = reasoning.getattr("markers")?.extract()?;
+    let bounded: Option<String> = reasoning.getattr("bounded")?.extract()?;
+    if markers.is_some() != bounded.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ReasoningGrammar needs a bounded tag exactly when it has block markers",
+        ));
+    }
     Ok(Some(ReasoningGrammar {
         continues: reasoning.getattr("continues")?.extract()?,
         may_open: reasoning.getattr("may_open")?.extract()?,
         schema_slot: reasoning.getattr("schema_slot")?.extract()?,
-        markers: reasoning.getattr("markers")?.extract()?,
-        implicit_closer: reasoning.getattr("implicit_closer")?.extract()?,
+        bounded,
+        budget_slot: reasoning.getattr("budget_slot")?.extract()?,
+        markers,
+        implicit_closer: reasoning
+            .getattr("implicit_closer")?
+            .extract::<Vec<i32>>()?,
         boundary: if boundary.is_none() {
             None
         } else {
@@ -455,6 +546,8 @@ struct Metrics {
     /// The L3 metrics' extra labels: the attention-TP rank and the role.
     tp_rank: i64,
     engine_role: String,
+    /// Sorted positive `new_tokens` upper bounds for prefill execution time buckets.
+    prefill_execution_time_new_tokens_buckets: Vec<u64>,
 }
 
 impl Metrics {
@@ -478,6 +571,9 @@ impl Metrics {
             },
             tp_rank: config.getattr("attn_tp_rank")?.extract()?,
             engine_role: config.getattr("engine_role")?.extract()?,
+            prefill_execution_time_new_tokens_buckets: config
+                .getattr("prefill_execution_time_new_tokens_buckets")?
+                .extract()?,
         })
     }
 
@@ -627,6 +723,16 @@ impl HostConfig {
             l3,
             disk: disk_settings(&config.getattr("disk")?)?,
             eplb: Eplb::from_python(&config.getattr("eplb")?)?,
+            epd_admission: config
+                .getattr("epd_admission_max_waiting")?
+                .extract::<Option<usize>>()?
+                .map(|limit| -> PyResult<_> {
+                    let secs: f64 = config.getattr("epd_admission_timeout_s")?.extract()?;
+                    let timeout = std::time::Duration::try_from_secs_f64(secs)
+                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                    Ok((limit, timeout))
+                })
+                .transpose()?,
             epd_receive_enabled: config.getattr("epd_receive_enabled")?.extract()?,
             grammar: {
                 let grammar = config.getattr("grammar")?;
@@ -678,9 +784,6 @@ impl HostConfig {
             finish_log: FinishLog {
                 enabled: config.getattr("finish_log")?.extract()?,
                 request_stats: config.getattr("log_request_stats")?.extract()?,
-                ttft_percentage: config
-                    .getattr("ttft_trace_sampling_percentage")?
-                    .extract()?,
             },
             trace: match config
                 .getattr("otlp_traces_endpoint")?
@@ -972,7 +1075,15 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let metrics = exporter
         .as_ref()
         .filter(|_| config.metrics.engine)
-        .map(|exporter| EngineMetrics::new(exporter, &config.metrics.labels));
+        .map(|exporter| {
+            EngineMetrics::new(exporter, &config.metrics.labels)
+                .with_prefill_execution_time_new_tokens_buckets(
+                    config
+                        .metrics
+                        .prefill_execution_time_new_tokens_buckets
+                        .clone(),
+                )
+        });
     let trace = config
         .trace
         .as_ref()
@@ -1020,6 +1131,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         batch_log: config.batch_log.clone(),
         kv_events: config.kv_events,
         epd_receive_enabled: config.epd_receive_enabled,
+        epd_admission: config.epd_admission,
         eager_grammar: config.eager_grammar,
         prefill_delay: config.prefill_delay,
     };
@@ -1046,6 +1158,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             )
         })
         .transpose()?;
+    if let Some(disk) = &disk {
+        // Keep the Python Host cache allocation alive until the Disk executor
+        // confirms every worker exited and every kernel I/O retired.
+        let host_lease = Python::attach(|py| bootstrap.clone_ref(py));
+        disk.retain_until_retired(host_lease);
+    }
     let grammars = config
         .grammar
         .clone()
@@ -1067,6 +1185,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let mut peer = peer_sharing
         .map(|settings| {
+            let cache_owner = Arc::new(Python::attach(|py| bootstrap.clone_ref(py)));
             peer::start(
                 settings,
                 &mut ranks.mesh,
@@ -1074,6 +1193,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 scheduler.clone(),
                 peer_outbox.get(),
                 disk.as_ref(),
+                config.controls.replica_memory_transitions,
+                cache_owner,
             )
         })
         .transpose()
@@ -1153,6 +1274,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
+            if ts_mooncake::teardown_failed() {
+                tracing::warn!(
+                    "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+                );
+            }
             if let Err(close_error) = call("close") {
                 tracing::error!(%close_error, "rank cleanup also failed");
             }
@@ -1162,6 +1288,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
+        if ts_mooncake::teardown_failed() {
+            tracing::warn!(
+                "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+            );
+        }
         call("close")
     })
 }

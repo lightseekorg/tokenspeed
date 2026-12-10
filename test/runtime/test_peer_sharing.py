@@ -25,6 +25,7 @@ arguments it runs with."""
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
@@ -42,6 +43,7 @@ from tokenspeed.runtime.cache.peer import (  # noqa: E402
     peer_incarnation,
     peer_scheduler_config,
     peer_semantic_id,
+    remappable_peer_state_abi,
 )
 from tokenspeed.runtime.cache.transfer.layout import (  # noqa: E402
     CacheField,
@@ -151,6 +153,9 @@ def _setup():
     )
     storage = HostCacheStorage(
         layout,
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
         group_specs=(_spec("full", "full_history"), _spec("swa", "full_history")),
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
@@ -293,7 +298,8 @@ def _peer_args(**overrides) -> ServerArgs:
     args.peer_prefix_port = 7100
     args.peer_prefix_answer_timeout_ms = 50
     args.peer_prefix_min_fetch_tokens = 256
-    args.peer_prefix_landing_tier = "device"
+    args.peer_prefix_landing_tier = "host"
+    args.peer_prefix_max_host_landing_size = None
     args.disaggregation_mode = "null"
     args.enable_kvstore = True
     args.enable_prefix_caching = True
@@ -319,17 +325,21 @@ def test_peer_sharing_runs_with_the_host_tier_and_prefix_caching():
         _peer_args(peer_prefix_port=None).validate_peer_prefix_options()
 
 
-def test_decode_can_serve_device_history_with_l2_disabled():
+@pytest.mark.parametrize("l2", [False, True])
+@pytest.mark.parametrize("tier", [None, "device", "host"])
+def test_decode_exports_with_or_without_a_legacy_landing_tier(l2, tier):
     _peer_args(
-        disaggregation_mode="decode", enable_kvstore=False
+        disaggregation_mode="decode",
+        enable_kvstore=l2,
+        peer_prefix_landing_tier=tier,
     ).validate_peer_prefix_options()
 
 
 @pytest.mark.parametrize(
     "role,tier,tp,kvp",
     [
-        ("prefill", "device", 1, 1),
-        ("decode", "host", 1, 1),
+        ("prefill", "host", 1, 1),
+        ("decode", None, 2, 1),
         ("decode", "device", 2, 1),
         ("decode", "device", 2, 2),
     ],
@@ -345,29 +355,72 @@ def test_device_only_serving_requires_a_tp1_decode_device_holder(role, tier, tp,
         args.validate_peer_prefix_options()
 
 
-@pytest.mark.parametrize("tier", [None, "disk"])
-def test_peer_sharing_needs_an_explicit_landing_tier(tier):
+@pytest.mark.parametrize("tier", [None, "disk", "device"])
+def test_peer_reader_requires_host_landing(tier):
     with pytest.raises(ValueError, match="--peer-prefix-landing-tier"):
         _peer_args(peer_prefix_landing_tier=tier).validate_peer_prefix_options()
 
 
-def test_host_landings_take_a_share_of_the_host_blocks():
+def test_peer_landing_size_cli_accepts_fractional_gb():
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    args = parser.parse_args(
+        ["--model", "test", "--peer-prefix-max-host-landing-size", "0.25"]
+    )
+    assert args.peer_prefix_max_host_landing_size == 0.25
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--model", "test", "--peer-prefix-max-host-landing-blocks", "4"]
+        )
+
+
+def test_host_landing_size_uses_decimal_gb_and_the_usable_l2_capacity():
     ts = pytest.importorskip("tokenspeed_engine.scheduler")
     common = dict(
         name="10.0.0.2:7100",
         incarnation=3,
         answer_timeout_ms=50,
         min_fetch_tokens=256,
-        num_host_blocks=100,
-        versioned_shards=False,
+        host_pool_bytes=8_999_999_232,
+        host_block_bytes=[4096, 8192],
+        host_rank_count=2,
+        versioned_shards=True,
+        is_reader=True,
     )
-    host = peer_scheduler_config(landing_tier="host", **common)
-    assert host.landing_tier == ts.PeerLandingTier.Host
-    assert host.max_host_landing_blocks == 50
-    assert host.host_ready_timeout_us > 0
-    device = peer_scheduler_config(landing_tier="device", **common)
-    assert device.landing_tier == ts.PeerLandingTier.Device
-    assert (device.max_host_landing_blocks, device.host_ready_timeout_us) == (0, 0)
+    default = peer_scheduler_config(**common)
+    assert default.landing_tier == ts.PeerLandingTier.Host
+    assert default.max_host_landing_bytes == common["host_pool_bytes"] // 2
+    assert default.host_ready_timeout_us > 0
+    assert (
+        peer_scheduler_config(
+            max_host_landing_size=4.5, **common
+        ).max_host_landing_bytes
+        == 4_500_000_000
+    )
+    assert (
+        peer_scheduler_config(max_host_landing_size=9, **common).max_host_landing_bytes
+        == common["host_pool_bytes"]
+    )
+    for invalid in (0, -1, 1e-11, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="Host landing size"):
+            peer_scheduler_config(max_host_landing_size=invalid, **common)
+
+
+@pytest.mark.parametrize("host_blocks", [0, 100])
+def test_decode_exporter_needs_no_landing_credits(host_blocks):
+    pytest.importorskip("tokenspeed_engine.scheduler")
+    holder = peer_scheduler_config(
+        name="10.0.0.2:7100",
+        incarnation=3,
+        answer_timeout_ms=50,
+        min_fetch_tokens=256,
+        is_reader=False,
+        host_pool_bytes=host_blocks * 4096,
+        host_block_bytes=[4096] if host_blocks else [],
+        host_rank_count=1,
+        versioned_shards=True,
+    )
+    assert (holder.max_host_landing_bytes, holder.host_ready_timeout_us) == (0, 0)
 
 
 def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeout():
@@ -376,53 +429,51 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         "name": "10.0.0.2:7100",
         "incarnation": 3,
         "min_fetch_tokens": 256,
-        "num_host_blocks": 100,
+        "host_pool_bytes": 409600,
+        "host_block_bytes": [4096],
+        "host_rank_count": 1,
         "versioned_shards": False,
     }
     # 50 ms: soft_pin = max(2.0, 2*0.05 + 2.0) = 2.1s, host_ready = max(5.0, 0.05 + 5.0) = 5.05s
-    low = peer_scheduler_config(landing_tier="host", answer_timeout_ms=50, **base)
+    low = peer_scheduler_config(is_reader=True, answer_timeout_ms=50, **base)
     assert low.soft_pin_us == 2_100_000
     assert low.host_ready_timeout_us == 5_050_000
     assert low.lookup_timeout_us == 50_000
 
     # 1000 ms: soft_pin = 4.0s, host_ready = 6.0s
-    mid = peer_scheduler_config(landing_tier="host", answer_timeout_ms=1000, **base)
+    mid = peer_scheduler_config(is_reader=True, answer_timeout_ms=1000, **base)
     assert mid.soft_pin_us == 4_000_000
     assert mid.host_ready_timeout_us == 6_000_000
     assert mid.lookup_timeout_us == 1_000_000
 
     # 5000 ms: soft_pin = 12.0s (> 2.0s hardcoded floor!), host_ready = 10.0s
-    high = peer_scheduler_config(landing_tier="host", answer_timeout_ms=5000, **base)
+    high = peer_scheduler_config(is_reader=True, answer_timeout_ms=5000, **base)
     assert high.soft_pin_us == 12_000_000
     assert high.host_ready_timeout_us == 10_000_000
     assert high.lookup_timeout_us == 5_000_000
 
-    # Device landing scales soft_pin without dropping below the 2 s SOFT_PIN_S
+    # An export-only holder scales soft_pin without dropping below the 2 s SOFT_PIN_S
     # floor or exceeding HARD_PIN_S, while leaving host_ready_timeout_us == 0.
-    dev_low = peer_scheduler_config(landing_tier="device", answer_timeout_ms=50, **base)
+    dev_low = peer_scheduler_config(is_reader=False, answer_timeout_ms=50, **base)
     assert dev_low.soft_pin_us == 2_200_000
     assert dev_low.host_ready_timeout_us == 0
 
-    dev_mid = peer_scheduler_config(
-        landing_tier="device", answer_timeout_ms=1000, **base
-    )
+    dev_mid = peer_scheduler_config(is_reader=False, answer_timeout_ms=1000, **base)
     assert dev_mid.soft_pin_us == 6_000_000
     assert dev_mid.host_ready_timeout_us == 0
 
-    dev_high = peer_scheduler_config(
-        landing_tier="device", answer_timeout_ms=5000, **base
-    )
+    dev_high = peer_scheduler_config(is_reader=False, answer_timeout_ms=5000, **base)
     assert dev_high.soft_pin_us == 22_000_000
     assert dev_high.host_ready_timeout_us == 0
 
     # Large answer timeouts clamp soft_pin to HARD_PIN_S (30 s) so a Pin never
     # shortens a lease and RECORD_LIFETIME_S always outlives it.
     dev_clamped = peer_scheduler_config(
-        landing_tier="device", answer_timeout_ms=12000, **base
+        is_reader=False, answer_timeout_ms=12000, **base
     )
     assert dev_clamped.soft_pin_us == 30_000_000 == dev_clamped.hard_pin_us
     host_clamped = peer_scheduler_config(
-        landing_tier="host", answer_timeout_ms=20000, **base
+        is_reader=True, answer_timeout_ms=20000, **base
     )
     assert host_clamped.soft_pin_us == 30_000_000 == host_clamped.hard_pin_us
 
@@ -435,12 +486,221 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         ({"kvstore_storage_backend": "mooncake"}, "--kvstore-storage-backend"),
         ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size"),
         ({"query_context_parallel_size": 2}, "--query-context-parallel-size"),
-        ({"enable_memory_saver": True}, "--enable-memory-saver.*Mooncake MRs"),
     ],
 )
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
     with pytest.raises(ValueError, match=refused):
         _peer_args(**overrides).validate_peer_prefix_options()
+
+
+def _memory_peer_args(**overrides) -> ServerArgs:
+    return _peer_args(
+        **{
+            "device": "npu",
+            "disaggregation_mode": "prefill",
+            "enable_memory_saver": True,
+            "weight_memory_policy": "discard",
+            "model_update_config": '{"backend":"weight_store"}',
+            "speculative_algorithm": "DFLASH",
+            "model_update_draft_weights": "retain",
+            "weight_version": "1",
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("draft", [None, "DFLASH"])
+@pytest.mark.parametrize("policy", ["discard", "cpu_backup"])
+def test_peer_memory_saver_admits_role_draft_and_weight_policy_independently(
+    role, draft, policy
+):
+    args = _memory_peer_args(
+        disaggregation_mode=role,
+        speculative_algorithm=draft,
+        weight_memory_policy=policy,
+        model_update_config=None,
+        model_update_draft_weights="retain" if draft and policy == "discard" else None,
+    )
+    args.validate_weight_memory_policy()
+    args.validate_model_update_options()
+    args.validate_peer_prefix_options()
+    if draft and policy == "cpu_backup":
+        args.model_update_draft_weights = "retain"
+        args.validate_model_update_options()
+        args.validate_peer_prefix_options()
+
+
+def test_target_only_peer_updater_requires_only_target_options():
+    args = _memory_peer_args(
+        speculative_algorithm=None,
+        model_update_draft_weights=None,
+        model_update_sdk_module="adapter",
+        model_update_engine_type="target",
+    )
+    args.validate_model_update_options()
+    args.validate_peer_prefix_options()
+    args.speculative_algorithm = "DFLASH"
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
+
+
+def test_gpu_peer_saver_accepts_a_target_only_updater():
+    # Both CUDA and ROCm use ServerArgs.device == "cuda".
+    args = _memory_peer_args(
+        device="cuda",
+        speculative_algorithm=None,
+        model_update_draft_weights=None,
+        model_update_sdk_module="adapter",
+        model_update_engine_type="target",
+    )
+    args.validate_weight_memory_policy()
+    args.validate_peer_prefix_options()
+    args.validate_model_update_options()
+    args.enable_memory_saver = False
+    args.validate_peer_prefix_options()
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
+
+
+def test_remappable_peer_layout_is_independent_of_checkpoint_location(tmp_path):
+    from types import SimpleNamespace
+
+    from transformers import Qwen3Config
+
+    from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
+    from tokenspeed.runtime.execution.weight_loader import loaded_peer_checkpoint_id
+    from tokenspeed.runtime.model_loader.loader import LoadedCheckpointSource
+
+    args = _peer_args(
+        served_model_name="qwen",
+        weight_version="1",
+        enable_memory_saver=True,
+        extra_server_args={},
+        model_loader_extra_config={},
+    )
+    config = Qwen3Config()
+    model = SimpleNamespace(
+        hf_config=config,
+        model_override_args={},
+        dtype="bfloat16",
+        quantization=None,
+        revision=None,
+        runtime_config=None,
+    )
+    groups = (CacheGroupLayout("full", 1, (CacheField("k", 0, 0, 16, 16),)),)
+
+    def layout(path, *, for_peer=True):
+        args.model = model.model_path = str(path)
+        return cache_layout_deployment_id(
+            args,
+            model,
+            None,
+            cache_layout=SimpleNamespace(groups=groups),
+            checkpoint_granularities=(),
+            group_shard_counts=(1,),
+            attention_backend_name="mha",
+            draft_attention_backend_name="",
+            world_cpu_group=None,
+            for_peer=for_peer,
+        )
+
+    def semantic(path):
+        abi = remappable_peer_state_abi(
+            None, ordinary_layout=layout(path), target_config=config, draft_config=None
+        )
+        abi["target_checkpoint"] = loaded_peer_checkpoint_id(
+            [LoadedCheckpointSource(str(path))], args, "safetensors"
+        )
+        return peer_semantic_id(args.served_model_name, None, args.weight_version, abi)
+
+    reader, holder = tmp_path / "reader", tmp_path / "holder"
+    for path in (reader, holder):
+        config.save_pretrained(path)
+        (path / "model.safetensors").write_bytes(b"same weights")
+    accepted = semantic(reader)
+    assert semantic(holder) == accepted
+    args.disable_tf32 = not args.disable_tf32
+    assert semantic(holder) != accepted
+    args.disable_tf32 = not args.disable_tf32
+    (holder / "model.safetensors").write_bytes(b"other weights")
+    assert semantic(holder) != accepted
+    (holder / "model.safetensors").write_bytes(b"same weights")
+    assert layout(reader, for_peer=False) != layout(holder, for_peer=False)
+    args.enable_memory_saver = False
+    assert layout(reader) != layout(holder)
+
+
+def test_remappable_recipe_identifies_only_the_loaded_models():
+    from transformers import Qwen3Config
+
+    config = Qwen3Config()
+    single = dict(target_config=config, draft_config=None)
+    kwargs = dict(ordinary_layout=None, target_config=config, draft_config=config)
+    target = {"target": "schema"}
+    with pytest.raises(ValueError, match="state ABI"):
+        remappable_peer_state_abi(None, ordinary_layout=None, **single)
+    plain = remappable_peer_state_abi(None, ordinary_layout="layout-a", **single)
+    config.name_or_path = "/another/worker/snapshot"
+    assert (
+        remappable_peer_state_abi(None, ordinary_layout="layout-a", **single) == plain
+    )
+    other = remappable_peer_state_abi(None, ordinary_layout="layout-b", **single)
+    assert peer_semantic_id("target", None, "v1", plain) != peer_semantic_id(
+        "target", None, "v1", other
+    )
+    assert (
+        remappable_peer_state_abi(target, ordinary_layout=None, **single)["target"]
+        == "schema"
+    )
+    for draft in (
+        None,
+        {"window": 256},
+        {"checkpoint": "", "window": 256},
+        {"checkpoint": "sha256:" + "a" * 64},
+    ):
+        with pytest.raises(ValueError, match="draft checkpoint and layout"):
+            remappable_peer_state_abi({**target, "draft": draft}, **kwargs)
+    abi = {**target, "draft": {"checkpoint": "sha256:" + "a" * 64, "window": 256}}
+    pair = remappable_peer_state_abi(abi, **kwargs)
+    other_config = Qwen3Config(hidden_size=config.hidden_size * 2)
+    changed_draft = remappable_peer_state_abi(
+        abi, **{**kwargs, "draft_config": other_config}
+    )
+    assert peer_semantic_id("target", None, "v1", pair) != peer_semantic_id(
+        "target", None, "v1", changed_draft
+    )
+    for change in ({"checkpoint": "snapshot-92f0"}, {"window": 512}):
+        changed = remappable_peer_state_abi(
+            {**abi, "draft": {**abi["draft"], **change}}, **kwargs
+        )
+        assert peer_semantic_id("target", None, "v1", pair) != peer_semantic_id(
+            "target", None, "v1", changed
+        )
+    assert remappable_peer_state_abi(
+        abi, ordinary_layout=None, **single
+    ) == remappable_peer_state_abi(target, ordinary_layout=None, **single)
+    with pytest.raises(ValueError, match="state ABI"):
+        remappable_peer_state_abi({"draft": abi["draft"]}, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "overrides,condition",
+    [
+        ({"disaggregation_mode": "encode"}, "a unified, Prefill or Decode worker"),
+        ({"speculative_algorithm": "EAGLE"}, "target-only or DFlash cache layout"),
+        ({"model_update_draft_weights": "refresh"}, "retained draft weights"),
+        ({"weight_version": "default"}, "an explicit --weight-version"),
+        (
+            {"load_format": "dummy", "model_update_config": None},
+            "checkpoint-backed target weights",
+        ),
+    ],
+)
+def test_peer_memory_saver_reports_the_failed_requirement(overrides, condition):
+    with pytest.raises(ValueError) as error:
+        _memory_peer_args(**overrides).validate_peer_prefix_options()
+    assert str(error.value) == f"Peer memory saver requires {condition}"
 
 
 def test_attention_dp_replicas_share_one_public_port():

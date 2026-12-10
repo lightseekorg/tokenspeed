@@ -74,11 +74,29 @@ class CommBackend(ABC):
         """Broadcast in place when prepared; otherwise let the caller fall back."""
         return False
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
+        """Collectively prepare a one-hop ``broadcast_from_first_rank``.
+
+        Payloads of up to ``cap_bytes`` take it; False keeps the generic
+        broadcast.
+        """
+        return False
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         """Reduce 1-D int64 ``words`` with MAX over ``group`` in place when a
         model prepared the group's word MAX; False lets the caller run
         ``all_reduce`` MAX. Only group-wide facts decide, so every rank takes
         the same path."""
+        return False
+
+    def prepare_word_max(self, group: Group, max_rows: int) -> bool:
+        """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
+        ``max_rows`` words, unless one is prepared already.
+
+        Collective: every rank of the group calls it in the same order,
+        before graph capture. Returns whether the group's word MAX takes
+        ``max_rows`` words; False keeps ``all_reduce`` MAX.
+        """
         return False
 
     def prepare_shard_exchange(
@@ -452,6 +470,53 @@ class CommBackend(ABC):
         """
         return None
 
+    def supports_gather_owned_topk(
+        self, rows: int, topk: int, group: Group, rider_bytes: int
+    ) -> bool:
+        """Whether the group can run :meth:`gather_owned_topk` on ``rows``
+        rows of ``topk`` local candidates, each with ``rider_bytes`` of rider.
+        Host values only, so every rank of ``group`` decides alike before it
+        scores."""
+        return False
+
+    def gather_owned_topk(
+        self,
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        group: Group,
+        *,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+        rider: torch.Tensor | None = None,
+        gathered_rider: torch.Tensor | None = None,
+    ) -> None:
+        """This rank's share of the global top-k over every rank of
+        ``group``'s local candidates, as local cache slots: bit for bit what
+        ``dsa_select_owned_candidates`` selects from the gathered ``scores``,
+        without gathering them; and every rank's ``rider`` rows, as an
+        all-gather lands them. Only where :meth:`supports_gather_owned_topk`.
+
+        Args:
+            scores: FP32 ``[rows, topk]`` local candidate scores, ``-inf``
+                for invalid ones.
+            positions: Int32 ``[rows, topk]`` logical positions of them.
+            local_page_table: Int32 ``[requests, pages]`` local pages of
+                this rank (``-1`` where not owned).
+            query_requests: Int32 ``[rows]`` request of every row.
+            group: Global ranks of the KVP group.
+            page_size: Tokens per page of ``local_page_table``.
+            out: Contiguous int32 ``[rows, topk]`` local slots, kept ones
+                first in candidate order, ``-1`` after.
+            lens_out: Int32 ``[rows]`` counts.
+            rider: Contiguous uint8 ``[rows, width]`` of this rank, or None.
+            gathered_rider: Contiguous uint8 ``[len(group), rows, width]``
+                for every rank's ``rider``, or None without one.
+        """
+        raise NotImplementedError("this backend does not gather owned top-k")
+
     @abstractmethod
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
@@ -507,6 +572,8 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor: ...
 
     @abstractmethod

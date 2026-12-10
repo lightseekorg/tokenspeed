@@ -24,13 +24,13 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import is_nvidia
+from utils import is_nvidia, kernel_supported
 
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 
 import tokenspeed_kernel.ops.attention.kda as kda_ops
-from kda_retained_reference import prepare_history, publish
+from kda_retained_reference import prepare_history, publish, replay_length
 from tokenspeed_kernel.ops.attention.kda.vllm_recoverssm import (
     vllm_triton_kda_recoverssm_verify,
 )
@@ -91,45 +91,64 @@ def _reconstruct(base, correction, key, decay, length):
     return result
 
 
-@pytest.mark.parametrize("implementation", ["vllm_triton", "cute_dsl"])
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize(
+    "implementation,state_dtype,strided,heads,dim",
+    [
+        (impl, dtype, strided, 2, 64)
+        for impl in ("vllm_triton", "cute_dsl")
+        for dtype in (torch.float32, torch.bfloat16)
+        for strided in (False, True)
+    ]
+    + [
+        ("cute_dsl", torch.bfloat16, False, 193, 128),
+        ("cute_dsl", torch.float32, False, 193, 128),
+    ],
+)
 @pytest.mark.parametrize("lower_bound", [-5.0, None])
 @pytest.mark.parametrize(
     "capacity,width,initial_length,accepted_rounds",
-    [(8, 4, 2, (2, 4)), (16, 1, 5, (0, 1)), (32, 4, 28, (4, 0)), (8, 4, 6, (2, 4))],
+    [(8, 4, 2, (2, 4)), (16, 1, 5, (1, 1)), (32, 4, 28, (4, 1)), (8, 4, 6, (2, 4))],
 )
 def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
     implementation,
     state_dtype,
+    heads,
+    dim,
     capacity,
     width,
     initial_length,
     accepted_rounds,
     lower_bound,
     strided,
+    monkeypatch,
 ):
     """Catch ignored accepted history, premature publication, and copied records."""
     history_type = kda_ops.KdaRetainedHistory
     verify_kernel = vllm_triton_kda_recoverssm_verify
     if implementation == "cute_dsl":
-        from tokenspeed_kernel.platform import ArchVersion, current_platform
-
-        if (
-            not ArchVersion(10, 0)
-            <= current_platform().arch_version
-            <= ArchVersion(10, 3)
-        ):
-            pytest.skip("SM100/103 required")
+        if not kernel_supported("cute_dsl_kda_recoverssm_verify"):
+            pytest.skip("requires the CuTe DSL KDA recoverssm verify")
         pytest.importorskip("cutlass")
         pytest.importorskip("quack")
+        from tokenspeed_kernel.ops.attention.kda import cute_dsl as cute_dsl_module
+        from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
+            _value_tile_rows,
+        )
         from tokenspeed_kernel.ops.attention.kda.cute_dsl import (
             cute_dsl_kda_recoverssm_verify,
         )
 
         verify_kernel = cute_dsl_kda_recoverssm_verify
+        if heads == 193:
+            assert _value_tile_rows(1, heads, width, dim) == dim
+
+            def _no_fallback(*_args, **_kwargs):
+                raise AssertionError("unexpected fallback to Triton recoverssm_verify")
+
+            monkeypatch.setattr(
+                cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
+            )
     torch.manual_seed(871)
-    heads, dim = 2, 64
     state = (torch.randn(3, heads, dim, dim, device="cuda") * 0.02).to(state_dtype)
     if strided:
         state_view = torch.empty(
@@ -141,7 +160,9 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
     u = torch.randn(3, heads, capacity, dim, device="cuda") * 0.02
     key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
     decay = torch.rand_like(key) * 0.2 + 0.7
-    length = torch.full((3, 1), initial_length, device="cuda", dtype=torch.int32)
+    # Each count sits beside its slot's ring state, as the kernels keep them.
+    length = replay_length(3)
+    length.fill_(initial_length)
     if strided:
         fields = []
         for value in (u, key, decay):
@@ -151,7 +172,7 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
             view.copy_(value)
             fields.append(view)
         u, key, decay = fields
-        length_view = torch.empty(6, 3, device="cuda", dtype=torch.int32)[::2, 1:2]
+        length_view = torch.zeros(6, 3, device="cuda", dtype=torch.int32)[::2, 1:2]
         length_view.copy_(length)
         length = length_view
     indices = torch.tensor([1], device="cuda", dtype=torch.int32)
@@ -193,8 +214,6 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
             spec_query_len=width,
             lower_bound=lower_bound,
             out=out,
-            record_metadata=None,
-            record_stamps=None,
         )
         # Only the commit writes the count.
         assert int(length[0, 0]) == old_length
@@ -275,9 +294,8 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
 def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
     """Catch source mutation, writes by empty/null rows, and stale GPU metadata."""
     from tokenspeed_kernel.ops.attention.kda._triton.retained import (
-        retained_batched_conv_kernel,
+        retained_batched_commit_kernel,
         retained_batched_prepare_kernel,
-        retained_batched_publish_kernel,
     )
     from tokenspeed_kernel.thirdparty.vllm_recoverssm.kda import (
         _kda_recoverssm_verify_kernel,
@@ -292,21 +310,14 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
     decay = torch.rand_like(key) * 0.2 + 0.7
     # Counts belong to request slots: rows 0 and 1 start from the shared dense
     # source; the empty row 2, null row 3 and unused slots keep stale counts.
-    length = torch.tensor(
-        [[0], [0], [6], [5], [4], [2]], device="cuda", dtype=torch.int32
-    )
+    length = replay_length(6)
+    length.copy_(torch.tensor([[0], [0], [6], [5], [4], [2]], device="cuda"))
     sources = torch.tensor([1, 1, 1, 0], device="cuda", dtype=torch.int32)
     live = torch.tensor([2, 3, 4, 5], device="cuda", dtype=torch.int32)
     starts = torch.tensor([0, 4, 5, 5, 6], device="cuda", dtype=torch.int32)
-    accepted = torch.tensor([2, 1, 0, 1], device="cuda", dtype=torch.int32)
-    # Stamp capacity and absolute positions are independent of history slots.
-    metadata = torch.tensor(
-        [[0, 7, 2**32 + 6], [1, 9, 2**32 + 3], [2, 8, 0], [3, 4, 1]],
-        device="cuda",
-        dtype=torch.int64,
-    )
-    stamps = torch.full((4, 5, 2), -1, device="cuda", dtype=torch.int64)
-    history = kda_ops.KdaRetainedHistory(u, key, decay, length, live, metadata[:, 0])
+    accepted = torch.tensor([2, 1, 1, 1], device="cuda", dtype=torch.int32)
+    slots = torch.arange(4, device="cuda", dtype=torch.int64)
+    history = kda_ops.KdaRetainedHistory(u, key, decay, length, live, slots)
     original = tuple(x.clone() for x in (state, u, key, decay, length))
     shared_endpoint = state[1]
     current = [shared_endpoint.clone(), shared_endpoint.clone()]
@@ -335,8 +346,6 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
             spec_query_len=width,
             lower_bound=None,
             out=out,
-            record_metadata=metadata,
-            record_stamps=stamps,
         )
         publish(
             history,
@@ -345,24 +354,19 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
             starts,
             accepted,
             width=width,
-            record_metadata=metadata,
-            record_stamps=stamps,
         )
 
     def restore():
         for value, before in zip((state, u, key, decay, length), original):
             value.copy_(before)
-        stamps.fill_(-1)
 
     for round_index, (boundaries, counts) in enumerate(
-        (([0, 4, 5, 5, 6], [2, 1]), ([0, 1, 5, 5, 6], [1, 0]))
+        (([0, 4, 5, 5, 6], [2, 1]), ([0, 1, 5, 5, 6], [1, 2]))
     ):
         starts.copy_(torch.tensor(boundaries, device="cuda", dtype=torch.int32))
         if round_index:
             sources.copy_(torch.tensor([2, 3, 1, 0], device="cuda", dtype=torch.int32))
-            accepted.copy_(torch.tensor([1, 0, 0, 1], device="cuda", dtype=torch.int32))
-            metadata[:, 1].add_(1)
-            metadata[:, 2].add_(9)
+            accepted.copy_(torch.tensor([1, 2, 1, 1], device="cuda", dtype=torch.int32))
         expected_states = []
         for row in range(2):
             begin, end = boundaries[row : row + 2]
@@ -404,8 +408,7 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
         else:
             with assert_no_triton_compile(
                 retained_batched_prepare_kernel,
-                retained_batched_conv_kernel,
-                retained_batched_publish_kernel,
+                retained_batched_commit_kernel,
                 _kda_recoverssm_verify_kernel.fn,
             ):
                 run()
@@ -429,14 +432,6 @@ def test_shared_source_ragged_live_pages_and_gpu_metadata_refresh(captured):
                 atol=2e-6,
                 rtol=2e-5,
             )
-            slot, generation, position = metadata[row].tolist()
-            positions = position + torch.arange(
-                end - begin, device="cuda", dtype=torch.int64
-            )
-            torch.testing.assert_close(
-                stamps[slot, positions % 5, 0], positions, atol=0, rtol=0
-            )
-            assert bool((stamps[slot, positions % 5, 1] == generation).all())
         torch.testing.assert_close(
             out[0, 5], torch.zeros_like(out[0, 5]), atol=0, rtol=0
         )
@@ -460,7 +455,7 @@ def test_retained_history_large_value_tile_and_acceptance_clamping():
         offsets.append(offsets[-1] + count)
     requested = [-2, width + 3, 2, 2] * 4
     accepted = [
-        min(max(count, 0), tokens, width)
+        min(max(count, 1), tokens, width) if tokens > 0 else 0
         for count, tokens in zip(requested, query_lengths)
     ]
     q, k, v, gate = [
@@ -472,7 +467,8 @@ def test_retained_history_large_value_tile_and_acceptance_clamping():
     u = torch.randn(batch + 1, heads, capacity, dim, device="cuda") * 0.02
     key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
     decay = torch.rand_like(key) * 0.2 + 0.7
-    length = torch.full((batch + 1, 1), 2, device="cuda", dtype=torch.int32)
+    length = replay_length(batch + 1)
+    length.fill_(2)
     indices = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     starts = torch.tensor(offsets, device="cuda", dtype=torch.int32)
     counts = torch.tensor(requested, device="cuda", dtype=torch.int32)
@@ -523,8 +519,6 @@ def test_retained_history_large_value_tile_and_acceptance_clamping():
         spec_query_len=width,
         lower_bound=-5.0,
         out=out,
-        record_metadata=None,
-        record_stamps=None,
     )
     torch.testing.assert_close(out.float(), expected_out, atol=2e-3, rtol=5e-3)
     torch.testing.assert_close(state, base_before, atol=0, rtol=0)
@@ -564,7 +558,8 @@ def test_rows_outside_the_page_pool_are_skipped_by_verify_and_commit():
     u = torch.randn(2, heads, capacity, dim, device="cuda") * 0.02
     key = torch.nn.functional.normalize(torch.randn_like(u), dim=-1)
     decay = torch.rand_like(key) * 0.2 + 0.7
-    length = torch.tensor([[3], [3]], device="cuda", dtype=torch.int32)
+    length = replay_length(2)
+    length.fill_(3)
     # Row 0's source and row 1's live page are one past the pool.
     sources = torch.tensor([pages, 1], device="cuda", dtype=torch.int32)
     live = torch.tensor([2, pages], device="cuda", dtype=torch.int32)
@@ -594,8 +589,6 @@ def test_rows_outside_the_page_pool_are_skipped_by_verify_and_commit():
         spec_query_len=width,
         lower_bound=None,
         out=out,
-        record_metadata=None,
-        record_stamps=None,
     )
     publish(history, state, sources, starts, accepted, width=width)
     torch.testing.assert_close(out, torch.zeros_like(out), atol=0, rtol=0)

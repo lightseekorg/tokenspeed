@@ -55,7 +55,7 @@ from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     TRTLLM_MHA_PAGE_SIZE,
 )
 from tokenspeed.runtime.layers.common import fp8_cast_contiguous
-from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -106,15 +106,6 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
     supports_layer_sliding_window: bool = True
 
     def __init__(self, config: AttnConfig, spec: MHAConfig, *, kernel_page_size: int):
-        if (
-            bool(config.is_draft)
-            and global_server_args_dict["enable_draft_forward_batch_invariant"]
-        ):
-            raise ValueError(
-                "--enable-draft-forward-batch-invariant needs a draft attention "
-                "backend with a batch-invariant decode; the trtllm backend has "
-                "none. Use --drafter-attention-backend triton"
-            )
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
 
         self.tp_q_head_num = max(spec.num_attention_heads // spec.attn_tp_size, 1)

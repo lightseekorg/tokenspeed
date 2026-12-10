@@ -24,6 +24,14 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill import (
+    gated_residual_prefill_packed_rows,
+    try_gated_residual_prefill,
+)
+from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
@@ -35,7 +43,8 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 # The Blackwell launcher instantiates aligned hidden sizes in [4096, 8192].
 # Its block-residual source stride is passed to CUDA as a signed 32-bit int.
-# AMD Gluon currently specializes Kimi K3's H=7168 fused-output-norm path.
+# AMD Gluon currently specializes Kimi K3's H=7168; the gfx1250 kernel also
+# requires the fused output norm, which its traits declare.
 _MAX_BLACKWELL_TOKENS = ((1 << 31) - 1) // 7168
 _MAX_AMD_GLUON_TOKENS = 65536
 _MAX_N = 12
@@ -104,11 +113,7 @@ def select_attn_res_fwd_kernel(
     )
     platform = Platform.get()
     if platform.is_cdna4 or platform.is_cdna5:
-        eligible = (
-            hidden_size == 7168
-            and out_norm_weight is not None
-            and 1 <= tokens <= _MAX_AMD_GLUON_TOKENS
-        )
+        eligible = hidden_size == 7168 and 1 <= tokens <= _MAX_AMD_GLUON_TOKENS
     else:
         eligible = (
             4096 <= hidden_size <= 8192
@@ -386,6 +391,11 @@ def select_gated_residual_mix_kernel(
     Returns:
         The selected kernel and the selection traits.
     """
+    from tokenspeed_kernel.ops.residual.cute_dsl import (
+        prefill_up_mix_min_rows,
+        supports_up_mix,
+        supports_up_mix_shape,
+    )
     from tokenspeed_kernel.ops.residual.cute_fused import (
         prefers_fused_hc,
         supports_fused_hc,
@@ -397,7 +407,9 @@ def select_gated_residual_mix_kernel(
 
     traits = {
         "prefill_up_mix": (
-            rows >= 4096
+            supports_up_mix(flat.device)
+            and supports_up_mix_shape(hc_count, hidden_size, lowrank)
+            and rows >= prefill_up_mix_min_rows(hidden_size)
             and packed_up_weight is not None
             and packed_up_weight.data_ptr() % 16 == 0
         ),
@@ -686,6 +698,29 @@ def gated_residual_combine(
 # ===-----------------------------------------------------------------------===#
 
 
+def mhc_embedding(table, ids, hc_mult, vocab):
+    """Clamp integer IDs to [0,vocab), gather table rows, and initialize independent mHC streams.
+
+    Returns a contiguous [tokens,streams,width] residual and the FP32 first-stream mix.
+    """
+    if (
+        table.ndim != 2
+        or not 0 < vocab <= table.shape[0]
+        or table.shape[1] == 0
+        or ids.ndim != 1
+        or ids.dtype not in (_torch.int32, _torch.int64)
+        or ids.device != table.device
+        or hc_mult < 1
+    ):
+        raise ValueError("invalid replicated embedding table or mHC input IDs")
+    kernel = select_kernel(
+        "residual",
+        "mhc_embedding",
+        format_signature(hidden=dense_tensor_format(table.dtype)),
+    )
+    return kernel(table, ids, hc_mult, vocab)
+
+
 def mhc_init(
     hidden: _torch.Tensor, hc_mult: int
 ) -> tuple[_torch.Tensor, _torch.Tensor]:
@@ -814,8 +849,8 @@ def try_mhc_shifted_post_pre_norm(
         The input uses ``pre``, not the newly generated pre-mix. All tensors
         must be contiguous and colocated on an SM100-family GPU, with H a
         positive multiple of 1024 and 0<T<=2**20. Inputs are never mutated.
-        Not safe under CUDA graph replay: split barriers can read the previous
-        replay's partials.
+        Before CUDA graph capture, warm up on the capture stream to initialize
+        MegaMHC's split barriers.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
 
@@ -865,6 +900,12 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     sinkhorn_iters: int,
     norm_weight: _torch.Tensor,
     norm_eps: float,
+    *,
+    y_fp8_out: _torch.Tensor | None = None,
+    y_routed_sf_out: _torch.Tensor | None = None,
+    y_shared_sf_out: _torch.Tensor | None = None,
+    shared_sf_block_m: int | None = None,
+    routed_out: tuple[_torch.Tensor, _torch.Tensor] | None = None,
 ) -> (
     tuple[
         _torch.Tensor,
@@ -877,32 +918,92 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ]
     | None
 ):
-    """``try_mhc_shifted_post_pre_norm`` that also quantizes the normalized input.
+    """Shifted mHC post/pre-norm join that also quantizes the input to FP8.
 
-    Takes the same arguments and has the same contract. Returns the five
-    outputs of ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3
-    codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
+    Takes the same arguments and has the same contract as
+    ``try_mhc_shifted_post_pre_norm``. Returns the five outputs of
+    ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3 codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
     strided ``(1, T padded to 4)`` as ``fp8_projection`` reads them; or None
     for unsupported inputs. H must also be a multiple of 128 (always true
     given the multiple of 1024).
+
+    The four keyword arguments, given together, are MegaMoE symmetric-buffer
+    destinations (``MegaMoEStagingBuffers``): the codes ``y_fp8_out``, the
+    routed experts' scales ``y_routed_sf_out`` (row-major), and the fused
+    shared expert's scales ``y_shared_sf_out``, MN-major for MegaMoE's
+    ``shared_sf_block_m``. The codes and routed scales are then returned in
+    place of the allocated ones; None is returned when the installed DeepGEMM
+    cannot write them.
+    Ascend accepts codes and routed scales through its two-view routed_out.
     """
-    from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
+    from tokenspeed_kernel.ops.residual.deep_gemm import (
+        mega_mhc_direct_staging_eligible,
+        mega_mhc_eligible,
+    )
 
     if not mega_mhc_eligible(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
     ):
         return None
+    if routed_out is not None and y_fp8_out is not None:
+        raise ValueError("Conflicting routed activation destinations")
+    targets = (y_fp8_out, y_routed_sf_out, y_shared_sf_out, shared_sf_block_m)
+    direct = shared_sf_block_m is not None
+    if any(target is None for target in targets) and any(
+        target is not None for target in targets
+    ):
+        raise ValueError("MegaMoE staging destinations must be given together")
+    if direct:
+        if not mega_mhc_direct_staging_eligible():
+            return None
+        if shared_sf_block_m <= 0:
+            raise ValueError("shared_sf_block_m must be positive")
+        tokens, hidden = x.shape
+        # Rows of the shared scales: whole BLOCK_M blocks, each padded to 128.
+        shared_rows = ((tokens + shared_sf_block_m - 1) // shared_sf_block_m) * (
+            (shared_sf_block_m + 127) // 128 * 128
+        )
+        if (
+            y_fp8_out.shape != (tokens, hidden)
+            or y_fp8_out.dtype != _torch.float8_e4m3fn
+            or not y_fp8_out.is_contiguous()
+            or y_fp8_out.device != x.device
+            or y_routed_sf_out.shape != (tokens, hidden // 128)
+            or y_routed_sf_out.dtype != _torch.int32
+            or not y_routed_sf_out.is_contiguous()
+            or y_routed_sf_out.device != x.device
+            or y_shared_sf_out.shape != (tokens, hidden // 128)
+            or y_shared_sf_out.dtype != _torch.int32
+            or y_shared_sf_out.stride(0) != 1
+            or y_shared_sf_out.stride(1) < shared_rows
+            or y_shared_sf_out.device != x.device
+        ):
+            raise ValueError(
+                "Invalid MegaMoE FP8 destinations for the shifted mHC join"
+            )
     try:
         kernel = select_kernel(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
+            features={"routed_fp8_output"} if routed_out is not None else frozenset(),
             traits=None,
             override=None,
             solution=None,
         )
     except NoKernelFoundError:
         return None
+    # Only kernels that write MegaMoE's buffers see the destinations.
+    direct_kwargs = (
+        {
+            "y_fp8_out": y_fp8_out,
+            "y_routed_sf_out": y_routed_sf_out,
+            "y_shared_sf_out": y_shared_sf_out,
+            "shared_sf_block_m": shared_sf_block_m,
+        }
+        if direct
+        else {}
+    )
     return kernel(
         x,
         residual,
@@ -917,6 +1018,8 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
+        **direct_kwargs,
+        **({"routed_out": routed_out} if routed_out is not None else {}),
     )
 
 
@@ -1104,6 +1207,80 @@ def mhc_pre(
         )
 
 
+def try_mhc_pre_quantize_fp8(
+    residual: _torch.Tensor,
+    fn: _torch.Tensor,
+    hc_scale: _torch.Tensor,
+    hc_base: _torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+) -> (
+    tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor, _torch.Tensor]
+    | None
+):
+    """``mhc_pre`` with RMSNorm whose kernel also quantizes the layer input
+    for a block-FP8 projection, when one serves the call.
+
+    Takes the arguments of ``mhc_pre`` with a required RMSNorm. The codes are
+    the token-group quantizer's reciprocal form with 128-column groups
+    (``quantize_fp8(granularity="token_group", group_size=128)``): FP32
+    scales ``max(amax, 1e-10) / 448`` and E4M3 codes
+    ``clamp(x * (1 / scale))`` of the BF16 layer input.
+
+    Returns:
+        The three outputs of ``mhc_pre`` followed by contiguous E4M3 codes
+        ``[tokens, hidden_size]`` and FP32 scales ``[tokens, hidden_size /
+        128]``; or None when no kernel serves the call (the consumer then
+        quantizes the BF16 layer input itself).
+    """
+    hc_mult = int(residual.shape[-2])
+    hidden_size = int(residual.shape[-1])
+    traits = {
+        "num_tokens": int(residual.numel() // (hc_mult * hidden_size)),
+        "hidden_size": hidden_size,
+        "buffer_offsets_fit_int32": residual.numel() < 2**31,
+        "hc_mult": hc_mult,
+        "sinkhorn_iters": int(sinkhorn_iters),
+    }
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_pre_fp8_group128",
+            format_signature(
+                residual=dense_tensor_format(residual.dtype),
+                fn=dense_tensor_format(fn.dtype),
+                hc_scale=dense_tensor_format(hc_scale.dtype),
+                hc_base=dense_tensor_format(hc_base.dtype),
+            ),
+            traits=traits,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    with kernel_scope(
+        "residual",
+        "mhc_pre_fp8_group128",
+        residual.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        return kernel(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+        )
+
+
 def mhc_post(
     hidden_states: _torch.Tensor,
     residual: _torch.Tensor,
@@ -1222,6 +1399,7 @@ import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F40
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
@@ -1246,6 +1424,7 @@ __all__ = [
     "boundary_gathers_mailbox",
     "gated_residual_combine",
     "gated_residual_mix",
+    "gated_residual_prefill_packed_rows",
     "mhc_apply_pre",
     "mhc_apply_pre_quantize_fp8",
     "mhc_fused_hc",
@@ -1257,8 +1436,12 @@ __all__ = [
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
+    "prepare_mhc_decode_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
+    "try_gated_residual_prefill",
+    "try_mhc_decode_boundary",
+    "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]
@@ -1295,7 +1478,7 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         raise ValueError("normalized_dot_gate shapes, mask or epsilon are invalid")
     values = (residual, key_value, query_weight, key_weight)
     if (
-        not residual.is_cuda
+        residual.device.type not in ("cuda", "npu")
         or any(t.dtype != _torch.bfloat16 for t in values)
         or any(
             not t.is_contiguous() or t.device != residual.device
@@ -1303,7 +1486,7 @@ def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps
         )
     ):
         raise ValueError(
-            "normalized_dot_gate requires contiguous colocated GPU BF16 operands"
+            "normalized_dot_gate requires contiguous colocated BF16 accelerator operands"
         )
     kernel = select_kernel(
         "residual",

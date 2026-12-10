@@ -29,6 +29,7 @@ from ..common.primitives import (
 from ..gemm.projection import PreparedProjection
 from ..gemm.ws_gemm import WsGemm
 from .experts import PLAN_BYTES, plan_chunk
+from .experts_runtime import sm_count
 from .shared import compile_down, compile_shared, situ, weight_maps
 from .tail_runtime import CAP
 
@@ -57,7 +58,7 @@ class RouteSitu:
     def __init__(self, batch, shared, renorm, early, roles, polled, plan=False):  # fmt: skip
         # Polled logits skip the front's completion wait at every row count.
         self.batch, self.shared, self.experts, self.renorm = batch, shared, 896, renorm
-        # early: release the persistent experts at entry (safe once down drains first);
+        # early: release the persistent experts at entry (their grid spares down's SMs);
         # polled: logits arrive as FP32 words in mailbox columns [3584, 5376) (Lamport);
         # plan: the copy role also writes the latent as MXFP8 into the experts' plan.
         self.early, self.polled, self.plan = early, polled, plan
@@ -297,6 +298,8 @@ SPLITS = {8: ("25-32:3", "13-16:6,25-32:4,33-64:3"), 16: ("", "25-32:3")}
 # do not starve it. GB300 TP8 K3.1 DSpark k=4 step, ms: DCP8 R1 136K 9.465 -> 9.371,
 # TP8 R1 32K 8.858 -> 8.794.
 EARLY_ROUTE = {8: "5-8:1", 16: ""}
+# Other batches whose routing releases the experts at entry; B32 joins gate/up first.
+EARLY_RELEASE = {8: "16:1,64:1", 16: ""}
 # Split batches whose front GEMM rows join the gate/up kernel as extra M-tiles (one
 # kernel instead of two that slow each other ~2x side by side).
 MERGED = {8: "41-64:1", 16: "33-64:1"}
@@ -370,8 +373,9 @@ def compile_publish(n, split, valid, batch, device, ks, geometry=None):
 
 
 class SharedFront:
-    def __init__(self, moe, packed, box, storage, batches, beta, linear_beta, plan=None, counters=None, q=1,):  # fmt: skip
-        """``plan``: the experts' plan buffer, written by the routing kernel at B>8;
+    def __init__(self, moe, packed, box, storage, batches, beta, linear_beta, routed, plan=None, counters=None, q=1,):  # fmt: skip
+        """``routed``: the routed experts the split's down rows run beside; ``plan``: the
+        experts' plan buffer, written by the routing kernel at B>8;
         ``counters``: the fused shared expert's model-owned barrier counters; ``q``: the
         deployment's verify length (its SPLITS entries)."""
         experts = moe.shared_experts
@@ -395,6 +399,9 @@ class SharedFront:
         fused = {b for b in batches if b > 8 and counters is not None and fused.get(b)}
         verify = q > 1
         split = batch_table(f"{SPLIT},{SPLITS[tp][verify]}")
+        sms = sm_count(dev)
+        # Every SM the experts' grid leaves, at least SPLIT's (which then caps that grid)
+        split = {b: max(n, sms - routed.grid_for(b)) for b, n in split.items() if n}
         self.split = {b: split[b] for b in fused if split.get(b)}  # down SMs
         if fused:  # TMA maps and counters of the fused kernel
             self.maps = weight_maps(gate_up, down)
@@ -410,13 +417,15 @@ class SharedFront:
         self.plans: dict[int, tuple] = {}
         early = batch_table(EARLY_ROUTE[tp])
         self.early = {b for b in batches if early.get(b) and b <= 8 and b not in fused}
+        release = batch_table(EARLY_RELEASE[tp])
+        self.released = self.early | {b for b in batches if release.get(b)}
         for b in batches:
             views = tuple(t[:b] for t in storage)
             logits, gate, ids, weights, h, _, latent = map(to_cute, views)
             front = compile_publish(n, n - shard, valid, b, dev, front_ks(b, n))
             planned = plan is not None and b > 8
             roles = (True, True, False)
-            released = b in self.early or None
+            released = b in self.released or None
             route = compile_route(
                 b, shared, renorm, roles, dev, True, planned, released
             )

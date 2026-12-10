@@ -406,6 +406,192 @@ async fn abort_closes_a_silent_stream_after_queued_outputs() {
 }
 
 #[tokio::test]
+async fn abort_engine_keeps_the_stream_attached_for_the_engine_finish() {
+    let (client, mut engines) = connect_silent(1).await;
+    assert!(!client.abort_engine("missing").await.unwrap());
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    let first = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first.output_ids, [1]);
+    assert_eq!(first.finish_reason, None);
+    assert!(client.abort_engine("r").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["r".into()])
+    );
+    // A successful send does not fabricate a terminal or release admission.
+    assert_eq!(client.in_flight(), [1]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    // Already-generated tail output remains deliverable after the wire abort.
+    engines[0].output("r", 2, None).await;
+    let tail = next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(tail.output_ids, [2]);
+    assert_eq!(tail.finish_reason, None);
+    engines[0].output("r", 3, Some("abort")).await;
+    let terminal = next(&mut stream).await.unwrap().unwrap();
+    assert!(terminal.output_ids.is_empty());
+    assert_eq!(terminal.finish_reason.as_deref(), Some("abort"));
+    assert_eq!(terminal.completion_tokens, 3);
+    assert_eq!(next(&mut stream).await, None);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_engine("r").await.unwrap());
+}
+
+#[tokio::test]
+async fn abort_engine_silent_retirement_releases_admission_when_the_drain_expires() {
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    assert_eq!(next(&mut stream).await.unwrap().unwrap().output_ids, [1]);
+    assert!(client.abort_engine("r").await.unwrap());
+    assert_eq!(
+        engines[0].next_received().await,
+        EngineRequest::Abort(vec!["r".into()])
+    );
+    // Native retirement can be silent; no terminal or final usage is promised.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.in_flight(), [1]);
+    drop(stream);
+    assert_eq!(client.in_flight(), [0]);
+    assert!(!client.abort_engine("r").await.unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), engines[0].received.recv())
+            .await
+            .is_err(),
+        "dropping an already-aborted stream must not send another wire abort"
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_stream_during_abort_send_sends_only_one_abort() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let (client, mut engines) = connect_silent(1).await;
+    let mut stream = client.generate(request("r", None)).await.unwrap();
+    next(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::Add(_)
+    ));
+    engines[0].pause_input(true).await;
+    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+        input_ids: Some(vec![i32::MAX; 1_000_000]),
+        ..request("blocker", None)
+    }));
+    assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+        .await
+        .is_pending());
+    let mut abort = Box::pin(client.abort_engine("r"));
+    assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+        .await
+        .is_pending());
+
+    // Drop while the original abort still owns a blocked socket send.
+    drop(stream);
+    assert_eq!(client.in_flight(), [1]);
+    tokio::task::yield_now().await;
+    drop(blocker);
+    assert_eq!(client.in_flight(), [0]);
+    engines[0].pause_input(false).await;
+    assert!(abort.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if engines[0].next_received().await == EngineRequest::Abort(vec!["r".into()]) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the original send must still abort the dropped request");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while let Some(message) = engines[0].received.recv().await {
+                if message == EngineRequest::Abort(vec!["r".into()]) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "stream drop must not race the pending send with a second wire abort"
+    );
+}
+
+#[tokio::test]
+async fn abort_engine_unsent_abort_is_retried_when_the_stream_drops() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    for (interrupted, drop_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (client, mut engines) = connect_silent(1).await;
+        let mut stream = client.generate(request("r", None)).await.unwrap();
+        next(&mut stream).await.unwrap().unwrap();
+        assert!(matches!(
+            engines[0].next_received().await,
+            EngineRequest::Add(_)
+        ));
+        engines[0].pause_input(true).await;
+        // Real socket backpressure prevents the abort send from completing.
+        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+            input_ids: Some(vec![i32::MAX; 1_000_000]),
+            ..request("blocker", None)
+        }));
+        assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut abort = Box::pin(client.abort_engine("r"));
+        assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut stream = Some(stream);
+        if drop_first {
+            drop(stream.take());
+            assert_eq!(client.in_flight(), [1]);
+            tokio::task::yield_now().await;
+        }
+        if interrupted {
+            drop(abort);
+        } else {
+            assert!(matches!(abort.await, Err(Error::SendTimeout { .. })));
+        }
+        assert_eq!(client.in_flight(), [if drop_first { 1 } else { 2 }]);
+        drop(stream);
+        assert_eq!(client.in_flight(), [1]);
+        drop(blocker);
+        assert_eq!(client.in_flight(), [0]);
+        engines[0].pause_input(false).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engines[0].next_received().await == EngineRequest::Abort(vec!["r".into()]) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stream drop must abort a request whose abort send did not complete");
+    }
+}
+
+#[tokio::test]
 async fn abort_before_the_first_output_reports_the_submitted_prompt_length() {
     let (client, _engines) = connect_silent(1).await;
     let stream = client.generate(request("r", Some(0))).await.unwrap();
@@ -500,54 +686,70 @@ async fn a_finish_during_abort_send_preserves_a_later_local_owner() {
         task::Poll,
     };
 
-    let (client, engines) = connect_silent(2).await;
-    let mut old = client.generate(request("r", None)).await.unwrap();
-    next(&mut old).await.unwrap().unwrap();
-    engines[0].pause_input(true).await;
-    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
-        data_parallel_rank: Some(0),
-        input_ids: Some(vec![i32::MAX; 1_000_000]),
-        ..request("blocker", None)
-    }));
-    assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
-        .await
-        .is_pending());
-    let mut abort = Box::pin(client.abort("r"));
-    assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
-        .await
-        .is_pending());
+    for retain_stream in [false, true] {
+        let (client, mut engines) = connect_silent(2).await;
+        let mut old = client.generate(request("r", None)).await.unwrap();
+        next(&mut old).await.unwrap().unwrap();
+        engines[0].pause_input(true).await;
+        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(0),
+            input_ids: Some(vec![i32::MAX; 1_000_000]),
+            ..request("blocker", None)
+        }));
+        assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let mut abort = Box::pin(async {
+            if retain_stream {
+                client.abort_engine("r").await
+            } else {
+                client.abort("r").await
+            }
+        });
+        assert!(poll_fn(|cx| Poll::Ready(abort.as_mut().poll(cx)))
+            .await
+            .is_pending());
 
-    // Output completion wins while the abort send waits.
-    engines[0].output("r", 2, Some("length")).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.in_flight()[0] != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // Deliberate reuse tests local cleanup only. Put the replacement on a
-    // different engine so the old wire abort cannot name its remote owner.
-    let mut replacement = Box::pin(client.generate(TokenizedGenerateReqInput {
-        data_parallel_rank: Some(1),
-        ..request("r", None)
-    }));
-    let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
-    assert_eq!(client.in_flight(), [1, 1]);
-    drop(old); // The abort still keeps the old sender alive.
-    assert_eq!(client.in_flight(), [1, 1]);
-    drop(blocker);
-    engines[0].pause_input(false).await;
-    assert!(abort.await.unwrap());
-    let mut later = match first_poll {
-        Poll::Ready(result) => result.unwrap(),
-        Poll::Pending => replacement.await.unwrap(),
-    };
-    assert_eq!(next(&mut later).await.unwrap().unwrap().output_ids, [1001]);
-    assert_eq!(client.in_flight(), [0, 1]);
-    engines[1].output("r", 2, Some("length")).await;
-    assert_eq!(collect(later).await[0].output_ids, [1002]);
-    assert_eq!(client.in_flight(), [0, 0]);
+        // Output completion wins while the abort send waits.
+        engines[0].output("r", 2, Some("length")).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.in_flight()[0] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Deliberate reuse tests local cleanup only. Put the replacement on a
+        // different engine so the old wire abort cannot name its remote owner.
+        let mut replacement = Box::pin(client.generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(1),
+            ..request("r", None)
+        }));
+        let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
+        assert_eq!(client.in_flight(), [1, 1]);
+        drop(old); // The abort still keeps the old sender alive.
+        assert_eq!(client.in_flight(), [1, 1]);
+        drop(blocker);
+        engines[0].pause_input(false).await;
+        assert!(abort.await.unwrap());
+        let mut later = match first_poll {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => replacement.await.unwrap(),
+        };
+        assert_eq!(next(&mut later).await.unwrap().unwrap().output_ids, [1001]);
+        assert_eq!(client.in_flight(), [0, 1]);
+        assert!(matches!(
+            engines[1].next_received().await,
+            EngineRequest::Add(_)
+        ));
+        drop(later);
+        assert_eq!(client.in_flight(), [0, 0]);
+        assert_eq!(
+            engines[1].next_received().await,
+            EngineRequest::Abort(vec!["r".into()]),
+            "the old send must not mark the replacement admission as already aborted"
+        );
+    }
 }
 
 #[tokio::test]
@@ -931,4 +1133,501 @@ fn consuming_output_rows_preserves_request_timing_and_legacy_missing_values() {
     assert_eq!(consumed, borrowed);
     assert_eq!(consumed[1].1.request_timing, Some(timing));
     assert_eq!(consumed[0].1.request_timing, None);
+}
+
+#[tokio::test]
+async fn wait_closed_reports_an_engine_shutdown() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    assert_eq!(client.closed(), None);
+    // Subscribe both waiters before the close so the notification path, not
+    // just the stored-value path, is exercised. The timeout turns a lost
+    // wakeup into a failure instead of a hung test.
+    let client = std::sync::Arc::new(client);
+    let first = {
+        let client = client.clone();
+        tokio::spawn(async move { client.wait_closed().await })
+    };
+    let second = {
+        let client = client.clone();
+        tokio::spawn(async move { client.wait_closed().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    engines[0].shut_down();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        (first.await.unwrap(), second.await.unwrap())
+    })
+    .await
+    .expect("the close reaches every waiter");
+    assert_eq!(first, StreamError::EngineDead);
+    assert_eq!(second, StreamError::EngineDead);
+    assert_eq!(client.closed(), Some(StreamError::EngineDead));
+}
+
+#[tokio::test]
+async fn wait_closed_remembers_a_close_that_preceded_the_waiter() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    engines[0].shut_down();
+    // Probe until the closure is visible, so it is guaranteed to predate the
+    // first `wait_closed` subscription. Subscribing afterwards must still see
+    // the remembered reason instead of waiting forever.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut probe = 0;
+        loop {
+            let rid = format!("probe-{probe}");
+            probe += 1;
+            if matches!(
+                client.generate(request(&rid, Some(1))).await,
+                Err(Error::Unavailable(StreamError::EngineDead))
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the engine shutdown closes the client");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
+            .await
+            .expect("a close before the waiter is remembered"),
+        StreamError::EngineDead
+    );
+}
+
+#[tokio::test]
+async fn a_waiter_outlives_the_client_and_sees_its_drop() {
+    let (client, _engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    // The future owns its subscription instead of borrowing the client, so a
+    // supervisor can drop its last handle while waiting and still learn why.
+    let closed = client.wait_closed();
+    drop(client);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the drop resolves the waiter"),
+        StreamError::ClientClosed
+    );
+}
+
+#[tokio::test]
+async fn stale_engines_reports_a_rank_that_vanished_without_announcing_it() {
+    let (client, mut engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    // The handshake is each engine's last sign of life, so a just-started
+    // worker is not stale even though it has not reported load yet.
+    assert!(client.stale_engines(Duration::from_secs(30)).is_empty());
+    // A request per rank, so each one reports load.
+    for rank in 0..2 {
+        let pinned = TokenizedGenerateReqInput {
+            data_parallel_rank: Some(rank),
+            ..request(&format!("report-{rank}"), Some(1))
+        };
+        collect(client.generate(pinned).await.unwrap()).await;
+    }
+    assert!(client.stale_engines(Duration::from_secs(30)).is_empty());
+    assert_eq!(client.fresh_loads(Duration::from_secs(30)).len(), 2);
+    // Engine 0 disappears without the Dead sentinel. The client sees no peer
+    // loss and does not close, so only the silence identifies it.
+    drop(engines.remove(0));
+    // Well past the age bound below, so the vanished rank is stale on age
+    // alone. Keep the survivor reporting so its own freshness does not
+    // depend on how the test thread is scheduled.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let bound = Duration::from_millis(600);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            engines[0].report_load().await;
+            if client.stale_engines(bound) == vec![0] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the survivor's reports reach the client");
+    assert_eq!(client.closed(), None);
+    // The all-or-nothing load set cannot say which rank went quiet.
+    assert!(client.fresh_loads(bound).is_empty());
+}
+
+/// The only engine disappears without the Dead sentinel: nothing closes the
+/// client (the PULL queue simply waits with no peer), and the rank turns
+/// stale once its grace passes.
+#[tokio::test]
+async fn a_silently_killed_only_engine_stays_silent_and_turns_stale() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    drop(engines);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(client.closed(), None);
+    assert_eq!(client.stale_engines(Duration::from_millis(600)), vec![0]);
+}
+
+/// The whole group goes quiet without announcing it: the client stays open
+/// and names every engine. A caller reads this as a blocked group, not as
+/// every rank dying at once (see `EngineClient::stale_engines`).
+#[tokio::test]
+async fn a_quiet_group_names_every_engine() {
+    let (client, engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    drop(engines);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(client.closed(), None);
+    assert_eq!(client.stale_engines(Duration::from_millis(600)), vec![0, 1]);
+}
+
+#[tokio::test]
+async fn stale_engines_names_engines_by_wire_index() {
+    // Engine indices start at `first_engine_index`, so they differ from both
+    // the attention-DP rank and the client's slot.
+    let handshake_address = ipc_address("offset-handshake");
+    let mut configured = config(
+        &handshake_address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    );
+    configured.first_engine_index = 7;
+    let client = tokio::spawn(EngineClient::connect(configured));
+    let engines: Vec<FakeEngine> = (0..2)
+        .map(|offset| start(&handshake_address, 7 + offset, i64::from(offset), 2))
+        .collect();
+    let client = client.await.unwrap().unwrap();
+    let bound = Duration::from_millis(600);
+    // The handshake is each engine's last sign of life, so neither is stale
+    // before the bound has passed without a report. A generous bound keeps
+    // this assertion true even if the test thread is descheduled here.
+    assert!(client.stale_engines(Duration::from_secs(30)).is_empty());
+    // Past the bound with no report, both are named by wire index (7 and 8),
+    // not by attention-DP rank (0 and 1) or by client slot.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(client.stale_engines(bound), vec![7, 8]);
+    // Pinning by attention-DP rank 0 reaches wire index 7: its identity is
+    // built from the index, and the reply's token names the engine that
+    // served it (1000 * index + step).
+    let pinned = TokenizedGenerateReqInput {
+        data_parallel_rank: Some(0),
+        ..request("offset-report", Some(1))
+    };
+    let chunks = collect(client.generate(pinned).await.unwrap()).await;
+    assert_eq!(tokens(&chunks), [7001]);
+    // Engine 7 keeps reporting, so only the quiet index 8 stays named.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            engines[0].report_load().await;
+            if client.stale_engines(bound) == vec![8] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("engine 7's reports reach the client");
+}
+
+#[tokio::test]
+async fn an_idle_engine_that_keeps_reporting_stays_fresh() {
+    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let bound = Duration::from_millis(300);
+    // The handshake keeps it fresh until the bound passes without a report.
+    // A generous bound keeps this assertion true even if the test thread is
+    // descheduled here.
+    assert!(client.stale_engines(Duration::from_secs(30)).is_empty());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(client.stale_engines(bound), vec![0]);
+    // The heartbeat, not a request, is what keeps an idle engine fresh. The
+    // report reaches the client asynchronously, so keep sending and wait for
+    // the effect rather than for the send.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            engines[0].report_load().await;
+            if client.stale_engines(bound).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the heartbeat reaches the client");
+}
+
+#[tokio::test]
+async fn stale_engines_leaves_out_an_encode_server() {
+    // An encode server takes encode requests only and never publishes load,
+    // so its report's age says nothing about it.
+    let handshake_address = ipc_address("encoder-handshake");
+    let client = tokio::spawn(EngineClient::connect(config(
+        &handshake_address,
+        1,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let _engine = common::start_as(&handshake_address, 0, 0, 1, Role::Encoder);
+    let client = client.await.unwrap().unwrap();
+    // Every engine is past a zero bound, so only the load-report filter can
+    // leave the encode server out.
+    assert_eq!(client.stale_engines(Duration::ZERO), Vec::<u16>::new());
+}
+
+#[tokio::test]
+async fn cancelled_control_does_not_steal_a_late_reply() {
+    let address = ipc_address("cancel-control");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let mut engine = common::start_as(&address, 0, 0, 1, Role::GatedScheduler);
+    let client = std::sync::Arc::new(connecting.await.unwrap().unwrap());
+    let flush = || {
+        ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })
+    };
+    let first_client = client.clone();
+    let first = tokio::spawn(async move { first_client.control(flush()).await });
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second_client = client.clone();
+    let mut second = tokio::spawn(async move { second_client.control(flush()).await });
+    // Give the next caller a chance to reach the serialized operation.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    engine.control_replies.add_permits(1);
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    // The first operation's late acknowledgement must not complete the second.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    engine.control_replies.add_permits(1);
+    let outputs = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(&outputs[0], ControlOutput::FlushCache(reply) if reply.success));
+}
+
+#[tokio::test]
+async fn cancelled_control_waits_for_every_engine_reply() {
+    let address = ipc_address("cancel-control-all-engines");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let mut engines = (0..2)
+        .map(|index| common::start_as(&address, index, i64::from(index), 2, Role::GatedScheduler))
+        .collect::<Vec<_>>();
+    let client = std::sync::Arc::new(connecting.await.unwrap().unwrap());
+    let flush = || {
+        ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })
+    };
+    let first_client = client.clone();
+    let first = tokio::spawn(async move { first_client.control(flush()).await });
+    for engine in &mut engines {
+        assert!(matches!(
+            engine.next_received().await,
+            EngineRequest::Control(_)
+        ));
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second_client = client.clone();
+    let mut second = tokio::spawn(async move { second_client.control(flush()).await });
+    engines[0].control_replies.add_permits(1);
+    // One rank's reply is insufficient to release the first operation's turn.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), engines[0].received.recv())
+            .await
+            .is_err()
+    );
+    engines[1].control_replies.add_permits(1);
+    for engine in &mut engines {
+        assert!(matches!(
+            engine.next_received().await,
+            EngineRequest::Control(_)
+        ));
+    }
+    engines[0].control_replies.add_permits(1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    engines[1].control_replies.add_permits(1);
+    let replies = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(replies.len(), 2);
+}
+
+#[tokio::test]
+async fn control_ownership_survives_the_callers_runtime() {
+    let address = ipc_address("control-caller-runtime");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let mut engine = common::start_as(&address, 0, 0, 1, Role::GatedScheduler);
+    let client = std::sync::Arc::new(connecting.await.unwrap().unwrap());
+    let flush = || {
+        ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })
+    };
+    let first_client = client.clone();
+    let (shutdown, stopping) = tokio::sync::oneshot::channel();
+    let caller = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            tokio::spawn(async move { first_client.control(flush()).await });
+            stopping.await.unwrap();
+        });
+        // Dropping this runtime cancels its tasks, including the caller.
+    });
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    shutdown.send(()).unwrap();
+    tokio::task::spawn_blocking(move || caller.join().unwrap())
+        .await
+        .unwrap();
+
+    let second_client = client.clone();
+    let mut second = tokio::spawn(async move { second_client.control(flush()).await });
+    // The first operation still owns the turn after the caller's runtime exits.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), engine.received.recv())
+            .await
+            .is_err()
+    );
+    engine.control_replies.add_permits(1);
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    engine.control_replies.add_permits(1);
+    let replies = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(matches!(&replies[0], ControlOutput::FlushCache(reply) if reply.success));
+}
+
+#[tokio::test]
+async fn dropped_client_prevents_a_cancelled_control_task_from_sending() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let mut operation = Box::pin(
+        client.control(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })),
+    );
+    // This current-thread runtime cannot run the spawned task between this
+    // single poll and dropping the client.
+    assert!(poll_fn(|cx| Poll::Ready(operation.as_mut().poll(cx)))
+        .await
+        .is_pending());
+    drop(operation);
+    drop(client);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), engines[0].received.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn partial_control_send_failure_closes_the_connection() {
+    let address = ipc_address("partial-control-send");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let mut first = common::start_as(&address, 0, 0, 2, Role::GatedScheduler);
+    let second = start(&address, 1, 1, 2);
+    let client = connecting.await.unwrap().unwrap();
+    let mut stream = client
+        .generate(TokenizedGenerateReqInput {
+            data_parallel_rank: Some(0),
+            ..request("live", None)
+        })
+        .await
+        .unwrap();
+    next(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(first.next_received().await, EngineRequest::Add(_)));
+    second.disconnect_input().await;
+    // Observe the real ZMQ disconnect before broadcasting to the two engines.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for i in 0.. {
+            let probe = TokenizedGenerateReqInput {
+                data_parallel_rank: Some(1),
+                ..request(&format!("probe-{i}"), None)
+            };
+            if client.generate(probe).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let flush = || {
+        ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })
+    };
+    assert!(matches!(
+        client.control(flush()).await,
+        Err(Error::Zmq(_)) | Err(Error::SendTimeout { .. })
+    ));
+    assert!(matches!(
+        first.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    first.control_replies.add_permits(1);
+    assert!(matches!(
+        client.control(flush()).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        next(&mut stream).await,
+        Some(Err(StreamError::Transport(_)))
+    ));
+    assert_eq!(next(&mut stream).await, None);
+    assert_eq!(client.in_flight(), [0, 0]);
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import importlib
 import inspect
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -22,9 +24,14 @@ def _load_host_transfer_contract_module():
 
     try:
         return importlib.import_module(module_name)
-    except ModuleNotFoundError as error:
-        if error.name != "tokenspeed_kernel" and not (error.name or "").startswith(
-            "tokenspeed_triton"
+    except (ModuleNotFoundError, RuntimeError) as error:
+        if isinstance(error, ModuleNotFoundError):
+            if error.name != "tokenspeed_kernel" and not (error.name or "").startswith(
+                "tokenspeed_triton"
+            ):
+                raise
+        elif "requires an NVIDIA CUDA, AMD ROCm, or Ascend NPU device" not in str(
+            error
         ):
             raise
         root = Path(__file__).resolve().parents[2] / "python" / "tokenspeed_kernel"
@@ -41,6 +48,8 @@ def _load_host_transfer_contract_module():
                 stubs[name] = pkg
         triton_stub = MagicMock(name="kvcache_triton_stub")
         triton_stub.HOST_CACHE_TRANSFER_CHUNK_BYTES = 4096
+        triton_stub.STAGED_TRANSFER_WORD_CHUNK_BYTES = 16384
+        triton_stub.STAGED_TRANSFER_BYTE_CHUNK_BYTES = 4096
         stubs["tokenspeed_kernel.ops.kvcache.triton"] = triton_stub
         spec = importlib.util.spec_from_file_location(
             "_isolated_host_transfer_contract",
@@ -57,6 +66,7 @@ def _load_host_transfer_contract_module():
 def host_transfer_contract():
     module = _load_host_transfer_contract_module()
     return SimpleNamespace(
+        BlockTransferBatch=module.BlockTransferBatch,
         HostTransferGeometry=module.HostTransferGeometry,
         HostTransferMode=module.HostTransferMode,
         HostTransferWorkspace=module.HostTransferWorkspace,
@@ -1720,3 +1730,205 @@ def test_workspace_staging_buffer_requires_explicit_binding(host_transfer_contra
     workspace = host_transfer_contract.HostTransferWorkspace()
     with pytest.raises(RuntimeError, match="bind_staging_buffer"):
         workspace.staging_buffer()
+
+
+def test_load_block_transfers_columnar_matches_legacy_and_validates(
+    host_transfer_contract,
+):
+    """Verify columnar load_block_transfers matches legacy rows and validates.
+
+    Checks BlockTransferBatch equality and unhashability, row/offset parity
+    with legacy tuple input, error handling for invalid batches, empty batch
+    clearing, and staging counts/offsets on a 12,000-block batch.
+    """
+    geometry = _sample_geometry(host_transfer_contract)
+    BlockTransferBatch = host_transfer_contract.BlockTransferBatch
+    workspace_col = host_transfer_contract.HostTransferWorkspace()
+    workspace_ref = host_transfer_contract.HostTransferWorkspace()
+
+    legacy = [(1, 2, 1), (0, 3, 2), (0, 64, 8), (1, 16, 2), (0, 5, 4)]
+    batch = BlockTransferBatch.from_group_pairs(
+        (np.array([3, 64, 5], dtype=np.int64), np.array([2, 16], dtype=np.int64)),
+        (np.array([2, 8, 4], dtype=np.int64), np.array([1, 2], dtype=np.int64)),
+    )
+    assert len(batch) == 5
+    assert bool(batch)
+    assert batch == [(0, 3, 2), (0, 64, 8), (0, 5, 4), (1, 2, 1), (1, 16, 2)]
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(batch)
+
+    n_col, off_col = workspace_col.load_block_transfers(batch, geometry=geometry)
+    n_ref, off_ref = workspace_ref.load_block_transfers(legacy, geometry=geometry)
+    assert (n_col, off_col) == (n_ref, off_ref)
+    assert torch.equal(
+        workspace_col.host_block_rows(n_col), workspace_ref.host_block_rows(n_ref)
+    )
+    assert torch.equal(
+        workspace_col.block_group_offsets_host(),
+        workspace_ref.block_group_offsets_host(),
+    )
+
+    # Reject wrong group count, null IDs, and out-of-range IDs.
+    with pytest.raises(ValueError, match="transfer batch groups"):
+        workspace_col.load_block_transfers(
+            BlockTransferBatch.from_group_pairs(
+                (np.array([1], dtype=np.int64),), (np.array([1], dtype=np.int64),)
+            ),
+            geometry=geometry,
+        )
+    with pytest.raises(ValueError, match="1-based"):
+        workspace_col.load_block_transfers(
+            BlockTransferBatch.from_group_pairs(
+                (np.array([0], dtype=np.int64), np.empty(0, dtype=np.int64)),
+                (np.array([1], dtype=np.int64), np.empty(0, dtype=np.int64)),
+            ),
+            geometry=geometry,
+        )
+    with pytest.raises(IndexError, match="device_block_id 65"):
+        workspace_col.load_block_transfers(
+            BlockTransferBatch.from_group_pairs(
+                (np.array([65], dtype=np.int64), np.empty(0, dtype=np.int64)),
+                (np.array([1], dtype=np.int64), np.empty(0, dtype=np.int64)),
+            ),
+            geometry=geometry,
+        )
+
+    # Empty batch clears state identically to ().
+    empty_batch = BlockTransferBatch.from_group_pairs(
+        (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)),
+        (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)),
+    )
+    assert not bool(empty_batch)
+    assert workspace_col.load_block_transfers(empty_batch, geometry=geometry) == (
+        0,
+        (0, 0, 0),
+    )
+
+    # Verify count and group offsets on a 12,000-block batch.
+    n = 12_000
+    g0 = np.full(n // 2, 1, dtype=np.int64)
+    g1 = np.full(n // 2, 2, dtype=np.int64)
+    large_batch = BlockTransferBatch.from_group_pairs((g0, g1), (g0, g1))
+    count, offsets = workspace_col.load_block_transfers(large_batch, geometry=geometry)
+    assert (count, offsets) == (n, (0, n // 2, n))
+
+
+def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatch):
+    from tokenspeed_kernel.thirdparty.ascend import memcpy
+
+    module = _load_host_transfer_contract_module()
+    geometry = module.build_host_transfer_geometry(
+        rows=((0, 0, 0, 32, 32, 0, 2, 32),),
+        layer_slices=((0, 1),),
+        group_packing=(2,),
+        host_group_packing=(2,),
+        host_lcm_block_bytes=64,
+        num_host_lcm_blocks=3,
+        num_device_lcm_blocks=2,
+        num_device_buffers=1,
+    ).bind(torch.device("cpu"), non_blocking=False)
+    workspace = module.HostTransferWorkspace()
+    staging = torch.empty(64, dtype=torch.uint8)
+    workspace.bind_staging_buffer(SimpleNamespace(acquire=lambda size, device: staging))
+    # Blocks 1->host 2 (offset 32..64) and 2->host 3 (offset 64..96) share chunk 1
+    # and are contiguous in both staging and host; block 3->host 5 (offset 128..160)
+    # runs in chunk 2.
+    count, _ = workspace.load_block_transfers(
+        ((0, 1, 2), (0, 2, 3), (0, 3, 5)), geometry=geometry
+    )
+    block_rows, _ = workspace.commit_block_transfers(
+        count, torch.device("cpu"), non_blocking=False
+    )
+    device = torch.arange(128, dtype=torch.uint8)
+    host = torch.full((192,), 0xEE, dtype=torch.uint8)
+    native_batches = []
+    stream_drains = []
+    npu = SimpleNamespace(type="npu", index=3)
+
+    def stage(addresses, rows, pairs, staging, direction, **chunk):
+        start = chunk["chunk_start"]
+        for index, (block, _) in enumerate(
+            pairs[start : start + chunk["chunk_blocks"]]
+        ):
+            staged = staging[index * 32 : (index + 1) * 32]
+            cached = device[(block - 1) * 32 : block * 32]
+            if direction == 0:
+                staged.copy_(cached)
+            else:
+                cached.copy_(staged)
+
+    def batch(*, dst_addrs, src_addrs, sizes, direction, device_id, stream_ptr):
+        native_batches.append((direction, tuple(sizes), device_id, stream_ptr))
+        for dst, src, size in zip(dst_addrs, src_addrs, sizes, strict=True):
+            ctypes.memmove(dst, src, size)
+
+    def drain(device, stream):
+        stream_drains.append((device, stream))
+        return 3, 71
+
+    monkeypatch.setattr(module, "_stage_cache_blocks_triton", stage)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(module, "_ascend_stream_and_device", drain)
+    monkeypatch.setattr(memcpy, "ascend_memcpy_batch_async", batch)
+    workspace._address_table = torch.tensor([device.data_ptr()], dtype=torch.uint64)
+    buffers = [SimpleNamespace(device=npu, data_ptr=device.data_ptr)]
+    expected_host = host.clone()
+    expected_host[32:96] = device[:64]
+    expected_host[128:160] = device[64:96]
+    expected_device = device.clone()
+    expected_device[96:] = 0xCC
+
+    def transfer(direction, num_blocks):
+        module._transfer_staged_dma(
+            direction,
+            buffers,
+            host,
+            geometry,
+            workspace,
+            block_rows,
+            "stream",
+            num_blocks=num_blocks,
+            geometry_offset=0,
+            num_geometry_rows=1,
+            grid_cap=4,
+        )
+
+    transfer("d2h", count)
+    assert torch.equal(host, expected_host)
+    device.fill_(0xCC)
+    transfer("h2d", count)
+    assert torch.equal(device, expected_device)
+    assert stream_drains == [(npu, "stream")] * 4
+    assert native_batches == [
+        ("d2h", (64,), 3, 71),
+        ("d2h", (32,), 3, 71),
+        ("h2d", (64,), 3, 71),
+        ("h2d", (32,), 3, 71),
+    ]
+
+    # Non-contiguous host targets in the same staging chunk must NOT coalesce.
+    native_batches.clear()
+    stream_drains.clear()
+    host.fill_(0xEE)
+    device.copy_(torch.arange(128, dtype=torch.uint8))
+    count_gap, _ = workspace.load_block_transfers(
+        ((0, 1, 1), (0, 2, 4)), geometry=geometry
+    )
+    block_rows, _ = workspace.commit_block_transfers(
+        count_gap, torch.device("cpu"), non_blocking=False
+    )
+    transfer("d2h", count_gap)
+    expected_gap_host = torch.full((192,), 0xEE, dtype=torch.uint8)
+    expected_gap_host[0:32] = device[0:32]
+    expected_gap_host[96:128] = device[32:64]
+    assert torch.equal(host, expected_gap_host)
+    device.fill_(0xAA)
+    transfer("h2d", count_gap)
+    expected_gap_device = torch.full((128,), 0xAA, dtype=torch.uint8)
+    expected_gap_device[0:64] = torch.arange(64, dtype=torch.uint8)
+    assert torch.equal(device, expected_gap_device)
+    assert stream_drains == [(npu, "stream"), (npu, "stream")]
+    assert native_batches == [
+        ("d2h", (32, 32), 3, 71),
+        ("h2d", (32, 32), 3, 71),
+    ]

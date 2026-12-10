@@ -62,6 +62,44 @@ The workspace holds about 176 MB of symmetric memory per rank at 2048 rows
 (three Lamport generations of the publish and result mailboxes) and compiles
 its kernels when it is armed, before graph capture.
 
+## Routed all-reduce with RMSNorm
+
+`flashinfer_allreduce_fusion` (`allreduce_fusion.py`, SM100 to SM107) sums
+Kimi-K3's BF16 routed latent (width 3584, top-k 16) over 4, 8 or 16 ranks,
+optionally finalizing deferred expert rows first, and applies the latent
+RMSNorm. `allreduce_fusion_config` routes up to 32 rows to FlashInfer LL, up
+to 1024 to BT, and more to the GB300 H3584 HT presets, except on SM107, where
+BT serves every M above 32 and its finalize loads four elements per thread over
+128 threads with all 16 expert rows in flight (two elements, 256 threads and
+one row elsewhere). Measured on 2 nodes of 4 SM107 GPUs (TP8 across two NVLink
+trays), CUDA graph of 10 back-to-back calls, us, deferred / finalized input:
+
+| rows | HT (GB300 presets) | BT |
+|-----:|-------------------:|---:|
+| 1025 | 45.6 / 38.1        | 24.1 / 18.5 |
+| 2048 | 64.5 / 56.7        | 44.2 / 33.4 |
+| 4096 | 103.8 / 97.7       | 78.7 / 60.0 |
+| 8192 | 188.2 / 182.9      | 138.4 / 105.9 |
+
+The following table shows decode-width latency in microseconds for deferred
+input, measured over a CUDA graph of 40 calls that each read a scaled copy of
+the previous result, with the scaling kernel's time subtracted:
+
+| rows | LL   | BT, two elements, one row | BT, SM107 tuning |
+|-----:|-----:|--------------------------:|-----------------:|
+| 32   | 5.6  | 6.4                       | 6.2              |
+| 64   | 7.4  | 6.8                       | 6.5              |
+| 128  | 10.9 | 7.8                       | 7.1              |
+| 256  | 17.7 | 10.1                      | 8.8              |
+| 512  | 31.2 | 15.8                      | 12.7             |
+| 1024 | 57.3 | 28.6                      | 23.3             |
+
+From 1025 rows, TP4 on one tray orders HT and BT the same way. TP16 and more
+than 8192 rows are unmeasured. BT keeps three Lamport generations of a publish and a
+result mailbox, about 43 KB of symmetric memory per row of capacity against
+14 KB for HT: at 8192 rows the SM107 workspace holds 352 MB per rank, against
+117 MB for HT plus 44 MB for BT's 1024 rows elsewhere.
+
 ## Paged-row all-gather
 
 `cute_dsl_paged_row_all_gather` (SM100 and SM103: GB200, GB300) all-gathers
@@ -204,8 +242,8 @@ concurrent compute and collectives, on GB300).
 
 `multimem.py` keeps one symmetric BF16 buffer per row width and group.
 `multimem_stage` copies a tensor into it; a producer that can write in place
-(the Kimi-K3 o-projection GEMM) takes `multimem_view` instead and skips the
-copy. `multimem_all_reduce_staged` then sums the rows in one Triton kernel:
+(the Kimi-K3 o-projection and shared-expert GEMMs) takes `multimem_view`
+instead. `multimem_all_reduce_staged` then sums the rows in one Triton kernel:
 each rank sums a contiguous share of the 16-byte vectors with
 `multimem.ld_reduce` and stores the sum to every copy with `multimem.st`,
 between two CTA barriers on the handle's signal pads. Up to 32 CTAs run it;
@@ -232,8 +270,8 @@ the GEMM and NCCL's reduce-scatter.
 
 ## One-hop LL exchange
 
-`cute_dsl_ll_all_gather` and `cute_dsl_ll_all_to_all` (SM100 and SM103) move
-small payloads in one kernel without a flag or a fence: every rank stores each
+`cute_dsl_ll_all_gather` and `cute_dsl_ll_all_to_all` (SM100, SM103 and SM107)
+move small payloads in one kernel without a flag or a fence: every rank stores each
 16-byte unit as four 64-bit LL elements (a payload word in the low half, the
 call's epoch in the high half) straight into the receiver's slot of one
 symmetric workspace, through the multicast address for an all-gather and with
@@ -246,7 +284,7 @@ call count in device memory picks the parity and derives each call's 32-bit
 epoch, which skips 0, the zeroed workspace's, so an element no call wrote never
 matches; CUDA graph replays need no host state.
 
-`create_ll_exchange_state` is collective, votes every refusal (SM100 or SM103,
+`create_ll_exchange_state` is collective, votes every refusal (SM100, SM103 or SM107,
 2, 4 or 8 ranks, a capacity that is a multiple of 16, a reachable fabric) and
 reserves `4 * ranks * cap_bytes` of symmetric memory before the KV cache is
 sized. Calls on a group run in the same order on every rank and never
@@ -270,7 +308,78 @@ calls as described earlier, and its workspace holds
 gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
 `AutoBackend.all_gather_float_words_single` takes it where it serves the size;
 the owned decode top-k gathers its scores and query rider through it, so the
-KVP decode prepares it only for DSA models. On 8 GB300s over two nodes a
+KVP decode prepares it only for DSA models. That owned selection
+(`dsa_select_owned_candidates`) runs on SM100 and SM103 only, so on SM107 a
+DSA model under KVP reserves this workspace without using it: 128 MiB per rank
+at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
+(`4 * 8 * 1 MiB`) its exchanges use. On 8 GB300s over two nodes a
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
+
+`cute_dsl_ll_broadcast` overwrites a tensor of whole 32-bit words on every
+rank with one root rank's, in place, through the same LL units: the root stores
+each unit into every peer's slot of the call's parity (one store through the
+multicast address where it maps), and each peer polls its own slot. A final
+unit of fewer than four words carries zeros past them. Since only the root
+stores, nothing a peer sends tells the root it finished reading: each peer
+acks the call (its count, released at system scope) into the root's workspace
+once all its CTAs have read, and the root's call `n` waits for every peer's
+ack of call `n - 1` after its stores, so call `n + 1` never overwrites a slot
+a peer still reads, while the wait stays off the peers' critical path. The
+state (`create_ll_broadcast_state`, collective, voted as above) holds its call
+count, peer addresses and acks in the head of its own symmetric workspace of
+`4 * cap_bytes` plus 128 bytes or more, and no other device memory.
+`AutoBackend` prepares one for the attention TP group (`prepare_broadcast`),
+sized for the sampler's packed verify outputs, and routes
+`broadcast_from_first_rank` calls that fit it there; larger calls and partial
+words keep the generic broadcast, as does the NCCL-only switch. On 8 GPUs over
+two nodes (212-SM GPUs), a captured 4352-byte broadcast behind a 1 us
+kernel takes about 4.2 us through multicast and 5.3 us with per-peer stores,
+where NCCL's takes 14 to 17 us.
+
+
+## BF16 TP projections
+
+The column and row projection factories share a persistent BF16 GEMM on
+SM100/SM103. Peer tuples, owner counts and control storage derive from the
+projection group size. Both accept ordinary contiguous local inputs.
+Ordinary projection outputs are independently owned; column intermediates may
+borrow the owner's receive-buffer view until the next call. MLA/DSA and KDA use
+this intermediate path for their QKV/gate projections. Every rank supplies
+the same physical row counts, including empty owners. Calls are serialized on one
+stream, and consumers must finish before that workspace is reused. Input
+exchange runs inside the GEMM launch. Column input exchange uses NVLink multicast;
+borrowed intermediates avoid the copy into an independently owned output.
+
+`bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
+`bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
+`tp_projection_communication.py` holds shared publication and reduction methods.
+The `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair serves FP8.
+
+Native projections and TP collectives follow the process PDL policy, including
+`--disable-pdl`. Independent setup precedes the wait on preceding results or
+shared control state. Output writers signal dependent launches before workspace
+cleanup.
+
+Column projection multicasts input K groups while GEMM computes. Each group's
+last sender publishes its ready epoch. Output subtiles go directly to each
+token owner's receive buffer; a local-grid join and cross-rank exit barrier
+complete its stores. Owner offsets align to 32 rows.
+
+Row projection retains its input all-to-all, row buckets, producer-major
+partial buffers and consumption acknowledgements. Each CTA enters the existing
+reduction queue after its own GEMM tiles retire, so completed partials can be
+reduced while other CTAs continue computing. BF16 partials are summed in FP32
+in rank order and rounded to BF16. Negative zero is reserved for in-band
+readiness; producers canonicalize zero values before publication.
+
+A shape-derived wave rule picks the smallest token tile whose GEMM wave count
+equals that of the largest candidate tile. Row projections that fit one wave
+at width 256 consider widths up to 160, exposing partials earlier to reduction;
+larger row GEMMs and column projections retain candidates up to width 256.
+All reachable variants compile and warm during preparation. Runtime row counts
+do not specialize the kernel.
+Prepare before graph capture and close collectively after destroying graphs;
+release/resume rebuilds the symmetric workspace through the existing
+communication lifecycle.

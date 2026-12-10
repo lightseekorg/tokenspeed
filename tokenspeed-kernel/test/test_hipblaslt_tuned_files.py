@@ -42,58 +42,35 @@ _STAMP_KEYS = {
 }
 
 
-def test_file_is_named_after_device():
-    assert tuning.hipblaslt_tuned_file("AMD Instinct MI355X") == os.path.join(
-        tuning.TUNED_CONFIG_DIR, "device_name=AMD_Instinct_MI355X.csv"
-    )
-
-
 def _committed_files() -> list[str]:
     return sorted(glob.glob(os.path.join(tuning.TUNED_CONFIG_DIR, "*.csv")))
-
-
-def test_no_committed_device_file_is_named_after_a_generic_device_name():
-    generic = {
-        tuning.hipblaslt_tuned_file(name) for name in tuning.GENERIC_DEVICE_NAMES
-    }
-    assert not generic & set(_committed_files())
-
-
-def test_tuning_refuses_a_default_device_file_for_a_generic_name():
-    name = next(iter(tuning.GENERIC_DEVICE_NAMES))
-    with (
-        patch.object(torch.cuda, "get_device_name", return_value=name),
-        pytest.raises(ValueError, match="generic device name"),
-    ):
-        # Raises before TunableOp or the GPU are touched.
-        tuning.tune_hipblaslt_solutions(
-            shapes=[(64, 64)], rows=[8], dtype=torch.bfloat16, cold_bytes=1
-        )
-
-
-def test_mi355x_file_is_committed():
-    assert os.path.exists(tuning.hipblaslt_tuned_file("AMD Instinct MI355X"))
-    assert os.path.exists(os.path.join(tuning.TUNED_CONFIG_DIR, "gcn_arch=gfx950.csv"))
 
 
 @pytest.mark.parametrize("path", _committed_files(), ids=os.path.basename)
 def test_committed_file_is_wellformed(path):
     name = os.path.basename(path)
-    assert name.startswith(("device_name=", "gcn_arch=")) and " " not in name
-    assert set(tuning.hipblaslt_file_validators(path)) == _STAMP_KEYS
-    entries = 0
-    with open(path) as f:
-        for line in f:
-            fields = line.rstrip("\n").split(",")
-            assert len(fields) in (3, 4), line
-            if fields[0] == "Validator":
-                continue
-            op, params, solution, ms = fields
-            assert op.startswith("GemmTunableOp_"), line
-            assert solution.startswith(("Gemm_Hipblaslt_", "Gemm_Rocblas_")), line
+    assert name.startswith("gcn_arch=") and " " not in name
+    sections = tuning.hipblaslt_file_sections(path)
+    stamps = [stamp for stamp, _ in sections]
+    # One section per stack, all of one architecture.
+    assert all(set(stamp) == _STAMP_KEYS for stamp in stamps)
+    assert len({stamp["GCN_ARCH_NAME"] for stamp in stamps}) == 1
+    assert len({tuple(sorted(stamp.items())) for stamp in stamps}) == len(stamps)
+    for _, rows in sections:
+        assert rows
+        for row in rows:
+            op, params, solution, ms = row.split(",")
+            assert op.startswith("GemmTunableOp_"), row
+            assert solution.startswith(("Gemm_Hipblaslt_", "Gemm_Rocblas_")), row
             assert float(ms) > 0
-            entries += 1
-    assert entries > 0
+
+
+@pytest.mark.parametrize("path", _committed_files(), ids=os.path.basename)
+def test_committed_file_lists_each_gemm_once(path):
+    # TunableOp keeps one of two rows for a GEMM, by file order.
+    for _, rows in tuning.hipblaslt_file_sections(path):
+        keys = [tuple(row.split(",")[:2]) for row in rows]
+        assert len(keys) == len(set(keys))
 
 
 _GFX950 = "gfx950:sramecc+:xnack-"
@@ -107,52 +84,64 @@ def _gemm_keys(path) -> set[tuple[str, str]]:
 
 
 @pytest.mark.parametrize(
-    "device_name, arch_name, files, rows",
+    "arch_name, file, rows",
     [
-        # Unchanged from the single MI355X file this split replaced.
-        (
-            "AMD Instinct MI355X",
-            _GFX950,
-            ["gcn_arch=gfx950.csv", "device_name=AMD_Instinct_MI355X.csv"],
-            105,
-        ),
-        # A generic name some MI355X drivers report, and the MI350X, share the
-        # architecture's rows only.
-        ("AMD Radeon Graphics", _GFX950, ["gcn_arch=gfx950.csv"], 75),
-        ("AMD Instinct MI350X", _GFX950, ["gcn_arch=gfx950.csv"], 75),
-        ("AMD Instinct MI355X", "gfx942", [], 0),
+        # Every gfx950 GPU, whatever name its driver reports, loads one file.
+        (_GFX950, "gcn_arch=gfx950.csv", 1205),
+        ("gfx942", None, 0),
     ],
 )
-def test_committed_files_of_a_gpu(device_name, arch_name, files, rows):
-    paths = tuning.find_hipblaslt_tuned_files(device_name, arch_name)
-    assert [os.path.basename(path) for path in paths] == files
-    assert sum(len(_gemm_keys(path)) for path in paths) == rows
+def test_committed_file_of_an_architecture(arch_name, file, rows):
+    path = tuning.find_hipblaslt_tuned_file(arch_name)
+    assert (path and os.path.basename(path)) == file
+    assert (len(_gemm_keys(path)) if path else 0) == rows
 
 
-@pytest.mark.parametrize("path", _committed_files(), ids=os.path.basename)
-def test_device_file_lists_no_gemm_of_its_architecture_file(path):
-    # A device file adds GEMMs; one listed in both would leave the
-    # architecture file's same-bits row to load order.
-    arch_name = tuning.hipblaslt_file_validators(path)["GCN_ARCH_NAME"]
-    shared = [
-        other
-        for other in tuning.find_hipblaslt_tuned_files("", arch_name)
-        if other != path and _gemm_keys(other) & _gemm_keys(path)
-    ]
-    assert not shared
-
-
-def test_device_file_of_another_architecture_is_skipped_loudly(tmp_path, caplog):
-    with open(tmp_path / "device_name=AMD_Instinct_MI355X.csv", "w") as f:
+def _write_stamped(path, arch_name: str, rows: tuple[str, ...] = ()) -> None:
+    with open(path, "w") as f:
         for key in sorted(_STAMP_KEYS - {"GCN_ARCH_NAME"}):
             f.write(f"Validator,{key},1\n")
-        f.write("Validator,GCN_ARCH_NAME,gfx942\n")
+        f.write(f"Validator,GCN_ARCH_NAME,{arch_name}\n")
+        for row in rows:
+            f.write(f"{row}\n")
+
+
+def test_file_is_found_by_its_stamp_not_its_name(tmp_path):
+    _write_stamped(tmp_path / "gcn_arch=a.csv", "gfx942")
+    _write_stamped(tmp_path / "gcn_arch=b.csv", _GFX950)
+    # Named after a GPU model, with this architecture's stamp: never loaded.
+    _write_stamped(tmp_path / "device_name=AMD_Instinct_MI355X.csv", _GFX950)
+    with patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)):
+        assert tuning.find_hipblaslt_tuned_file(_GFX950) == str(
+            tmp_path / "gcn_arch=b.csv"
+        )
+        assert tuning.find_hipblaslt_tuned_file("gfx1250") is None
+
+
+def test_several_files_of_one_architecture_raise(tmp_path):
+    _write_stamped(tmp_path / "gcn_arch=a.csv", _GFX950)
+    _write_stamped(tmp_path / "gcn_arch=b.csv", _GFX950)
     with (
         patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)),
-        caplog.at_level("WARNING", logger=tuning.logger.name),
+        pytest.raises(ValueError, match="several committed tuned files"),
     ):
-        assert tuning.find_hipblaslt_tuned_files("AMD Instinct MI355X", _GFX950) == []
-    assert "stamped for 'gfx942'" in caplog.text
+        tuning.find_hipblaslt_tuned_file(_GFX950)
+
+
+def test_default_tuning_file_of_an_architecture(tmp_path):
+    _write_stamped(tmp_path / "gcn_arch=gfx950.csv", _GFX950)
+    with patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)):
+        # The committed file of the architecture is extended.
+        assert tuning.default_hipblaslt_tuned_file(_GFX950) == str(
+            tmp_path / "gcn_arch=gfx950.csv"
+        )
+        # An architecture without a file gets a new one named after it.
+        assert tuning.default_hipblaslt_tuned_file("gfx1250:sramecc+") == str(
+            tmp_path / "gcn_arch=gfx1250.csv"
+        )
+        # Another variant of gfx950 must not take over gfx950's file.
+        with pytest.raises(ValueError, match="is not stamped"):
+            tuning.default_hipblaslt_tuned_file("gfx950:sramecc-:xnack+")
 
 
 def test_unreadable_committed_file_is_skipped_loudly(tmp_path, caplog):
@@ -162,7 +151,7 @@ def test_unreadable_committed_file_is_skipped_loudly(tmp_path, caplog):
         patch.object(tuning, "TUNED_CONFIG_DIR", str(tmp_path)),
         caplog.at_level("WARNING", logger=tuning.logger.name),
     ):
-        assert tuning.find_hipblaslt_tuned_files("AMD Instinct MI355X", _GFX950) == []
+        assert tuning.find_hipblaslt_tuned_file(_GFX950) is None
     assert "gcn_arch=broken.csv" in caplog.text
 
 
@@ -175,7 +164,6 @@ class _Properties:
 def test_gpu_without_file_is_skipped_loudly(caplog):
     with (
         patch.object(torch.version, "hip", "7.2"),
-        patch.object(torch.cuda, "get_device_name", return_value="No Such GPU"),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch.cuda, "get_device_properties", return_value=_Properties()),
         caplog.at_level("WARNING", logger=tuning.logger.name),
@@ -183,7 +171,7 @@ def test_gpu_without_file_is_skipped_loudly(caplog):
         # Returns before TunableOp or the GPU are touched.
         assert not tuning.load_hipblaslt_tuned_solutions()
     assert "GEMMs run untuned" in caplog.text
-    assert "device_name=No_Such_GPU.csv" in caplog.text
+    assert "gfx000" in caplog.text
 
 
 def test_default_load_is_noop_off_rocm():
@@ -299,6 +287,53 @@ def test_online_tuning_stops_on_error():
             with tuning.hipblaslt_online_tuning():
                 raise RuntimeError("warmup failed")
     assert not fake.tuning and fake.rotating_mb == 0
+
+
+@pytest.fixture
+def _no_replayed():
+    saved = tuning._replayed
+    tuning._set_replayed(frozenset())
+    yield
+    tuning._set_replayed(saved)
+
+
+def test_default_solution_rows_are_not_replayed(tmp_path, _no_replayed):
+    # TunableOp records "Default" when no candidate beat the default
+    # solution; that GEMM runs the untuned default.
+    path = tmp_path / "tuned.csv"
+    _write_stamped(
+        path,
+        _GFX950,
+        (
+            "GemmTunableOp_BFloat16_TN,tuned,Gemm_Hipblaslt_1,0.01",
+            "GemmTunableOp_BFloat16_TN,default,Default,0.01",
+        ),
+    )
+    ((stamp, _),) = tuning.hipblaslt_file_sections(str(path))
+    fake = _FakeTunable(enabled=False, results=0)
+    with (
+        _patched_tunable(fake),
+        patch.object(torch.version, "hip", "7.2"),
+        patch.object(tuning, "_current_validators", return_value=stamp),
+        patch.object(tuning, "_read_section", return_value=True),
+    ):
+        assert tuning.load_hipblaslt_tuned_solutions(str(path))
+    assert tuning.replays_hipblaslt_tuned_solution("GemmTunableOp_BFloat16_TN", "tuned")
+    assert not tuning.replays_hipblaslt_tuned_solution(
+        "GemmTunableOp_BFloat16_TN", "default"
+    )
+
+
+def test_online_default_solutions_are_not_replayed(_no_replayed):
+    fake = _FakeTunable(enabled=False, results=0)
+    with _patched_tunable(fake):
+        with tuning.hipblaslt_online_tuning():
+            fake.results = [
+                ("op", "tuned", "Gemm_Rocblas_1", 1.0),
+                ("op", "default", "Default", 1.0),
+            ]
+    assert tuning.replays_hipblaslt_tuned_solution("op", "tuned")
+    assert not tuning.replays_hipblaslt_tuned_solution("op", "default")
 
 
 @pytest.mark.parametrize(

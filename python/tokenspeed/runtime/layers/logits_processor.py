@@ -25,6 +25,7 @@ import functools
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.ops.communication.triton import (
     TritonRSAGState,
     all_gather_inner,
@@ -64,6 +65,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_reduce,
     all_to_all_transpose,
+    prepare_shard_exchange,
     token_all_gather,
     token_all_gather_rows,
 )
@@ -163,13 +165,43 @@ def _dist_argmax_vetoed() -> bool:
     )
 
 
-def prepare_logits_communication(model: nn.Module) -> None:
-    """Prepare distributed argmax for registered head/processor pairs.
+def prepare_logits_exchanges(model: nn.Module, *, max_tokens: int) -> None:
+    """Budget gate-independent head exchanges before KV-cache sizing.
 
-    Traverse the loaded model after shared heads and sampling configuration
-    are wired. Nested language models and draft models use the same boundary;
-    models without a logits processor have no communication to prepare.
+    Args:
+        model: Loaded target or draft, including nested language models.
+        max_tokens: Maximum local logits rows exchanged in a decode step.
     """
+    for owner in model.modules():
+        processor = owner._modules.get("logits_processor")
+        if isinstance(processor, LogitsProcessor):
+            if processor.dp_lm_head_tp and processor._row_replicas == 1:
+                from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+                    initialize_communication,
+                )
+
+                initialize_communication(
+                    functools.partial(
+                        prepare_shard_exchange,
+                        processor.tp_group,
+                        owner.lm_head.num_embeddings_per_partition * processor.tp_size,
+                        max_tokens,
+                        torch.bfloat16,
+                    )
+                )
+
+
+def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
+    """Prepare exchanges and argmax after the sampling configuration is wired.
+
+    Args:
+        model: Loaded target or draft, including nested language models.
+        max_tokens: Maximum local logits rows exchanged in a decode step.
+
+    Exchanges prepared before KV sizing reuse their storage. Argmax state
+    is resolved only after sampling determines whether it will be used.
+    """
+    prepare_logits_exchanges(model, max_tokens=max_tokens)
     for owner in model.modules():
         processor = owner._modules.get("logits_processor")
         if isinstance(processor, LogitsProcessor):
@@ -1302,7 +1334,11 @@ class LogitsProcessor(nn.Module):
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)
-        return torch.matmul(cast_hidden, lm_head.weight.T)
+        return self._dense_logits_matmul(cast_hidden, lm_head.weight)
+
+    def _dense_logits_matmul(self, hidden_states: torch.Tensor, weight: torch.Tensor):
+        """Dense vocabulary projection after quantized and bitwise plans are resolved."""
+        return torch.matmul(hidden_states, weight.T)
 
     def _get_logits(
         self,
@@ -1586,7 +1622,7 @@ class LogitsProcessor(nn.Module):
                 safe=False,
             ).view(logits.dtype)
         elif (
-            current_platform().is_cdna4
+            iris_kernels_supported(current_platform())
             and not require_full_vocab
             and (
                 iris := get_global_backend().get_prepared_all_gather(

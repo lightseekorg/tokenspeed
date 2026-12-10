@@ -179,79 +179,6 @@ TEST_P(ExplicitPrefillPolicyTest, CapacityValidationKeepsPriorityOverAnInvalidPo
     }
 }
 
-class PrefillPeerCarryTest : public SchedulerTestSuite {
-protected:
-    SchedulerConfig MakeConfig() override {
-        SchedulerConfig cfg{};
-        cfg.role = Role::kP;
-        cfg.prefix_granularity = 128;
-        cfg.device_allocator.total_pages = 1025;
-        cfg.disable_l2_cache = true;
-        cfg.max_scheduled_tokens = 512;
-        cfg.max_batch_size = 16;
-        cfg.max_resident_requests = 16;
-        cfg.prefill_chunk_yield_tokens = 256;
-        cfg.cache_groups.push_back(CacheGroupConfig{
-            .group_id = "full_attention",
-            .block_granularity = cfg.prefix_granularity,
-            .total_pages = cfg.device_allocator.total_pages,
-            .attn_kind = AttnKind::kFull,
-            .transfer_policy = CacheTransferPolicy::FullSuffix,
-        });
-        cfg.peer_config = PeerConfig{.name = "reader:1",
-                                     .incarnation = 7,
-                                     .max_leases = 8,
-                                     .soft_pin_us = 1000000,
-                                     .hard_pin_us = 1000000,
-                                     .lookup_timeout_us = 1000000,
-                                     .min_fetch_tokens = cfg.prefix_granularity,
-                                     .landing_tier = PeerLandingTier::kDevice,
-                                     .max_host_landing_blocks = 0,
-                                     .host_ready_timeout_us = 0};
-        SetTestSnapshotPool(cfg);
-        return cfg;
-    }
-
-    void Prompt(const std::string& id, std::int32_t tokens, std::int32_t first, const std::string& holder) {
-        Submit(RequestSpec{.request_id = id, .peer_holder = holder, .tokens = MakeTokens(tokens, first)});
-        ExecutionEvent event;
-        event.With(pd::BootstrappedEvent{id});
-        scheduler_->Advance(std::move(event));
-    }
-};
-
-TEST_F(PrefillPeerCarryTest, PeerLandingDoesNotConsumeTheCarryProbeWindow) {
-    ASSERT_TRUE(scheduler_->EnableAsyncDevicePeer(true));
-    Prompt("peer-A", 8193, 10000, "holder:1");
-    EXPECT_TRUE(PlanOnce().peer_fetches.empty());
-    const auto lookups = scheduler_->TakePeerLookups();
-    ASSERT_EQ(lookups.size(), 1u);
-
-    Prompt("holder-B", 2048, 100000, "");
-    // The carry's eight probes start after the local holder. Counting B
-    // while selecting A's peer landing would hide the short eighth prompt.
-    for (std::int32_t i = 0; i < 7; ++i) {
-        Prompt("long-" + std::to_string(i), 2048, 200000 + i * 10000, "");
-    }
-    Prompt("short-S", 128, 500000, "");
-    ExecutionEvent answer;
-    answer.With(cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = 8192, .source_mask = 1});
-    scheduler_->Advance(std::move(answer));
-
-    const ExecutionPlan plan = PlanOnce();
-    ASSERT_EQ(plan.peer_fetches.size(), 1u);
-    EXPECT_EQ(plan.peer_fetches.front().request_id, "peer-A");
-    const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->NumExtends(), 2u);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"short-S", "holder-B"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 0}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{128, 384}));
-    // Only the final row remains incomplete; the carried prompt runs whole.
-    EXPECT_EQ(batch->input_lengths.front(), batch->prefill_lengths.front());
-    EXPECT_LT(batch->input_lengths.back(), batch->prefill_lengths.back());
-}
-
 class AlternatingQuotaPrefillPolicy final : public PrefillPolicy {
 public:
     AlternatingQuotaPrefillPolicy() : next_quota_{4096} {}
@@ -352,12 +279,10 @@ TEST_P(PrefillCandidateMembershipTest, RejectsInvalidCandidatesWithoutSpendingAd
                                                              .yield_tokens = 0,
                                                              .completion = PrefillCompletion::kAllowPartial}),
                              std::invalid_argument);
-                EXPECT_THROW(context.TryPeerLanding(candidate), std::invalid_argument);
                 ExpectSameBudget(context.Budget(), before);
             }
             for (std::size_t index = 0; index < candidates.size(); ++index) {
                 const PrefillCandidate candidate{index, candidates[index]};
-                EXPECT_FALSE(context.TryPeerLanding(candidate));
                 const auto admitted = context.Admit(PrefillAllocation{.candidate = candidate,
                                                                       .max_tokens = 128,
                                                                       .yield_tokens = 0,
@@ -391,12 +316,10 @@ TEST_P(PrefillPreviousRoundCandidateTest, RejectsALiveRequestMissingFromTheCurre
                                                              .yield_tokens = 0,
                                                              .completion = PrefillCompletion::kAllowPartial}),
                              std::invalid_argument);
-                EXPECT_THROW(context.TryPeerLanding(previous), std::invalid_argument);
                 ExpectSameBudget(context.Budget(), before);
             } else {
                 previous = candidate;
             }
-            EXPECT_FALSE(context.TryPeerLanding(candidate));
             const auto admitted = context.Admit(PrefillAllocation{.candidate = candidate,
                                                                   .max_tokens = 128,
                                                                   .yield_tokens = 0,

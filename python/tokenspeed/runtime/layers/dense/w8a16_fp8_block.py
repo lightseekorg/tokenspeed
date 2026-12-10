@@ -21,12 +21,20 @@
 """Block FP8 storage with the ordinary BF16 GEMM numerical contract."""
 
 import torch
-from tokenspeed_kernel.ops.gemm import mm, plan_dense_gemm
-from tokenspeed_kernel.ops.quantization import dequantize_fp8_block
+from tokenspeed_kernel.ops.gemm.w8a16 import (
+    plan_w8a16_fp8_block_mm,
+    validate_w8a16_fused_weight_alignment,
+    w8a16_fp8_block_mm,
+)
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.quantization.base_config import LinearMethodBase
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
+    initialize_w8a16_dummy_codes,
+    initialize_w8a16_dummy_scales,
+)
+from tokenspeed.runtime.utils import set_weight_attrs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -47,7 +55,7 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
         input_size,
         output_size,
         params_dtype,
-        **extra_weight_attrs
+        **extra_weight_attrs,
     ):
         if params_dtype != torch.bfloat16:
             raise ValueError("W8A16 block computation requires BF16 activations")
@@ -58,14 +66,17 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
             input_size,
             output_size,
             params_dtype,
-            **extra_weight_attrs
+            **extra_weight_attrs,
         )
-        self.kernel_plan = plan_dense_gemm(
-            mode="mm",
+        set_weight_attrs(
+            layer.weight, {"dummy_initializer": initialize_w8a16_dummy_codes}
+        )
+        set_weight_attrs(
+            layer.weight_scale_inv, {"dummy_initializer": initialize_w8a16_dummy_scales}
+        )
+        self.kernel_plan = plan_w8a16_fp8_block_mm(
             input_size=input_size_per_partition,
             output_size=sum(output_partition_sizes),
-            dtype=torch.bfloat16,
-            batch_size=None,
             batch_invariant=self.batch_invariant,
         )
 
@@ -75,9 +86,12 @@ class W8A16Fp8BlockLinearMethod(LinearMethodBase):
         )
 
         validate_w8a16_weights(layer.weight, layer.weight_scale_inv)
+        if self.kernel_plan.mode != "mm":
+            validate_w8a16_fused_weight_alignment(layer.weight, layer.weight_scale_inv)
 
     def apply(self, layer, x, bias=None):
         if x.dtype != torch.bfloat16:
             raise ValueError("W8A16 block computation requires BF16 activations")
-        weight = dequantize_fp8_block(layer.weight, layer.weight_scale_inv)
-        return mm(x, weight, bias=bias, plan=self.kernel_plan)
+        return w8a16_fp8_block_mm(
+            x, layer.weight, layer.weight_scale_inv, bias=bias, plan=self.kernel_plan
+        )

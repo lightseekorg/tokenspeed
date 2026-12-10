@@ -22,25 +22,37 @@
 
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
 
 import pytest
 import tokenspeed_engine.scheduler as ts
+import torch
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
+    CacheLayerOwnership,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     pack,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import CachePoolSpec
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    FULL_ATTENTION,
+    CacheGroupSpec,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
+    OffloadFieldWorkspace,
     compute_offload_capacity,
     plan_cache_storage,
 )
+from tokenspeed.runtime.layers.attention.registry import _narrow_spec_for_pp
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
-def geometry():
+def geometry(*, full_field_id="full", hot_field_id="hot"):
     group = CacheGroupSpec(
         group_id="history",
         attn_kind="full_history",
@@ -54,8 +66,8 @@ def geometry():
             (
                 group,
                 (
-                    CacheFieldSpec("full", "full", (8, 1, 32), "bfloat16"),
-                    CacheFieldSpec("hot", "hot", (8, 1, 32), "bfloat16"),
+                    CacheFieldSpec(full_field_id, "full", (8, 1, 32), "bfloat16"),
+                    CacheFieldSpec(hot_field_id, "hot", (8, 1, 32), "bfloat16"),
                 ),
             ),
         ),
@@ -64,7 +76,7 @@ def geometry():
         alignment=256,
         max_padding_fraction=0.25,
     )
-    config = KVOffloadPolicy(("hot",), 64, 4, 16, 1, 1 << 20, True, 0, ()).bind(
+    config = KVOffloadPolicy((hot_field_id,), 64, 4, 16, 1, 1 << 20, True, 0, ()).bind(
         request_slots=8, device_rows=1024
     )
     return layout, (group,), config
@@ -359,19 +371,167 @@ def test_large_query_hash_scratch_is_prepaid():
     config = replace(
         config,
         hot_tokens=4096,
-        reserved_tokens=8,
+        reserved_tokens=32,
         topk=2048,
-        queries=8,
-        device_rows=8 * (4096 + 8),
+        queries=32,
+        device_rows=8 * (4096 + 32),
     )
     plan = plan_cache_storage(layout.bind(1), groups, offload=config)
     metadata = dict(plan.workspaces[0].metadata)
-    assert metadata["entry_dest"] == 8 * 8 * 2048
-    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 32768
-    smaller = replace(config, queries=4)
-    small_metadata = smaller.metadata_counts()
-    assert small_metadata["hash_keys"] == small_metadata["hash_owners"] == 0
+    assert metadata["entry_dest"] == 8 * 32 * 2048
+    assert metadata["hash_keys"] == metadata["hash_owners"] == 8 * 131072
     # The allocator consumes exactly this list, so the global-table mode cannot
     # allocate a separate unbudgeted per-request hash after admission.
     assert metadata == config.metadata_counts()
-    assert config.temporary_bytes() == smaller.temporary_bytes()
+
+
+@pytest.mark.parametrize(
+    "limit,entries",
+    [
+        (229568, 0),
+        (229567, 0),
+        (147648, 0),
+        (147647, 8 * 32768),
+        (99 * 1024, 8 * 32768),
+    ],
+)
+def test_w8_hash_budget_includes_full_cta_scratch(monkeypatch, limit, entries):
+    # Simulate devices with room for the single-table SMEM plan (229,568 B),
+    # the two-tier ring-filtered SMEM plan (147,648 B), one byte short of it,
+    # or a smaller-SMEM GPU that must fall back to the global table.
+    device = torch.device("cuda:1")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda selected_device: SimpleNamespace(
+            shared_memory_per_block_optin=limit if selected_device == device else 229568
+        ),
+    )
+    layout, groups, config = geometry(
+        full_field_id="layer.0.full", hot_field_id="layer.1.hot"
+    )
+    config = replace(
+        config,
+        hot_tokens=8192,
+        reserved_tokens=1032,
+        queries=8,
+        topk=2048,
+        device_rows=8 * 9224,
+    )
+    memory_plan = layout.bind(1)
+    plan = plan_cache_storage(memory_plan, groups, offload=config, device=device)
+    metadata = dict(plan.workspaces[0].metadata)
+    assert metadata["hash_keys"] == metadata["hash_owners"] == entries
+
+    spec = CachePoolSpec(
+        family="mha",
+        memory_plan=memory_plan,
+        layer_types=(FULL_ATTENTION,) * 2,
+        cache_group_specs=groups,
+        token_capacity=memory_plan.prefix_granularity,
+        storage_plan=plan,
+    )
+    owner = CacheLayerOwnership(2, 0, (1, 2))
+    narrowed = _narrow_spec_for_pp(spec, owner, device=device)
+    assert (
+        tuple(field.field_id for field in narrowed.memory_plan.fields)
+        == config.field_ids
+    )
+    assert narrowed.storage_plan.workspaces == plan.workspaces
+
+
+def test_host_region_binds_to_gpu_numa_node(monkeypatch):
+    from contextlib import contextmanager
+
+    from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+        pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
+
+    seen_nodes: list[int | None] = []
+    queried_devices: list[int] = []
+
+    @contextmanager
+    def record_pages_on_node(node):
+        seen_nodes.append(node)
+        yield
+
+    monkeypatch.setattr(arena_mod, "pages_on_node", record_pages_on_node)
+    monkeypatch.setattr(
+        arena_mod.host_memory,
+        "host_numa_node",
+        lambda idx: (queried_devices.append(idx), 1)[1],
+    )
+
+    layout, groups, config = geometry()
+    memory_plan = layout.bind(2)
+    storage = plan_cache_storage(memory_plan, groups, offload=config, device="cuda:0")
+    CacheArena(
+        memory_plan,
+        device="cuda:0",
+        cache_group_specs=groups,
+        storage_plan=storage,
+    )
+    assert queried_devices == [0]
+    host_regions = sum(1 for r in storage.regions if r.placement == "host")
+    device_regions = sum(1 for r in storage.regions if r.placement == "device")
+    assert seen_nodes.count(1) == host_regions > 0
+    assert seen_nodes.count(None) == device_regions
+
+    seen_nodes.clear()
+    queried_devices.clear()
+    # Device-only arenas must not query GPU NUMA topology or bind Host pages.
+    CacheArena(memory_plan, device="cuda:0", cache_group_specs=groups)
+    assert queried_devices == []
+    assert all(node is None for node in seen_nodes)
+
+
+def test_history_rows_can_exceed_int32_without_expanding_hot_reads():
+    layout, groups, config = geometry()
+    config = replace(config, host_budget_bytes=1 << 40)
+    parents = (1 << 31) // 8
+    plan = plan_cache_storage(layout.bind(parents), groups, offload=config)
+    assert plan.host_bytes == (parents + 1) * 8 * 64
+    assert plan.host_bytes > (1 << 31) * 64
+    assert config.hot_rows < 1 << 31
+
+
+def test_attention_read_limit_is_explicit():
+    with pytest.raises(ValueError, match="attention read row IDs"):
+        KVOffloadPolicy(("kv",), 8, 1 << 30, 8, 1, 1 << 40, False, 0, ()).bind(
+            request_slots=3, device_rows=3 * (8 + (1 << 30))
+        )
+
+
+def test_workspace_reserves_complete_row_addresses():
+    # Final attention reads remain int32 along with counts and local LRU/owners;
+    # the other entries retain complete history/hot addresses through writeback.
+    metadata = (
+        ("keys", 24),
+        ("miss_ids", 8),
+        ("miss_dst", 8),
+        ("indices", 8),
+        ("entry_dest", 8),
+        ("hash_keys", 16),
+        ("current_full", 3),
+        ("current_hot", 3),
+        ("accepted_full", 3),
+        ("hash_owners", 16),
+        ("lru_slots", 24),
+        ("slot_order", 24),
+        ("seeded", 3),
+        ("free_counts", 3),
+        ("miss_counts", 3),
+    )
+    workspace = OffloadFieldWorkspace("kv", (1, 16), "uint8", 16, 24, metadata, 0)
+    assert workspace.persistent_bytes == 24 * 16 + 73 * 8 + 81 * 4
+
+
+def test_metadata_count_limit_is_independent_of_physical_rows():
+    with pytest.raises(ValueError, match="metadata counts"):
+        KVOffloadPolicy(("kv",), 1 << 30, 1, 8, 1, 1 << 40, False, 0, ()).bind(
+            request_slots=3, device_rows=3 * ((1 << 30) + 1)
+        )

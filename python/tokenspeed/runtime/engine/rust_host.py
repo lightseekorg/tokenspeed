@@ -56,7 +56,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
@@ -65,7 +66,12 @@ from multiprocessing.connection import Connection
 import msgspec
 import torch
 import torch.distributed as dist
-from tokenspeed_engine.scheduler import Scheduler, SharedL2Config
+from tokenspeed_engine.scheduler import (
+    AttnKind,
+    CacheGroupConfig,
+    Scheduler,
+    SharedL2Config,
+)
 from tokenspeed_kernel.compile_monitor import compile_stats
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 
@@ -109,6 +115,7 @@ from tokenspeed.runtime.engine.rank_setup import (
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
     request_length_limits,
+    resolve_chunked_prefill_size,
     scheduler_config_from_args,
 )
 from tokenspeed.runtime.engine.result_buffers import completed_result
@@ -152,6 +159,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
 )
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
+from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.multimodal.inputs import (
@@ -166,7 +174,7 @@ from tokenspeed.runtime.pd.host_peer import (
     mooncake_library,
     mooncake_protocol,
 )
-from tokenspeed.runtime.pd.kv_events import KVEventsConfig, kv_events_enabled
+from tokenspeed.runtime.pd.kv_events import KVEventsConfig
 from tokenspeed.runtime.plugins.registry import (
     TraceProvider,
     get_trace_provider,
@@ -235,6 +243,72 @@ def host_binary() -> str:
     return str(tokenspeed_engine.host_binary())
 
 
+def _publishing_kv_events_config(config_cli: str | None) -> KVEventsConfig | None:
+    """Parse ``--kv-events-config`` and return it when a publishing backend is active.
+
+    Raises:
+        ValueError: if an enabled config requests a publisher outside
+            ``(None, "null", "zmq")`` (``rust_host_refusals`` also rejects
+            unknown publishers before launch).
+    """
+    if not config_cli:
+        return None
+    kv_events_config = KVEventsConfig.from_cli(config_cli)
+    if not kv_events_config.enable_kv_cache_events:
+        return None
+    if kv_events_config.publisher == "null":
+        return None
+    if kv_events_config.publisher not in (None, "zmq"):
+        raise ValueError(
+            f"Unsupported KV event publisher: {kv_events_config.publisher!r}"
+        )
+    return kv_events_config
+
+
+def resolve_rank_kv_events(
+    config_cli: str | None,
+    *,
+    attn_tp_rank: int,
+    has_pp: bool,
+    pp_rank: int,
+) -> tuple[bool, KVEventsConfig | None]:
+    """Resolve whether this rank records and publishes KV cache events.
+
+    Only each replica's leader (attention-TP rank 0 on the first pipeline
+    stage) publishes KV cache events, and only when the configured publisher
+    emits them (``None`` or ``"zmq"``). Non-leader TP/PP ranks mirror the
+    same scheduler without recording or draining KV events, and ``"null"``
+    disables both publishing and scheduler-side recording.
+    """
+    kv_events_config = _publishing_kv_events_config(config_cli)
+    if kv_events_config is None:
+        return False, None
+    if attn_tp_rank != 0 or (has_pp and pp_rank != 0):
+        return False, None
+    return True, kv_events_config
+
+
+def validate_kv_events_cache_groups(
+    config_cli: str | None,
+    cache_groups: Sequence[CacheGroupConfig],
+) -> None:
+    """Reject unsupported cache layouts symmetrically on every rank.
+
+    Non-leader ranks disable ``enable_kv_cache_events``, so they would skip
+    ``SchedulerConfig::Validate``'s Full-group check and enter
+    ``collective_addresses()`` while the leader throws. Validating here
+    ensures every rank fails fast with the same error before any collective.
+    """
+    if _publishing_kv_events_config(config_cli) is None or not cache_groups:
+        return
+    if not any(group.attn_kind == AttnKind.Full for group in cache_groups):
+        raise ValueError(
+            "Scheduler: KV cache events require a continuous Full/history cache group; "
+            "State-only, SWA-only, and State + SWA layouts are unsupported. "
+            "Disable enable_kv_cache_events to use these layouts without KV event routing."
+        )
+
+
 def rust_host_refusals(server_args: ServerArgs) -> list[str]:
     """What in ``server_args`` the Rust host cannot serve yet, empty when
     it can serve all of it."""
@@ -243,10 +317,13 @@ def rust_host_refusals(server_args: ServerArgs) -> list[str]:
     # they run no scheduler.
     if server_args.disaggregation_mode not in ("null", "prefill", "decode"):
         refusals.append(f"--disaggregation-mode {server_args.disaggregation_mode}")
-    if kv_events_enabled(server_args.kv_events_config):
-        publisher = KVEventsConfig.from_cli(server_args.kv_events_config).publisher
-        if publisher not in (None, "null", "zmq"):
-            refusals.append(f"the KV event publisher {publisher!r}")
+    if server_args.kv_events_config:
+        kv_events_config = KVEventsConfig.from_cli(server_args.kv_events_config)
+        if (
+            kv_events_config.enable_kv_cache_events
+            and kv_events_config.publisher not in (None, "null", "zmq")
+        ):
+            refusals.append(f"the KV event publisher {kv_events_config.publisher!r}")
     return refusals
 
 
@@ -254,12 +331,21 @@ class HostProcess:
     """A running host, with the ``multiprocessing.Process`` surface the
     headless launcher supervises its ranks through."""
 
-    def __init__(self, popen: subprocess.Popen, sentinel: int) -> None:
+    def __init__(
+        self,
+        popen: subprocess.Popen,
+        sentinel: int,
+        *,
+        prometheus_dir: str | None = None,
+    ) -> None:
         self._popen = popen
+        self._prometheus_dir = prometheus_dir
+        self._metrics_cleaned = False
         #: Readable once the process exits, which is what
         #: ``multiprocessing.connection.wait`` needs of a sentinel: the read
         #: end of a pipe whose only write end the process holds.
         self.sentinel = sentinel
+        self._close_sentinel = weakref.finalize(self, os.close, sentinel)
 
     @property
     def pid(self) -> int:
@@ -268,9 +354,25 @@ class HostProcess:
     @property
     def exitcode(self) -> int | None:
         # Negative for a signal, as ``multiprocessing`` reports it.
-        return self._popen.poll()
+        code = self._popen.poll()
+        if code is not None:
+            self._cleanup_metrics()
+        return code
+
+    def _cleanup_metrics(self) -> None:
+        if self._metrics_cleaned or self._prometheus_dir is None:
+            return
+        try:
+            mark_process_dead(self.pid, path=self._prometheus_dir)
+        except OSError as error:
+            # Metric cleanup must not interrupt cleanup of the other ranks.
+            # Leave the latch unset so the next join/poll can retry.
+            logger.warning(f"Failed to clean exited host {self.pid} metrics: {error}")
+        else:
+            self._metrics_cleaned = True
 
     def is_alive(self) -> bool:
+        # Called by the launcher's signal handler: no metric I/O here.
         return self._popen.poll() is None
 
     def join(self, timeout: float | None = None) -> None:
@@ -278,6 +380,8 @@ class HostProcess:
             self._popen.wait(timeout)
         except subprocess.TimeoutExpired:
             pass
+        else:
+            self._cleanup_metrics()
 
     def terminate(self) -> None:
         if self.is_alive():
@@ -323,63 +427,96 @@ def start_rust_host(
         The process and the launcher's end of the pipe.
     """
     parent, child = Pipe(duplex=True)
-    sentinel, held_until_exit = os.pipe()
+    try:
+        sentinel, held_until_exit = os.pipe()
+    except BaseException:
+        parent.close()
+        child.close()
+        raise
     preexec_fn = None
     if parent_death_signal:
         preexec_fn = functools.partial(set_parent_death_signal, os.getpid())
-    with start_context:
-        # Capture launch-context environment changes (notably allocator LD_PRELOAD).
-        # Set each native writer's fallback before the host initializes logging.
-        level = server_args.log_level.lower()
-        host_env = os.environ.copy()
-        if host_env.get("LD_PRELOAD"):
-            # Nested allocator contexts can repeat an inherited hook. Preserve
-            # library order without changing the parent's environment.
-            host_env["LD_PRELOAD"] = ":".join(
-                dict.fromkeys(filter(None, host_env["LD_PRELOAD"].split(":")))
+    popen = None
+    try:
+        with start_context:
+            # Capture launch-context environment changes (notably allocator LD_PRELOAD).
+            # Set each native writer's fallback before the host initializes logging.
+            level = server_args.log_level.lower()
+            host_env = os.environ.copy()
+            if host_env.get("LD_PRELOAD"):
+                # Nested allocator contexts can repeat an inherited hook. Preserve
+                # library order without changing the parent's environment.
+                host_env["LD_PRELOAD"] = ":".join(
+                    dict.fromkeys(filter(None, host_env["LD_PRELOAD"].split(":")))
+                )
+            host_env.setdefault(
+                "TS_HOST_LOG",
+                {
+                    "warning": "warn",
+                    "critical": "error",
+                    "fatal": "error",
+                    "notset": "trace",
+                }.get(level, level),
             )
-        host_env.setdefault(
-            "TS_HOST_LOG",
-            {
-                "warning": "warn",
-                "critical": "error",
-                "fatal": "error",
-                "notset": "trace",
-            }.get(level, level),
+            host_env.setdefault(
+                "SPDLOG_LEVEL",
+                {
+                    "warn": "warning",
+                    "fatal": "critical",
+                    "notset": "trace",
+                }.get(level, level),
+            )
+            # The native host needs the device before Python startup to select its exit path.
+            host_env["TS_HOST_DEVICE"] = server_args.device
+            popen = subprocess.Popen(
+                [
+                    (
+                        f"tokenspeed::encode_tp{server_args.mapping.attn.tp_rank}"
+                        if server_args.disaggregation_mode == "encode"
+                        else rank_process_title(server_args.mapping)
+                    ),
+                    "--python",
+                    sys.executable,
+                    "--control-fd",
+                    str(child.fileno()),
+                    "--enable-async-logging",
+                    str(server_args.enable_async_logging).lower(),
+                ],
+                executable=binary,
+                env=host_env,
+                pass_fds=[child.fileno(), held_until_exit],
+                preexec_fn=preexec_fn,
+            )
+        # Only the host may hold the receiving end while bootstrap is sent.
+        # Otherwise its early exit cannot break a send larger than the buffer.
+        child.close()
+        parent.send((server_args, port_args, metrics_relay_endpoint))
+        return (
+            HostProcess(
+                popen,
+                sentinel,
+                prometheus_dir=host_env.get("PROMETHEUS_MULTIPROC_DIR"),
+            ),
+            parent,
         )
-        host_env.setdefault(
-            "SPDLOG_LEVEL",
-            {
-                "warn": "warning",
-                "fatal": "critical",
-                "notset": "trace",
-            }.get(level, level),
-        )
-        # The native host needs the device before Python startup to select its exit path.
-        host_env["TS_HOST_DEVICE"] = server_args.device
-        popen = subprocess.Popen(
-            [
-                (
-                    f"tokenspeed::encode_tp{server_args.mapping.attn.tp_rank}"
-                    if server_args.disaggregation_mode == "encode"
-                    else rank_process_title(server_args.mapping)
-                ),
-                "--python",
-                sys.executable,
-                "--control-fd",
-                str(child.fileno()),
-                "--enable-async-logging",
-                str(server_args.enable_async_logging).lower(),
-            ],
-            executable=binary,
-            env=host_env,
-            pass_fds=[child.fileno(), held_until_exit],
-            preexec_fn=preexec_fn,
-        )
-    child.close()
-    os.close(held_until_exit)
-    parent.send((server_args, port_args, metrics_relay_endpoint))
-    return HostProcess(popen, sentinel), parent
+    except BaseException:
+        if popen is not None:
+            popen.kill()
+            popen.wait()
+            # This spawn failed before a HostProcess could own its cleanup.
+            try:
+                if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
+                    mark_process_dead(popen.pid, path=directory)
+            except OSError as error:
+                logger.warning(
+                    f"Failed to clean exited host {popen.pid} metrics: {error}"
+                )
+        parent.close()
+        os.close(sentinel)
+        raise
+    finally:
+        child.close()
+        os.close(held_until_exit)
 
 
 # ----------------------------------------------------------------------
@@ -442,15 +579,19 @@ class EplbSettings:
         specs: The placement geometry the device side reports.
         algorithm: ``--eplb-algorithm``.
         rebalance_num_iterations: Forwards between snapshots.
+        window_size: Forwards sampled for a periodic snapshot.
         layers_per_chunk: Layers moved per round.
         ep_ranks: This rank's EP group, in EP-rank order.
+        draft_specs: The independently balanced draft in the same EP group, if present.
     """
 
     specs: ExpertRebalanceSpecs
     algorithm: str
     rebalance_num_iterations: int
+    window_size: int
     layers_per_chunk: int
     ep_ranks: tuple[int, ...]
+    draft_specs: ExpertRebalanceSpecs | None = None
 
 
 def dp_coordination_ranks(
@@ -548,14 +689,15 @@ class HostConfig:
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
         finish_log: This rank logs each request's finish line: the
             attention-TP group's first rank.
-        ttft_trace_sampling_percentage: Percentage of PD rooms to log at bootstrap and first output.
         log_request_stats: ``--enable-log-request-stats``: the finish line is
             the request's timing summary.
-        kv_events: The scheduler records KV cache events
-            (``--kv-events-config`` with ``enable_kv_cache_events``).
+        kv_events: This rank's scheduler records and drains KV cache events:
+            the attention-TP group's first rank on the first pipeline stage
+            when ``--kv-events-config`` enables a publishing backend (``None``
+            or ``"zmq"``); False on non-leader TP/PP ranks and with ``"null"``.
         kv_events_publisher: Where this rank publishes them (the ZMQ
-            publisher's fields), on the attention-TP group's first rank; else
-            None.
+            publisher's fields), on the replica leader when ``kv_events`` is
+            True; else None.
         otlp_traces_endpoint: ``--otlp-traces-endpoint``, the OTLP/HTTP
             receiver finished requests trace to.
         trace_provider: Optional registered provider of custom span context.
@@ -635,7 +777,6 @@ class HostConfig:
     log_spec_accept_lengths: bool
     finish_log: bool
     log_request_stats: bool
-    ttft_trace_sampling_percentage: int
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
     otlp_traces_endpoint: str | None
@@ -649,6 +790,8 @@ class HostConfig:
     engine_role: str
     eplb: EplbSettings | None
     epd_receive_enabled: bool
+    epd_admission_max_waiting: int | None
+    epd_admission_timeout_s: float
     reasoning: ReasoningGrammar | None
     grammar: GrammarSettings | None
     eager_grammar: bool
@@ -656,6 +799,7 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -721,6 +865,7 @@ class HostDataPlane:
         epd_publisher,
         starting: bool,
         record_cache_observations: bool = False,
+        draft_layer_offset: int | None = None,
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
@@ -728,6 +873,7 @@ class HostDataPlane:
         self._device = handle
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
+        self._draft_layer_offset = draft_layer_offset
         # The engine serves its own startup requests (``HostConfig``'s
         # ``startup_requests``) until ``finish_startup``.
         self._starting = starting
@@ -745,9 +891,9 @@ class HostDataPlane:
         self._max_encoder_tokens = max_encoder_tokens
         # The ranks a request's shared-memory features are exchanged over.
         self._attn_tp_cpu_group = attn_tp_cpu_group
-        # EPD, a multimodal prefill node's first stage: publishes the
-        # embeddings the host's receiver landed (``EmbeddingPublisher``); None
-        # elsewhere.
+        # EPD, a multimodal prefill node's first stage: copies the embeddings
+        # the host's receiver landed onto their items and rebuilds their row
+        # shards (``EmbeddingPublisher``); None elsewhere.
         self._epd = epd_publisher
         # The host's matcher entries (``set_grammar_entries``), with grammar
         # on.
@@ -790,6 +936,11 @@ class HostDataPlane:
         nothing. The multimodal frames are a generate request on the wire
         carrying only the request's multimodal inputs, whose features this
         side owns from here on."""
+        # Every non-forward forward-thread task runs behind the pending draft
+        # round; the shared-memory exchange below may block in a CPU
+        # collective, which must not overlap a draft round whose own
+        # collectives a peer blocked there would never launch.
+        self._device.settle()
         carriers = []
         for (
             rid,
@@ -944,6 +1095,10 @@ class HostDataPlane:
             )
             # Every handshaked image this forward scatters was received at
             # admission; one that was not is a bug, not a cue to encode.
+            if self._epd is not None and planned.multimodal_context is not None:
+                planned.multimodal_context.on_embedding_replaced = (
+                    self._epd.propagate_rebuild
+                )
             assert_embeddings_received(self._epd, planned.multimodal_context)
         # Each op once, validated before any owner runs one: the Host copies
         # go to the device; the host's L3 executor took the storage
@@ -1076,6 +1231,10 @@ class HostDataPlane:
         if retirement_id is not None:
             self._device.retire_replay(retirement_id, retirement_slots)
         for rid, request in requests:
+            if self._epd is not None and request.multimodal_inputs is not None:
+                self._epd.retire(
+                    request.admission_id, self._device.record_embedding_read_fence
+                )
             if request.grammar is not None:
                 request.grammar.release()
             features = request.multimodal_inputs
@@ -1171,6 +1330,12 @@ class HostDataPlane:
             for tag in tags:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
+            if release:
+                # Return eager cache before the replica reports release complete.
+                self._device.empty_cache()
+
+    def describe_resumed_peer_cache(self, weight_version: str):
+        return self._device.describe_resumed_peer_cache(weight_version)
 
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
@@ -1188,21 +1353,51 @@ class HostDataPlane:
                 self._grammar_entries, handle, frozenset(stop_token_ids)
             )
 
+    def _epd_items(self, rid: str, operation: str) -> list:
+        """The admitted request's multimodal items. A batch naming a request
+        this plane does not hold is a bookkeeping divergence between the
+        engine and the data plane, not a cue to skip: fail it with the
+        request named instead of a bare lookup error."""
+        request = self._requests.get(rid)
+        if request is None or request.multimodal_inputs is None:
+            raise RuntimeError(
+                f"EPD {operation} names request {rid!r}, which this data plane "
+                "does not hold with multimodal inputs"
+            )
+        return request.multimodal_inputs.mm_items
+
+    def epd_reserve(self, admission: int, rows: list[int]) -> bool:
+        """Reserve the full reconstructed rows before any rank advertises an address."""
+        return self._epd.reserve(admission, rows)
+
+    def epd_rollback(self, admission: int) -> None:
+        self._epd.rollback(admission)
+
     def epd_publish(
         self,
-        landed: list[tuple[str, list[tuple[int, int | None, int, int, int, bool]]]],
+        landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
     ) -> None:
-        """EPD: put the embeddings the host's receiver landed onto their
-        requests' items ``(rid, landed items)``, before any forward of
-        theirs; with row sharding the replica's ranks rebuild each image's
-        other rows. Like every data-plane task, behind a drafter's pending
-        round."""
+        """EPD: copy the rows the host's receiver landed since its previous
+        report out of their slots onto their requests' items ``(rid, landed
+        items)``, before any forward of theirs. Runs in every round in which
+        some receiving rank landed an item (with no items on the ranks that
+        did not): like every data-plane task it settles the pending draft
+        round first, and that settlement must stay at the same point on every
+        receiving rank of the attention-TP group."""
         self._device.settle()
         self._epd.publish(
-            [
-                (self._requests[rid].multimodal_inputs.mm_items, items)
-                for rid, items in landed
-            ]
+            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
+            admissions=[self._admission_id(rid) for rid, _ in landed],
+        )
+
+    def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
+        """EPD: rebuild each admitted request's received items ``(rid, item
+        indices)`` with the other ranks' row shards, the requests in
+        admission order and their items in index order, before any forward of
+        theirs."""
+        self._device.settle()
+        self._epd.rebuild(
+            [(self._epd_items(rid, "rebuild"), indices) for rid, indices in requests]
         )
 
     def epd_released(self) -> list[int]:
@@ -1210,14 +1405,28 @@ class HostDataPlane:
         out; a completion query, on the control thread."""
         return self._epd.released()
 
-    def snapshot_expert_load(self) -> tuple[list[list[int]], list[list[int]]]:
-        """This rank's route counters since the previous snapshot and the
-        placement they were counted under, as ``[layers, physical]`` rows."""
-        snapshot = self._device.snapshot_expert_load()
-        return (
-            snapshot.physical_count.tolist(),
-            snapshot.physical_to_logical_map.tolist(),
-        )
+    def set_expert_recording(self, enabled: bool) -> None:
+        """Start a fresh expert-load window or stop counting for that window.
+
+        On the forward thread, this runs after the in-flight forward and
+        before the next one. Enabling clears the counters for each EPLB runner.
+        """
+        self._device.set_expert_recording(enabled)
+
+    def snapshot_expert_load(
+        self,
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+        """Return each bank's slot counts, slot map and logical load."""
+        snapshot = self._device.snapshot_expert_load(draft=False)
+        counts = snapshot.physical_count.tolist()
+        placement = snapshot.physical_to_logical_map.tolist()
+        logical = snapshot.logical_count.tolist()
+        if self._draft_layer_offset is not None:
+            draft = self._device.snapshot_expert_load(draft=True)
+            counts.extend(draft.physical_count.tolist())
+            placement.extend(draft.physical_to_logical_map.tolist())
+            logical.extend(draft.logical_count.tolist())
+        return counts, placement, logical
 
     def apply_expert_placement(
         self,
@@ -1227,6 +1436,11 @@ class HostDataPlane:
     ) -> None:
         """Move one chunk of layers' experts: their new placement rows and
         this rank's ``(recv, send, local_copy, free_rider)`` per layer."""
+        # The controller schedules one model per chunk, target layers first.
+        offset = self._draft_layer_offset
+        draft = offset is not None and layer_ids[0] >= offset
+        if draft:
+            layer_ids = [layer - offset for layer in layer_ids]
         self._device.apply_expert_placement(
             layer_ids,
             torch.tensor(rows, dtype=torch.int32),
@@ -1241,6 +1455,7 @@ class HostDataPlane:
                     layer_ids, moves
                 )
             },
+            draft=draft,
         )
 
 
@@ -1453,6 +1668,7 @@ class HostBootstrap:
                 download_dir=server_args.download_dir,
                 **model_config.tokenizer_kwargs,
             )
+            resolve_chunked_prefill_size(server_args, model_config, draft_model_config)
             ngram_context_len = engram_context_len(model_config.hf_text_config)
             in_flight_depth = host_in_flight_depth(server_args)
             if ngram_context_len and in_flight_depth > 1:
@@ -1502,11 +1718,11 @@ class HostBootstrap:
                 if spec_algorithm is not None
                 else 1
             )
-            kv_events = kv_events_enabled(server_args.kv_events_config)
-            kv_events_config = (
-                KVEventsConfig.from_cli(server_args.kv_events_config)
-                if kv_events
-                else None
+            kv_events, kv_events_publisher = resolve_rank_kv_events(
+                server_args.kv_events_config,
+                attn_tp_rank=attn_tp_rank,
+                has_pp=mapping.has_pp,
+                pp_rank=mapping.pp_rank,
             )
             # The scheduler's request slots are per attention-DP rank.
             max_batch_size = server_args.max_num_seqs // max(mapping.attn.dp_size, 1)
@@ -1532,6 +1748,9 @@ class HostBootstrap:
                     peer_outbox if server_args.peer_prefix_port is not None else None
                 ),
                 shared_l2_handle=shared_l2_handle,
+            )
+            validate_kv_events_cache_groups(
+                server_args.kv_events_config, device.specs.cache_groups
             )
             # The L3 tier the host runs over the shared Host pool; None
             # without a storage backend.
@@ -1589,17 +1808,16 @@ class HostBootstrap:
                     incarnation=self.peer_sharing.incarnation,
                     answer_timeout_ms=server_args.peer_prefix_answer_timeout_ms,
                     min_fetch_tokens=server_args.peer_prefix_min_fetch_tokens,
-                    landing_tier=server_args.peer_prefix_landing_tier,
-                    versioned_shards=bool(self.peer_sharing.semantic_id)
-                    and mapping.attn.kvp_size == 8,
-                    num_host_blocks=(
-                        host_block_capacity(
-                            device.host_cache.storage,
-                            device.host_cache.ownership.shard_counts,
-                        )
+                    is_reader=server_args.disaggregation_mode != "decode",
+                    max_host_landing_size=server_args.peer_prefix_max_host_landing_size,
+                    versioned_shards=bool(self.peer_sharing.semantic_id),
+                    host_pool_bytes=(
+                        device.host_cache.storage.host_buffer_bytes
                         if device.host_cache is not None
                         else 0
                     ),
+                    host_block_bytes=device.specs.host_cache_block_bytes,
+                    host_rank_count=server_args.mapping.attn.tp_size,
                 )
             specs = device.specs
             geometry = specs.cache_geometry
@@ -1793,6 +2011,9 @@ class HostBootstrap:
                 transfer_metrics=server_args.enable_metrics,
                 metrics_model_name=server_args.served_model_name,
                 metrics_app_key=server_args.app_key or "",
+                prefill_execution_time_new_tokens_buckets=tuple(
+                    server_args.prefill_execution_time_new_tokens_buckets or ()
+                ),
                 dp_rank=dp_rank,
                 batch_log=attn_tp_rank == 0
                 and (not mapping.has_pp or mapping.pp_rank == 0),
@@ -1802,21 +2023,18 @@ class HostBootstrap:
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
                 finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
-                ttft_trace_sampling_percentage=server_args.ttft_trace_sampling_percentage,
                 kv_events=kv_events,
-                kv_events_publisher=(
-                    kv_events_config
-                    if kv_events
-                    and attn_tp_rank == 0
-                    and kv_events_config.publisher in (None, "zmq")
-                    else None
-                ),
+                kv_events_publisher=kv_events_publisher,
                 otlp_traces_endpoint=server_args.otlp_traces_endpoint,
                 trace_sample_ratio=server_args.trace_sample_ratio,
                 trace_provider=(
                     get_trace_provider(server_args.trace_provider)
                     if server_args.trace_provider is not None
                     else None
+                ),
+                epd_admission_max_waiting=server_args.epd_admission_max_waiting,
+                epd_admission_timeout_s=float(
+                    envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.get()
                 ),
                 epd_receive_enabled=(
                     (
@@ -1853,9 +2071,14 @@ class HostBootstrap:
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
+                        draft_specs=specs.draft_expert_rebalance,
                         algorithm=server_args.eplb_algorithm,
                         rebalance_num_iterations=server_args.eplb_rebalance_num_iterations,
-                        layers_per_chunk=server_args.eplb_rebalance_layers_per_chunk,
+                        window_size=server_args.eplb_window_size
+                        or server_args.eplb_rebalance_num_iterations,
+                        layers_per_chunk=server_args.effective_eplb_layers_per_chunk(
+                            specs.expert_rebalance.num_layers
+                        ),
                         ep_ranks=tuple(mapping.moe.ep_group),
                     )
                     if server_args.enable_eplb
@@ -1915,6 +2138,11 @@ class HostBootstrap:
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                draft_layer_offset=(
+                    specs.expert_rebalance.num_layers
+                    if specs.draft_expert_rebalance is not None
+                    else None
+                ),
             )
             self._device = device.handle
             on_startup_failure.pop_all()
@@ -2020,9 +2248,12 @@ def prepare_bootstrap(
     requires_v3 = (
         server_args.enable_memory_saver
         and server_args.disaggregation_mode != "encode"
-        and TorchMemorySaverAdapter.adapter_class(
-            enable=True, device=server_args.device
-        ).supports_replica_memory_transitions
+        and (
+            server_args.peer_prefix_port is not None
+            or TorchMemorySaverAdapter.adapter_class(
+                enable=True, device=server_args.device
+            ).requires_replica_memory_transitions
+        )
     )
     minimum_protocol = (
         memory_protocol.WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
