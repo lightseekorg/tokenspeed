@@ -2499,7 +2499,11 @@ class DeepseekV41Attention(nn.Module):
     def _prefill_attention_core(
         self, hidden, q, swa, index_q, index_weights, ctx, decoder_source
     ):
-        """Write the live rows' cache entries, then select and attend."""
+        """Select and attend for the live rows.
+
+        Writes their global KV first unless ``decoder_source`` is set; the
+        decoder-run CED source reuses the KV the encoder wrote.
+        """
         backend, mode = ctx.attn_backend, ctx.forward_mode
         meta = (
             backend.decoder_view().metadata
