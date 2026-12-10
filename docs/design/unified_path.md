@@ -3213,3 +3213,31 @@ immediately. Dropouts, prefill, mixed forwards, and request retirement use
 the existing materialization boundaries. Eager and captured verification
 use the same history and metadata buffers. The arena is reserved with the
 verify workspace and uses the CPU-backed `attention_state` region.
+
+## Canonical draft sampling scratch
+
+The `rl-bitwise` draft sampler selects the canonical probability recipe through
+kernel traits. It preserves the softmax, Gumbel and argmax leaves and fuses only
+their bookkeeping. On AMD, independent draft positions execute serially with
+the original per-position row count, RNG offsets and output columns. Flattening
+positions into the batch can change ROCm softmax probability bits, so canonical
+sampling does not batch positions on AMD. NVIDIA retains block sampling.
+The executor's existing `runtime_states` region owns its
+persistent scratch, including offsets and finite-check partials. A weights
+release restores their contents and addresses before captured graphs replay.
+The softmax leaf's lazily cached workspace uses the registered persistent
+workspace region as well, so its first eager call cannot retain an ordinary
+allocator segment across a release.
+The same region owns the draft model's reusable zero residual and lazy DSA
+length rows. State-verify row grids use their bound pool's `attention_state`
+region, or the registered workspace region before pool binding. Their eager
+growth can happen after startup or at a batch size outside the capture ladder; it must preserve the
+same release/resume contract as buffers allocated during initialization.
+Retraction images continue to carry q, the request parameters and the committed
+frontier through their existing owners. Batch-local round offsets are rebuilt
+from that frontier before each proposal round, including after a slot move.
+
+The DSA wrapper refreshes mixed-forward indexer metadata through the same
+per-batch-size buffers as decode. Context rows, causal KV lengths and the
+retained plan allocate on first use; later forwards overwrite them in place.
+Only decode rows enter a mixed-forward indexer plan.
