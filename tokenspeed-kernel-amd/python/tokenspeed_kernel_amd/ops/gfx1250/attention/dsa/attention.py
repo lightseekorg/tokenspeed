@@ -157,6 +157,64 @@ def _dsa_selected_dense_wmma_tile(
 
 
 @gluon.jit
+def _dsa_selected_dense_wmma_fp8_tile(
+    q_lora_dot,
+    q_rope_dot,
+    lora_buffer,
+    rope_buffer,
+    valid,
+    m_i,
+    l_part,
+    acc,
+    qk_layout: gl.constexpr,
+    pv_layout: gl.constexpr,
+    k_dot_layout: gl.constexpr,
+    p_dot_layout: gl.constexpr,
+    v_dot_layout: gl.constexpr,
+    SOFTMAX_SCALE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    HAS_ROPE: gl.constexpr,
+):
+    """:func:`_dsa_selected_dense_wmma_tile` over FP8 rows with the softmax in
+    the score product's layout, as :func:`_dsa_prefill_wmma_tile` keeps it
+    but without its probability scale: each warp keeps its keys' scores, the
+    row maxima reduce across the warps, the row sums stay per warp
+    (``l_part``) and only the probabilities reach every warp for the value
+    product. The maxima, probabilities and value products keep their bits;
+    only the row sums add in another order."""
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    k_lora = lora_buffer.permute([1, 0]).load(k_dot_layout)
+    scores = gl.amd.cdna5.wmma(
+        q_lora_dot,
+        k_lora,
+        gl.zeros([BLOCK_H, BLOCK_K], gl.float32, layout=qk_layout),
+    )
+    if HAS_ROPE:
+        k_rope = rope_buffer.permute([1, 0]).load(k_dot_layout)
+        scores = gl.amd.cdna5.wmma(q_rope_dot, k_rope, scores)
+    scores *= SOFTMAX_SCALE * _INV_LN2
+    valid_col = gl.convert_layout(valid, gl.SliceLayout(0, qk_layout))
+    scores = gl.where(valid_col[None, :], scores, -float("inf"))
+    m_new = gl.maximum(m_i, gl.max(scores, axis=1))
+    alpha = gl.where(m_new > -float("inf"), gl.exp2(m_i - m_new), 0.0)
+    probs = gl.exp2(scores - m_new[:, None])
+    probs = gl.where(valid_col[None, :], probs, 0.0)
+    wave_sums = gl.sum(
+        gl.reshape(probs, [BLOCK_H, NUM_WARPS, BLOCK_K // NUM_WARPS]), axis=2
+    )
+    l_part = l_part * gl.convert_layout(alpha, gl.SliceLayout(1, l_part.type.layout))[
+        :, None
+    ] + gl.convert_layout(wave_sums, l_part.type.layout)
+    acc = acc * gl.convert_layout(alpha[:, None], pv_layout)
+    probs = probs.to(lora_buffer.dtype, fp_downcast_rounding="rtne")
+    v_lora = lora_buffer.load(v_dot_layout)
+    p_dot = gl.convert_layout(probs, p_dot_layout)
+    acc = gl.amd.cdna5.wmma(p_dot, v_lora, acc)
+    return m_new, l_part, acc
+
+
+@gluon.jit
 def _rank_major_heads(heads, stride_r, stride_h, HEADS_PER_RANK: gl.constexpr):
     """Offsets of ``heads`` from their token's row where the rows are
     rank-major, as a KVP group's gathered query lays them: head ``h`` is head
@@ -287,6 +345,18 @@ def _dsa_selected_dense_wmma_kernel(
         warp_bases=[[0, 1], [0, 2]],
         reg_bases=[],
         instr_shape=[16, 16, INSTR_K],
+    )
+    # Unsplit FP8 launches keep the softmax in the score product's layout
+    # (_dsa_selected_dense_wmma_fp8_tile), their row sums one per warp: K3.1's
+    # KVP8 records core on MI455X, 288 rows 28.9-29.1 -> 25.8-26.2 us a call,
+    # 48-96 rows 0.2-0.6 us faster; split launches ran level and keep the
+    # replicated softmax.
+    SCORE_LAYOUT_SOFTMAX: gl.constexpr = IS_FP8 and KV_SPLITS == 1
+    sums_layout: gl.constexpr = gl.SliceLayout(
+        2,
+        gl.BlockedLayout(
+            [1, 1, 1], [WARP_SIZE // 4, 1, 4], [1, NUM_WARPS, 1], [2, 1, 0]
+        ),
     )
     q_dot_layout: gl.constexpr = gl.DotOperandLayout(0, qk_layout, K_WIDTH)
     k_dot_layout: gl.constexpr = gl.DotOperandLayout(1, qk_layout, K_WIDTH)
@@ -440,13 +510,21 @@ def _dsa_selected_dense_wmma_kernel(
         layout=slot_shared_layout,
     )
     slot_offsets = gl.arange(0, BLOCK_K, layout=slot_layout)
-    m_i = gl.full(
-        [BLOCK_H],
-        -float("inf"),
-        gl.float32,
-        layout=gl.SliceLayout(1, softmax_layout),
-    )
-    l_i = gl.full([BLOCK_H], 0.0, gl.float32, layout=gl.SliceLayout(1, softmax_layout))
+    if SCORE_LAYOUT_SOFTMAX:
+        m_i = gl.full(
+            [BLOCK_H], -float("inf"), gl.float32, layout=gl.SliceLayout(1, qk_layout)
+        )
+        l_i = gl.zeros([BLOCK_H, NUM_WARPS], gl.float32, layout=sums_layout)
+    else:
+        m_i = gl.full(
+            [BLOCK_H],
+            -float("inf"),
+            gl.float32,
+            layout=gl.SliceLayout(1, softmax_layout),
+        )
+        l_i = gl.full(
+            [BLOCK_H], 0.0, gl.float32, layout=gl.SliceLayout(1, softmax_layout)
+        )
     acc = gl.zeros([BLOCK_H, KV_LORA_RANK], gl.float32, layout=pv_layout)
 
     num_tiles = (valid_len + BLOCK_K - 1) // BLOCK_K
@@ -504,31 +582,54 @@ def _dsa_selected_dense_wmma_kernel(
                     rope_desc, safe_next_slots, rope_buffers.index(next_buffer)
                 )
             gl.amd.cdna5.tdm.async_wait(TDM_PIPELINE_DEPTH)
-            m_i, l_i, acc = _dsa_selected_dense_wmma_tile(
-                q_lora_dot,
-                q_rope_dot,
-                lora_buffers.index(buffer_index),
-                rope_buffers.index(buffer_index),
-                cur_valid,
-                m_i,
-                l_i,
-                acc,
-                qk_layout,
-                softmax_layout,
-                pv_layout,
-                k_dot_layout,
-                p_dot_layout,
-                v_dot_layout,
-                SOFTMAX_SCALE,
-                BLOCK_H,
-                BLOCK_K,
-                HAS_ROPE,
-                IS_FP8,
-            )
+            if SCORE_LAYOUT_SOFTMAX:
+                m_i, l_i, acc = _dsa_selected_dense_wmma_fp8_tile(
+                    q_lora_dot,
+                    q_rope_dot,
+                    lora_buffers.index(buffer_index),
+                    rope_buffers.index(buffer_index),
+                    cur_valid,
+                    m_i,
+                    l_i,
+                    acc,
+                    qk_layout,
+                    pv_layout,
+                    k_dot_layout,
+                    p_dot_layout,
+                    v_dot_layout,
+                    SOFTMAX_SCALE,
+                    BLOCK_H,
+                    BLOCK_K,
+                    HAS_ROPE,
+                )
+            else:
+                m_i, l_i, acc = _dsa_selected_dense_wmma_tile(
+                    q_lora_dot,
+                    q_rope_dot,
+                    lora_buffers.index(buffer_index),
+                    rope_buffers.index(buffer_index),
+                    cur_valid,
+                    m_i,
+                    l_i,
+                    acc,
+                    qk_layout,
+                    softmax_layout,
+                    pv_layout,
+                    k_dot_layout,
+                    p_dot_layout,
+                    v_dot_layout,
+                    SOFTMAX_SCALE,
+                    BLOCK_H,
+                    BLOCK_K,
+                    HAS_ROPE,
+                    IS_FP8,
+                )
             cur_valid = next_valid
             buffer_index = next_buffer
         gl.amd.cdna5.tdm.async_wait(0)
 
+    if SCORE_LAYOUT_SOFTMAX:
+        l_i = gl.sum(l_i, axis=1)
     h_out = head_base + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(1, q_lora_load_layout)
     )
