@@ -132,6 +132,18 @@ class _Sessions(threading.local):
 _sessions = _Sessions()
 
 
+def current_capture_owner() -> object:
+    """Return the innermost capture session's owner on this thread.
+
+    Call inside ``capture_session(owner)`` to associate resources with the
+    graph that captures their addresses. Raises ``RuntimeError`` if this
+    thread has no active session.
+    """
+    if not _sessions.owners:
+        raise RuntimeError("capture kernel resources inside capture_session(owner)")
+    return _sessions.owners[-1]
+
+
 def retain_for_capture(resource: object) -> None:
     """Keep a prepared kernel resource alive until its graph owner is released.
 
@@ -139,9 +151,7 @@ def retain_for_capture(resource: object) -> None:
         resource: Plan or allocation used by captured launches. Call inside
             ``capture_session(owner)``; the resource must not retain the owner.
     """
-    if not _sessions.owners:
-        raise RuntimeError("capture kernel plans inside capture_session(owner)")
-    _owned_resources.setdefault(_sessions.owners[-1], {})[id(resource)] = resource
+    _owned_resources.setdefault(current_capture_owner(), {})[id(resource)] = resource
 
 
 def zeroed_state(
@@ -226,27 +236,29 @@ def add_state_region_setter(
 def capture_session(owner: object) -> Iterator[None]:
     """Supply zeroed state and own prepared plans for captured launches.
 
-    Enter it before the capture starts: it allocates and zeroes the arena the
-    captured launches carve their :func:`zeroed_state` from, on the current
-    device, and keeps it alive as long as ``owner``.
+    Enter it before capture starts. On all devices the session exposes the
+    owner for resources retained by replay. On CUDA/HIP it also allocates
+    the arena that supplies :func:`zeroed_state` on the current device.
 
     Args:
         owner: Object that outlives every replay of the captured graph or
             graphs, normally the ``torch.cuda.CUDAGraph``; it must support
             weak references.
     """
-    if not torch.cuda.is_available():
-        yield
-        return
     num_bytes = max(_MIN_ARENA_BYTES, 2 * _sessions.peak_bytes)
-    arena = _Arena(num_bytes, torch.device("cuda", torch.cuda.current_device()))
-    _sessions.arenas.append(arena)
+    arena = None
+    if torch.cuda.is_available():
+        arena = _Arena(num_bytes, torch.device("cuda", torch.cuda.current_device()))
+        _sessions.arenas.append(arena)
     _sessions.owners.append(owner)
     try:
         yield
     finally:
-        _sessions.arenas.pop()
         _sessions.owners.pop()
+        if arena is not None:
+            _sessions.arenas.pop()
+    if arena is None:
+        return
     _sessions.peak_bytes = max(_sessions.peak_bytes, arena.wanted)
     if arena.wanted > num_bytes:
         warnings.warn(
@@ -261,6 +273,7 @@ def capture_session(owner: object) -> Iterator[None]:
 __all__ = [
     "add_state_region_setter",
     "capture_session",
+    "current_capture_owner",
     "persistent_workspace_region",
     "register_workspace_region",
     "retain_for_capture",

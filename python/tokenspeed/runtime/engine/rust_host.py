@@ -799,6 +799,7 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2010,6 +2011,9 @@ class HostBootstrap:
                 transfer_metrics=server_args.enable_metrics,
                 metrics_model_name=server_args.served_model_name,
                 metrics_app_key=server_args.app_key or "",
+                prefill_execution_time_new_tokens_buckets=tuple(
+                    server_args.prefill_execution_time_new_tokens_buckets or ()
+                ),
                 dp_rank=dp_rank,
                 batch_log=attn_tp_rank == 0
                 and (not mapping.has_pp or mapping.pp_rank == 0),
