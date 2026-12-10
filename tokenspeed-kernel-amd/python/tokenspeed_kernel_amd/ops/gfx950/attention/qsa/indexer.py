@@ -75,6 +75,9 @@ _SELECT_LARGE_WARPS = 4
 _SELECT_LARGE_ROWS = 1024
 # Minimum LDS list entries for the selection candidates.
 _SELECT_LIST = 4096
+# Most scores per group. Wider groups (topk below 32) failed to compile at
+# topk 1 and 2 and took minutes at topk 4. Any group size gives the same ids.
+_SELECT_MAX_GROUP = 64
 # Group-maximum histogram chunks per lane and iteration for batches below
 # _SELECT_UNROLL_ROWS rows. One program per row then streams its scores
 # alone, and four 16-byte loads a lane per iteration (a quarter of the
@@ -1498,7 +1501,7 @@ def launch_gluon_qsa_block_topk_select_gfx950(
     # Rows of up to GROUP * topk scores list every finite score, so the
     # list must hold them: its 4096 entries keep 64 spare slots.
     cap = max(_SELECT_LIST, 2 * topk)
-    group = cap // (2 * topk)
+    group = min(cap // (2 * topk), _SELECT_MAX_GROUP)
     has_lengths = lengths is not None
     stride_len = lengths.stride(0) if has_lengths else 0
     chunks = _select_chunks(rows, cols)
@@ -1531,7 +1534,9 @@ def launch_gluon_qsa_block_topk_select_gfx950(
             _SELECT_CHUNK_MIN_COLS,
             HAS_LENGTHS=has_lengths,
             BINS=_SELECT_BINS,
-            GROUP=group,
+            # A lane's load holds whole groups. Smaller groups still bound
+            # the topk-th score from below, and only raise the bound.
+            GROUP=min(group, _SELECT_CHUNK_VEC),
             VEC=_SELECT_CHUNK_VEC,
             TOPK=topk,
             num_warps=_SELECT_CHUNK_WARPS,
