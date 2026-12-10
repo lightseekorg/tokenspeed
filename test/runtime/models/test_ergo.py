@@ -97,26 +97,26 @@ def _weights(c):
             "ffn_norm",
             "post_ffn_norm",
         ):
-            w[p + name + ".weight"] = norm(h)
+            w[f"{p}{name}.weight"] = norm(h)
         for name in ("post_ffn_residual", "post_attention_residual"):
-            w[p + name + ".scale"] = rand(h)
+            w[f"{p}{name}.scale"] = rand(h)
         for name in ("q_norm", "k_norm"):
-            w[p + "attention." + name + ".weight"] = norm(d)
-        w[p + "attention.wqkv.weight"] = proj(4 * d, h)
-        w[p + "attention.wo.weight"] = proj(h, h)
+            w[f"{p}attention.{name}.weight"] = norm(d)
+        w[f"{p}attention.wqkv.weight"] = proj(4 * d, h)
+        w[f"{p}attention.wo.weight"] = proj(h, h)
     p = "layers.0.feed_forward."
-    w[p + "up.weight"] = proj(c.first_dense_intermediate_size, h)
-    w[p + "down.weight"] = proj(h, c.first_dense_intermediate_size)
+    w[f"{p}up.weight"] = proj(c.first_dense_intermediate_size, h)
+    w[f"{p}down.weight"] = proj(h, c.first_dense_intermediate_size)
     p = "layers.1.feed_forward."
     e, width = c.num_experts, c.moe_intermediate_size
-    w[p + "up_proj"] = proj(e, h, width)
-    w[p + "down_proj"] = proj(e, width, h)
-    w[p + "gate_kernel"] = proj(h, e).float()
-    w[p + "router_bias"] = torch.tensor([0.0, 0.3, 0.6, 0.9], dtype=torch.float32)
-    w[p + "expert_output_norm.scale"] = norm(e, h)
-    w[p + "shared_up_proj"] = proj(h, c.shared_intermediate_size)
-    w[p + "shared_down_proj"] = proj(c.shared_intermediate_size, h)
-    w[p + "shared_expert_output_norm.scale"] = norm(h)
+    w[f"{p}up_proj"] = proj(e, h, width)
+    w[f"{p}down_proj"] = proj(e, width, h)
+    w[f"{p}gate_kernel"] = proj(h, e).float()
+    w[f"{p}router_bias"] = torch.tensor([0.0, 0.3, 0.6, 0.9], dtype=torch.float32)
+    w[f"{p}expert_output_norm.scale"] = norm(e, h)
+    w[f"{p}shared_up_proj"] = proj(h, c.shared_intermediate_size)
+    w[f"{p}shared_down_proj"] = proj(c.shared_intermediate_size, h)
+    w[f"{p}shared_expert_output_norm.scale"] = norm(h)
     return w
 
 
@@ -135,13 +135,13 @@ def _reference(c, w, ids):
     taps = []
     for i in range(2):
         p = f"layers.{i}."
-        a = p + "attention."
+        a = f"{p}attention."
         qkv = F.linear(
-            rms(x, w[p + "attention_norm.weight"]).bfloat16(), w[a + "wqkv.weight"]
+            rms(x, w[f"{p}attention_norm.weight"]).bfloat16(), w[f"{a}wqkv.weight"]
         )
         q, k, v = qkv.view(len(ids), 4, c.head_dim).split([2, 1, 1], dim=1)
-        q = rms(q, w[a + "q_norm.weight"]).bfloat16()
-        k = rms(k, w[a + "k_norm.weight"]).bfloat16()
+        q = rms(q, w[f"{a}q_norm.weight"]).bfloat16()
+        k = rms(k, w[f"{a}k_norm.weight"]).bfloat16()
         mask = distance >= 0
         if i == 0:
             # Interleaved RoPE pairs only on the sliding layer.
@@ -171,29 +171,29 @@ def _reference(c, w, ids):
         )
         probs = scores.masked_fill(~mask, -torch.inf).softmax(-1)
         heads = torch.einsum("hts,sd->thd", probs, v[:, 0].float()).bfloat16()
-        branch = F.linear(heads.flatten(1), w[a + "wo.weight"])
+        branch = F.linear(heads.flatten(1), w[f"{a}wo.weight"])
         x = mix(
             x,
-            rms(branch, w[p + "post_attention_norm.weight"]),
-            w[p + "post_attention_residual.scale"],
+            rms(branch, w[f"{p}post_attention_norm.weight"]),
+            w[f"{p}post_attention_residual.scale"],
         )
-        hidden = rms(x, w[p + "ffn_norm.weight"]).bfloat16()
-        m = p + "feed_forward."
+        hidden = rms(x, w[f"{p}ffn_norm.weight"]).bfloat16()
+        m = f"{p}feed_forward."
         if i == 0:
             branch = F.linear(
-                F.linear(hidden, w[m + "up.weight"]).relu().square(),
-                w[m + "down.weight"],
+                F.linear(hidden, w[f"{m}up.weight"]).relu().square(),
+                w[f"{m}down.weight"],
             )
         else:
-            shared = (hidden @ w[m + "shared_up_proj"]).relu().square() @ w[
-                m + "shared_down_proj"
+            shared = (hidden @ w[f"{m}shared_up_proj"]).relu().square() @ w[
+                f"{m}shared_down_proj"
             ]
-            shared = rms(shared, w[m + "shared_expert_output_norm.scale"]).bfloat16()
+            shared = rms(shared, w[f"{m}shared_expert_output_norm.scale"]).bfloat16()
             scores = (
-                hidden.float() @ w[m + "gate_kernel"].bfloat16().float()
+                hidden.float() @ w[f"{m}gate_kernel"].bfloat16().float()
             ).sigmoid()
             experts = (
-                (scores + w[m + "router_bias"])
+                (scores + w[f"{m}router_bias"])
                 .topk(c.num_experts_per_tok, dim=-1)
                 .indices
             )
@@ -204,16 +204,16 @@ def _reference(c, w, ids):
             routed = torch.zeros_like(hidden, dtype=torch.float32)
             for e in range(c.num_experts):
                 rows, slots = torch.where(experts == e)
-                out = (hidden[rows] @ w[m + "up_proj"][e]).relu().square() @ w[
-                    m + "down_proj"
+                out = (hidden[rows] @ w[f"{m}up_proj"][e]).relu().square() @ w[
+                    f"{m}down_proj"
                 ][e]
-                out = rms(out, w[m + "expert_output_norm.scale"][e]).bfloat16()
+                out = rms(out, w[f"{m}expert_output_norm.scale"][e]).bfloat16()
                 routed[rows] += out.float() * weights[rows, slots, None].float()
             branch = shared + routed.bfloat16()
         x = mix(
             x,
-            rms(branch, w[p + "post_ffn_norm.weight"]),
-            w[p + "post_ffn_residual.scale"],
+            rms(branch, w[f"{p}post_ffn_norm.weight"]),
+            w[f"{p}post_ffn_residual.scale"],
         )
         taps.append(x.bfloat16())
     logits = rms(x, w["norm.weight"]).bfloat16().float() @ w["output.weight"].float().T
