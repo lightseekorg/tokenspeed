@@ -967,7 +967,15 @@ def _launch_gdn_tree_verify_chunked(
     # Half-width V tiles (>= 16 for tl.dot) fill the SMs at a few requests, up to two programs per SM.
     if BV >= 32 and triton.cdiv(V, BV // 2) * B * HV <= 2 * current_platform().sm_count:
         BV //= 2
-    T_BLOCK = triton.next_power_of_2(GDN_TREE_VERIFY_CHUNKED_MAX_NODES)
+    if not 1 <= T <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES:
+        raise ValueError(
+            f"the chunked tree verify holds 1 to {GDN_TREE_VERIFY_CHUNKED_MAX_NODES} "
+            f"nodes, got {T}"
+        )
+    # One tile of the tree's size: 16 rows (the smallest tl.dot operand) or 32.
+    T_BLOCK = max(16, triton.next_power_of_2(T))
+    # gfx950 tiles for 32-row trees; 16-row ones keep the tiles they had.
+    amd_32 = current_platform().is_cdna4 and T_BLOCK == 32
     arguments = dict(
         A_log=A_log,
         a=a,
@@ -996,7 +1004,8 @@ def _launch_gdn_tree_verify_chunked(
         HV=HV,
         K=K,
         V=V,
-        BK=max(16, min(triton.next_power_of_2(K), 32)),
+        # Half as many K steps, in the same K order for every V tile.
+        BK=max(16, min(triton.next_power_of_2(K), 64 if amd_32 else 32)),
         BV=BV,
         T_BLOCK=T_BLOCK,
         HAS_REPLAY=replay_payload is not None,
@@ -1012,6 +1021,8 @@ def _launch_gdn_tree_verify_chunked(
         B_STRIDES=b.stride(),
         ENABLE_PDL=enable_pdl,
         num_warps=4,
+        # 16x16 MFMA tiles: the 32x32 ones the compiler picks take 1.6x as long.
+        **({"matrix_instr_nonkdim": 16} if amd_32 else {}),
         **({"launch_pdl": True} if enable_pdl else {}),
         **(
             {"maxnreg": _TREE_VERIFY_REPLAY_MAX_REGISTERS}
@@ -1199,6 +1210,8 @@ def triton_gdn_decode_mtp(
     priority=Priority.PORTABLE,
     traits={
         "state_dtype": frozenset({torch.bfloat16, torch.float16, torch.float32}),
+        # Retained chains verify in the chunked tree form off Blackwell, so to 32 tokens on
+        # gfx950, where 17 to 32 run 1.4x to 5x as fast as the step form.
         "verify_tokens": frozenset(range(2, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1)),
     },
 )

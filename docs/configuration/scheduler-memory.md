@@ -117,8 +117,8 @@ convolution window. Prefill-only workers skip the decode workspace.
 - KDA defaults to capacity 16. Wider verify windows require an explicit
   capacity.
 - On GDN targets, setting the capacity enables cross-round replay. Use ReplaySSM
-  chain verification with 2-16 tokens, one pipeline stage, and a disabled
-  decode monokernel. See
+  chain verification with 2-16 tokens (up to 32 on gfx950), one pipeline
+  stage, and a disabled decode monokernel. See
   [retained GDN history](../design/unified_path.md#retained-gdn-history) for
   the replay settings.
 

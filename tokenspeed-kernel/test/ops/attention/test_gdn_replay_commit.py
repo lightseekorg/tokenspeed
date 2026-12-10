@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_retained_commit,
     gdn_retained_conv_update,
     gdn_retained_conv_writeback,
+    gdn_retained_replay_supported,
     gdn_retained_round,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
@@ -78,6 +79,11 @@ _STATE_TOLERANCES = {
         (torch.bfloat16, False, False, 4, 16, 3, (64, 8, 24), (0, 0)),
         (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24), (1, 0)),
         (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24), (0, 1)),
+        # Chains wider than 16 tokens, where the chunked tree verify holds them (gfx950).
+        (torch.bfloat16, False, False, 17, 68, 16, (2, 1, 2), (0, 0)),
+        (torch.float32, False, False, 24, 72, 5, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 32, 96, 31, (2, 1, 2), (0, 0)),
+        (torch.bfloat16, False, False, 32, 64, 1, (32, 8, 24), (0, 0)),
     ],
 )
 def test_gdn_retained_history_matches_recurrence_across_rounds(
@@ -90,6 +96,10 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     geometry,
     offsets,
 ):
+    if not gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=state_dtype, verify_width=verify_width
+    ):
+        pytest.skip(f"no retained verify of {verify_width} tokens on this platform")
     batch_size, heads, value_heads = geometry
     record_offset, value_offset = offsets
     full_rounds = (capacity - initial_accept - verify_width) // verify_width
@@ -373,8 +383,9 @@ def test_retained_round_reuses_kernels_for_different_batch_sizes():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
-def test_retained_convolution_seeds_and_writes_back_a_far_page():
-    channels, taps, width = 32, 3, 4
+@pytest.mark.parametrize("width", [4, 17])
+def test_retained_convolution_seeds_and_writes_back_a_far_page(width):
+    channels, taps = 32, 3
     page_stride = 2**30 + 64
     storage = torch.empty(
         2 * page_stride + channels * taps, device="cuda", dtype=torch.bfloat16
