@@ -151,8 +151,19 @@ def triton_mla_decode_with_kvcache(
     )
 
 
-# The Gluon MLA decode kernels take no window, so on CDNA4 a windowed decode
-# (a DFlash draft's attention) falls to here rather than the portable kernel.
+# The Gluon MLA decode kernels take no window, so on CDNA4 and CDNA5 a
+# windowed decode (a DFlash draft's attention) falls to here rather than the
+# portable kernel.
+_WINDOW_DECODE_TRAITS = {
+    "q_len": frozenset({1}),
+    "kv_lora_rank": frozenset({512}),
+    "qk_rope_head_dim": frozenset({64}),
+    "logit_cap": frozenset({False}),
+    "return_lse": frozenset({False, True}),
+    "sliding_window": frozenset({True}),
+}
+
+
 @register_kernel(
     "attention",
     "mla_decode_with_kvcache",
@@ -165,16 +176,61 @@ def triton_mla_decode_with_kvcache(
     ),
     signatures=format_signatures(("q", "kv_cache"), "dense", _PORTABLE_DTYPES),
     priority=Priority.PERFORMANT,
-    traits={
-        "q_len": frozenset({1}),
-        "kv_lora_rank": frozenset({512}),
-        "qk_rope_head_dim": frozenset({64}),
-        "logit_cap": frozenset({False}),
-        "return_lse": frozenset({False, True}),
-        "sliding_window": frozenset({True}),
-    },
+    traits=_WINDOW_DECODE_TRAITS,
 )
 def triton_mla_window_decode_with_kvcache(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_k: int,
+    qk_nope_head_dim: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    softmax_scale: float,
+    *,
+    logit_cap: float = 0.0,
+    return_lse: bool = False,
+    out: torch.Tensor | None = None,
+    window_left: int = -1,
+    noncausal_block_size: int = 1,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return _triton_mla_window_decode_with_kvcache_impl(
+        q=q,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=max_seqlen_k,
+        qk_nope_head_dim=qk_nope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        softmax_scale=softmax_scale,
+        logit_cap=logit_cap,
+        return_lse=return_lse,
+        out=out,
+        window_left=window_left,
+        noncausal_block_size=noncausal_block_size,
+    )
+
+
+# On MI455X a DFlash2 draft window (1024 keys, 12 heads, block 8) takes 11-15
+# us per layer at 1-4 requests and 88 us at 48, against 130-160 and 930-1020
+# us on the portable kernel.
+@register_kernel(
+    "attention",
+    "mla_decode_with_kvcache",
+    name="triton_mla_window_decode_with_kvcache_gfx1250",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 5),
+        max_arch_version=ArchVersion(12, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures(("q", "kv_cache"), "dense", _PORTABLE_DTYPES),
+    priority=Priority.PERFORMANT,
+    traits=_WINDOW_DECODE_TRAITS,
+)
+def triton_mla_window_decode_with_kvcache_gfx1250(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
     page_table: torch.Tensor,

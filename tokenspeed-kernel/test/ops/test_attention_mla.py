@@ -1769,7 +1769,8 @@ def test_fp8_swa_latent_1024_with_strided_pages(solution):
 
 
 @pytest.mark.skipif(
-    not platform.is_cdna4, reason="the split window MLA decode targets CDNA4"
+    not (platform.is_cdna4 or platform.is_cdna5),
+    reason="the split window MLA decode targets CDNA4 and CDNA5",
 )
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
@@ -1831,7 +1832,11 @@ def test_mla_window_decode_matches_reference_and_captures(
             out=out,
             window_left=window,
             noncausal_block_size=block,
-            override="triton_mla_window_decode_with_kvcache",
+            override=(
+                "triton_mla_window_decode_with_kvcache"
+                if platform.is_cdna4
+                else "triton_mla_window_decode_with_kvcache_gfx1250"
+            ),
         )
 
     result = run()
