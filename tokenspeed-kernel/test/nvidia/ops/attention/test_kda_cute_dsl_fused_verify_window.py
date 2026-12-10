@@ -76,6 +76,7 @@ from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (  # noqa: E40
     fused_kda_verify_conv_update,
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform  # noqa: E402
+from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
 
 
 def _inputs(batch, window, *, seed, lower_bound=-5.0, f_a_pitch=0):
@@ -400,7 +401,11 @@ def test_fused_window_serves_small_batches_and_whole_head_tiles(
 
 
 def _on_device(monkeypatch, sms, version):
-    """Report another SM count and architecture to the value tile choice."""
+    """Report another SM count and architecture to the value tile choice.
+
+    Kernel selections are cached under the real device, so the spoofed one
+    gets empty caches that neither answer from nor outlive the real device's.
+    """
     real = current_platform()
 
     class _Platform:
@@ -413,6 +418,8 @@ def _on_device(monkeypatch, sms, version):
     floor = window_kernel._two_per_sm(torch.cuda.current_device())[1]
     monkeypatch.setattr(window_kernel, "current_platform", lambda: _Platform())
     monkeypatch.setattr(window_kernel, "_two_per_sm", lambda index: (sms, floor))
+    monkeypatch.setattr(KernelRegistry.get(), "_selection_cache", {})
+    monkeypatch.setattr(KernelRegistry.get(), "_missed_selections", {})
 
 
 @pytest.mark.parametrize(
