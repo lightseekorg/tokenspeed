@@ -26,7 +26,11 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     merge_packed_index_candidates,
 )
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_ue8m0
-from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
+from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -155,7 +159,10 @@ def _dsa_packed_kv_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_ROPE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     split = tl.program_id(2)
@@ -353,7 +360,10 @@ def _dsa_dense_kv_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_ROPE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     split = tl.program_id(2)
@@ -422,7 +432,10 @@ def _dsa_dense_kv_dcp_records_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_ROPE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # Head h of token t: [h // GROUP_HEADS, t, h % GROUP_HEADS] in query and records.
     token = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -482,7 +495,10 @@ def _dsa_merge_splits_kernel(
     kv_lora_rank: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # Log-sum-exp combine of the split partial outputs of one (token, head).
     row = tl.program_id(0).to(tl.int64)
     dims = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
@@ -534,6 +550,7 @@ def _launch_dsa_kernel(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     return_lse: bool,
+    enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     tokens, num_heads, head_dim = q.shape
     topk = topk_indices.shape[1]
@@ -561,6 +578,8 @@ def _launch_dsa_kernel(
         partial_lse = torch.empty(
             (tokens, num_heads, num_splits), dtype=torch.float32, device=q.device
         )
+    use_pdl = bool(enable_pdl and current_platform().is_hopper_plus)
+    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     kernel[(tokens, head_blocks, num_splits)](
         q,
         *kv_args,
@@ -582,9 +601,11 @@ def _launch_dsa_kernel(
         BLOCK_H=_BLOCK_H,
         BLOCK_N=_BLOCK_N,
         BLOCK_ROPE=max(16, triton.next_power_of_2(qk_rope_head_dim)),
+        ENABLE_PDL=use_pdl,
         num_warps=4,
         # AMD uses single-stage loops, like the grouped Triton decode kernel.
         num_stages=1 if current_platform().is_amd else 2,
+        **pdl_kwargs,
     )
     if num_splits > 1:
         block_d = min(kv_lora_rank, 128)
@@ -597,7 +618,9 @@ def _launch_dsa_kernel(
             kv_lora_rank,
             num_splits,
             BLOCK_D=block_d,
+            ENABLE_PDL=use_pdl,
             num_warps=4,
+            **pdl_kwargs,
         )
     return out, lse
 
@@ -612,6 +635,7 @@ def _run_packed_kv(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     return_lse: bool,
+    enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     return _launch_dsa_kernel(
         _dsa_packed_kv_kernel,
@@ -628,6 +652,7 @@ def _run_packed_kv(
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         return_lse=return_lse,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -661,6 +686,7 @@ def _run_dense_kv(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     return_lse: bool,
+    enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     kv_cache, kv_layout_args = _dense_kv_layout(kv_cache)
     return _launch_dsa_kernel(
@@ -674,6 +700,7 @@ def _run_dense_kv(
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         return_lse=return_lse,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -740,6 +767,7 @@ def _launch_dsa_dcp_records(
     )
     kv_cache, kv_layout_args = _dense_kv_layout(kv_cache)
     grid = (tokens, triton.cdiv(heads, config["BLOCK_H"]), 1)
+    enable_pdl = pdl_enabled()
     _dsa_dense_kv_dcp_records_kernel[grid](
         q,
         kv_cache,
@@ -759,9 +787,11 @@ def _launch_dsa_dcp_records(
         BLOCK_H=config["BLOCK_H"],
         BLOCK_N=config["BLOCK_N"],
         BLOCK_ROPE=max(16, triton.next_power_of_2(qk_rope_head_dim)),
+        ENABLE_PDL=enable_pdl,
         num_warps=config["num_warps"],
         # AMD uses single-stage loops, like the grouped Triton decode kernel.
         num_stages=1 if current_platform().is_amd else 2,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     return records
 
@@ -791,6 +821,7 @@ def _run_dsa(
     k_scale: float,
     out: torch.Tensor | None,
     return_lse: bool,
+    enable_pdl: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     q = _flatten_query(q).contiguous()
     topk_slots = topk_slots.contiguous()
@@ -813,6 +844,7 @@ def _run_dsa(
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
             return_lse=return_lse,
+            enable_pdl=enable_pdl,
         )
     else:
         result, lse = _run_dense_kv(
@@ -824,6 +856,7 @@ def _run_dsa(
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
             return_lse=return_lse,
+            enable_pdl=enable_pdl,
         )
 
     if out is not None:
@@ -897,6 +930,7 @@ def triton_dsa_decode(
         k_scale=k_scale,
         out=out,
         return_lse=return_lse,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -960,6 +994,7 @@ def triton_dsa_prefill(
         k_scale=k_scale,
         out=out,
         return_lse=return_lse,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1218,6 +1253,7 @@ def triton_dsa_index_candidates(
     )
     width = local_page_table.shape[1] * page_size
     logits = torch.empty((q.shape[0], width), device=q.device, dtype=torch.float32)
+    enable_pdl = pdl_enabled()
     _dsa_decode_logits_fp8_kernel[(q.shape[0], triton.cdiv(width, 64))](
         q,
         index_k_cache.view(torch.float8_e4m3fn),
@@ -1244,8 +1280,10 @@ def triton_dsa_index_candidates(
         q_len_per_req=1,
         BLOCK_N=64,
         BLOCK_D=64,
+        ENABLE_PDL=enable_pdl,
         num_warps=4,
         num_stages=1,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     offsets = candidate_topk_offsets(logits, topk).to(torch.int32)
     scores = logits.gather(1, offsets.clamp_min(0).long())

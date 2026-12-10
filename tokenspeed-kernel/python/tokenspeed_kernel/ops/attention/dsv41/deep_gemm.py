@@ -912,7 +912,7 @@ def _warmup_hopper_indexer(heads: int, device: torch.device, enable_pdl: bool) -
     )
     # The selector compiles on first use, which cannot happen inside a capture:
     # compile every cluster variant of both selection capacities up front.
-    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device)
+    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device, enable_pdl=enable_pdl)
 
 
 def _hopper_api(queries):

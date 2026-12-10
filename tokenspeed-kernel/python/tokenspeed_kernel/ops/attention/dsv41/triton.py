@@ -3116,7 +3116,10 @@ def _index_k_write_pack_query_kernel(
     MXFP4: tl.constexpr,
     UE8M0: tl.constexpr,
     HEADS: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
@@ -3270,12 +3273,15 @@ def _index_k_write_pack_query_mla_kernel(
     ABSORB_N: tl.constexpr,
     ABSORB_BLOCK_M: tl.constexpr,
     ABSORB_BLOCK_N: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
     """One program each: with ``ABSORB``, first the absorbed query's tiles
     (:func:`_absorb_query_tile`); then a token's index query head, as
     :func:`_index_k_write_pack_query_kernel` (a token's first head also
     writing its key); then a token's NoPE ``_mla_rope_set_kv_buffer_kernel``
     query head or latent row."""
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0)
     if ABSORB:
         tiles = (
@@ -3713,6 +3719,7 @@ def index_k_layernorm_scatter_and_pack_query(
     data = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=q.device)
     scales = torch.empty((tokens, heads), dtype=torch.int32, device=q.device)
     if tokens and mla_rope is not None:
+        enable_pdl = pdl_enabled()
         programs = absorb_tiles + tokens * (heads + mla_rope.num_q_heads + 1)
         _index_k_write_pack_query_mla_kernel[(programs,)](
             *key_args,
@@ -3731,9 +3738,12 @@ def index_k_layernorm_scatter_and_pack_query(
             **absorb,
             ABSORB_BLOCK_M=_ABSORB_BLOCK_M,
             ABSORB_BLOCK_N=_ABSORB_BLOCK_N,
+            enable_pdl=enable_pdl,
             num_warps=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     elif tokens:
+        enable_pdl = pdl_enabled()
         _index_k_write_pack_query_kernel[(tokens, heads)](
             *key_args,
             q,
@@ -3746,8 +3756,10 @@ def index_k_layernorm_scatter_and_pack_query(
             w_scale,
             **key_constexprs,
             HEADS=heads,
+            enable_pdl=enable_pdl,
             # One warp: the key's LayerNorm sums in the order of the scatter kernel's.
             num_warps=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return data, scales
 

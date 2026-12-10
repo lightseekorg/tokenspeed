@@ -22,6 +22,7 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import pdl_enabled
 
 # Number of candidate scores processed by one Triton program.
 _SCORE_BLOCK_SIZE = 256
@@ -54,7 +55,10 @@ def _extract_rank_major_scores(
     WIDTH: tl.constexpr,
     DEGREE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     source, local = col // WIDTH, col % WIDTH
@@ -83,7 +87,10 @@ def _select_through_threshold(
     TOPK: tl.constexpr,
     TOPK_BLOCK: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # Any exact top-k has the k-th largest score as minimum and keeps all above it.
     row = tl.program_id(0).to(tl.int64)
     threshold = tl.full((), float("inf"), tl.float32)
@@ -141,6 +148,7 @@ def rank_major_scores(records: torch.Tensor) -> torch.Tensor:
         (rows, degree * width), device=records.device, dtype=torch.float32
     )
     if rows:
+        enable_pdl = pdl_enabled()
         _extract_rank_major_scores[
             (rows, triton.cdiv(degree * width, _SCORE_BLOCK_SIZE))
         ](
@@ -150,6 +158,8 @@ def rank_major_scores(records: torch.Tensor) -> torch.Tensor:
             WIDTH=width,
             DEGREE=degree,
             BLOCK=_SCORE_BLOCK_SIZE,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return scores
 
@@ -169,6 +179,7 @@ def select_through_threshold(
     positions = torch.empty((rows, topk), device=records.device, dtype=torch.int32)
     counts = torch.empty((rows,), device=records.device, dtype=torch.int32)
     if rows:
+        enable_pdl = pdl_enabled()
         _select_through_threshold[(rows,)](
             records,
             scores,
@@ -181,6 +192,8 @@ def select_through_threshold(
             TOPK=topk,
             TOPK_BLOCK=triton.next_power_of_2(min(topk, _MAX_GATHER_BLOCK_SIZE)),
             BLOCK=_MAX_GATHER_BLOCK_SIZE,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return positions, counts
 
