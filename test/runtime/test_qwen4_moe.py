@@ -114,7 +114,6 @@ def _load_config(path, *, multimodal: bool, ple: bool, device: str):
         chunked_prefill_size=128,
         enforce_eager=True,
         disable_prefill_graph=True,
-        qwen4_exp_flat_kv=False,
     )
     args.mapping.rank = 0
     return args, ModelConfig(
@@ -127,7 +126,18 @@ def _load_config(path, *, multimodal: bool, ple: bool, device: str):
 
 
 @pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
-def test_qwen4_moe_routes_gdn_qsa_and_ple_cache(tmp_path, multimodal):
+@pytest.mark.parametrize(
+    ("flat_kv_env", "flat_kv"),
+    [(None, True), ("0", False), ("1", True)],
+    ids=["default", "legacy", "enabled"],
+)
+def test_qwen4_moe_routes_gdn_qsa_and_ple_cache(
+    tmp_path, multimodal, monkeypatch, flat_kv_env, flat_kv
+):
+    if flat_kv_env is None:
+        monkeypatch.delenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", flat_kv_env)
     args, model_config = _load_config(
         tmp_path, multimodal=multimodal, ple=True, device="cpu"
     )
@@ -153,7 +163,9 @@ def test_qwen4_moe_routes_gdn_qsa_and_ple_cache(tmp_path, multimodal):
         overlap_schedule_depth=0,
     )
     assert setup.spec.layer_types == (LINEAR_ATTENTION, FULL_ATTENTION)
-    fields = {field.field_id for field in setup.spec.memory_plan.fields}
+    plan = setup.spec.memory_plan
+    assert (len(plan.planes) == 1) == flat_kv
+    fields = {field.field_id for field in plan.fields}
     assert {
         qwen4_exp_ple_conv_field(0),
         qsa_compressed_field(1),

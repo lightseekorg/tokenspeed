@@ -609,14 +609,7 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
         for owner in owners
     ]
     setup = min(setups, key=lambda item: item.local_parent_limit)
-    groups = recipe.groups()
-    layout = pack(
-        groups,
-        prefix_granularity=recipe.prefix_granularity,
-        cache_blocks_per_lcm_block=recipe.packing(groups),
-        alignment=recipe.alignment,
-        max_padding_fraction=recipe.max_padding_fraction,
-    )
+    layout = recipe.pack_groups(recipe.groups())
 
     def validate_views(plan, owns_draft):
         arena = CacheArena(plan, "meta", cache_group_specs=setup.spec.cache_group_specs)
@@ -990,33 +983,6 @@ def test_flat_kv_groups_gdn_layers_on_one_plane(kv_dtype):
         elif field.group_id == "linear_attention_0":
             view = arena.field(field.field_id)
             assert view.stride(0) * view.element_size() == field.page_stride_bytes
-
-
-@pytest.mark.parametrize(
-    ("flags", "flat"), [([], True), (["--no-qwen4-exp-flat-kv"], False)]
-)
-def test_qwen4_exp_default_cache_layout_respects_cli(flags, flat):
-    from tokenspeed.runtime.utils.server_args import prepare_server_args
-
-    recipe = _qwen4_exp_recipe(
-        flat=flat,
-        device="cpu",
-        kv_dtype=torch.bfloat16,
-        state_layers=7,
-        draft_num_kv_heads=1,
-    )
-    recipe.server_args = prepare_server_args(["--model", "x", *flags])
-    plan = recipe.setup().spec.memory_plan
-    if flat:
-        assert {plane.plane_id for plane in plan.planes} == {FLAT_KV_PLANE}
-        assert {
-            group.group_id
-            for group in plan.groups
-            if group.group_id.startswith("linear_attention_")
-        } == {"linear_attention_0"}
-    else:
-        assert FLAT_KV_PLANE not in {plane.plane_id for plane in plan.planes}
-        assert len(plan.planes) > 1
 
 
 @requires_cuda

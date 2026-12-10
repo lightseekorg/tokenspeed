@@ -38,21 +38,9 @@ _QWEN_GDN_PREFIX_GRANULARITY = 128
 class QwenGDNRecipe(CacheRecipe):
     """Qwen3.5 full attention interleaved with GDN state, sharing one cache arena.
 
-    Every group's page spans the whole parent block, so a parent is only fully
-    used when all groups fill the same segments. Segment ``unit.i`` holds one
-    SSM state or one K or V field of an attention layer. The attention layers
-    form one KV group, the full-history group drafters write through; its
-    ``n`` layers span ``2 * n`` segments, K and V of one layer adjacent. The
-    state layers are dealt round-robin into as few groups as hold them at that
-    many SSM states each, so a state block carries no attention planes. Their
-    conv windows pack into the segments the states leave free, so a KV page
-    carries no state planes either; only when the states fill every segment
-    does each conv window take a plane of its own, which the KV group skips.
-
-    Draft layers are attention layers of the one big model. One whose fields
-    are a target attention layer's K and V byte for byte takes segments the
-    state layers fill too; any other (wider, another dtype, MXFP8 scales)
-    pads the state groups by its own planes.
+    The full-history group includes the independent MTP layers. State layers
+    are distributed round-robin across the existing checkpoint groups.
+    Their fields and the K/V fields share a FlatKV plane in each stage.
     """
 
     family = "qwen_gdn"
@@ -61,7 +49,7 @@ class QwenGDNRecipe(CacheRecipe):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._retained_replay_bytes: int | None = None
-        if self.attn_config.kv_cache_mxfp8:
+        if self.attn_config.kv_cache_mxfp8 and not self.uses_flat_kv:
             raise RuntimeError(
                 "Qwen cache buffer does not yet support the MXFP8 interleaved "
                 "scale layout"
@@ -81,6 +69,11 @@ class QwenGDNRecipe(CacheRecipe):
                     "retained GDN history requires supported ReplaySSM verification"
                 )
             self._retained_replay_bytes = self._replay_payload_bytes()
+
+    @property
+    @override
+    def uses_flat_kv(self) -> bool:
+        return self.family == "qwen_gdn"
 
     # ---- layer vocabulary ----
 
@@ -110,11 +103,13 @@ class QwenGDNRecipe(CacheRecipe):
 
     @cached_property
     def _num_segments(self) -> int:
-        """K/V segments of the KV group, a draft layer's included when it shares them."""
+        """Count the K/V segments available for GDN checkpoints."""
         num_kv = len(self.target_layer_types) - self._num_state_layers
         if num_kv == 0:
             raise ValueError("Qwen3.5 cache requires at least one full-attention layer")
-        if self.num_draft_layers and self._draft_shares_segments:
+        # FlatKV packs every draft in the shared plane. Count its layers at
+        # every attention TP size so P/D peers agree on the checkpoint groups.
+        if self.num_draft_layers and (self.uses_flat_kv or self._draft_shares_segments):
             num_kv += self.num_draft_layers
         return 2 * num_kv
 

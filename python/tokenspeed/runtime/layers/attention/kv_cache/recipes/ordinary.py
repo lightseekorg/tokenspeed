@@ -310,7 +310,7 @@ class OrdinaryRecipe(CacheRecipe):
         # The KVP shard count, not layout packing: a layout that packs more
         # than one CacheBlock per parent without sharding must keep the
         # unsharded floor semantics of _capped_parents.
-        shard_count = self._shard_counts[FULL_ATTENTION]
+        shard_count = max(self._shard_counts.values())
         if shard_count > 1:
             logical_pages = self.token_limit // parent_tokens
             if logical_pages < 1:
@@ -319,6 +319,20 @@ class OrdinaryRecipe(CacheRecipe):
                 )
             return min(max_lcm_blocks, (logical_pages + shard_count - 1) // shard_count)
         return self._capped_parents(max_lcm_blocks, parent_tokens=parent_tokens)
+
+
+class QwenMHARecipe(OrdinaryRecipe):
+    """The ordinary MHA groups used by Qwen decoders with FlatKV storage."""
+
+    family = "qwen_mha"
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(family=self.family, **kwargs)
+
+    @property
+    @override
+    def uses_flat_kv(self) -> bool:
+        return True
 
 
 def _config_group_ids(config, num_layers: int) -> tuple[str, ...]:

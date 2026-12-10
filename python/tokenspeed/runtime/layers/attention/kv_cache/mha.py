@@ -155,22 +155,22 @@ class MHATokenToKVPool(CachePool):
             group_id, kernel_page_size, write_slot_dtype=write_slot_dtype
         )
 
-    def get_kv_size_bytes(self):
-        # Count planned payload, not the atom view's span across neighboring
-        # fields. Aliased layer views still count once by their base address.
-        def planned_size(buffers, plane):
-            sizes = {}
-            for layer, buf in enumerate(buffers):
-                if buf is None:
-                    continue
-                field = self.arena.plan.field(self.layer_fields[(layer, plane)])
-                group = self.arena.plan.group(field.group_id)
-                sizes[buf.data_ptr()] = group.page_count * field.payload_bytes
-            return sum(sizes.values())
+    def _planned_field_bytes(self, buffers, field_name: str) -> int:
+        # Atom views span gaps between actual pages. Aliased layer views
+        # count once by their base address.
+        sizes = {}
+        for layer_id, buf in enumerate(buffers):
+            if buf is None:
+                continue
+            field = self.arena.plan.field(self.layer_fields[(layer_id, field_name)])
+            group = self.arena.plan.group(field.group_id)
+            sizes[buf.data_ptr()] = group.page_count * field.payload_bytes
+        return sum(sizes.values())
 
+    def get_kv_size_bytes(self):
         return (
-            planned_size(self.k_buffer, "k"),
-            planned_size(self.v_buffer, "v"),
+            self._planned_field_bytes(self.k_buffer, "k"),
+            self._planned_field_bytes(self.v_buffer, "v"),
         )
 
     def _layer_row_view(self, buf: torch.Tensor, layer_id: int) -> torch.Tensor:
@@ -468,15 +468,10 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
 
     def get_kv_size_bytes(self):
         k_size, v_size = super().get_kv_size_bytes()
-        for sf in {
-            buffer.data_ptr(): buffer for buffer in self.k_scale_buffer
-        }.values():
-            k_size += sf.numel() * sf.element_size()
-        for sf in {
-            buffer.data_ptr(): buffer for buffer in self.v_scale_buffer
-        }.values():
-            v_size += sf.numel() * sf.element_size()
-        return k_size, v_size
+        return (
+            k_size + self._planned_field_bytes(self.k_scale_buffer, "k_scale"),
+            v_size + self._planned_field_bytes(self.v_scale_buffer, "v_scale"),
+        )
 
 
 class MHATokenToKVPoolFP4(MHATokenToKVPool):

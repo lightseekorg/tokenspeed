@@ -440,6 +440,7 @@ def _tiny_linear_attn():
 def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+        num_attention_layers=2,
     )
     attn_config = AttnConfig(
         components=(
@@ -456,6 +457,7 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
         **_model_wide_kwargs(),
     )
     server_args = SimpleNamespace(
+        mapping=Mapping(rank=0, world_size=1),
         kv_offload_config=None,
         max_total_tokens=None,
         speculative_num_draft_tokens=0,
@@ -542,6 +544,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     )
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+        num_attention_layers=2,
     )
     target_spec = MHAConfig(
         backend_name="fa2",
@@ -560,6 +563,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         components=(replace(target_spec, cache_layer_types=(FULL_ATTENTION,)),),
     )
     server_args = SimpleNamespace(
+        mapping=Mapping(rank=0, world_size=1),
         kv_offload_config=None,
         block_size=64,
         max_total_tokens=None,
@@ -1693,6 +1697,7 @@ def _qwen_gdn_setup(
     return prepare_cache_setup(
         family="qwen_gdn",
         server_args=SimpleNamespace(
+            mapping=Mapping(rank=0, world_size=1),
             kv_offload_config=None,
             block_size=64,
             max_total_tokens=None,
@@ -1704,6 +1709,7 @@ def _qwen_gdn_setup(
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+            num_attention_layers=len(labels),
         ),
         attn_config=attn_config,
         draft_model_config=SimpleNamespace(
@@ -1750,22 +1756,16 @@ def test_qwen_recipe_plans_a_draft_layer_wider_than_a_target_attention_layer(
     assert setup.spec.token_capacity > 0
 
 
-def test_qwen_state_blocks_carry_no_attention_planes() -> None:
-    """A GDN state block holds its SSM states and conv windows only; KV pages pad by the conv windows."""
+def test_qwen_flat_kv_packs_kv_blocks_beside_a_wider_state_block() -> None:
+    """A parent fits one four-layer checkpoint or two complete K/V blocks."""
     plan = _qwen_gdn_setup(2, gdn_layers_per_block=2).spec.memory_plan
-    conv_bytes = {
-        field.payload_bytes for field in plan.fields if field.field_id.endswith(".conv")
-    }.pop()
-
-    # Two attention layers' K and V span four SSM states: all four GDN layers share one page.
-    assert _page_padding(plan) == {
-        FULL_ATTENTION: 4 * conv_bytes,
-        "linear_attention_0": 0,
-    }
+    assert plan.group(FULL_ATTENTION).cache_blocks_per_lcm_block == 2
+    assert plan.group("linear_attention_0").cache_blocks_per_lcm_block == 1
+    assert _page_padding(plan)[FULL_ATTENTION] == 0
 
 
-def test_qwen_conv_windows_fill_a_free_state_segment() -> None:
-    """When the SSM states leave a segment free, the conv windows pack into it and KV pages pad nothing."""
+def test_qwen_flat_kv_preserves_split_checkpoint_groups() -> None:
+    """Two groups of three SSM and conv states fit in the shared K/V stride."""
     plan = _qwen_gdn_setup(2).spec.memory_plan
     payload = {
         suffix: {
@@ -1776,7 +1776,6 @@ def test_qwen_conv_windows_fill_a_free_state_segment() -> None:
         for suffix in (".ssm", ".conv")
     }
 
-    # Six GDN layers over four segments: two groups of three states, one segment left for their conv windows.
     assert plan.lcm_block_bytes == 4 * payload[".ssm"]
     assert _page_padding(plan) == {
         FULL_ATTENTION: 0,
@@ -1785,8 +1784,8 @@ def test_qwen_conv_windows_fill_a_free_state_segment() -> None:
     }
 
 
-def test_qwen_mtp_draft_layer_fills_state_segments() -> None:
-    """An MTP layer of a target attention layer's bytes takes segments the state layers fill too."""
+def test_qwen_mtp_draft_layer_shares_flat_kv_plane() -> None:
+    """A draft matching the target K/V width fits the existing checkpoint grouping."""
     plan = _qwen_gdn_setup(2, draft_kv_heads=1).spec.memory_plan
     fields = {field.field_id: field for field in plan.fields}
     state_planes = {
@@ -1795,7 +1794,7 @@ def test_qwen_mtp_draft_layer_fills_state_segments() -> None:
 
     assert fields["layer.8.k"].group_id == FULL_ATTENTION
     assert {fields["layer.8.k"].plane_id, fields["layer.8.v"].plane_id} <= state_planes
-    assert _page_padding(plan)["linear_attention_0"] == 0
+    assert _page_padding(plan)[FULL_ATTENTION] == 0
 
 
 def test_ordinary_profile_reserves_null_page_inside_budget() -> None:

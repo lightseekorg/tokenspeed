@@ -67,6 +67,7 @@ def _mha_pool_class(
         return HybridMHATokenToKVPoolFP4
     by_family = {
         "mha": (MHATokenToKVPool, MHATokenToKVPoolMXFP8),
+        "qwen_mha": (MHATokenToKVPool, MHATokenToKVPoolMXFP8),
         "inkling": (HybridInklingTokenToKVPool, HybridInklingTokenToKVPoolMXFP8),
         "qwen_gdn": (HybridMHATokenToKVPool, HybridMHATokenToKVPoolMXFP8),
         "qwen4_exp": (HybridMHATokenToKVPool, HybridMHATokenToKVPoolMXFP8),

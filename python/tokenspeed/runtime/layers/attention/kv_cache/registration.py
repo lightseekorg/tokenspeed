@@ -37,6 +37,10 @@ _RECIPES: dict[str, Callable] = {
 }
 _RECIPES.update(
     {
+        "qwen_mha": ImportRef(
+            "tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary",
+            "QwenMHARecipe",
+        ),
         "qwen_gdn": ImportRef(
             "tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen35",
             "QwenGDNRecipe",
@@ -74,6 +78,9 @@ _RECIPES.update(
 
 _POOL_FACTORIES: dict[str, Callable] = {
     "mha": ImportRef(
+        "tokenspeed.runtime.layers.attention.kv_cache.factory", "_mha_shaped_pool"
+    ),
+    "qwen_mha": ImportRef(
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_mha_shaped_pool"
     ),
     "inkling": ImportRef(

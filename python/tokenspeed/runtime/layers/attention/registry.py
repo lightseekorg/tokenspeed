@@ -101,7 +101,7 @@ from tokenspeed.runtime.layers.attention.utils import (
 
 logger = logging.getLogger(__name__)
 
-_ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
+_ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa", "qwen_mha"})
 
 if TYPE_CHECKING:
     import torch
@@ -174,7 +174,13 @@ def _resolve_heterogeneous_draft_family(
     different family is a layout contradiction, not that pattern, and is
     rejected instead of silently bound to the target's pool factory.
     """
-    if draft_family is None or draft_family == target_family:
+    # Qwen's ordinary recipe changes the physical layout of the shared MHA
+    # pool, so an ordinary MHA draft still binds through the target factory.
+    if (
+        draft_family is None
+        or draft_family == target_family
+        or {target_family, draft_family} == {"mha", "qwen_mha"}
+    ):
         return None
     if target_family == "kimi_k3":
         if draft_family not in ("mla", "mha"):
@@ -293,6 +299,13 @@ def _resolve_backend(name: str):
         entry = _BACKEND_REGISTRY[name] = (archs, cls)
     return entry
 
+
+_QWEN_MHA_ARCHITECTURES = {
+    "Qwen3ForCausalLM",
+    "Qwen3MoeForCausalLM",
+    "Qwen3ASRForConditionalGeneration",
+    "Qwen3OmniMoeForConditionalGeneration",
+}
 
 _HYBRID_GDN_ARCHITECTURES = {
     "Qwen3_5MoeForConditionalGeneration",
@@ -585,6 +598,11 @@ def _resolve_cache_family(
     if profile.is_inkling:
         return "inkling"
     family = _ordinary_cache_family(config)
+    if family == "mha" and (
+        profile.is_hybrid_gdn
+        or _QWEN_MHA_ARCHITECTURES.intersection(profile.architectures)
+    ):
+        return "qwen_mha"
     if family is None:
         raise RuntimeError(
             "No cache recipe is registered for "

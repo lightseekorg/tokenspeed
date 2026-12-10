@@ -28,6 +28,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -206,7 +207,7 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
     is_qwen4 = architecture.startswith("Qwen4Exp")
     assert profile.is_qwen4_exp is is_qwen4
     assert profile.is_qsa is (is_qwen4 and indexer_n_heads is not None)
-    expected_family = "qwen4_exp" if is_qwen4 else "qwen_gdn" if has_gdn else "mha"
+    expected_family = "qwen4_exp" if is_qwen4 else "qwen_gdn" if has_gdn else "qwen_mha"
     assert _resolve_cache_family(profile, config) == expected_family
 
 
@@ -533,7 +534,7 @@ def test_flat_kv_rejects_a_stride_that_is_not_whole_atom_pages() -> None:
             for field in arena.plan.fields
         ),
     )
-    with pytest.raises(ValueError, match="is not divisible by atom-page payload"):
+    with pytest.raises(ValueError, match="is not divisible by page payload"):
         pool.atom_pages_per_block(FULL_ATTENTION, 64, write_slot_dtype=torch.int32)
 
 
@@ -550,11 +551,12 @@ def test_flat_kv_reduces_resident_bytes_under_pp_without_gdn() -> None:
     assert min(stage.resident_block_bytes for stage in stages) < whole.lcm_block_bytes
 
 
-def test_flat_kv_rejects_mxfp8_draft_scale_addressing() -> None:
+@pytest.mark.parametrize("flat", [False, True])
+def test_qsa_draft_rejects_mxfp8_kv(flat: bool) -> None:
     recipe = _recipe(
         layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=3
     )
-    recipe.server_args.qwen4_exp_flat_kv = True
+    recipe.server_args.qwen4_exp_flat_kv = flat
     recipe.server_args.mapping = Mapping(rank=0, world_size=1)
     recipe.cache_budget_bytes = 16 << 20
     recipe.attn_config = replace(
@@ -567,12 +569,42 @@ def test_flat_kv_rejects_mxfp8_draft_scale_addressing() -> None:
         kv_cache_dtype=torch.float8_e4m3fn,
         kv_cache_mxfp8=True,
     )
-    with pytest.raises(
-        NotImplementedError,
-        match=r"MXFP8 draft scale addressing.*--no-qwen4-exp-flat-kv",
-    ):
+    with pytest.raises(ValueError, match="QSA sparse attention does not support MXFP8"):
         recipe.setup()
-    recipe.server_args.qwen4_exp_flat_kv = False
-    assert FLAT_KV_PLANE not in {
-        plane.plane_id for plane in recipe.setup().spec.memory_plan.planes
-    }
+
+
+def test_qsa_target_can_share_flat_kv_with_a_dense_mxfp8_draft() -> None:
+    recipe = _recipe(
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=3
+    )
+    recipe.server_args.qwen4_exp_flat_kv = True
+    recipe.server_args.mapping = Mapping(rank=0, world_size=1)
+    recipe.cache_budget_bytes = 16 << 20
+    recipe.draft_model_config.hf_text_config = PretrainedConfig()
+    recipe.draft_attn_config = replace(
+        recipe.draft_attn_config,
+        components=(
+            replace(
+                recipe.draft_attn_config.components[0], backend_name="mha", head_dim=128
+            ),
+        ),
+        kv_cache_dtype=torch.float8_e4m3fn,
+        kv_cache_mxfp8=True,
+    )
+    setup = recipe.setup()
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    draft = create_cache_pool(
+        setup.spec.layer_view(first_layer=2, num_layers=1),
+        recipe.draft_attn_config,
+        arena,
+        num_layers=1,
+        rank=0,
+        field_layer_offset=2,
+    )
+    k_scale, _ = draft.get_kv_scale_buffer(0)
+    atom = draft.atom_pages_per_block(FULL_ATTENTION, 64, write_slot_dtype=torch.int64)
+    assert k_scale.is_contiguous()
+    scale_page = atom * 64 // draft.arena.plan.prefix_granularity
+    assert k_scale[scale_page].data_ptr() == arena.buffer.data_ptr() + (
+        arena.plan.field_page_byte_offset("layer.2.k_scale", 1)
+    )
