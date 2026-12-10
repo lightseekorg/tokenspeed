@@ -796,9 +796,9 @@ at least 2**26 elements, use the prefill kernel above.
 #### Contract
 
 - The operation computes `A @ B.T` from E4M3 matrices shaped `[M, K]` and
-  `[N, K]` with `1 <= M <= 256` (up to 512 for shapes with a 512-row
-  configuration), `N >= 16`, `K >= 128` divisible by 32, and
-  `N * K < 2**31`. Inner strides must be one and row strides 16-byte aligned.
+  `[N, K]` with `1 <= M <= 256`, `N >= 16`, `K >= 128` divisible by 32, and
+  `N * K < 2**31`. For shapes with a 512-row configuration, `M` may be as
+  large as 512. Inner strides must be one and row strides 16-byte aligned.
 - Scales are uint8 UE8M0 matrices shaped `[M, K/32]` and `[N, K/32]` with
   unit inner stride and an explicit `[1, 32]` scale block.
 - Output is BF16 or FP16. A caller-owned output may have a padded row stride,
