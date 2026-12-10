@@ -27,8 +27,8 @@ precomputed top-k."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import NamedTuple, Optional
 
 import torch
@@ -132,6 +132,29 @@ _DEFAULT_SWIGLU_ACT = FusedActivation(
     FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
     (_DEFAULT_SWIGLU_ALPHA, _DEFAULT_SWIGLU_LIMIT, _DEFAULT_SWIGLU_BETA),
 )
+
+
+_BETWEEN_PACKAGE_PREFILL_STAGES: list[Callable[[], None]] = []
+
+
+@contextmanager
+def between_package_prefill_stages(launch: Callable[[], None]) -> Iterator[None]:
+    """Launch ``launch`` once, between the next package prefill's GEMMs.
+
+    The calling stream runs it after the gate/up GEMM and before the down
+    GEMM of the first package prefill inside the block, or on leaving the
+    block if none ran there.
+    """
+    _BETWEEN_PACKAGE_PREFILL_STAGES.append(launch)
+    try:
+        yield
+    except BaseException:
+        if launch in _BETWEEN_PACKAGE_PREFILL_STAGES:
+            _BETWEEN_PACKAGE_PREFILL_STAGES.remove(launch)
+        raise
+    if launch in _BETWEEN_PACKAGE_PREFILL_STAGES:
+        _BETWEEN_PACKAGE_PREFILL_STAGES.remove(launch)
+        launch()
 
 
 def _swiglu_activation(alpha: float, limit: float, beta: float) -> FusedActivation:
@@ -2429,6 +2452,8 @@ def _maybe_gluon_package_mxfp4_prefill(
         deterministic_order=False,
         out=out,
     )
+    if _BETWEEN_PACKAGE_PREFILL_STAGES:
+        _BETWEEN_PACKAGE_PREFILL_STAGES.pop()()
     stage2_out = _package_prefill_down(
         q_inter,
         stage2_scale,
