@@ -465,14 +465,16 @@ class FlashInferSamplingBackend(SamplingBackend):
             (max_pad_bs,), dtype=torch.int32, device=config.device
         )
 
-    def _gather_draft_probs(
+    def _prepare_draft_probs(
         self,
         draft_probs: torch.Tensor,
         pool_indices: torch.Tensor,
         bs: int,
         num_tokens_per_req: int,
+        *,
+        batch_order: bool,
     ) -> torch.Tensor:
-        """Batch-order the recorded draft distributions for this verify.
+        """Validate recorded distributions and optionally gather batch rows.
 
         Args:
             draft_probs: ``[pool_rows, N, V]`` fp32 ``RuntimeStates.draft_probs``.
@@ -480,9 +482,10 @@ class FlashInferSamplingBackend(SamplingBackend):
                 carry slot 0; their outputs are discarded).
             bs: Verify rows, padded under graph replay or DP sharding.
             num_tokens_per_req: The chain width N.
+            batch_order: Whether the verifier needs a contiguous batch copy.
 
         Returns:
-            The ``[bs, N, V]`` leading slice of the persistent gather buffer.
+            The batch-ordered gather buffer or the original read-only pool.
         """
         buf = self._draft_probs_gather_buf
         if buf is None:
@@ -496,6 +499,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                 f"{num_tokens_per_req} does not match the verify buffer "
                 f"{tuple(buf.shape[1:])}"
             )
+        if not batch_order:
+            return draft_probs
         out = buf[:bs]
         torch.index_select(draft_probs, 0, pool_indices, out=out)
         return out
@@ -958,11 +963,17 @@ class FlashInferSamplingBackend(SamplingBackend):
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.
                 predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-            # Draft-prob rule when the drafter recorded its distributions (the
-            # DP shard gathers its own rows); target-only otherwise.
+            # Chain verification reads DP-local slots directly; block verify
+            # still consumes a batch-ordered table.
             use_draft_prob = sampling_info.draft_probs is not None
             draft_probs = (
-                self._gather_draft_probs(sampling_info.draft_probs, pool_indices, bs, n)
+                self._prepare_draft_probs(
+                    sampling_info.draft_probs,
+                    pool_indices,
+                    bs,
+                    n,
+                    batch_order=self._block_verify and not synthetic,
+                )
                 if use_draft_prob
                 else None
             )
@@ -1001,6 +1012,11 @@ class FlashInferSamplingBackend(SamplingBackend):
                     threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
                     deterministic=per_request_stream or not dp_sampling,
                     use_draft_prob=use_draft_prob,
+                    draft_pool_indices=(
+                        self._req_pool_indices_for_kernels(pool_indices, bs)
+                        if use_draft_prob
+                        else None
+                    ),
                     reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
                 )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:

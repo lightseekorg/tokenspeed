@@ -304,3 +304,8 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
 * Sampling metadata (`vocab_mask`, `draft_probs`, `top_p`, `min_p`, `top_k`,
   `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
   paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.
+
+CUDA chain verification accepts optional `draft_pool_indices` for read-only
+slot-indexed proposal probabilities. It preserves the acceptance arithmetic and
+residual scan, replacing the batch gather with 64-bit row addressing. The runtime
+uses the existing slot map; block verification retains its batch-ordered input.

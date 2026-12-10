@@ -1246,6 +1246,122 @@ class TestChainSpeculativeSamplingDraftProb:
         for x, y in zip(first, second):
             torch.testing.assert_close(x, y, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("enable_pdl", [False, True])
+    @pytest.mark.parametrize("vocab", [1024, 163840])
+    def test_pool_indexed_verify(self, enable_pdl, vocab):
+        from tokenspeed_kernel.thirdparty.cuda import (
+            chain_speculative_sampling_target_only,
+        )
+
+        torch.manual_seed(52)
+        bs, n, slots = 4, 8, 7
+        pool = torch.softmax(torch.randn(slots, n, vocab, device="cuda"), -1)
+        pool[0].fill_(self.SENTINEL)
+        before = pool.clone()
+        target = torch.softmax(torch.randn(bs, n, vocab, device="cuda"), -1)
+        candidates = torch.randint(vocab, (bs, n), device="cuda", dtype=torch.int32)
+        coins = torch.rand(bs, n, device="cuda")
+        coins[1].zero_()  # Every recorded proposal is accepted.
+        final = torch.rand(bs, device="cuda")
+        indices = torch.tensor([6, 1, 0, 6], device="cuda", dtype=torch.int32)
+        gathered = torch.empty(bs, n, vocab, device="cuda")
+        direct, reference = self._outputs(bs, n), self._outputs(bs, n)
+
+        def run(out, q, mapping):
+            chain_speculative_sampling_target_only(
+                *out,
+                candidates,
+                coins,
+                final,
+                target,
+                q,
+                use_draft_prob=True,
+                reject_draft_prob_threshold=self.THRESHOLD,
+                enable_pdl=enable_pdl,
+                draft_pool_indices=mapping,
+            )
+
+        run(direct, pool, indices)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(direct, pool, indices)
+        for order in ([6, 1, 0, 6], [0, 3, 5, 2], [4, 4, 1, 0]):
+            indices.copy_(torch.tensor(order, device="cuda", dtype=torch.int32))
+            torch.index_select(pool, 0, indices, out=gathered)
+            for a, b in zip(direct, reference):
+                a.fill_(-1)
+                b.fill_(-1)
+            run(reference, gathered, None)
+            run(direct, pool, indices)
+            for a, b in zip(direct, reference):
+                assert torch.equal(a, b)
+            for a in direct:
+                a.fill_(-1)
+            graph.replay()
+            for a, b in zip(direct, reference):
+                assert torch.equal(a, b)
+        assert torch.equal(pool.view(torch.int32), before.view(torch.int32))
+
+    def test_pool_indexed_far_offset(self):
+        from tokenspeed_kernel.thirdparty.cuda import (
+            chain_speculative_sampling_target_only,
+        )
+
+        n, vocab = 3, 1024
+        last = (2**31 // (n * vocab)) + 1
+        pool = torch.empty(last + 1, n, vocab, device="cuda")
+        pool[-1].fill_(self.SENTINEL)
+        target = torch.full((1, n, vocab), 1.0 / vocab, device="cuda")
+        candidates = torch.zeros((1, n), device="cuda", dtype=torch.int32)
+        coins = torch.full((1, n), 0.5, device="cuda")
+        final = torch.tensor([0.3], device="cuda")
+        indices = torch.tensor([last], dtype=torch.int32, device="cuda")
+        direct, reference = self._outputs(1, n), self._outputs(1, n)
+        for out, q, mapping in (
+            (direct, pool, indices),
+            (reference, pool[-1:].clone(), None),
+        ):
+            chain_speculative_sampling_target_only(
+                *out,
+                candidates,
+                coins,
+                final,
+                target,
+                q,
+                use_draft_prob=True,
+                reject_draft_prob_threshold=self.THRESHOLD,
+                draft_pool_indices=mapping,
+            )
+        for a, b in zip(direct, reference):
+            assert torch.equal(a, b)
+        assert torch.all(pool[-1] == self.SENTINEL)
+
+    @pytest.mark.parametrize("invalid", ["dtype", "shape", "target_only"])
+    def test_pool_indexed_invalid_input(self, invalid):
+        from tokenspeed_kernel.thirdparty.cuda import (
+            chain_speculative_sampling_target_only,
+        )
+
+        candidates, target, draft, _ = self._two_step_case()
+        indices = torch.zeros(
+            2 if invalid == "shape" else 1,
+            device="cuda",
+            dtype=torch.int64 if invalid == "dtype" else torch.int32,
+        )
+        with pytest.raises(Exception):
+            chain_speculative_sampling_target_only(
+                *self._outputs(1, 3),
+                candidates,
+                torch.zeros(1, 3, device="cuda"),
+                torch.zeros(1, device="cuda"),
+                target,
+                draft,
+                use_draft_prob=invalid != "target_only",
+                reject_draft_prob_threshold=self.THRESHOLD,
+                draft_pool_indices=indices,
+            )
+
     def test_requires_draft_probs(self):
         from tokenspeed_kernel.thirdparty.cuda import (
             chain_speculative_sampling_target_only,
