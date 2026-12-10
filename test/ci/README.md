@@ -964,8 +964,8 @@ They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
 otherwise caches under the container's discarded home directory and every task
 would compile its kernels cold.
 
-The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
-CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
+The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.7 by image digest.
+CUDA job setup installs FlashInfer 0.7.7 and cuDNN Frontend 1.33.0 from
 the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
 cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
 the JIT-cache providers from the matching FlashInfer CUDA index and verifies
