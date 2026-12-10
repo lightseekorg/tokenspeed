@@ -13,6 +13,15 @@ host metadata, including idle ranks, while each rank allocates its own prefixes.
 The CSR layout maps packed input rows to fixed-width candidates; padding earns
 no reward. Candidate and accepted-output storage retain their original widths.
 
+The DSpark drafter owns the controller, device budget buffers and verification
+allocation graphs in `_verify_budget_graphs`.
+The controller contains only host policy, costs and feedback; it retains neither
+the drafter nor allocation callbacks. The drafter uploads the selected budget
+and publishes its device layout directly. Dropping the last drafter reference
+releases these allocation graphs without waiting for cyclic garbage collection.
+Pending feedback owns only its copy storage and buffer ring, which never point
+back to the drafter or controller.
+
 ## Prerequisites
 
 Before enabling adaptive verification, configure the deployment as follows:

@@ -258,7 +258,7 @@ def _defer_communication_initializers():
 
 class TorchMemorySaverAdapter(ABC):
     # Startup reads the selected class without constructing an allocator.
-    supports_replica_memory_transitions: ClassVar[bool] = False
+    requires_replica_memory_transitions: ClassVar[bool] = False
 
     @staticmethod
     def adapter_class(enable: bool, *, device: str) -> type["TorchMemorySaverAdapter"]:

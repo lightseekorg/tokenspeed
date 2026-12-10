@@ -33,11 +33,18 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import ci_path_filter
+import npu.changes
 import pr_test_scope
 import ut_gpu_routing
 
 PIPELINE = Path(__file__).resolve().with_name("pipeline.py")
 STAGES = ("import-check", "unit-test", "model-test", "kernel-benchmark")
+RUNNER_GROUPS = (*ci_path_filter.RUNNER_GROUPS, "npu")
+# Slurm per-commit tasks come from the NVIDIA ARM task list, one cluster each.
+SLURM_RUNNER_PREFIXES = {
+    "nvidia-gb200-slurm": "slurm-gb200-",
+    "nvidia-gb300-slurm": "slurm-gb300-",
+}
 
 
 class UnitTestRouting(NamedTuple):
@@ -141,6 +148,7 @@ def scan(
     paths: Sequence[str],
     full_tests: bool,
     repo_root: Path,
+    multi_node: str,
 ) -> dict[str, Any]:
     """Run ``pipeline.py scan`` for one stage in a subprocess.
 
@@ -151,6 +159,7 @@ def scan(
         paths: The changed paths that narrow the matrix.
         full_tests: True when a reviewer asked for every test.
         repo_root: The checkout to scan; the subprocess runs there.
+        multi_node: ``exclude`` or ``only`` multi-node Slurm tasks.
 
     Returns:
         The task matrix, a dict whose ``include`` list holds one entry per task.
@@ -174,6 +183,8 @@ def scan(
             runner_group,
             "--workflow-stage",
             stage,
+            "--multi-node",
+            multi_node,
         ]
         if full_tests:
             command.append("--full-tests")
@@ -188,7 +199,9 @@ def plan(
     paths: Sequence[str],
     full_tests: bool,
     repo_root: Path,
-    unit_test_routing: UnitTestRouting | None = None,
+    unit_test_routing: UnitTestRouting | None,
+    run_tests: dict[str, bool] | None,
+    model_multi_node: str,
 ) -> dict[str, str]:
     """Plan the tasks of each stage for one runner group.
 
@@ -198,6 +211,10 @@ def plan(
     runs for a draft pull request.
     Prints a summary to stderr.
 
+    The Slurm runner groups (``nvidia-gb200-slurm``, ``nvidia-gb300-slurm``)
+    take their cluster's tasks from the ``nvidia-arm`` task list. They plan
+    no task for a fork pull request.
+
     Args:
         runner_group: The runner group of the calling workflow.
         stages: The workflow stages to plan, such as ``unit-test``.
@@ -206,8 +223,14 @@ def plan(
         paths: The changed paths, including any ``CI-Extra-Changes:`` paths.
         full_tests: True when a reviewer asked for every test.
         repo_root: The checkout to classify and scan.
-        unit_test_routing: When set, moves unit tests that run on packed GB200
+        unit_test_routing: When not None, moves unit tests that run on packed GB200
             jobs out of ``unit_test_matrix`` into ``gb200_unit_test_matrix``.
+        run_tests: When set, maps each stage to whether it runs instead of
+            the changed-path classification, for groups that select their
+            tasks another way. A stage it does not list does not run. None
+            classifies the changed paths.
+        model_multi_node: ``exclude`` or ``only`` multi-node Slurm tasks for
+            ``model-test``; the other stages always exclude them.
 
     Returns:
         The GITHUB_OUTPUT values, all strings: ``<stage>_matrix`` (JSON) and
@@ -215,18 +238,35 @@ def plan(
         ``_`` in place of ``-``, the same two keys for ``gb200_unit_test``
         when ``unit_test_routing`` is set, and
         ``install_tokenspeed_mla_from_source`` (``0`` or ``1``).
+
+    Raises:
+        ValueError: ``run_tests`` selected a stage that has no task, outside
+            a draft pull request.
     """
     changed = set(paths)
-    run_tests = full_tests or ci_path_filter.should_run(
-        changed, runner_group, event_name, repo_root
-    )
-    run_import_check = ci_path_filter.should_run_import_check(
-        changed, runner_group, event_name, repo_root
-    )
+    selected_elsewhere = run_tests is not None
+    if run_tests is None:
+        tests = full_tests or ci_path_filter.should_run(
+            changed, runner_group, event_name, repo_root
+        )
+        run_tests = {stage: tests for stage in stages}
+        run_tests["import-check"] = ci_path_filter.should_run_import_check(
+            changed, runner_group, event_name, repo_root
+        )
+    slurm_prefix = SLURM_RUNNER_PREFIXES.get(runner_group)
     draft = event_name == "pull_request" and event["pull_request"].get("draft", False)
+    pull_request = event.get("pull_request") or {}
+    head_repository = (pull_request.get("head") or {}).get("repo") or {}
+    base_repository = (pull_request.get("base") or {}).get("repo") or {}
+    fork = event_name == "pull_request" and head_repository.get(
+        "full_name"
+    ) != base_repository.get("full_name")
+    if slurm_prefix and fork:
+        print("Slurm runs no task for a fork pull request.", file=sys.stderr)
+        run_tests = {}
     print(
-        f"{runner_group}: tests={run_tests} import_check={run_import_check} "
-        f"draft={draft} full_tests={full_tests} changed_paths={len(changed)}",
+        f"{runner_group}: run={run_tests} draft={draft} "
+        f"full_tests={full_tests} changed_paths={len(changed)}",
         file=sys.stderr,
     )
     outputs = {
@@ -238,17 +278,26 @@ def plan(
         )
     }
     for stage in stages:
-        enabled = run_import_check if stage == "import-check" else run_tests
+        enabled = run_tests.get(stage, False)
         matrix = {"include": []}
         if enabled and not draft:
             matrix = scan(
                 stage,
-                runner_group,
+                "nvidia-arm" if slurm_prefix else runner_group,
                 trigger(event_name, event),
                 paths,
                 full_tests,
                 repo_root,
+                model_multi_node if stage == "model-test" else "exclude",
             )
+        if selected_elsewhere and enabled and not draft and not matrix["include"]:
+            raise ValueError(f"Selected stage has no task: {runner_group=}, {stage=}")
+        if slurm_prefix:
+            matrix["include"] = [
+                entry
+                for entry in matrix["include"]
+                if entry["runner"].startswith(slurm_prefix)
+            ]
         matrices = {stage.replace("-", "_"): matrix}
         if stage == "unit-test" and unit_test_routing is not None:
             local, packed = ut_gpu_routing.route_unit_tests(
@@ -279,17 +328,29 @@ def main() -> None:
     needs ``GH_TOKEN``. Unit-test routing (``--ut-backend-1gpu`` or
     ``--ut-backend-2gpu``) also reads ``TOKENSPEED_B200_RUNNER_LABEL``.
     Appends the planned outputs to the ``GITHUB_OUTPUT`` file.
+
+    ``--selector`` decides whether the stages run: ``path-filter`` classifies
+    the changed paths with ``ci_path_filter.py``. ``npu`` runs ``unit-test``
+    when the changed paths match ``test/ci/npu/manifest.json`` and
+    ``model-test`` when they match the NPU model paths, both through
+    ``npu/changes.py``, and scans every task, unnarrowed by the changed paths.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--runner-group", choices=ci_path_filter.RUNNER_GROUPS, required=True
-    )
+    parser.add_argument("--runner-group", choices=RUNNER_GROUPS, required=True)
     parser.add_argument("--stages", nargs="+", choices=STAGES, required=True)
     parser.add_argument("--ut-backend-1gpu", choices=("b200", "gb200"))
     parser.add_argument("--ut-backend-2gpu", choices=("b200", "gb200"))
     parser.add_argument("--gb200-dispatchers", type=int, default=0)
     parser.add_argument("--gb300-dispatchers", type=int, default=0)
     parser.add_argument("--b200-fallback", choices=("true", "false"), default="false")
+    parser.add_argument(
+        "--selector",
+        choices=("path-filter", "npu"),
+        required=True,
+    )
+    parser.add_argument(
+        "--model-multi-node", choices=("exclude", "only"), required=True
+    )
     args = parser.parse_args()
     unit_test_routing = None
     if args.ut_backend_1gpu or args.ut_backend_2gpu:
@@ -307,11 +368,47 @@ def main() -> None:
     repository = os.environ["GITHUB_REPOSITORY"]
     repo_root = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
 
-    paths = changed_paths(event_name, event, repository)
+    paths: list[str] = []
     full_tests = False
-    if event_name == "pull_request":
-        full_tests, extra = pull_request_scope(event, repository)
-        paths += extra
+    run_tests = None
+    if args.selector == "path-filter":
+        paths = changed_paths(event_name, event, repository)
+        if event_name == "pull_request":
+            full_tests, extra = pull_request_scope(event, repository)
+            paths += extra
+    else:
+        watch_paths = {
+            "unit-test": npu.changes.load_manifest(
+                repo_root / "test/ci/npu/manifest.json"
+            ),
+            "model-test": {
+                "watch_paths": [
+                    "python/**",
+                    "tokenspeed-engine/**",
+                    "tokenspeed-scheduler/**",
+                    "tokenspeed-kernel/python/**",
+                    "tokenspeed-kernel-npu/**",
+                    "test/ci/eval/*-npu.yaml",
+                    "test/ci_system/**",
+                    ".github/workflows/ascend-npu-tests.yml",
+                    ".github/actions/run-npu/**",
+                ]
+            },
+        }
+        unsupported = [stage for stage in args.stages if stage not in watch_paths]
+        if unsupported:
+            parser.error(
+                f"--selector npu plans only unit-test and model-test, not "
+                f"{' '.join(unsupported)}"
+            )
+        changed = npu.changes.changed_paths(repository, event_name, event)
+        run_tests = {}
+        for stage in args.stages:
+            selection = npu.changes.select_suite(
+                watch_paths[stage], event_name, changed
+            )
+            print(f"{stage}: {json.dumps(selection, indent=2)}", file=sys.stderr)
+            run_tests[stage] = selection["should_run"]
 
     outputs = plan(
         args.runner_group,
@@ -322,6 +419,8 @@ def main() -> None:
         full_tests,
         repo_root,
         unit_test_routing,
+        run_tests,
+        args.model_multi_node,
     )
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write("".join(f"{key}={value}\n" for key, value in outputs.items()))

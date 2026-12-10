@@ -2624,7 +2624,27 @@ def main(argv: Iterable[str] | None = None) -> int:
                         and entry.get("workflow_stage") == "kernel-benchmark"
                     )
                 ]
-            # Pull requests only: pushes to main still run every task.
+            # A kernel benchmark compares a push with its parent, so a push
+            # that the task ignores would measure the same kernels twice and
+            # can only report noise. Pushes to main still run every other task.
+            if args.trigger == "post-submit" and 0 < len(changed) < 300:
+                benchmarks = drop_unaffected_tasks(
+                    [
+                        entry
+                        for entry in matrix["include"]
+                        if entry.get("workflow_stage") == "kernel-benchmark"
+                    ],
+                    changed,
+                    repo_root,
+                    root,
+                )
+                matrix["include"] = [
+                    entry
+                    for entry in matrix["include"]
+                    if entry.get("workflow_stage") != "kernel-benchmark"
+                    or entry in benchmarks
+                ]
+            # Pull requests only.
             if args.trigger == "per-commit" and 0 < len(changed) < 300:
                 matrix["include"] = drop_unaffected_tasks(
                     matrix["include"], changed, repo_root, root

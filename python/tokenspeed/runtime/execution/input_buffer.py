@@ -25,14 +25,24 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from tokenspeed_kernel.ops.metadata import PrepTape, Reg
+from tokenspeed_kernel.ops.metadata import (
+    PrefillTokenIds,
+    PrepTape,
+    Reg,
+    prefill_input_rows,
+    uses_packed_prefill_metadata,
+)
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
-from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
+from tokenspeed.runtime.multimodal.inputs import (
+    Modality,
+    is_mm_pad_value,
+    substitute_mm_pad_,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -252,6 +262,8 @@ class InputBuffers:
         total_tokens: int,
         runtime_states: RuntimeStates,
         forward_op,
+        *,
+        raw_ids: torch.Tensor | None = None,
     ) -> None:
         """Assemble branch-local raw history before embedding-ID clamping.
 
@@ -310,8 +322,10 @@ class InputBuffers:
         seed_values.extend(snapshot.positions)
         seed_values.extend(reset)
         seed_values.extend(accumulate(forward_op.input_lengths))
-        (seed_cpu,) = self._bulk_pinned((len(seed_values), torch.int64))
-        seed_cpu.copy_(torch.tensor(seed_values, dtype=torch.int64))
+        seed_cpu = torch.empty(
+            len(seed_values), device="cpu", dtype=torch.int64, pin_memory=True
+        )
+        seed_cpu.numpy()[:] = seed_values
         seed = self.ngram_seed_buf[: len(seed_values)]
         seed.copy_(seed_cpu, non_blocking=True)
         token_count = bs * (context_len + 1)
@@ -333,7 +347,7 @@ class InputBuffers:
             request_ends,
             tail,
             needs_seed,
-            self.input_ids_buf,
+            self.input_ids_buf if raw_ids is None else raw_ids,
             self.ngram_previous_tokens_buf[:refresh_tokens],
             self.ngram_token_mask_buf[:refresh_tokens],
             self.ngram_prefix_buf[:bs],
@@ -342,6 +356,7 @@ class InputBuffers:
             runtime_states.input_vocab_size,
             uniform_length,
             self.ngram_hash_params,
+            bounded_ids=None if raw_ids is None else self.input_ids_buf[:total_tokens],
         )
         self._ngram_active_tokens = total_tokens
 
@@ -447,9 +462,32 @@ class InputBuffers:
         forward_op,
         runtime_states: RuntimeStates,
         total_tokens: int,
+        *,
+        last_token_rows: torch.Tensor | None = None,
+    ):
+        decode_ids, _ = self.stage_input_buffers(
+            forward_op,
+            runtime_states,
+            total_tokens,
+            last_token_rows=last_token_rows,
+            admission=None,
+        )
+        return decode_ids
+
+    def stage_input_buffers(
+        self,
+        forward_op,
+        runtime_states: RuntimeStates,
+        total_tokens: int,
+        *,
+        last_token_rows: torch.Tensor | None,
+        admission,
+        raw_ids: torch.Tensor | None = None,
     ):
         """The inputs the batch fixes on its own; a pending draft round reads
-        and writes none of them (see ``load_round_inputs``)."""
+        and writes none of them (see ``load_round_inputs``). When supplied,
+        last_token_rows receives the int32 final packed index of every request.
+        """
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         # Request metadata still casts C++ vectors to lists on each read.
@@ -466,32 +504,42 @@ class InputBuffers:
         fresh_execution_slots = list(
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
-        row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
-            (3 * self.max_bs, torch.int64),
-            (len(input_lengths), torch.int32),
-        )
-        req_pool_indices_cpu = self._stage_row_slots(
-            row_slots_cpu,
-            fresh_execution_slots,
-            execution_slots,
-            req_pool_indices,
-        )
-        input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-        self.state_write_req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
-        )
-
-        self.input_lengths_buf[:batch_size].copy_(
-            input_lengths_cpu,
-            non_blocking=True,
-        )
-        if runtime_states.has_request_token_history:
-            self.prepare_request_token_history_inputs(
-                batch_size=batch_size,
-                num_extends=num_extends,
-                decode_width=runtime_states.future_input_map.shape[1],
+        packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
+        if not packed_extend:
+            row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
+                (3 * self.max_bs, torch.int64),
+                (len(input_lengths), torch.int32),
             )
+            req_pool_indices_cpu = self._stage_row_slots(
+                row_slots_cpu,
+                fresh_execution_slots,
+                execution_slots,
+                req_pool_indices,
+            )
+            input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
+            self.state_write_req_pool_indices_buf[:batch_size].copy_(
+                req_pool_indices_cpu,
+                non_blocking=True,
+            )
+
+            self.input_lengths_buf[:batch_size].copy_(
+                input_lengths_cpu,
+                non_blocking=True,
+            )
+            if last_token_rows is not None:
+                torch.cumsum(
+                    self.input_lengths_buf[:batch_size],
+                    dim=0,
+                    dtype=torch.int32,
+                    out=last_token_rows,
+                )
+                last_token_rows.sub_(1)
+            if runtime_states.has_request_token_history:
+                self.prepare_request_token_history_inputs(
+                    batch_size=batch_size,
+                    num_extends=num_extends,
+                    decode_width=runtime_states.future_input_map.shape[1],
+                )
 
         extend_prefix_lens = forward_op.extend_prefix_lens
         prefill_lengths = forward_op.prefill_lengths
@@ -522,21 +570,24 @@ class InputBuffers:
                 self.extend_state_checkpoint_lens_cpu[:num_extends] = torch.as_tensor(
                     forward_op.extend_state_checkpoint_lens, dtype=torch.int32
                 )
-            ext_prefix_cpu, ext_seq_cpu, ext_prompt_cpu = self._bulk_pinned(
-                (num_extends, torch.int32),
-                (num_extends, torch.int32),
-                (num_extends, torch.int32),
-            )
-            ext_prefix_cpu.copy_(self.extend_prefix_lens_cpu[:num_extends])
-            ext_seq_cpu.copy_(self.extend_seq_lens_cpu[:num_extends])
-            ext_prompt_cpu.copy_(self.extend_prompt_lens_cpu[:num_extends])
-            self.extend_prefix_lens_buf[:num_extends].copy_(
-                ext_prefix_cpu, non_blocking=True
-            )
-            self.extend_seq_lens_buf[:num_extends].copy_(ext_seq_cpu, non_blocking=True)
-            self.extend_prompt_lens_buf[:num_extends].copy_(
-                ext_prompt_cpu, non_blocking=True
-            )
+            if not packed_extend:
+                ext_prefix_cpu, ext_seq_cpu, ext_prompt_cpu = self._bulk_pinned(
+                    (num_extends, torch.int32),
+                    (num_extends, torch.int32),
+                    (num_extends, torch.int32),
+                )
+                ext_prefix_cpu.copy_(self.extend_prefix_lens_cpu[:num_extends])
+                ext_seq_cpu.copy_(self.extend_seq_lens_cpu[:num_extends])
+                ext_prompt_cpu.copy_(self.extend_prompt_lens_cpu[:num_extends])
+                self.extend_prefix_lens_buf[:num_extends].copy_(
+                    ext_prefix_cpu, non_blocking=True
+                )
+                self.extend_seq_lens_buf[:num_extends].copy_(
+                    ext_seq_cpu, non_blocking=True
+                )
+                self.extend_prompt_lens_buf[:num_extends].copy_(
+                    ext_prompt_cpu, non_blocking=True
+                )
 
         # Get valid cache lengths for requests
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
@@ -546,7 +597,49 @@ class InputBuffers:
         # seq_lens in a single launch and reads valid_cache_lengths[pool_idx]
         # directly, so the indexSelect + compute_position + seq_lens add are
         # all gone.
-        if num_extends == 0 and batch_size > 0:
+        if packed_extend:
+            rebound_slots = prefill_input_rows(
+                input_lengths,
+                req_pool_indices,
+                execution_slots,
+                fresh_execution_slots,
+                extend_prefix_lens,
+                prefill_lengths[:num_extends],
+                self._row_slots,
+                self.input_lengths_buf,
+                runtime_states.valid_cache_lengths,
+                self.extend_prefix_lens_buf,
+                self.extend_seq_lens_buf,
+                self.extend_prompt_lens_buf,
+                last_token_rows,
+                self.positions_buf,
+                self.seq_lens_buf,
+                self.input_ids_buf,
+                self.mrope_positions_buf,
+                self.state_write_req_pool_indices_buf,
+                total_tokens,
+                self.state_write_padding_pool_index,
+                self.execution_slot_padding,
+                admission=admission,
+                token_ids=PrefillTokenIds(
+                    forward_op.input_ids,
+                    forward_op.shifted_input_ids,
+                    self.input_ids_buf if raw_ids is None else raw_ids,
+                    self.shifted_prefill_ids_buf,
+                ),
+            )
+            self._fresh_execution_slots = self._row_slots[
+                0, : len(fresh_execution_slots)
+            ]
+            if runtime_states.has_request_token_history:
+                self.prepare_request_token_history_inputs(
+                    batch_size=batch_size,
+                    num_extends=num_extends,
+                    decode_width=runtime_states.future_input_map.shape[1],
+                )
+
+            valid_cache_lengths = None
+        elif num_extends == 0 and batch_size > 0:
             fused_decode_input_prep(
                 positions_ptr=self.positions_buf[:total_tokens],
                 seq_lens_out_ptr=self.seq_lens_buf[:batch_size],
@@ -584,24 +677,33 @@ class InputBuffers:
         # Determine input_ids and forward_mode
         if num_extends > 0:
             prefill_token_count = sum(input_lengths[:num_extends])
-            input_ids = forward_op.input_ids
-            shifted_ids = forward_op.shifted_input_ids
-            input_ids_cpu, shifted_ids_cpu = self._bulk_pinned(
-                (input_ids.size, torch.int32), (shifted_ids.size, torch.int32)
-            )
-            # Copy the scheduler's read-only int32 views directly into this
-            # step's writable pinned storage; no intermediate token copy.
-            np.copyto(input_ids_cpu.numpy(), input_ids, casting="no")
-            np.copyto(shifted_ids_cpu.numpy(), shifted_ids, casting="no")
-            self.input_ids_buf[:prefill_token_count].copy_(
-                input_ids_cpu,
-                non_blocking=True,
-            )
-            self.shifted_prefill_ids_buf[:prefill_token_count].copy_(
-                shifted_ids_cpu,
-                non_blocking=True,
-            )
-            if self.mm_pad_substitute_ids:
+            if not packed_extend:
+                input_ids = forward_op.input_ids
+                shifted_ids = forward_op.shifted_input_ids
+                input_ids_cpu, shifted_ids_cpu = self._bulk_pinned(
+                    (input_ids.size, torch.int32), (shifted_ids.size, torch.int32)
+                )
+                # Copy the scheduler's read-only int32 views directly into this
+                # step's writable pinned storage; no intermediate token copy.
+                np.copyto(input_ids_cpu.numpy(), input_ids, casting="no")
+                np.copyto(shifted_ids_cpu.numpy(), shifted_ids, casting="no")
+                if (
+                    self.mm_pad_substitute_ids
+                    and is_mm_pad_value(shifted_ids_cpu).any()
+                ):
+                    # Media positions carry content-hash ids (prefix-cache keying);
+                    # the draft embedding needs the modality's in-vocab token.
+                    substitute_mm_pad_(shifted_ids_cpu, self.mm_pad_substitute_ids)
+                target = self.input_ids_buf if raw_ids is None else raw_ids
+                target[:prefill_token_count].copy_(
+                    input_ids_cpu,
+                    non_blocking=True,
+                )
+                self.shifted_prefill_ids_buf[:prefill_token_count].copy_(
+                    shifted_ids_cpu,
+                    non_blocking=True,
+                )
+            elif self.mm_pad_substitute_ids:
                 # Media positions carry content-hash ids (prefix-cache keying);
                 # the draft embedding needs the modality's in-vocab token.
                 substitute_mm_pad_(
@@ -628,6 +730,8 @@ class InputBuffers:
         # iter has overwritten the tail, so scrub it back here (cheap
         # tail-only fills; the active prefix was written above). The
         # execution-slot tail needs none: _stage_row_slots uploads it.
+        if packed_extend:
+            return decode_input_ids, rebound_slots
         if self._pad_tape is not None:
             self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
         else:
@@ -642,7 +746,7 @@ class InputBuffers:
                 )
                 self.seq_lens_buf[batch_size:].fill_(1)
             self.input_lengths_buf[batch_size:].zero_()
-        return decode_input_ids
+        return decode_input_ids, None
 
     def warmup_kernels(self, valid_cache_lengths: torch.Tensor) -> None:
         """Compile input-preparation kernels before serving.
@@ -697,12 +801,15 @@ class InputBuffers:
         decode_input_ids: list[int] | None,
         *,
         ngram_inputs: NGramInputs | None,
+        raw_ids: torch.Tensor | None = None,
     ) -> None:
         """The inputs the previous draft round writes (decode ids, n-gram
         inputs), after ``fill_input_buffers`` and once that round completes."""
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
+
+        target = self.input_ids_buf if raw_ids is None else raw_ids
 
         def write_decode_input_ids(
             decode_req_pool_indices: torch.Tensor,
@@ -785,7 +892,7 @@ class InputBuffers:
                 decode_ids = runtime_states.future_input_map[
                     decode_req_pool_indices
                 ].flatten()
-                self.input_ids_buf[prefill_token_count:total_tokens].copy_(
+                target[prefill_token_count:total_tokens].copy_(
                     decode_ids,
                     non_blocking=True,
                 )
@@ -822,9 +929,7 @@ class InputBuffers:
             # Only draft columns index output probabilities. Column 0 may be
             # an explicit input-only token, as may any token in the prompt.
             prefill_tokens = sum(forward_op.input_lengths[:num_extends])
-            candidates = self.input_ids_buf[prefill_tokens:total_tokens].view(
-                -1, width
-            )[:, 1:]
+            candidates = target[prefill_tokens:total_tokens].view(-1, width)[:, 1:]
             # Preserve the verifier's defensive output bound even when the
             # embedding admits a larger input-only token range.
             candidates.clamp_(0, runtime_states.vocab_size - 1)
@@ -838,8 +943,11 @@ class InputBuffers:
         # sampled token), and every id the drafters consume is sampled or
         # substituted in-vocab by construction.
         vocab_size = runtime_states.input_vocab_size
-        self.fill_ngram_inputs(ngram_inputs, total_tokens, runtime_states, forward_op)
-        self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
+        self.fill_ngram_inputs(
+            ngram_inputs, total_tokens, runtime_states, forward_op, raw_ids=raw_ids
+        )
+        if raw_ids is None:
+            self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""

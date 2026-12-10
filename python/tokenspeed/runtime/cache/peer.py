@@ -44,8 +44,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from tokenspeed.runtime.cache.l3.identity import L3_RUNTIME_COMPAT
+
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
+    from transformers import PretrainedConfig
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
@@ -385,6 +388,52 @@ class PeerSharingSettings:
     source_role: str = ""
 
 
+def _resident_model_config(config: PretrainedConfig) -> dict:
+    """Snapshot the effective model settings separately from checkpoint provenance."""
+    values = config.to_dict()
+    configs = [values]
+    while configs:
+        fields = configs.pop()
+        fields.pop("_name_or_path", None)
+        fields.pop("transformers_version", None)
+        configs.extend(
+            value
+            for value in fields.values()
+            if isinstance(value, dict) and "model_type" in value
+        )
+    return values
+
+
+def remappable_peer_state_abi(
+    recipe_abi: dict | None,
+    *,
+    ordinary_layout: str | None,
+    target_config: PretrainedConfig,
+    draft_config: PretrainedConfig | None,
+) -> dict:
+    """Bind the recipe layout to the configurations used to construct the resident models."""
+    abi = dict(recipe_abi or {})
+    draft = abi.pop("draft", None)
+    if not abi and ordinary_layout:
+        abi["same_layout"] = ordinary_layout
+    if not abi:
+        raise ValueError("Peer memory saver requires a versioned cache state ABI")
+    # A weight reload replaces tensors, but keeps startup state such as RoPE.
+    abi["target_config"] = _resident_model_config(target_config)
+    if draft_config is not None:
+        checkpoint = draft.get("checkpoint") if isinstance(draft, dict) else None
+        # The recipe identifies the weights it actually loaded and owns the
+        # encoding of that immutable identity and its layout fields.
+        if not isinstance(checkpoint, str) or not checkpoint.strip() or len(draft) < 2:
+            raise ValueError(
+                "Peer memory saver requires the loaded draft checkpoint and layout"
+            )
+        abi["draft"] = draft
+        abi["draft_config"] = _resident_model_config(draft_config)
+    abi["requires_explicit_peer_read_retirement"] = True
+    return abi
+
+
 def peer_semantic_id(
     model_namespace: str,
     revision: str | None,
@@ -403,6 +452,7 @@ def peer_semantic_id(
         return b""
     identity = {
         "format": 2,
+        "runtime_compat": L3_RUNTIME_COMPAT,
         "model": model_namespace,
         "revision": revision if pinned else "",
         "weight_version": version,

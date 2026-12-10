@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 from collections.abc import Sequence
 from typing import Literal
 
@@ -51,6 +52,30 @@ class _AclrtMemcpyBatchAttr(ctypes.Structure):
         ("srcLoc", _AclrtMemLocation),
         ("rsv", ctypes.c_uint8 * 16),
     ]
+
+
+_DstArrayType = ctypes.c_void_p * ACL_MEMCPY_BATCH_MAX_COUNT
+_SrcArrayType = ctypes.c_void_p * ACL_MEMCPY_BATCH_MAX_COUNT
+_SizeArrayType = ctypes.c_size_t * ACL_MEMCPY_BATCH_MAX_COUNT
+_AttrArrayType = _AclrtMemcpyBatchAttr * 1
+_AttrIndexArrayType = ctypes.c_size_t * 1
+
+
+class _BatchScratch(threading.local):
+    """Thread-local reusable ctypes descriptor buffers for aclrtMemcpyBatchAsync."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dst_arr = _DstArrayType()
+        self.src_arr = _SrcArrayType()
+        self.size_arr = _SizeArrayType()
+        self.attrs = _AttrArrayType()
+        self.attrs_indexes = _AttrIndexArrayType(0)
+        self.fail_index = ctypes.c_size_t(_SIZE_MAX)
+        self.fail_index_ptr = ctypes.byref(self.fail_index)
+
+
+_BATCH_SCRATCH = _BatchScratch()
 
 
 _ascendcl = None
@@ -141,37 +166,44 @@ def ascend_memcpy_batch_async(
     stream_arg = ctypes.c_void_p(int(stream_ptr))
 
     if batch_async is not None:
+        scratch = _BATCH_SCRATCH
+        attr = scratch.attrs[0]
         if direction == "d2h":
-            src_loc = _AclrtMemLocation(
-                id=int(device_id), type=ACL_MEM_LOCATION_TYPE_DEVICE
-            )
-            dst_loc = _AclrtMemLocation(id=0, type=ACL_MEM_LOCATION_TYPE_HOST)
+            attr.srcLoc.id = int(device_id)
+            attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE
+            attr.dstLoc.id = 0
+            attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_HOST
         else:
-            src_loc = _AclrtMemLocation(id=0, type=ACL_MEM_LOCATION_TYPE_HOST)
-            dst_loc = _AclrtMemLocation(
-                id=int(device_id), type=ACL_MEM_LOCATION_TYPE_DEVICE
-            )
-        attrs = (_AclrtMemcpyBatchAttr * 1)(
-            _AclrtMemcpyBatchAttr(dstLoc=dst_loc, srcLoc=src_loc)
-        )
-        attrs_indexes = (ctypes.c_size_t * 1)(0)
+            attr.srcLoc.id = 0
+            attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST
+            attr.dstLoc.id = int(device_id)
+            attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE
+
+        dst_arr = scratch.dst_arr
+        src_arr = scratch.src_arr
+        size_arr = scratch.size_arr
         for start in range(0, count, ACL_MEMCPY_BATCH_MAX_COUNT):
             end = min(start + ACL_MEMCPY_BATCH_MAX_COUNT, count)
             chunk = end - start
-            dst_arr = (ctypes.c_void_p * chunk)(*dst_addrs[start:end])
-            src_arr = (ctypes.c_void_p * chunk)(*src_addrs[start:end])
-            size_arr = (ctypes.c_size_t * chunk)(*sizes[start:end])
-            fail_index = ctypes.c_size_t(_SIZE_MAX)
+            if start == 0 and end == count:
+                dst_arr[:chunk] = dst_addrs
+                src_arr[:chunk] = src_addrs
+                size_arr[:chunk] = sizes
+            else:
+                dst_arr[:chunk] = dst_addrs[start:end]
+                src_arr[:chunk] = src_addrs[start:end]
+                size_arr[:chunk] = sizes[start:end]
+            scratch.fail_index.value = _SIZE_MAX
             err = batch_async(
                 dst_arr,
                 size_arr,
                 src_arr,
                 size_arr,
                 chunk,
-                attrs,
-                attrs_indexes,
+                scratch.attrs,
+                scratch.attrs_indexes,
                 1,
-                ctypes.byref(fail_index),
+                scratch.fail_index_ptr,
                 stream_arg,
             )
             _check_acl_error(
@@ -179,7 +211,7 @@ def ascend_memcpy_batch_async(
                 op_name="aclrtMemcpyBatchAsync",
                 detail=(
                     f"chunk_start={start}, chunk_size={chunk}, "
-                    f"fail_index={fail_index.value}"
+                    f"fail_index={scratch.fail_index.value}"
                 ),
             )
         return

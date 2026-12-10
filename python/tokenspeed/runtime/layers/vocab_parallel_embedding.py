@@ -494,6 +494,16 @@ class VocabParallelEmbedding(torch.nn.Module):
         del self.weight
         self.weight = weight
 
+    def replicated_dense_table(self) -> torch.Tensor | None:
+        """Return the plain lookup table when embedding needs no dequantization or collective."""
+        if (
+            self.tp_size == 1
+            and type(self.quant_method) is UnquantizedEmbeddingMethod
+            and self.weight.dtype in _FUSED_GATHER_DTYPES
+        ):
+            return self.weight
+        return None
+
     def _fused_shard_gather(self, input_: torch.Tensor) -> bool:
         """Whether the plain table lookup can run as one masked gather kernel.
 

@@ -22,6 +22,7 @@
 model config, the process groups, the request length limits and the C++
 scheduler's config. The native host runs these steps during rank startup."""
 
+import json
 from collections.abc import Callable
 
 import torch
@@ -122,6 +123,7 @@ def load_model_config(
     quantization = server_args.quantization
     dtype = server_args.dtype
     revision = server_args.revision
+    model_override_args = server_args.hf_overrides
     context_length = server_args.max_model_len
     dflash = draft_of is not None and server_args.speculative_algorithm == "DFLASH"
     if dflash:
@@ -133,6 +135,12 @@ def load_model_config(
         # draft inside the target checkpoint can use the target's.
         if not server_args.draft_model_path_use_base:
             revision = server_args.speculative_draft_model_revision
+            # An independent draft owns its checkpoint's quantization metadata.
+            # Target overrides must not replace it or quantize a BF16 draft.
+            draft_overrides = json.loads(model_override_args)
+            if draft_overrides is not None:
+                draft_overrides.pop("quantization_config", None)
+                model_override_args = json.dumps(draft_overrides)
         if dtype == "auto":
             # A draft is fed the target's hidden states and borrows its
             # embedding and LM head, so the two dtypes have to agree.
@@ -142,7 +150,7 @@ def load_model_config(
         trust_remote_code=server_args.trust_remote_code,
         revision=revision,
         context_length=context_length,
-        model_override_args=server_args.hf_overrides,
+        model_override_args=model_override_args,
         dtype=dtype,
         quantization=quantization,
         server_args=server_args,
