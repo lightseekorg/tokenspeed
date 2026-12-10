@@ -3224,3 +3224,7 @@ unquantized `DFlashAttention` projection contract. Ordinary GEMMs and
 DFlash2 projection layouts retain their per-layer projection path. Fused
 RoPE/cache writes keep `apply_k_rope`'s raw-position semantics rather than
 introducing a subclass position remapping in this optimization.
+
+Context projection preparation publishes the stacked plan only after its weights
+are initialized, and requires matching layer weight dtypes. Pools without an
+attention-prologue write target retain the separate RoPE and cache scatter.

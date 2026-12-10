@@ -35,6 +35,7 @@ from tokenspeed_kernel.workspace import register_workspace_region
 from transformers import PretrainedConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
@@ -43,6 +44,7 @@ from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
 from test.runtime.test_dflash_bitwise_draft import row_ordered_mm
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models.dflash import DFlashDraftModel
@@ -80,7 +82,7 @@ def environment():
         global_server_args_dict.update(saved)
 
 
-def build(bias, dtype, cache_dtype):
+def build(bias, dtype, cache_dtype, pool_type):
     config = PretrainedConfig(
         hidden_size=128,
         num_hidden_layers=2,
@@ -110,7 +112,7 @@ def build(bias, dtype, cache_dtype):
         dtype=cache_dtype,
     )
     _, pool = make_pool(
-        MHATokenToKVPool,
+        pool_type,
         plan,
         device="cuda",
         dtype=cache_dtype,
@@ -137,6 +139,68 @@ def contents(pool):
     return [plane.clone() for layer in range(2) for plane in pool.get_kv_buffer(layer)]
 
 
+class ScatterOnlyPool(MHATokenToKVPool):
+    kv_write_target = CachePool.kv_write_target
+
+
+def test_context_write_preserves_scatter_only_pools():
+    with environment():
+        model, pool, x, positions, slots = build(
+            False, torch.bfloat16, torch.bfloat16, ScatterOnlyPool
+        )
+        reference(model, pool, x, positions, slots)
+        expected = contents(pool)
+        for layer in range(2):
+            for plane in pool.get_kv_buffer(layer):
+                plane.zero_()
+        assert model._prepare_context_kv_projection()
+        model.write_context_kv(x, positions, slots, pool, attn_backend=None)
+        for actual, wanted in zip(contents(pool), expected):
+            assert torch.equal(
+                actual[slots].view(torch.uint8), wanted[slots].view(torch.uint8)
+            )
+
+
+def test_context_projection_rejects_mixed_weight_dtypes():
+    with environment():
+        model, _, _, _, _ = build(
+            False, torch.bfloat16, torch.bfloat16, MHATokenToKVPool
+        )
+        model.layers[1].self_attn.qkv_proj.to(dtype=torch.float16)
+        assert not model._prepare_context_kv_projection()
+        assert model.context_kv_plan is None
+        assert model.context_kv_weight is None
+
+
+def test_context_projection_allocation_failure_keeps_layerwise_path(monkeypatch):
+    from tokenspeed.runtime.models import dflash
+
+    @contextlib.contextmanager
+    def exhausted_workspace():
+        raise torch.OutOfMemoryError("simulated workspace allocation failure")
+        yield
+
+    with environment():
+        model, pool, x, positions, slots = build(
+            True, torch.bfloat16, torch.bfloat16, MHATokenToKVPool
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(dflash, "persistent_workspace_region", exhausted_workspace)
+            with pytest.raises(torch.OutOfMemoryError):
+                model._prepare_context_kv_projection()
+        assert model.context_kv_plan is None
+        assert model.context_kv_weight is None
+        assert model.context_kv_bias is None
+        model.write_context_kv(x, positions, slots, pool, attn_backend=None)
+        expected = contents(pool)
+        assert model._prepare_context_kv_projection()
+        model.write_context_kv(x, positions, slots, pool, attn_backend=None)
+        for actual, wanted in zip(contents(pool), expected):
+            assert torch.equal(
+                actual[slots].view(torch.uint8), wanted[slots].view(torch.uint8)
+            )
+
+
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize(
     "dtype,cache_dtype",
@@ -148,7 +212,9 @@ def contents(pool):
 )
 def test_context_projection_and_refresh_preserve_cache_bits(bias, dtype, cache_dtype):
     with environment():
-        model, pool, x, positions, slots = build(bias, dtype, cache_dtype)
+        model, pool, x, positions, slots = build(
+            bias, dtype, cache_dtype, MHATokenToKVPool
+        )
         for layer in range(2):
             for plane in pool.get_kv_buffer(layer):
                 plane.zero_()
@@ -204,7 +270,9 @@ def test_context_rope_write_changes_rows_without_recompiling():
     from tokenspeed_kernel.ops.attention.prologue.triton import _gqa_prologue_kernel
 
     with environment():
-        model, pool, _, _, _ = build(False, torch.bfloat16, torch.bfloat16)
+        model, pool, _, _, _ = build(
+            False, torch.bfloat16, torch.bfloat16, MHATokenToKVPool
+        )
         model._prepare_context_kv_projection()
         x = torch.randn(48, 128, device="cuda", dtype=torch.bfloat16)
         positions = torch.arange(48, device="cuda", dtype=torch.int64)
@@ -232,7 +300,7 @@ def memory_check():
         register_workspace_region(partial(saver.named_region, "workspace"))
         with saver.named_region("workspace"):
             model, pool, x, positions, slots = build(
-                True, torch.bfloat16, torch.bfloat16
+                True, torch.bfloat16, torch.bfloat16, MHATokenToKVPool
             )
             for layer in range(2):
                 for plane in pool.get_kv_buffer(layer):

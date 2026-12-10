@@ -655,11 +655,16 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                 k, v = projected[:, offset : offset + width].split(attn.kv_size, dim=-1)
                 offset += width
             k = attn.apply_k_norm(k)
-            target = token_to_kv_pool.kv_write_target(
-                attn.attn.layer_id, cache_locs, None
-            )
+            try:
+                target = token_to_kv_pool.kv_write_target(
+                    attn.attn.layer_id, cache_locs, None
+                )
+            except NotImplementedError:
+                # Pools without a prologue target retain their scatter implementation.
+                target = None
             if (
-                target.format is KVCacheFormat.NATIVE
+                target is not None
+                and target.format is KVCacheFormat.NATIVE
                 and target.k_cache.dtype == k.dtype
             ):
                 gqa_prologue(
@@ -692,22 +697,20 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                 v = v.view(-1, attn.num_kv_heads, attn.head_dim)
                 token_to_kv_pool.set_kv_buffer(attn.attn, cache_locs, k, v)
 
-    def _refresh_context_kv_projection(self) -> None:
+    def _refresh_context_kv_projection(
+        self, weight: torch.Tensor | None, bias: torch.Tensor | None
+    ) -> None:
         """Refresh derived weights in place; captured graphs retain their addresses."""
-        if self.context_kv_weight is None:
+        if weight is None:
             return
         offset = 0
         for layer in self.layers:
             attn = layer.self_attn
             width = 2 * attn.kv_size
             source = slice(attn.q_size, attn.q_size + width)
-            self.context_kv_weight[offset : offset + width].copy_(
-                attn.qkv_proj.weight[source]
-            )
-            if self.context_kv_bias is not None:
-                self.context_kv_bias[offset : offset + width].copy_(
-                    attn.qkv_proj.bias[source]
-                )
+            weight[offset : offset + width].copy_(attn.qkv_proj.weight[source])
+            if bias is not None:
+                bias[offset : offset + width].copy_(attn.qkv_proj.bias[source])
             offset += width
 
     def _prepare_context_kv_projection(self) -> bool:
@@ -729,11 +732,12 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         has_bias = first.qkv_proj.bias is not None
         if any(
             (layer.self_attn.qkv_proj.bias is not None) != has_bias
+            or layer.self_attn.qkv_proj.weight.dtype != first.qkv_proj.weight.dtype
             for layer in self.layers
         ):
             return False
         width = sum(2 * layer.self_attn.kv_size for layer in self.layers)
-        self.context_kv_plan = plan_dense_gemm(
+        plan = plan_dense_gemm(
             mode="mm",
             input_size=self.hidden_norm.weight.numel(),
             output_size=width,
@@ -742,12 +746,14 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             batch_invariant=True,
         )
         with persistent_workspace_region():
-            self.context_kv_weight = first.qkv_proj.weight.new_empty(
+            weight = first.qkv_proj.weight.new_empty(
                 (width, self.hidden_norm.weight.numel())
             )
-            if has_bias:
-                self.context_kv_bias = first.qkv_proj.bias.new_empty(width)
-            self._refresh_context_kv_projection()
+            bias = first.qkv_proj.bias.new_empty(width) if has_bias else None
+            self._refresh_context_kv_projection(weight, bias)
+        self.context_kv_weight = weight
+        self.context_kv_bias = bias
+        self.context_kv_plan = plan
         return True
 
     def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
@@ -960,7 +966,9 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
                 param = params_dict[resolved]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
-        self._refresh_context_kv_projection()
+        self._refresh_context_kv_projection(
+            self.context_kv_weight, self.context_kv_bias
+        )
 
 
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
