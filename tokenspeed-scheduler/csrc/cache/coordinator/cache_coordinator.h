@@ -569,6 +569,8 @@ public:
     // residency needs reconciliation. A change of Disk policy visits the forest.
     std::vector<ContentHash> RefreshBoundaryRoutes(bool disk_enabled);
     BoundaryEventStatus BoundaryEventStatusFor(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // Whether `content_hash` currently has a resident entry on Host or Disk.
+    bool HasLowerTierBoundary(const ContentHash& content_hash) const;
     // Drains pending route changes for standalone queries. Do not interleave with DrainKvEventBatch.
     BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens, bool disk_enabled);
     // Whether every State group caches its checkpoint published under the
