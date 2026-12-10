@@ -303,6 +303,9 @@ if platform.is_ascend_950 and has_optional_package("deep_gemm"):
             "residual",
             mode,
             name=name,
+            features=(
+                {"routed_fp8_output"} if mode.endswith("quantize_fp8") else frozenset()
+            ),
             solution="deep_gemm",
             capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
             signatures=frozenset(

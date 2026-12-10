@@ -113,3 +113,21 @@ def zero_byte_ranges(
         )
 
         zero_device_byte_ranges(backing, ranges)
+
+
+def zero_page_groups(backing, groups):
+    """Clear validated pages across monolithic arena groups, on the current stream.
+
+    Each group supplies its host page IDs, device field descriptor table and
+    maximum field size. The arena owns the backing bytes and field tables.
+    """
+    from tokenspeed_kernel.ops.kvcache import triton  # noqa: F401
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    kernel = select_kernel(
+        "kvcache",
+        "zero_page_groups",
+        format_signature(backing=dense_tensor_format(backing.dtype)),
+    )
+    kernel(backing, groups)

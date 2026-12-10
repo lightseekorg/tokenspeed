@@ -115,6 +115,7 @@ public:
     // The child counts carry routes that continue through this boundary.
     struct RouteSummary {
         std::vector<GroupRouteSummary> groups;
+        std::int32_t boundary_tokens{0};
         bool full_chain{false};
         bool history_on_host_or_disk{false};
         bool endpoint_ram{false};
@@ -397,9 +398,18 @@ public:
         std::unordered_set<ContentHash> parents;
     };
     // The first drain enables tracking for subsequent mutations.
-    RouteChanges TakeRouteChanges() {
+    void TakeRouteChanges(RouteChanges& out) noexcept {
         track_routes_ = true;
-        return std::exchange(route_changes_, {});
+        if (!out.subtrees.empty()) out.subtrees.clear();
+        if (!out.endpoints.empty()) out.endpoints.clear();
+        if (!out.parents.empty()) out.parents.clear();
+        using std::swap;
+        swap(out, route_changes_);
+    }
+    RouteChanges TakeRouteChanges() {
+        RouteChanges out;
+        TakeRouteChanges(out);
+        return out;
     }
     // The oldest Host leaf; next_host_leaf walks the rest.
     const Node* FirstHostLeaf() const { return first_host_leaf_; }
@@ -519,6 +529,9 @@ public:
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
         tails_.Clear();
         dead_candidates_.clear();
+        if (!route_changes_.subtrees.empty()) route_changes_.subtrees.clear();
+        if (!route_changes_.endpoints.empty()) route_changes_.endpoints.clear();
+        if (!route_changes_.parents.empty()) route_changes_.parents.clear();
     }
 
 private:
@@ -578,16 +591,15 @@ private:
                 node.state_entries_[hold.tier_] += hold.state_ ? delta : 0;
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
-                if (((hold.tier_ != kDevice && (hold.closed_ || config_.has_disk_tier)) ||
-                     (hold.state_ && config_.has_disk_tier)) &&
-                    lower_tier_entries_observer_) {
+                if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
                 break;
             case Hold::Kind::kPendingStore:
                 node.pending_stores_ += delta;
                 node.pending_checkpoint_stores_ += hold.state_ ? delta : 0;
-                if (config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0) &&
+                if (((config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0)) ||
+                     node.OnHost() != was_on_host) &&
                     lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }

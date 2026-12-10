@@ -45,7 +45,13 @@ from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
     _mxfp4_index_rows,
     _ue8m0_word,
 )
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.signature import format_signatures
 
 _PER_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_GRID_CAP", "64"))
 _ALL_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_ALL_LAYER_GRID_CAP", "32"))
@@ -846,6 +852,85 @@ def zero_page_fields(
     )
 
 
+@triton.jit(do_not_specialize=["GROUPS", "WORK"])
+def _zero_page_groups_kernel(Arena, Plan, GROUPS, WORK, TILE: tl.constexpr):
+    lane = tl.arange(0, TILE)
+    pid = tl.program_id(0).to(tl.int64)
+    # A work item is a tile of one field on one page. Adjacent groups can
+    # have different physical page sizes and different numbers of fields.
+    for item in range(pid, WORK, tl.num_programs(0)):
+        lo = 0
+        hi = GROUPS
+        while lo < hi:
+            mid = (lo + hi) // 2
+            end = tl.load(Plan + mid.to(tl.int64) * 5)
+            if item >= end:
+                lo = mid + 1
+            else:
+                hi = mid
+        base = lo.to(tl.int64) * 5
+        start = tl.load(Plan + base - 5, lo > 0, 0)
+        page_begin = tl.load(Plan + base + 1)
+        nf = tl.load(Plan + base + 2)
+        tiles = tl.load(Plan + base + 3)
+        fields = tl.cast(tl.load(Plan + base + 4), tl.pointer_type(tl.int64))
+        local = item - start
+        field_entry = local // tiles
+        page = tl.load(Plan + page_begin + field_entry // nf)
+        field = fields + (field_entry % nf) * 3
+        offset = tl.load(field) + page * tl.load(field + 1)
+        size = tl.load(field + 2)
+        byte = (local % tiles) * TILE + lane
+        tl.store(Arena + offset + byte, tl.full((TILE,), 0, tl.uint8), byte < size)
+
+
+@register_kernel(
+    "kvcache",
+    "zero_page_groups",
+    name="ascend_triton_zero_page_groups",
+    solution="triton",
+    signatures=format_signatures(("backing",), "dense", {torch.uint8}),
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    priority=Priority.PORTABLE,
+)
+def ascend_triton_zero_page_groups(backing, groups):
+    """Clear the selected physical pages across monolithic arena groups in one launch.
+
+    Each entry is a validated host page-ID array, the arena-owned contiguous
+    int64 field descriptors and the largest field payload. A fresh pinned packet
+    holds exclusive group work ends and all page IDs for this stream.
+    """
+    n = len(groups)
+    if not n:
+        return
+    tile = 16384
+    page_begin = 5 * n
+    host = torch.empty(
+        page_begin + sum(ids.size for ids, _, _ in groups),
+        dtype=torch.int64,
+        device="cpu",
+        pin_memory=True,
+    )
+    descriptor = host.numpy()
+    work = 0
+    for i, (ids, fields, max_bytes) in enumerate(groups):
+        tiles = triton.cdiv(max_bytes, tile)
+        work += ids.size * fields.shape[0] * tiles
+        descriptor[i * 5 : i * 5 + 5] = (
+            work,
+            page_begin,
+            fields.shape[0],
+            tiles,
+            fields.data_ptr(),
+        )
+        descriptor[page_begin : page_begin + ids.size] = ids
+        page_begin += ids.size
+    device_plan = host.to(backing.device, non_blocking=True)
+    if work:
+        grid = min(work, _npu_vector_core_count(backing.device.index or 0))
+        _zero_page_groups_kernel[(grid,)](backing, device_plan, n, work, tile)
+
+
 @triton.jit(do_not_specialize=["num_fields"])
 def _copy_page_fields_kernel(
     backing_ptr,
@@ -945,7 +1030,10 @@ def copy_page_fields(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_layer", "work_start", "verify_width"])
+@triton.jit(
+    do_not_specialize=["rows_per_layer", "work_start", "verify_width"],
+    do_not_specialize_on_alignment=["src_rows_ptr", "dst_rows_ptr"],
+)
 def _copy_state_rows_kernel(
     src_addresses_ptr,
     dst_addresses_ptr,
@@ -1302,7 +1390,15 @@ def store_state_rows(
     )
 
 
-@triton.jit(do_not_specialize=["batch_size"])
+@triton.jit(
+    do_not_specialize=["batch_size"],
+    do_not_specialize_on_alignment=[
+        "accepted_ptr",
+        "pages_ptr",
+        "src_rows_ptr",
+        "dst_rows_ptr",
+    ],
+)
 def _state_verify_commit_rows_kernel(
     accepted_ptr,
     pages_ptr,

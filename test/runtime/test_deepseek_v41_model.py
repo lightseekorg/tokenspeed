@@ -280,6 +280,7 @@ class _DenseFFN(nn.Module):
         )
         self.shared_experts = None
         self.use_mega_moe = False
+        self.routed_fp8_input_buffers = False
         self.owns_ep_communication = False
         self.use_gluon_petit = False
         self.gate = _DenseFFNGate(self.weight)
@@ -387,7 +388,9 @@ class _Backend:
         out_rope_cache,
         key_rows=None,
         fp8_out=None,
+        prefill_query_rope_cache=None,
     ):
+        assert prefill_query_rope_cache is None
         assert key_rows is None
         assert fp8_out is None
         self.calls.append(
@@ -505,6 +508,44 @@ def test_lm_head_checkpoint_and_logits_follow_model_dtype(
     assert output.next_token_logits.dtype == dtype
     torch.testing.assert_close(output.next_token_logits, expected, rtol=0, atol=0)
     assert output.next_token_logits.argmax(-1).item() == expected_token
+
+
+@pytest.mark.parametrize("rank,tp_size,world_size", [(0, 1, 8), (0, 4, 4), (3, 4, 4)])
+def test_ascend_lm_head_retains_fp32_logit_difference(
+    rank, tp_size, world_size, monkeypatch
+):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or not v41.current_platform().is_ascend_950:
+        pytest.skip("requires Ascend 950")
+    monkeypatch.setitem(
+        global_server_args_dict, "disable_deepseek_v41_token_blacklist", False
+    )
+    config = _config()
+    config.hidden_size, config.vocab_size = 512, 1024
+    adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    nn.Module.__init__(adapter)
+    adapter.mapping = _mapping(rank, tp_size, world_size)
+    with set_default_torch_dtype(torch.bfloat16), torch.device("npu"):
+        head = adapter.resolve_lm_head(SimpleNamespace(text_config=config), None, "")
+    weight = torch.zeros_like(head.weight, device="cpu")
+    if rank == 0:
+        weight[0, 0] = 10
+    weight[3:5, 0] = 1
+    weight[4, 1] = 2**-9
+    with torch.no_grad():
+        head.weight.copy_(weight)
+    processor = adapter.resolve_logits_processor(SimpleNamespace(text_config=config))
+    assert processor.sampled_shard_dtype(head) == torch.float32
+    for rows in (0, 1, 4):
+        hidden = torch.ones(
+            rows, config.hidden_size, device="npu", dtype=torch.bfloat16
+        )
+        logits = processor._project_logits(hidden, head, None)
+        expected = hidden.cpu().float() @ weight.float().T
+        if rank == 0:
+            expected[:, [0, 2]] = -torch.inf
+        torch.testing.assert_close(logits.cpu(), expected, rtol=0, atol=0)
+        assert logits.cpu().argmax(-1).tolist() == [4] * rows
 
 
 @pytest.mark.parametrize("disable_blacklist", [False, True])
@@ -1688,6 +1729,7 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             return x.sin() if keep is None else x[keep].sin()
 
     class FFN:
+        routed_fp8_input_buffers = False
         use_mega_moe = mega_moe
         owns_ep_communication = mega_moe
         use_gluon_petit = False
@@ -2064,6 +2106,7 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
 
     class FFN:
         use_mega_moe = False
+        routed_fp8_input_buffers = False
         owns_ep_communication = False
         use_gluon_petit = False
 

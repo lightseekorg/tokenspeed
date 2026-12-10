@@ -33,6 +33,18 @@ Copyright contributors to the Triton project
 
 Licensed under the MIT License, whose full license text is available below.
 
+Notice for deepseek-ai/DeepInfer
+-------------------------------
+Apache License, Version 2.0
+
+The Ascend paged-history loader adapts DeepInfer's FP4 SIMD unpacking
+sequence to TokenSpeed's page-planar cache and per-request block tables.
+The Ascend SWA prefill transform adapts the RMSNorm, RoPE and FP8 routines
+from deepinfer/model_executor/layers/tilelang_ops/asc/{fused_transform,kv_quant}.py
+at revision 700814822b63fd04b73146b7deb346380cd90351. TokenSpeed supplies
+its mapped workspace and planar page addressing.
+The full Apache License, Version 2.0 is included below.
+
 Notice for deepseek-ai/DeepEP
 -------------------------------
 MIT License
@@ -120,6 +132,9 @@ Notice for SGLang
 Apache License, Version 2.0
 
 Copyright 2023-2024 SGLang Team
+
+The CuTe DSL fused NVFP4 routing frontend adapts the cluster routing algorithm
+from SGLang q38_fused_routing.cuh (c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd).
 
 The TRT-LLM W13 SwiGLU epilogue in tokenspeed_kernel/thirdparty/flashinfer/cute_dsl_trtllm_fc1.py
 adapts nvfp4_cute_prefill_trtllm.py at c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd.

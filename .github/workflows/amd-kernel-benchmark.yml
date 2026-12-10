@@ -16,8 +16,7 @@ on:
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/amd-kernel-benchmark.yml"
-      - ".github/workflows/ci-pipeline.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/actions/run-arc/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -32,38 +31,101 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pipeline:
+  plan:
     # Run for pull requests, or for push/manual events in the official
     # repository or a repository whose full name matches TOKENSPEED_CI_REPOSITORY.
     if: |
       github.event_name == 'pull_request' ||
       github.repository == 'lightseekorg/tokenspeed' ||
       github.repository == vars.TOKENSPEED_CI_REPOSITORY
-    uses: ./.github/workflows/ci-pipeline.yml
-    with:
-      runner_group: amd-mi350
-      stages: kernel-benchmark
-    secrets: inherit
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      kernel_benchmark_matrix: ${{ steps.plan.outputs.kernel_benchmark_matrix }}
+      kernel_benchmark_has_tasks: ${{ steps.plan.outputs.kernel_benchmark_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-  # The default-branch ruleset requires a check named `finish`. A failed
-  # benchmark, or a failed plan that keeps it from running, blocks merging.
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Plan tasks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+        run: >-
+          python3 test/ci_system/plan.py --runner-group amd-mi350 --stages kernel-benchmark
+          --selector path-filter --model-multi-node exclude
+
+  kernel-benchmark:
+    name: kernel-benchmark / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.kernel_benchmark_has_tasks == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.kernel_benchmark_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+          comparison-base-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || github.sha }}
+          comparison-candidate-ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.event.after || github.sha }}
+
+  # The default-branch ruleset requires a check named `finish`. A stage that
+  # has tasks must succeed; a stage without tasks may only be skipped.
   finish:
     if: |
       always() &&
-      (
-        github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' ||
         github.repository == 'lightseekorg/tokenspeed' ||
-        github.repository == vars.TOKENSPEED_CI_REPOSITORY
-      )
-    needs: pipeline
+        github.repository == vars.TOKENSPEED_CI_REPOSITORY)
+    needs: [plan, kernel-benchmark]
     runs-on: ubuntu-latest
     steps:
       - name: Finish
         env:
-          PIPELINE_RESULT: ${{ needs.pipeline.result }}
+          PLAN: ${{ needs.plan.result }}
+          KERNEL_BENCHMARK: ${{ needs.plan.outputs.kernel_benchmark_has_tasks }}:${{ needs.kernel-benchmark.result }}
         run: |
-          if [[ "$PIPELINE_RESULT" != "success" && "$PIPELINE_RESULT" != "skipped" ]]; then
-            echo "PR Test did not finish successfully: pipeline result=$PIPELINE_RESULT"
+          if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
+            echo "plan did not finish successfully: result=$PLAN"
             exit 1
           fi
+          for stage in KERNEL_BENCHMARK; do
+            expected=${!stage%%:*}
+            result=${!stage#*:}
+            if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
+              echo "$stage did not finish successfully: has_tasks=$expected result=$result"
+              exit 1
+            fi
+          done
           echo "PR Test finished."

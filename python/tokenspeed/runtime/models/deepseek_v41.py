@@ -78,6 +78,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     IndexKeyInput,
     IndexQueryInput,
     allocate_fp8_output,
+    has_canonical_fused_prefill,
     index_query_rope_weights,
     prepare_fused_decode_weights,
     rope_inplace,
@@ -159,6 +160,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.attention.backends import base as attention_base
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
@@ -231,7 +233,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
@@ -313,6 +315,7 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
         # the power-of-two scales in once -- both exact in BF16 -- and run the
         # BF16 GEMM. Costs the FP8 weight size again.
         self.load_as_bf16 = current_platform().is_hopper
+        self.mn_major_query_scales = False
         # Planned with projection_weight_scales: the kernel those scales serve.
         self.fp8_projection_plan: KernelPlan | None = None
 
@@ -410,9 +413,19 @@ class _ReferenceFp8LinearMethod(Fp8LinearMethod):
         prepared = prepare_fp8_projection(layer.weight, layer.weight_scale_inv)
         cached = self.projection_weight_scales
         if cached is None:
+            if (
+                self.mn_major_query_scales
+                and prepared is not None
+                and prepared.dtype == torch.int16
+            ):
+                prepared = _pack_query_weight_scales([layer.weight_scale_inv], None)
             self.projection_weight_scales = prepared
         else:
-            if prepared is None or prepared.shape != cached.shape:
+            if (
+                prepared is None
+                or prepared.shape != cached.shape
+                or prepared.dtype != cached.dtype
+            ):
                 raise ValueError("DeepGEMM projection weight scales changed layout")
             cached.copy_(prepared)
         if self.projection_weight_scales is not None:
@@ -700,11 +713,13 @@ class DeepseekV41RotaryEmbedding(nn.Module):
         )
         self.register_buffer("cos_sin_cache", None, persistent=False)
         self.register_buffer("inverse_cos_sin_cache", None, persistent=False)
+        self.register_buffer("prefill_cos_sin_cache", None, persistent=False)
 
     def _apply(self, fn, *args, **kwargs):
         frequencies = self.inv_freq
         self.inv_freq = frequencies.new_empty(0)
         self.cos_sin_cache = self.inverse_cos_sin_cache = None
+        self.prefill_cos_sin_cache = None
         self._shared_table = None
         super()._apply(fn, *args, **kwargs)
         self.inv_freq = frequencies.to(device=self.inv_freq.device, dtype=torch.float32)
@@ -730,6 +745,34 @@ class DeepseekV41RotaryEmbedding(nn.Module):
                 _ROPE_TABLES[key] = table
             self._shared_table = table
             self.cos_sin_cache, self.inverse_cos_sin_cache = table.unbind(0)
+
+    def prepare_prefill_table(self, device: torch.device) -> torch.Tensor:
+        """Share one forward RoPE table per frequency schedule across V4.1 layers."""
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
+        if (
+            self.prefill_cos_sin_cache is not None
+            and self.prefill_cos_sin_cache.device == device
+        ):
+            return self.prefill_cos_sin_cache
+        key = (self._table_key, device, "prefill")
+        table = _ROPE_TABLES.get(key)
+        if table is None:
+            angles = torch.arange(
+                self.max_positions, device=device, dtype=torch.float32
+            )[:, None] * self.inv_freq.to(device)
+            cosine, sine = angles.cos(), angles.sin()
+            saver = TorchMemorySaverAdapter.create(
+                enable=global_server_args_dict["enable_memory_saver"],
+                device=device.type,
+            )
+            with saver.named_region("attention_state"):
+                table = torch.cat((cosine, sine), dim=-1)
+            _ROPE_TABLES[key] = table
+        self.prefill_cos_sin_cache = table
+        return table
 
     def forward(
         self, x: torch.Tensor, positions: torch.Tensor, inverse: bool
@@ -777,6 +820,10 @@ class DeepseekV41RotaryEmbedding(nn.Module):
         )
 
 
+def _uses_mhc_kernels(x: torch.Tensor) -> bool:
+    return x.is_cuda or (x.device.type == "npu" and current_platform().is_ascend_950)
+
+
 def v41_hc_mixes(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -787,7 +834,7 @@ def v41_hc_mixes(
     sinkhorn_iters: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Derive pre/post/comb from the full HC stream; comb is [input HC, output HC]."""
-    if x.is_cuda:
+    if _uses_mhc_kernels(x):
         from tokenspeed_kernel.ops.residual import mhc_mixes
 
         return mhc_mixes(x, weight, scale, base, norm_eps, hc_eps, sinkhorn_iters)
@@ -810,7 +857,7 @@ def v41_hc_mixes(
 
 def v41_hc_pre(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     """Collapse copies with the PREVIOUS sublayer's pre-mix, accumulating FP32."""
-    if not x.is_cuda:
+    if not _uses_mhc_kernels(x):
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
     from tokenspeed_kernel.ops.residual import mhc_apply_pre
 
@@ -821,7 +868,7 @@ def v41_hc_post(
     x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
 ) -> torch.Tensor:
     """Apply the current sublayer's post/comb, summing input—not output—HC copies."""
-    if not x.is_cuda:
+    if not _uses_mhc_kernels(x):
         mixed = (comb.unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(-3)
         return (post.unsqueeze(-1) * x.float().unsqueeze(-2) + mixed).to(x.dtype)
     from tokenspeed_kernel.ops.residual import mhc_post
@@ -830,7 +877,7 @@ def v41_hc_post(
 
 
 def _v41_hc_input(x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
-    if not x.is_cuda:
+    if not _uses_mhc_kernels(x):
         return _norm(v41_hc_pre(x, pre), norm)
     from tokenspeed_kernel.ops.residual import mhc_apply_pre
 
@@ -1275,8 +1322,11 @@ def prepare_v41_all_reduce_buffers(
 def _v41_hc_input_fp8(
     x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """HC input, plus its group-32 FP8 codes and scales on CDNA4/5 (else None)."""
-    if not (x.is_cuda and (current_platform().is_cdna4 or current_platform().is_cdna5)):
+    """Return the normalized input and group-32 codes when the backend supplies them."""
+    if not (
+        (x.is_cuda and (current_platform().is_cdna4 or current_platform().is_cdna5))
+        or (x.device.type == "npu" and current_platform().is_ascend_950)
+    ):
         return _v41_hc_input(x, pre, norm), None, None
     return mhc_apply_pre_quantize_fp8(x, pre, norm.weight, norm.variance_epsilon)
 
@@ -1468,8 +1518,12 @@ class DeepseekV41Indexer(nn.Module):
             weights = precomputed_weights
         return self.query_from_projections(q, weights, positions, rotary)
 
-    def query_from_projections(self, q, weights, positions, rotary):
+    def query_from_projections(
+        self, q, weights, positions, rotary, prefill_cos_sin=None
+    ):
         q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+        if prefill_cos_sin is not None:
+            return IndexQueryInput(q, positions, prefill_cos_sin, self.scale), weights
         if (
             q.is_cuda
             and current_platform().is_blackwell
@@ -1503,10 +1557,15 @@ class DeepseekV41Indexer(nn.Module):
         latent: torch.Tensor,
         positions: torch.Tensor,
         rotary: DeepseekV41RotaryEmbedding,
+        prefill_cos_sin: torch.Tensor | None = None,
     ) -> torch.Tensor | IndexKeyInput:
         if self.wk is None:
             raise RuntimeError("Only a KV owner can project index keys")
         key, _ = self.wk(latent, block_scale=None, output_dtype=None)
+        if prefill_cos_sin is not None:
+            return IndexKeyInput(
+                key, self.k_norm.weight, prefill_cos_sin, self.k_norm.variance_epsilon
+            )
         if (
             key.is_cuda
             and current_platform().is_blackwell
@@ -1572,6 +1631,47 @@ def _join_projection_rows(first, second, joined):
     return joined
 
 
+def _pack_query_weight_scales(canonical, packed):
+    """Refresh Ascend DeepGEMM's MN-major UE8M0 pairs at a stable address."""
+    words = [scale.view(torch.int16) for scale in canonical]
+    rows = sum(word.shape[0] for word in words)
+    if packed is None or packed.stride() != (1, rows):
+        packed = torch.empty_strided(
+            (rows, words[0].shape[1]),
+            (1, rows),
+            device=words[0].device,
+            dtype=torch.int16,
+        )
+    for dst, src in zip(
+        packed.split([word.shape[0] for word in words]), words, strict=True
+    ):
+        dst.copy_(src)
+    return packed
+
+
+def _refresh_output_projection_scales(prepared, cached):
+    """Keep output projection scales at the graph's address across weight updates."""
+    if cached is None:
+        if prepared.dtype != torch.int16:
+            return prepared
+        # The selected Ascend projection exposes canonical pairs as an int16
+        # view. Its GEMM reads pairs in MN-major order for each weight group.
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=prepared.device.type,
+        )
+        with saver.named_region("attention_state"):
+            cached = torch.empty_like(
+                prepared.transpose(-1, -2), memory_format=torch.contiguous_format
+            ).transpose(-1, -2)
+    cached.copy_(prepared)
+    return cached
+
+
 class DeepseekV41Attention(nn.Module):
     def __init__(
         self,
@@ -1623,6 +1723,10 @@ class DeepseekV41Attention(nn.Module):
             add_prefix("wq_b", prefix),
             mapping,
         )
+        if isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod):
+            self.wq_b.quant_method.mn_major_query_scales = (
+                mapping.attn.head_tp_size == 1
+            )
         self.kv_norm = RMSNorm(config.head_dim, eps=config.rms_norm_eps).to(
             dtype=torch.bfloat16
         )
@@ -1638,6 +1742,14 @@ class DeepseekV41Attention(nn.Module):
             and (config.head_dim, config.qk_rope_head_dim) == (512, 64)
             and has_grouped_fp8_projection(
                 self.attn_sink.device, config.o_lora_rank, wo_a_input
+            )
+        )
+        self.canonical_prefill = (
+            self.wo_a_fp8
+            and self.mapping.attn.head_tp_size == 1
+            and self.mapping.attn.kvp_size == 1
+            and has_canonical_fused_prefill(
+                self.attn_sink.device, self.n_local_heads, self.n_local_groups
             )
         )
         self.wo_a = _column(
@@ -1722,27 +1834,27 @@ class DeepseekV41Attention(nn.Module):
 
     def prepare_joint_query(self):
         """Main and index Q consume the same normalized latent on unpartitioned rows."""
-        if self.indexer is None or self.mapping.attn.head_tp_size != 1:
+        if (
+            self.mapping.attn.head_tp_size != 1
+            or self.indexer is None
+            or not all(
+                isinstance(method, _ReferenceFp8LinearMethod)
+                and method.projection_weight_scales is not None
+                and method.projection_weight_scales.dtype == torch.int16
+                for method in (self.wq_b.quant_method, self.indexer.wq_b.quant_method)
+            )
+        ):
+            if self.joint_q_weight is not None:
+                # A graph may still reference the prepared operand at its old address.
+                raise ValueError("V4.1 joint Q projection layout changed after loading")
             return
         main, index = self.wq_b, self.indexer.wq_b
-        for layer in (main, index):
-            method = layer.quant_method
-            if not isinstance(method, _ReferenceFp8LinearMethod):
-                return
-            scales = method.projection_weight_scales
-            if scales is None or scales.dtype != torch.int16:
-                return
         self.joint_q_weight = _join_projection_rows(
             main.weight, index.weight, self.joint_q_weight
         )
-        self.joint_q_scales = _join_projection_rows(
-            main.weight_scale_inv, index.weight_scale_inv, self.joint_q_scales
+        self.joint_q_scales = _pack_query_weight_scales(
+            [main.weight_scale_inv, index.weight_scale_inv], self.joint_q_scales
         )
-        # Individual GEMMs used for row-partitioned work read the same storage.
-        for layer in (main, index):
-            layer.quant_method.projection_weight_scales = layer.weight_scale_inv.view(
-                torch.int16
-            )
 
     def prepare_joint_compressor(self):
         if (
@@ -1771,11 +1883,15 @@ class DeepseekV41Attention(nn.Module):
         )
         return compressor, weights.bfloat16()
 
-    def _project_joint_query(self, latent):
-        codes, scales = quantize_grouped_fp8_projection_input(latent.unsqueeze(1))
+    def _project_joint_query(self, latent, block_scale=None):
+        if block_scale is None:
+            codes, scales = quantize_grouped_fp8_projection_input(latent.unsqueeze(1))
+            codes, scales = codes.squeeze(1), scales.squeeze(1)
+        else:
+            codes, scales = latent, block_scale.view(torch.int16)
         output = fp8_projection(
-            codes.squeeze(1),
-            scales.squeeze(1),
+            codes,
+            scales,
             self.joint_q_weight,
             self.joint_q_scales.view(torch.int16),
             None,
@@ -1818,10 +1934,7 @@ class DeepseekV41Attention(nn.Module):
         )
         if prepared is None:
             raise RuntimeError("No grouped FP8 kernel serves the FP8 wo_a weights")
-        if self.wo_a_scales is None:
-            self.wo_a_scales = prepared
-        else:
-            self.wo_a_scales.copy_(prepared)
+        self.wo_a_scales = _refresh_output_projection_scales(prepared, self.wo_a_scales)
         self._wo_a_grouped_plan = plan_fp8_projection(
             mode="grouped_fp8_projection",
             output_dim=self.o_lora_rank,
@@ -1846,10 +1959,10 @@ class DeepseekV41Attention(nn.Module):
             )
         if self.wo_b_fp8 is None:
             self.wo_b_fp8 = prepared is not None
-            self.wo_b_scales = prepared
-        else:
-            self.wo_b_scales.copy_(prepared)
         if self.wo_b_fp8:
+            self.wo_b_scales = _refresh_output_projection_scales(
+                prepared, self.wo_b_scales
+            )
             self._wo_a_grouped_fp8_plan = plan_fp8_projection(
                 mode="grouped_fp8_projection_fp8",
                 output_dim=self.o_lora_rank,
@@ -2070,9 +2183,27 @@ class DeepseekV41Attention(nn.Module):
                 pair_plan=stage.pairs if stage is not None else None,
                 projected=projected,
             )
-        index_k = self.indexer.key(latent, row_positions, self.rotary_emb)
-        main_rope_cache = None
+        prefill_table = None
         if (
+            latent.device.type == "npu"
+            and current_platform().is_ascend_950
+            and mode.is_extend()
+            and not mode.is_mixed()
+            and self.rotary_emb.dim == 64
+            and latent.dtype == torch.bfloat16
+            and backend.index_format == "index"
+            and backend.global_format == "global"
+        ):
+            prefill_table = self.rotary_emb.prepare_prefill_table(latent.device)
+        index_k = (
+            self.indexer.key(latent, row_positions, self.rotary_emb, prefill_table)
+            if prefill_table is not None
+            else self.indexer.key(latent, row_positions, self.rotary_emb)
+        )
+        main_rope_cache = prefill_table
+        if prefill_table is not None:
+            main_k = latent
+        elif (
             latent.is_cuda
             and current_platform().is_blackwell
             and latent.dtype == torch.bfloat16
@@ -2180,6 +2311,16 @@ class DeepseekV41Attention(nn.Module):
         the encoder has already written.
         """
         backend = ctx.attn_backend
+        if decoder_view is not None and backend.prefill_stage is None:
+            return self._forward_split_prefill(
+                positions,
+                hidden_states,
+                ctx,
+                reduce_output,
+                hidden_codes,
+                hidden_scales,
+                decoder_source=True,
+            )
         if decoder_view is not None or (
             self.fused_q_weight is not None
             and isinstance(backend, DeepseekV41AttentionBackend)
@@ -2192,6 +2333,16 @@ class DeepseekV41Attention(nn.Module):
         ):
             return self._forward_with_prefill_stage(
                 positions, hidden_states, ctx, hidden_codes, hidden_scales
+            )
+        if self._splits_prefill_attention(ctx, hidden_states):
+            return self._forward_split_prefill(
+                positions,
+                hidden_states,
+                ctx,
+                reduce_output,
+                hidden_codes,
+                hidden_scales,
+                decoder_source=False,
             )
 
         # An unprepared CED source narrows between the stage graphs. Other
@@ -2382,9 +2533,230 @@ class DeepseekV41Attention(nn.Module):
             codes, scales, self.fused_wo_a_weight, self.fused_wo_a_scales, None
         )
 
+    def _splits_prefill_attention(self, ctx: ForwardContext, hidden) -> bool:
+        """Whether to split prefill around this layer's attention core.
+
+        Without the fused prefill stage (for example under attention TP
+        above 1), the whole attention would otherwise run as one eager break.
+        """
+        return (
+            is_breakable_capture_active()
+            and ctx.forward_mode.is_extend_or_mixed()
+            and ctx.query_shard is None
+            and not self._uses_fused_attention(ctx)
+            and self.layer_id != self.ced_decoder_start
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape[0] > 0
+            and self.split_prefill_supported(ctx.attn_backend)
+        )
+
+    def split_prefill_supported(self, backend: attention_base.AttentionBackend) -> bool:
+        """Whether _forward_split_prefill serves this layer on ``backend``."""
+        platform = current_platform()
+        return (
+            self.fused_q_weight is None
+            and self.mapping.attn.kvp_size == 1
+            and isinstance(backend, DeepseekV41AttentionBackend)
+            and len(backend.spec.indexer_query_group) == 1
+            and len(backend.spec.attention_query_group) == 1
+            and (self.head_dim, self.rotary_emb.dim) == (512, 64)
+            and (platform.is_cdna4 or platform.is_cdna5)
+            and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
+        )
+
+    def _forward_split_prefill(
+        self,
+        positions,
+        hidden,
+        ctx,
+        reduce_output,
+        hidden_codes,
+        hidden_scales,
+        decoder_source,
+    ):
+        """Capture token-local projections around an eager attention core.
+
+        ``decoder_source`` runs the CED source on the decoder's retained rows;
+        the encoder already wrote its global KV.
+        """
+        qkv = self._project_qkv(hidden, hidden_codes, hidden_scales)
+        qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        indexer = self.indexer
+        index_fp8 = indexer is not None and isinstance(
+            indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+        )
+        qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
+            qr,
+            self.q_norm.weight,
+            self.q_norm.variance_epsilon,
+            scale_layout=self._q_scale_layout(None, False),
+            return_normalized=indexer is not None and not index_fp8,
+            override=None,
+            solution="triton",
+            plan=self._q_norm_quant_plan,
+        )
+        out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
+        q, _ = self.wq_b(q_input, block_scale=q_scale, output_dtype=out_dtype)
+        self.rotary_emb._prepare_cache(hidden.device)
+        q = self.rotary_emb.apply_owned(
+            q.unflatten(-1, (self.n_local_heads, self.head_dim)), positions, False
+        )
+        index_q = index_weights = None
+        if indexer is not None:
+            # A captured bucket also serves histories that need the scores.
+            index_q, index_weights = indexer(
+                hidden,
+                q_input if index_fp8 else qr,
+                q_scale if index_fp8 else None,
+                positions,
+                self.rotary_emb,
+                precomputed_weights=None,
+            )
+        out = self._prefill_attention_core(
+            hidden, q, swa, index_q, index_weights, ctx, decoder_source
+        )
+        return self._project_output(out, positions, reduce_output)
+
+    @break_point
+    def _write_source_kv(self, hidden, ctx):
+        """Write the CED source's global KV for every live encoder row."""
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        meta = backend.query_metadata(mode)
+        live = meta.positions.numel()
+        if mode.is_idle() or live == 0:
+            return
+        self._write_global_kv(
+            hidden[:live],
+            meta.positions,
+            meta.request_indices,
+            backend,
+            mode,
+            key_rows=None,
+            precomputed_latent=None,
+        )
+
+    @break_point
+    def _prefill_attention_core(
+        self, hidden, q, swa, index_q, index_weights, ctx, decoder_source
+    ):
+        """Select and attend for the live rows.
+
+        Writes their global KV first unless ``decoder_source`` is set; the
+        decoder-run CED source reuses the KV the encoder wrote.
+        """
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        meta = (
+            backend.decoder_view().metadata
+            if decoder_source
+            else _row_plan(self.layer_id, self.ced_decoder_start, ctx).source
+        )
+        positions, requests = meta.positions, meta.request_indices
+        live = positions.numel()
+        hidden, q, swa, index_q, index_weights = slice_to_real_tokens(
+            live, hidden, q, swa, index_q, index_weights
+        )
+        if mode.is_idle() or live == 0:
+            return q[:0]
+        if not decoder_source:
+            self._write_global_kv(
+                hidden,
+                positions,
+                requests,
+                backend,
+                mode,
+                key_rows=None,
+                precomputed_latent=None,
+            )
+        if index_q is not None and not backend.indexer_needs_scores(
+            self.layer_id, positions, requests, mode
+        ):
+            index_q = index_weights = None
+        out = backend.forward_v41(
+            q,
+            swa,
+            layer_id=self.layer_id,
+            positions=positions,
+            request_indices=requests,
+            forward_mode=mode,
+            index_q=index_q,
+            index_weights=index_weights,
+            attn_sink=self._kernel_attn_sink(),
+            softmax_scale=self.head_dim**-0.5,
+            index_process_group=None,
+            swa_rope_cache=self.rotary_emb.cos_sin_cache,
+            swa_norm_weight=self.kv_norm.weight,
+            swa_norm_eps=self.kv_norm.variance_epsilon,
+            out_rope_cache=self._out_rope_cache(q),
+            fused_decode_groups=None,
+            key_rows=None,
+        )
+        return out[:, : self.n_local_heads].contiguous()
+
+    def _out_rope_cache(self, q):
+        # CDNA4/5 rotate the attention output back inside the attention kernel.
+        platform = current_platform()
+        if q.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
+            return self.rotary_emb.inverse_cos_sin_cache
+        return None
+
+    def _project_output(self, out, positions, reduce_output):
+        """Project BF16 attention rows through wo_a and wo_b.
+
+        ``out`` is [T, local heads, 512].
+        """
+        weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
+        target = None
+        if self.mapping.attn.head_tp_size > 1:
+            target = _all_reduce_output(
+                (out.shape[0], self.wo_b.output_size),
+                out,
+                self.mapping.attn.head_tp_group,
+            )
+        method = self.wo_b.quant_method
+        if self.wo_a_fp8:
+            # One kernel undoes RoPE and casts every 32 channels to FP8, as the
+            # reference rounds o before wo_a. Only CDNA attention rotates back
+            # itself, and no grouped FP8 kernel serves CDNA.
+            codes, scales = self.rotary_emb.inverse_quantize_grouped(
+                out, positions, self.n_local_groups
+            )
+            out = self._project_fp8(codes, scales, weight, self.wo_a_scales, target)
+        else:
+            if self._out_rope_cache(out) is None:
+                out = self.rotary_emb.apply_owned(out, positions, True)
+            grouped = out.reshape(out.shape[0], self.n_local_groups, -1)
+            if (
+                grouped.is_cuda
+                and (current_platform().is_cdna4 or current_platform().is_cdna5)
+                and isinstance(method, _ReferenceFp8LinearMethod)
+                and method.prepared_weight_scales is None
+            ):
+                # wo_b's group-32 activation quantization runs in wo_a's epilogue.
+                codes, scales = grouped_bf16_projection_quantize_fp8(grouped, weight)
+                out, _ = self.wo_b(codes, scale=scales, out=target)
+            else:
+                out = grouped_bf16_projection(grouped, weight, None, None).flatten(1)
+                out, _ = self.wo_b(out, scale=None, out=target)
+        if self.mapping.attn.head_tp_size > 1 and reduce_output:
+            out = all_reduce(
+                out,
+                group=self.mapping.attn.head_tp_group,
+                backend=None,
+                op=torch.distributed.ReduceOp.SUM,
+            )
+        return out
+
     def write_prefill_kv(self, hidden, ctx):
-        """Publish live global and index K using the encoder stage's write slots."""
+        """Publish live global and index K for the CED source.
+
+        Uses the encoder stage's write slots, or the source-KV break when no
+        fused stage exists (attention TP).
+        """
         stage = ctx.attn_backend.prefill_stage
+        if stage is None:
+            self._write_source_kv(hidden, ctx)
+            return
         self._write_global_kv(
             hidden,
             stage.positions[: hidden.shape[0]],
@@ -2493,6 +2865,15 @@ class DeepseekV41Attention(nn.Module):
                 scrub_padding_tail(0, handoff_codes, handoff_scales)
                 return None
             return hidden_states[:0]
+        # Canonical weights can keep the ordinary Q/indexer projection. Only the
+        # pure prefill workspace has the KV layout consumed by this fused kernel.
+        canonical_prefill = (
+            self.canonical_prefill
+            and mode.is_extend()
+            and ctx.query_shard is None
+            and backend.supports_fused_prefill
+        )
+        fused_output = fused_decode or canonical_prefill
         qkv = self._project_qkv(hidden_states, hidden_codes, hidden_scales)
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
         index_q, index_weights, index_group, prepared = None, None, None, None
@@ -2515,7 +2896,11 @@ class DeepseekV41Attention(nn.Module):
                 partition = backend.plan_indexer_queries(
                     self.layer_id, positions, requests, mode, index_group
                 )
-        scale_layout = self._q_scale_layout(rows.keep_rows, fused_decode)
+        scale_layout = (
+            ("canonical" if rows.keep_rows is not None else "packed_int16")
+            if canonical_prefill
+            else self._q_scale_layout(rows.keep_rows, fused_decode)
+        )
         need_normalized = (
             (rows.keep_rows is not None)
             or (partition is not None and scale_layout != "canonical")
@@ -2530,12 +2915,17 @@ class DeepseekV41Attention(nn.Module):
         )
         if (
             qr.shape[0] > 0
-            and qr.is_cuda
             and qr.dtype == torch.bfloat16
             and (
-                current_platform().is_nvidia
-                or current_platform().is_cdna4
-                or current_platform().is_cdna5
+                canonical_prefill
+                or (
+                    qr.is_cuda
+                    and (
+                        current_platform().is_nvidia
+                        or current_platform().is_cdna4
+                        or current_platform().is_cdna5
+                    )
+                )
             )
             and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
         ):
@@ -2548,7 +2938,7 @@ class DeepseekV41Attention(nn.Module):
                 scale_layout=scale_layout,
                 return_normalized=need_normalized,
                 override=None,
-                solution="triton",
+                solution=None if canonical_prefill else "triton",
                 plan=self._q_norm_quant_plan,
             )
         else:
@@ -2644,7 +3034,13 @@ class DeepseekV41Attention(nn.Module):
                         t.index_select(0, keep) for t in (hidden_states, qr, swa)
                     )
                     if q_scale is not None:
-                        q_input = q_input.index_select(0, keep)
+                        # These are E4M3 codes. Gather the bytes so the same
+                        # operation also works on devices without FP8 index_select.
+                        q_input = (
+                            q_input.view(torch.uint8)
+                            .index_select(0, keep)
+                            .view(q_input.dtype)
+                        )
                         q_scale = q_scale.index_select(0, keep)
                     else:
                         q_input = qr
@@ -2718,12 +3114,27 @@ class DeepseekV41Attention(nn.Module):
                         ):
                             # Both consumers now see exactly the retained query rows.
                             joint_main_q, index_projection = self._project_joint_query(
-                                qr
+                                q_input, q_scale
                             )
                             weights = joint_index_weights
                             if weights is None:
                                 weights, _ = self.indexer.weights_proj(
                                     index_x, block_scale=None, output_dtype=None
+                                )
+                            prefill_table = None
+                            if (
+                                index_projection.device.type == "npu"
+                                and current_platform().is_ascend_950
+                                and mode.is_extend()
+                                and not mode.is_mixed()
+                                and index_projection.dtype
+                                == weights.dtype
+                                == torch.bfloat16
+                                and backend.index_format == "index"
+                                and self.rotary_emb.dim == 64
+                            ):
+                                prefill_table = self.rotary_emb.prepare_prefill_table(
+                                    index_projection.device
                                 )
                             index_q, index_weights = (
                                 self.indexer.query_from_projections(
@@ -2731,6 +3142,11 @@ class DeepseekV41Attention(nn.Module):
                                     weights,
                                     index_positions,
                                     self.rotary_emb,
+                                    **(
+                                        {"prefill_cos_sin": prefill_table}
+                                        if prefill_table is not None
+                                        else {}
+                                    ),
                                 )
                             )
                         elif index_x.shape[0]:
@@ -2791,6 +3207,9 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_weight = self.kv_norm.weight
                 else:
                     swa = _attention_norm(swa, self.kv_norm) if swa.shape[0] else swa
+            elif canonical_prefill:
+                swa_rope_cache = self.rotary_emb.prepare_prefill_table(swa.device)
+                swa_norm_weight = self.kv_norm.weight
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
@@ -2836,7 +3255,7 @@ class DeepseekV41Attention(nn.Module):
                         q, positions, self.rotary_emb.cos_sin_cache, None
                     )
                 )
-            elif not fused_decode and q.shape[0]:
+            elif not fused_output and q.shape[0]:
                 q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
@@ -2889,13 +3308,7 @@ class DeepseekV41Attention(nn.Module):
                             record.candidates.lengths,
                         ):
                             tensor.record_stream(consumer)
-        # CDNA4/5 rotate the attention output back inside the attention kernel.
-        out_rope_cache = (
-            self.rotary_emb.inverse_cos_sin_cache
-            if q.is_cuda
-            and (current_platform().is_cdna4 or current_platform().is_cdna5)
-            else None
-        )
+        out_rope_cache = self._out_rope_cache(q)
         fp8_out = None
         if handoff_codes is not None:
             assert fused_decode and handoff_scales is not None
@@ -2920,7 +3333,12 @@ class DeepseekV41Attention(nn.Module):
             swa_norm_weight=swa_norm_weight,
             swa_norm_eps=self.kv_norm.variance_epsilon,
             out_rope_cache=out_rope_cache,
-            fused_decode_groups=self.n_local_groups if fused_decode else None,
+            fused_decode_groups=(self.n_local_groups if fused_output else None),
+            prefill_query_rope_cache=(
+                self.rotary_emb.prepare_prefill_table(q.device)
+                if canonical_prefill
+                else None
+            ),
             key_rows=query_gather,
             fp8_out=fp8_out,
         )
@@ -2928,54 +3346,18 @@ class DeepseekV41Attention(nn.Module):
             return None
         if q.shape[0] == 0:
             return hidden_states[:0]
-        if fused_decode:
-            codes, scales = out
-            weight, weight_scales = self.fused_wo_a_weight, self.fused_wo_a_scales
-        else:
-            out = out[:, : self.n_local_heads]
-            weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
-            weight_scales = self.wo_a_scales
-        target = None
-        if self.mapping.attn.head_tp_size > 1:
-            target = _all_reduce_output(
-                (out.shape[0], self.wo_b.output_size),
-                out,
-                self.mapping.attn.head_tp_group,
+        if not fused_output:
+            return self._project_output(
+                out[:, : self.n_local_heads], positions, reduce_output
             )
-        method = self.wo_b.quant_method
-        if self.wo_a_fp8:
-            # One kernel undoes RoPE and casts every 32 channels to FP8, as the
-            # reference rounds o before wo_a. Only CDNA attention rotates back
-            # itself, and no grouped FP8 kernel serves CDNA.
-            if not fused_decode:
-                codes, scales = self.rotary_emb.inverse_quantize_grouped(
-                    out, positions, self.n_local_groups
-                )
-            out = self._project_fp8(codes, scales, weight, weight_scales, target)
-        else:
-            if out_rope_cache is None:
-                out = self.rotary_emb.apply_owned(out, positions, True)
-            grouped = out.reshape(out.shape[0], self.n_local_groups, -1)
-            if (
-                grouped.is_cuda
-                and (current_platform().is_cdna4 or current_platform().is_cdna5)
-                and isinstance(method, _ReferenceFp8LinearMethod)
-                and method.prepared_weight_scales is None
-            ):
-                # wo_b's group-32 activation quantization runs in wo_a's epilogue.
-                codes, scales = grouped_bf16_projection_quantize_fp8(grouped, weight)
-                out, _ = self.wo_b(codes, scale=scales, out=target)
-            else:
-                out = grouped_bf16_projection(grouped, weight, None, None).flatten(1)
-                out, _ = self.wo_b(out, scale=None, out=target)
-        if self.mapping.attn.head_tp_size > 1 and reduce_output:
-            out = all_reduce(
-                out,
-                group=self.mapping.attn.head_tp_group,
-                backend=None,
-                op=torch.distributed.ReduceOp.SUM,
-            )
-        return out
+        # The fused weights exist only under head TP 1: nothing reduces here.
+        codes, scales = out
+        if canonical_prefill and not fused_decode:
+            weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            return self._project_fp8(codes, scales, weight, self.wo_a_scales, None)
+        return self._project_fp8(
+            codes, scales, self.fused_wo_a_weight, self.fused_wo_a_scales, None
+        )
 
     def _project_fp8(self, codes, scales, weight, weight_scales, target):
         if self.wo_b_fp8:
@@ -3054,6 +3436,9 @@ class DeepseekV41MoE(DeepseekV4MoE):
             expert_config.n_shared_experts = None
         super().__init__(
             expert_config, mapping, quant_config, layer_index, prefix, aux_stream
+        )
+        self.routed_fp8_input_buffers = self.experts.plan.get(
+            "routed_fp8_input_buffers", False
         )
         self.gate.register_parameter("bias_vl", None)
         if padded:
@@ -3320,6 +3705,7 @@ def _v41_hc_post_pre(
     prefer_overlap: bool,
     quantize_fp8: bool,
     fp8_staging: MegaMoEStagingBuffers | None,
+    routed_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
 
@@ -3411,6 +3797,7 @@ def _v41_hc_post_pre(
             sinkhorn_iters,
             norm.weight,
             norm.variance_epsilon,
+            **({"routed_out": routed_out} if routed_out is not None else {}),
         )
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
@@ -3546,6 +3933,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         capture_input: bool,
         engram_prefetch: EngramPrefetch | None,
         decoder_view: V41DecoderView | None = None,
+        random_route_rows: torch.Tensor | None = None,
+        initial_stream: torch.Tensor | None = None,
     ):
         """Run one decoder layer and optional next-layer Engram row prefetch.
 
@@ -3645,6 +4034,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 capture_input=capture_input,
                 decoder_view=decoder_view,
                 partial_output=False,
+                initial_stream=initial_stream,
             )
         )
         if rows.keep_rows is not None:
@@ -3655,6 +4045,13 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
             if image_mask is not None:
                 image_mask = image_mask.index_select(0, rows.keep_rows)
+            if random_route_rows is not None:
+                random_route_rows = random_route_rows.index_select(0, rows.keep_rows)
+        routed_out = None
+        if ctx.forward_mode.is_extend() and self.ffn.routed_fp8_input_buffers:
+            # Ascend's expert-owned symmetric buffer has fixed capacity on every rank.
+            codes, scales, _, _ = self.ffn.experts.input_buffers(x.shape[0], x.shape[0])
+            routed_out = codes, scales
         ffn_packed_weight = (
             self.hc_ffn_packed_weight
             if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
@@ -3688,8 +4085,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=prefer_ffn_overlap,
-            quantize_fp8=False,
+            quantize_fp8=routed_out is not None,
             fp8_staging=ffn_staging,
+            routed_out=routed_out,
         )
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
@@ -3745,6 +4143,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 ctx,
                 defer_reduce=defer_moe,
                 staging=None if ffn_quantized is None else ffn_staging,
+                x_quantized=ffn_quantized if routed_out is not None else None,
+                random_route_rows=random_route_rows,
             )
             ffn_pre, post, comb = ffn_mixes
             if ffn_overlap:
@@ -4002,6 +4402,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         capture_input: bool,
         decoder_view: V41DecoderView | None,
         partial_output: bool,
+        initial_stream: torch.Tensor | None = None,
     ):
         """Complete the pending post, then run the attention sublayer.
 
@@ -4068,7 +4469,28 @@ class DeepseekV41DecoderLayer(nn.Module):
             ):
                 # As _v41_hc_input_fp8 below: the launch quantized the input.
                 codes, scales = pending_post.codes, pending_post.scales
-            if x is None:
+            if initial_stream is not None:
+                # First shifted-HC mix is [1, 0, ...]. Engram, when present,
+                # already updated this stream; the next mix is still learned.
+                if isinstance(attn_method, _ReferenceFp8LinearMethod):
+                    x, codes, scales = rmsnorm_quantize_fp8_group32(
+                        initial_stream,
+                        self.attn_norm.weight,
+                        self.attn_norm.variance_epsilon,
+                        scale_layout=(
+                            "packed_int16"
+                            if attn_method.projection_weight_scales is not None
+                            and attn_method.projection_weight_scales.dtype
+                            == torch.int16
+                            else "canonical"
+                        ),
+                        return_normalized=True,
+                        override=None,
+                        solution=None,
+                    )
+                else:
+                    x = _norm(initial_stream, self.attn_norm)
+            elif x is None:
                 if isinstance(
                     self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
                 ):
@@ -4129,6 +4551,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         *,
         defer_reduce: bool,
         staging: MegaMoEStagingBuffers | None,
+        x_quantized=None,
+        random_route_rows=None,
     ):
         """MoE output after its communication.
 
@@ -4153,8 +4577,18 @@ class DeepseekV41DecoderLayer(nn.Module):
                 ctx=ctx if self.ffn.use_mega_moe else None,
                 comm_manager=self.comm_manager if self.ffn.use_mega_moe else None,
                 staging=staging,
+                **({"x_quantized": x_quantized} if x_quantized is not None else {}),
+                **(
+                    {"random_route_rows": random_route_rows}
+                    if random_route_rows is not None
+                    else {}
+                ),
             )
-        if staging is not None:
+        if (
+            staging is not None
+            or x_quantized is not None
+            or random_route_rows is not None
+        ):
             raise ValueError("Pre-staged MoE inputs require expert-owned communication")
         # DP ranks may mix image and text rows. Carry the routing mask in
         # the same gather as the activations; keep the wire width 16B aligned.
@@ -4344,6 +4778,14 @@ class DeepseekV41Model(nn.Module):
         host_table: bool,
     ):
         super().__init__()
+        self.random_prefill_gate = envs.TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE.get()
+        if self.random_prefill_gate and (
+            not get_moe_backend().is_mega_moe()
+            or envs.TOKENSPEED_MOE_ROUTING_SIMULATION.get()
+        ):
+            raise ValueError(
+                "Random prefill MegaGate requires MegaMoE and an unset TOKENSPEED_MOE_ROUTING_SIMULATION"
+            )
         if mapping.pp_size != 1:
             raise NotImplementedError("V4.1 full-prompt baseline requires PP=1")
         # Every GPU serves the same requests: attention TP and the MoE TPxEP
@@ -4673,6 +5115,8 @@ class DeepseekV41Model(nn.Module):
         engram_rows: tuple[torch.Tensor, torch.Tensor] | None,
         *,
         stage_end: int,
+        initial_stream: torch.Tensor | None = None,
+        random_route_rows: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -4702,6 +5146,8 @@ class DeepseekV41Model(nn.Module):
                 ),
                 prefetched=engram_rows,
             )
+            if initial_stream is not None:
+                initial_stream = hidden[:, 0, :]
         following = (
             self.layers[layer.layer_id + 1]
             if layer.layer_id + 1 < len(self.layers)
@@ -4730,6 +5176,9 @@ class DeepseekV41Model(nn.Module):
             state.image_mask,
             ctx,
             pending_post=pending_post,
+            **(
+                {"initial_stream": initial_stream} if initial_stream is not None else {}
+            ),
             # Stage handoffs and Engram require a complete HC stream. Admit
             # deferred reduction only when the next input can consume it fused.
             allow_ffn_reduce_fusion=(
@@ -4745,10 +5194,21 @@ class DeepseekV41Model(nn.Module):
             ),
             capture_input=layer.layer_id in self.dspark_capture_layers,
             engram_prefetch=engram_prefetch,
+            **(
+                {"random_route_rows": random_route_rows}
+                if random_route_rows is not None
+                else {}
+            ),
         )
         if tap is not None:
             captured.append(tap)
         return hidden, pre_mix, pending_post, next_rows
+
+    def _random_route_rows(self, ctx, positions):
+        # One mask per stage; all layers consume it on device, including narrowed rows.
+        if self.random_prefill_gate and ctx.forward_mode.is_extend():
+            return positions >= 0
+        return None
 
     def _prepare_prefill_stage(self, ctx, rows, *, decoder):
         backend = ctx.attn_backend
@@ -4771,19 +5231,28 @@ class DeepseekV41Model(nn.Module):
     def _decoder_starts_at_source(self, ctx: ForwardContext) -> bool:
         """Encoder and decoder must agree on this entry regardless of bucket size."""
         backend = ctx.attn_backend
-        if (
-            not isinstance(backend, DeepseekV41AttentionBackend)
-            or backend.prefill_stage is None
-            or self.ced_decoder_start == len(self.layers)
-        ):
+        if not isinstance(
+            backend, DeepseekV41AttentionBackend
+        ) or self.ced_decoder_start == len(self.layers):
             return False
         source = self.layers[self.ced_decoder_start]
+        if source.engram is not None or source.attn.compress_ratio != 1:
+            return False
+        if backend.prefill_stage is not None:
+            return (
+                source.attn.fused_q_weight is not None
+                and self.mapping.attn.tp_size == 1
+                and self.mapping.dense.tp_size == self.mapping.moe.tp_size == 1
+            )
+        # Attention TP: the decoder graph runs the source on the retained rows
+        # through the split prefill attention.
         return (
-            source.engram is None
-            and source.attn.fused_q_weight is not None
-            and source.attn.compress_ratio == 1
-            and self.mapping.attn.tp_size == 1
-            and self.mapping.dense.tp_size == self.mapping.moe.tp_size == 1
+            not global_server_args_dict["disable_prefill_graph"]
+            and ctx.forward_mode.is_extend_or_mixed()
+            and ctx.query_shard is None
+            and not self.mapping.attn.has_dp
+            and self.mapping.attn.tp_size > 1
+            and source.attn.split_prefill_supported(backend)
         )
 
     def encoder_forward(
@@ -4826,21 +5295,40 @@ class DeepseekV41Model(nn.Module):
                 raise ValueError(
                     "Engram prepared hashes/mask have the wrong shape or dtype"
                 )
-        h = (
-            self.embed_tokens(input_ids, query_shard=ctx.query_shard)
+        # Distributed or quantized embedding must complete its own lookup before
+        # mHC. The replicated dense table can gather directly into the streams.
+        table = (
+            self.embed_tokens.replicated_dense_table()
             if input_embeds is None
-            else input_embeds
+            and input_ids.device.type == "npu"
+            and current_platform().is_ascend_950
+            else None
         )
-        if h.shape != (input_ids.numel(), self.config.hidden_size):
-            raise ValueError("V4.1 input embeddings have the wrong shape")
-        if h.is_cuda:
-            from tokenspeed_kernel.ops.residual import mhc_init
+        if table is not None:
+            from tokenspeed_kernel.ops.residual import mhc_embedding
 
-            h, pre_mix = mhc_init(h, self.config.hc_mult)
+            h, pre_mix = mhc_embedding(
+                table,
+                input_ids,
+                self.config.hc_mult,
+                self.embed_tokens.num_embeddings_padded,
+            )
         else:
-            h = h.unsqueeze(1).repeat(1, self.config.hc_mult, 1)
-            pre_mix = torch.zeros(h.shape[:2], dtype=torch.float32, device=h.device)
-            pre_mix[:, 0] = 1
+            h = (
+                self.embed_tokens(input_ids, query_shard=ctx.query_shard)
+                if input_embeds is None
+                else input_embeds
+            )
+            if h.shape != (input_ids.numel(), self.config.hidden_size):
+                raise ValueError("V4.1 input embeddings have the wrong shape")
+            if _uses_mhc_kernels(h):
+                from tokenspeed_kernel.ops.residual import mhc_init
+
+                h, pre_mix = mhc_init(h, self.config.hc_mult)
+            else:
+                h = h.unsqueeze(1).repeat(1, self.config.hc_mult, 1)
+                pre_mix = torch.zeros(h.shape[:2], dtype=torch.float32, device=h.device)
+                pre_mix[:, 0] = 1
         state = V41RowState(
             h, pre_mix, positions, image_mask, hashes, engram_token_mask, []
         )
@@ -4848,6 +5336,7 @@ class DeepseekV41Model(nn.Module):
         pending_post = None
         join = self._joins_stages(ctx, input_ids.numel(), image_mask)
         engram_rows = None
+        random_route_rows = self._random_route_rows(ctx, positions)
         for layer in self.layers[: self.ced_decoder_start]:
             h, pre_mix, pending_post, engram_rows = self._run_layer(
                 layer,
@@ -4859,6 +5348,14 @@ class DeepseekV41Model(nn.Module):
                 pending_post,
                 engram_rows,
                 stage_end=len(self.layers) if join else self.ced_decoder_start,
+                initial_stream=(
+                    h[:, 0, :]
+                    if layer.layer_id == 0
+                    and h.device.type == "npu"
+                    and current_platform().is_ascend_950
+                    else None
+                ),
+                random_route_rows=random_route_rows,
             )
         if isinstance(pending_post, V41HCJoined):
             state.pending = pending_post
@@ -4944,6 +5441,7 @@ class DeepseekV41Model(nn.Module):
                     if self._joins_stages(ctx, state.rows, state.image_mask)
                     else start + 1
                 ),
+                random_route_rows=self._random_route_rows(ctx, state.positions),
             )
             carry = None
             if isinstance(pending_post, V41HCJoined):
@@ -5002,6 +5500,7 @@ class DeepseekV41Model(nn.Module):
             )
             return hidden, captured
         ctx.attn_backend.begin_indexer_stage()
+        random_route_rows = self._random_route_rows(ctx, state.positions)
         pending_post = state.pending
         engram_rows = None
         if self._decoder_starts_at_source(ctx):
@@ -5021,6 +5520,11 @@ class DeepseekV41Model(nn.Module):
                         start + 1, state, stage_end=len(self.layers)
                     ),
                     decoder_view=ctx.attn_backend.decoder_view(),
+                    **(
+                        {"random_route_rows": random_route_rows}
+                        if random_route_rows is not None
+                        else {}
+                    ),
                 )
                 if post is not None:
                     h = post.finish(h)
@@ -5039,6 +5543,7 @@ class DeepseekV41Model(nn.Module):
                         pending_post,
                         engram_rows,
                         stage_end=len(self.layers),
+                        random_route_rows=random_route_rows,
                     )
                 if isinstance(pending_post, V41HCJoined):
                     # The last launch ended with the final norm.
@@ -5219,6 +5724,27 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
             tuple[torch.device, int, int], torch.Tensor | None
         ] = {}
 
+    @staticmethod
+    def _ascend_fp32_head(weight: torch.Tensor) -> bool:
+        return (
+            weight.device.type == "npu"
+            and current_platform().is_ascend_950
+            and weight.dtype == torch.bfloat16
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        )
+
+    def sampled_shard_dtype(self, lm_head):
+        if self._ascend_fp32_head(lm_head.weight):
+            return torch.float32
+        return super().sampled_shard_dtype(lm_head)
+
+    def _dense_logits_matmul(self, hidden_states: torch.Tensor, weight: torch.Tensor):
+        if self._ascend_fp32_head(weight):
+            # The V4.1 Ascend head produces FP32 logits, including a local
+            # vocabulary shard. Keep the usual vendor-specific GEMM selection.
+            return dsv4_linear_fp32(hidden_states, weight, override=None, solution=None)
+        return super()._dense_logits_matmul(hidden_states, weight)
+
     def _project_logits(
         self,
         hidden_states: torch.Tensor,
@@ -5248,10 +5774,13 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
             )
         indices = self._blocked_token_indices[key]
         if indices is not None:
-            blocked = indices.view(*([1] * (logits.ndim - 1)), -1).expand(
-                *logits.shape[:-1], -1
-            )
-            logits.scatter_(-1, blocked, float("-inf"))
+            if logits.device.type == "npu":
+                logits.index_fill_(-1, indices, float("-inf"))
+            else:
+                blocked = indices.view(*([1] * (logits.ndim - 1)), -1).expand(
+                    *logits.shape[:-1], -1
+                )
+                logits.scatter_(-1, blocked, float("-inf"))
         return logits
 
 

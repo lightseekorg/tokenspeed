@@ -939,8 +939,22 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     tokens_per_rank = 64
     scattered = [tokens_per_rank] * world_size
     inp = torch.randn(tokens_per_rank, hidden_size, dtype=torch.bfloat16, device=device)
+    expected = torch.empty(
+        tokens_per_rank * world_size, hidden_size, dtype=inp.dtype, device=device
+    )
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
     result = token_all_gather(inp, group, scattered_num_tokens=scattered)
-    assert result.shape[0] == tokens_per_rank * world_size
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    # The gathered rows own their storage after the caller reuses its input.
+    inp.zero_()
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = token_all_gather(inp, group, scattered_num_tokens=scattered)
+    inp.fill_(rank + 1)
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
+    graph.replay()
+    assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
 
     # Even reduce_scatter
     total_tokens = tokens_per_rank * world_size

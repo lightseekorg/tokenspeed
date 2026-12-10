@@ -67,6 +67,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    OrdinaryRecipe,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
     cache_field_placement,
@@ -143,6 +146,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -806,6 +810,17 @@ def _create_attn_config(
     # composed into config.components (consumers look them up by class via
     # ``component()``).
     linear_attn = _linear_attn_component(server_args, model_config, is_draft)
+    if not is_draft:
+        history_capacity = server_args.resolve_linear_attn_history_capacity(
+            resolve_model_linear_attention(model_config)
+            if linear_attn is not None
+            else None
+        )
+        if history_capacity is not None:
+            assert linear_attn is not None
+            linear_attn = dataclasses.replace(
+                linear_attn, history_capacity=history_capacity
+            )
     if linear_attn is not None:
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
@@ -1733,6 +1748,8 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=draft_model_config is None
+        and type(recipe) is OrdinaryRecipe,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),
