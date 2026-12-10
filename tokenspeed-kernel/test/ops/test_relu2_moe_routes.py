@@ -25,6 +25,7 @@ from tokenspeed_kernel.ops.moe._triton.relu2 import (
     _expert_norm_combine,
     _route_projection,
 )
+from torch.nn import functional as F
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
@@ -49,8 +50,6 @@ def _weights(experts, n, k, packed):
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_relu2_routes_and_per_expert_norm(packed):
-    from torch.nn import functional as F
-
     torch.manual_seed(824)
     experts, hidden, intermediate, top_k = 3, 96, 64, 3
     up, up_scale, up_ref = _weights(experts, intermediate, hidden, packed)

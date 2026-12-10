@@ -49,6 +49,15 @@ def _route_projection(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
+    """Project local expert routes and store each result at its original route index.
+
+    SortedRoutes lists flattened route indices in order of global expert ID.
+    ExpertStarts[e] and ExpertStarts[e + 1] delimit local expert e's slice
+    of that list. TileEnds[e] is its exclusive end in the grid of BLOCK_M-row tiles.
+    Route r reads X[r // ROUTES_PER_INPUT]. The up projection shares each input
+    row across top_k routes and applies squared ReLU after BF16 rounding.
+    The down projection reads one activation row per route and writes the linear result.
+    """
     tile = tl.program_id(0).to(tl.int64)
     experts = tl.arange(0, BLOCK_E)
     tile_ends = tl.load(TileEnds + experts, mask=experts < EXPERTS, other=0)
