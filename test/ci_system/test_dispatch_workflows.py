@@ -138,16 +138,10 @@ def test_amd_workflow_builds_architecture_matrices(
         sorted(paths),
         False,
         REPO_ROOT,
+        None,
+        None,
+        "exclude",
     )
-    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
-    for key in values:
-        assert shared["plan"]["outputs"][key] == f"${{{{ steps.plan.outputs.{key} }}}}"
-    for stage in stages:
-        key = stage.replace("-", "_")
-        assert f"needs.plan.outputs.{key}_has_tasks == 'true'" in shared[stage]["if"]
-        assert shared[stage]["with"]["matrix"] == (
-            f"${{{{ needs.plan.outputs.{key}_matrix }}}}"
-        )
     full = group in full_groups
     imports = group in import_groups
     matrices = {
@@ -169,25 +163,6 @@ def test_amd_workflow_builds_architecture_matrices(
         assert [entry["config"] for entry in matrices["import-check"]] == [
             f"test/ci/ut/import-tokenspeed-kernel-{suffix}.yaml"
         ]
-
-
-@pytest.mark.parametrize("name", ["amd-mi350-tests.yml", "amd-mi450-tests.yml"])
-@pytest.mark.parametrize(
-    ("result", "passes"),
-    [("success", True), ("skipped", True), ("failure", False), ("cancelled", False)],
-)
-def test_amd_finish_follows_the_pipeline_result(tmp_path, name, result, passes):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
-    assert workflow["jobs"]["finish"]["needs"] == "pipeline"
-    step = workflow["jobs"]["finish"]["steps"][0]
-    completed = subprocess.run(
-        ["bash", "-c", step["run"]],
-        cwd=tmp_path,
-        env={**os.environ, "PIPELINE_RESULT": result},
-        capture_output=True,
-        text=True,
-    )
-    assert (completed.returncode == 0) == passes, completed.stdout
 
 
 def run_slurm_dispatch_script(
@@ -513,6 +488,33 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         assert sorted(parts) == [(i, size) for i in range(size)], label
 
 
+@pytest.mark.parametrize(
+    ("event_name", "event", "raises"),
+    [
+        ("workflow_dispatch", {"inputs": {"trigger": "manual"}}, True),
+        ("pull_request", {"pull_request": {"number": 1, "draft": True}}, False),
+    ],
+)
+def test_plan_fails_when_an_external_selection_finds_no_task(event_name, event, raises):
+    arguments = (
+        "npu",
+        ["kernel-benchmark"],
+        event_name,
+        event,
+        [],
+        False,
+        REPO_ROOT,
+        None,
+        True,
+        "exclude",
+    )
+    if raises:
+        with pytest.raises(ValueError, match="has no task"):
+            plan.plan(*arguments)
+    else:
+        assert plan.plan(*arguments)["kernel_benchmark_has_tasks"] == "false"
+
+
 def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     # AMD Tests keeps unit and model tests; the benchmark lives in a separate
     # workflow so it starts alongside unit tests and completes on its own.
@@ -525,21 +527,17 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     assert workflow["name"] == "AMD Kernel Benchmark"
     triggers = workflow.get("on") or workflow.get(True)
     assert "labeled" not in triggers["pull_request"]["types"]
-    # tokenspeed-mla is NVIDIA-only, so its changes must not start the workflow.
-    for event in ("push", "pull_request"):
-        assert "tokenspeed-mla/**" not in triggers[event]["paths"]
+    # tokenspeed-mla is NVIDIA-only, so its changes must not start a main run.
+    assert "tokenspeed-mla/**" not in triggers["push"]["paths"]
     jobs = workflow["jobs"]
-    assert (
-        '--workflow-stage "kernel-benchmark"'
-        in next(
-            step
-            for step in jobs["scan"]["steps"]
-            if step.get("name") == "Build task matrix"
-        )["run"]
-    )
-    benchmark = jobs["kernel-benchmark"]
-    assert benchmark["needs"] == "scan"
-    assert "draft == false" in benchmark["if"]
+    assert jobs["pipeline"]["with"] == {
+        "runner_group": "amd-mi350",
+        "stages": "kernel-benchmark",
+    }
+    benchmark = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"][
+        "kernel-benchmark"
+    ]
+    assert benchmark["needs"] == "plan"
     assert (
         "github.event.pull_request.base.sha" in benchmark["with"]["comparison_base_ref"]
     )
@@ -551,36 +549,90 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
 
 
 @pytest.mark.parametrize(
-    ("scan", "benchmark", "passes"),
+    "name",
     [
-        ("success", "success", True),
-        ("success", "skipped", True),
-        ("success", "failure", False),
-        ("success", "cancelled", False),
-        # A failed scan skips the benchmark and must not pass the gate.
-        ("failure", "skipped", False),
-        ("cancelled", "skipped", False),
+        "amd-mi350-tests.yml",
+        "amd-mi450-tests.yml",
+        "amd-kernel-benchmark.yml",
+        "nvidia-b200-tests.yml",
+        "nvidia-gb200-tests.yml",
+        "nvidia-gb300-tests.yml",
+        "ascend-npu-tests.yml",
+        "ascend-npu-model-tests.yml",
     ],
 )
-def test_amd_kernel_benchmark_gate_blocks_on_failure(scan, benchmark, passes):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/amd-kernel-benchmark.yml")
+@pytest.mark.parametrize(
+    ("result", "passes"),
+    [("success", True), ("skipped", True), ("failure", False), ("cancelled", False)],
+)
+def test_pipeline_finish_follows_the_pipeline_result(tmp_path, name, result, passes):
+    workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
     # The default-branch ruleset requires a check named `finish`; a renamed
     # gate job would stop blocking merges.
     finish = workflow["jobs"]["finish"]
     assert "name" not in finish
-    assert finish["needs"] == ["scan", "kernel-benchmark"]
+    assert finish["needs"] == "pipeline"
     (step,) = finish["steps"]
     completed = subprocess.run(
         ["bash", "-c", step["run"]],
-        env={
-            **os.environ,
-            "SCAN_RESULT": scan,
-            "KERNEL_BENCHMARK_RESULT": benchmark,
-        },
+        cwd=tmp_path,
+        env={**os.environ, "PIPELINE_RESULT": result},
         capture_output=True,
         text=True,
     )
-    assert (completed.returncode == 0) == passes
+    assert (completed.returncode == 0) == passes, completed.stdout
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "amd-mi350-tests.yml",
+        "amd-mi450-tests.yml",
+        "amd-kernel-benchmark.yml",
+        "nvidia-b200-tests.yml",
+        "nvidia-gb200-tests.yml",
+        "nvidia-gb300-tests.yml",
+        "ascend-npu-tests.yml",
+        "ascend-npu-model-tests.yml",
+    ],
+)
+def test_pipeline_outputs_match_plan(monkeypatch, name):
+    caller = load_yaml(REPO_ROOT / ".github/workflows" / name)["jobs"]["pipeline"]
+    inputs = caller["with"]
+    stages = inputs["stages"].split()
+    executor = inputs.get("executor", "arc")
+    routing = None
+    if "ut_1gpu_backend" in inputs:
+        routing = plan.UnitTestRouting("gb200", "gb200", "b200v2", 1, 0, False)
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    values = plan.plan(
+        inputs["runner_group"],
+        stages,
+        "workflow_dispatch",
+        {"inputs": {"trigger": "manual"}},
+        [],
+        False,
+        REPO_ROOT,
+        routing,
+        None if inputs.get("selector", "path-filter") == "path-filter" else True,
+        inputs.get("model_multi_node", "exclude"),
+    )
+    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
+    for key in values:
+        assert shared["plan"]["outputs"][key] == f"${{{{ steps.plan.outputs.{key} }}}}"
+    for key in (
+        key[: -len("_has_tasks")] for key in values if key.endswith("_has_tasks")
+    ):
+        job_name = key.replace("_", "-")
+        if executor == "npu":
+            job_name = f"npu-{job_name}"
+        job = shared[job_name]
+        assert f"inputs.executor == '{executor}'" in job["if"]
+        assert f"needs.plan.outputs.{key}_has_tasks == 'true'" in job["if"]
+        assert f"needs.plan.outputs.{key}_matrix" in json.dumps(job)
+        verify = shared["verify"]["steps"][0]["env"]
+        assert f"needs.plan.outputs.{key}_has_tasks" in verify[key.upper()]
+        assert f"needs.{job_name}.result" in verify[key.upper()]
 
 
 def test_kernel_benchmark_task_uses_shared_ci_contract():
@@ -1124,54 +1176,54 @@ def test_gb300_slurm_nightly_matrix_selects_all_nightly_kimi_k3_tasks(monkeypatc
 def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-gb300-tests.yml")
     triggers = workflow.get("on") or workflow.get(True)
-    submit = workflow["jobs"]["submit"]
-    scan_steps = workflow["jobs"]["scan"]["steps"]
-    gate = next(
-        step for step in scan_steps if step.get("name") == "Check trusted source"
-    )
-    matrix_step = next(step for step in scan_steps if step.get("id") == "matrix")
+    pipeline = workflow["jobs"]["pipeline"]
+    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
+    executor = load_yaml(REPO_ROOT / ".github/workflows/ci-run-slurm.yml")["jobs"][
+        "submit"
+    ]
     submit_script = next(
         step["run"]
-        for step in submit["steps"]
-        if step.get("name") == "Submit and wait for GB300 Slurm task"
+        for step in executor["steps"]
+        if step.get("name") == "Submit and wait for Slurm task"
     )
     checkout = next(
-        step for step in submit["steps"] if step.get("name") == "Checkout dispatcher"
+        step for step in executor["steps"] if step.get("name") == "Checkout dispatcher"
     )
 
     assert set(triggers) == {"push", "pull_request"}
-    assert submit["name"] == "${{ matrix.name }}"
-    assert submit["runs-on"] == "slurm-dispatch-gb300"
+    assert pipeline["with"] == {
+        "runner_group": "nvidia-gb300-slurm",
+        "stages": "unit-test model-test",
+        "executor": "slurm",
+        "model_multi_node": "only",
+    }
+    assert "vars.TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED == 'true'" in (
+        pipeline["if"]
+    )
+    assert "github.repository == 'lightseekorg/tokenspeed'" in pipeline["if"]
+    assert "github.event_name == 'pull_request'" not in pipeline["if"]
+    assert executor["name"] == "${{ matrix.name }}"
+    assert "slurm-dispatch-gb300" in executor["runs-on"]
     assert '--runner "$RUNNER"' in submit_script
     assert "--runner-alias" not in submit_script
     assert '--source-pr "$PR_NUMBER"' in submit_script
     assert '--pr "$PR_NUMBER"' not in submit_script
-    assert "secrets.HF_TOKEN" not in str(submit)
+    assert "secrets.HF_TOKEN" not in str(executor)
     assert "unset HF_TOKEN HUGGING_FACE_HUB_TOKEN" in submit_script
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["fetch-depth"] == 0
     assert checkout["with"]["persist-credentials"] is False
-    assert "github.repository == 'lightseekorg/tokenspeed'" in gate["env"]["ALLOWED"]
-    assert "github.event.pull_request.draft == false" in gate["env"]["ALLOWED"]
     assert (
         "github.event.pull_request.head.repo.full_name == github.repository"
-        in gate["env"]["ALLOWED"]
+        in shared["slurm"]["if"]
     )
-    assert gate["env"]["ENABLED"] == (
-        "${{ vars.TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED == 'true' }}"
+    assert "secrets" not in shared["slurm"]
+    plan_env = next(
+        step for step in shared["plan"]["steps"] if step.get("id") == "plan"
+    )["env"]
+    assert (
+        "inputs.executor != 'slurm'" in plan_env["TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS"]
     )
-    assert "needs.scan.outputs.enabled == 'true'" in submit["if"]
-    assert "TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS" not in matrix_step.get("env", {})
-    assert "--multi-node only" in matrix_step["run"]
-
-    cancel_workflow = load_yaml(
-        REPO_ROOT / ".github/workflows/cancel-pr-tests-on-close.yml"
-    )
-    cancel_groups = {
-        item["group"]
-        for item in cancel_workflow["jobs"]["cancel"]["strategy"]["matrix"]["include"]
-    }
-    assert "gb300-slurm-per-commit" in cancel_groups
 
 
 def test_gb300_slurm_per_commit_matrix_excludes_nightly_tp8_tasks(monkeypatch):
@@ -1253,7 +1305,7 @@ def test_nvidia_arm_model_tests_allow_runner_wait_time():
 
 
 def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     job = workflow["jobs"]["test"]
 
     assert job["runs-on"] == "${{ matrix.runner }}"
@@ -1280,7 +1332,7 @@ def test_mi450_sim_uses_direct_runner_and_bounded_timeout():
 def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
     tmp_path, task_type, runner, task_name, job_local_triton_cache
 ):
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml")
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ci-run-arc.yml")
     setup = next(
         step
         for step in workflow["jobs"]["test"]["steps"]
@@ -1315,10 +1367,10 @@ def test_triton_cache_is_shared_only_for_amd_kernel_unit_tests(
 @pytest.mark.parametrize(
     ("workflow_name", "workflow_stage", "task_type"),
     [
-        ("run-ci-task-matrix.yml", "unit-test", "ut"),
-        ("run-ci-task-matrix.yml", "kernel-benchmark", "perf"),
-        ("run-ci-task-matrix.yml", "model-test", "eval"),
-        ("run-ci-task-matrix.yml", "model-test", "perf"),
+        ("ci-run-arc.yml", "unit-test", "ut"),
+        ("ci-run-arc.yml", "kernel-benchmark", "perf"),
+        ("ci-run-arc.yml", "model-test", "eval"),
+        ("ci-run-arc.yml", "model-test", "perf"),
         ("ci-run-npu.yml", "model-test", "eval"),
         ("ci-run-npu.yml", "model-test", "perf"),
     ],
@@ -1338,7 +1390,7 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
     sentinel = shared_cache / "another-job"
     sentinel.touch()
     cache_variables = ("UV_CACHE_DIR", "TRITON_CACHE_DIR")
-    if workflow_name == "run-ci-task-matrix.yml":
+    if workflow_name == "ci-run-arc.yml":
         cache_variables += ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
     isolated_variables = tuple(
         variable
@@ -1420,18 +1472,21 @@ def test_pr_task_caches_are_isolated_and_cleaned_with_their_job(
 
 
 def test_gb300_per_commit_forwards_the_tokenspeed_mla_override():
-    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-gb300-tests.yml")
+    shared = load_yaml(REPO_ROOT / ".github/workflows/ci-pipeline.yml")["jobs"]
+    executor = load_yaml(REPO_ROOT / ".github/workflows/ci-run-slurm.yml")["jobs"][
+        "submit"
+    ]
     step = next(
         step
-        for step in workflow["jobs"]["submit"]["steps"]
-        if step.get("name") == "Submit and wait for GB300 Slurm task"
+        for step in executor["steps"]
+        if step.get("name") == "Submit and wait for Slurm task"
     )
 
-    assert workflow["jobs"]["scan"]["outputs"][
-        "install_tokenspeed_mla_from_source"
-    ] == ("${{ steps.changes.outputs.install_tokenspeed_mla_from_source }}")
+    assert shared["slurm"]["with"]["install_tokenspeed_mla_from_source"] == (
+        "${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}"
+    )
     assert step["env"]["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"] == (
-        "${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}"
+        "${{ inputs.install_tokenspeed_mla_from_source }}"
     )
 
 
@@ -1605,7 +1660,18 @@ def test_mi450_sim_uses_stock_mirage_and_triton_compatible_libhip_path():
     assert 'export TRITON_LIBHIP_PATH="${libhip_path}"' in script
 
 
-@pytest.mark.parametrize("name", ["amd-mi350-tests.yml", "amd-mi450-tests.yml"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "amd-mi350-tests.yml",
+        "amd-mi450-tests.yml",
+        "amd-kernel-benchmark.yml",
+        "nvidia-b200-tests.yml",
+        "nvidia-gb200-tests.yml",
+        "nvidia-gb300-tests.yml",
+        "ascend-npu-tests.yml",
+    ],
+)
 def test_pipeline_workflows_report_finish_for_every_pull_request(name):
     workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
     triggers = workflow.get("on") or workflow.get(True)
