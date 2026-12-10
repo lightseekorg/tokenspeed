@@ -225,6 +225,7 @@ def qwen4_exp_qsa_prepare_metadata(
     Rows past the requests' rows (a padded extent, such as a prefill graph's
     token bucket) are padding: position -1, request 0, write locations 0 and
     no complete block, so the QSA writers skip them and they select no slot.
+    A batch of no requests marks every row as padding.
 
     A draft's first step lays its rows out over the target's verify window
     and writes only the accepted ones. Given the accepted lengths, the same
@@ -301,7 +302,8 @@ def qwen4_exp_qsa_prepare_metadata(
             raise ValueError("QSA accepted write mask has invalid shape or dtype")
         if not 0 <= num_extends <= batch:
             raise ValueError(f"num_extends {num_extends} exceeds the batch of {batch}")
-    if not total_tokens or not batch:
+    # A batch of no requests still launches the padding program for its rows.
+    if not total_tokens:
         return outputs
     if isinstance(query_lengths, int):
         uniform_len = int(query_lengths)

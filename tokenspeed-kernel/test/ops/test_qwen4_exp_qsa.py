@@ -173,6 +173,44 @@ def test_qwen4_exp_qsa_prepare_metadata_marks_padding_rows(
             assert torch.equal(value[live:], torch.full_like(value[live:], pad))
 
 
+@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_qwen4_exp_qsa_prepare_metadata_marks_every_row_of_an_empty_batch(
+    device: str, uniform: bool, masked: bool
+) -> None:
+    """With no request, every row of the padded extent becomes padding."""
+    rows = 37
+    seq_lens = torch.empty(0, device=device, dtype=torch.int32)
+    lengths = 3 if uniform else torch.empty(0, device=device, dtype=torch.int32)
+    table = torch.empty((0, 4), device=device, dtype=torch.int32)
+    dtypes = (torch.int64, torch.int32, torch.int64, torch.int64, torch.int32)
+    # Stale contents, as fixed buffers hold the previous forward's rows.
+    out = tuple(torch.full((rows,), 99, device=device, dtype=dtype) for dtype in dtypes)
+    mask = torch.ones(rows, device=device, dtype=torch.bool)
+    accepted = (
+        {"accepted_seq_lens": seq_lens, "num_extends": 0, "accepted_write_mask": mask}
+        if masked
+        else {}
+    )
+    padded = qwen4_exp_qsa_prepare_metadata(
+        seq_lens,
+        lengths,
+        rows,
+        table,
+        256,
+        table,
+        64,
+        4,
+        enable_pdl=False,
+        out=out,
+        **accepted,
+    )
+    for value, buffer, pad in zip(padded, out, (-1, 0, 0, 0, 0), strict=True):
+        assert value is buffer
+        assert torch.equal(value, torch.full_like(value, pad))
+    assert mask.any() != masked
+
+
 def test_qwen4_exp_qsa_prepare_metadata_rejects_mismatched_outputs(
     device: str,
 ) -> None:
