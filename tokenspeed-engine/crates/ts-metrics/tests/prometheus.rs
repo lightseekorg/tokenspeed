@@ -264,6 +264,55 @@ fn decode_ready_wait_exports_duration_and_the_100ms_bucket() {
 }
 
 #[test]
+fn request_epd_wait_exports_duration_and_buckets() {
+    let directory = scratch_dir("request-epd-wait");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for seconds in [0.02, 0.1, 0.45] {
+        engine.observe_request_epd_wait(seconds);
+    }
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    let value = |name: &str, label: Option<&str>| -> f64 {
+        text.lines()
+            .find(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && label.is_none_or(|label| line.contains(label))
+            })
+            .unwrap_or_else(|| panic!("missing {name} in {text}"))
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        value("tokenspeed:request_epd_wait_seconds_count", None),
+        3.0
+    );
+    assert!((value("tokenspeed:request_epd_wait_seconds_sum", None) - 0.57).abs() < 1e-9);
+    assert_eq!(
+        value(
+            "tokenspeed:request_epd_wait_seconds_bucket",
+            Some("le=\"0.1\"")
+        ),
+        2.0
+    );
+}
+
+#[test]
 fn pd_phases_export_individual_counts_seconds_and_zero_buckets() {
     let directory = scratch_dir("pd-phases");
     let exporter = Exporter::new(&MetricsConfig {

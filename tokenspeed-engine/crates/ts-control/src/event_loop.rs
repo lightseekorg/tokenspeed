@@ -49,7 +49,7 @@
 //! in the same round.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -810,6 +810,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// EPD: admissions waiting for their images' embeddings, in staging
     /// order (rank-identical, the order the receiver reports them in).
     staged: Vec<Submission>,
+    /// Monotonic fallback timestamp for staged EPD requests whose `created_time` is unset.
+    epd_staged_at: HashMap<String, Instant>,
     epd_gate: Option<crate::epd_admission::Gate>,
     /// PD bootstrap rooms reserved by admitted requests not yet registered
     /// with `transfer`.
@@ -950,6 +952,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             deferred_flushes: 0,
             withheld: Vec::new(),
             staged: Vec::new(),
+            epd_staged_at: HashMap::new(),
             epd_gate,
             pending_rooms: PendingRooms::default(),
             dp_idle: true,
@@ -2294,6 +2297,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if let Some(receiver) = self.embeddings.as_mut() {
                     receiver.stage(&submission.rid, &submission.embeddings);
                 }
+                self.epd_staged_at
+                    .insert(submission.rid.clone(), Instant::now());
                 self.staged.push(submission);
             }
         }
@@ -2434,6 +2439,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         {
             match code {
                 2 => {
+                    let staged_at = self.epd_staged_at.remove(&submission.rid);
                     // Aborted while receiving: finish it instead of running it.
                     if self
                         .outputs
@@ -2444,10 +2450,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         outputs.extend(reaped.outputs);
                         released.extend(reaped.released);
                     } else {
+                        if let Some(metrics) = &self.metrics {
+                            let seconds = self
+                                .outputs
+                                .state(&submission.rid)
+                                .filter(|state| state.created_time > 0.0)
+                                .map(|state| {
+                                    (crate::request_stats::wall_seconds() - state.created_time)
+                                        .max(0.0)
+                                })
+                                .or_else(|| staged_at.map(|at| at.elapsed().as_secs_f64()));
+                            if let Some(seconds) = seconds {
+                                metrics.observe_request_epd_wait(seconds);
+                            }
+                        }
                         admitted.push(submission);
                     }
                 }
                 0 => {
+                    self.epd_staged_at.remove(&submission.rid);
                     if let (Some(transfer), Some(bootstrap)) =
                         (self.transfer.as_mut(), &submission.bootstrap)
                     {

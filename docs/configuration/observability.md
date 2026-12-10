@@ -73,6 +73,17 @@ disaggregation each node records its own leg: the prefill node's sample spans
 its queue admission to the prefill batch, the decode node's its own admission
 to the decode batch. Bucket boundaries span 0.3 s to 7680 s.
 
+`tokenspeed:request_epd_wait_seconds` is the per-request EPD multimodal wait
+histogram (`--enable-metrics`): the wall time from request creation on the
+prefill role until all EPD multimodal embeddings have landed from the encoder
+and been published for scheduler admission, observed once per multimodal
+request regardless of item count. Text-only requests and aborted or failed EPD
+receives emit no sample. This wait precedes
+`tokenspeed:request_queue_time_seconds` and is included in the prefill role's
+`tokenspeed:time_to_first_token_seconds`, allowing multimodal wait to be
+separated from prefill scheduling and compute latency. Bucket boundaries span
+1 ms to 120 s.
+
 Set `TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS=1` to log each speculative verify
 step's committed widths and accepted draft-token counts. This reads the
 already-synchronized CPU result and does not add a GPU synchronization, but it
