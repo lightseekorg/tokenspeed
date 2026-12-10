@@ -304,8 +304,9 @@ def _load_elements_per_thread(dtype: torch.dtype) -> int:
 
 
 # Row tiers of :func:`_select_config`. Up to ``_SPLIT_MAX_ROWS`` rows a row's
-# vocabulary is split over several programs that publish partial results;
-# past them one program reduces a whole row in ``_ROW_BLOCK`` tiles.
+# vocabulary is split over several programs that publish partial results.
+# A wide vocabulary splits up to ``_WIDE_SPLIT_MAX_ROWS`` rows. Larger
+# batches use one program per row, which reduces it in ``_ROW_BLOCK`` tiles.
 #
 # Rows up to which a wide vocabulary is cut into a fixed number of splits,
 # the least width that counts as wide there, and the splits of one row and
@@ -329,6 +330,7 @@ _SPLIT_MAX_ROWS = 64
 _WIDE_SPLIT_MAX_ROWS = 128
 # Tile width of the one-program-per-row path.
 _ROW_BLOCK = 8192
+# Warps of a program on every path.
 _NUM_WARPS = 4
 
 
