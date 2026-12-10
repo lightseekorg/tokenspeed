@@ -234,7 +234,9 @@ optional:
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
 pull requests the scan drops the task when every changed file is Markdown or
-lies under one of them. Pushes to `main` and manual runs keep every task. The
+lies under one of them. Pushes to `main` apply the same rule to
+`kernel-benchmark` tasks only, since such a push leaves the compared kernels
+unchanged, and keep every other task. Manual runs keep every task. The
 per-commit kernel unit-test tasks list the runtime sources and runtime tests,
 so a pull request that changes only the runtime skips them. That holds because
 the kernel tests never import the runtime: the `kernel-tests-without-runtime`
@@ -376,7 +378,7 @@ executable and only refreshes apt metadata and installs `ninja-build` when it is
 missing. This keeps source checkouts independently installable without making
 every ephemeral GPU runner wait on package mirrors before installation.
 
-For model evaluation and performance jobs, the reusable PR task workflow puts
+For model evaluation and performance jobs, the `run-arc` and `run-npu` actions put
 uv's cache in `.uv-cache` under the job's work directory, overriding an inherited
 shared uv cache. The existing always-run work-directory cleanup removes this
 general task cache on success or failure. EvalScope downloads use the dedicated
@@ -455,17 +457,21 @@ not enter default CI matrices.
 
 Each vendor PR workflow starts with a job that classifies the changed files
 with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
-matrix jobs when nothing requires that runner group. The per-commit test
-workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
-`NVIDIA GB300 Nightly Tests`, call the shared
-`.github/workflows/ci-pipeline.yml`, whose `plan` job runs
-`test/ci_system/plan.py --runner-group <group>`; those two have their own
-`scan` job. The pipeline's stage jobs run the tasks
-on ARC runner pods (`ci-run-arc.yml`), Ascend NPU runners
-(`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
-The Ascend workflows select with their own NPU manifest instead of the rules
-below. The first matching rule decides (`ci_path_filter.py` holds the full
-lists):
+matrix jobs when nothing requires that runner group. Each per-commit test
+workflow, except the disabled `NVIDIA ARM Tests` and the scheduled
+`NVIDIA GB300 Nightly Tests` (which have their own `scan` job), defines its
+own jobs: a `plan` job that runs
+`test/ci_system/plan.py --runner-group <group>`, one job per stage (such as
+`unit-test` and `model-test`), and a `finish` job. A `model-test` job waits for
+the workflow's unit tests. Each stage job runs one task per matrix entry with
+an action from `.github/actions/`: `run-arc` on ARC runner pods, `run-npu` on
+Ascend NPU runners, or `run-slurm` on the GB200 and GB300 Slurm clusters.
+Among the CI test workflows, only `nvidia-b200-tests-pack.yml` is called by
+another workflow instead of an event or a person: NVIDIA B200 Tests calls it
+for each pack of unit tests. `Ascend NPU Tests` selects its operator tests with the NPU
+manifest and its model tests with the NPU model paths in `plan.py` instead of the
+rules below. The first matching rule decides (`ci_path_filter.py` holds the
+full lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
@@ -574,9 +580,9 @@ uses isolated compilation caches. The automated task explicitly disables
 profiling so regression measurements match production execution as closely as
 possible. Direct manual worker runs on AMD retain Proton as their default.
 A benchmark fails only when it exceeds both its merge-base relative and absolute
-regression limits in the median of three measurement rounds. Only cases that the
+regression limits in each of three measurement rounds. Only cases that the
 first round finds outside their budgets are re-measured, so a passing run costs
-no extra time. Rounds that disagree on the direction of the change, and successful
+no extra time. Rounds that do not all exceed the budgets, and successful
 added, changed, or missing cases, remain informational. Correctness, execution, environment, and
 infrastructure failures fail the task.
 
@@ -795,8 +801,8 @@ never-started job continues through the fallback routes. A started or failed
 test is never rerun on another cluster. Reports retain the exact source SHA
 and effective GPU runner.
 
-B200 overflow expands each Slurm pack into independent tasks through
-`ci-run-arc.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+B200 overflow expands each Slurm pack into independent tasks through the
+`run-arc` action, using the ordinary B200 1-GPU and 2-GPU runner labels.
 Tasks keep their original selection, device count, source checkout and
 artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
 pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
@@ -852,9 +858,10 @@ thresholds.
 
 It runs automatically for relevant pushes to `main` and non-draft,
 same-repository pull requests. Manual dispatch selects the `manual` trigger.
-The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The shared
-pipeline does not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS` to its Slurm
-executor, so the Kubernetes `gb200` exclusion does not disable these tasks. Closing a PR cancels its run.
+The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The GB200 and
+GB300 workflows do not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS`, so the
+Kubernetes `gb200` exclusion does not disable these tasks. Their model tests
+wait for their unit tests. Closing a PR cancels its run.
 The approved-PR and latest-main retry workflows also cover this workflow.
 
 `Slurm Dispatch` includes `slurm-gb200-4gpu` in its default bulk runners.
