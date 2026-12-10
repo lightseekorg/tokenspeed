@@ -312,15 +312,20 @@ def test_settings_separate_plugin_execution_options(construction):
             undo()
 
 
-def test_settings_ignore_flat_kv_flag_for_an_unchanged_layout(construction):
+def test_settings_ignore_flat_kv_flag_for_an_unchanged_layout(
+    construction, monkeypatch
+):
     args, model, _, factory_kwargs = construction
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "1")
     with_flat_kv = l3_settings(args, model, None, **factory_kwargs)
-    args.qwen4_exp_flat_kv = False
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "0")
     without_flat_kv = l3_settings(args, model, None, **factory_kwargs)
     assert with_flat_kv.deployment_id == without_flat_kv.deployment_id
 
 
-def test_qwen4_flat_and_ordinary_layouts_have_distinct_namespaces(construction):
+def test_qwen4_flat_and_ordinary_layouts_have_distinct_namespaces(
+    construction, monkeypatch
+):
     from test.runtime.test_flat_kv_cache import _qwen4_exp_pool
 
     from tokenspeed.runtime.cache.l3.identity import (
@@ -345,7 +350,7 @@ def test_qwen4_flat_and_ordinary_layouts_have_distinct_namespaces(construction):
         )
         signature = cache_layout_signature(layout, cache_dtype="bfloat16")
         for flag in (False, True):
-            args.qwen4_exp_flat_kv = flag
+            monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "1" if flag else "0")
             identities[flat, flag] = storage_deployment_id(
                 "qwen4-exp-test",
                 revision="checkpoint",

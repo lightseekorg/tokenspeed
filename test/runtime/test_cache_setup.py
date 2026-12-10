@@ -9,6 +9,8 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
+
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
@@ -645,10 +647,9 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
         disaggregation_mode=role,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
-    setup = prepare_cache_setup(
-        family="qwen4_exp",
+    setup = make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -662,7 +663,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
     if not speculative or role == "prefill":
         assert setup.fixed_workspace_bytes == 0
         return
@@ -704,6 +705,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
 
 def _qwen4_exp_fp8_kv_recipe(
     *,
+    flat_kv: bool,
     layer_types: tuple[str, ...],
     ple_layer_ids: list[int],
     hidden_size: int,
@@ -768,8 +770,8 @@ def _qwen4_exp_fp8_kv_recipe(
                 ),
             ),
         )
-    return cache_recipe(
-        "qwen4_exp",
+    return make_qwen4_exp_recipe(
+        flat_kv=flat_kv,
         server_args=SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
@@ -782,7 +784,6 @@ def _qwen4_exp_fp8_kv_recipe(
             mamba_ssm_dtype=mamba_ssm_dtype,
             mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
             enable_qsa_prefill_bf16_scratch=False,
-            qwen4_exp_flat_kv=False,
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(text_config=text_config),
@@ -811,6 +812,7 @@ def _wide_draft_ple_recipe(*, pp_size: int, device: str) -> CacheRecipe:
     context), its layers' pages sit at different strides.
     """
     return _qwen4_exp_fp8_kv_recipe(
+        flat_kv=False,
         layer_types=(LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION),
         ple_layer_ids=[1, 2, 3],
         hidden_size=128,
@@ -945,6 +947,7 @@ def test_qwen4_exp_ple_shares_planes_unless_a_pipeline_stage_grows(
     # one fp32 recurrent state, or eight 64 KiB FP8 K or V pages. The PLE
     # state (16,384 x 9 bf16) sits on layer 2.
     recipe = _qwen4_exp_fp8_kv_recipe(
+        flat_kv=False,
         layer_types=(LINEAR_ATTENTION,) + (FULL_ATTENTION,) * 3,
         ple_layer_ids=[3],
         hidden_size=4096,
@@ -1022,6 +1025,7 @@ def test_qwen4_exp_served_shape_ple_state_costs_no_parents(
 
     def setup(ple_layer_ids, pp_size):
         return _qwen4_exp_fp8_kv_recipe(
+            flat_kv=False,
             layer_types=layer_types,
             ple_layer_ids=ple_layer_ids,
             hidden_size=2560,

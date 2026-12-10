@@ -31,6 +31,8 @@ import torch
 from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
+
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
@@ -77,7 +79,7 @@ from tokenspeed.runtime.layers.attention.registry import (
 
 
 def _recipe(
-    *, layer_types: tuple[str, ...], speculative: bool, width: int
+    *, flat_kv: bool, layer_types: tuple[str, ...], speculative: bool, width: int
 ) -> Qwen4ExpRecipe:
     text_config = SimpleNamespace(
         ple_layer_ids=(1, 2),
@@ -132,7 +134,8 @@ def _recipe(
         if speculative
         else None
     )
-    return Qwen4ExpRecipe(
+    return make_qwen4_exp_recipe(
+        flat_kv=flat_kv,
         server_args=SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
@@ -143,7 +146,6 @@ def _recipe(
             enable_replay_ssm=True,
             mamba_ssm_dtype="float32",
             enable_qsa_prefill_bf16_scratch=False,
-            qwen4_exp_flat_kv=False,
         ),
         model_config=model_config,
         attn_config=config,
@@ -183,7 +185,7 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
     )
     profile = _resolve_attn_side(model_config, None)
     config = _recipe(
-        layer_types=(FULL_ATTENTION,), speculative=False, width=1
+        flat_kv=False, layer_types=(FULL_ATTENTION,), speculative=False, width=1
     ).attn_config
     if has_gdn:
         config = replace(
@@ -214,6 +216,7 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
 def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) -> None:
     recipe = _recipe(
+        flat_kv=False,
         layer_types=(FULL_ATTENTION, FULL_ATTENTION),
         speculative=speculative,
         width=width,
@@ -258,7 +261,9 @@ def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) 
 def test_qwen4_qsa_rejects_geometry_outside_model_page(
     monkeypatch, group_rows, entry_stride, field_rows
 ) -> None:
-    recipe = _recipe(layer_types=(FULL_ATTENTION,), speculative=False, width=1)
+    recipe = _recipe(
+        flat_kv=False, layer_types=(FULL_ATTENTION,), speculative=False, width=1
+    )
     compressed, recent = recipe._qsa_fields()
     monkeypatch.setattr(
         recipe,
@@ -291,7 +296,10 @@ def test_qwen4_qsa_rejects_geometry_outside_model_page(
 def test_qwen4_state_layer_still_requires_linear_geometry() -> None:
     with pytest.raises(ValueError, match="linear-attention component"):
         _recipe(
-            layer_types=(LINEAR_ATTENTION, FULL_ATTENTION), speculative=False, width=1
+            flat_kv=False,
+            layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
+            speculative=False,
+            width=1,
         )
 
 
@@ -302,6 +310,7 @@ def test_qwen4_side_caches_preserve_kv_capacity(
     speculative: bool, has_gdn: bool, ssm_dtype: str
 ) -> None:
     recipe = _recipe(
+        flat_kv=False,
         layer_types=(FULL_ATTENTION, FULL_ATTENTION),
         speculative=speculative,
         width=1,
@@ -324,7 +333,8 @@ def test_qwen4_side_caches_preserve_kv_capacity(
                 tp_size=1,
             ),
         )
-        recipe = Qwen4ExpRecipe(
+        recipe = make_qwen4_exp_recipe(
+            flat_kv=False,
             server_args=recipe.server_args,
             model_config=recipe.model_config,
             attn_config=replace(recipe.attn_config, components=components),
@@ -383,7 +393,10 @@ def test_qwen4_side_caches_preserve_kv_capacity(
 @pytest.mark.parametrize("geometry", ["wide_ple", "different_draft_index_width"])
 def test_qwen4_side_cache_geometry_can_require_separate_planes(geometry: str) -> None:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=1
+        flat_kv=False,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=True,
+        width=1,
     )
     recipe.cache_budget_bytes = 16 << 20
     if geometry == "wide_ple":
@@ -407,7 +420,9 @@ def test_qwen4_side_cache_geometry_can_require_separate_planes(geometry: str) ->
 
 
 def test_qwen4_zero_index_width_keeps_geometry_validation() -> None:
-    recipe = _recipe(layer_types=(FULL_ATTENTION,), speculative=False, width=1)
+    recipe = _recipe(
+        flat_kv=False, layer_types=(FULL_ATTENTION,), speculative=False, width=1
+    )
     recipe.model_config.hf_text_config.indexer_head_dim = 0
     with pytest.raises(ValueError, match="invalid geometry"):
         recipe.setup()
@@ -415,9 +430,11 @@ def test_qwen4_zero_index_width_keeps_geometry_validation() -> None:
 
 def _flat_kv_recipe() -> Qwen4ExpRecipe:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=False, width=1
+        flat_kv=True,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=False,
+        width=1,
     )
-    recipe.server_args.qwen4_exp_flat_kv = True
     recipe.server_args.mapping = Mapping(rank=0, world_size=1)
     recipe.cache_budget_bytes = 16 << 20
     return recipe
@@ -554,9 +571,11 @@ def test_flat_kv_reduces_resident_bytes_under_pp_without_gdn() -> None:
 @pytest.mark.parametrize("flat", [False, True])
 def test_qsa_draft_rejects_mxfp8_kv(flat: bool) -> None:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=3
+        flat_kv=flat,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=True,
+        width=3,
     )
-    recipe.server_args.qwen4_exp_flat_kv = flat
     recipe.server_args.mapping = Mapping(rank=0, world_size=1)
     recipe.cache_budget_bytes = 16 << 20
     recipe.attn_config = replace(
@@ -575,9 +594,11 @@ def test_qsa_draft_rejects_mxfp8_kv(flat: bool) -> None:
 
 def test_qsa_target_can_share_flat_kv_with_a_dense_mxfp8_draft() -> None:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=3
+        flat_kv=True,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=True,
+        width=3,
     )
-    recipe.server_args.qwen4_exp_flat_kv = True
     recipe.server_args.mapping = Mapping(rank=0, world_size=1)
     recipe.cache_budget_bytes = 16 << 20
     recipe.draft_model_config.hf_text_config = PretrainedConfig()

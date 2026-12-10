@@ -28,6 +28,7 @@ from dataclasses import replace
 from test.runtime.cache_pool_test_utils import (
     make_mha_pool_for_groups,
     make_qsa_pool_for_layers,
+    make_qwen4_exp_recipe,
 )
 from types import SimpleNamespace
 
@@ -87,9 +88,6 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
     SchedulerLimits,
     capacity_model,
-)
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
-    prepare_cache_setup,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     FULL_ATTENTION,
@@ -2377,11 +2375,10 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         kv_offload_config=None,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
 
-    setup = prepare_cache_setup(
-        family="qwen4_exp",
+    setup = make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -2391,7 +2388,7 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
     fields = {field.field_id: field for field in setup.spec.memory_plan.fields}
     groups = {group.group_id: group for group in setup.spec.cache_group_specs}
 
@@ -2547,10 +2544,9 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         mamba_ssm_dtype="float32",
         mapping=Mapping(rank=0, world_size=1),
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
-    return prepare_cache_setup(
-        family="qwen4_exp",
+    return make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -2560,7 +2556,7 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
 
 
 def test_qwen4_exp_ple_state_wider_than_an_fp8_k_page_adds_no_parent_bytes() -> None:

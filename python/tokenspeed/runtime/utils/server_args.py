@@ -815,8 +815,6 @@ class ServerArgs:
     # of their pages, reserved from the KV cache budget; see the flag's help.
     enable_qsa_prefill_bf16_scratch: bool = False
     enable_ple_hot_cache: bool = False
-    # Resolved from TOKENSPEED_QWEN4_EXP_FLAT_KV at startup.
-    qwen4_exp_flat_kv: bool = dataclasses.field(init=False)
     sampling_backend: str | None = None
     # Random stream of the non-greedy rows of the FlashInfer sampling backends:
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
@@ -1194,9 +1192,6 @@ class ServerArgs:
             raise ValueError("GDS prefill cost requires finite D > 0 and E >= 0")
 
     def __post_init__(self):
-        from tokenspeed.runtime.utils.env import envs
-
-        self.qwen4_exp_flat_kv = envs.TOKENSPEED_QWEN4_EXP_FLAT_KV.get()
         self.validate_prefix_cache_eviction()
         self.validate_decode_extra_slots()
         self.validate_weight_memory_policy()
@@ -4394,8 +4389,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_cache_dtype,
             choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
-            help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
-            'rows (fp16 activations convert on write). "fp8" is an alias for '
+            help='Data type for attention KV storage. "auto" defaults to BF16 and '
+            'selects FP8 E4M3 when the checkpoint declares FP8 KV. "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "

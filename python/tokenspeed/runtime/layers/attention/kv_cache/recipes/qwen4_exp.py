@@ -60,6 +60,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
     apply_pd_transfer_policies,
 )
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
@@ -82,6 +83,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     family = "qwen4_exp"
 
     def __init__(self, **kwargs) -> None:
+        self._uses_flat_kv: bool = envs.TOKENSPEED_QWEN4_EXP_FLAT_KV.get()
         super().__init__(**kwargs)
         if self.attn_config.kv_cache_dtype is torch.float4_e2m1fn_x2:
             self._validate_fp4_kv()
@@ -141,7 +143,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     @property
     @override
     def uses_flat_kv(self) -> bool:
-        return self.server_args.qwen4_exp_flat_kv
+        return self._uses_flat_kv
 
     @property
     @override

@@ -5,7 +5,7 @@ Use the following table to select weight, activation, and KV-cache precision and
 | Parameter | Purpose |
 | --- | --- |
 | `--dtype` | Model weight and activation dtype. `auto` follows model metadata. |
-| `--kv-cache-dtype` | KV cache dtype. Lower precision reduces KV memory. `nvfp4` stores packed E2M1 payloads with one E4M3 scale per 16 `head_dim` elements (no global scale) for Qwen4-Exp QSA attention. FlatKV stores scales inline by default. The plane-based layout uses separate scale planes. Prefill, decode, and verify use FlashInfer PrimTS on SM100/SM103 for 256-wide heads and compatible logical top-k metadata, and FlashInfer's default `qsa_sparse_paged_attention` on SM90 for inline-scale 256-wide FlatKV when `flashinfer.sparse` exposes it. Other FP4 QSA calls use Triton. The indexer's compressed keys stay BF16. FP4 KV and `--decode-monokernel` are incompatible. |
+| `--kv-cache-dtype` | Storage format for attention K/V. Defaults to `auto`. See [KV cache formats](#kv-cache-formats). |
 | `--kv-cache-quant-method` | KV cache quantization method. |
 | `--mamba-ssm-dtype` | Stored linear-attention recurrent state dtype (GDN and KDA): `float32` (default) or `bfloat16`. Scans still accumulate in FP32; `bfloat16` halves state memory. |
 | `--enable-deferred-gdn-state` | Defer accepted recurrent replay to the next GDN layer's WY state read. Off by default. NVIDIA BF16 state, K128/V128 chain MTP3/T4 with value-head counts divisible by four and one pipeline stage; convolution commits immediately. Stopped rows and distinct source/destination state blocks commit immediately; unsupported forwards first materialize pending rows. Reserves a second batch payload bank (about 291 MiB at batch 128 and 36 GDN layers) plus small slot metadata. See [the execution contract](../design/unified_path.md#deferred-gdn-accepted-state). |
@@ -16,6 +16,26 @@ Use the following table to select weight, activation, and KV-cache precision and
 | `--prefill-collective-payload {bf16,int8-block16}` | Muse Spark: the payload encoding of the owned-row prefill collectives (the QKVG all-to-all and the attention and expert reduce-scatters) in extend forwards. `bf16` (the default) transfers the rows as produced; `int8-block16` transfers INT8 codes with an FP32 scale per 16 elements (a payload of 1.25 bytes an element) and decodes them to BF16 before the collective's arithmetic. A numerics change; decode and verify forwards stay BF16, and with `--owned-attention-output all-to-all` the attention heads travel as BF16 and the output gate stays on the token owners, unencoded. Refused for other checkpoints, under `--numerics rl-bitwise`, and at startup when the server prepares no Iris owned-row layout for it (Iris needs gfx950 and attention TP 4 or 8; the layout needs forwards large enough for its row boundary). |
 | `--allreduce-quantization {none,int8,fp8}` | The payload encoding of fused tensor-parallel all-reduce + residual + RMSNorm launches with more rows than `--comm-fusion-max-num-tokens` (prefill chunks), where the exact fused kernels stop. `none` (the default) keeps those rows on the exact, unfused reduction; `int8` and `fp8` (E4M3) transfer codes with one FP32 scale per 32 elements in both halves of a two-shot exchange (about 1.1 bytes an element instead of 2). Lossy: the reduced rows carry two quantization errors (`int8` is the more accurate), while every rank's residual stream stays identical. AMD gfx950 only, attention TP 4 or 8, and it needs the all-reduce fusion (`--enable-allreduce-fusion`, auto-enabled for single-node attention TP); refused otherwise, and with `--speculative-algorithm` EAGLE3 or EAGLE4, whose draft layer asks the fused norm for a block-FP8 output the quantized kernel does not produce. |
 | `--owned-attention-output {reduce-scatter,all-to-all}` | Muse Spark: how owned-row prefill (extend) forwards return attention outputs to the token owners. `reduce-scatter` (the default) reduce-scatters every rank's partial projection; `all-to-all` sends each owner its rows of every rank's heads and projects them through the whole output projection, gathered on every rank after loading: 128 MiB (8192 × 8192 BF16) a layer, about 7.75 GiB a rank over 62 layers, taken from the KV pool. Fewer bytes; a numerics change. Where the QKVG all-to-all runs, it then moves Q/K/V only: each owner keeps its rows' output gate and normalizes and gates the returned heads itself, with the same bits as gating before the exchange under the `bf16` payload (under `int8-block16` the gate no longer takes the INT8 encoding, so the bits differ from gating the decoded gate); the owners' gate rows live in one buffer prepared before the KV pool is sized (owned-row limit / TP × 8192 BF16: 96 MiB a rank at 24576 rows, TP4). Decode forwards keep the reduce-scatter. Refused for other checkpoints, under `--numerics rl-bitwise`, and at startup when the server prepares no Iris owned-row layout for it (Iris needs gfx950 and attention TP 4 or 8; the layout needs forwards large enough for its row boundary); live weight updates are refused with `all-to-all`. |
+
+## KV cache formats
+
+Format availability depends on the model and attention backend.
+
+| Value | K/V storage |
+| --- | --- |
+| `auto` | BF16 by default. Checkpoints that declare FP8 KV in their quantization config select `fp8_e4m3`. |
+| `bfloat16` | BF16. |
+| `fp8_e4m3` or `fp8` | FP8 E4M3. |
+| `mxfp8` | Block-scaled FP8 E4M3 with one UE8M0 scale per 32 channels. |
+| `nvfp4` | Packed FP4 E2M1 with one E4M3 scale per 16 channels. Requires Qwen4-Exp QSA and `--kv-cache-quant-method none`. `--decode-monokernel` is incompatible. |
+
+Qwen4-Exp QSA reads BF16, FP8 E4M3, and NVFP4 K/V. Its compressed index keys use
+BF16. FlatKV stores NVFP4 scales inline. Qwen4-Exp's plane-based layout stores
+them in separate planes.
+
+For dense Qwen MHA/GQA, FlatKV stores MXFP8 scales on a separate plane with the
+same atom page IDs as K/V. The reader requires SM100, block-scaled FA4, 128-wide
+KV heads, and 128-token kernel pages.
 
 ## Qwen FP8 attention projections
 
