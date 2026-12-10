@@ -227,6 +227,17 @@ multiplies by the window's decayed keys and queries while the base copy lands,
 and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
 
+On Blackwell (`sm_100` / `sm_103` / `sm_107`), whole-head (128-row) BF16 states with
+`window >= 4` and 16-byte aligned base addresses and page/head strides
+(`stride(0) % 8 == 0`, `stride(1) % 8 == 0`) stream the checkpoint state via
+4D 128B-swizzled TMA (`cp.async.bulk.tensor`) and compute
+`S_0 @ (diag(d_c) M)` with 3-term BF16 residual `tcgen05.mma` (FP32
+accumulation in TMEM, preserving FP32 accuracy without relaxing tolerances)
+while `FusedVerifyWindow` streams `f_b` via 3D 64B-swizzled TMA into
+`tcgen05.mma` interleaved with QKV convolution and passes raw gate outputs in
+registers. Odd-stride 8-byte aligned BF16 states (`stride % 8 == 4`), smaller
+windows (`window < 4`), and FP32 states keep the existing staging path.
+
 ## Output norm and prefill
 
 `kda_fused_paged_verify` accepts explicit `output_norm: KdaOutputNorm | None`.
