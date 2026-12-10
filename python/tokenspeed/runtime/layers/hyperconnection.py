@@ -376,8 +376,11 @@ class GatedResidualSimple(nn.Module):
             and not torch.are_deterministic_algorithms_enabled()
         ):
             hyper_input, _, inject_logits = residuals
+            # Finalize once: the mixer below reuses the tensor when the fused
+            # prefill declines the shape.
+            block_output = finalized(block_output)
             outputs = try_gated_residual_prefill(
-                finalized(block_output),
+                block_output,
                 hyper_input,
                 inject_logits,
                 residuals.gate if isinstance(residuals, _PrefillResidual) else None,

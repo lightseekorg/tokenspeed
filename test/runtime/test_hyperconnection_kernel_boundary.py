@@ -833,6 +833,43 @@ def test_deferred_moe_finalize_joins_the_next_combine(boundary: str) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_combine_mix_finalizes_a_deferred_output_below_the_fused_prefill_rows() -> None:
+    """A mixer with prefill weights takes a small deferred extend through the
+    standard mixer, with the bits of the finalized output."""
+    torch.manual_seed(139)
+    dtype, hidden, top_k, rows = torch.bfloat16, 128, 4, 8
+    config = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=hidden,
+        hc_lowrank=16,
+        rms_norm_eps=1e-6,
+        params_dtype=dtype,
+        hc_per_branch_norm=True,
+    )
+    mixer = GatedResidualSimple(config).to(device="cuda", dtype=dtype)
+    # The weights a fused prefill reads. This extend is below its row minimum.
+    mixer.prefill_projection = mixer.mix_inject_proj.weight.clone()
+    mixer.hc_norm.prefill_gemma_weight = mixer.hc_norm.weight.float() + 1.0
+    ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+    hyper_input = torch.randn(rows, 4 * hidden, device="cuda", dtype=dtype)
+    mixed, residuals = mixer.mix(hyper_input, normalized=None)
+    deferred = DeferredSharedGateMoEOutput(
+        route_outputs=torch.randn(rows * top_k, hidden, device="cuda", dtype=dtype),
+        route_rows=None,
+        route_weights=torch.softmax(mixed[:, :top_k].float(), dim=-1),
+        moe_input=mixed,
+        shared_gate_weight=torch.randn(hidden, device="cuda", dtype=dtype) * 0.1,
+        shared_output=torch.randn(rows, hidden, device="cuda", dtype=dtype),
+    )
+    expected, expected_state = mixer.combine_mix(deferred.finalize(), residuals, ctx)
+    actual, actual_state = mixer.combine_mix(deferred, residuals, ctx)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for value, reference in zip(actual_state, expected_state, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_mtp_tail_fusion_preserves_narrowed_residual_rows() -> None:
     torch.manual_seed(131)
     model = _tail_fusion_model(torch.bfloat16, "none", 1)
