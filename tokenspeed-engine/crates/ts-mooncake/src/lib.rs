@@ -244,10 +244,10 @@ fn c_string(value: &str, name: &'static str) -> Result<CString, Error> {
 /// Every operation may be called from several threads at once, as the
 /// Python binding's are.
 pub struct Engine {
+    max_page_address: u64,
     library: Arc<Library>,
     raw: NonNull<c_void>,
     session_id: String,
-    max_page_address: u64,
 }
 
 // SAFETY: the engine's entry points lock what they share (the segment-handle
@@ -295,9 +295,6 @@ impl Engine {
             format!("{hostname}:{port}")
         };
         Ok(Self {
-            library,
-            raw,
-            session_id,
             // Ascend Direct's page ABI checks signed 64-bit addresses. Other
             // devices can use the high bit of an address in a signed row.
             max_page_address: if protocol.to_bytes() == b"ascend_direct" {
@@ -305,6 +302,9 @@ impl Engine {
             } else {
                 u64::MAX
             },
+            library,
+            raw,
+            session_id,
         })
     }
 

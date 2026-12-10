@@ -53,12 +53,6 @@ unsafe extern "C" fn unregister(_: *mut c_void, _: *mut c_void) -> c_int {
     0
 }
 
-type PageWrite = (String, PageGrid, usize);
-thread_local! {
-    // Each synchronous ABI call runs on its test's thread.
-    static PAGE_WRITES: std::cell::RefCell<Vec<PageWrite>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 unsafe extern "C" fn write(
     _: *mut c_void,
     _: *const c_char,
@@ -68,6 +62,12 @@ unsafe extern "C" fn write(
     _: usize,
 ) -> c_int {
     0
+}
+
+type PageWrite = (String, PageGrid, usize);
+thread_local! {
+    // Each synchronous ABI call runs on its test's thread.
+    static PAGE_WRITES: std::cell::RefCell<Vec<PageWrite>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 unsafe extern "C" fn write_pages(
