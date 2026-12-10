@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import inspect
 from contextlib import ExitStack
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.workspace import register_workspace_region
 
 from tokenspeed.runtime.configs.numerics import require_verified_numerics
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -304,6 +306,10 @@ class ModelRunner:
         before the first forward (captured graphs hold its address) and is
         accounted for by the cache profile like the communication buffers.
         """
+        # Model preparation retains workspace before the executor is constructed.
+        register_workspace_region(
+            partial(self.memory_saver_adapter.named_region, "workspace")
+        )
         placement = self.expert_placement
         if placement is not None and placement.load_rows is not None:
             with self.memory_saver_adapter.named_region("runtime_states"):

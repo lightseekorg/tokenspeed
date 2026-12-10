@@ -1997,8 +1997,10 @@ leaves ignore it; it carries no table or page vocabulary.
 
 DFLASH's batch-invariant GQA context writer can project all layers' K/V
 columns together. The model prepares the stacked weights and GEMM plan
-before cache budgeting, in the persistent workspace region. Weight loading
-refreshes the stack in place so captured addresses survive an update.
+before cache budgeting, in the persistent workspace region. The model runner
+registers that region before invoking model preparation; the executor is built
+later and cannot retroactively manage allocations made during this pass. Weight
+loading refreshes the stack in place so captured addresses survive an update.
 Each layer keeps its original K norm. For a native cache with the same dtype,
 the attention prologue rotates the normalized K and writes K/V together.
 A cache conversion keeps the separate RoPE result before conversion, preserving

@@ -43,7 +43,9 @@ register_cuda_ci(est_time=30, suite="runtime-1gpu")
 from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
 from test.runtime.test_dflash_bitwise_draft import row_ordered_mm
 
+from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
@@ -297,7 +299,7 @@ def test_context_rope_write_changes_rows_without_recompiling():
 def memory_check():
     with environment():
         saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
-        register_workspace_region(partial(saver.named_region, "workspace"))
+        register_workspace_region(None)
         with saver.named_region("workspace"):
             model, pool, x, positions, slots = build(
                 True, torch.bfloat16, torch.bfloat16, MHATokenToKVPool
@@ -305,11 +307,25 @@ def memory_check():
             for layer in range(2):
                 for plane in pool.get_kv_buffer(layer):
                     plane.zero_()
-            model._prepare_context_kv_projection()
+        # Exercise the pre-KV runner entry before the executor registers its scope.
+        # Checkpoint loading is outside this allocator-lifecycle test.
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.model = model
+        runner.memory_saver_adapter = saver
+        runner.expert_placement = None
+        runner.model_config = ModelConfig.__new__(ModelConfig)
+        runner.model_config.dtype = torch.bfloat16
+        assert runner.prepare_communication_runtime(x.shape[0])
+        assert model.context_kv_weight is not None
+        assert model.context_kv_bias is not None
+        register_workspace_region(partial(saver.named_region, "workspace"))
+        with saver.named_region("workspace"):
             model.write_context_kv(x, positions, slots, pool, attn_backend=None)
         expected = [p.cpu() for layer in range(2) for p in pool.get_kv_buffer(layer)]
         weight = model.context_kv_weight.cpu()
+        bias = model.context_kv_bias.cpu()
         address = model.context_kv_weight.data_ptr()
+        bias_address = model.context_kv_bias.data_ptr()
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -332,7 +348,9 @@ def memory_check():
             saver.resume(tag="weights")
             saver.resume(tag="cuda_graph")
             assert model.context_kv_weight.data_ptr() == address
+            assert model.context_kv_bias.data_ptr() == bias_address
             assert torch.equal(model.context_kv_weight.cpu(), weight)
+            assert torch.equal(model.context_kv_bias.cpu(), bias)
             graph.replay()
             torch.cuda.synchronize()
             actual = [p.cpu() for layer in range(2) for p in pool.get_kv_buffer(layer)]
