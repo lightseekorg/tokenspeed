@@ -1409,6 +1409,19 @@ def test_breakable_graph_storage_growth_survives_memory_release(case):
         )
 
 
+def test_memory_release_scripts_build_their_executor_config():
+    """The scripts' shared executor config builds on every platform.
+
+    The memory-release test that runs the scripts needs native CUDA hooks.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from test.runtime.execution.breakable_graph_memory import prefill_config
+
+    config = prefill_config()
+    assert not config.requires_forward_coordination
+    assert config.coordinated_dp_size == 1
+
+
 @break_point
 def _halve(x: torch.Tensor) -> torch.Tensor:
     """Returns half of ``x`` across an eager break point."""

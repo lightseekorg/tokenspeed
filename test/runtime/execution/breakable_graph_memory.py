@@ -207,6 +207,7 @@ def prefill_config():
         query_shard_size=2,
         query_shard_rank=0,
         enable_memory_saver=True,
+        requires_forward_coordination=False,
         prefill_graph_max_tokens=32,
         prefill_graph_capture_sizes=[8, 32],
     )
