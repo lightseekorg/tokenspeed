@@ -23,6 +23,7 @@
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import ErrorClass, error_fn
 
+
 def has_mega_verify_sampling() -> bool:
     return False
 

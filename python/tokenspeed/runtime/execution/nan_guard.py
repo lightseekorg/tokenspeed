@@ -128,11 +128,7 @@ class NanGuard:
             and logits.dtype in (torch.float32, torch.bfloat16)
             and (
                 (logits.ndim == 2 and logits.shape[1] > 0)
-                or (
-                    logits.ndim == 3
-                    and logits.shape[1] > 0
-                    and logits.shape[2] > 0
-                )
+                or (logits.ndim == 3 and logits.shape[1] > 0 and logits.shape[2] > 0)
             )
             and logits.stride(-1) == 1
             and ctx.decode_query_indptr is None

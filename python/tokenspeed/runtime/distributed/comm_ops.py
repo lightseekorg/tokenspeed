@@ -1007,9 +1007,12 @@ def all_to_all_transpose(
     counts. A rank may own zero rows.
 
     When ``return_untransposed=True`` and ``world_size > 1`` with non-empty
-    input, returns the zero-copy transposed view ``[T_own, W, F_local]``
-    directly over the all-to-all receive buffer, skipping the layout-copy
-    transpose kernel for consumers that read rank-sharded tiles natively.
+    input on the ``all_to_all_single`` path, returns the zero-copy transposed
+    view ``[T_own, W, F_local]`` directly over the all-to-all receive buffer,
+    skipping the layout-copy transpose kernel for consumers that read
+    rank-sharded tiles natively. When the backend serves the exchange via
+    ``try_shard_exchange`` (decided solely from group-wide facts so all ranks
+    enter the same collective path), a 2-D tensor is returned.
     """
     if x.dim() != 2:
         raise ValueError(f"all_to_all_transpose takes a 2-D tensor, got {x.dim()}-D")
@@ -1025,7 +1028,7 @@ def all_to_all_transpose(
         return x.new_empty(0, world_size * width)
     if backend is None:
         backend = get_global_backend()
-    if not return_untransposed and all(count == rows for count in input_split_sizes):
+    if all(count == rows for count in input_split_sizes):
         exchanged = backend.try_shard_exchange(x, group, inverse=True)
         if exchanged is not None:
             return exchanged

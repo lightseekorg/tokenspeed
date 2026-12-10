@@ -448,9 +448,7 @@ def test_accumulate_fallbacks_fixed_shape_and_oov_safe(monkeypatch):
 
     counts = torch.zeros((4, 16), dtype=torch.int32, device=dev)
     pool_indices = torch.tensor([1, 3], dtype=torch.int64, device=dev)
-    predicts = torch.tensor(
-        [2, 5, -1, 99, 7, 7, 15, 20], dtype=torch.int32, device=dev
-    )
+    predicts = torch.tensor([2, 5, -1, 99, 7, 7, 15, 20], dtype=torch.int32, device=dev)
     accept_len = torch.tensor([3, 2], dtype=torch.int32, device=dev)
     single_pool = torch.tensor([0, 2, -1], dtype=torch.int64, device=dev)
     single_toks = torch.tensor([4, 99, 1], dtype=torch.int32, device=dev)
@@ -535,7 +533,9 @@ def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch):
         return b
 
     torch.manual_seed(123)
-    padded_3d = torch.randn((bs * width, tp_size, shard), dtype=torch.bfloat16, device=dev)
+    padded_3d = torch.randn(
+        (bs * width, tp_size, shard), dtype=torch.bfloat16, device=dev
+    )
     # Place a NaN in row 0 (req 0) and huge sentinel in padding columns >= vocab.
     padded_3d[0, 0, 1] = float("nan")
     padded_3d[:, 3, 58:] = 100.0
@@ -589,9 +589,7 @@ def test_ascend_full_verify_mega_sampling_2d_and_3d_parity(monkeypatch):
     assert torch.equal(g_3d.flags[:bs].cpu(), g_ref.flags[:bs].cpu())
     assert g_3d.flags[0].item() == 1
     assert torch.equal(b_mega_2d._counts.cpu(), b_ref._counts.cpu())
-    assert torch.equal(
-        b_mega_3d._counts.cpu(), b_ref._counts.cpu()
-    )
+    assert torch.equal(b_mega_3d._counts.cpu(), b_ref._counts.cpu())
     for r in range(bs):
         n_out = int(l_ref[r].item())
         assert torch.equal(
