@@ -67,6 +67,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    OrdinaryRecipe,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
     cache_field_placement,
@@ -143,6 +146,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -1744,6 +1748,8 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=draft_model_config is None
+        and type(recipe) is OrdinaryRecipe,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),

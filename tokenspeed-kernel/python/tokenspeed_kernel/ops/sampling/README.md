@@ -9,6 +9,11 @@ the current mask even when the preceding batch allowed every token.
 
 ## CUDA fused Top-K / Top-P
 
+The CUDA Top-K/Top-P apply stage retains its 128-thread FP32 reduction and
+per-thread addition order, including when no tokens are cut. Its aligned
+read loop is unrolled to issue independent loads earlier; it does not skip
+renormalization or change the reduction tree.
+
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
 thread 0 increments `finished_block_cnt`. Every writer executes a device fence,
 then all threads meet at a CTA barrier before that completion notification.
@@ -305,7 +310,32 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
   `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
   paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.
 
-The CUDA Top-K/Top-P apply stage retains its 128-thread FP32 reduction and
-per-thread addition order, including when no tokens are cut. Its aligned
-read loop is unrolled to issue independent loads earlier; it does not skip
-renormalization or change the reduction tree.
+## Canonical draft probability recording
+
+`draft_sample_workspace` requires an explicit `probability_order`. `tiled`
+uses the fused tile reduction; `canonical` retains the existing softmax,
+Gumbel-max and canonical argmax leaves, fusing parameter preparation, finite
+checks, mixed greedy rows and the direct pool write around them. The canonical
+recipe does not change the RNG counter layout or introduce an all-greedy path.
+It supports mapped vocabularies, biased logits and strided output columns.
+Bias must match the logits shape exactly, including the step dimension.
+Canonical workspaces allocate only canonical scratch; tiled reduction storage
+has zero columns and retains only the common row-capacity metadata.
+Both recipes dispatch through the sampling registry; a canonical request
+requires the `canonical_probability` feature, so an override cannot silently
+substitute a different probability reduction.
+
+The runtime selects the canonical recipe for `rl-bitwise`. Construct its
+workspace inside the executor's CPU-backed `runtime_states` named region.
+Scratch is batch-local or refreshed from the restored request frontier; the
+recorded q and request parameters remain with their existing slot-state owners.
+
+Independent proposal steps may be supplied as `[S, B, V]` logits with a
+strided `[B, S]` output. They use the same sampling leaves in one batch,
+with each row retaining its request seed and `step + s` counter. DFLASH
+uses this form; autoregressive drafters still supply one step at a time.
+Workspace capacity counts proposal rows (`S * B`), and remains owned by the
+existing runtime-state memory region.
+The canonical softmax groups rows only within its original dispatch recipe:
+steps whose serial batch uses the split-vocabulary reduction never become a
+single-CTA reduction merely because several steps are sampled together.

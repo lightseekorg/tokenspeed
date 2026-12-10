@@ -564,6 +564,7 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
             layer,
             x.new_empty((count, 0)),
             topk_weights=weights,
+            routing_staged=False,
             topk_ids=ids,
             num_tokens_global=sum(counts),
             max_num_tokens_per_gpu=max(counts),
