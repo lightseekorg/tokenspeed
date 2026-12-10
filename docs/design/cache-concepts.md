@@ -379,22 +379,26 @@ plans, so every plan starts with fresh tables and occupancy state. No array
 proportional to a sparse Host pool's theoretical slot count is initialized for
 planning.
 
-Emptying parents is where eviction gets expensive. A demand an uncached group
-(a replayable window) cannot place in its holes needs empty parents, and a
-parent of a cached group empties only once the walk reaches its newest entry:
-when placement has mixed access epochs inside parents, that is most of the
-cache, and `Minimize` hands nearly all of it back. In a model without State
-groups, each cached group's Device index therefore keeps, per LCM parent, its
-entry count and newest access epoch (`PrefixCacheIndex::ParentEntries`), and
-the planner first builds the walk's
-selection through the demand's first fit from those parents
-(`AdmissionPlanner::candidatesThroughParentFit`), leaving out the cached
-entries that only add holes no group still needs. This is not a second
-policy: it selects and keeps exactly what the walk would, in the same order,
-and it applies only where that holds by construction -- without segment
-eviction, without State groups, and when the holes the cached groups lack
-come from entries older than the fit. Anywhere else the walk runs.
-`test_parent_fit_eviction.cpp` holds the two to the same plans.
+Emptying parents is where eviction gets expensive. A demand that needs empty
+parents (an uncached replayable window, a State group, or cross-group
+reallocation on Host) cannot finish until some parent loses its last occupant,
+and a parent of a cached group empties only once the walk reaches its newest
+entry: when placement has mixed access epochs inside parents, that is most of
+the cache, and `Minimize` hands nearly all of it back. Each non-State cached
+group's Device and Host indexes therefore keep, per LCM parent, its entry count
+and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
+(`AdmissionPlanner::candidatesThroughParentFit`) and single-shot Host placement
+(`TierEvictionPlanner::FitWhole`) build the walk's selection through the
+demand's first fit via `PlanParentFitEviction`: merging non-State
+`EmptiableParents`, a State-only checkpoint-aging traversal (preserving
+`StaysAged` and Host boundary sibling expansion) with request reclaims, and
+lazy per-group hole cursors only for non-State groups that still need holes,
+leaving out non-emptying entries of groups whose holes already suffice. This is
+not a second policy: it selects and keeps exactly what the walk would, in the
+same order, and falls back to the walk where its prerequisites do not hold
+(segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
+Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
+the same plans on both Device and Host.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host

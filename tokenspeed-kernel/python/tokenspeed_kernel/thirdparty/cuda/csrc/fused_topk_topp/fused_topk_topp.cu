@@ -549,6 +549,8 @@ __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
             float4* out_row_v = reinterpret_cast<float4*>(out_row);
 
             float thread_sum = 0.0f;
+            // Expose independent loads while keeping each thread's addition order.
+#pragma unroll 8
             for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
                 float4 v4 = in_row_v[i];
                 if (v4.x >= threshold) thread_sum += v4.x;
