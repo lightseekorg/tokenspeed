@@ -1205,7 +1205,7 @@ def nvfp4_to_mxfp8(
     kernel = select_kernel(
         "quantization",
         "nvfp4_to_mxfp8",
-        format_signature(x=dense_tensor_format(packed.dtype)),
+        dense_format_signature(("x",), (packed.dtype,)),
         traits={},
         solution=solution,
         override=None,
