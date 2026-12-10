@@ -37,6 +37,7 @@ struct Network {
     bootstrap_tokens: HashMap<u64, i32>,
     deployment: std::collections::BTreeMap<u16, Vec<u16>>,
     local_preference_ms: u64,
+    max_pending_requests: Option<usize>,
     writes: Vec<HandoffId>,
     landings: HashMap<u16, Arc<Mutex<Vec<Landing>>>>,
     releases: HashMap<u16, ReleaseLog>,
@@ -403,16 +404,22 @@ fn worker_on_mesh(
         .releases
         .insert(port, device.released.clone());
     let address = |port| ("worker".to_owned(), port);
-    let (peers, local_peers, local_preference_ms) = {
+    let (peers, local_peers, local_preference_ms, max_pending_requests) = {
         let net = network.lock().unwrap();
         if let Some(siblings) = net.deployment.get(&port) {
             (
                 net.deployment.keys().copied().map(address).collect(),
                 siblings.iter().copied().map(address).collect(),
                 net.local_preference_ms,
+                net.max_pending_requests.unwrap_or(64),
             )
         } else {
-            (vec![address(port), address(peer)], vec![address(port)], 0)
+            (
+                vec![address(port), address(peer)],
+                vec![address(port)],
+                0,
+                net.max_pending_requests.unwrap_or(64),
+            )
         }
     };
     let ready = Coordinator::start(
@@ -427,7 +434,7 @@ fn worker_on_mesh(
             idle_timeout_s,
             max_transfer_bytes: 1024,
             max_write_tasks: 16,
-            max_pending_requests: 64,
+            max_pending_requests,
             max_pending_bytes: 1 << 20,
             max_admission_sessions: 128,
             max_admission_session_bytes: 1 << 20,
@@ -3612,3 +3619,79 @@ fn admission_session_seal_history_has_an_independent_capacity_bound() {
 
 #[path = "ready_native_bridge.rs"]
 mod native_bridge;
+
+#[test]
+fn stale_acceptance_cannot_evict_the_current_generation_in_one_native_batch() {
+    for reuse_rid in [false, true] {
+        let network = Arc::new(Mutex::new(Network {
+            max_pending_requests: Some(1),
+            ..Network::default()
+        }));
+        let mut node = worker(1, 2, network, &[1, 2], 100);
+        let mut later = node.frontend_mut().messages.pop().unwrap();
+        for _ in 0..12 {
+            node.round(false).unwrap();
+        }
+        let old = node
+            .frontend_mut()
+            .notices
+            .iter()
+            .find(|n| n.kind == "ExecutorHello" && n.claim.rid == "r1")
+            .unwrap()
+            .claim
+            .clone();
+        node.frontend_mut()
+            .messages
+            .push(EngineRequest::ExecutorAccepted(Box::new(old.clone())));
+        for _ in 0..16 {
+            node.round(false).unwrap();
+        }
+        assert!(node
+            .frontend_mut()
+            .output
+            .iter()
+            .any(|v| v.rid == old.rid && v.finish_reason.is_some()));
+        if reuse_rid {
+            let EngineRequest::Add(input) = &mut later else {
+                panic!("new native landing")
+            };
+            input.rid = Some(ts_wire::StrOrList::One(old.rid.clone()));
+            input.ready_generation = Some(old.request_generation + 1);
+        }
+        node.frontend_mut().messages.push(later);
+        let rid = if reuse_rid { "r1" } else { "r2" };
+        for _ in 0..12 {
+            node.round(false).unwrap();
+        }
+        let live = node
+            .frontend_mut()
+            .notices
+            .iter()
+            .rev()
+            .find(|n| n.kind == "ExecutorHello" && n.claim.rid == rid)
+            .unwrap()
+            .claim
+            .clone();
+        assert_ne!(old, live);
+        node.frontend_mut().messages.extend([
+            EngineRequest::ExecutorAccepted(Box::new(old)),
+            EngineRequest::ExecutorAccepted(Box::new(live.clone())),
+            EngineRequest::ExecutorAccepted(Box::new(live.clone())),
+        ]);
+        for _ in 0..16 {
+            node.round(false).unwrap();
+        }
+        let tokens: Vec<_> = node
+            .frontend_mut()
+            .output
+            .iter()
+            .filter(|row| row.ready_output.as_ref().and_then(|v| v.claim.as_ref()) == Some(&live))
+            .flat_map(|row| row.output_ids.iter().copied())
+            .collect();
+        assert_eq!(
+            tokens,
+            [1001, 1002, 1003],
+            "old or duplicate ACK displaced the current generation"
+        );
+    }
+}

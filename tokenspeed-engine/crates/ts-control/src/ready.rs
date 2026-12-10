@@ -897,7 +897,27 @@ impl Coordinator {
     }
 
     pub(crate) fn acknowledge(&mut self, claim: ReadyClaim) {
-        if self.acknowledgements.len() < self.settings.max_pending_requests
+        let local = &self.local;
+        let imports = &self.imports;
+        let waiting = |claim: &ReadyClaim| {
+            if let Some(import) = imports.get(&claim.rid) {
+                import.stage == ImportStage::Imported
+                    && !import.cancelled
+                    && wire(&import.id) == *claim
+            } else {
+                local.get(&claim.rid).is_some_and(|local| {
+                    local.consumer.is_none()
+                        && !local.accepted
+                        && !local.cancelled
+                        && local.claim.as_ref().is_some_and(|id| wire(id) == *claim)
+                })
+            }
+        };
+        // Only live owners may consume bounded ACK storage. A delayed old ACK
+        // must not evict a current binding in the same native input batch.
+        self.acknowledgements.retain(&waiting);
+        if waiting(&claim)
+            && self.acknowledgements.len() < self.settings.max_pending_requests
             && !self.acknowledgements.contains(&claim)
         {
             self.acknowledgements.push(claim);

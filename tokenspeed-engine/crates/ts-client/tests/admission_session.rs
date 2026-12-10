@@ -381,3 +381,142 @@ async fn ordinary_unscoped_client_still_uses_new_p_engine() {
     assert!(sent.admission_session.is_none());
     assert!(sent.ready_generation.is_none());
 }
+
+fn tracked_ready(scope: &RequestAdmissionSession) -> TokenizedGenerateReqInput {
+    let mut input = TokenizedGenerateReqInput::new(&scope.rid, SamplingParams::default());
+    input.input_ids = Some(vec![1, 2, 3]);
+    input.sampling_params.max_new_tokens = Some(4);
+    input.bootstrap_room = Some(0);
+    input.ready_generation = Some(scope.request_generation);
+    input.ready_deadline_unix_ms = Some(scope.deadline_unix_ms);
+    input.ready_reply_route = Some("original-route".into());
+    input.retirement_nonce = Some(scope.retirement_nonce.clone());
+    input
+}
+
+#[tokio::test]
+async fn not_submitted_seal_releases_an_uninstalled_ticket_and_its_capacity() {
+    let (client, mut engines) = connect(&[Role::SealableRetirementReady("native")], 1).await;
+    let scope = session("never-installed");
+    let (pending, ticket) = client
+        .begin_try_generate_with_retirement(tracked_ready(&scope))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    // The CPU peer parks this Add without installing an owner or returning an
+    // admission ACK. Dropping the stream still cannot prove non-submission.
+    drop(pending);
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::ReadyCancel(_)
+    ));
+    let seal = client.seal_request_admission(0, scope);
+    tokio::pin!(seal);
+    let EngineRequest::SealAdmission(sent) = (tokio::select! { _=&mut seal=>panic!("native closure required"),v=engines[0].next_received()=>v })
+    else {
+        panic!("exact seal required")
+    };
+    engines[0].admission_sealed(reply(&sent, 0, "native"));
+    assert!(matches!(
+        seal.await.unwrap(),
+        AdmissionSessionSeal::NotSubmitted(_)
+    ));
+    let next = client
+        .begin_try_generate_with_retirement(tracked_ready(&session("next")))
+        .await;
+    assert!(
+        next.is_ok(),
+        "verified empty closure leaked tracking capacity: {:?}",
+        next.as_ref().err()
+    );
+    assert!(
+        matches!(
+            ticket.wait(Duration::from_millis(20)).await,
+            Err(ts_client::Error::Unavailable(
+                ts_client::StreamError::RetirementRefused(_)
+            ))
+        ),
+        "absence settles the waiter without manufacturing RequestRetired"
+    );
+}
+
+#[tokio::test]
+async fn not_submitted_seal_cannot_discard_an_installed_native_owner() {
+    let (client, mut engines) = connect(&[Role::SealableRetirementReady("native")], 1).await;
+    let scope = session("installed");
+    let (pending, ticket) = client
+        .begin_try_generate_with_retirement(tracked_ready(&scope))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    engines[0].admission_installed(&scope.rid, 31);
+    let ts_client::AdmissionResult::Accepted(stream) = pending.accepted().await.unwrap() else {
+        panic!("real installed admission expected")
+    };
+    let seal = client.seal_request_admission(0, scope);
+    tokio::pin!(seal);
+    let EngineRequest::SealAdmission(sent) = (tokio::select! { _=&mut seal=>panic!("native closure required"),v=engines[0].next_received()=>v })
+    else {
+        panic!("exact seal required")
+    };
+    engines[0].admission_sealed(reply(&sent, 0, "native"));
+    assert!(
+        seal.await.is_err(),
+        "empty proof contradicted a positive installed owner"
+    );
+    assert!(matches!(
+        ticket.wait(Duration::from_millis(20)).await,
+        Err(ts_client::Error::RetirementTimeout { .. })
+    ));
+    assert!(client
+        .begin_try_generate_with_retirement(tracked_ready(&session("blocked")))
+        .await
+        .is_err());
+    drop(stream);
+}
+
+#[tokio::test]
+async fn not_submitted_for_another_generation_keeps_the_original_ticket_protected() {
+    let (client, mut engines) = connect(&[Role::SealableRetirementReady("native")], 1).await;
+    let scope = session("same-rid");
+    let (pending, ticket) = client
+        .begin_try_generate_with_retirement(tracked_ready(&scope))
+        .await
+        .unwrap();
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    drop(pending);
+    assert!(matches!(
+        engines[0].next_received().await,
+        EngineRequest::ReadyCancel(_)
+    ));
+    let mut other = scope;
+    other.request_generation += 1;
+    let seal = client.seal_request_admission(0, other);
+    tokio::pin!(seal);
+    let EngineRequest::SealAdmission(sent) = (tokio::select! { _=&mut seal=>panic!("native closure required"),v=engines[0].next_received()=>v })
+    else {
+        panic!("exact seal required")
+    };
+    engines[0].admission_sealed(reply(&sent, 0, "native"));
+    assert!(matches!(
+        seal.await.unwrap(),
+        AdmissionSessionSeal::NotSubmitted(_)
+    ));
+    assert!(matches!(
+        ticket.wait(Duration::from_millis(20)).await,
+        Err(ts_client::Error::RetirementTimeout { .. })
+    ));
+    assert!(client
+        .begin_try_generate_with_retirement(tracked_ready(&session("still-blocked")))
+        .await
+        .is_err());
+}

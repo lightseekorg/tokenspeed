@@ -1291,7 +1291,11 @@ impl EngineClient {
                     .to_frames(),
             )
             .await?;
-        pending.wait().await
+        let result = pending.wait().await?;
+        if let crate::AdmissionSessionSeal::NotSubmitted(proof) = &result {
+            self.shared.retirements.refuse_unsubmitted(proof)?;
+        }
+        Ok(result)
     }
 
     /// Submit on the ordinary generation path and retain a separate native retirement owner.
@@ -1448,6 +1452,14 @@ impl EngineClient {
         let queued = Arc::new(AtomicUsize::new(0));
         let ready = request.ready_generation.is_some();
         let retirement_nonce = request.retirement_nonce.clone();
+        let retirement_session = request.admission_session.clone().or_else(|| {
+            Some(ts_wire::RequestAdmissionSession {
+                rid: rid.clone(),
+                request_generation: request.ready_generation?,
+                retirement_nonce: retirement_nonce.clone()?,
+                deadline_unix_ms: request.ready_deadline_unix_ms?,
+            })
+        });
         let retirement;
         {
             // Register before sending: outputs can arrive before `send`
@@ -1469,6 +1481,7 @@ impl EngineClient {
                         &rid,
                         nonce,
                         None,
+                        retirement_session.as_ref(),
                     )
                 })
                 .transpose()?;

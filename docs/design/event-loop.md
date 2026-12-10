@@ -2656,3 +2656,5 @@ Ready resource retirement also joins the release batch’s replay retirement ID.
 Python cleanup alone cannot establish that GPU replay stopped referencing its
 pages. Each release waits for its own agreed replay fence; unrelated later
 forwards do not extend that request’s wait.
+
+A verified NotSubmitted seal completes only the matching uninstalled client retirement registration, including its original session generation, role nonce, deadline, engine incarnation and complete ranks. Its waiter receives an explicit pre-owner refusal; no RequestRetired is synthesized and an installed or unrelated ticket stays protected. Native executor acknowledgements occupy bounded storage only while their exact local or imported claim awaits acceptance. Retired, changed and repeated acknowledgements cannot displace a live binding; the final phase, deadline and replica vote checks remain at execution.

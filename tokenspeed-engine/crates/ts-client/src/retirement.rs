@@ -26,7 +26,10 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{watch, Notify};
-use ts_wire::{EngineCoreReadyResponse, ReadyClaim, RequestRetired};
+use ts_wire::{
+    EngineCoreReadyResponse, ReadyClaim, RequestAdmissionSession, RequestNotSubmitted,
+    RequestRetired,
+};
 
 use crate::{EngineInfo, Error, Result, StreamError};
 
@@ -92,6 +95,7 @@ struct Pending {
     installed: bool,
     observed: bool,
     atomic_nonce: Option<String>,
+    session: Option<RequestAdmissionSession>,
 }
 
 #[derive(Default)]
@@ -193,10 +197,21 @@ impl Registry {
         rid: &str,
         nonce: &str,
         claim: Option<&ReadyClaim>,
+        session: Option<&RequestAdmissionSession>,
     ) -> Result<RequestRetirement> {
         if !compatible(&engine.ready) || rid.is_empty() || nonce.is_empty() || nonce.len() > 128 {
             return Err(Error::InvalidRequest(
                 "retirement requires compatible native v1 identity and a bounded nonce".into(),
+            ));
+        }
+        if session.is_some_and(|session| {
+            !session.is_valid()
+                || session.rid != rid
+                || session.retirement_nonce != nonce
+                || claim.is_some_and(|claim| claim.request_generation != session.request_generation)
+        }) {
+            return Err(Error::InvalidRequest(
+                "retirement session does not match its request".into(),
             ));
         }
         if let Some(claim) = claim {
@@ -295,6 +310,7 @@ impl Registry {
                 installed: claim.is_some(),
                 observed: claim.is_none(),
                 atomic_nonce: None,
+                session: session.cloned(),
             },
         );
         Ok(ticket)
@@ -505,7 +521,7 @@ impl Registry {
             // Admission allocation order can differ from exclusive grant order.
             // This positive producer event, not a global admission high water,
             // permits a previously unseen lower reservation to enroll.
-            self.register(engine, &notice.claim.rid, nonce, Some(&notice.claim))
+            self.register(engine, &notice.claim.rid, nonce, Some(&notice.claim), None)
                 .map(|_| true)
         } else {
             let state = lock(&self.state);
@@ -574,6 +590,47 @@ impl Registry {
         let _ = pending
             .done
             .send(Some(Err(StreamError::RetirementRefused(message))));
+        Ok(true)
+    }
+
+    /// A verified empty session settles only its exact, still-uninstalled ticket.
+    /// It is not an admitted-resource receipt and cannot retire a different generation.
+    pub(crate) fn refuse_unsubmitted(&self, proof: &RequestNotSubmitted) -> Result<bool> {
+        if !proof.is_valid() {
+            return Err(Error::InvalidRequest(
+                "invalid unsubmitted retirement proof".into(),
+            ));
+        }
+        let mut state = lock(&self.state);
+        let key = (
+            proof.producer_engine_index,
+            proof.session.rid.clone(),
+            proof.session.retirement_nonce.clone(),
+        );
+        let Some(pending) = state.pending.get(&key) else {
+            return Ok(false);
+        };
+        if pending.session.as_ref() != Some(&proof.session) {
+            // This valid closure says nothing about another session sharing the RID.
+            return Ok(false);
+        }
+        if pending.observer_id != proof.observer_id
+            || pending.ranks != proof.replica_ranks
+            || pending.installed
+            || pending.admission.is_some()
+            || pending.claim.is_some()
+        {
+            return Err(Error::InvalidRequest(
+                "empty session proof contradicts its retirement owner".into(),
+            ));
+        }
+        let pending = state
+            .pending
+            .remove(&key)
+            .expect("matched uninstalled session");
+        let _ = pending.done.send(Some(Err(StreamError::RetirementRefused(
+            "native admission session closed without allocation".into(),
+        ))));
         Ok(true)
     }
 
@@ -703,18 +760,26 @@ mod tests {
     async fn timeout_and_dropped_handles_preserve_pending_identity_until_the_real_receipt() {
         let registry = Registry::default();
         registry.enable(2).unwrap();
-        let ticket = registry.register(&engine(), "r", "nonce", None).unwrap();
+        let ticket = registry
+            .register(&engine(), "r", "nonce", None, None)
+            .unwrap();
         registry.installed(7, "r", "nonce", 1).unwrap();
         assert!(matches!(
             ticket.wait(Duration::ZERO).await,
             Err(Error::RetirementTimeout { .. })
         ));
         drop(ticket);
-        assert!(registry.register(&engine(), "r", "nonce", None).is_err());
-        assert!(registry.register(&engine(), "r", "other", None).is_err());
+        assert!(registry
+            .register(&engine(), "r", "nonce", None, None)
+            .is_err());
+        assert!(registry
+            .register(&engine(), "r", "other", None, None)
+            .is_err());
         assert!(registry.receive(receipt("r", "nonce", 1)).unwrap());
         assert_eq!(registry.next().await.unwrap().admission_id, 1);
-        let next = registry.register(&engine(), "r", "nonce", None).unwrap();
+        let next = registry
+            .register(&engine(), "r", "nonce", None, None)
+            .unwrap();
         registry.installed(7, "r", "nonce", 2).unwrap();
         assert!(!registry.receive(receipt("r", "nonce", 1)).unwrap());
         assert!(matches!(
@@ -735,8 +800,12 @@ mod tests {
     async fn out_of_order_admissions_keep_their_registration_lower_bound() {
         let registry = Registry::default();
         registry.enable(3).unwrap();
-        let slow = registry.register(&engine(), "slow", "n1", None).unwrap();
-        let fast = registry.register(&engine(), "fast", "n2", None).unwrap();
+        let slow = registry
+            .register(&engine(), "slow", "n1", None, None)
+            .unwrap();
+        let fast = registry
+            .register(&engine(), "fast", "n2", None, None)
+            .unwrap();
         registry.installed(7, "slow", "n1", 1).unwrap();
         registry.installed(7, "fast", "n2", 2).unwrap();
         assert!(registry.receive(receipt("fast", "n2", 2)).unwrap());
@@ -761,7 +830,9 @@ mod tests {
     async fn refusal_never_becomes_a_success_receipt_or_discards_an_installed_owner() {
         let registry = Registry::default();
         registry.enable(2).unwrap();
-        let refused = registry.register(&engine(), "refused", "n1", None).unwrap();
+        let refused = registry
+            .register(&engine(), "refused", "n1", None, None)
+            .unwrap();
         assert!(registry
             .refuse(7, "refused", "n1", "capacity busy".into())
             .unwrap());
@@ -769,7 +840,9 @@ mod tests {
             refused.wait(Duration::from_secs(1)).await,
             Err(Error::Unavailable(StreamError::RetirementRefused(_)))
         ));
-        let running = registry.register(&engine(), "running", "n2", None).unwrap();
+        let running = registry
+            .register(&engine(), "running", "n2", None, None)
+            .unwrap();
         registry.installed(7, "running", "n2", 3).unwrap();
         assert!(registry
             .refuse(7, "running", "n2", "late incorrect refusal".into())
@@ -785,12 +858,12 @@ mod tests {
     async fn unconsumed_certificates_share_the_bound_without_blocking_receive() {
         let registry = Registry::default();
         registry.enable(1).unwrap();
-        registry.register(&engine(), "a", "n1", None).unwrap();
+        registry.register(&engine(), "a", "n1", None, None).unwrap();
         registry.installed(7, "a", "n1", 1).unwrap();
         registry.receive(receipt("a", "n1", 1)).unwrap();
-        assert!(registry.register(&engine(), "b", "n2", None).is_err());
+        assert!(registry.register(&engine(), "b", "n2", None, None).is_err());
         registry.next().await.unwrap();
-        registry.register(&engine(), "b", "n2", None).unwrap();
+        registry.register(&engine(), "b", "n2", None, None).unwrap();
     }
 
     fn ready_engine() -> EngineInfo {
@@ -841,7 +914,7 @@ mod tests {
         assert_eq!(registry.next().await.unwrap().admission_id, 7);
         assert!(
             registry
-                .register(&ready_engine(), "other", "other-n", None)
+                .register(&ready_engine(), "other", "other-n", None, None)
                 .is_err(),
             "a completed but unclaimed import ticket remains bounded after notice consumption"
         );
@@ -853,7 +926,7 @@ mod tests {
             Some(claim)
         );
         registry
-            .register(&ready_engine(), "other", "other-n", None)
+            .register(&ready_engine(), "other", "other-n", None, None)
             .unwrap();
     }
 
@@ -862,14 +935,14 @@ mod tests {
         let registry = Registry::default();
         registry.enable(2).unwrap();
         registry
-            .register(&ready_engine(), "fast", "fast-n", None)
+            .register(&ready_engine(), "fast", "fast-n", None, None)
             .unwrap();
         registry.installed(7, "fast", "fast-n", 9).unwrap();
         registry.receive(receipt("fast", "fast-n", 9)).unwrap();
         registry.next().await.unwrap();
         let claim = imported_claim(5);
         let ticket = registry
-            .register(&ready_engine(), "imported", "slow-n", Some(&claim))
+            .register(&ready_engine(), "imported", "slow-n", Some(&claim), None)
             .unwrap();
         let mut proof = receipt("imported", "slow-n", 5);
         proof.claim = Some(claim);
@@ -888,7 +961,7 @@ mod tests {
     fn certificates_require_a_known_admission_exact_rank_roster_and_incarnation() {
         let registry = Registry::default();
         registry.enable(1).unwrap();
-        registry.register(&engine(), "r", "n", None).unwrap();
+        registry.register(&engine(), "r", "n", None, None).unwrap();
         assert!(registry.receive(receipt("r", "n", 1)).is_err());
         registry.installed(7, "r", "n", 1).unwrap();
         let mut wrong = receipt("r", "n", 1);
@@ -928,7 +1001,7 @@ mod tests {
         registry.next().await.unwrap();
         notice.kind = "ExecutorHello".into();
         registry.observe_ready(&ready_engine(), &notice).unwrap();
-        assert!(registry.register(&ready_engine(), "new", "new-n", None).is_ok(),
+        assert!(registry.register(&ready_engine(), "new", "new-n", None, None).is_ok(),
             "a late executor hello must not retain a second ticket for an already retired admission");
     }
 
@@ -950,7 +1023,7 @@ mod tests {
             "the requested native receipt path requires positive ordered enrollment before hello"
         );
         assert!(registry
-            .register(&ready_engine(), "new", "new-n", None)
+            .register(&ready_engine(), "new", "new-n", None, None)
             .is_ok());
     }
 
@@ -979,7 +1052,7 @@ mod tests {
         let registry = Registry::default();
         registry.enable(1).unwrap();
         let ticket = registry
-            .register(&ready_engine(), "local", "n", None)
+            .register(&ready_engine(), "local", "n", None, None)
             .unwrap();
         registry.installed(7, "local", "n", 7).unwrap();
         let claim = local_claim(7);
@@ -1006,7 +1079,7 @@ mod tests {
         assert_eq!(executor.wait(Duration::from_secs(1)).await.unwrap(), proof);
         assert_eq!(registry.next().await.unwrap(), proof);
         registry
-            .register(&ready_engine(), "next", "next-n", None)
+            .register(&ready_engine(), "next", "next-n", None, None)
             .unwrap();
     }
 
@@ -1015,7 +1088,7 @@ mod tests {
         let registry = Registry::default();
         registry.enable(1).unwrap();
         let ticket = registry
-            .register(&ready_engine(), "local", "n", None)
+            .register(&ready_engine(), "local", "n", None, None)
             .unwrap();
         let claim = local_claim(7);
         assert!(registry
@@ -1042,7 +1115,7 @@ mod tests {
             let registry = Registry::default();
             registry.enable(1).unwrap();
             registry
-                .register(&ready_engine(), "local", "old-n", None)
+                .register(&ready_engine(), "local", "old-n", None, None)
                 .unwrap();
             registry.installed(7, "local", "old-n", 7).unwrap();
             let old_claim = local_claim(7);
@@ -1057,7 +1130,7 @@ mod tests {
 
             let nonce = if reuse_nonce { "old-n" } else { "new-n" };
             let ticket = registry
-                .register(&ready_engine(), "local", nonce, None)
+                .register(&ready_engine(), "local", nonce, None, None)
                 .unwrap();
             registry.installed(7, "local", nonce, 8).unwrap();
             assert!(!registry
