@@ -98,6 +98,10 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         channels = degree * width
         model = _head_model(group, channels, device)
         prepare_logits_communication(model, max_tokens=_MAX_ROWS)
+        # Startup prepares before KV sizing and again after sampling is wired.
+        allocated = torch.cuda.memory_allocated(device)
+        prepare_logits_communication(model, max_tokens=_MAX_ROWS)
+        assert torch.cuda.memory_allocated(device) == allocated
         # A second layer of the same width shares the prepared exchange.
         assert prepare_shard_exchange(group, channels, _MAX_ROWS, torch.bfloat16)
         nccl = backend.nccl

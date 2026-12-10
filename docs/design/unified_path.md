@@ -2728,6 +2728,10 @@ The contract a model (in tree or a plugin) implements:
   `gather_sampled_rows` and by any model that narrows to its live rows
   itself. A draft model's FULL capture under a shard is the shard's rows,
   which is what the next depth consumes.
+* Persistent LM-head exchange buffers are prepared before profiling the KV-cache
+  budget. The executor repeats preparation after shared heads and sampling are
+  wired; unchanged exchanges reuse their storage. Disabling graph-memory probing
+  does not exclude these buffers from startup memory accounting.
 * Prompt logprobs (`InputLogprobPlan`, `--input-logprob-chunk-tokens`): the
   plan's rows are full-layout rows. The forward thread stages the whole
   plan's targets and slots on every rank (the shifted ids are the whole span

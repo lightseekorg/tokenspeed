@@ -168,8 +168,8 @@ def _dist_argmax_vetoed() -> bool:
 def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
     """Prepare head communication for up to ``max_tokens`` local logits rows.
 
-    Traverse the loaded model after shared heads and sampling configuration
-    are wired. Nested language models and draft models use the same boundary;
+    Prepare loaded heads before KV-cache sizing, then repeat after shared heads
+    and sampling configuration are wired; unchanged exchanges reuse storage. Nested language models and draft models use the same boundary;
     models without a logits processor have no communication to prepare.
     """
     for owner in model.modules():
