@@ -2558,7 +2558,6 @@ class DeepseekV41Attention(nn.Module):
             self.fused_q_weight is None
             and self.mapping.attn.kvp_size == 1
             and isinstance(backend, DeepseekV41AttentionBackend)
-            and len(backend.spec.indexer_query_group) == 1
             and len(backend.spec.attention_query_group) == 1
             and (self.head_dim, self.rotary_emb.dim) == (512, 64)
             and (platform.is_cdna4 or platform.is_cdna5)

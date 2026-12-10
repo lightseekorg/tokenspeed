@@ -105,8 +105,8 @@ from tokenspeed.runtime.layers.attention.query_partition import InterleavedQuery
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
-# Initial long-prefill thresholds; tune with query count and visible history.
-_INDEXER_PARTITION_MIN_QUERIES = 4096
+# Initial long-prefill history threshold; the query-row minimum comes from
+# dsv41.index_query_split_min_rows.
 _INDEXER_PARTITION_MIN_HISTORY = 8192
 # Bound per-launch MQA scoring / selection rows so >8K chunks stay below
 # tensor-core power/thermal downclocking thresholds and limit scratch.
@@ -1928,6 +1928,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self, layer_id, positions, requests, forward_mode, index_process_group
     ) -> InterleavedQueryPlan | None:
         """Plan encoder indexer QCP rows before projection using shared host metadata."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
         owner = self.spec.kv_owners[layer_id]
         source = self.spec.index_sources[layer_id]
         group = self.spec.indexer_query_group
@@ -1942,7 +1944,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             or layer_id != source
             or layer_id >= self.spec.candidate_source
             or len(group) <= 1
-            or total < max(_INDEXER_PARTITION_MIN_QUERIES, len(group))
+            or total < max(dsv41.index_query_split_min_rows(), len(group))
         ):
             return None
         window = self._window(positions, requests, forward_mode)
