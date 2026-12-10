@@ -365,3 +365,68 @@ def test_the_mxfp4_decode_projects_values_where_its_merge_can(
         gated=True,
     )
     assert projects is (admitted and current_platform().is_cdna4)
+
+
+def test_the_mxfp4_decode_projects_unmerged_where_its_merge_cannot(monkeypatch):
+    """A value projection the projected merge does not admit (here 16 heads)
+    goes through the plain MXFP4 decode and a projection of its latent."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
+
+    tokens, heads, rank, value_dim, topk = 2, 16, 512, 128, 2048
+    calls = []
+
+    def merged(*args, **kwargs):
+        raise AssertionError("the projected merge does not serve 16 heads")
+
+    def attention(q_view, layer, kv_cache, topk_slots, topk_lens):
+        calls.append("attention")
+        return torch.zeros(tokens, heads, rank)
+
+    def project(latent, projection):
+        calls.append("project")
+        return projection.out
+
+    monkeypatch.setattr(dsa, "mxfp4_sparse_mla_decode_projected_value", merged)
+    monkeypatch.setattr(dsa, "project_values", project)
+    backend = SimpleNamespace(
+        kv_cache_mxfp4=True,
+        kvp_group=[0],
+        num_local_heads=heads,
+        kv_lora_rank=rank,
+        kernel_page_size=dsa.DSA_SPARSE_PAGE_SIZE,
+        data_type=torch.uint8,
+        index_topk=topk,
+        max_context_len=4096,
+        forward_decode_metadata=SimpleNamespace(
+            seq_lens_k=torch.full((tokens,), 100, dtype=torch.int32),
+            num_extends=0,
+            max_seq_len_k=100,
+        ),
+        _query_heads=lambda q, layer: heads,
+        _decode_query_view=lambda q, layer, heads: q,
+        _mxfp4_attention=attention,
+    )
+    backend.projects_decode_values = lambda layer, **kw: (
+        dsa.DSABackend.projects_decode_values(backend, layer, **kw)
+    )
+    projection = ValueProjection(
+        weight=torch.zeros(heads, rank, value_dim),
+        gate=None,
+        out=torch.empty(tokens, heads * value_dim),
+        group_weight=None,
+    )
+    out = dsa.DSABackend.forward_sparse_decode(
+        backend,
+        q=torch.zeros(tokens, heads, 656, dtype=torch.uint8),
+        layer=SimpleNamespace(logit_cap=0, scaling=1.0, v_head_dim=rank, layer_id=0),
+        token_to_kv_pool=SimpleNamespace(get_key_buffer=lambda layer_id: None),
+        bs=tokens,
+        topk_indices=torch.zeros(tokens, topk, dtype=torch.int32),
+        topk_lens=None,
+        value_projection=projection,
+    )
+    assert out is projection.out
+    assert calls == ["attention", "project"]
