@@ -608,6 +608,7 @@ class LogitsProcessor(nn.Module):
                 lm_head_tp_row_counts=None,
                 local_dp_rows=None,
                 require_full_vocab=False,
+                is_decode=False,
             ),
         )
 
@@ -1357,7 +1358,7 @@ class LogitsProcessor(nn.Module):
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: LogitsMetadata | None,
         embedding_bias: torch.Tensor | None = None,
         plan: LogitsLayoutPlan | None = None,
         *,
@@ -1391,7 +1392,10 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=require_full_vocab,
-            is_decode=logits_metadata.forward_mode.is_decode(),
+            is_decode=(
+                logits_metadata is not None
+                and logits_metadata.forward_mode.is_decode()
+            ),
         )
 
     def _compute_logits(
