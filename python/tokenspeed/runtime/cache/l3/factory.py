@@ -324,9 +324,15 @@ def cache_layout_deployment_id(
         quantization_param_path=str(server_args.quantization_param_path or ""),
         draft_quantization=draft_quantization,
     )
+    # A remappable target-only peer binds its served name, pinned revision
+    # and loaded weights in the semantic ID. Its layout must survive a move
+    # of those same weights to a different startup directory.
+    layout_only = (
+        for_peer and server_args.enable_memory_saver and draft_model_config is None
+    )
     return storage_deployment_id(
-        str(server_args.model),
-        revision=checkpoint_id,
+        "" if layout_only else str(server_args.model),
+        revision="" if layout_only else checkpoint_id,
         model_overrides=model_config.model_override_args,
         cache_signature=cache_signature,
         pipeline_rank=pipeline_rank,
