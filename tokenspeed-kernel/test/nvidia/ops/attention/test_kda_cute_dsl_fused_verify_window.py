@@ -231,6 +231,7 @@ _SPLIT_PRODUCER_CASES = [
     (17, 2, -5.0, torch.bfloat16, 0),
     (17, 3, None, torch.bfloat16, 10),
     (17, 8, -5.0, torch.float32, 0),
+    (17, 8, None, torch.bfloat16, 10),
     (17, 16, -5.0, torch.bfloat16, 0),
     (40, 3, -5.0, torch.float32, 0),
     (40, 8, -5.0, torch.bfloat16, 10),
