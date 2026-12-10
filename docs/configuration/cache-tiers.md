@@ -238,7 +238,12 @@ separate DRAM provider over RDMA:
 
 Set `local_hostname` to this node's reachable address. For RDMA, validate
 connectivity between all clients and providers and set `device_name` when a
-specific HCA is required. The default protocol is `tcp`; choose `rdma`
+specific HCA is required. `device_name` applies to every rank on the node. To
+give each rank the NICs nearest its GPU, set `device_names` instead: a list
+indexed by local GPU, as in the [shared L2 pool](#shared-l2-pool-configuration), for example
+`["rdma0", "rdma1", ...]`. Each rank then registers its share of Host memory
+on its own NICs only, rather than every rank registering on every NIC. Set one
+or the other, not both. The default protocol is `tcp`; choose `rdma`
 explicitly. Without JSON connection settings, the client reads
 `MOONCAKE_MASTER` / `MOONCAKE_CLIENT` and the other Mooncake environment
 settings. `global_segment_size` defaults to 4 GiB, so explicitly set `0` for

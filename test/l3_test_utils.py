@@ -206,6 +206,7 @@ def mooncake_client(master: str, *, global_segment_size: int):
         library=store_library(),
         tp_size=1,
         pp_size=1,
+        gpu_id=0,
     )
 
 
