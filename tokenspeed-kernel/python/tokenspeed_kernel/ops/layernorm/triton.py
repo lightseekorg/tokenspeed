@@ -512,7 +512,8 @@ def _gated_residual_combine_norm_kernel(
     ENABLE_PDL: tl.constexpr,
     GROUPS_FIRST: tl.constexpr,
 ):
-    row = tl.program_id(1 if GROUPS_FIRST else 0)
+    # Row offsets (row * WIDTH elements) pass 2**31 on long prefills.
+    row = tl.program_id(1 if GROUPS_FIRST else 0).to(tl.int64)
     group = tl.program_id(0 if GROUPS_FIRST else 1)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < GROUP_SIZE
@@ -533,9 +534,41 @@ def _gated_residual_combine_norm_kernel(
         block_ptr + row * GROUP_SIZE + offsets, mask=mask, other=0.0
     ).to(tl.float32)
     logit = tl.load(inject_ptr + row * (WIDTH // GROUP_SIZE) + group).to(tl.float32)
+    gated_residual_combine_norm_store(
+        residual,
+        weight,
+        block_output,
+        logit,
+        positions,
+        mask,
+        residual_out_ptr,
+        norm_out_ptr,
+        eps,
+        GROUP_SIZE,
+    )
+
+
+@triton.jit
+def gated_residual_combine_norm_store(
+    residual,
+    weight,
+    block_output,
+    logit,
+    positions,
+    mask,
+    residual_out_ptr,
+    norm_out_ptr,
+    eps: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+):
+    """Combine one branch group from FP32 operands and store it and its norm.
+
+    The arithmetic of ``gated_residual_combine_norm``; kernels that fuse it
+    with a producer call this to reproduce it bit for bit.
+    """
     combined = residual + block_output * 2.0 * tl.sigmoid(logit)
     # Match a standalone combine store before the following norm reads it.
-    combined = combined.to(residual_ptr.dtype.element_ty).to(tl.float32)
+    combined = combined.to(residual_out_ptr.dtype.element_ty).to(tl.float32)
     tl.store(residual_out_ptr + positions, combined, mask=mask)
     combined = tl.where(mask, combined, 0.0)
 

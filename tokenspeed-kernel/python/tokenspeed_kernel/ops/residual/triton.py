@@ -22,11 +22,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import cache
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.activation.triton import (
+    moe_finalize_gate_add_columns,
+    moe_finalize_num_warps,
+)
+from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -346,6 +353,195 @@ def triton_hyperconnection_combine(
         **launch_kwargs,
     )
     return combined
+
+
+def _finalize_combine_norm_launch_metadata(grid, kernel, args):
+    """Report the routes, shared output and streams read and the streams written.
+
+    Each program re-reads its token's MoE operands.
+    """
+    rows, hidden, hc = grid[0], args["HIDDEN"], args["HC_COUNT"]
+    moe_bytes = rows * grid[1] * hidden * 2 * (args["TOPK"] + 2)
+    return {
+        "name": kernel.name,
+        "bytes": moe_bytes + rows * hc * hidden * 2 * 3,
+    }
+
+
+@triton.jit(launch_metadata=_finalize_combine_norm_launch_metadata)
+def _hyperconnection_finalize_combine_norm_kernel(
+    route_outputs_ptr,
+    route_rows_ptr,
+    route_weights_ptr,
+    moe_input_ptr,
+    shared_gate_weight_ptr,
+    shared_output_ptr,
+    residual_ptr,
+    inject_ptr,
+    norm_weight_ptr,
+    residual_out_ptr,
+    norm_out_ptr,
+    norm_weight_group_stride,
+    eps: tl.constexpr,
+    route_row_stride: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOKEN_ORDER: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
+    # One program per (token, GROUPS branches). Each program finalizes the
+    # token's whole MoE output row (the branches share it), then injects it
+    # into its branches and normalizes them, with the separate kernels' code.
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < HIDDEN
+    block_output = moe_finalize_gate_add_columns(
+        route_outputs_ptr,
+        route_rows_ptr,
+        route_weights_ptr,
+        moe_input_ptr,
+        shared_gate_weight_ptr,
+        shared_output_ptr,
+        row,
+        offsets,
+        HIDDEN,
+        route_row_stride,
+        TOPK,
+        BLOCK,
+        TOKEN_ORDER,
+        True,
+        True,
+    ).to(tl.float32)
+    for i in tl.static_range(GROUPS):
+        group = tl.program_id(1) * GROUPS + i
+        positions = row * (HC_COUNT * HIDDEN) + group * HIDDEN + offsets
+        residual = tl.load(residual_ptr + positions, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        weight = tl.load(
+            norm_weight_ptr + group * norm_weight_group_stride + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        logit = tl.load(inject_ptr + row * HC_COUNT + group).to(tl.float32)
+        gated_residual_combine_norm_store(
+            residual,
+            weight,
+            block_output,
+            logit,
+            positions,
+            mask,
+            residual_out_ptr,
+            norm_out_ptr,
+            eps,
+            HIDDEN,
+        )
+
+
+def _finalize_combine_norm_groups(rows: int, hc_count: int) -> int:
+    """Branches per program. Every program finalizes its token's row, so few
+    programs per token cut that repeated work once the rows fill the GPU
+    (MI350X, H2048 / HC4, cold-cache graph replay: one branch per program up
+    to 192 rows, two from 256 to 1024 rows, four from 4096)."""
+    groups = 1 if rows < 256 else (2 if rows < 2048 else 4)
+    while hc_count % groups:
+        groups //= 2
+    return groups
+
+
+def _finalize_combine_norm_variants(
+    args: Mapping[str, Any],
+) -> tuple[dict[str, tuple[int, ...]], ...]:
+    hc_count = args["HC_COUNT"]
+    return ({"GROUPS": tuple(sorted({g for g in (1, 2, 4) if hc_count % g == 0}))},)
+
+
+register_triton_warmup(
+    _hyperconnection_finalize_combine_norm_kernel,
+    variants=_finalize_combine_norm_variants,
+)
+
+
+@register_kernel(
+    "residual",
+    "hyperconnection_finalize_combine_norm",
+    name="triton_hyperconnection_finalize_combine_norm",
+    solution="triton",
+    signatures=[
+        format_signature(
+            route_outputs=dense_tensor_format(torch.bfloat16),
+            residual=dense_tensor_format(torch.bfloat16),
+        )
+    ],
+    # Measured on gfx950 only (faster than the two launches at every row
+    # count from 8 to 8192); other platforms keep the two launches.
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    traits={
+        # Both separate kernels reduce a row with four warps up to 2048
+        # columns; one launch reproduces both reductions only there.
+        "hidden_size": frozenset(range(1, 2049)),
+    },
+    priority=Priority.PERFORMANT,
+)
+def triton_hyperconnection_finalize_combine_norm(
+    route_outputs: torch.Tensor,
+    route_rows: torch.Tensor | None,
+    route_weights: torch.Tensor,
+    moe_input: torch.Tensor,
+    shared_gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+    residual: torch.Tensor,
+    inject_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Finalize the MoE output, then combine and normalize residual streams.
+
+    MoE finalize with the shared-expert gate add, then the gated residual
+    combine and per-branch Gemma RMSNorm, in one launch; bitwise equal to
+    ``moe_finalize_gate_add`` followed by ``gated_residual_combine_norm``.
+    """
+    rows = moe_input.shape[0]
+    combined = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    block = triton.next_power_of_2(hidden_size)
+    groups = _finalize_combine_norm_groups(rows, hc_count)
+    kernel_launcher(
+        _hyperconnection_finalize_combine_norm_kernel, (rows, hc_count // groups)
+    )(
+        route_outputs,
+        # The token-order kernel reads no row map; any tensor fills it.
+        route_rows if route_rows is not None else route_weights,
+        route_weights,
+        moe_input,
+        shared_gate_weight,
+        shared_output,
+        residual,
+        inject_logits,
+        norm_weight,
+        combined,
+        normalized,
+        hidden_size if norm_weight.numel() == hc_count * hidden_size else 0,
+        eps=eps,
+        route_row_stride=route_outputs.stride(0),
+        HIDDEN=hidden_size,
+        HC_COUNT=hc_count,
+        TOPK=route_weights.shape[1],
+        BLOCK=block,
+        TOKEN_ORDER=route_rows is None,
+        GROUPS=groups,
+        # The separate kernels' warps, which fix both reductions' order.
+        num_warps=moe_finalize_num_warps(hidden_size),
+    )
+    return combined, normalized
 
 
 # ===-----------------------------------------------------------------------===#
