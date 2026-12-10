@@ -308,9 +308,7 @@ class EagleHarness(Eagle4):
     @override
     def wire_target(self, target_model: torch.nn.Module) -> None:
         super().wire_target(target_model)
-        processor = getattr(target_model, "logits_processor", None)
-        if isinstance(processor, LogitsProcessor):
-            self._target_logits_processor = processor
+        self._target_logits_processor = target_model.logits_processor
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
