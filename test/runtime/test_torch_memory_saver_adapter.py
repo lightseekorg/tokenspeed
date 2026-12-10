@@ -897,20 +897,21 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
 
 
 def _check_retained_gdn_on_cuda():
-    from test.runtime.test_gdn_deferred_state import case, refresh, run
+    from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     reference = case(False, enable_memory_saver=True)
-    retained = case(True, 9, enable_memory_saver=True, preallocate_workspace=False)
+    retained = case(
+        False, history_capacity=9, enable_memory_saver=True, preallocate_workspace=False
+    )
     with saver.named_region("attention_state"):
         slots = torch.tensor([1, 8], device="cuda", dtype=torch.int32)
         frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
         stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
         accepted = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
 
+    # The first eager metadata refresh allocates the retained workspace.
     for _ in range(3):
-        # The first metadata refresh allocates the retained workspace in the
-        # same way as a live eager batch, outside the enclosing startup scope.
         for _ in range(2):
             refresh(reference, [1, 8])
             refresh(retained, [1, 8], execution_slots=[2, 1])
@@ -918,20 +919,26 @@ def _check_retained_gdn_on_cuda():
             actual = run(retained, slots, frontier, stopped, accepted).cpu()
             torch.testing.assert_close(actual, expected, atol=8e-4, rtol=2e-2)
             frontier.index_add_(0, slots.long(), accepted)
-        retained.backend.materialize_recurrent_state(None)
-        torch.testing.assert_close(
-            retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
-        )
-
-        pending = retained.backend._pending_state
+        # Both slots still own accepted history for the next verify. At least
+        # two records per slot and the whole seeded convolution ring are live.
+        history = retained.backend._retained_history
         tensors = (
-            pending.retained_records[:, 1, :4],
-            pending.current_execution_slots,
-            pending.bank_execution_slots,
+            history.records[:, 1:3, :2],
+            history.ring[:, 1:3],
+            history.slot_state[1:3],
+            history.decode_slots,
         )
         _check_weights_release_and_resume(
             saver, [(tensor, tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         )
+
+    fold(retained, (5, 2), (6, 1))
+    torch.testing.assert_close(
+        retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        conv(retained)[5:7], conv(reference)[5:7], atol=0, rtol=0
+    )
 
     # The subprocess owns these pools. Some Torch builds abort during
     # interpreter shutdown when they destroy preload-backed MemPools.
