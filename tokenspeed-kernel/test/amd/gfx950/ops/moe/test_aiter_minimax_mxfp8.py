@@ -184,7 +184,9 @@ def test_experts_match_mxfp8_reference(
     routes = torch.rand(tokens, 4, device="cuda")
     routes /= routes.sum(dim=-1, keepdim=True)
     expected = _reference(x, canonical, routes, ids)
-    actual = moe_apply(plan, x, bank, None, topk_weights=routes, topk_ids=ids)
+    actual = moe_apply(
+        plan, x, bank, None, topk_weights=routes, topk_ids=ids, routing_staged=False
+    )
     assert torch.isfinite(actual).all()
     # AITER and Torch associate the GEMM sums differently and may round the
     # fused activation differently. Report normalized error, not a loose atol
@@ -196,7 +198,9 @@ def test_experts_match_mxfp8_reference(
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = moe_apply(plan, x, bank, None, topk_weights=routes, topk_ids=ids)
+        captured = moe_apply(
+            plan, x, bank, None, topk_weights=routes, topk_ids=ids, routing_staged=False
+        )
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(captured, actual, rtol=0.01, atol=0.01)
@@ -226,7 +230,7 @@ def _check_release_resume():
     snapshots = [parameter.cpu() for parameter in bank.parameters()]
     for x, ids, routes in cases:
         expected = moe_apply(
-            plan, x, bank, None, topk_weights=routes, topk_ids=ids
+            plan, x, bank, None, topk_weights=routes, topk_ids=ids, routing_staged=False
         ).cpu()
         for _ in range(3):
             gc.collect()
@@ -250,7 +254,13 @@ def _check_release_resume():
                     parameter.cpu().float(), snapshot.float(), rtol=0, atol=0
                 )
             actual = moe_apply(
-                plan, x, bank, None, topk_weights=routes, topk_ids=ids
+                plan,
+                x,
+                bank,
+                None,
+                topk_weights=routes,
+                topk_ids=ids,
+                routing_staged=False,
             ).cpu()
             torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
 
