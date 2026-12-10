@@ -22,10 +22,9 @@
 
 FC1 fuses SiTU and group-32 MXFP8 requantization into its FP32 epilogue.
 FC2 rounds each route to BF16; routes are summed in FP32 before the BF16 store.
-FC1 gathers quantized input rows and their scales with CP-async instead of
-expanding them by top-k. All working tensors belong to one invocation,
-including route metadata. Short FC2 groups use weights on M and 64/192 route
-rows on N; input-row offsets bridge FC1's 128-row groups without a copy.
+GPU counts choose 64/128/192/256-row tiles per expert. FC1 expands quantized
+inputs into the route arena; each projection processes all tile capacities
+in one persistent launch. All working tensors belong to one invocation.
 """
 
 from __future__ import annotations
@@ -560,22 +559,6 @@ def _expand_fc1(
     )
 
 
-@triton.jit(do_not_specialize=["nbytes"])
-def _demote_input_l2(X, nbytes, BLOCK: tl.constexpr):
-    # Reset the L2 eviction priority of each consumed 128-byte FC1 input line
-    # to evict_normal.
-    offset = (tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)) * 128
-    tl.inline_asm_elementwise(
-        "{ .reg .pred p; setp.ne.u32 p,$2,0; "
-        "@p applypriority.global.L2::evict_normal [$1],128; mov.u32 $0,0; }",
-        constraints="=r,l,r",
-        args=[X + offset, (offset < nbytes).to(tl.int32)],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
 @triton.jit
 def _finalize(
     Routes,
@@ -866,31 +849,6 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     if tokens == 0:
         return x.new_empty((0, hidden))
     topk_ids = topk_ids.to(torch.int32).contiguous()
-    # Route-density buckets select a bounded set of MMA geometries. A token
-    # power-of-two bucket spans too much padding around 128 routes/expert.
-    route_bucket = triton.cdiv(routes, w.num_experts * 32) * 32
-    # Expanded input pays off once FC1 has enough output features; the
-    # narrower geometry instead shares weights between two gathered CTAs.
-    # On SM103 the cost of expanding routes is recovered over a wider
-    # density range, including batches where gathered FC1 rereads weights.
-    if torch.cuda.get_device_capability(x.device) == (10, 3):
-        adaptive_tiles = 224 < route_bucket <= 896
-    else:
-        adaptive_tiles = 320 < route_bucket <= 640
-    swap_fc1 = route_bucket <= 384 or adaptive_tiles
-    # Pair 128-row route tiles when the density bucket already rounds to
-    # an even number of them. This shares the weight tile across two CTAs
-    # without increasing the estimated padded route count.
-    gather_tile_rows = 256 if triton.cdiv(route_bucket, 128) % 2 == 0 else 128
-    fc1_tile_rows = 256 if adaptive_tiles else (192 if swap_fc1 else gather_tile_rows)
-    # FC2 always swaps operands. With at most 64 routes in the batch, a
-    # 64-row group adds no expert tiles, including skewed routing and
-    # repeated expert ids.
-    fc2_tile_rows = (
-        256
-        if adaptive_tiles
-        else (64 if routes <= 64 else (192 if route_bucket <= 384 else 256))
-    )
     a = torch.empty((tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device)
     input_sf = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=x.device)
     # Shards spread atomics across cache lines; grouping reduces them in
@@ -925,9 +883,9 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         w.num_experts,
         counts,
         cursors,
-        fc2_tile_rows=fc2_tile_rows,
-        fc1_tile_rows=fc1_tile_rows,
-        adaptive_tiles=adaptive_tiles,
+        fc2_tile_rows=256,
+        fc1_tile_rows=256,
+        adaptive_tiles=True,
     )
     rows = gather_indices.numel()
     intermediate = torch.empty(
@@ -936,24 +894,21 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
     intermediate_sf = torch.empty(
         (rows, state.intermediate // 32), dtype=torch.uint8, device=x.device
     )
-    if swap_fc1:
-        expanded_a = torch.empty((rows, hidden), dtype=a.dtype, device=x.device)
-        expanded_sf = torch.empty(
-            (rows, hidden // 32), dtype=torch.uint8, device=x.device
-        )
-        _expand_fc1[(triton.cdiv(rows, 32), triton.cdiv(hidden, 512))](
-            a,
-            input_sf,
-            gather_indices,
-            count,
-            expanded_a,
-            expanded_sf,
-            hidden,
-            32,
-            512,
-            adaptive_tiles,
-        )
-        a, input_sf = expanded_a, expanded_sf
+    expanded_a = torch.empty((rows, hidden), dtype=a.dtype, device=x.device)
+    expanded_sf = torch.empty((rows, hidden // 32), dtype=torch.uint8, device=x.device)
+    _expand_fc1[(triton.cdiv(rows, 32), triton.cdiv(hidden, 512))](
+        a,
+        input_sf,
+        gather_indices,
+        count,
+        expanded_a,
+        expanded_sf,
+        hidden,
+        32,
+        512,
+        True,
+    )
+    a, input_sf = expanded_a, expanded_sf
     _grouped_gemm_tiles(
         a,
         input_sf,
@@ -966,19 +921,15 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         situ=(state.beta, state.linear_beta),
         output_scales=intermediate_sf,
         gather_indices=gather_indices,
-        route_input_rows=fc2_input_rows if swap_fc1 else None,
-        swap_ab=swap_fc1,
-        route_tile_rows=(192, 256, 64, 128) if adaptive_tiles else (fc1_tile_rows,),
+        route_input_rows=fc2_input_rows,
+        swap_ab=True,
+        route_tile_rows=(192, 256, 64, 128),
     )
-    if not swap_fc1:
-        _demote_input_l2[(triton.cdiv(a.numel(), 128 * 256),)](a, a.numel(), 256)
     # Release FC1 inputs and aliases before FC2 allocation to reduce peak memory.
     # Stream ordering keeps queued reads safe when the allocator reuses their storage.
-    if swap_fc1:
-        del expanded_a, expanded_sf
-    del a, input_sf
+    del expanded_a, expanded_sf, a, input_sf
     fc2 = torch.empty(
-        (rows if adaptive_tiles else fc2_experts.numel() * fc2_tile_rows, hidden),
+        (rows, hidden),
         dtype=torch.bfloat16,
         device=x.device,
     )
@@ -996,7 +947,7 @@ def apply_mxfp4_situ(x, w, topk_weights, topk_ids, *, output, enable_pdl: bool):
         gather_indices=gather_indices,
         route_input_rows=fc2_input_rows,
         swap_ab=True,
-        route_tile_rows=(192, 256, 64, 128) if adaptive_tiles else (fc2_tile_rows,),
+        route_tile_rows=(192, 256, 64, 128),
     )
     if output is None:
         output = torch.empty_like(x)
