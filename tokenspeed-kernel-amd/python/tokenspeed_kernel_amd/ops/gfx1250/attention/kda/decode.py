@@ -37,8 +37,10 @@ _NUM_XCDS = gl.constexpr(8)
 # multiple of the replay's four-record groups.
 _KDA_STAGED_RECORDS = 16
 # From this batch a head's panels take one program, and the chunked WMMA
-# verify (verify_wmma.py) replaces their steps.
-_KDA_WMMA_MIN_BATCH = 16
+# verify (verify_wmma.py) replaces their steps. At 12-15 requests it is
+# faster than the recurrent kernel (K3.1 c24: 9.1 -> 7.8 us) with the same
+# error against an FP64 verify, in other low-order bits.
+_KDA_WMMA_MIN_BATCH = 12
 _norm_arrival_counters: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
