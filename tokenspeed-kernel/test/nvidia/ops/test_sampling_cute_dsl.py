@@ -626,6 +626,7 @@ def test_masked_argmax_graph_refresh(dtype, vocab, out_dtype):
         assert torch.equal(output, expected)
 
 
+@requires_nvidia
 def test_masked_argmax_dynamic_rows_and_mask_stride():
     _need_cuda()
     from tokenspeed_kernel.ops.sampling import argmax
