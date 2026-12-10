@@ -2470,6 +2470,12 @@ the indexer and `PagedAttention.attend` record inline
 (`QSAIndexerBackend.rows_are_capture_ready`,
 `AttentionBackend.attention_is_capture_ready`).
 
+A padded eager forward (`eager_padded_forward`) on a retained shape takes the
+same inline route over the bucket's rows. Only an eager break narrows its
+inputs to the live rows. The inline attention keeps every row, and its host
+query offsets give the padding rows to the last request's span. The admitted
+kernels do not read those offsets.
+
 The indexer admits this only for a target pure extend without a layerwise PD
 step counter, when every kernel selected for QSA prefill sizes its launches
 from shapes alone and reads its row bounds on device

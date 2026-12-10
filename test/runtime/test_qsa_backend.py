@@ -1064,5 +1064,174 @@ def test_qsa_indexer_replays_inline_over_prepared_rows(monkeypatch) -> None:
             assert torch.equal(actual, reference), name
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_qsa_attends_inline_over_a_padded_eager_forward() -> None:
+    """A padded eager forward on a captured shape runs QSA inline over the
+    bucket's rows: live rows match the unpadded forward, padding rows are zero."""
+    from tokenspeed_kernel.selection import kernel_override
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.execution.breakable_cuda_graph import eager_padded_forward
+    from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+    from tokenspeed.runtime.layers.rotary_embedding import get_rope
+
+    device, bucket, slots, heads, head_dim = "cuda", 32, 4, 2, 128
+    spec = MHAConfig(
+        backend_name="mha",
+        num_attention_heads=heads,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        attn_tp_size=1,
+        cache_layer_types=(),
+        sliding_window_tokens=None,
+    )
+    config = replace(
+        _qsa_config(max_bs=slots, is_draft=False, device=device), components=(spec,)
+    )
+    pool = make_qsa_pool_for_layers(
+        device=device,
+        layer_ids=(1,),
+        field_layer_offset=0,
+        num_layers=2,
+        num_lcm_blocks=8,
+        kv_head_dim=head_dim,
+        enable_memory_saver=False,
+    )
+    root, indexer = _root_with_indexer(config, pool)
+    root.init_cuda_graph_state(slots)
+    root.init_prefill_graph_state(bucket, slots)
+    if not indexer.admits_prefill_graph(bucket, slots, ForwardMode.EXTEND):
+        pytest.skip("the selected QSA kernels do not read their bounds on device")
+    torch.manual_seed(0)
+    model_config = PretrainedConfig(
+        hidden_size=16,
+        rms_norm_eps=1e-6,
+        indexer_n_heads=1,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+    )
+    rotary = get_rope(8, rotary_dim=8, max_position=1024, base=10000)
+    layer = QSAIndexer(
+        model_config, layer_id=1, quant_config=None, prefix="indexer", rotary_emb=rotary
+    ).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        layer.index_qk_proj.weight.normal_()
+    attention = PagedAttention(
+        heads, head_dim, head_dim**-0.5, 1, 1, rotary_emb=None, qk_norm=None
+    )
+    attention.bind_cache_group(FULL_ATTENTION)
+    for cache in pool.get_kv_buffer(1):
+        cache.copy_(torch.randn(cache.shape, device=device).bfloat16() * 0.25)
+
+    def begin(batch):
+        """Scheduler metadata of ``(prefix, new tokens)`` requests, page 1 + r."""
+        bs = len(batch)
+        prefixes = torch.tensor([p for p, _ in batch], dtype=torch.int32)
+        lengths = torch.tensor([n for _, n in batch], dtype=torch.int32)
+        pages = torch.arange(1, bs + 1, dtype=torch.int32).unsqueeze(1)
+        root.sparse_topk.clear()
+        root.init_forward_metadata(
+            bs,
+            bs,
+            torch.arange(bs, device=device),
+            (prefixes + lengths).to(device),
+            ForwardMode.EXTEND,
+            block_tables={
+                gid: pages.to(device)
+                for gid in (
+                    FULL_ATTENTION,
+                    QWEN4_EXP_QSA_CACHE_GROUP,
+                    QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+                )
+            },
+            extend_seq_lens=lengths.to(device),
+            extend_seq_lens_cpu=lengths,
+            extend_prefix_lens=prefixes.to(device),
+            extend_prefix_lens_cpu=prefixes,
+            extend_replay_lens_cpu=torch.zeros_like(prefixes),
+            extend_prompt_lens_cpu=prefixes + lengths,
+            extend_with_prefix=bool(prefixes.any()),
+            query_shard=None,
+            block_tables_cpu={},
+        )
+        positions = torch.cat([torch.arange(p, p + n) for p, n in batch])
+        return (
+            SimpleNamespace(
+                attn_backend=root,
+                token_to_kv_pool=pool,
+                bs=bs,
+                num_extends=bs,
+                forward_mode=ForwardMode.EXTEND,
+                draft_narrowing=None,
+            ),
+            positions.to(device),
+        )
+
+    def reset():
+        for cache in layer.cache_fields(pool):
+            cache.zero_()
+
+    def padded(rows: torch.Tensor) -> torch.Tensor:
+        tail = rows.new_zeros((bucket - rows.shape[0], *rows.shape[1:]))
+        return torch.cat((rows, tail))
+
+    # The test pool's K/V rows are not 16-byte aligned, which the gfx950
+    # kernel needs: attend with the portable kernel on every platform.
+    with (
+        torch.inference_mode(),
+        kernel_override(
+            "attention", "qsa_sparse_attention", "triton_qsa_sparse_attention"
+        ),
+    ):
+        begin([(0, bucket // slots)] * slots)
+        # A startup capture retains the shape. Later forwards refresh its rows.
+        assert indexer.prepare_prefill_metadata(
+            bucket, slots, ForwardMode.EXTEND, capture=True
+        )
+        for batch in ([(0, 30)], [(5, 1), (100, 13), (0, 3), (64, 9)]):
+            live = sum(n for _, n in batch)
+            hidden = torch.randn((live, 16), device=device, dtype=torch.bfloat16)
+            q = torch.randn(
+                (live, heads * head_dim), device=device, dtype=torch.bfloat16
+            )
+            gate = torch.randn(
+                (live, heads, head_dim), device=device, dtype=torch.bfloat16
+            )
+            ctx, positions = begin(batch)
+            reset()
+            assert not root.attention_is_capture_ready(attention, ForwardMode.EXTEND)
+            expected = attention.attend(
+                q,
+                None,
+                None,
+                ctx,
+                topk_indices=layer(hidden, positions, ctx),
+                sigmoid_output_gate=gate,
+            ).clone()
+            ctx, positions = begin(batch)
+            assert indexer.prepare_prefill_metadata(
+                bucket, slots, ForwardMode.EXTEND, capture=False
+            )
+            assert root.attention_is_capture_ready(attention, ForwardMode.EXTEND)
+            reset()
+            with eager_padded_forward(live, bucket):
+                selected = layer(padded(hidden), padded(positions), ctx)
+                output = attention.attend(
+                    padded(q),
+                    None,
+                    None,
+                    ctx,
+                    topk_indices=selected,
+                    sigmoid_output_gate=padded(gate),
+                )
+            assert selected.shape[0] == bucket
+            assert expected.any()
+            assert torch.equal(output[:live], expected)
+            assert not output[live:].any()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

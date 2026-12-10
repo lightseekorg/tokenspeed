@@ -275,7 +275,10 @@ class QSAAttnBackend(MHAAttnBackend):
             raise NotImplementedError(
                 "QSA sparse attention does not support MXFP8 KV cache"
             )
-        num_real = current_valid_rows()
+        # Only an eager break narrows a padded forward to its live rows. An
+        # inline forward attends the fixed rows its indexer selected over.
+        inline = ctx.attn_backend.attention_is_capture_ready(layer, ctx.forward_mode)
+        num_real = None if inline else current_valid_rows()
         if isinstance(topk_indices, DeferredQSASlots):
             share = ctx.attn_backend.sparse_topk
             if num_real is not None or ctx.draft_narrowing is not None:
@@ -356,6 +359,12 @@ class QSAAttnBackend(MHAAttnBackend):
                 if metadata is None:
                     raise RuntimeError("QSA ragged queries require extend metadata")
                 offsets = tuple(metadata.cu_extend_seq_lens_cpu[: ctx.bs + 1])
+                if inline and offsets[-1] < rows:
+                    # A padded inline forward. Its kernels read each row's
+                    # request and position on device, where padding rows
+                    # select no slot. The host offsets only cover the rows:
+                    # the last request's span takes the padding rows.
+                    offsets = (*offsets[:-1], rows)
                 cu_query_lens = metadata.cu_extend_seq_lens[: ctx.bs + 1]
             else:
                 offsets = tuple(range(0, rows + 1, max_seqlen_q))
