@@ -20,9 +20,9 @@
 
 """The shared expert of a DeepSeek V4.1 layer (this rank's ``inter`` columns
 of TokenSpeed's MXFP8 ``GatedMLP``), with the arithmetic of the regular
-decode GEMM ``gluon_mm_mxfp8_decode_gfx950``: each 32-value group is one
-BF16 MFMA of the exactly widened E4M3 codes from zero, its two power-of-two
-scales multiply the partial exactly, and the partials add in K order.
+decode GEMM ``gluon_mm_mxfp8_decode_gfx950``: each 128-value K chunk is one
+scaled FP8 MFMA (``16 x 16 x 128``, its E8M0 scales applied in hardware),
+chained from zero in K order; values past K are zero codes at scale 1.
 
 * shu, ``5 x (2 inter / 32)`` tasks: 32 of the ``[gate | up]`` columns
   over one of the regular GEMM's 5 K splits (1024 values) for every row; a
@@ -33,7 +33,7 @@ scales multiply the partial exactly, and the partials add in K order.
   ``silu_and_mul_quantize_fp8_group32`` does. Stores the codes and
   exponents as words under one flag a task (``hsw``).
 * shd, ``H / 32`` tasks: the down projection of 32 output columns for every
-  row, the K groups in order, rounded to BF16. Publishes it as BF16 pairs
+  row, the K chunks in order, rounded to BF16. Publishes it as BF16 pairs
   (``sd``).
 """
 
@@ -47,6 +47,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 cdna4 = gl.amd.cdna4
 
 SPLITS = gl.constexpr(5)  # the regular GEMM's K splits of the up projection
+CHUNK = gl.constexpr(128)  # K values of one scaled MFMA
 UP_COLUMNS = gl.constexpr(32)  # gate / up columns of a shu task
 ACT_COLUMNS = gl.constexpr(32)  # intermediate columns of a sha task
 DOWN_COLUMNS = gl.constexpr(32)  # output columns of a shd task
@@ -106,16 +107,16 @@ class SharedOps:
 def _mfma_layout(num_warps):
     return gl.amd.AMDMFMALayout(
         version=4,
-        instr_shape=[16, 16, 32],
+        instr_shape=[16, 16, 128],
         transposed=True,
         warps_per_cta=[1, num_warps],
     )
 
 
-@gluon.jit
-def _exp2(e):
-    """``2^(e - 127)`` of UE8M0 bytes ``e`` (int32), as FP32."""
-    return (e << 23).to(gl.float32, bitcast=True)
+@gluon.constexpr_function
+def _dot(index, mfma):
+    """Return a scaled-MFMA operand layout aligned to 32-value scale groups."""
+    return gl.DotOperandLayout(index, mfma, 16)
 
 
 @gluon.jit
@@ -149,87 +150,102 @@ def _stage_groups(
     ``GROUPS`` 32-byte E4M3 groups (row ``m`` at byte
     ``row_byte[m] + col_byte``) and their exponents (byte ``scale_byte[m] +
     g * SCALE_STRIDE``) into LDS, past the caches, in one round trip.
-    Returns the descriptors of the codes ``[GP 16, 32]`` and the exponents
-    ``[GP 16]``: group ``g`` is rows ``16 g ..``."""
+    Returns the descriptors of the codes ``[16, 32 GP]`` and the exponents
+    ``[16, GP]``, row-major; groups past ``GROUPS`` are zero codes at
+    exponent 127."""
     GP: gl.constexpr = triton.next_power_of_2(GROUPS)
     NW: gl.constexpr = gl.num_warps()
-    l3: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 16, 4], [NW, 1, 1], [2, 1, 0])
-    g3 = gl.arange(0, GP, gl.SliceLayout(1, gl.SliceLayout(2, l3)))[:, None, None]
-    j3 = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, l3)))[None, None, :]
-    rb = gl.convert_layout(row_byte, gl.SliceLayout(0, gl.SliceLayout(2, l3)))[
-        None, :, None
-    ]
-    lv = gl.convert_layout(live, gl.SliceLayout(0, gl.SliceLayout(2, l3)))[
-        None, :, None
-    ]
+    l2: gl.constexpr = gl.BlockedLayout([1, 16], [4, 16], [NW, 1], [1, 0])
+    k = gl.arange(0, 32 * GP, gl.SliceLayout(0, l2))[None, :]
+    rb = gl.convert_layout(row_byte, gl.SliceLayout(1, l2))[:, None]
+    lv = gl.convert_layout(live, gl.SliceLayout(1, l2))[:, None]
     codes = cdna4.buffer_load(
         ptr,
-        rb + col_byte + g3 * 32 + j3,
-        mask=(g3 < GROUPS) & lv,
+        rb + col_byte + k,
+        mask=(k < 32 * GROUPS) & lv,
         other=0,
         cache=".cv",
     )
-    l2: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [NW, 1], [1, 0])
-    g2 = gl.arange(0, GP, gl.SliceLayout(1, l2))[:, None]
-    sb = gl.convert_layout(scale_byte, gl.SliceLayout(0, l2))[None, :]
-    sl = gl.convert_layout(live, gl.SliceLayout(0, l2))[None, :]
+    ls: gl.constexpr = gl.BlockedLayout([1, 1], [16, 4], [NW, 1], [1, 0])
+    g = gl.arange(0, GP, gl.SliceLayout(0, ls))[None, :]
+    sb = gl.convert_layout(scale_byte, gl.SliceLayout(1, ls))[:, None]
+    sl = gl.convert_layout(live, gl.SliceLayout(1, ls))[:, None]
     scales = cdna4.buffer_load(
-        ptr, sb + g2 * SCALE_STRIDE, mask=(g2 < GROUPS) & sl, other=127, cache=".cv"
+        ptr, sb + g * SCALE_STRIDE, mask=(g < GROUPS) & sl, other=127, cache=".cv"
     )
-    flat2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    flat1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    a_smem = gl.allocate_shared_memory(gl.uint8, [GP * 16, 32], flat2)
-    s_smem = gl.allocate_shared_memory(gl.uint8, [GP * 16], flat1)
-    a_smem.store(gl.reshape(codes, [GP * 16, 32]))
-    s_smem.store(gl.reshape(scales, [GP * 16]))
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    a_smem = gl.allocate_shared_memory(gl.uint8, [16, 32 * GP], flat)
+    s_smem = gl.allocate_shared_memory(gl.uint8, [16, GP], flat)
+    a_smem.store(codes)
+    s_smem.store(scales)
     gl.barrier()
     return a_smem, s_smem
 
 
 @gluon.jit
-def _issue_groups(w, w_off, ws, ws_col, N: gl.constexpr, GROUPS: gl.constexpr):
+def _issue_chunks(
+    w,
+    w_off,
+    ws,
+    ws_col,
+    mfma: gl.constexpr,
+    N: gl.constexpr,
+    K: gl.constexpr,
+):
     """Issue every weight load of a projection task; nothing waits here.
-    Call it before the task's polls. Returns the codes of each group (in the
-    MFMA's B layout) and the ``[N, GP]`` column exponents: column ``n``'s
-    exponents of groups ``0 ..`` are ``GROUPS`` bytes from ``ws_col[n]``, one
-    vector load a lane (a byte load each would cost an instruction a group)."""
+    Call it before the task's polls. ``w_off`` is the ``[CHUNK, N]`` byte
+    offsets of the first chunk in the MFMA's B layout, and column ``n``'s
+    exponents start ``ws_col[n]`` bytes into ``ws``. Returns each chunk's codes
+    and ``[N, 4]`` exponents; values past K are zero codes at exponent 127."""
+    dot_b: gl.constexpr = _dot(1, mfma)
+    scale_b: gl.constexpr = cdna4.get_mfma_scale_layout(dot_b, [N, CHUNK // 32])
+    bk = gl.arange(0, CHUNK, gl.SliceLayout(1, dot_b))[:, None]
+    j = gl.arange(0, CHUNK // 32, gl.SliceLayout(0, scale_b))[None, :]
+    col = gl.convert_layout(ws_col, gl.SliceLayout(1, scale_b))[:, None]
     codes = ()
-    for g in gl.static_range(GROUPS):
-        codes += (cdna4.buffer_load(w, w_off + g * 32),)
-    GP: gl.constexpr = triton.next_power_of_2(GROUPS)
-    sl: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [gl.num_warps(), 1], [1, 0])
-    n = gl.arange(0, N, gl.SliceLayout(1, sl))[:, None]
-    g = gl.arange(0, GP, gl.SliceLayout(0, sl))[None, :]
-    col = gl.convert_layout(ws_col, gl.SliceLayout(1, sl))[:, None]
-    scales = cdna4.buffer_load(ws, col + g + n * 0, mask=g < GROUPS, other=127)
+    scales = ()
+    for c in gl.static_range((K + CHUNK - 1) // CHUNK):
+        if (c + 1) * CHUNK <= K:
+            codes += (cdna4.buffer_load(w, w_off + c * CHUNK),)
+            scales += (cdna4.buffer_load(ws, col + c * (CHUNK // 32) + j),)
+        else:
+            codes += (
+                cdna4.buffer_load(
+                    w, w_off + c * CHUNK, mask=c * CHUNK + bk < K, other=0.0
+                ),
+            )
+            scales += (
+                cdna4.buffer_load(
+                    ws,
+                    col + c * (CHUNK // 32) + j,
+                    mask=c * (CHUNK // 32) + j < K // 32,
+                    other=127,
+                ),
+            )
     return codes, scales
 
 
 @gluon.jit
-def _group_chain(a_smem, s_smem, wts, acc):
-    """``acc`` plus the scale groups of ``wts`` (:func:`_issue_groups`) in K
-    order: a BF16 MFMA of a group's codes (rows from LDS,
-    :func:`_stage_groups`) from zero, times its row and column scales."""
+def _chunk_chain(a_smem, s_smem, wts, acc):
+    """``acc`` plus the K chunks of ``wts`` (:func:`_issue_chunks`) in K
+    order: one scaled MFMA a chunk, the rows' codes and exponents from LDS
+    (:func:`_stage_groups`)."""
     codes, scales = wts
-    N: gl.constexpr = scales.shape[0]
-    GP: gl.constexpr = scales.shape[1]
-    # The column exponents, group-major in LDS: a group's are one slice.
-    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    b_smem = gl.allocate_shared_memory(gl.uint8, [GP, N], flat)
-    b_smem.store(gl.permute(scales, [1, 0]))
-    gl.barrier()
-    dot_a: gl.constexpr = gl.DotOperandLayout(0, acc.type.layout, 8)
-    for g in gl.static_range(len(codes)):
-        a = a_smem.slice(g * 16, 16, 0).load(dot_a)
-        sa = s_smem.slice(g * 16, 16, 0).load(gl.SliceLayout(1, acc.type.layout))
-        sb = b_smem.slice(g, 1, 0).load(acc.type.layout)  # [1, N]
-        part = cdna4.mfma(
-            a.to(gl.float8e4nv, bitcast=True).to(gl.bfloat16),
-            codes[g].to(gl.float8e4nv, bitcast=True).to(gl.bfloat16),
-            gl.zeros(acc.shape, gl.float32, acc.type.layout),
+    mfma: gl.constexpr = acc.type.layout
+    dot_a: gl.constexpr = _dot(0, mfma)
+    scale_a: gl.constexpr = cdna4.get_mfma_scale_layout(dot_a, [16, CHUNK // 32])
+    for c in gl.static_range(len(codes)):
+        a = a_smem.slice(c * CHUNK, CHUNK, 1).load(dot_a)
+        sa = s_smem.slice(c * (CHUNK // 32), CHUNK // 32, 1).load(scale_a)
+        acc = cdna4.mfma_scaled(
+            a.to(gl.float8e4nv, bitcast=True),
+            sa,
+            "e4m3",
+            codes[c].to(gl.float8e4nv, bitcast=True),
+            scales[c],
+            "e4m3",
+            acc,
         )
-        scale = _exp2(sa.to(gl.int32))[:, None] * _exp2(sb.to(gl.int32))
-        acc += part * scale
     return acc
 
 
@@ -244,18 +260,19 @@ def shu_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
     cb = task // SPLITS
     KS: gl.constexpr = H // SPLITS
     mfma: gl.constexpr = _mfma_layout(NW)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    bk = gl.arange(0, 32, gl.SliceLayout(1, dot_b))[:, None]
+    dot_b: gl.constexpr = _dot(1, mfma)
+    bk = gl.arange(0, CHUNK, gl.SliceLayout(1, dot_b))[:, None]
     bn = cb * UP_COLUMNS + gl.arange(0, UP_COLUMNS, gl.SliceLayout(0, dot_b))[None, :]
     sbn = cb * UP_COLUMNS + gl.arange(0, UP_COLUMNS, gl.SliceLayout(0, mfma))
     # The split's weights issue before the poll.
-    wts = _issue_groups(
+    wts = _issue_chunks(
         ops.w13,
         bn * H + s * KS + bk,
         ops.w13_scale,
         sbn * (H // 32) + s * (KS // 32),
+        mfma,
         UP_COLUMNS,
-        KS // 32,
+        KS,
     )
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     q = gl.arange(0, KS // moe_input.COLUMNS, lanes)
@@ -277,7 +294,7 @@ def shu_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
             1,
             KS // 32,
         )
-        acc = _group_chain(
+        acc = _chunk_chain(
             a_smem, s_smem, wts, gl.zeros([16, UP_COLUMNS], gl.float32, mfma)
         )
         out_rows = t * 16 + cm
@@ -356,21 +373,22 @@ def shd_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
     mfma: gl.constexpr = _mfma_layout(NW)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 8)
-    bk = gl.arange(0, 32, gl.SliceLayout(1, dot_b))[:, None]
+    dot_b: gl.constexpr = _dot(1, mfma)
+    bk = gl.arange(0, CHUNK, gl.SliceLayout(1, dot_b))[:, None]
     bn = (
         task * DOWN_COLUMNS
         + gl.arange(0, DOWN_COLUMNS, gl.SliceLayout(0, dot_b))[None, :]
     )
     sbn = task * DOWN_COLUMNS + gl.arange(0, DOWN_COLUMNS, gl.SliceLayout(0, mfma))
     # The weights issue before the poll.
-    wts = _issue_groups(
+    wts = _issue_chunks(
         ops.w2,
         bn * INTER + bk,
         ops.w2_scale,
         sbn * (INTER // 32),
+        mfma,
         DOWN_COLUMNS,
-        INTER // 32,
+        INTER,
     )
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     NF: gl.constexpr = INTER // ACT_COLUMNS
@@ -391,7 +409,7 @@ def shd_stage(mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, STAGE: gl.con
             4,
             INTER // 32,
         )
-        acc = _group_chain(
+        acc = _chunk_chain(
             a_smem, s_smem, wts, gl.zeros([16, DOWN_COLUMNS], gl.float32, mfma)
         )
         word = pair_words(acc)
