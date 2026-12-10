@@ -418,6 +418,71 @@ def test_owned_rows_scores(requests, group):
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
 
 
+# NaN UE8M0 scales (0xFF) for some keys and for one query head: those head
+# scores add zero to the decode rows' logits, as negative ones do (and as in
+# prefill): KVP owned rows in balanced groups of six (ring and register
+# tiles), single rows, one request's verify rows, and decode rows over a
+# block table.
+@pytest.mark.parametrize(
+    ("requests", "group", "seq_lens"),
+    [(40, 6, False), (3, 6, False), (8, 1, False), (1, 8, False), (3, 8, True)],
+)
+def test_decode_rows_count_nan_head_scores_as_zero(requests, group, seq_lens):
+    torch.manual_seed(8)
+    pages, owned_pages = 64, 20
+    plane, keys = _random_plane(pages)
+    owned = torch.randperm(pages, device="cuda")[:owned_pages].to(torch.int32)
+    page_bytes = plane.view(-1, _PAGE * 68)
+    for page, key in ((0, 5), (3, 40), (11, 63)):
+        slot = int(owned[page]) * _PAGE + key
+        base = _PAGE * 64 + 4 * key
+        page_bytes[slot // _PAGE, base : base + 4] = 0xFF
+        keys[slot] = float("nan")
+    rows = requests * group
+    q, q_scales, values = _mxfp4_query(rows)
+    q_scales.view(torch.uint8).view(rows, 32, -1)[rows // 2, 7] = 0xFF
+    values[rows // 2, 7] = float("nan")
+    weights = torch.rand(rows, 32, device="cuda")
+    last = torch.randint(group, owned_pages * _PAGE + 1, (requests,), device="cuda")
+    ends = (
+        (last[:, None] - (group - 1) + torch.arange(group, device="cuda")[None])
+        .reshape(-1)
+        .to(torch.int32)
+    )
+    if seq_lens:
+        logits = owned_rows_logits.launch_gluon_dsa_decode_rows_logits_gfx1250(
+            q,
+            q_scales,
+            weights,
+            plane,
+            owned[None].expand(requests, -1).contiguous(),
+            last.to(torch.int32),
+            page_size=_PAGE,
+            softmax_scale=_SCALE,
+            q_len_per_req=group,
+        )
+    else:
+        logits = launch_gluon_dsa_owned_rows_logits_gfx1250(
+            q,
+            q_scales,
+            weights,
+            plane,
+            owned[None].expand(rows, -1).contiguous(),
+            ends,
+            page_size=_PAGE,
+            softmax_scale=_SCALE,
+            query_group_size=group,
+        )
+    slots = (
+        owned.long()[:, None] * _PAGE + torch.arange(_PAGE, device="cuda")
+    ).reshape(-1)
+    dots = torch.einsum("thd,nd->thn", values, keys[slots]).nan_to_num(nan=0.0)
+    want = _SCALE * (torch.relu(dots) * weights[:, :, None]).sum(1)
+    live = torch.arange(want.shape[1], device="cuda")[None] < ends[:, None]
+    assert torch.isfinite(logits[live]).all()
+    _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
+
+
 # The key ring scores 8-row groups as the 128-key register tiles do, bit for
 # bit: decode rows of one and of three requests, and owned rows.
 @pytest.mark.parametrize(("requests", "seq_lens"), [(1, True), (3, True), (3, False)])

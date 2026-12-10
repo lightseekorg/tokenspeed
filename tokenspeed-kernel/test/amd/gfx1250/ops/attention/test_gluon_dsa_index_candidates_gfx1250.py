@@ -243,7 +243,8 @@ def test_grouped_rows_scorer_matches_the_row_scorer(q_len, lens):
         q_dtype=torch.float8_e4m3fn,
         seed=1203 + q_len,
     )
-    # A NaN key stores -inf in every row that sees it.
+    # A NaN key's head scores count as zero, so every row that sees it scores
+    # it zero; the row scorer stores -inf there.
     cache[_PAGE_SIZE * 2, :8] = 0x7F
     pages = plan_dsa_index_candidates(
         q,
@@ -291,7 +292,7 @@ def test_grouped_rows_scorer_matches_the_row_scorer(q_len, lens):
         got, want = grouped[row, :length], expected[row, :length]
         nonfinite = ~torch.isfinite(want)
         saw_nan |= bool(nonfinite.any())
-        assert torch.isneginf(got[nonfinite]).all(), row
+        assert (got[nonfinite] == 0).all(), row
         torch.testing.assert_close(
             got[~nonfinite], want[~nonfinite], rtol=1e-4, atol=1e-4
         )
