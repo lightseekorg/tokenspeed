@@ -1,4 +1,4 @@
-name: Run CI Task Matrix
+name: Run ARC CI Task Matrix
 
 on:
   workflow_call:

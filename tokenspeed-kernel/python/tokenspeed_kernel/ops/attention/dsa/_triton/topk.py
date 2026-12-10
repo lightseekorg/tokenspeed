@@ -494,6 +494,106 @@ def workspace_topk_to_global_slots(
     return out
 
 
+@triton.jit(
+    do_not_specialize=["num_slots", "page_stride", "code_stride", "scale_stride"]
+)
+def _gather_index_k_workspace_kernel(
+    pages_ptr,
+    slots_ptr,
+    codes_out_ptr,
+    scales_out_ptr,
+    num_slots,
+    page_stride,
+    code_stride,
+    scale_stride,
+    PAGE_SIZE: tl.constexpr,
+    CODE_BYTES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Gather packed page-planar index-K codes and 4-byte scale words by slot."""
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < num_slots
+    slot = tl.load(slots_ptr + row, mask=mask, other=0).to(tl.int64)
+    page = slot // PAGE_SIZE
+    offset = slot % PAGE_SIZE
+    page_base = page * page_stride
+    d = tl.arange(0, CODE_BYTES)
+    codes = tl.load(
+        pages_ptr + page_base[:, None] + offset[:, None] * CODE_BYTES + d[None, :],
+        mask=mask[:, None],
+        other=0,
+    )
+    tl.store(
+        codes_out_ptr + row[:, None] * code_stride + d[None, :],
+        codes,
+        mask=mask[:, None],
+    )
+    b = tl.arange(0, 4)
+    sf = tl.load(
+        pages_ptr
+        + page_base[:, None]
+        + PAGE_SIZE * CODE_BYTES
+        + offset[:, None] * 4
+        + b[None, :],
+        mask=mask[:, None],
+        other=0,
+    )
+    tl.store(
+        scales_out_ptr + row[:, None] * scale_stride + b[None, :],
+        sf,
+        mask=mask[:, None],
+    )
+
+
+def gather_index_k_workspace(
+    pages: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    page_size: int,
+    code_bytes: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather ``[slots, code_bytes]`` codes and ``[slots]`` int32 scale words
+    from a page-planar ``[pages, page_size * (code_bytes + 4)]`` uint8 plane in
+    one launch."""
+    if (
+        pages.ndim != 2
+        or pages.dtype != torch.uint8
+        or pages.stride(1) != 1
+        or code_bytes <= 0
+        or (code_bytes & (code_bytes - 1)) != 0
+        or pages.shape[1] < int(page_size) * (int(code_bytes) + 4)
+    ):
+        raise ValueError(
+            "gather_index_k_workspace requires a 2-D uint8 page plane with "
+            f"unit inner stride and power-of-two code_bytes, got shape={tuple(pages.shape)} "
+            f"stride={pages.stride()} dtype={pages.dtype} code_bytes={code_bytes}"
+        )
+    num_slots = int(slots.numel())
+    codes = torch.empty((num_slots, code_bytes), dtype=torch.uint8, device=pages.device)
+    scales_bytes = torch.empty((num_slots, 4), dtype=torch.uint8, device=pages.device)
+    if num_slots:
+        slots_flat = slots.reshape(-1)
+        if not slots_flat.is_contiguous() or slots_flat.device != pages.device:
+            slots_flat = slots_flat.to(device=pages.device).contiguous()
+        block = 32 if code_bytes <= 64 else 16
+        _gather_index_k_workspace_kernel[(triton.cdiv(num_slots, block),)](
+            pages,
+            slots_flat,
+            codes,
+            scales_bytes,
+            num_slots,
+            pages.stride(0),
+            codes.stride(0),
+            scales_bytes.stride(0),
+            PAGE_SIZE=int(page_size),
+            CODE_BYTES=int(code_bytes),
+            BLOCK=block,
+            num_warps=4,
+            num_stages=1,
+        )
+    return codes, scales_bytes.view(torch.int32).squeeze(-1)
+
+
 @triton.jit
 def _quantize_index_query_heads(
     q_ptr,
@@ -1978,6 +2078,7 @@ __all__ = [
     "combine_topk_weights",
     "dsa_decode_topk_fp8",
     "dsa_prefill_topk_fp8",
+    "gather_index_k_workspace",
     "index_k_layernorm_fp8_scatter_and_quantize_query",
     "triton_topk_from_logits",
     "local_topk_to_global_slots",

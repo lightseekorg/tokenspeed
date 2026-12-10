@@ -101,7 +101,9 @@ preceding goals (still evolving; subject to change):
 - **Auto-selection** — `select_kernel` filters by capability and traits,
   ranks the survivors with an optional per-family `SelectionOracle` and
   priority, and returns a callable. Selection supports per-call `solution=`
-  and `override=` plus config-file overrides for development.
+  and `override=` plus config-file overrides for development. Results are
+  cached per query, misses included, so a call site that falls back when no
+  kernel serves it avoids re-ranking on every call.
 
 For call sites requiring batch invariance, `KernelPlan.select()` selects from declared
 capabilities at initialization using static geometry. Execution reuses that

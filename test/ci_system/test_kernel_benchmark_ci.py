@@ -277,6 +277,12 @@ def test_compare_classifies_non_regressions(base_time, candidate_time, classific
             12.0,
             "both a regression and an improvement",
         ),
+        (
+            [(10.0, 10.6), (10.0, 12.5)],
+            "inconclusive",
+            12.0,
+            "regression in only 2 of 3 measurement rounds",
+        ),
     ],
 )
 def test_compare_judges_remeasured_cases_on_the_median_round(
@@ -672,7 +678,7 @@ def test_revision_environment_inherits_and_pins_prepared_rocm(monkeypatch, tmp_p
 
 
 def test_shared_task_runner_preserves_paired_benchmark_outputs():
-    path = REPO_ROOT / ".github/workflows/run-ci-task-matrix.yml"
+    path = REPO_ROOT / ".github/workflows/ci-run-arc.yml"
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     triggers = workflow.get("on") or workflow.get(True)
     inputs = triggers["workflow_call"]["inputs"]
