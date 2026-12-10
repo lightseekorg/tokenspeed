@@ -1042,6 +1042,34 @@ def test_kimi3_latent_projection_hands_wide_batches_back_to_the_replicated_route
     torch.testing.assert_close(output, hidden @ weight.T)
 
 
+def test_kimi3_latent_projection_gathers_columns_only_past_the_mailbox() -> None:
+    """Only the narrowed column route gathers, and only at widths the mailbox declines."""
+    column = latent_module.Kimi3LatentProjection(
+        64,
+        16,
+        params_dtype=torch.float32,
+        column_group=(0, 1),
+        shard_rank=0,
+        shard_size=2,
+        multicast_down=_FakeMulticastDown(0, 8, 16, [], max_m=8),
+    )
+    assert [column.gathers_columns(m) for m in (1, 8, 9, 8192)] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    replicated_columns = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, column_group=(0, 1), shard_size=2
+    )
+    shards = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, shard_group=(0, 1), shard_size=2
+    )
+    replicated = latent_module.Kimi3LatentProjection(64, 16, params_dtype=torch.float32)
+    for proj in (replicated_columns, shards, replicated):
+        assert not proj.gathers_columns(9)
+
+
 def test_kimi3_latent_projection_rejects_a_multicast_op_that_disagrees() -> None:
     """The op's rank and block must match the projection it is attached to."""
     with pytest.raises(ValueError, match="does not match the projection"):
