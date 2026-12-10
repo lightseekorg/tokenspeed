@@ -175,6 +175,45 @@ def test_only_split_decode_records_are_packed_after_the_core(
     assert torch.equal(records, _dispatched(q, kwargs))
 
 
+# 48 rows run 16-head tiles, 288 rows 32-head tiles.
+@pytest.mark.parametrize("tokens", [48, 288])
+def test_decode_records_stay_within_fp8_error_of_an_fp64_reference(tokens):
+    # Unsplit FP8 tiles add each row's probabilities within a warp, then
+    # across the warps: against an FP64 softmax over the row's live slots the
+    # LSE keeps FP32's error and the latent the bound of rounding each
+    # probability (at most 1 before the division) to FP8 E4M3, 2^-4 of it or
+    # 2^-10 below the normal range, then the latent to BF16; rows without a
+    # live slot keep a zero latent and a -inf LSE.
+    degree, local_heads = 8, 12
+    q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=tokens + 5)
+    records = dsa_decode_dcp_records(q=q, **_kwargs(cache, slots, lengths))
+    latent = records[..., :256].contiguous().view(torch.bfloat16).double()
+    lse = records[..., 256].contiguous().view(torch.float32).double()
+    rows = cache.view(-1, 576).double()
+    for token in range(tokens):
+        live = slots[token, : int(lengths[token])]
+        live = live[live >= 0].long()
+        if live.numel() == 0:
+            assert torch.isneginf(lse[:, token]).all()
+            assert torch.equal(latent[:, token], torch.zeros_like(latent[:, token]))
+            continue
+        scores = torch.einsum("rhd,nd->rhn", q[:, token].double(), rows[live]) * SCALE
+        ref_lse = torch.logsumexp(scores, dim=-1)
+        probs = (scores - scores.amax(dim=-1, keepdim=True)).exp()
+        values = rows[live, :512]
+        ref = torch.einsum("rhn,nd->rhd", probs, values) / probs.sum(-1, True)
+        bound = (
+            torch.einsum("rhn,nd->rhd", (probs * 2**-4).clamp_min(2**-10), values.abs())
+            / probs.sum(-1, True)
+            + ref.abs() * 2**-8
+            + 1e-6
+        )
+        finite = torch.isfinite(ref_lse)
+        assert (lse[:, token][finite] - ref_lse[finite]).abs().max() <= 1e-3
+        error = (latent[:, token] - ref).abs()
+        assert (error[finite] <= 1.25 * bound[finite]).all()
+
+
 def test_decode_records_read_a_query_riding_in_a_gathered_chunk():
     # The owned top-k's all-gather lands rank r's query after its scores:
     # each rank's rows contiguous, the ranks one whole chunk apart.
