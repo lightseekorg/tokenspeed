@@ -51,6 +51,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -1815,6 +1816,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         source = self.spec.index_sources[layer_id]
         group = self.spec.indexer_query_group
         total = positions.numel()
+        # On MI355X a TP4 rank's share of the Full scoring outweighs the
+        # gathered picks from 256 rows: at a 131k-token prefix, 2048 new rows
+        # prefill 4.8 ms (8%) faster than without the split.
+        min_queries = (
+            256 if current_platform().is_cdna4 else _INDEXER_PARTITION_MIN_QUERIES
+        )
         if (
             forward_mode.is_mixed()
             or not forward_mode.is_extend()
@@ -1825,7 +1832,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             or layer_id != source
             or layer_id >= self.spec.candidate_source
             or len(group) <= 1
-            or total < max(_INDEXER_PARTITION_MIN_QUERIES, len(group))
+            or total < max(min_queries, len(group))
         ):
             return None
         window = self._window(positions, requests, forward_mode)
