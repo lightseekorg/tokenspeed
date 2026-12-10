@@ -20,9 +20,9 @@
 
 """The shared expert of a DeepSeek V4.1 layer (this rank's ``inter`` columns
 of TokenSpeed's MXFP8 ``GatedMLP``), with the arithmetic of the regular
-decode GEMM ``gluon_mm_mxfp8_decode_gfx950``: each 128 values of K are one
+decode GEMM ``gluon_mm_mxfp8_decode_gfx950``: each 128-value K chunk is one
 scaled FP8 MFMA (``16 x 16 x 128``, its E8M0 scales applied in hardware),
-chained from zero in K order; K past the end is zero codes at scale 1.
+chained from zero in K order; values past K are zero codes at scale 1.
 
 * shu, ``5 x (2 inter / 32)`` tasks: 32 of the ``[gate | up]`` columns
   over one of the regular GEMM's 5 K splits (1024 values) for every row; a
@@ -115,8 +115,7 @@ def _mfma_layout(num_warps):
 
 @gluon.constexpr_function
 def _dot(index, mfma):
-    """Operand layout of the scaled MFMA: k_width 16 keeps each lane's K
-    values inside the 32-value groups its scale bytes cover."""
+    """Return a scaled-MFMA operand layout aligned to 32-value scale groups."""
     return gl.DotOperandLayout(index, mfma, 16)
 
 
@@ -197,7 +196,7 @@ def _issue_chunks(
     Call it before the task's polls. ``w_off`` is the ``[CHUNK, N]`` byte
     offsets of the first chunk in the MFMA's B layout, and column ``n``'s
     exponents start ``ws_col[n]`` bytes into ``ws``. Returns each chunk's codes
-    and ``[N, 4]`` exponents; K past ``K`` is zero codes at exponent 127."""
+    and ``[N, 4]`` exponents; values past K are zero codes at exponent 127."""
     dot_b: gl.constexpr = _dot(1, mfma)
     scale_b: gl.constexpr = cdna4.get_mfma_scale_layout(dot_b, [N, CHUNK // 32])
     bk = gl.arange(0, CHUNK, gl.SliceLayout(1, dot_b))[:, None]
