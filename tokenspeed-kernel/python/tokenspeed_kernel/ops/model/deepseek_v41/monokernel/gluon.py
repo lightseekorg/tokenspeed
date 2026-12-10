@@ -682,7 +682,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     )
     def gluon_deepseek_v41_ffn_prepare_gfx950(
         tensors: dict[str, Any], max_rows: int, world: int
-    ) -> tuple[_Weights, int, int]:
+    ) -> tuple[_Weights, int, int, int]:
         """Check and pack a layer's FFN weights for the gfx950 launch.
 
         Args:
@@ -692,8 +692,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
 
         Returns:
             The packed weights (the weights are referenced, not copied), the
-            int64 mailbox pairs the widest FFN launch needs, and those of the
-            widest attention front (0 without one).
+            int64 mailbox pairs the widest FFN launch needs, those of the
+            widest attention front (0 without one), and the most rows of a
+            launch that writes the next layer's Engram.
 
         Raises:
             ValueError: A weight or model constant does not match the kernel.
@@ -717,7 +718,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 weights.entry is not None,
                 False,
             ).scratch_pairs
-        return weights, plan.scratch_pairs, front_pairs
+        return weights, plan.scratch_pairs, front_pairs, _dsv41_layer.ENGRAM_MAX_ROWS
 
     @register_kernel(
         "monokernel",
@@ -1017,7 +1018,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 launch that starts from the rotated query; else None.
             engram_tail: Whether the launch writes the next layer's Engram
                 before its boundary (needs ``tail``, a layer packed with
-                ``engram`` and at most 32 rows); False for every other launch.
+                ``engram`` and at most the Engram write's rows); False for
+                every other launch.
         """
         H = weights.dims.hidden
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)

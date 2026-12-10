@@ -361,9 +361,13 @@ class DeepseekV41Monokernel:
 
         Whether layer ``layer_id``'s launch of ``rows`` rows can end with
         the next layer's Engram write and its attention boundary
-        (:attr:`engram_inputs`): the write serves up to 32 rows.
+        (:attr:`engram_inputs`): the write serves up to the packed layer's
+        ``engram_max_rows``.
         """
-        return layer_id in self._engram_joining and rows <= 32
+        return (
+            layer_id in self._engram_joining
+            and rows <= self.layers[layer_id].engram_max_rows
+        )
 
     def joins(self, layer_id: int) -> bool:
         """Whether layer ``layer_id``'s launch can end with the next layer's
@@ -482,8 +486,10 @@ class DeepseekV41Monokernel:
                         engram_tail=False,
                     )
             # The launches before an Engram layer: their own core widths (the
-            # Engram write serves up to 32 rows).
-            for i in sorted(self._engram_joining) if r <= 32 else ():
+            # Engram write serves up to engram_max_rows).
+            for i in sorted(self._engram_joining):
+                if r > self.layers[i].engram_max_rows:
+                    continue
                 deepseek_v41_ffn_compile(
                     self.layers[i],
                     r,
