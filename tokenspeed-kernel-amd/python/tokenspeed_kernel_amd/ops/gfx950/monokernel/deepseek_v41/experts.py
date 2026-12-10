@@ -278,25 +278,52 @@ def pick_table(mb):
     NW: gl.constexpr = gl.num_warps()
     l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
     cl: gl.constexpr = gl.SliceLayout(0, l2)
+    sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     p = gl.arange(0, PP, gl.SliceLayout(1, l2))
-    q = gl.arange(0, PP, cl)
     got = mb.poll("rt", mb.row_offset(gl.minimum(p // TOP_K, R - 1)) + p % TOP_K)
     ep = gl.where(p < P, got, -1 - p)
-    eq = gl.convert_layout(ep, cl)
-    same = ep[:, None] == eq[None, :]
+    # The pairwise passes run over chunks of QC columns from LDS: a [PP, PP]
+    # pass held PP / 512 x PP values a thread (512 at 48 rows) and spilled.
+    QC: gl.constexpr = 64 if PP > 64 else PP
+    ep_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
+    ep_smem.store(ep)
+    gl.barrier()
     # A pick's rank among its expert's picks; a unit's lead has rank M i.
-    earlier = q[None, :] < p[:, None]
-    rank = gl.sum(gl.where(same & earlier, 1, 0), axis=1)
+    rank = gl.zeros([PP], gl.int32, gl.SliceLayout(1, l2))
+    for c in gl.static_range(PP // QC):
+        q = c * QC + gl.arange(0, QC, cl)
+        eq = ep_smem.slice(c * QC, QC).load(cl)
+        same = (ep[:, None] == eq[None, :]) & (q[None, :] < p[:, None])
+        rank += gl.sum(gl.where(same, 1, 0), axis=1)
     lead = ((rank % M == 0) & (p < P)).to(gl.int32)
-    lq = gl.convert_layout(lead, cl)
-    # A lead's place among the leads, then a pick's unit: its unit's lead's.
-    first = gl.sum(gl.where(earlier, lq[None, :], 0), axis=1)
-    rq = gl.convert_layout(rank, cl)
-    fq = gl.convert_layout(first, cl)
-    mine = same & (lq[None, :] > 0) & (rq[None, :] == (rank - rank % M)[:, None])
-    unit = gl.sum(gl.where(mine, fq[None, :], 0), axis=1)
+    lead_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
+    rank_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
+    lead_smem.store(lead)
+    rank_smem.store(rank)
+    gl.barrier()
+    # A lead's place among the leads.
+    first = gl.zeros([PP], gl.int32, gl.SliceLayout(1, l2))
+    for c in gl.static_range(PP // QC):
+        q = c * QC + gl.arange(0, QC, cl)
+        lq = lead_smem.slice(c * QC, QC).load(cl)
+        first += gl.sum(gl.where(q[None, :] < p[:, None], lq[None, :], 0), axis=1)
+    first_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
+    first_smem.store(first)
+    gl.barrier()
+    # A pick's unit: its unit's lead's place.
+    unit = gl.zeros([PP], gl.int32, gl.SliceLayout(1, l2))
+    for c in gl.static_range(PP // QC):
+        eq = ep_smem.slice(c * QC, QC).load(cl)
+        lq = lead_smem.slice(c * QC, QC).load(cl)
+        rq = rank_smem.slice(c * QC, QC).load(cl)
+        fq = first_smem.slice(c * QC, QC).load(cl)
+        mine = (
+            (ep[:, None] == eq[None, :])
+            & (lq[None, :] > 0)
+            & (rq[None, :] == (rank - rank % M)[:, None])
+        )
+        unit += gl.sum(gl.where(mine, fq[None, :], 0), axis=1)
     code = gl.where(p < P, unit * M + rank % M, -1)
-    sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     code_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
     expert_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
     code_smem.store(code)
