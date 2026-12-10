@@ -2356,7 +2356,7 @@ def test_gdn_tree_verify_wide_tiles_match_narrow_bit_for_bit(device: str, requir
     "T", [8, 14, 16, *((17, 32) if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32 else ())]
 )
 def test_gdn_tree_verify_bf16_state_matches_fp32_state(device: str, T: int, require):
-    """A bf16 state pool (16-bit MMA operands on AMD) gives the outputs of the
+    """A bf16 state pool (16-bit MMA operands on gfx950) gives the outputs of the
     same state values held in fp32, at every V tile tier, and the same replay
     payload bit for bit."""
     require("attention", "gdn_decode_mtp", "triton", torch.bfloat16, "q")
@@ -2398,7 +2398,7 @@ def test_gdn_tree_verify_bf16_state_matches_fp32_state(device: str, T: int, requ
         assert torch.equal(payloads[0], payloads[1])
 
 
-# A bf16 state takes the AMD RAW_DOT path with its own V tile ladder.
+# A bf16 state takes the gfx950 RAW_DOT path with its own V tile ladder.
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_gdn_tree_verify_compiles_once_across_batch_sizes(
     device: str, state_dtype: torch.dtype, require
@@ -2461,6 +2461,80 @@ def test_gdn_tree_verify_compiles_once_across_batch_sizes(
         ):
             for batch in (1, 2, 3, 5, 8, 17, 33):
                 run(batch, T, rows, payload)
+
+
+class _TreeVerifyLaunches:
+    """Records the tree-chunked kernel's launch arguments in place of launching it."""
+
+    def __init__(self) -> None:
+        self.launches: list[dict] = []
+
+    def __getitem__(self, grid):
+        return lambda **kwargs: self.launches.append(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("is_cdna4", "state_dtype", "raw_dot"),
+    [
+        (True, torch.bfloat16, True),
+        (True, torch.float32, False),
+        # RAW_DOT is measured on gfx950 only; other AMD architectures keep the fp32 path.
+        (False, torch.bfloat16, False),
+        (False, torch.float32, False),
+    ],
+)
+def test_gdn_tree_verify_raw_dot_is_gfx950_only(
+    monkeypatch, is_cdna4: bool, state_dtype: torch.dtype, raw_dot: bool
+):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.attention.gdn import triton as gdn_triton
+
+    platform = SimpleNamespace(
+        is_amd=True, is_cdna4=is_cdna4, is_nvidia=False, sm_count=256
+    )
+    kernel = _TreeVerifyLaunches()
+    monkeypatch.setattr(gdn_triton, "current_platform", lambda: platform)
+    monkeypatch.setattr(gdn_triton, "pdl_enabled", lambda: False)
+    monkeypatch.setattr(gdn_triton, "_gdn_tree_verify_chunked_kernel", kernel)
+    T, batch = 8, 2
+    q, k, v, a, b, A_log, dt_bias, pool = _make_decode_inputs(
+        device="cpu",
+        dtype=torch.bfloat16,
+        T=T,
+        batch=batch,
+        pool_size=batch,
+        state_dtype=state_dtype,
+    )
+    gdn_triton._launch_gdn_tree_verify_chunked(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=pool,
+        initial_state_indices=torch.arange(batch, dtype=torch.int32),
+        scale=None,
+        use_qk_l2norm=True,
+        tree_ancestors=None,
+        replay_payload=None,
+        retained=None,
+        compile_only=False,
+    )
+    (launch,) = kernel.launches
+    assert launch["RAW_DOT"] is raw_dot
+    assert launch["num_warps"] == (1 if raw_dot else 4)
+
+
+@pytest.mark.skipif(current_platform().is_cdna4, reason="checks the bounds off gfx950")
+def test_gdn_tree_verify_chunked_bounds_off_gfx950():
+    """Off gfx950, other AMD architectures included, the chunked tree verify
+    keeps its 8- to 16-node bounds for every dtype."""
+    assert GDN_TREE_VERIFY_CHUNKED_MIN_NODES == GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16
+    assert GDN_TREE_VERIFY_CHUNKED_MIN_NODES == 8
+    assert GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 16
 
 
 def _chain_verify(q, k, v, pool, read_idx, **common):

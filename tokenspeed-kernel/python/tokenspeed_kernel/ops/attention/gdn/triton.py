@@ -95,7 +95,7 @@ from tokenspeed_kernel.signature import format_signatures
 
 # The payload stores take ptxas to 172 registers, a CTA per SM fewer; 168 keeps three CTAs.
 _TREE_VERIFY_REPLAY_MAX_REGISTERS = 168
-# BF16 state tree verify on AMD: the whole K row in one chunk, one wave per 64-wide V
+# BF16 state tree verify on gfx950: the whole K row in one chunk, one wave per 64-wide V
 # tile, halved while the programs do not yet fill the SMs.
 _TREE_VERIFY_HALF_STATE_BV = 64
 _TREE_VERIFY_HALF_STATE_NUM_WARPS = 1
@@ -1000,13 +1000,14 @@ def _launch_gdn_tree_verify_chunked(
     T_BLOCK = max(16, triton.next_power_of_2(T))
     # gfx950 tiles for 32-row trees; 16-row ones keep the tiles they had.
     amd_32 = current_platform().is_cdna4 and T_BLOCK == 32
-    # A bf16 state with bf16 q and k feeds the MMAs directly; that path is bound by
-    # the state rows and fastest with single-wave V tiles. FP16 is not a
+    # On gfx950, the only AMD target it is measured on, a bf16 state with bf16 q
+    # and k feeds the MMAs directly; that path is bound by the state rows and
+    # fastest with single-wave V tiles. FP16 is not a
     # --mamba-ssm-dtype choice, so an fp16 state keeps the validated fp32 path.
     # The retained-history verify keeps the IEEE fp32 path: its history projection
     # needs more registers than one wave holds.
     raw_dot = (
-        current_platform().is_amd
+        current_platform().is_cdna4
         and retained is None
         and initial_state.dtype == q.dtype == k.dtype
         and q.dtype == torch.bfloat16
