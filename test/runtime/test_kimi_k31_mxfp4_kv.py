@@ -170,7 +170,11 @@ def test_the_ordinary_mla_recipe_refuses_mxfp4_rows():
         _mla_layer_fields(config, 64, 0, 0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+_requires_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires a GPU"
+)
+
+
 def _mxfp4_pool():
     """A Kimi-K3.1 hybrid pool over MXFP4 latent rows, and its DSA layer id."""
     text_config = KimiLinearConfig()
@@ -194,6 +198,7 @@ def _mxfp4_pool():
     return text_config, pool, recipe.target_group_ids.index(FULL_ATTENTION)
 
 
+@_requires_gpu
 def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
     from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat
     from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import (
@@ -236,6 +241,7 @@ def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
     assert target.format is KVCacheFormat.MXFP4
 
 
+@_requires_gpu
 @pytest.mark.parametrize("mode", ["decode", "extend"])
 def test_a_decode_prologue_hands_the_dsa_decode_its_packed_query(mode):
     """Over MXFP4 rows a decode's prologue returns the packed MXFP8 query the
