@@ -662,7 +662,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 backend = backend.full_attn_backend
             slots, write_mask = resolve_write_slots(
                 backend.write_locations(self.attn_mqa, ForwardMode.DECODE),
-                None,
+                backend.cache_placement(self.attn_mqa),
                 backend.sparse_topk,
             )
             pool = ctx.token_to_kv_pool
@@ -1060,11 +1060,14 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
 
         That branch runs on every decode round of an mxfp4 plane with key
         LayerNorm and no quantizing write; the projections take it on rounds
-        without KV placement of 8-row requests (the scorers' TDM ring
-        launches, the only ones the prologue is checked riding) and 8-64 rows
-        (the counts at which the direct calls are checked against mm's and
-        mv_rmsnorm's kernels) through the packed projection and the stacked
-        [q_b; wq_b], outside breakable captures. Host values only."""
+        of 8-row requests (the scorers' TDM ring launches, the only ones the
+        prologue is checked riding) and 8-64 rows (the counts at which the
+        direct calls are checked against mm's and mv_rmsnorm's kernels)
+        through the packed projection and the stacked [q_b; wq_b], outside
+        breakable captures: rounds without KV placement, and an owned
+        top-k's rounds whose prologue rides that top-k's scorer
+        (``owned_round_prologue_rides_scorer``), the keys written
+        owner-masked. Host values only."""
         if not (
             current_platform().is_cdna5
             and self.packed_decode_rounds
@@ -1082,10 +1085,19 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         backend = ctx.attn_backend
         if isinstance(backend, HybridLinearAttnBackend):
             backend = backend.full_attn_backend
-        return (
-            ctx.token_to_kv_pool.index_k_format == "mxfp4"
-            and backend.cache_placement(self.attn_mqa) is None
-            and not is_breakable_capture_active()
+        if (
+            ctx.token_to_kv_pool.index_k_format != "mxfp4"
+            or is_breakable_capture_active()
+        ):
+            return False
+        if backend.cache_placement(self.attn_mqa) is None:
+            return True
+        # No fused query gather projects q_b in place of the stacked weight.
+        return self.query_gather is None and self.owned_round_prologue_rides_scorer(
+            ctx,
+            rows,
+            self.q_b_wq_b_weight.dtype,
+            backend.write_locations(self.attn_mqa, ForwardMode.DECODE),
         )
 
     def _takes_decode_front(

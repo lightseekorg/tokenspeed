@@ -82,6 +82,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     acquire_owned_dsa_topk_input,
     build_dcp_index_metadata,
     owned_dsa_topk_fits,
+    owned_dsa_topk_input_sent,
     owned_dsa_topk_rider_rows,
     select_dsa_topk,
     select_owned_dsa_topk,
@@ -1048,13 +1049,17 @@ class GlmDsaSparseAttentionMixin:
                     out=topk_slice,
                     lens_out=topk_lens_slice,
                     send=score_gather_input,
+                    mla_prologue=indexer_output.mla_prologue,
                 )
                 owned_placement = placement
             else:
-                if score_gather_input is not None:
+                if (
+                    score_gather_input is not None
+                    or indexer_output.mla_prologue is not None
+                ):
                     raise RuntimeError(
-                        "an owned decode top-k's score-gather input serves "
-                        "that top-k only"
+                        "an owned decode top-k's score-gather input and MLA "
+                        "prologue serve that top-k only"
                     )
                 offsets, _ = select_dsa_topk(
                     q,
@@ -1925,6 +1930,42 @@ class GlmDsaSparseAttentionMixin:
             logits_dtype=self.indexer_logits_dtype,
         )
 
+    def _index_launch_prologue_cache(
+        self,
+        num_tokens: int,
+        dtype: torch.dtype,
+        ctx: ForwardContext,
+        out_cache_loc: torch.Tensor,
+    ) -> LatentKVCache | None:
+        """The cache :meth:`_index_launch_prologue` writes for ``num_tokens``
+        query rows of ``dtype``, or None where it returns None. Host values
+        only."""
+        mqa = self.attn_mqa
+        if (
+            num_tokens == 0
+            or mqa.rotary_emb is not None
+            or self.head_tp_exchanges(ctx)
+            or ctx.query_shard is not None
+        ):
+            return None
+        cache = mqa._local_target(out_cache_loc[:num_tokens], ctx)
+        if not isinstance(cache, LatentKVCache) or cache.format not in (
+            KVCacheFormat.NATIVE,
+            KVCacheFormat.FP8,
+        ):
+            return None
+        kernel = mla_prologue_kernel(
+            dtype,
+            num_tokens,
+            self.num_local_heads,
+            expanded=None,
+            rotary=None,
+            cache=cache,
+            solution=None,
+            override=None,
+        )
+        return cache if kernel == "triton_mla_prologue" else None
+
     def _index_launch_prologue(
         self,
         q: torch.Tensor,
@@ -1948,32 +1989,11 @@ class GlmDsaSparseAttentionMixin:
         cache's query is absorbed here first, and a native one afterwards by
         :meth:`absorb_query`.
         """
-        mqa = self.attn_mqa
         num_tokens = q.shape[0]
-        if (
-            num_tokens == 0
-            or mqa.rotary_emb is not None
-            or self.head_tp_exchanges(ctx)
-            or ctx.query_shard is not None
-        ):
-            return None
-        cache = mqa._local_target(out_cache_loc[:num_tokens], ctx)
-        if not isinstance(cache, LatentKVCache) or cache.format not in (
-            KVCacheFormat.NATIVE,
-            KVCacheFormat.FP8,
-        ):
-            return None
-        kernel = mla_prologue_kernel(
-            q.dtype,
-            num_tokens,
-            self.num_local_heads,
-            expanded=None,
-            rotary=None,
-            cache=cache,
-            solution=None,
-            override=None,
+        cache = self._index_launch_prologue_cache(
+            num_tokens, q.dtype, ctx, out_cache_loc
         )
-        if kernel != "triton_mla_prologue":
+        if cache is None:
             return None
         rank = self.kv_lora_rank
         fp8 = cache.format is KVCacheFormat.FP8
@@ -2063,6 +2083,40 @@ class GlmDsaSparseAttentionMixin:
             and ctx.token_to_kv_pool.index_k_format == "mxfp4"
         )
 
+    def _owned_score_gather_args(
+        self, rows: int, dtype: torch.dtype, ctx: ForwardContext
+    ) -> dict | None:
+        """``acquire_owned_dsa_topk_input``'s arguments for the score gather
+        that the owned decode top-k of ``rows`` query rows of ``dtype``
+        sends, its rider rows sized for the attention query of those rows as
+        the backend's ``dcp_decode_query_rider`` sends it; None where no
+        query rides it. Host values only."""
+        backend = ctx.attn_backend
+        metadata = getattr(backend, "forward_decode_metadata", None)
+        rider = backend.dcp_decode_query_rider(
+            self.attn_mqa,
+            torch.empty(
+                (
+                    rows,
+                    self.num_local_heads,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                ),
+                dtype=dtype,
+                device="meta",
+            ),
+        )
+        if rider is None or metadata is None or metadata.page_table is None:
+            return None
+        return dict(
+            rows=rows,
+            page_table=metadata.page_table,
+            placement=backend.cache_placement(self.attn_mqa),
+            page_size=ctx.token_to_kv_pool.index_k_page_size,
+            topk=self.index_topk,
+            rider_width=rider.shape[1],
+            logits_dtype=self.indexer_logits_dtype,
+        )
+
     def _owned_score_gather_input(
         self, q: torch.Tensor, ctx: ForwardContext
     ) -> torch.Tensor | None:
@@ -2071,31 +2125,39 @@ class GlmDsaSparseAttentionMixin:
         sized for the attention query of those rows as the backend's
         ``dcp_decode_query_rider`` sends it; None where no such input is sent
         or no query rides it."""
+        args = self._owned_score_gather_args(q.shape[0], q.dtype, ctx)
+        return None if args is None else acquire_owned_dsa_topk_input(**args)
+
+    def owned_round_prologue_rides_scorer(
+        self,
+        ctx: ForwardContext,
+        rows: int,
+        dtype: torch.dtype,
+        out_cache_loc: torch.Tensor,
+    ) -> bool:
+        """Whether an owned decode top-k's round of ``rows`` decode rows, its
+        attention query ``dtype`` rows projected ahead and no written index
+        query, folds its MLA prologue into the index-K launch with the query
+        in the rider rows of the score gather that top-k sends: whether
+        :meth:`forward_dsa_core`'s owned branch takes
+        ``_owned_index_launch_folds``, gets an input from
+        ``_owned_score_gather_input`` and a prologue from
+        ``_index_launch_prologue``. A caller that writes such a round's index
+        keys ahead makes the prologue ride the top-k's scorer launch, and
+        :meth:`forward_dsa_core` checks the round against this. Host values
+        only."""
         backend = ctx.attn_backend
-        metadata = getattr(backend, "forward_decode_metadata", None)
-        rider = backend.dcp_decode_query_rider(
-            self.attn_mqa,
-            torch.empty(
-                (
-                    q.shape[0],
-                    self.num_local_heads,
-                    self.kv_lora_rank + self.qk_rope_head_dim,
-                ),
-                dtype=q.dtype,
-                device="meta",
-            ),
-        )
-        if rider is None or metadata is None or metadata.page_table is None:
-            return None
-        return acquire_owned_dsa_topk_input(
-            q.shape[0],
-            metadata.page_table,
-            backend.cache_placement(self.attn_mqa),
-            page_size=ctx.token_to_kv_pool.index_k_page_size,
-            topk=self.index_topk,
-            rider_width=rider.shape[1],
-            logits_dtype=self.indexer_logits_dtype,
-        )
+        if not (
+            self.owned_decode_topk
+            and backend.cache_placement(self.attn_mqa) is not None
+            and backend.takes_owned_decode_topk(self.attn_mqa)
+            and self._owned_index_launch_folds(ctx, 0, rows, rows, None)
+            and self._index_launch_prologue_cache(rows, dtype, ctx, out_cache_loc)
+            is not None
+        ):
+            return False
+        args = self._owned_score_gather_args(rows, dtype, ctx)
+        return args is not None and owned_dsa_topk_input_sent(**args)
 
     def _absorbing_prologue(
         self,
@@ -2440,6 +2502,22 @@ class GlmDsaSparseAttentionMixin:
                         query_rider = backend.dcp_decode_query_rider(
                             self.attn_mqa, decode_query
                         )
+        if (
+            folded_index_query is not None
+            and backend.cache_placement(self.attn_mqa) is not None
+            and (
+                projected_q is None
+                or folded_prologue is None
+                or score_gather_input is None
+                or not self.owned_round_prologue_rides_scorer(
+                    ctx, num_attn_tokens, projected_q.dtype, out_cache_loc
+                )
+            )
+        ):
+            raise RuntimeError(
+                "the projections wrote the index keys of an owned round whose "
+                "prologue rides no score gather"
+            )
         if should_compute_indexer:
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)

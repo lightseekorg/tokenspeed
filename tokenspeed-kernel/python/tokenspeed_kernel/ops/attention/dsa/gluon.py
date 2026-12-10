@@ -1552,7 +1552,11 @@ if current_platform().is_amd:
         "dsa_index_candidates",
         name="gluon_dsa_index_candidates_mxfp4_gfx1250",
         solution="gluon",
-        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        features={
+            INDEX_CANDIDATE_PAGES_FEATURE,
+            INDEX_CANDIDATE_SCORES_OUT_FEATURE,
+            MLA_PROLOGUE_FEATURE,
+        },
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
             max_arch_version=ArchVersion(12, 5),

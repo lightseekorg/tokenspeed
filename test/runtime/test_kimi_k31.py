@@ -3656,6 +3656,98 @@ def test_a_kvp1_round_of_6_row_requests_keeps_its_fused_index_k_write(
     )
 
 
+@pytest.mark.parametrize(
+    "cause",
+    [
+        None,
+        "one_rank",
+        "backend_merges",
+        "rows_do_not_fit",
+        "no_rider",
+        "no_metadata",
+        "no_page_table",
+    ],
+)
+def test_an_owned_round_without_a_score_gather_input_keeps_its_index_k_write(
+    monkeypatch, cause
+) -> None:
+    """Every owned decode round for which ``acquire_owned_dsa_topk_input``
+    acquires nothing (one rank, a backend that merges the candidates, rows
+    that do not fit) or no query rides the score gather (no rider, no decode
+    metadata or page table) is one ``owned_round_prologue_rides_scorer``
+    declines, so the projections never write the index keys of a round whose
+    prologue would find no score gather; where the input is acquired, the
+    round folds."""
+    from types import MethodType
+
+    from tokenspeed.runtime.layers.attention.dcp import indexer
+    from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin as Mixin
+
+    rows, requests = 64, 8
+    monkeypatch.setattr(
+        indexer,
+        "supports_gather_owned_topk",
+        lambda *args: cause == "backend_merges",
+    )
+    monkeypatch.setattr(
+        indexer, "_owned_topk_fits", lambda *args, **kwargs: cause != "rows_do_not_fit"
+    )
+    monkeypatch.setattr(
+        indexer,
+        "acquire_exchange_input",
+        lambda nbytes, like, group: torch.empty(nbytes, dtype=torch.uint8),
+    )
+    placement = SimpleNamespace(group=(0,) if cause == "one_rank" else tuple(range(8)))
+    metadata = SimpleNamespace(
+        page_table=(
+            None
+            if cause == "no_page_table"
+            else torch.zeros((requests, 4096), dtype=torch.int32)
+        )
+    )
+    backend = SimpleNamespace(
+        forward_decode_metadata=None if cause == "no_metadata" else metadata,
+        cache_placement=lambda layer: placement,
+        takes_owned_decode_topk=lambda layer: True,
+        dcp_decode_query_rider=lambda layer, q: (
+            None
+            if cause == "no_rider"
+            else torch.empty(
+                (q.shape[0], q.shape[1] * q.shape[2]), dtype=torch.uint8, device="meta"
+            )
+        ),
+    )
+    ctx = SimpleNamespace(
+        attn_backend=backend,
+        token_to_kv_pool=SimpleNamespace(index_k_page_size=64),
+    )
+    attention = SimpleNamespace(
+        attn_mqa=object(),
+        owned_decode_topk=True,
+        num_local_heads=12,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        index_topk=2048,
+        indexer_logits_dtype=torch.float32,
+        _owned_index_launch_folds=lambda *args: True,
+        _index_launch_prologue_cache=lambda *args: object(),
+    )
+    attention._owned_score_gather_args = MethodType(
+        Mixin._owned_score_gather_args, attention
+    )
+    q = torch.empty((rows, 12 * 192), dtype=torch.bfloat16)
+    send = Mixin._owned_score_gather_input(attention, q, ctx)
+    folds = Mixin.owned_round_prologue_rides_scorer(
+        attention, ctx, rows, torch.bfloat16, torch.zeros(rows, dtype=torch.int64)
+    )
+    if cause is None:
+        assert send is not None and send.numel() == rows * (2048 * 4 + 12 * 576)
+        assert folds
+    else:
+        assert send is None
+        assert not folds
+
+
 @requires_gpu
 @pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
 def test_an_owned_decode_round_projects_its_values_as_it_merges(

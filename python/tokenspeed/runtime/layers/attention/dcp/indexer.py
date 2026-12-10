@@ -802,6 +802,35 @@ def _owned_topk_fits(
     )
 
 
+def owned_dsa_topk_input_sent(
+    rows: int,
+    page_table: torch.Tensor,
+    placement: CachePlacement,
+    *,
+    page_size: int,
+    topk: int,
+    rider_width: int,
+    logits_dtype: torch.dtype,
+) -> bool:
+    """Whether :func:`acquire_owned_dsa_topk_input` acquires an input for
+    these arguments rather than returning None. Host values only, the same
+    on every rank."""
+    group = placement.group
+    return (
+        len(group) >= 2
+        and not supports_gather_owned_topk(rows, topk, group, rider_width)
+        and _owned_topk_fits(
+            rows,
+            page_table.shape[1],
+            len(group),
+            page_size=page_size,
+            topk=topk,
+            rider_bytes=rows * rider_width,
+            logits_dtype=logits_dtype,
+        )
+    )
+
+
 def acquire_owned_dsa_topk_input(
     rows: int,
     page_table: torch.Tensor,
@@ -816,30 +845,27 @@ def acquire_owned_dsa_topk_input(
     over ``rows`` rows of ``page_table`` sends with ``rider_width`` bytes of
     rider per row, acquired before the rider is produced: written in its
     rider rows (:func:`owned_dsa_topk_rider_rows`), the rider needs no copy
-    there (``send``). None where that call sends no such input: one rank, a
-    backend that merges the candidates itself, or rows that do not fit
-    (:func:`owned_dsa_topk_fits` at the decode table's width). Host values
-    only, the same on every rank.
+    there (``send``). None where that call sends no such input
+    (:func:`owned_dsa_topk_input_sent`): one rank, a backend that merges the
+    candidates itself, or rows that do not fit (:func:`owned_dsa_topk_fits`
+    at the decode table's width). Host values only, the same on every rank.
 
     A backend that pulls inputs in place lends this storage to the next
     exchange input acquired over the group: acquire none before the call.
     """
-    group = placement.group
-    if (
-        len(group) < 2
-        or supports_gather_owned_topk(rows, topk, group, rider_width)
-        or not _owned_topk_fits(
-            rows,
-            page_table.shape[1],
-            len(group),
-            page_size=page_size,
-            topk=topk,
-            rider_bytes=rows * rider_width,
-            logits_dtype=logits_dtype,
-        )
+    if not owned_dsa_topk_input_sent(
+        rows,
+        page_table,
+        placement,
+        page_size=page_size,
+        topk=topk,
+        rider_width=rider_width,
+        logits_dtype=logits_dtype,
     ):
         return None
-    return acquire_exchange_input(rows * (topk * 4 + rider_width), page_table, group)
+    return acquire_exchange_input(
+        rows * (topk * 4 + rider_width), page_table, placement.group
+    )
 
 
 def owned_dsa_topk_rider_rows(send: torch.Tensor, rows: int, topk: int) -> torch.Tensor:
