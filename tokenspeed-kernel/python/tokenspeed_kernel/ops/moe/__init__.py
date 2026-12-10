@@ -2141,6 +2141,10 @@ def relu2_moe_routes(
 ) -> torch.Tensor:
     """Return the unweighted squared-ReLU MLP result for every route.
 
+    The up projection rounds to BF16 before its positive part is squared in
+    FP32. The squared activation rounds back to BF16 for the down projection,
+    including when output_dtype is FP32.
+
     Args:
         x: Contiguous BF16 input [tokens, hidden].
         topk_ids: Global expert IDs [tokens, top_k].
@@ -2217,6 +2221,10 @@ def expert_norm_combine(
     eps: float,
 ) -> torch.Tensor:
     """Return the FP32 weighted sum of RMS-normalized expert rows.
+
+    Each route rounds to BF16 before RMS normalization and gain application
+    in FP32. The normalized row rounds to BF16 before its routing weight is
+    applied and the result is accumulated in FP32.
 
     Args:
         routes: Local down projections [tokens * top_k, hidden].

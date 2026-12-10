@@ -110,12 +110,12 @@ from spend most of their time waking those threads, more so when files run side
 by side on a busy host.
 
 The Ergo accuracy tasks evaluate all 1,319 questions in the GSM8K test split
-using four examples, greedy non-thinking generation and a 1,024-token output
+using four examples, greedy non-thinking generation, and a 1,024-token output
 limit. Both MXFP4 tasks run by manual dispatch on eight B200s. For BF16, Slurm
 Dispatch runs the target with or without DSpark on four nodes with four GB200
 GPUs each. Select the
 `slurm` trigger and the `slurm-gb200-4node-4gpu` runner. Each task saves the
-predictions, per-question reviews and score under
+predictions, per-question reviews, and score under
 `.ci-artifacts/published/evalscope-results`.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with

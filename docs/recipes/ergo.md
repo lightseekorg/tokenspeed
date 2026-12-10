@@ -41,7 +41,7 @@ target's serve command.
 TokenSpeed reads the eight-token draft width from the checkpoint and verifies
 nine tokens per request, including the anchor. The drafter shares the target's
 embedding and vocabulary head. It projects the residual after target layers
-1, 16, 31, 46 and 61 into the context for five causal GQA layers with a
+1, 16, 31, 46, and 61 into the context for five causal GQA layers with a
 32,768-token window. A rank-256 Markov head conditions each proposal on the
 previous token. Fixed-width verification uses all eight proposals.
 
@@ -57,7 +57,7 @@ When serving the full 1,048,576-token context, both target and draft rotary
 tables also cover the positions visited by speculative lookahead at the limit.
 
 For a near-limit request on eight B200 GPUs, use the following values in
-place of the 16K example's length, capacity, batch and prefill settings.
+place of the 16K example's length, capacity, batch, and prefill settings.
 
 ```shell
 --max-model-len 1048576 --max-total-tokens 1310720 \
@@ -77,6 +77,6 @@ All three runs used identical prompt token IDs, four examples per prompt,
 greedy decoding, thinking disabled, and a 1,024-token output cap.
 
 The Ergo EvalScope jobs in `test/ci/eval/` pin the checkpoints, dataset
-revision, evaluation package and generation settings. On 16 GB200 GPUs across
+revision, evaluation package, and generation settings. On 16 GB200 GPUs across
 four nodes, the BF16 target scored 95.9% and the target with DSpark scored
 95.8% on the same test split.
