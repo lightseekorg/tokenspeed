@@ -1543,6 +1543,7 @@ def plan_dsa_index_candidates(
     columns: int | None = None,
     index_k_format: str | None = None,
     scan_causal: bool = False,
+    fill: bool = True,
 ) -> DSAIndexCandidatePages | None:
     """Compact owned pages once for rows scored by several candidate calls.
 
@@ -1561,7 +1562,9 @@ def plan_dsa_index_candidates(
     it keeps its first ``columns`` pages, scores only those, and reports the
     rest in the result's ``overflow``. ``None`` plans the table's width,
     reading each row up to its causal length only with ``scan_causal``
-    (:func:`compact_index_pages`); the planned pages are the same.
+    (:func:`compact_index_pages`); the planned pages are the same. Without
+    ``fill`` (``scan_causal`` only) a row's pages and positions past its
+    length are left unset, for leaves that never read past it.
     """
     _check_index_candidate_inputs(
         q, weights, index_k_cache, local_page_table, query_requests, causal_lens
@@ -1584,6 +1587,8 @@ def plan_dsa_index_candidates(
     )
     if not _declares_index_candidate_pages(kernel):
         return None
+    if not fill and (columns is not None or not scan_causal):
+        raise ValueError("only causally scanned table-width pages are left unset")
     if columns is None:
         pages, positions, lengths = compact_index_pages(
             local_page_table,
@@ -1591,6 +1596,7 @@ def plan_dsa_index_candidates(
             causal_lens.contiguous(),
             page_size,
             scan_causal=scan_causal,
+            fill=fill,
         )
         return DSAIndexCandidatePages(kernel.name, pages, positions, lengths)
     overflow = torch.empty(

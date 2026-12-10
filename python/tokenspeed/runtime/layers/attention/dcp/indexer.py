@@ -359,6 +359,7 @@ def build_dcp_index_metadata(
     columns: int | None = None,
     index_k_format: str | None = None,
     scan_causal: bool = False,
+    fill_pages: bool = True,
 ) -> DCPIndexMetadata:
     """Resolve owned pages once for every indexer layer of a forward.
 
@@ -371,8 +372,11 @@ def build_dcp_index_metadata(
     ``_MAX_FORWARD_PAGES_BYTES`` are not planned here; :func:`select_dsa_topk`
     plans each tile's at the same width. ``None`` plans the table's width
     (decode's static width), compacting each row only up to its causal
-    length with ``scan_causal`` (``plan_dsa_index_candidates``).
+    length with ``scan_causal`` (``plan_dsa_index_candidates``); without
+    ``fill_pages`` those pages are left unset past each row's length.
     """
+    if not fill_pages and (columns is not None or not scan_causal):
+        raise ValueError("only causally scanned table-width pages are left unset")
     local_table = _local_index_table(page_table, placement, page_size)
     query_requests = query_requests.contiguous()
     causal_lens = causal_lens.to(torch.int32).contiguous()
@@ -403,6 +407,7 @@ def build_dcp_index_metadata(
             index_k_format=index_k_format,
             logits_dtype=logits_dtype,
             scan_causal=scan_causal and columns is None,
+            **({} if fill_pages else {"fill": False}),
         )
     return DCPIndexMetadata(
         page_table,

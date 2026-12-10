@@ -1011,6 +1011,11 @@ class GlmDsaSparseAttentionMixin:
                     # The decode table spans --max-model-len, far past the
                     # history a row holds.
                     scan_causal=current_platform().is_cdna5,
+                    # The owned decode's scorer and top-k read a row's pages
+                    # and positions only up to its length.
+                    fill_pages=not (
+                        self.owned_decode_topk and current_platform().is_cdna5
+                    ),
                 )
             if (
                 self.owned_decode_topk

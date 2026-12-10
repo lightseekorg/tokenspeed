@@ -245,6 +245,7 @@ def compact_index_pages(
     columns: int | None = None,
     overflow: torch.Tensor | None = None,
     scan_causal: bool = False,
+    fill: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return compact physical pages, logical page positions and local lengths.
 
@@ -262,6 +263,10 @@ def compact_index_pages(
     outputs from the bounded kernel, which reads a row only up to its causal
     length, so a decode table sized for a long context costs the history
     it holds.
+
+    Without ``fill`` the bounded kernel's outputs past each row's
+    ``ceil(length / page_size)`` pages are left unset, for consumers that
+    never read past them.
     """
     if scan_causal and columns is None:
         columns = table.shape[1]
@@ -269,8 +274,9 @@ def compact_index_pages(
         if columns <= 0:
             raise ValueError(f"compact index pages need columns > 0, got {columns}")
         rows = requests.numel()
-        pages = torch.zeros((rows, columns), device=table.device, dtype=torch.int32)
-        positions = torch.zeros_like(pages)
+        allocate = torch.zeros if fill else torch.empty
+        pages = allocate((rows, columns), device=table.device, dtype=torch.int32)
+        positions = allocate((rows, columns), device=table.device, dtype=torch.int32)
         lengths = torch.empty((rows, 1), device=table.device, dtype=torch.int32)
         if overflow is not None and (
             overflow.shape != (rows,)
@@ -291,6 +297,8 @@ def compact_index_pages(
         return pages, positions, lengths
     if overflow is not None:
         raise ValueError("only pages compacted to columns can overflow")
+    if not fill:
+        raise ValueError("only the bounded compaction leaves pages unset")
     shape = (requests.numel(), table.shape[1])
     pages = torch.zeros(shape, device=table.device, dtype=torch.int32)
     positions = torch.zeros_like(pages)

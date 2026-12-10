@@ -407,6 +407,61 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
     _check_selection(graph_offsets, graph_scores, reference, topk, initial, local, causal)
 
 
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_unfilled_pages_select_alike_after_longer_rows(topk, fused):
+    # A replay whose rows are shorter than the last one's leaves that replay's
+    # pages and positions past each row's length; nothing reads them.
+    table, cache, _, requests, causal, q, q_scales, _, weights = _owned_case(
+        [70_005, 9_000, 3_001],
+        q_len=6,
+        heads=32,
+        degree=8,
+        rank=3,
+        q_dtype=torch.float8_e4m3fn,
+        seed=1205,
+    )
+    scores_out = torch.empty((q.shape[0], topk), device="cuda") if fused else None
+
+    def run(fill):
+        pages = plan_dsa_index_candidates(
+            q, weights, cache, table, requests, causal,
+            page_size=_PAGE_SIZE, logits_dtype=torch.float32,
+            scan_causal=True, fill=fill,
+        )
+        return dsa_index_candidates(
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            causal,
+            page_size=_PAGE_SIZE,
+            topk=topk,
+            softmax_scale=0.1,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            pages=pages,
+            q_scales=q_scales,
+            query_group_size=6,
+            scores_out=scores_out,
+            logits_dtype=torch.float32,
+        )
+
+    run(False)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        offsets, scores = run(False)
+    graph.replay()
+    causal.sub_(64 * 40 + 7)
+    graph.replay()
+    offsets, scores = offsets.clone(), scores.clone()
+    expected_offsets, expected_scores = run(True)
+    assert torch.equal(offsets, expected_offsets)
+    assert torch.equal(scores.view(torch.int32), expected_scores.view(torch.int32))
+
+
 # The owned-row top-k's first radix pass buckets the key's top byte, where
 # scores collide most: a few distinct values, scores that share all but the
 # low mantissa bits, and both signs. Ties at the k-th score keep the lowest
