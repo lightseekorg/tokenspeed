@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 import tokenspeed_engine.scheduler as ts
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
@@ -447,8 +448,8 @@ def test_host_region_binds_to_gpu_numa_node(monkeypatch):
     from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for pinned host NUMA binding test")
+    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+        pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
 
     seen_nodes: list[int | None] = []
     queried_devices: list[int] = []

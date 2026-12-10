@@ -3193,8 +3193,9 @@ before serving. Pipeline-parallel execution commits immediately.
 
 ### Retained GDN history
 
-`--gdn-history-capacity` extends deferred replay across verify rounds. The
-same slot and page ownership checks select each row's accepted prefix.
+`--linear-attn-history-capacity` extends deferred replay across verify
+rounds. The same slot and page ownership checks select each row's accepted
+prefix.
 Each verify layer applies that prefix to the current query and key products
 of the dense checkpoint and appends its candidates in FP32. Acceptance
 commits the convolution and advances the shared record count by the

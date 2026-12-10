@@ -159,6 +159,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.attention.backends import base as attention_base
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
@@ -2173,6 +2174,16 @@ class DeepseekV41Attention(nn.Module):
         the encoder has already written.
         """
         backend = ctx.attn_backend
+        if decoder_view is not None and backend.prefill_stage is None:
+            return self._forward_split_prefill(
+                positions,
+                hidden_states,
+                ctx,
+                reduce_output,
+                hidden_codes,
+                hidden_scales,
+                decoder_source=True,
+            )
         if decoder_view is not None or (
             self.fused_q_weight is not None
             and isinstance(backend, DeepseekV41AttentionBackend)
@@ -2185,6 +2196,16 @@ class DeepseekV41Attention(nn.Module):
         ):
             return self._forward_with_prefill_stage(
                 positions, hidden_states, ctx, hidden_codes, hidden_scales
+            )
+        if self._splits_prefill_attention(ctx, hidden_states):
+            return self._forward_split_prefill(
+                positions,
+                hidden_states,
+                ctx,
+                reduce_output,
+                hidden_codes,
+                hidden_scales,
+                decoder_source=False,
             )
 
         # An unprepared CED source narrows between the stage graphs. Other
@@ -2375,9 +2396,230 @@ class DeepseekV41Attention(nn.Module):
             codes, scales, self.fused_wo_a_weight, self.fused_wo_a_scales, None
         )
 
+    def _splits_prefill_attention(self, ctx: ForwardContext, hidden) -> bool:
+        """Whether to split prefill around this layer's attention core.
+
+        Without the fused prefill stage (for example under attention TP
+        above 1), the whole attention would otherwise run as one eager break.
+        """
+        return (
+            is_breakable_capture_active()
+            and ctx.forward_mode.is_extend_or_mixed()
+            and ctx.query_shard is None
+            and not self._uses_fused_attention(ctx)
+            and self.layer_id != self.ced_decoder_start
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape[0] > 0
+            and self.split_prefill_supported(ctx.attn_backend)
+        )
+
+    def split_prefill_supported(self, backend: attention_base.AttentionBackend) -> bool:
+        """Whether _forward_split_prefill serves this layer on ``backend``."""
+        platform = current_platform()
+        return (
+            self.fused_q_weight is None
+            and self.mapping.attn.kvp_size == 1
+            and isinstance(backend, DeepseekV41AttentionBackend)
+            and len(backend.spec.indexer_query_group) == 1
+            and len(backend.spec.attention_query_group) == 1
+            and (self.head_dim, self.rotary_emb.dim) == (512, 64)
+            and (platform.is_cdna4 or platform.is_cdna5)
+            and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
+        )
+
+    def _forward_split_prefill(
+        self,
+        positions,
+        hidden,
+        ctx,
+        reduce_output,
+        hidden_codes,
+        hidden_scales,
+        decoder_source,
+    ):
+        """Capture token-local projections around an eager attention core.
+
+        ``decoder_source`` runs the CED source on the decoder's retained rows;
+        the encoder already wrote its global KV.
+        """
+        qkv = self._project_qkv(hidden, hidden_codes, hidden_scales)
+        qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        indexer = self.indexer
+        index_fp8 = indexer is not None and isinstance(
+            indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+        )
+        qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
+            qr,
+            self.q_norm.weight,
+            self.q_norm.variance_epsilon,
+            scale_layout=self._q_scale_layout(None, False),
+            return_normalized=indexer is not None and not index_fp8,
+            override=None,
+            solution="triton",
+            plan=self._q_norm_quant_plan,
+        )
+        out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
+        q, _ = self.wq_b(q_input, block_scale=q_scale, output_dtype=out_dtype)
+        self.rotary_emb._prepare_cache(hidden.device)
+        q = self.rotary_emb.apply_owned(
+            q.unflatten(-1, (self.n_local_heads, self.head_dim)), positions, False
+        )
+        index_q = index_weights = None
+        if indexer is not None:
+            # A captured bucket also serves histories that need the scores.
+            index_q, index_weights = indexer(
+                hidden,
+                q_input if index_fp8 else qr,
+                q_scale if index_fp8 else None,
+                positions,
+                self.rotary_emb,
+                precomputed_weights=None,
+            )
+        out = self._prefill_attention_core(
+            hidden, q, swa, index_q, index_weights, ctx, decoder_source
+        )
+        return self._project_output(out, positions, reduce_output)
+
+    @break_point
+    def _write_source_kv(self, hidden, ctx):
+        """Write the CED source's global KV for every live encoder row."""
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        meta = backend.query_metadata(mode)
+        live = meta.positions.numel()
+        if mode.is_idle() or live == 0:
+            return
+        self._write_global_kv(
+            hidden[:live],
+            meta.positions,
+            meta.request_indices,
+            backend,
+            mode,
+            key_rows=None,
+            precomputed_latent=None,
+        )
+
+    @break_point
+    def _prefill_attention_core(
+        self, hidden, q, swa, index_q, index_weights, ctx, decoder_source
+    ):
+        """Select and attend for the live rows.
+
+        Writes their global KV first unless ``decoder_source`` is set; the
+        decoder-run CED source reuses the KV the encoder wrote.
+        """
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        meta = (
+            backend.decoder_view().metadata
+            if decoder_source
+            else _row_plan(self.layer_id, self.ced_decoder_start, ctx).source
+        )
+        positions, requests = meta.positions, meta.request_indices
+        live = positions.numel()
+        hidden, q, swa, index_q, index_weights = slice_to_real_tokens(
+            live, hidden, q, swa, index_q, index_weights
+        )
+        if mode.is_idle() or live == 0:
+            return q[:0]
+        if not decoder_source:
+            self._write_global_kv(
+                hidden,
+                positions,
+                requests,
+                backend,
+                mode,
+                key_rows=None,
+                precomputed_latent=None,
+            )
+        if index_q is not None and not backend.indexer_needs_scores(
+            self.layer_id, positions, requests, mode
+        ):
+            index_q = index_weights = None
+        out = backend.forward_v41(
+            q,
+            swa,
+            layer_id=self.layer_id,
+            positions=positions,
+            request_indices=requests,
+            forward_mode=mode,
+            index_q=index_q,
+            index_weights=index_weights,
+            attn_sink=self._kernel_attn_sink(),
+            softmax_scale=self.head_dim**-0.5,
+            index_process_group=None,
+            swa_rope_cache=self.rotary_emb.cos_sin_cache,
+            swa_norm_weight=self.kv_norm.weight,
+            swa_norm_eps=self.kv_norm.variance_epsilon,
+            out_rope_cache=self._out_rope_cache(q),
+            fused_decode_groups=None,
+            key_rows=None,
+        )
+        return out[:, : self.n_local_heads].contiguous()
+
+    def _out_rope_cache(self, q):
+        # CDNA4/5 rotate the attention output back inside the attention kernel.
+        platform = current_platform()
+        if q.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
+            return self.rotary_emb.inverse_cos_sin_cache
+        return None
+
+    def _project_output(self, out, positions, reduce_output):
+        """Project BF16 attention rows through wo_a and wo_b.
+
+        ``out`` is [T, local heads, 512].
+        """
+        weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
+        target = None
+        if self.mapping.attn.head_tp_size > 1:
+            target = _all_reduce_output(
+                (out.shape[0], self.wo_b.output_size),
+                out,
+                self.mapping.attn.head_tp_group,
+            )
+        method = self.wo_b.quant_method
+        if self.wo_a_fp8:
+            # One kernel undoes RoPE and casts every 32 channels to FP8, as the
+            # reference rounds o before wo_a. Only CDNA attention rotates back
+            # itself, and no grouped FP8 kernel serves CDNA.
+            codes, scales = self.rotary_emb.inverse_quantize_grouped(
+                out, positions, self.n_local_groups
+            )
+            out = self._project_fp8(codes, scales, weight, self.wo_a_scales, target)
+        else:
+            if self._out_rope_cache(out) is None:
+                out = self.rotary_emb.apply_owned(out, positions, True)
+            grouped = out.reshape(out.shape[0], self.n_local_groups, -1)
+            if (
+                grouped.is_cuda
+                and (current_platform().is_cdna4 or current_platform().is_cdna5)
+                and isinstance(method, _ReferenceFp8LinearMethod)
+                and method.prepared_weight_scales is None
+            ):
+                # wo_b's group-32 activation quantization runs in wo_a's epilogue.
+                codes, scales = grouped_bf16_projection_quantize_fp8(grouped, weight)
+                out, _ = self.wo_b(codes, scale=scales, out=target)
+            else:
+                out = grouped_bf16_projection(grouped, weight, None, None).flatten(1)
+                out, _ = self.wo_b(out, scale=None, out=target)
+        if self.mapping.attn.head_tp_size > 1 and reduce_output:
+            out = all_reduce(
+                out,
+                group=self.mapping.attn.head_tp_group,
+                backend=None,
+                op=torch.distributed.ReduceOp.SUM,
+            )
+        return out
+
     def write_prefill_kv(self, hidden, ctx):
-        """Publish live global and index K using the encoder stage's write slots."""
+        """Publish live global and index K for the CED source.
+
+        Uses the encoder stage's write slots, or the source-KV break when no
+        fused stage exists (attention TP).
+        """
         stage = ctx.attn_backend.prefill_stage
+        if stage is None:
+            self._write_source_kv(hidden, ctx)
+            return
         self._write_global_kv(
             hidden,
             stage.positions[: hidden.shape[0]],
@@ -2882,13 +3124,7 @@ class DeepseekV41Attention(nn.Module):
                             record.candidates.lengths,
                         ):
                             tensor.record_stream(consumer)
-        # CDNA4/5 rotate the attention output back inside the attention kernel.
-        out_rope_cache = (
-            self.rotary_emb.inverse_cos_sin_cache
-            if q.is_cuda
-            and (current_platform().is_cdna4 or current_platform().is_cdna5)
-            else None
-        )
+        out_rope_cache = self._out_rope_cache(q)
         fp8_out = None
         if handoff_codes is not None:
             assert fused_decode and handoff_scales is not None
@@ -2921,54 +3157,15 @@ class DeepseekV41Attention(nn.Module):
             return None
         if q.shape[0] == 0:
             return hidden_states[:0]
-        if fused_decode:
-            codes, scales = out
-            weight, weight_scales = self.fused_wo_a_weight, self.fused_wo_a_scales
-        else:
-            out = out[:, : self.n_local_heads]
-            weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
-            weight_scales = self.wo_a_scales
-        target = None
-        if self.mapping.attn.head_tp_size > 1:
-            target = _all_reduce_output(
-                (out.shape[0], self.wo_b.output_size),
-                out,
-                self.mapping.attn.head_tp_group,
+        if not fused_decode:
+            return self._project_output(
+                out[:, : self.n_local_heads], positions, reduce_output
             )
-        method = self.wo_b.quant_method
-        if self.wo_a_fp8:
-            # One kernel undoes RoPE and casts every 32 channels to FP8, as the
-            # reference rounds o before wo_a. Only CDNA attention rotates back
-            # itself, and no grouped FP8 kernel serves CDNA.
-            if not fused_decode:
-                codes, scales = self.rotary_emb.inverse_quantize_grouped(
-                    out, positions, self.n_local_groups
-                )
-            out = self._project_fp8(codes, scales, weight, weight_scales, target)
-        else:
-            if out_rope_cache is None:
-                out = self.rotary_emb.apply_owned(out, positions, True)
-            grouped = out.reshape(out.shape[0], self.n_local_groups, -1)
-            if (
-                grouped.is_cuda
-                and (current_platform().is_cdna4 or current_platform().is_cdna5)
-                and isinstance(method, _ReferenceFp8LinearMethod)
-                and method.prepared_weight_scales is None
-            ):
-                # wo_b's group-32 activation quantization runs in wo_a's epilogue.
-                codes, scales = grouped_bf16_projection_quantize_fp8(grouped, weight)
-                out, _ = self.wo_b(codes, scale=scales, out=target)
-            else:
-                out = grouped_bf16_projection(grouped, weight, None, None).flatten(1)
-                out, _ = self.wo_b(out, scale=None, out=target)
-        if self.mapping.attn.head_tp_size > 1 and reduce_output:
-            out = all_reduce(
-                out,
-                group=self.mapping.attn.head_tp_group,
-                backend=None,
-                op=torch.distributed.ReduceOp.SUM,
-            )
-        return out
+        # The fused weights exist only under head TP 1: nothing reduces here.
+        codes, scales = out
+        return self._project_fp8(
+            codes, scales, self.fused_wo_a_weight, self.fused_wo_a_scales, None
+        )
 
     def _project_fp8(self, codes, scales, weight, weight_scales, target):
         if self.wo_b_fp8:
@@ -4528,19 +4725,28 @@ class DeepseekV41Model(nn.Module):
     def _decoder_starts_at_source(self, ctx: ForwardContext) -> bool:
         """Encoder and decoder must agree on this entry regardless of bucket size."""
         backend = ctx.attn_backend
-        if (
-            not isinstance(backend, DeepseekV41AttentionBackend)
-            or backend.prefill_stage is None
-            or self.ced_decoder_start == len(self.layers)
-        ):
+        if not isinstance(
+            backend, DeepseekV41AttentionBackend
+        ) or self.ced_decoder_start == len(self.layers):
             return False
         source = self.layers[self.ced_decoder_start]
+        if source.engram is not None or source.attn.compress_ratio != 1:
+            return False
+        if backend.prefill_stage is not None:
+            return (
+                source.attn.fused_q_weight is not None
+                and self.mapping.attn.tp_size == 1
+                and self.mapping.dense.tp_size == self.mapping.moe.tp_size == 1
+            )
+        # Attention TP: the decoder graph runs the source on the retained rows
+        # through the split prefill attention.
         return (
-            source.engram is None
-            and source.attn.fused_q_weight is not None
-            and source.attn.compress_ratio == 1
-            and self.mapping.attn.tp_size == 1
-            and self.mapping.dense.tp_size == self.mapping.moe.tp_size == 1
+            not global_server_args_dict["disable_prefill_graph"]
+            and ctx.forward_mode.is_extend_or_mixed()
+            and ctx.query_shard is None
+            and not self.mapping.attn.has_dp
+            and self.mapping.attn.tp_size > 1
+            and source.attn.split_prefill_supported(backend)
         )
 
     def encoder_forward(
