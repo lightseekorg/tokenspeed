@@ -181,7 +181,10 @@ def test_amd_workflow_builds_architecture_matrices(
     arguments = plan_arguments(f"{group}-tests.yml")
     assert arguments["runner_group"] == group
     stages = arguments["stages"]
-    assert stages == ["import-check", "unit-test", "model-test"]
+    model_stages = (
+        ["model-test", "perf-test"] if group == "amd-mi350" else ["model-test"]
+    )
+    assert stages == ["import-check", "unit-test", *model_stages]
     monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
     values = plan.plan(
         group,
@@ -203,14 +206,10 @@ def test_amd_workflow_builds_architecture_matrices(
     }
     assert bool(matrices["unit-test"]) == full
     if not full:
-        assert matrices["model-test"] == []
+        assert all(matrices[stage] == [] for stage in model_stages)
     assert bool(matrices["import-check"]) == imports
-    assert all(
-        entry["workflow_stage"] == "unit-test" for entry in matrices["unit-test"]
-    )
-    assert all(
-        entry["workflow_stage"] == "model-test" for entry in matrices["model-test"]
-    )
+    for stage in ["unit-test", *model_stages]:
+        assert all(entry["workflow_stage"] == stage for entry in matrices[stage])
     if imports:
         suffix = "mi350" if group == "amd-mi350" else "mi450-sim"
         assert [entry["config"] for entry in matrices["import-check"]] == [
