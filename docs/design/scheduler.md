@@ -2428,7 +2428,8 @@ Their `StorageDone`, `StorageTick` and `StorageDetach` events enter the same
 scheduler head feedback point. `Prefetching` is a request waiting state; it
 does not add a second admission or forward path. `ExecutionPlan.aborts` reports capacity
 aborts for the runtime to finish toward clients. The runtime and scheduler
-must use matching contracts; releases follow the sequence in AGENTS.md.
+must use matching contracts; releases follow
+[Publish a scheduler release](../guides/weekly-release.md#scheduler-releases).
 
 ## 5. Invariants a change must preserve
 

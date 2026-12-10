@@ -9,3 +9,14 @@ dynamic = ["version", "dependencies"]
 
 [tool.setuptools]
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
+
+[tool.ruff]
+extend = "../../ruff.toml"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"triton" = { msg = "Import triton through tokenspeed_kernel._triton." }
+"tokenspeed_triton" = { msg = "Import tokenspeed_triton only in _triton.py." }
+"torch.compile" = { msg = "Write the fused kernel directly in Triton instead." }
+
+[tool.ruff.lint.per-file-ignores]
+"**/_triton.py" = ["TID251"]

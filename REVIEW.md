@@ -102,29 +102,12 @@ visual treatments that diverge from the shared theme.
 
 ### Validate documentation as code
 
-Follow the
-[Write the Docs Docs-as-Code guidance](https://www.writethedocs.org/guide/docs-as-code.html)
-and the [documentation verification guide](CONTRIBUTING.md#verify-documentation-changes).
-Use version control, plain-text review, and automated checks for documentation
-changes.
-
-1. Run the complete `pre-commit run --all-files` from the repository root.
-2. Build the VitePress site with the locked dependencies and confirm that it
-   reports no dead internal page links:
-
-   ```bash
-   cd docs
-   bun install --frozen-lockfile
-   bun run docs:build
-   ```
-
-3. Start `bun run docs:preview` and inspect every changed page at desktop and
-   mobile widths. Check external links and URL fragments that changed; the
-   build does not fetch external destinations or validate every fragment.
-4. Confirm that the PR describes the reader-facing change and records exact
-   commands and observable results. If a relevant check was not run, require
-   the reason and remaining validation plan rather than assuming that it
-   passed.
+CI runs `pre-commit` and the VitePress build, which reports dead internal
+links. Expect the PR to record the remaining manual checks from the
+[documentation verification guide](CONTRIBUTING.md#verify-documentation-changes):
+changed external links and fragments, and changed pages at desktop and mobile
+widths. If a check was not run, require the reason and remaining validation
+plan rather than assuming that it passed.
 
 ## Domain references
 
@@ -147,28 +130,3 @@ deliberate deviations in the same change.
 
 - Formatting-only changes and style comments already enforced by tooling.
 - Dependency version bumps with no code changes.
-
-## Claude workflow setup and operation
-
-[The workflow](.github/workflows/claude-code-review.yml) runs both automatic
-reviews and `@claude` replies on the self-managed runner scale set
-`org-k8s-runner-cpu`. Grant this repository access to that runner set and install
-the [Claude GitHub App](https://github.com/apps/claude) for this repository.
-The workflow uses the app's short-lived token for reviews and replies.
-
-As in the SMG workflow, provide `ANTHROPIC_API_KEY` through the runner pod's
-environment, typically from a Kubernetes Secret. The workflow passes it to the
-Claude action. Do not commit the key or print it in logs. The runner needs Git,
-`jq`, `curl`, `tar`, and network access to GitHub and the Anthropic API, plus the
-prerequisites for `anthropics/claude-code-action@v1`. The workflow installs the
-Linux AMD64 GitHub CLI (`gh`) if it is missing.
-
-Automatic reviews run for same-repository pull requests on `opened`,
-`synchronize` (new commits), and `reopened`, including drafts. The workflow
-skips fork PRs and runs triggered by `dependabot[bot]`. It also skips PR
-events when all changed paths match `*.md`, `docs/**`, or `*.lock`.
-
-Mention `@claude` in a new issue/PR conversation comment or inline PR review
-comment to request a reply. Both jobs load the official `pr-review-toolkit`
-plugin. This CPU runner reviews source and CI evidence. GPU tests remain in
-the repository's existing CI workflows.

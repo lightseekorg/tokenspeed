@@ -75,6 +75,14 @@ test('rejects a bot author based on its resolved account, not its raw email', as
   assert.match(result.failures[0], /remove bot Co-authored-by trailers/);
 });
 
+test('rejects an AI agent co-author that resolves to a regular account', async () => {
+  const agent = { email: 'noreply@anthropic.com', user: { login: 'claude' } };
+  const result = await run(async () => pr([commit(head, [linked, agent], null)], null, head));
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0], /Co-authored-by resolves to AI agent account claude/);
+  assert.equal(result.failures.length, 1);
+});
+
 test('reports unlinked authors and co-authors with repair instructions', async () => {
   const result = await run(async () => pr([
     commit('b'.repeat(40), [unlinked], null),

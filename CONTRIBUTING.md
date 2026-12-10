@@ -79,7 +79,7 @@ After choosing a contribution, follow these steps:
 6. If you changed kernel or forward-path code, validate the final change on a
    freshly started server before opening a PR. For iteration, follow the reload
    workflow in the
-   [repository contributor instructions](AGENTS.md#development-environment).
+   [repository contributor instructions](AGENTS.md#workflow).
 
 ## Verify documentation changes
 

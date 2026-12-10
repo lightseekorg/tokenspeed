@@ -953,7 +953,10 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             raise ValueError("prefill_kv requires prefill_indices")
         if rope_cos_sin is not None:
             raise ValueError("output RoPE needs paged decode inputs")
-        from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
+        # Prefill borrows the portable dense kernel until an AMD one exists.
+        from tokenspeed_kernel.ops.attention.dsv41 import (  # noqa: TID251
+            dense_prefill,
+        )
 
         out = _output(out, q.shape, q.dtype, q.device)
         lengths = torch.full(

@@ -2234,10 +2234,10 @@ class ServerArgs:
         if not self.retracting_role:
             forced = self.debug_force_retraction_interval != 0
             if host_gb > 0 or ratio is not None or max_requests > 0 or forced:
+                forced_note = " and --debug-force-retraction-interval" if forced else ""
                 logger.info(
                     f"{self.disaggregation_mode!s} instance never retracts; ignoring "
-                    "the retraction snapshot pool arguments"
-                    + (" and --debug-force-retraction-interval" if forced else "")
+                    f"the retraction snapshot pool arguments{forced_note}"
                 )
             self.retraction_snapshot_host_gb = 0.0
             self.retraction_snapshot_ratio = 0.0

@@ -971,10 +971,11 @@ class DSABackend(PagedAttentionBackend):
                 )
                 continue
             entries.append(f"{label}={name} [{band}{', planned' if planned else ''}]")
+        summary = "; ".join(entries)
         logger.info(
             f"DSA sparse leaves (kv_cache={self.data_type!s}, "
             f"kvp={len(self.kvp_group):d}, solution={self.kernel_solution!s}): "
-            + "; ".join(entries)
+            f"{summary}"
         )
 
     def preallocate_history_gather_workspace(self, max_model_len: int) -> int:

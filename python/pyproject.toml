@@ -104,6 +104,19 @@ license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 [tool.setuptools.packages.find]
 include = ["tokenspeed*"]
 
+[tool.ruff]
+extend = "../ruff.toml"
+
+# The runtime reaches kernels only through tokenspeed_kernel.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "triton" = { msg = "Use tokenspeed_triton instead." }
 "torch.compile" = { msg = "Write the fused kernel directly in Triton instead." }
+"tokenspeed_triton" = { msg = "Write Triton kernels in tokenspeed-kernel." }
+"tokenspeed_kernel_amd" = { msg = "Dispatch through the tokenspeed_kernel registry." }
+"tokenspeed_kernel_npu" = { msg = "Dispatch through the tokenspeed_kernel registry." }
+"tokenspeed_mla" = { msg = "Dispatch through the tokenspeed_kernel registry." }
+"flashinfer" = { msg = "Wrap third-party kernels in tokenspeed-kernel." }
+"deep_gemm" = { msg = "Wrap third-party kernels in tokenspeed-kernel." }
+"flash_attn" = { msg = "Wrap third-party kernels in tokenspeed-kernel." }
+"aiter" = { msg = "Wrap third-party kernels in tokenspeed-kernel." }
+"cutlass" = { msg = "Wrap third-party kernels in tokenspeed-kernel." }

@@ -58,7 +58,8 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
+    # Type-only: tokenspeed_kernel's create_gluon_dcp_value_tail builds it.
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (  # noqa: TID251
         GluonDcpValueTail,
     )
 

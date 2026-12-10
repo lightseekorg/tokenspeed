@@ -1,0 +1,4 @@
+# Rules shared by every Python package; package configs extend this file and
+# add their own import boundaries. pre-commit selects the enforced rules.
+[lint.flake8-tidy-imports]
+ban-relative-imports = "all"

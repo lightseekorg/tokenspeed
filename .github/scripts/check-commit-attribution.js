@@ -18,6 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+// Accounts that AI coding agents' default co-author trailers resolve to.
+const aiAgentLogins = new Set(['claude', 'Copilot']);
+
 const authorsFields = `
   nodes { email user { login } }
   pageInfo { hasNextPage endCursor }
@@ -69,6 +72,12 @@ module.exports = async function checkCommitAttribution({ github, core, context }
             core.error(
               `Commit ${commit.oid}: ${role} resolves to GitHub bot ${author.user.login}. ` +
               'GitHub bots cannot be commit authors or co-authors.'
+            );
+            failures++;
+          } else if (aiAgentLogins.has(author.user.login)) {
+            core.error(
+              `Commit ${commit.oid}: ${role} resolves to AI agent account ${author.user.login}. ` +
+              'AI agents cannot be commit authors or co-authors.'
             );
             failures++;
           }

@@ -37,12 +37,14 @@ from __future__ import annotations
 
 import torch
 from fla.ops.kda import chunk_kda
-from triton.runtime.jit import ConstexprFunction
+
+# fla runs on stock Triton, which this module patches back in place.
+from triton.runtime.jit import ConstexprFunction  # noqa: TID251
 
 
 def _ensure_triton_constexpr() -> None:
     """Restore stock Triton constexpr builtins changed by tokenspeed-triton."""
-    import triton
+    import triton  # noqa: TID251
 
     if not isinstance(triton.next_power_of_2, ConstexprFunction):
         triton.next_power_of_2 = ConstexprFunction(triton.next_power_of_2)

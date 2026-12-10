@@ -53,8 +53,23 @@ repos:
         args:
           - --config
           - tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/.markdownlint.yaml
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      # Package import boundaries (TID251) live in each package's ruff config.
+      - id: ruff-check
+        name: ruff import boundaries, absolute imports and f-strings
+        args: [--select, 'TID251,TID252,G001,G002,G003,UP031,UP032']
+        files: ^(python|test|tokenspeed-kernel|tokenspeed-kernel-amd|tokenspeed-kernel-npu|tokenspeed-mla)/.*\.pyi?$
+        exclude: /thirdparty/
   - repo: local
     hooks:
+      - id: license-header
+        name: LightSeek copyright notices carry the full MIT license
+        language: python
+        entry: python .github/scripts/check_license_header.py
+        files: \.(py|pyi|c|cc|cpp|cu|cuh|h|hpp|rs)$
+        exclude: /thirdparty/
       # Runtime-only changes skip the kernel unit tests, so those never import it.
       - id: kernel-tests-without-runtime
         name: kernel tests do not import the runtime
