@@ -304,14 +304,18 @@ impl Offers {
         // its Device/Host prefix instead of returning a full miss.
         let mut answer = query_answer(&event, can_push_disk);
         let grain = layout.contract.plan.prefix_granularity as i32;
-        if answer.pages.len() > MAX_MANIFEST_ROWS && grain > 0 && answer.num_tokens > grain {
+        if answer.pages.len() > MAX_MANIFEST_ROWS && grain > 0 && answer.num_tokens >= grain {
             // Cap the offered checkpoint to the longest valid prefix whose
             // manifest fits within MAX_MANIFEST_ROWS so the encoded Offer and
             // replica proposal report always round-trip cleanly through
             // v1::Message::decode without halting the control loop.
             let mut best = None;
             let mut lo = 1i32;
-            let mut hi = (answer.num_tokens / grain).saturating_sub(1);
+            let mut hi = if answer.num_tokens % grain != 0 {
+                answer.num_tokens / grain
+            } else {
+                (answer.num_tokens / grain).saturating_sub(1)
+            };
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2;
                 let bound = mid.saturating_mul(grain);

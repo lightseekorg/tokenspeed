@@ -1813,7 +1813,7 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
     assert (count, offsets) == (n, (0, n // 2, n))
 
 
-def test_staged_dma_coalesces_contiguous_extents_on_one_native_stream(monkeypatch):
+def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatch):
     from tokenspeed_kernel.thirdparty.ascend import memcpy
 
     module = _load_host_transfer_contract_module()

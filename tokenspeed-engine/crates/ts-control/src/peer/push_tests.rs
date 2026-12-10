@@ -1089,7 +1089,7 @@ fn pack_slots_gather_mixed_runs_fence_unknown_and_fall_back_when_exhausted() {
     // Populate slot 0 with the block pattern so gather_write_spans can copy from it.
     ring.write_at(0, &block);
     // 2 read slots (0, 1) + 1 pack slot (index 2) inside the 3-slot ring.
-    let pack_slots = Arc::new(Slots::new(1, 1, vec![2], Duration::from_secs(1)));
+    let pack_slots = Slots::new(1, 1, vec![2], Duration::from_secs(1));
     let src_base = ring.address() as u64;
 
     // (a) Mixed contiguous run + fragmented destination-contiguous run + singleton:
@@ -1222,16 +1222,47 @@ fn pack_slots_gather_mixed_runs_fence_unknown_and_fall_back_when_exhausted() {
     assert!(matches!(outcome, PushOutcome::Unknown(_)));
     // The two destination-contiguous fragmented spans must have been packed into one 512B span.
     assert_eq!(writer.observed_spans.lock().as_slice(), &[vec![512]]);
-    // Immediately after Unknown write, the pack slot is fenced (not free yet).
-    let counts_while_fenced = holder.push_ring_slot_counts().unwrap();
-    assert!(
-        counts_while_fenced.0 < counts_while_fenced.1,
-        "pack slot should remain fenced immediately after Unknown write: {counts_while_fenced:?}"
+    // Immediately after Unknown write, the pack slot itself must be fenced (0 of 1 free).
+    assert_eq!(
+        holder.push_pack_slot_counts(),
+        Some((0, 1)),
+        "pack slot should remain fenced immediately after Unknown write"
     );
     thread::sleep(retirement_bound + Duration::from_millis(40));
-    let counts_after_bound = holder.push_ring_slot_counts().unwrap();
     assert_eq!(
-        counts_after_bound.0, counts_after_bound.1,
-        "fenced pack slot should return once retirement_bound elapses: {counts_after_bound:?}"
+        holder.push_pack_slot_counts(),
+        Some((1, 1)),
+        "fenced pack slot should return once retirement_bound elapses"
+    );
+}
+
+#[test]
+fn cancel_epoch_before_first_offer_returns_unknown_instead_of_cancelled() {
+    let block = pattern(0x1357_2468, ALIGNMENT);
+    let (_dir, source, _ring) = fixture(&block, 2, 1, 2);
+    // Restarted holder has bound and started serving, but has NOT activated any offer yet
+    // (`HolderState::incarnation == 0`). A stale CancelEpoch from a prior incarnation must
+    // fail closed with Message::Unknown rather than certifying retirement.
+    let restarted = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", 2).unwrap();
+    restarted
+        .serve_bounded(source, Duration::from_secs(1))
+        .unwrap();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let mock = Sockets::start_at("127.0.0.1", 0, reply_tx).unwrap();
+    let reply_addr = format!("127.0.0.1:{}", mock.port());
+    send(
+        &mock,
+        restarted.name(),
+        &Message::CancelEpoch {
+            job: 42,
+            reply_to: reply_addr,
+            incarnation: 1,
+        },
+    );
+    let reply = Message::decode(&reply_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert_eq!(
+        reply,
+        Some(Message::Unknown { job: 42 }),
+        "unactivated restarted holder must fail closed on CancelEpoch"
     );
 }

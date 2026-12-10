@@ -2066,9 +2066,12 @@ impl HolderState {
             }
             let executor_unhealthy = self.source.executor.broken()
                 || (self.source.executor.degraded() && next < plans.len());
-            if stopped() || executor_unhealthy {
+            if stopped() || !healthy || executor_unhealthy {
                 if executor_unhealthy {
                     healthy = false;
+                }
+                if !healthy {
+                    job.cancelled.store(true, Ordering::Release);
                 }
                 reads.clear();
                 ready.clear();
@@ -2082,7 +2085,9 @@ impl HolderState {
                 completions.try_recv()
             };
             match completion {
-                Ok(event @ Event::Read(_, true)) if writes >= write_depth && !stopped() => {
+                Ok(event @ Event::Read(_, true))
+                    if writes >= write_depth && healthy && !stopped() =>
+                {
                     ready.push_back(event);
                 }
                 Ok(Event::Read(index, read)) => {
@@ -2091,6 +2096,11 @@ impl HolderState {
                     };
                     healthy &= read;
                     if !healthy || stopped() {
+                        if !healthy {
+                            job.cancelled.store(true, Ordering::Release);
+                            reads.clear();
+                            ready.clear();
+                        }
                         continue;
                     }
                     let batches = std::mem::take(&mut plans[index].batches)
@@ -2099,6 +2109,9 @@ impl HolderState {
                         .collect::<Option<Vec<_>>>();
                     let Some(batches) = batches else {
                         healthy = false;
+                        job.cancelled.store(true, Ordering::Release);
+                        reads.clear();
+                        ready.clear();
                         continue;
                     };
                     let writer = self.source.writer.clone();
@@ -2694,7 +2707,7 @@ impl PushEndpoint {
                                         Some(h) => {
                                             let current =
                                                 h.state.incarnation.load(Ordering::Acquire);
-                                            if current == 0 || current == incarnation {
+                                            if current != 0 && current == incarnation {
                                                 h.cancel(&sockets, key);
                                             } else {
                                                 send(
@@ -3022,6 +3035,14 @@ impl PushEndpoint {
         holder.state.chunks.evict_idle();
         let free = holder.state.slots.free_count();
         Some((free, holder.state.slots.total))
+    }
+
+    /// `(free, total)` pack-slot counts on the active holder, if serving.
+    #[cfg(test)]
+    pub fn push_pack_slot_counts(&self) -> Option<(usize, usize)> {
+        let holder = self.holder.lock().clone()?;
+        let free = holder.state.pack_slots.free_count();
+        Some((free, holder.state.pack_slots.total))
     }
 
     /// Number of currently registered active push jobs on the holder.
