@@ -806,6 +806,17 @@ def _create_attn_config(
     # composed into config.components (consumers look them up by class via
     # ``component()``).
     linear_attn = _linear_attn_component(server_args, model_config, is_draft)
+    if not is_draft:
+        history_capacity = server_args.resolve_linear_attn_history_capacity(
+            resolve_model_linear_attention(model_config)
+            if linear_attn is not None
+            else None
+        )
+        if history_capacity is not None:
+            assert linear_attn is not None
+            linear_attn = dataclasses.replace(
+                linear_attn, history_capacity=history_capacity
+            )
     if linear_attn is not None:
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
