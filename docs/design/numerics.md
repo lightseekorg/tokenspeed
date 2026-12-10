@@ -895,9 +895,10 @@ A selected leaf can declare the `row_max` feature and a raw `logits` /
 FP32 `row_max` signature to perform that subtraction while reading logits.
 When `row_max` is supplied, the first argument is raw logits; when it is
 omitted, that argument is already shifted FP32 logits. A leaf must retain
-the shifted FP32 signature because normal selection filters on that contract. Both forms must preserve the same FP32 exponential
-and reduction tree, including nonfinite values. The facade checks this capability
-on the selected leaf; it never switches the leaf chosen by an explicit override.
+the shifted FP32 signature because normal selection filters on that
+contract. Both forms must preserve the same FP32 exponential and reduction
+tree, including nonfinite values. The facade checks this capability on the
+selected leaf; it never switches the leaf chosen by an explicit override.
 The op folds the columns left to right in fp32 — the trainer's rank-ordered
 reduction when the selected block width is its shard width. Scalar and full-vocabulary
 scores share the registered `full_vocab_sum` helper for that fold; the Torch

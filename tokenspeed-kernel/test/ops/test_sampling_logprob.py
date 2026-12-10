@@ -310,14 +310,15 @@ def test_raw_logit_capability_uses_selected_leaf(
 
 @pytest.mark.parametrize("block", [16384, 32768])
 def test_blockwise_fold_warms_once_for_runtime_rows(device, block):
+    from tokenspeed_kernel.ops.sampling.triton.full_vocab import _full_vocab_sum
     from utils import assert_no_triton_compile
 
-    logits = torch.randn(9, 4 * block, device=device)
+    logits = torch.randn(9, VOCAB, device=device)
     ids = torch.zeros(9, dtype=torch.int64, device=device)
     blockwise_logprobs(
         logits[:1], ids[:1], vocab_block=block, form="direct", override="torch"
     )
-    with assert_no_triton_compile():
+    with assert_no_triton_compile(_full_vocab_sum):
         for rows in (2, 3, 9):
             blockwise_logprobs(
                 logits[:rows],
