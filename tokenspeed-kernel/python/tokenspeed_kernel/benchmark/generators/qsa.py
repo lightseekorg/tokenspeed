@@ -71,6 +71,16 @@ _MODEL_PROFILES = {
         block_topk=512,
         page_size=64,
     ),
+    # Qwen4-35B-A3B: 16 query / 2 KV heads of 256 dims, same 2048-token indexer
+    # budget and 4x key compression.
+    "qwen4_tp1": _QsaModelProfile(
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        block_size=4,
+        block_topk=512,
+        page_size=64,
+    ),
 }
 _KV_DTYPES = {
     "bfloat16": torch.bfloat16,

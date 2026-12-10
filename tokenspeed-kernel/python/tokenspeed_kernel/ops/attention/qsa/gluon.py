@@ -63,10 +63,38 @@ if current_platform().is_amd:
             "head_dim": frozenset({128, 256}),
             "value_head_dim": frozenset({128, 256}),
         },
+        # Declared for the query width it brings: ``max_seqlen_q`` then arrives
+        # as given, None for prefill, which tells a prefill's rows from as many
+        # one-row decode requests (the gathers' cache hint differs).
+        features=frozenset({"qsa_sparse_metadata"}),
         priority=Priority.SPECIALIZED,
     )
-    def gluon_qsa_sparse_attention_gfx950(*args, **kwargs):
-        return launch_gluon_qsa_sparse_attention_gfx950(*args, **kwargs)
+    def gluon_qsa_sparse_attention_gfx950(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        selected_slots: torch.Tensor,
+        *,
+        scale: float,
+        max_seqlen_q: int | None,
+        metadata_capacity_rows: int | None,
+        k_scale: float | torch.Tensor | None,
+        v_scale: float | torch.Tensor | None,
+        sparse_metadata,
+    ) -> torch.Tensor:
+        # The kernel reads the slots only.
+        del sparse_metadata
+        return launch_gluon_qsa_sparse_attention_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=max_seqlen_q,
+            metadata_capacity_rows=metadata_capacity_rows,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
 
     @register_kernel(
         "attention",
