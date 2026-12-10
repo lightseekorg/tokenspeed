@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.residual.triton import (
     _mhc_mixes_impl,
     _mhc_pre_impl,
@@ -44,12 +45,15 @@ def mega_mhc_eligible(
     x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
 ):
     """Check the native shifted kernel contract without launching GPU work."""
+    if platform.is_nvidia and platform.arch_version.major == 10 and x.is_cuda:
+        max_tokens = 1 << 20
+    elif platform.is_ascend_950 and x.device.type == "npu":
+        max_tokens = (1 << 31) - 1
+    else:
+        return False
     if not (
-        platform.is_nvidia
-        and platform.arch_version.major == 10
-        and x.is_cuda
-        and x.ndim == 2
-        and 0 < x.shape[0] <= 1 << 20
+        x.ndim == 2
+        and 0 < x.shape[0] <= max_tokens
         and x.shape[1] > 0
         and x.shape[1] % 1024 == 0
         and sinkhorn_iters >= 1
@@ -75,9 +79,22 @@ def mega_mhc_eligible(
         for t, shape, dtype in tensors
     ):
         return False
+    if x.device.type == "npu":
+        return has_optional_package("deep_gemm")
     from tokenspeed_kernel.thirdparty.cuda.mega_mhc import is_mega_mhc_available
 
     return is_mega_mhc_available()
+
+
+def mega_mhc_direct_staging_eligible() -> bool:
+    """Whether the installed DeepGEMM writes MegaMoE's staging buffers."""
+    if not (platform.is_nvidia and platform.arch_version.major == 10):
+        return False
+    from tokenspeed_kernel.thirdparty.cuda.mega_mhc import (
+        is_mega_mhc_direct_staging_available,
+    )
+
+    return is_mega_mhc_direct_staging_available()
 
 
 @register_kernel(
@@ -158,6 +175,11 @@ def deep_gemm_mhc_shifted_post_pre_norm_quantize_fp8(
     sinkhorn_iters,
     norm_weight,
     norm_eps,
+    *,
+    y_fp8_out=None,
+    y_routed_sf_out=None,
+    y_shared_sf_out=None,
+    shared_sf_block_m=None,
 ):
     from tokenspeed_kernel.thirdparty.cuda.mega_mhc import (
         shifted_post_pre_norm_quantize_fp8,
@@ -177,6 +199,10 @@ def deep_gemm_mhc_shifted_post_pre_norm_quantize_fp8(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
+        y_fp8_out=y_fp8_out,
+        y_routed_sf_out=y_routed_sf_out,
+        y_shared_sf_out=y_shared_sf_out,
+        shared_sf_block_m=shared_sf_block_m,
     )
 
 
@@ -268,3 +294,19 @@ if platform.is_hopper_plus and has_optional_package("deep_gemm"):
             tf32_hc_prenorm_gemm,
             mhc_pre_mix_hc4,
         )
+
+
+if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+    for mode in ("mhc_shifted_post_pre_norm", "mhc_shifted_post_pre_norm_quantize_fp8"):
+        name = f"ascend_{mode}"
+        register_kernel(
+            "residual",
+            mode,
+            name=name,
+            solution="deep_gemm",
+            capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+            signatures=frozenset(
+                {format_signature(residual=dense_tensor_format(torch.bfloat16))}
+            ),
+            priority=Priority.PERFORMANT,
+        )(ImportRef("tokenspeed_kernel_npu.ops.mhc", name))

@@ -84,16 +84,25 @@ __all__ = [
 ]
 
 
-# A leaf's shape, dtype, device and occurrence among same-shaped tuple leaves.
-HandoffKey = tuple[tuple[int, ...], torch.dtype, torch.device, int]
-# Trailing shape, dtype, device, and the output's ordinal among a capture's handoffs with them.
-HandoffSlot = tuple[tuple[int, ...], torch.dtype, torch.device, int]
+# A leaf's shape, optional strides, dtype, device, and occurrence ordinal.
+HandoffKey = tuple[
+    tuple[int, ...], tuple[int, ...] | None, torch.dtype, torch.device, int
+]
+# Trailing shape, optional layout tag, dtype, device, and handoff ordinal.
+HandoffSlot = tuple[
+    tuple[int, ...], tuple[Any, ...] | None, torch.dtype, torch.device, int
+]
 BreakOutput = torch.Tensor | tuple["BreakOutput", ...] | None
 
 # Ambient per-forward ctx; plain module state (one launch thread per rank).
 _ambient_ctx: Any = None
 # Real leading rows of the replay in progress; see current_valid_rows.
 _replay_valid_rows: int | None = None
+# Row extent of the padded eager forward in progress; see eager_padded_forward.
+_eager_padded_rows: int | None = None
+# Inside a padded eager forward's break, nested breaks are plain calls, as in a
+# replayed break.
+_in_eager_padded_break = False
 
 
 @contextmanager
@@ -130,7 +139,8 @@ def current_valid_rows() -> int | None:
     Breaks whose kernels are indexed by the live metadata's token count -- and so
     would read past the real batch -- narrow their token-shaped inputs to this
     prefix via :func:`slice_to_real_tokens`. ``None`` during capture and on the
-    eager path, where the rows already are exactly the real ones.
+    eager path, where the rows already are exactly the real ones, except under
+    :func:`eager_padded_forward`.
     """
     return _replay_valid_rows
 
@@ -138,6 +148,65 @@ def current_valid_rows() -> int | None:
 def _set_replay_valid_rows(valid_rows: int | None) -> None:
     global _replay_valid_rows
     _replay_valid_rows = valid_rows
+
+
+@contextmanager
+def eager_padded_forward(valid_rows: int, padded_rows: int) -> Generator[None]:
+    """Run an eager forward over ``padded_rows`` rows under the padded-replay contract.
+
+    The leading ``valid_rows`` rows are real and the tail is filler (zero
+    embeddings, position 0, dummy KV slot), as in a padded bucket replay.
+    Breaks narrow their inputs to :func:`current_valid_rows` exactly as they do
+    at replay, and each break's output is landed back at ``padded_rows`` rows
+    with a zero tail, as a replay's handoff buffer and scrub leave it, so the
+    graph-side code between breaks sees the same rows either way.
+    """
+    global _eager_padded_rows, _in_eager_padded_break
+    if not 0 < valid_rows <= padded_rows:
+        raise ValueError(f"valid rows {valid_rows} outside (0, {padded_rows}]")
+    if is_breakable_capture_active() or _replay_valid_rows is not None:
+        raise RuntimeError("a padded eager forward cannot nest in a capture or replay")
+    _set_replay_valid_rows(valid_rows)
+    _eager_padded_rows = padded_rows
+    try:
+        yield
+    finally:
+        _set_replay_valid_rows(None)
+        _eager_padded_rows = None
+        _in_eager_padded_break = False
+
+
+def _run_eager_padded_break(
+    method: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> BreakOutput:
+    """Run an outermost break of a padded eager forward and land its output."""
+    global _in_eager_padded_break
+    _in_eager_padded_break = True
+    try:
+        result = method(*args, **kwargs)
+    finally:
+        _in_eager_padded_break = False
+    return _land_eager_padded(result)
+
+
+def _land_eager_padded(result: BreakOutput) -> BreakOutput:
+    """Land an eager break's output at the padded forward's rows, tail zeroed."""
+    valid_rows = _replay_valid_rows
+    padded_rows = _eager_padded_rows
+
+    def land(leaf: torch.Tensor) -> torch.Tensor:
+        if leaf.dim() == 0:
+            return leaf
+        if leaf.shape[0] == padded_rows:
+            leaf[valid_rows:].zero_()
+            return leaf
+        if leaf.shape[0] != valid_rows:
+            return leaf
+        landed = leaf.new_zeros((padded_rows, *leaf.shape[1:]))
+        landed[:valid_rows].copy_(leaf)
+        return landed
+
+    return _map_output(land, result)
 
 
 def weak_ref_tensor(t: Any) -> Any:
@@ -317,8 +386,15 @@ class BreakableCapture:
         graph = torch.cuda.CUDAGraph()
         # No segment is capturing here: the saver's public context may collect
         # garbage or synchronize before entering its tagged graph pool.
+        # Thread-local capture: CUDA calls on other threads, such as the pinned
+        # Host allocator's background event queries
+        # (pinned_use_background_threads), must not invalidate the segment.
         self._graph_context = self.memory_saver_adapter.capture_segment(
-            graph, pool=self.pool, stream=self._stream, tag="cuda_graph"
+            graph,
+            pool=self.pool,
+            stream=self._stream,
+            tag="cuda_graph",
+            capture_error_mode="thread_local",
         )
         self._graph_context.__enter__()
         self._current_graph = graph
@@ -492,28 +568,74 @@ def _record_break(
     return cap.add_eager(replay_fn)
 
 
-def _handoff_view(cap: BreakableCapture, key: HandoffKey) -> torch.Tensor:
-    """Leading rows of the shared storage slot for this capture's new handoff ``key``.
+def _leaf_strides(leaf: torch.Tensor) -> tuple[int, ...] | None:
+    """Returns explicit strides for non-contiguous leaves, or None."""
+    return None if leaf.is_contiguous() else tuple(leaf.stride())
 
-    The slot is the trailing shape, dtype and device plus how many of this
-    capture's handoffs already have them, so one capture's distinct shapes stay
-    in distinct storage. Storage too short for ``key`` is replaced; captures that
-    already hold the old storage keep it alive.
+
+def _slot_layout(
+    shape: tuple[int, ...], strides: tuple[int, ...] | None
+) -> tuple[Any, ...] | None:
+    """Normalizes layout identity so aligned MN-major scales share slots."""
+    if strides is None:
+        return None
+    if shape and len(strides) == len(shape) and strides[0] == 1 and len(shape) >= 2:
+        tail_strides = [st for dim, st in zip(shape[1:], strides[1:]) if dim > 1]
+        if tail_strides:
+            base = min(tail_strides)
+            if (
+                base >= shape[0]
+                and base > 0
+                and all(st % base == 0 for st in strides[1:])
+            ):
+                return ("mn_major", tuple(st // base for st in strides[1:]))
+    return ("strided", strides)
+
+
+def _strided_storage_numel(shape: tuple[int, ...], strides: tuple[int, ...]) -> int:
+    """Minimum flat element span backing ``(shape, strides)``."""
+    if any(dim == 0 for dim in shape):
+        return 0
+    return sum((dim - 1) * st for dim, st in zip(shape, strides)) + 1
+
+
+def _handoff_view(cap: BreakableCapture, key: HandoffKey) -> torch.Tensor:
+    """Leading rows (or flat strided span) of the shared slot for ``key``.
+
+    The slot is the trailing shape, layout tag, dtype, and device plus how many
+    of this capture's handoffs already have them, so distinct shapes or layouts
+    (contiguous vs MN-major TMA-aligned FP8 scales) stay in distinct storage.
+    Storage too short for ``key`` is replaced; captures holding old storage
+    keep it alive.
     """
-    shape, dtype, device, _ = key
+    shape, strides, dtype, device, _ = key
     if not shape:
         with cap.memory_saver_adapter.named_region("workspace"):
             return torch.empty(shape, dtype=dtype, device=device)
-    trailing = (shape[1:], dtype, device)
-    rank = sum(1 for s, d, v, _ in cap._handoff if s and (s[1:], d, v) == trailing)
+    layout = _slot_layout(shape, strides)
+    trailing = (shape[1:], layout, dtype, device)
+    rank = sum(
+        1
+        for s, st, d, v, _ in cap._handoff
+        if s and (s[1:], _slot_layout(s, st), d, v) == trailing
+    )
     slot = (*trailing, rank)
     storage = cap._handoff_storage.get(slot)
-    if storage is None or storage.shape[0] < shape[0]:
+    if strides is None:
+        if storage is None or storage.shape[0] < shape[0]:
+            with cap.memory_saver_adapter.named_region("workspace"):
+                storage = cap._handoff_storage[slot] = torch.empty(
+                    shape, dtype=dtype, device=device
+                )
+        return storage[: shape[0]]
+    needed = _strided_storage_numel(shape, strides)
+    if storage is None or storage.numel() < needed:
+        # Zero-init once so TMA alignment gaps beyond shape[0] never hold NaNs.
         with cap.memory_saver_adapter.named_region("workspace"):
-            storage = cap._handoff_storage[slot] = torch.empty(
-                shape, dtype=dtype, device=device
+            storage = cap._handoff_storage[slot] = torch.zeros(
+                needed, dtype=dtype, device=device
             )
-    return storage[: shape[0]]
+    return storage[:needed].as_strided(shape, strides)
 
 
 def break_here(
@@ -555,8 +677,10 @@ def break_point(method: Callable | None = None) -> Callable:
     indexer ``forward``) and it runs as an eager break under a breakable capture --
     the surrounding token-shaped compute (norms, MoE, projections, collectives) is
     captured around it automatically, while everything inside the method stays
-    eager -- or a zero-overhead direct call when not capturing. This is the one
-    decorator every model uses to mark a break. Use it bare: ``@break_point``.
+    eager -- or a direct call when not capturing (inside
+    :func:`eager_padded_forward`, one whose output lands at the padded rows). This
+    is the one decorator every model uses to mark a break. Use it bare:
+    ``@break_point``.
 
     The handoff buffer's shape/dtype/device are **inferred from the method's actual
     output** at capture time (the break runs during capture regardless), so no
@@ -587,19 +711,33 @@ def break_point(method: Callable | None = None) -> Callable:
     def decorator(method: Callable) -> Callable:
         @functools.wraps(method)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            # Zero-overhead passthrough off the capture path (no 0-row skipping here).
+            # Off the capture path a direct call (no 0-row skipping here), except the
+            # outermost break of an eager_padded_forward, whose output it lands.
             if not is_breakable_capture_active():
-                return method(*args, **kwargs)
+                if _eager_padded_rows is None or _in_eager_padded_break:
+                    return method(*args, **kwargs)
+                return _run_eager_padded_break(method, args, kwargs)
             cap = BreakableCapture.current()
 
             def resolve_dst(result: BreakOutput) -> BreakOutput:
                 occurrences: dict[
-                    tuple[tuple[int, ...], torch.dtype, torch.device], int
+                    tuple[
+                        tuple[int, ...],
+                        tuple[int, ...] | None,
+                        torch.dtype,
+                        torch.device,
+                    ],
+                    int,
                 ] = {}
 
                 def resolve_leaf(leaf: torch.Tensor) -> torch.Tensor:
-                    # Handoff buffer inferred from the capture-time output, shape-keyed.
-                    shape_key = (tuple(leaf.shape), leaf.dtype, leaf.device)
+                    # Handoff buffer inferred from capture shape and layout.
+                    shape_key = (
+                        tuple(leaf.shape),
+                        _leaf_strides(leaf),
+                        leaf.dtype,
+                        leaf.device,
+                    )
                     occurrence = occurrences.get(shape_key, 0)
                     occurrences[shape_key] = occurrence + 1
                     key = (*shape_key, occurrence)

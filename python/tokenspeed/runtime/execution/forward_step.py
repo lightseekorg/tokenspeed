@@ -1637,7 +1637,9 @@ class ForwardStepRunner:
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
-            if self.device == "npu":
+            if self.device == "npu" and getattr(
+                self.attn_backend, "requires_npu_graph_update", True
+            ):
                 _update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
@@ -1718,7 +1720,8 @@ class ForwardStepRunner:
                     allow_defer=(
                         ctx.forward_mode.is_decode()
                         and ctx.num_extends == 0
-                        and ctx.output_layout.decode_width == 4
+                        and ctx.output_layout.decode_width
+                        == self.config.spec_num_tokens
                     ),
                 )
             self.attn_backend.commit_state_after_acceptance(

@@ -27,6 +27,7 @@ import math
 import os
 import random
 import socket
+import warnings
 from collections.abc import Sequence
 from typing import Literal
 
@@ -54,6 +55,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
+from tokenspeed.runtime.models.engram_group_store import tcp_store_address
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,
     STATIC_EP_DISPATCH_ALGORITHMS,
@@ -78,6 +80,8 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 )
 
 logger = get_colorful_logger(__name__)
+
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
 
 # Sampling backends whose verify runs a draft-prob chain kernel
 # (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
@@ -425,6 +429,16 @@ PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
 ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
+def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -> int:
+    """Return a capacity large enough for a full verify window and its int32 count."""
+    if type(capacity) is not int or not verify_width <= capacity < (1 << 31):
+        raise ValueError(
+            "Linear-attention history capacity must be an integer less than 2**31 "
+            f"and at least the verify window of {verify_width} tokens (got {capacity!r})"
+        )
+    return capacity
+
+
 def _require_choice(flag: str, value: str, choices: tuple[str, ...]) -> None:
     """Refuse a launch value outside ``flag``'s closed set of ``choices``.
 
@@ -565,6 +579,7 @@ class ServerArgs:
     # None preserves the legacy short-prefill flag and its default FIFO order.
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
+    short_prefill_aging: str = "bypass"
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -631,6 +646,9 @@ class ServerArgs:
     # Bind host for the /metrics endpoint. None binds the engine's --host.
     metrics_host: str | None = None
     app_key: str | None = None
+    # Optional positive integer upper bounds for bucketing prefill execution
+    # time by uncached prompt tokens (prompt_tokens - cached_tokens).
+    prefill_execution_time_new_tokens_buckets: list[int] | None = None
 
     # Cache events
     kv_events_config: str | None = None
@@ -785,8 +803,9 @@ class ServerArgs:
     attention_backend: str | None = None
     min_kv_split: int | None = None
     kda_backend: str = "auto"
-    # Records a request keeps per KDA layer between dense-state folds,
-    # including the verify window; None keeps 16. At least the draft tokens.
+    # Records kept per history slot and layer, including the verify window.
+    linear_attn_history_capacity: int | None = None
+    # Compatibility input for KDA targets.
     kda_history_capacity: int | None = None
     drafter_attention_backend: str | None = None
     # BLASST skip-softmax sparsity, gluon MHA prefill only (gfx950). 0.0
@@ -909,6 +928,7 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
+    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -1018,6 +1038,9 @@ class ServerArgs:
     prefill_graph_decoder_capture_token_sizes: list[int] | None = None
     # Request capacities for inline attention; unset keeps the minimum per bucket.
     prefill_graph_capture_batch_sizes: list[int] | None = None
+    # Eager prefills pad to the row tile their model's fast paths take; refused
+    # where none does.
+    enable_eager_prefill_padding: bool = False
     cudagraph_capture_sizes: list[int] | None = None
     enable_nan_detection: bool = False
     enable_nvtx: bool = False
@@ -3836,11 +3859,30 @@ class ServerArgs:
         if (
             type(self.engram_group_size) is not int
             or self.engram_group_size < 2
-            or not self.engram_group_store
+            or (self.device != "npu" and not self.engram_group_store)
         ):
             raise ValueError(
                 "Engram group shards need --engram-group-size >= 2 and --engram-group-store"
             )
+        if self.device == "npu":
+            if (
+                self.engram_group_size != self.mapping.nprocs_per_node
+                or self.mapping.nnodes != 1
+            ):
+                raise ValueError(
+                    "Ascend Engram shards require one engine in one scale-up domain"
+                )
+            if (
+                self.engram_group_store is not None
+                or self.engram_host_table
+                or self.engram_host_table_alloc != "auto"
+            ):
+                raise ValueError(
+                    "Ascend Engram shards use the device process group and NPU HBM"
+                )
+        if self.engram_group_store is not None:
+            # Reject malformed tcp://HOST:PORT before the model starts loading.
+            tcp_store_address(self.engram_group_store)
         if self.engram_group_size < self.mapping.world_size:
             raise ValueError(
                 "Engram group size must include all GPUs of the participating engines"
@@ -3851,9 +3893,13 @@ class ServerArgs:
             raise ValueError(
                 "Engram group shards are immutable and stay mapped while peers serve"
             )
-        if self.load_format not in ("auto", "safetensors", "dummy"):
+        # Apart from dummy weights, each format loads only this rank's Engram
+        # table rows: the safetensors paths use get_slice, and runai_streamer
+        # range-reads those rows from object-store checkpoints.
+        if self.load_format not in ("auto", "safetensors", "runai_streamer", "dummy"):
             raise ValueError(
-                "Engram group shards require safetensors, auto or dummy loading"
+                "Engram group shards require safetensors, auto, runai_streamer "
+                "or dummy loading"
             )
         if (
             self.engram_host_table_layout != "auto"
@@ -3897,6 +3943,70 @@ class ServerArgs:
                 "all-reduce does not produce"
             )
 
+    def _validate_gdn_history_capacity(
+        self, capacity: int, *, verify_width: int
+    ) -> int:
+        if self.speculative_algorithm is None or verify_width < 2:
+            raise ValueError(
+                "GDN history requires speculative verification with a verify width of at least 2 tokens"
+            )
+        if (
+            self.speculative_draft_tree
+            or self.decode_monokernel
+            or self.pipeline_parallel_size != 1
+        ):
+            raise ValueError(
+                "GDN history requires chain verify with one pipeline stage and no monokernel"
+            )
+        return validate_linear_attn_history_capacity(
+            capacity, verify_width=verify_width
+        )
+
+    def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
+        """Resolve the target's explicit history capacity after model selection."""
+        capacity = self.linear_attn_history_capacity
+        for family, legacy_capacity in (
+            ("gdn", self.gdn_history_capacity),
+            ("kda", self.kda_history_capacity),
+        ):
+            if legacy_capacity is None:
+                continue
+            if backend != family:
+                raise ValueError(
+                    f"--{family}-history-capacity requires a {family.upper()} target"
+                )
+            if capacity is not None and capacity != legacy_capacity:
+                raise ValueError(
+                    f"--{family}-history-capacity conflicts with --linear-attn-history-capacity"
+                )
+            warnings.warn(
+                f"--{family}-history-capacity is deprecated. "
+                "Use --linear-attn-history-capacity instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            capacity = legacy_capacity
+        if capacity is None:
+            return None
+        if backend not in ("gdn", "kda"):
+            raise ValueError(
+                "--linear-attn-history-capacity requires a GDN or KDA target"
+            )
+        if self.disaggregation_mode == "prefill":
+            validate_linear_attn_history_capacity(capacity, verify_width=1)
+            return None
+
+        width = (
+            (self.speculative_num_draft_tokens or 1)
+            if self.speculative_algorithm
+            else 1
+        )
+        if backend == "gdn":
+            if not self.enable_replay_ssm:
+                raise ValueError("GDN history requires ReplaySSM")
+            return self._validate_gdn_history_capacity(capacity, verify_width=width)
+        return validate_linear_attn_history_capacity(capacity, verify_width=width)
+
     def validate(self):
         # Disaggregation resolution can disable caching (the encode role).
         self.validate_prefix_cache_eviction()
@@ -3905,6 +4015,15 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        if self.gdn_history_capacity is not None:
+            if not self.enable_replay_ssm:
+                raise ValueError(
+                    "--gdn-history-capacity requires ReplaySSM for speculative verification"
+                )
+            width = self.speculative_num_draft_tokens or 1
+            self._validate_gdn_history_capacity(
+                self.gdn_history_capacity, verify_width=width
+            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -3931,6 +4050,18 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
+            raise ValueError(
+                f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
+            )
+        if (
+            self.short_prefill_aging != "bypass"
+            and not self.enable_short_prefill_first
+            and self.prefill_scheduling_policy != "short-prefill-first"
+        ):
+            raise ValueError(
+                f"--short-prefill-aging {self.short_prefill_aging} requires short-prefill-first scheduling"
+            )
         if self.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative")
         if self.prefill_decode_interval and self.disaggregation_mode != "null":
@@ -4394,7 +4525,7 @@ class ServerArgs:
             default=ServerArgs.prefill_scheduling_policy,
             help="Local prefill scheduling policy: fifo preserves submission "
             "order; short-prefill-first ranks remaining work after Device/Host "
-            "prefix reuse, including replay, with stable ties. The oldest "
+            "prefix reuse, including replay, with stable ties. By default, the oldest "
             "waiting request gains priority after eight successful bypasses; "
             "resident chunks retain priority. Applies to fused and prefill "
             "roles. Omitted by default to preserve the legacy selector. "
@@ -4410,6 +4541,16 @@ class ServerArgs:
             "oldest-request starvation protection. Off by default; resident "
             "chunks retain priority. Applies to fused and prefill roles. "
             "Cannot be combined with --prefill-scheduling-policy.",
+        )
+        parser.add_argument(
+            "--short-prefill-aging",
+            choices=_SHORT_PREFILL_AGING_MODES,
+            default=ServerArgs.short_prefill_aging,
+            help="With short-prefill-first scheduling, bypass promotes the oldest "
+            "prompt after eight later admissions. From its fourth eligible "
+            "prefill round, wait-rounds ranks each waiting prompt at no more "
+            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
@@ -5009,6 +5150,18 @@ class ServerArgs:
             default=ServerArgs.metrics_host,
             help="Bind host for the /metrics endpoint. Defaults to --host.",
         )
+        parser.add_argument(
+            "--prefill-execution-time-new-tokens-buckets",
+            type=str,
+            default=ServerArgs.prefill_execution_time_new_tokens_buckets,
+            help=(
+                "Comma-separated positive integer upper bounds for bucketing "
+                "prefill execution time by uncached prompt tokens "
+                "(prompt_tokens - cached_tokens), e.g. "
+                "'1024,4096,16384,65536,131072'. Requests above the largest "
+                "bound are recorded under gt_<max>."
+            ),
+        )
 
         parser.add_argument(
             "--app-key",
@@ -5325,16 +5478,20 @@ class ServerArgs:
             "cuDNN KDA prefill engine on SM100/SM103. Decode is unaffected.",
         )
         parser.add_argument(
+            "--linear-attn-history-capacity",
+            type=int,
+            default=ServerArgs.linear_attn_history_capacity,
+            help="FP32 decode records per history slot and GDN or KDA layer, "
+            "including the full verify window. KDA defaults to 16.",
+        )
+        legacy_history_args = parser.add_argument_group(
+            "Deprecated linear-attention capacity options"
+        )
+        legacy_history_args.add_argument(
             "--kda-history-capacity",
             type=int,
             default=ServerArgs.kda_history_capacity,
-            help="Accepted KDA records each request keeps per layer between "
-            "dense-state folds, counting the verify window (the speculative draft "
-            "tokens). Default: 16; it must be at least the draft tokens, so a "
-            "window wider than 16 needs this option. A smaller capacity shrinks "
-            "the per-request verify workspace but folds the records into the "
-            "dense state more often: at the draft tokens themselves, every round "
-            "that accepts any.",
+            help="Compatibility alias for --linear-attn-history-capacity on KDA targets.",
         )
         parser.add_argument(
             "--drafter-attention-backend",
@@ -5522,13 +5679,16 @@ class ServerArgs:
             "--engram-group-size",
             type=int,
             default=ServerArgs.engram_group_size,
-            help="Total GPUs sharing the V4.1 Engram tables in one NVLink domain. "
-            "All workers need access to the same IMEX channel.",
+            help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "NVLink workers require a shared IMEX channel and --engram-group-store.",
         )
         parser.add_argument(
             "--engram-group-store",
             default=ServerArgs.engram_group_store,
-            help="Fresh shared directory for the Engram group startup rendezvous.",
+            help="Startup rendezvous of the Engram group, fresh for each launch: "
+            "tcp://HOST:PORT of a store served by `python -m "
+            "tokenspeed.runtime.models.engram_group_store --serve HOST:PORT`, or "
+            "a directory on a filesystem every worker sees.",
         )
         parser.add_argument(
             "--engram-host-table-dir",
@@ -5919,6 +6079,13 @@ class ServerArgs:
             default=ServerArgs.enable_deferred_gdn_state,
             help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
         )
+        legacy_history_args.add_argument(
+            "--gdn-history-capacity",
+            type=int,
+            default=ServerArgs.gdn_history_capacity,
+            help="Keep this many GDN recurrent records per request and layer, "
+            "including the verify window. Requires --enable-deferred-gdn-state.",
+        )
         parser.add_argument(
             "--disable-replay-ssm",
             dest="enable_replay_ssm",
@@ -6127,6 +6294,13 @@ class ServerArgs:
             "Other recurrent scans capture one variant per compatible count and "
             "default to 4 within the bucket's valid range. "
             "Batches without a fitting capacity retain the ordinary attention breaks.",
+        )
+        parser.add_argument(
+            "--enable-eager-prefill-padding",
+            action="store_true",
+            help="Pad an eager prefill to whole row tiles where the model's fast "
+            "paths take only those (Kimi-K3's TP8 Iris MoE tail on gfx950), the "
+            "way a prefill graph replay pads. Refused where no such path runs.",
         )
         parser.add_argument(
             "--enable-nan-detection",

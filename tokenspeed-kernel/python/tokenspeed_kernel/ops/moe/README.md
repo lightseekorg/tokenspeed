@@ -187,6 +187,48 @@ declares it.
 
 ## FlashInfer adapters (`flashinfer.py`)
 
+### Opt-in SM107 CuTe FC1 with native FC2
+
+Select `solution="flashinfer_cutedsl"` for standard, unclamped SwiGLU on SM107.
+Automatic selection keeps the native TRT-LLM kernels. For Qwen's logits path,
+FlashInfer's native router selects the experts and produces BF16 weights and
+a token permutation. Callers supplying int32 top-k IDs and FP32 or BF16 weights use
+`moe_sort`, or pass the metadata their fused small-batch router already filled.
+Each route supplies the source token indices or expanded slot indices directly
+to the same gather-GEMM. Both paths support local EP experts, direct BF16
+output, and deferred output for a caller that combines shared experts.
+
+The CuTe FC1 epilogue applies SwiGLU to the shuffled gate/up accumulators and
+writes NVFP4 codes with R128c4 block scales. The standalone TRT-LLM grouped
+GEMM consumes these buffers, the native shuffled FC2 weights, and the checkpoint's
+per-expert FC2 alpha. Its plan caches the native config index and scratch size.
+FC1 and FC2 working tensors belong to the current invocation or CUDA graph.
+Only the optional fused small-batch router keeps layer-owned metadata in the
+memory-saver region, for up to four token counts. Warm the kernels before graph
+capture. Route values can change on replay.
+
+The hidden width must be a multiple of 256 and the intermediate width per
+partition a multiple of 128. FC1 uses one input scale. It dequantizes both
+projections with the gate scale and folds the up/gate scale ratio into the
+output quantizer. Within each layer, `(up_scale / gate_scale) / fc2_input_scale`
+must have the same positive, finite FP32 value across all local experts with a
+nonzero gate scale. Equal gate/up scales and a common FC2 input scale satisfy
+this condition. The native weight packer also requires equal gate/up scales
+when the model supplies explicit SwiGLU parameters.
+The provider also accepts linear NVFP4 activation codes and scales produced
+alongside BF16 router input. LoRA, clamped SwiGLU, and all-to-all EP require
+other providers.
+
+For SM107 layers that route from BF16 logits, `--moe-backend flashinfer_hybrid`
+uses native TRT-LLM below 1,024 input rows and CuTe FC1 with native grouped
+FC2 at or above 1,024. Both paths share one set of shuffled expert weights and
+support deferred finalize. The cutoff uses the rows presented to the layer,
+including padding in a captured CUDA graph. It was measured with 512 experts
+and top-10 routing. The crossover can vary with the expert load. Both paths
+honor the layer's `SigmoidRenorm` normalization setting. This provider has
+the same weight and activation requirements as the CuTe logits path above.
+For MTP models with FP8 draft experts, select `--draft-moe-backend flashinfer_trtllm`.
+
 ### TRT-LLM MXFP4 activation
 
 FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)
@@ -206,7 +248,10 @@ what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
 order. A row that picks one expert several times, as the argmax top-k does for
 a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
-routing. Up to 8,192 routes (512 rows at top-16) are planned this way, while
+routing. A biased-sigmoid top-k given `num_token_non_padded` (a device row
+count) gives the rows past it ids -1 and weights 0, so a padded decode graph's
+filler rows take no permuted row. Up to 8,192 routes (512 rows at top-16) are
+planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
@@ -310,6 +355,28 @@ first-tile prefetch.
 Prepare and warm the callable before graph capture. Fusion and prefetch variants
 have distinct content-keyed kernel caches, and route metadata is refreshed on
 replay. Performance depends on routing; benchmark the intended workload.
+
+### Fused NVFP4 quantization and routing
+
+On SM107, `TOKENSPEED_FUSED_NVFP4_ROUTING=1` lets the FlashInfer TRT-LLM
+NVFP4 backend combine three operations in one CUDA launch. It selects the
+top 10 experts from BF16 logits and normalizes their weights with softmax,
+quantizes the 2,560-wide BF16 activation to NVFP4, and builds the expert
+tile maps for the first GEMM. The expert GEMMs use the tile and tactic
+selected for the original logits path. The caller can still combine the
+routed output with the shared expert in its usual finalize step.
+
+The frontend supports 512 local experts and a 640-wide intermediate. It runs
+from 128 token rows up to the 512 rows its single routing cluster can
+represent. Larger batches use the native FlashInfer path. FlashInfer also
+handles quantization and routing when 4over6 is enabled or FP4 quantization
+fast math is disabled, so FC1 receives activations packed with the requested recipe.
+
+The setting defaults to off. Enable it before starting the process. It takes
+effect with deferred finalize and PDL after FlashInfer has tuned the logits
+path and the shape has warmed up. CuTe DSL reuses the compiled frontend for
+row counts with the same launch geometry. The host caches workspace shapes
+and dtypes. Eager calls and CUDA graphs own their device buffers.
 
 ### NVFP4 routing-map padding
 
@@ -606,14 +673,33 @@ One invocation runs these kernels, all with invocation-owned scratch:
    which keeps TRT-LLM-Gen's rounding boundaries.
 
 A route-density bucket (routes per expert, rounded up to 32) selects a bounded
-set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 384
-routes per expert; above that it keeps the original operands with 128-row
+set of tile geometries. The adaptive range covers buckets above 224 through
+896 routes per expert on SM103 and above 320 through 640 on SM100.
+GB300 measurements with reconstructed routing histograms showed lower
+layer latency in the added SM103 buckets. Within
+the adaptive range, FC1 expands its inputs and each projection launches one
+persistent kernel. Below that range, FC1 uses a swapped 256-by-192 two-CTA
+MMA. GPU counts select a 64-row tile for up to 64 routes and a 128-row tile
+for up to 128. Larger
+experts compare the padding of 192- and 256-row tiles. When the wide MMA
+would use overlapping accumulator columns, the 192-row tile is preferred
+with up to 64 additional padded rows. Each expert's routes are spread across
+its tiles, with the live MMA width rounded up to
+16 rows. The tile tables carry the expert and live width. Both GEMMs derive
+input rows from the region base and the tile index. Each cluster
+processes the nonempty capacities using the same shared arena and synchronizes
+before reusing its storage. The route counts are read on each CUDA Graph
+replay. FC1's expansion skips activation writes for padded dynamic rows and
+still initializes their scales. Each live MMA column reads its own input row.
+The adaptive MMA loop elects one issuing lane for all instructions in an
+operand stage.
+Above that range FC1 keeps the original operands with 128-row
 single-CTA tiles, or 256-row two-CTA tiles when the bucket rounds to an even
 number of 128-row tiles. FC2 uses 64-row groups with at most 64 routes in the
 whole batch (an expert cannot need more tiles, even with repeated ids or fully
-skewed routing), 192-row groups through 384 routes per expert, and 256-row
-groups above that. Swapped 192/256-row GEMMs round each tile's live rows up to
-a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
+skewed routing), 192-row groups below the adaptive range, and 256-row
+groups above the adaptive range. Outside the adaptive range, swapped 192/256-row
+GEMMs round each tile's live rows up to a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
 instruction descriptor so one load loop and one MMA loop serve every width.
 
 FC2's 256-row geometry stores 64 route rows per epilogue subtile. Its first
@@ -1065,12 +1151,72 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
 
+## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
+
+With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
+symmetric-buffer views of a launch (`MegaMoEStagingBuffers`): the FP8 codes,
+the routed experts' scales, the shared expert's scales laid out for the
+launch's BLOCK_M, and the routing weights and ids. Producers can write their
+outputs there instead of staging them: the shifted mHC join's FP8 quantize
+(`try_mhc_shifted_post_pre_norm_quantize_fp8(y_fp8_out=..., y_routed_sf_out=...,
+y_shared_sf_out=..., shared_sf_block_m=...)`, when the installed DeepGEMM
+`mega_mhc` takes these targets) and the fused router (`moe_topk(..., out=...)`
+with `deep_gemm_bf16_mega_gate`). The apply then takes `x_quantized` and stages
+only the routing (`stage_mega_moe_routing_inputs`, the staging kernel without
+its activation tiles), or nothing with `routing_staged=True`. Routing staging
+still maps EPLB's logical ids and counts their loads (`routing_prepared`), so
+staged routing excludes EPLB. Only uncaptured forwards stage directly: a padded
+graph replay needs the staging kernel to mask its filler rows. Warmup compiles
+the routing-only staging at every tile size.
+
+## Fused BF16 sqrt-softplus router (`deep_gemm_bf16_mega_gate`)
+
+`moe_topk(None, ..., "sqrt_softplus", "topk", hidden_states=..., gate_weight=...)`
+selects `deep_gemm_bf16_mega_gate` (`Priority.SPECIALIZED`) on SM100-family GPUs
+for contiguous BF16 inputs with `hidden % 256 == 0`, up to 512 experts in
+multiples of four, `top_k <= 32` and normalized weights. One DeepGEMM launch
+computes the router GEMM, selects with the correction bias (or `image_bias` on
+the rows `image_token_mask` marks), and normalizes and scales the unbiased
+`sqrt(softplus(logit))` scores. It writes FP32 weights and INT64 logical ids,
+into `out` when given; expert placement maps the ids afterwards.
+
+DeepGEMM caches one zeroed barrier per CUDA stream at the stream's first
+launch. That launch runs inside the runtime's persistent workspace region
+(`tokenspeed_kernel.workspace.persistent_workspace_region`), so the barrier
+keeps its address and zeros across a memory release, and a capture on a stream
+without an uncaptured launch first raises. Token counts are passed unpadded:
+DeepGEMM specializes only on the configuration its heuristic picks for a count,
+so warmup compiles one representative count per configuration
+(`mega_gate_warmup_token_counts`) across `[MEGA_GATE_MIN_TOKENS,
+MEGA_GATE_MAX_TOKENS]` (`1024..65536`). Batches outside that span take the
+unfused router (`tokens_min` and `tokens_max` traits), avoiding a decode CG
+regression on small token counts.
+
+## Masked expert load recording (`record_expert_load`)
+
+`record_expert_load(topk_ids, live_rows, physical_load, *,
+recording_enabled=None, override, solution)` accumulates non-negative physical
+expert IDs on active (`live_rows[row]`) rows into `physical_load` in one
+portable Triton launch (`triton_record_expert_load`), with a PyTorch path for
+CPU tensors. Tile
+dimensions stay fixed (`32 x 8`), while row counts, `top_k`, physical slot
+count, strides, and base pointer alignments use `do_not_specialize` /
+`do_not_specialize_on_alignment` and `int64` offsets so varying serving shapes
+and sliced layer counters trigger zero recompilations. Passing a 1-element
+boolean device toggle (scalar `()` or `(1,)`) for `recording_enabled`
+specializes only on toggle presence, allowing the window to turn on and off
+inside captured graphs without recompiling.
+
 ## Kimi-K3 TP8 decode chain (`_cute_dsl/k3_decode.py`)
 
 On Blackwell with one TP8 group shared by attention and MoE, a decode forward
-(speculative verify included) of 1-8, 16, 32, or 64 token rows that a captured
-decode graph runs takes every MoE layer through one chain of vendored CuTe DSL
-kernels (`thirdparty/cute_dsl/k3_decode`).
+(speculative verify included) of at most 64 token rows (`MAX_ROWS`, the rows the
+mailboxes hold) that a captured decode graph runs takes every MoE layer through
+one chain of vendored CuTe DSL kernels (`thirdparty/cute_dsl/k3_decode`). When
+bound, before capture, the chain compiles one variant per row count of the
+decode graphs (requests times the verify width), so the graph ladder is the row
+bucketing: the chain adds no padding, and a padded graph's filler rows take no
+expert (step 3).
 The kernels hand rows to each other through Lamport mailboxes in multicast
 symmetric memory instead of NCCL collectives:
 
@@ -1083,7 +1229,11 @@ symmetric memory instead of NCCL collectives:
    A NaN logit (a padded graph row's) counts as a zero sigmoid, so the row
    ranks by bias instead of tying all 896 experts.
 3. Persistent MXFP4 experts compute this rank's intermediate slice of the
-   chosen experts and combine them into a weighted latent partial.
+   chosen experts and combine them into a weighted latent partial. They group
+   only the routes of the leading live rows. The model passes the live-row
+   count as a device tensor, and the decode refresh rewrites it before each
+   replay, so a padded graph's filler rows take no expert and publish a zero
+   partial.
 4. One tail kernel all-reduces the partials, applies the latent RMSNorm, runs
    this rank's up-projection rows, adds the shared expert (run on a side
    stream), and multicasts the output row.
@@ -1104,8 +1254,10 @@ polls the shared rows from their mailbox. Those tails keep their release after
 the output multicast: a release at entry lets kernels in that can
 hold the SMs the side stream still needs. The forward rejoins that side stream once
 at its end (`KimiK3DecodeMoE.join`), since a CUDA graph capture fails while a
-forked stream is not joined. These only reorder work; the outputs are the same
-bit for bit.
+forked stream is not joined. Above 8 rows the shared expert's down rows run
+beside the routed experts on every SM the experts' grid leaves, and on at least
+the tuned split count, which then caps that grid. These only reorder work; the
+outputs are the same bit for bit.
 
 Up to 8 rows a decode step is bound by HBM bandwidth, which the attention core
 and the all-reduces leave idle, so the chain prefetches weights into L2
@@ -1127,8 +1279,8 @@ Blackwell TRT-LLM. `supports()` in `_cute_dsl/k3_decode_support.py` (no
 MXFP4 experts behind an ungrouped sigmoid top-16 router over 896 experts, a
 linear SiTU cap, a BF16 router, PDL enabled, and no batch-invariant reduction.
 The model then binds it where both hold for every MoE layer, the node decodes
-(not a prefill-only disaggregated role), the group has multicast, and the
-decode graphs run a supported row count. Under speculative decoding the
+(not a prefill-only disaggregated role), the group has multicast, and some
+decode graph runs at most 64 rows. Under speculative decoding the
 shared expert uses the splits tuned for verify steps. Each MoE layer keeps a contiguous copy
 of its router rows and latent-down shard (about 7.7 MiB per layer at TP8)
 beside the mailboxes and scratch.

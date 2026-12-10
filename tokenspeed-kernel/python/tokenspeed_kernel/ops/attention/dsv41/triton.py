@@ -74,6 +74,11 @@ _PAGED_FORMATS = {
     "index": {68: "index", 132: "index_v4"},
 }
 _CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
+_CACHE_CAPABILITY = (
+    CapabilityRequirement(vendors=frozenset({"ascend"}))
+    if current_platform().is_ascend_950
+    else _CAPABILITY
+)
 
 
 def _paged_format(cache, role):
@@ -140,6 +145,7 @@ def _pack_kernel(
     FORMAT: tl.constexpr,
     SCATTER: tl.constexpr,
     enable_pdl: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
@@ -161,6 +167,18 @@ def _pack_kernel(
         elif FORMAT == "global":
             scale = _global_e4m3_scale(amax)
             scale_byte = scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            if ASCEND:
+                # Decode the byte that will be stored. The Ascend compiler can
+                # elide an FP32 -> E4M3 -> FP32 pair in the normalization path.
+                bits = scale_byte.to(tl.int32)
+                exponent, mantissa = bits >> 3, bits & 7
+                scale = tl.where(
+                    exponent == 0,
+                    mantissa.to(tl.float32) * (2.0**-9),
+                    (((exponent + 120) << 23) | (mantissa << 20)).to(
+                        tl.float32, bitcast=True
+                    ),
+                )
         else:
             if FORMAT == "index":
                 scaled_max = tl.maximum(amax, 6 * 2.0**-126) * (1.0 / 6.0)
@@ -367,8 +385,10 @@ def _scale_bytes(cache_format):
 
 
 def _same_device(x, tensors):
-    if not x.is_cuda or any(t.device != x.device for t in tensors if t is not None):
-        raise ValueError("all tensors must share a CUDA/ROCm device")
+    if x.device.type not in ("cuda", "npu") or any(
+        t.device != x.device for t in tensors if t is not None
+    ):
+        raise ValueError("all tensors must share an accelerator device")
 
 
 def _integers(x, shape, name):
@@ -432,6 +452,7 @@ def _pack(rows, cache, slots, cache_format):
             FORMAT=cache_format,
             SCATTER=slots is not None,
             enable_pdl=enable_pdl,
+            ASCEND=rows.device.type == "npu",
             num_warps=4,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
@@ -477,7 +498,7 @@ def _gather(cache, slots, cache_format, out):
     "dsv41_cache_pack",
     name="triton_dsv41_cache_pack",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=_FLOAT_SIGNATURES,
     priority=Priority.PORTABLE,
 )
@@ -493,7 +514,7 @@ def cache_pack(rows, cache_format, out):
     "dsv41_cache_unpack",
     name="triton_dsv41_cache_unpack",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=_BYTE_SIGNATURES,
     priority=Priority.PORTABLE,
 )
@@ -512,7 +533,7 @@ def cache_unpack(packed, cache_format, out):
     "dsv41_cache_scatter",
     name="triton_dsv41_cache_scatter",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=_FLOAT_SIGNATURES,
     priority=Priority.PORTABLE,
 )
@@ -526,7 +547,7 @@ def cache_scatter(rows, cache, slots, cache_format):
     "dsv41_cache_gather",
     name="triton_dsv41_cache_gather",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=_BYTE_SIGNATURES,
     priority=Priority.PORTABLE,
 )
@@ -573,7 +594,7 @@ def _compressor_tail_scatter_kernel(
     "dsv41_compressor_tail_scatter",
     name="triton_dsv41_compressor_tail_scatter",
     solution="triton",
-    capability=_CAPABILITY,
+    capability=_CACHE_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.float32))}),
     priority=Priority.PORTABLE,
 )
@@ -660,30 +681,70 @@ def selected_attention(
 ):
     if attn_sink is not None:
         attn_sink = attn_sink[: q.shape[1]]
-    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     if prefill_kv is not None:
         if prefill_indices is None:
             raise ValueError("prefill_kv requires prefill_indices")
         out = _output(out, q.shape, q.dtype, q.device)
-        lengths = torch.full(
-            (q.shape[0],), prefill_indices.shape[-1], dtype=torch.int32, device=q.device
-        )
-        dense_prefill(
-            q=q.contiguous(),
-            kv=prefill_kv,
-            indices=prefill_indices,
-            lens=lengths,
-            attn_sink=None if attn_sink is None else attn_sink.contiguous(),
-            softmax_scale=softmax_scale,
-            out=out,
-            lse=lse,
-            override=None,
-            solution="triton",
+        _triton_compact_attention(
+            q, prefill_kv, prefill_indices, attn_sink, softmax_scale, out, lse
         )
         return out
     if prefill_indices is not None:
         raise ValueError("prefill_indices requires prefill_kv")
+    return _paged_selected_attention(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        out,
+        query_chunk_size,
+        lse,
+        _triton_compact_attention,
+    )
+
+
+def _triton_compact_attention(q, kv, indices, attn_sink, softmax_scale, out, lse):
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
+
+    lens = torch.full(
+        (q.shape[0],), indices.shape[-1], dtype=torch.int32, device=q.device
+    )
+    dense_prefill(
+        q=q.contiguous(),
+        kv=kv,
+        indices=indices,
+        lens=lens,
+        attn_sink=None if attn_sink is None else attn_sink.contiguous(),
+        softmax_scale=softmax_scale,
+        out=out,
+        lse=lse,
+        override=None,
+        solution="triton",
+    )
+
+
+def _paged_selected_attention(
+    q,
+    swa_cache,
+    swa_slots,
+    swa_lens,
+    global_cache,
+    global_slots,
+    global_lens,
+    attn_sink,
+    softmax_scale,
+    out,
+    query_chunk_size,
+    lse,
+    compact_attention,
+):
+    """Read page-planar rows in bounded tiles and pass physical selections to compact attention."""
     if q.ndim != 3 or q.shape[-1] != 512 or q.dtype != torch.bfloat16 or q.shape[1] < 1:
         raise ValueError("q must be BF16 [tokens, heads, 512]")
     if query_chunk_size < 1:
@@ -748,18 +809,14 @@ def selected_attention(
             (end - start) * width, dtype=torch.int32, device=q.device
         ).view(end - start, width)
         indices = indices.masked_fill(~valid, -1)
-        lens = torch.full((end - start,), width, dtype=torch.int32, device=q.device)
-        dense_prefill(
-            q=q[start:end].contiguous(),
-            kv=kv,
-            indices=indices,
-            lens=lens,
-            attn_sink=None if attn_sink is None else attn_sink.contiguous(),
-            softmax_scale=softmax_scale,
-            out=out[start:end],
-            lse=None if lse is None else lse[start:end],
-            override=None,
-            solution="triton",
+        compact_attention(
+            q[start:end],
+            kv,
+            indices,
+            attn_sink,
+            softmax_scale,
+            out[start:end],
+            None if lse is None else lse[start:end],
         )
     return out
 
@@ -1378,7 +1435,8 @@ def _compressor_pool(
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     channels = tl.arange(0, 512)
-    live = tl.load(ACTIVE + row * A0)
+    # Ascend loads torch.bool as a byte. Form a predicate for masked loads.
+    live = tl.load(ACTIVE + row * A0) != 0
     # Both rows index the caller's projections, so they are 64-bit as well.
     previous = tl.load(PREVIOUS + row * P0).to(tl.int64)
     slot = tl.load(SLOTS + row * S0).to(tl.int64)
@@ -1420,7 +1478,7 @@ def _compressor_pool(
     "dsv41_compressor_pool",
     name="triton_dsv41_compressor_pool",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=_CACHE_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.float32))}),
     priority=Priority.PORTABLE,
 )
@@ -2991,18 +3049,41 @@ def _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS: tl.constexpr):
     tl.store(S + row + tl.arange(0, 1), _ue8m0_word(exponent))
 
 
-@triton.jit(do_not_specialize=["X0", "X1", "X2"])
+@triton.jit(
+    do_not_specialize=["X0", "X1", "X2", "weights_stride"],
+    do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
+)
 def _pack_index_queries(
-    X, V, S, X0, X1, X2, heads: tl.constexpr, enable_pdl: tl.constexpr
+    X,
+    V,
+    S,
+    X0,
+    X1,
+    X2,
+    weights_ptr,
+    weights_out_ptr,
+    weights_stride,
+    softmax_scale,
+    heads: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    _pack_index_query_row(X, V, S, X0, X1, X2, tl.program_id(0).to(tl.int64), heads)
+    row = tl.program_id(0).to(tl.int64)
+    _pack_index_query_row(X, V, S, X0, X1, X2, row, heads)
+    if weights_out_ptr is not None:
+        token = row // heads
+        head = row % heads
+        w = tl.load(weights_ptr + token * weights_stride + head).to(tl.float32)
+        tl.store(weights_out_ptr + row, w * softmax_scale)
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@triton.jit(do_not_specialize=["X0", "X1", "X2"])
+@triton.jit(
+    do_not_specialize=["X0", "X1", "X2", "weights_stride"],
+    do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
+)
 def _index_k_write_pack_query_kernel(
     fp8_buf_ptr,
     scale_buf_ptr,
@@ -3021,6 +3102,10 @@ def _index_k_write_pack_query_kernel(
     X0,
     X1,
     X2,
+    weights_ptr,
+    weights_out_ptr,
+    weights_stride,
+    softmax_scale,
     HAS_WRITE_MASK: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     HD: tl.constexpr,
@@ -3035,6 +3120,9 @@ def _index_k_write_pack_query_kernel(
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
+    if weights_out_ptr is not None:
+        w = tl.load(weights_ptr + token * weights_stride + head).to(tl.float32)
+        tl.store(weights_out_ptr + token * HEADS + head, w * softmax_scale)
     # A row's first head also writes its key.
     if head == 0:
         _index_k_layernorm_fp8_scatter_row(
@@ -3097,7 +3185,10 @@ def _absorb_query_tile(
     tl.store(O + m[:, None] * O0 + h * O1 + n[None, :], q, mask=rows)
 
 
-@triton.jit(do_not_specialize=["X0", "X1", "X2", "num_tokens"])
+@triton.jit(
+    do_not_specialize=["X0", "X1", "X2", "weights_stride", "num_tokens"],
+    do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
+)
 def _index_k_write_pack_query_mla_kernel(
     fp8_buf_ptr,
     scale_buf_ptr,
@@ -3116,6 +3207,10 @@ def _index_k_write_pack_query_mla_kernel(
     X0,
     X1,
     X2,
+    weights_ptr,
+    weights_out_ptr,
+    weights_stride,
+    softmax_scale,
     q_rope_ptr,
     k_nope_ptr,
     k_rope_ptr,
@@ -3213,6 +3308,9 @@ def _index_k_write_pack_query_mla_kernel(
         token = (pid // HEADS).to(tl.int64)
         head = pid % HEADS
         _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
+        if weights_out_ptr is not None:
+            w = tl.load(weights_ptr + token * weights_stride + head).to(tl.float32)
+            tl.store(weights_out_ptr + token * HEADS + head, w * softmax_scale)
         if head == 0:
             _index_k_layernorm_fp8_scatter_row(
                 fp8_buf_ptr,
@@ -3355,13 +3453,64 @@ def quantize_index_queries(index_q, weights):
     return quantized, folded
 
 
-def pack_index_queries(values):
+def _validate_fold_weights(
+    query_weights: torch.Tensor | None,
+    weights_out: torch.Tensor | None,
+    softmax_scale: float | None,
+    *,
+    tokens: int,
+    heads: int,
+    device: torch.device,
+) -> tuple[int, float]:
+    """Validate optional fused weight-folding tensors and return ``(stride, scale)``."""
+    if (query_weights is None) != (weights_out is None):
+        raise ValueError("query_weights and weights_out must be supplied together")
+    if query_weights is None:
+        return 0, 1.0
+    if softmax_scale is None:
+        raise ValueError("softmax_scale must be supplied when folding query_weights")
+    if (
+        query_weights.shape != (tokens, heads)
+        or query_weights.stride(-1) != 1
+        or query_weights.device != device
+        or weights_out.device != device
+        or weights_out.shape != query_weights.shape
+        or not weights_out.is_contiguous()
+        or weights_out.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        raise ValueError(
+            "expected per-head weights and a contiguous BF16/FP32 output on the query device"
+        )
+    return query_weights.stride(0), float(softmax_scale)
+
+
+def pack_index_queries(
+    values,
+    *,
+    query_weights: torch.Tensor | None = None,
+    weights_out: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+):
     """Pack [..., H, 128] BF16 index queries into the MXFP4 index format.
 
     ``values`` may be strided, including a column slice of a wider projection
-    or a broadcast read view; it is read in place. Returns uint8 [..., H, 64]
-    E2M1 codes and int32 [..., H] UE8M0 scale words, one per 128-value row.
+    or a broadcast read view; it is read in place. When ``query_weights``,
+    ``weights_out`` and ``softmax_scale`` are supplied for 3-D
+    ``[tokens, H, 128]`` queries, the same launch folds
+    ``query_weights * softmax_scale`` into ``weights_out`` (contiguous
+    BF16 or FP32 ``[tokens, H]``). Returns uint8 [..., H, 64] E2M1 codes and
+    int32 [..., H] UE8M0 scale words, one per 128-value row.
     """
+    if query_weights is not None and values.ndim != 3:
+        raise ValueError("folding query_weights requires [tokens, heads, 128] queries")
+    w_stride, w_scale = _validate_fold_weights(
+        query_weights,
+        weights_out,
+        softmax_scale,
+        tokens=values.shape[0] if values.ndim == 3 else 0,
+        heads=values.shape[1] if values.ndim == 3 else 0,
+        device=values.device,
+    )
     data = torch.empty(
         (*values.shape[:-1], 64), dtype=torch.uint8, device=values.device
     )
@@ -3377,6 +3526,10 @@ def pack_index_queries(values):
             data,
             scales,
             *rows.stride(),
+            query_weights,
+            weights_out,
+            w_stride,
+            w_scale,
             heads=heads,
             enable_pdl=enable_pdl,
             num_warps=4,
@@ -3432,6 +3585,9 @@ def index_k_layernorm_scatter_and_pack_query(
     eps: float,
     page_size: int,
     write_mask: torch.Tensor | None,
+    query_weights: torch.Tensor | None = None,
+    weights_out: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
     mla_rope: MLARopeSetKVBufferLaunch | None = None,
     mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3455,6 +3611,13 @@ def index_k_layernorm_scatter_and_pack_query(
         page_size: Rows per page of the plane.
         write_mask: Optional bool ``[tokens]`` ownership mask; False rows'
             keys are not written. None writes every row.
+        query_weights: Optional ``[tokens, heads]`` input head weights with
+            unit inner stride.
+        weights_out: Contiguous BF16 or FP32 ``[tokens, heads]`` output
+            buffer for ``query_weights * softmax_scale``, required when
+            ``query_weights`` is provided.
+        softmax_scale: Score scale to fold into ``query_weights``; required
+            when ``query_weights`` is provided.
         mla_rope: Optional NoPE ``mla_rope_set_kv_buffer_args`` of the same
             tokens, whose MLA query assembly and latent cache write the
             launch then also makes, bit for bit as
@@ -3486,6 +3649,14 @@ def index_k_layernorm_scatter_and_pack_query(
     if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16:
         raise ValueError("mxfp4 index queries pack BF16 [tokens, heads, 128]")
     tokens, heads = q.shape[:2]
+    w_stride, w_scale = _validate_fold_weights(
+        query_weights,
+        weights_out,
+        softmax_scale,
+        tokens=tokens,
+        heads=heads,
+        device=q.device,
+    )
     if index_k.shape[0] != tokens:
         raise ValueError(
             f"index_k has {index_k.shape[0]} rows and q has {tokens}; the "
@@ -3549,6 +3720,10 @@ def index_k_layernorm_scatter_and_pack_query(
             data,
             scales,
             *q.stride(),
+            query_weights,
+            weights_out,
+            w_stride,
+            w_scale,
             *mla_rope.args,
             **key_constexprs,
             HEADS=heads,
@@ -3565,6 +3740,10 @@ def index_k_layernorm_scatter_and_pack_query(
             data,
             scales,
             *q.stride(),
+            query_weights,
+            weights_out,
+            w_stride,
+            w_scale,
             **key_constexprs,
             HEADS=heads,
             # One warp: the key's LayerNorm sums in the order of the scatter kernel's.
@@ -6227,9 +6406,98 @@ register_triton_warmup(
 register_triton_warmup(
     _write_selection, variants=({"CANDIDATE_BLOCK": _SELECTION_BLOCKS},)
 )
+
+
+def _finish_write_selection_variants(args):
+    """Build warmup specialization sets for ``_finish_write_selection``.
+
+    Args:
+        args: Mapping of bound launch argument names to values from an
+            ordinary ``_finish_write_selection`` call. Inspects ``SLOTS``,
+            ``POOL``, and ``S.dtype`` to select specializations compatible
+            with the bound tensor dtypes and pointer types.
+
+    Returns:
+        Tuple of specialization dictionaries mapping ``tl.constexpr``
+        parameter names (``BLOCK_SIZE``, ``HAS_CANDIDATES``,
+        ``SHORT_ROWS_UNSCORED``, ``POOL``, ``POOL_BLOCK``, ``SLOTS``, and
+        ``RATIO``) to tuples of candidate values whose Cartesian products
+        are precompiled during warmup.
+    """
+    # Precompile every execution specialization reached after startup: Full
+    # (row scoring, with/without pool across POOL_BLOCK), Dense Reindex, and
+    # BF16 native Sparse Reindex (with/without SHORT_ROWS_UNSCORED). Guard SLOTS
+    # on whether real slots tensors are bound so P/Req match runtime int64 ptrs.
+    slots_variants = (
+        ({"SLOTS": (False,), "RATIO": (1,)}, {"SLOTS": (True,), "RATIO": (1, 2)})
+        if args["SLOTS"]
+        else ({"SLOTS": (False,), "RATIO": (1,)},)
+    )
+    if args["S"].dtype == torch.bfloat16:
+        if args["POOL"]:
+            # Blackwell Full scoring passes BF16 row logits alongside an FP32
+            # candidate pool (T.dtype == float32). Warm every candidate-pool
+            # block width so runtime pools never JIT-compile.
+            base = (
+                {
+                    "BLOCK_SIZE": (1,),
+                    "HAS_CANDIDATES": (False,),
+                    "SHORT_ROWS_UNSCORED": (False,),
+                    "POOL": (True,),
+                    "POOL_BLOCK": _SELECTION_BLOCKS,
+                },
+            )
+        else:
+            base = (
+                {
+                    "BLOCK_SIZE": (1,),
+                    "HAS_CANDIDATES": (False,),
+                    "SHORT_ROWS_UNSCORED": (False,),
+                    "POOL": (False,),
+                    "POOL_BLOCK": (1,),
+                },
+                {
+                    "BLOCK_SIZE": (8,),
+                    "HAS_CANDIDATES": (True,),
+                    "SHORT_ROWS_UNSCORED": (False, True),
+                    "POOL": (False,),
+                    "POOL_BLOCK": (1,),
+                },
+            )
+    else:
+        base = (
+            {
+                "BLOCK_SIZE": (1,),
+                "HAS_CANDIDATES": (False,),
+                "SHORT_ROWS_UNSCORED": (False,),
+                "POOL": (False,),
+                "POOL_BLOCK": (1,),
+            },
+            {
+                "BLOCK_SIZE": (1,),
+                "HAS_CANDIDATES": (False,),
+                "SHORT_ROWS_UNSCORED": (False,),
+                "POOL": (True,),
+                "POOL_BLOCK": _SELECTION_BLOCKS,
+            },
+            {
+                "BLOCK_SIZE": (8,),
+                "HAS_CANDIDATES": (True,),
+                "SHORT_ROWS_UNSCORED": (False,),
+                "POOL": (False,),
+                "POOL_BLOCK": (1,),
+            },
+        )
+    variants = []
+    for shape in base:
+        for slot_cfg in slots_variants:
+            variants.append(shape | slot_cfg)
+    return tuple(variants)
+
+
 register_triton_warmup(
     _finish_write_selection,
-    variants=lambda args: ({"POOL_BLOCK": _SELECTION_BLOCKS},) if args["POOL"] else (),
+    variants=_finish_write_selection_variants,
 )
 # Canonical windows pass a row slice, reordered subsets an index tensor.
 register_triton_warmup(_prefill_indices_kernel, variants=({"HAS_ROWS": (False, True)},))

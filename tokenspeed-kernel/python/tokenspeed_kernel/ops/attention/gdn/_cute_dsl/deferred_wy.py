@@ -18,12 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""V32 two-stage GDN WY and accepted replay with packed BF16 MMA.
+"""Tiled GDN WY verification and accepted replay with packed BF16 MMA.
 
-One producer warp overlaps TMA reads and accepted-state stores with one WY
-warp and two replay warps. A fifth warp prepares gates during normalization.
-The state tile is read once; high/residual coefficient pairs retain FP32
-accuracy in the packed four-term rank-four MMA.
+One warp moves state tiles through TMA while a second projects the loaded
+checkpoint against the normalized prior/current keys and current queries.
+The producer computes the forward Gram and the gate warp prepares the replay
+basis. Two replay warps update the accepted checkpoint with compensated
+BF16 factors and FP32 accumulation.
 """
 
 from __future__ import annotations
@@ -39,27 +40,8 @@ from cutlass._mlir.dialects import llvm, vector
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
-from tokenspeed_kernel.platform import pdl_enabled
-
-
-@dsl_user_op
-def _ldmatrix1(pointer, *, loc=None, ip=None):
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 1),
-        [pointer.ir_value(loc=loc, ip=ip)],
-        "ldmatrix.sync.aligned.m8n8.x1.shared.b16 {$0},[$1];",
-        "=r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    values = [llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip) for i in range(1)]
-    return cute.TensorSSA(
-        vector.from_elements(ir.VectorType.get([1], T.i32()), values, loc=loc, ip=ip),
-        1,
-        Int32,
-    )
+from tokenspeed_kernel.ops.attention.gdn import GdnConvolutionPendingReplay
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
 @dsl_user_op
@@ -123,101 +105,117 @@ def _mma_bf16(a0, a1, a2, a3, b0, b1, c, *, loc=None, ip=None):
     )
 
 
-@cute.jit
-def _dot_bf16_hilo(a, high, low, lane: Int32, reduction: cutlass.Constexpr):
-    accumulator = cute.make_rmem_tensor(4, Float32)
-    accumulator.fill(0.0)
-    for step in cutlass.range_constexpr(1 if reduction == 8 else reduction // 16):
-        a_registers = cute.make_rmem_tensor(4, Int32)
-        b_high = cute.make_rmem_tensor(2, Int32)
-        b_low = cute.make_rmem_tensor(2, Int32)
-        if cutlass.const_expr(reduction == 8):
-            pair = cute.make_rmem_tensor(2, Int32)
-            pair.store(_ldmatrix2(a.iterator.toint() + ((lane % 16) * a.stride[0]) * 2))
-            a_registers[0], a_registers[1] = pair[0], pair[1]
-            a_registers[2], a_registers[3] = Int32(0), Int32(0)
-            single = cute.make_rmem_tensor(1, Int32)
-            single.store(
-                _ldmatrix1(high.iterator.toint() + (lane % 8) * high.stride[0] * 2)
-            )
-            b_high[0], b_high[1] = single[0], Int32(0)
-            single.store(
-                _ldmatrix1(low.iterator.toint() + (lane % 8) * low.stride[0] * 2)
-            )
-            b_low[0], b_low[1] = single[0], Int32(0)
-        else:
-            column = step * 16
-            a_registers.store(
-                _ldmatrix4(
-                    a.iterator.toint()
-                    + ((lane % 16) * a.stride[0] + (lane // 16) * 8 + column) * 2
-                )
-            )
-            high_pointer = (
-                high.iterator.toint()
-                + ((lane % 8) * high.stride[0] + ((lane % 16) // 8) * 8 + column) * 2
-            )
-            low_pointer = (
-                low.iterator.toint()
-                + ((lane % 8) * low.stride[0] + ((lane % 16) // 8) * 8 + column) * 2
-            )
-            b_high.store(_ldmatrix2(high_pointer))
-            b_low.store(_ldmatrix2(low_pointer))
-        accumulator.store(
-            _mma_bf16(
-                a_registers[0],
-                a_registers[1],
-                a_registers[2],
-                a_registers[3],
-                b_high[0],
-                b_high[1],
-                accumulator.load(),
-            )
-        )
-        accumulator.store(
-            _mma_bf16(
-                a_registers[0],
-                a_registers[1],
-                a_registers[2],
-                a_registers[3],
-                b_low[0],
-                b_low[1],
-                accumulator.load(),
-            )
-        )
-    return accumulator.load()
+@dsl_user_op
+def _ldmatrix_previous_keys(pointer, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [pointer.ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {$0,$1,$2,$3},[$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    values = [llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip) for i in range(4)]
+    return cute.TensorSSA(
+        vector.from_elements(ir.VectorType.get([4], T.i32()), values, loc=loc, ip=ip),
+        4,
+        Int32,
+    )
+
+
+@dsl_user_op
+def _mma_bf16_k8(a0, a1, b, c, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [x.ir_value(loc=loc, ip=ip) for x in (a0, a1, b)]
+        + [c[i].ir_value(loc=loc, ip=ip) for i in range(4)],
+        "mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 {$0,$1,$2,$3},{$4,$5},{$6},{$7,$8,$9,$10};",
+        ",".join(["=f"] * 4 + ["r"] * 3 + ["f"] * 4),
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    values = [llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip) for i in range(4)]
+    return cute.TensorSSA(
+        vector.from_elements(ir.VectorType.get([4], T.f32()), values, loc=loc, ip=ip),
+        4,
+        Float32,
+    )
 
 
 @cute.jit
-def _mixed_state_product(h, phi_high, phi_low, key_high, key_low, lane: Int32):
-    accumulator = cute.make_rmem_tensor((4, 2), Float32)
-    accumulator.fill(0.0)
-    row = lane % 8
-    high_base = Int32(phi_high.iterator.toint())
-    low_base = Int32(phi_low.iterator.toint())
-    if row >= 4:
-        high_base = Int32(key_high.iterator.toint())
-        low_base = Int32(key_low.iterator.toint())
-    high_base += (row % 4) * 136 * 2 + ((lane % 16) // 8) * 8 * 2
-    low_base += (row % 4) * 136 * 2 + ((lane % 16) // 8) * 8 * 2
+def _checkpoint_products(h, rows, lane: Int32):
+    # B first covers all eight K rows, then the four Q rows. The last four
+    # columns in the Q MMA alias valid operands and are ignored.
+    products = cute.make_rmem_tensor((4, 2, 2), Float32)
+    products.fill(0.0)
+    b_half = (lane % 16) // 8 * 8
     for step in cutlass.range_constexpr(8):
-        # Both V16 subtiles use the same K16 coefficients.
-        bh = cute.make_rmem_tensor(2, Int32)
-        bl = cute.make_rmem_tensor(2, Int32)
-        bh.store(_ldmatrix2(high_base + step * 32))
-        bl.store(_ldmatrix2(low_base + step * 32))
+        columns = step * 16
+        key = cute.make_rmem_tensor(2, Int32)
+        query = cute.make_rmem_tensor(2, Int32)
+        key.store(
+            _ldmatrix2(
+                rows.iterator.toint() + ((lane % 8) * 136 + b_half + columns) * 2
+            )
+        )
+        query.store(
+            _ldmatrix2(
+                rows.iterator.toint() + ((8 + lane % 4) * 136 + b_half + columns) * 2
+            )
+        )
         for group in cutlass.range_constexpr(2):
             a = cute.make_rmem_tensor(4, Int32)
-            row = group * 16 + lane % 16
+            value = group * 16 + lane % 16
             a.store(
                 _ldmatrix4(
-                    h.iterator.toint() + (row * 136 + (lane // 16) * 8 + step * 16) * 2
+                    h.iterator.toint() + (value * 136 + (lane // 16) * 8 + columns) * 2
                 )
             )
-            chunk = accumulator[None, group]
-            chunk.store(_mma_bf16(a[0], a[1], a[2], a[3], bh[0], bh[1], chunk.load()))
-            chunk.store(_mma_bf16(a[0], a[1], a[2], a[3], bl[0], bl[1], chunk.load()))
-    return accumulator[None, 0].load(), accumulator[None, 1].load()
+            for kind in cutlass.range_constexpr(2):
+                operand = key if kind == 0 else query
+                acc = products[None, group, kind]
+                acc.store(
+                    _mma_bf16(
+                        a[0], a[1], a[2], a[3], operand[0], operand[1], acc.load()
+                    )
+                )
+    return products.load()
+
+
+@cute.jit
+def _swap_row_group(low, high, lane, lane_bit: cutlass.Constexpr):
+    upper = (lane & lane_bit) != 0
+    outgoing = low if upper else high
+    received = cute.arch.shuffle_sync_bfly(outgoing, lane_bit)
+    return received if upper else low, high if upper else received
+
+
+@cute.jit
+def _projected_checkpoint_rows(products, gains, lane):
+    # An MMA lane has a pair of columns and four rows. Exchange the
+    # two column-group bits with the two high row bits held in registers.
+    projections = cute.make_rmem_tensor(12, Float32)
+    for kind in cutlass.range_constexpr(2):
+        for parity in cutlass.range_constexpr(2):
+            even_row, odd_row = _swap_row_group(
+                products[parity, 0, kind], products[parity + 2, 0, kind], lane, 1
+            )
+            even_high, odd_high = _swap_row_group(
+                products[parity, 1, kind], products[parity + 2, 1, kind], lane, 1
+            )
+            col0, col2 = _swap_row_group(even_row, even_high, lane, 2)
+            col1, col3 = _swap_row_group(odd_row, odd_high, lane, 2)
+            base = 8 * kind + parity
+            projections[base] = col0 * gains[base]
+            projections[base + 2] = col1 * gains[base + 2]
+            if cutlass.const_expr(kind == 0):
+                projections[base + 4] = col2 * gains[base + 4]
+                projections[base + 6] = col3 * gains[base + 6]
+    return projections.load()
 
 
 @dsl_user_op
@@ -251,6 +249,138 @@ def _write_delta_pair(high_ptr, low_ptr, x0, x1, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _shuffle_replay_delta(x0, x1, lane, *, loc=None, ip=None):
+    # Each source lane owns one V row and one pair of retained corrections.
+    # Exchanging the residual with the other eight-row half lets each MMA
+    # lane fetch its two fragments with the same source slots.
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [x.ir_value(loc=loc, ip=ip) for x in (x0, x1, lane)],
+        """{
+            .reg .b32 high, low, cross, first, second, source0, source1, bit;
+            .reg .b16 h0, h1;
+            .reg .f32 hf0, hf1, l0, l1;
+            .reg .pred upper_value_half;
+            cvt.rn.bf16x2.f32 high, $3, $2;
+            mov.b32 {h0,h1}, high;
+            cvt.f32.bf16 hf0, h0;
+            cvt.f32.bf16 hf1, h1;
+            sub.f32 l0, $2, hf0;
+            sub.f32 l1, $3, hf1;
+            cvt.rn.bf16x2.f32 low, l1, l0;
+            shfl.sync.bfly.b32 cross, low, 8, 31, 0xffffffff;
+            and.b32 bit, $4, 8;
+            setp.ne.u32 upper_value_half, bit, 0;
+            selp.b32 first, cross, high, upper_value_half;
+            selp.b32 second, high, cross, upper_value_half;
+            shr.u32 source0, $4, 2;
+            and.b32 bit, $4, 1;
+            shl.b32 bit, bit, 4;
+            or.b32 source0, source0, bit;
+            and.b32 bit, $4, 2;
+            shl.b32 bit, bit, 2;
+            or.b32 source0, source0, bit;
+            xor.b32 source1, source0, 8;
+            shfl.sync.idx.b32 $0, first, source0, 31, 0xffffffff;
+            shfl.sync.idx.b32 $1, second, source1, 31, 0xffffffff;
+        }""",
+        "=r,=r,f,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ldmatrix4(pointer, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [pointer.ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0,$1,$2,$3},[$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    values = [llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip) for i in range(4)]
+    return cute.TensorSSA(
+        vector.from_elements(ir.VectorType.get([4], T.i32()), values, loc=loc, ip=ip),
+        4,
+        Int32,
+    )
+
+
+@dsl_user_op
+def _scale_checkpoint_word(word, scale, *, loc=None, ip=None):
+    scale_bits = llvm.bitcast(T.i32(), scale.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [word.ir_value(loc=loc, ip=ip), scale_bits],
+        """{
+            .reg .b32 low, high;
+            .reg .b64 values, scales;
+            shl.b32 low, $2, 16;
+            and.b32 high, $2, 0xffff0000;
+            mov.b64 values, {low,high};
+            mov.b64 scales, {$3,$3};
+            mul.rn.f32x2 values, values, scales;
+            mov.b64 {$0,$1}, values;
+        }""",
+        "=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    values = [
+        llvm.bitcast(
+            T.f32(),
+            llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+        for i in range(2)
+    ]
+    return cute.TensorSSA(
+        vector.from_elements(ir.VectorType.get([2], T.f32()), values, loc=loc, ip=ip),
+        2,
+        Float32,
+    )
+
+
+@dsl_user_op
+def _store_checkpoint_matrices(pointer, first, second, *, loc=None, ip=None):
+    operands = [pointer.ir_value(loc=loc, ip=ip)]
+    for fragment in (first, second):
+        operands.extend(fragment[i].ir_value(loc=loc, ip=ip) for i in range(4))
+    result = llvm.inline_asm(
+        T.i32(),
+        operands,
+        """{
+            .reg .b32 p0, p1, p2, p3;
+            cvt.rn.bf16x2.f32 p0, $3, $2;
+            cvt.rn.bf16x2.f32 p1, $5, $4;
+            cvt.rn.bf16x2.f32 p2, $7, $6;
+            cvt.rn.bf16x2.f32 p3, $9, $8;
+            stmatrix.sync.aligned.m8n8.x4.shared.b16 [$1], {p0, p1, p2, p3};
+            mov.u32 $0, 0;
+        }""",
+        "=r,r,f,f,f,f,f,f,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(result)
+
+
+@dsl_user_op
 def _store_shared_pair(pointer, lo, hi, *, loc=None, ip=None):
     value = llvm.inline_asm(
         T.i32(),
@@ -263,44 +393,6 @@ def _store_shared_pair(pointer, lo, hi, *, loc=None, ip=None):
         ip=ip,
     )
     return Int32(value)
-
-
-@dsl_user_op
-def _transpose_values2(source, target, mask, *, loc=None, ip=None):
-    result = llvm.inline_asm(
-        T.i32(),
-        [
-            source.ir_value(loc=loc, ip=ip),
-            target.ir_value(loc=loc, ip=ip),
-            mask.ir_value(loc=loc, ip=ip),
-        ],
-        "{ .reg .b32 r0,r1; ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {r0,r1},[$1]; and.b32 r0,r0,$3; and.b32 r1,r1,$3; stmatrix.sync.aligned.m8n8.x2.shared.b16 [$2],{r0,r1}; mov.u32 $0,0; }",
-        "=r,r,r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return Int32(result)
-
-
-@dsl_user_op
-def _transpose_values4(source, target, mask, *, loc=None, ip=None):
-    result = llvm.inline_asm(
-        T.i32(),
-        [
-            source.ir_value(loc=loc, ip=ip),
-            target.ir_value(loc=loc, ip=ip),
-            mask.ir_value(loc=loc, ip=ip),
-        ],
-        "{ .reg .b32 r0,r1,r2,r3; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {r0,r1,r2,r3},[$1]; and.b32 r0,r0,$3; and.b32 r1,r1,$3; and.b32 r2,r2,$3; and.b32 r3,r3,$3; stmatrix.sync.aligned.m8n8.x4.shared.b16 [$2],{r0,r1,r2,r3}; mov.u32 $0,0; }",
-        "=r,r,r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return Int32(result)
 
 
 @dsl_user_op
@@ -328,39 +420,142 @@ def _load_raw_four(pointer, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _store_normalized_four(pointer, x0, x1, x2, x3, *, loc=None, ip=None):
-    value = llvm.inline_asm(
-        T.i32(),
-        [x.ir_value(loc=loc, ip=ip) for x in (pointer, x0, x1, x2, x3)],
-        "{st.shared.v4.f32 [$1],{$2,$3,$4,$5};mov.u32 $0,0;}",
-        "=r,r,f,f,f,f,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
+def _norm_bits(x, *, loc=None, ip=None):
+    value = llvm.bitcast(T.i32(), x.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
     return Int32(value)
+
+
+@dsl_user_op
+def _norm_float(x, *, loc=None, ip=None):
+    value = llvm.bitcast(T.f32(), x.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    return Float32(value)
+
+
+@cute.jit
+def _split_normalizer(norm):
+    bits = _norm_bits(norm)
+    exponent = bits & Int32(0x7F800000)
+    power, gain = norm, Float32(1)
+    if exponent > 0 and exponent < Int32(0x7F800000):
+        power = _norm_float(bits & Int32(-0x00800000))
+        gain = _norm_float((bits & Int32(0x007FFFFF)) | Int32(0x3F800000))
+    return power, gain
+
+
+@cute.jit
+def _store_forward_gram(rows, gains, segments, coefficients, lane: Int32):
+    accumulator = cute.make_rmem_tensor(4, Float32)
+    accumulator.fill(0.0)
+    a_row = (lane % 16) % 12
+    b_row = lane % 8
+    for step in cutlass.range_constexpr(8):
+        col = step * 16
+        a = cute.make_rmem_tensor(4, Int32)
+        b = cute.make_rmem_tensor(2, Int32)
+        a.store(
+            _ldmatrix4(
+                rows.iterator.toint() + (a_row * 136 + (lane // 16) * 8 + col) * 2
+            )
+        )
+        b.store(
+            _ldmatrix2(
+                rows.iterator.toint() + (b_row * 136 + ((lane % 16) // 8) * 8 + col) * 2
+            )
+        )
+        accumulator.store(
+            _mma_bf16(a[0], a[1], a[2], a[3], b[0], b[1], accumulator.load())
+        )
+    for element in cutlass.range_constexpr(4):
+        row = lane // 4 + element // 2 * 8
+        source = lane % 4 * 2 + element % 2
+        if row < 12:
+            target = row
+            if row >= 8:
+                target = row - 4
+            coefficient = Float32(0)
+            if source <= target:
+                coefficient = (
+                    accumulator[element]
+                    * gains[row]
+                    * gains[source]
+                    * segments[target, source]
+                )
+            coefficients[row, source] = coefficient
+
+
+_ROLLING_CTAS_PER_SM = 6
 
 
 class GdnDeferredWYKernel:
     def __init__(
-        self, heads: int, vheads: int, normalize: bool, enable_pdl: bool, tiles: int
+        self,
+        heads: int,
+        vheads: int,
+        normalize: bool,
+        enable_pdl: bool,
+        prepared_lengths: bool,
+        tiles: int,
+        packed_current_qk: bool,
+        flat_checkpoint_tma: bool,
+        retain_replay_keys: bool,
     ):
         self.heads = heads
         self.vheads = vheads
         self.normalize = normalize
         self.enable_pdl = enable_pdl
+        self.prepared_lengths = prepared_lengths
         self.value_tile = 32
-        self.stages = 2
+        self.stages = 3 if tiles > 2 else 2
         self.heads_per_cta = 1
         self.tiles_per_head = 4
         self.tiles = tiles
+        self.packed_current_qk = packed_current_qk
+        self.flat_checkpoint_tma = flat_checkpoint_tma
+        self.retain_replay_keys = retain_replay_keys
         self.consumer_warps = 3
         self.wy_warps = 1
-        self.replay_warps = 2
         self.block_threads = 160
-        self.resident_blocks = 8
+        self.resident_blocks = _ROLLING_CTAS_PER_SM if self.stages == 3 else 8
         self.store_group = 4
+
+    @cute.jit
+    def checkpoint_view(self, tensor):
+        pages = Int64(tensor.shape[0])
+        page_rows = Int64(tensor.stride[0]) // 128
+        if cutlass.const_expr(self.flat_checkpoint_tma):
+            # Exclude the trailing page gap from the addressable span.
+            rows = (pages - 1) * page_rows + self.vheads * 128
+            layout = cute.make_layout((rows, 128), stride=(128, 1))
+        else:
+            layout = cute.make_layout(
+                (tensor.shape[2], tensor.shape[3], tensor.shape[1], tensor.shape[0]),
+                stride=(
+                    tensor.stride[2],
+                    tensor.stride[3],
+                    tensor.stride[1],
+                    tensor.stride[0],
+                ),
+            )
+        return cute.make_tensor(tensor.iterator, layout), (pages, page_rows)
+
+    @cute.jit
+    def checkpoint_tile(
+        self, tensor, geometry, page, head, tile, rows: cutlass.Constexpr
+    ):
+        if cutlass.const_expr(self.flat_checkpoint_tma):
+            pages, page_rows = geometry
+            # Negative or out-of-bounds pages must stay out of the 2-D map,
+            # including when the original request index could exceed int32.
+            bounded_page = page
+            if page < 0:
+                bounded_page = Int64(-1)
+            if page >= pages:
+                bounded_page = pages
+            linear_tile = (
+                bounded_page * (page_rows // rows) + head * (128 // rows) + tile
+            )
+            return cute.local_tile(tensor, (rows, 136), (Int32(linear_tile), 0))
+        return cute.local_tile(tensor, (rows, 136), (tile, 0, head, page))
 
     @cute.jit
     def __call__(
@@ -378,101 +573,103 @@ class GdnDeferredWYKernel:
         atoms, sources = (), ()
         # Q, current K, previous K, current V, previous V.
         for role in cutlass.range_constexpr(5):
-            tensor = qkv_tensors[role]
-            columns = 128 if role < 3 else self.value_tile
-            if cutlass.const_expr(role == 2 or role == 4):
-                source = cute.make_tensor(
-                    tensor.iterator,
+            if cutlass.const_expr(self.packed_current_qk and role == 0):
+                query = qkv_tensors[0]
+                packed = cute.make_tensor(
+                    query.iterator,
                     cute.make_layout(
-                        (
-                            tensor.shape[2],
-                            tensor.shape[4],
-                            tensor.shape[3],
-                            tensor.shape[1],
-                            tensor.shape[0],
-                        ),
+                        (128, self.heads, 2, 4, query.shape[0]),
                         stride=(
-                            tensor.stride[2],
-                            tensor.stride[4],
-                            tensor.stride[3],
-                            tensor.stride[1],
-                            tensor.stride[0],
+                            1,
+                            128,
+                            128 * self.heads,
+                            query.stride[1],
+                            query.stride[0],
                         ),
                     ),
                 )
+                shared = cute.make_layout((128, 1, 2, 4), stride=(1, 128, 128, 256))
+                atom, source = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileG2SOp(), packed, shared, (128, 1, 2, 4)
+                )
+            elif cutlass.const_expr(self.packed_current_qk and role == 1):
+                # The packed request handles both current roles.
+                atom, source = atoms[0], sources[0]
             else:
-                source = cute.make_tensor(
-                    tensor.iterator,
-                    cute.make_layout(
-                        (
-                            tensor.shape[1],
-                            tensor.shape[3],
-                            tensor.shape[2],
-                            tensor.shape[0],
+                tensor = qkv_tensors[role]
+                columns = 128 if role < 3 else self.value_tile
+                if cutlass.const_expr(role == 2 or role == 4):
+                    source = cute.make_tensor(
+                        tensor.iterator,
+                        cute.make_layout(
+                            (
+                                tensor.shape[2],
+                                tensor.shape[4],
+                                tensor.shape[3],
+                                tensor.shape[1],
+                                tensor.shape[0],
+                            ),
+                            stride=(
+                                tensor.stride[2],
+                                tensor.stride[4],
+                                tensor.stride[3],
+                                tensor.stride[1],
+                                tensor.stride[0],
+                            ),
                         ),
-                        stride=(
-                            tensor.stride[1],
-                            tensor.stride[3],
-                            tensor.stride[2],
-                            tensor.stride[0],
+                    )
+                else:
+                    source = cute.make_tensor(
+                        tensor.iterator,
+                        cute.make_layout(
+                            (
+                                tensor.shape[1],
+                                tensor.shape[3],
+                                tensor.shape[2],
+                                tensor.shape[0],
+                            ),
+                            stride=(
+                                tensor.stride[1],
+                                tensor.stride[3],
+                                tensor.stride[2],
+                                tensor.stride[0],
+                            ),
                         ),
-                    ),
+                    )
+                atom, source = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileG2SOp(),
+                    source,
+                    cute.make_layout((4, columns), stride=(columns, 1)),
+                    (4, columns),
                 )
-            atom, source = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileG2SOp(),
-                source,
-                cute.make_layout((4, columns), stride=(columns, 1)),
-                (4, columns),
-            )
             atoms += (atom,)
             sources += (source,)
         h_layout = cute.make_layout((self.value_tile, 136), stride=(136, 1))
-        state_source = cute.make_tensor(
-            state_tensor.iterator,
-            cute.make_layout(
-                (
-                    state_tensor.shape[2],
-                    state_tensor.shape[3],
-                    state_tensor.shape[1],
-                    state_tensor.shape[0],
-                ),
-                stride=(
-                    state_tensor.stride[2],
-                    state_tensor.stride[3],
-                    state_tensor.stride[1],
-                    state_tensor.stride[0],
-                ),
-            ),
-        )
+        state_source, state_geometry = self.checkpoint_view(state_tensor)
         state_atom, state_source = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
             state_source,
             h_layout,
             (self.value_tile, 136),
         )
-        store_source = cute.make_tensor(
-            output_state_tensor.iterator,
-            cute.make_layout(
-                (
-                    output_state_tensor.shape[2],
-                    output_state_tensor.shape[3],
-                    output_state_tensor.shape[1],
-                    output_state_tensor.shape[0],
-                ),
-                stride=(
-                    output_state_tensor.stride[2],
-                    output_state_tensor.stride[3],
-                    output_state_tensor.stride[1],
-                    output_state_tensor.stride[0],
-                ),
-            ),
-        )
+        store_tensor, store_geometry = self.checkpoint_view(output_state_tensor)
+        store_rows = self.value_tile // 2 if self.stages == 3 else self.value_tile
+        store_layout = cute.make_layout((store_rows, 136), stride=(136, 1))
         store_atom, store_source = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(),
-            store_source,
-            h_layout,
-            (self.value_tile, 136),
+            store_tensor,
+            store_layout,
+            (store_rows, 136),
         )
+        if cutlass.const_expr(self.stages == 3):
+            terminal_atom, terminal_source = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileS2GOp(),
+                store_tensor,
+                h_layout,
+                (self.value_tile, 136),
+            )
+        else:
+            terminal_atom, terminal_source = store_atom, store_source
         self.run(
             operands,
             strides,
@@ -482,8 +679,12 @@ class GdnDeferredWYKernel:
             sources,
             state_atom,
             state_source,
+            state_geometry,
             store_atom,
             store_source,
+            terminal_atom,
+            terminal_source,
+            store_geometry,
         ).launch(
             grid=(
                 batch * (self.vheads // self.heads_per_cta) * (4 // self.tiles),
@@ -507,6 +708,7 @@ class GdnDeferredWYKernel:
         sources: tuple,
         state_atom,
         state_source,
+        state_geometry,
         batch: Int32,
         first_hv: Int32,
         index: Int64,
@@ -524,8 +726,8 @@ class GdnDeferredWYKernel:
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     bar, self.value_tile * (136 * 2 + 8 * 2)
                 )
-            state = cute.local_tile(
-                state_source, (self.value_tile, 136), (value_tile, 0, hv, index)
+            state = self.checkpoint_tile(
+                state_source, state_geometry, index, hv, value_tile, self.value_tile
             )
             target = buffers[None, None, stage]
             dst, src = cpasync.tma_partition(
@@ -565,179 +767,75 @@ class GdnDeferredWYKernel:
                 cute.copy(atoms[role], src, dst, tma_bar_ptr=bar)
 
     @cute.jit
-    def prepare_queries(
-        self,
-        q,
-        k,
-        phi,
-        weights,
-        decay,
-        beta,
-        head: cutlass.Constexpr,
-        warp: Int32,
-        lane: Int32,
-    ):
-        values = cute.make_rmem_tensor(4, Float32)
-        for part in cutlass.range_constexpr(4):
-            values[part] = q[warp, lane + part * 32]
-        for reverse in cutlass.range_constexpr(8):
-            token = 7 - reverse
-            weight = Float32(0)
-            if token <= warp + 4:
-                dot = Float32(0)
-                for part in cutlass.range_constexpr(4):
-                    dot += values[part] * k[token, lane + part * 32]
-                for shift in cutlass.range_constexpr(5):
-                    dot += cute.arch.shuffle_sync_bfly(dot, 1 << shift)
-                weight = dot * beta[head, token]
-                for part in cutlass.range_constexpr(4):
-                    values[part] = decay[head, token] * (
-                        values[part] - weight * k[token, lane + part * 32]
-                    )
-            if lane == 0:
-                weights[warp, token] = weight
-        for part in cutlass.range_constexpr(4):
-            phi[warp, lane + part * 32] = values[part]
-        cute.arch.barrier(barrier_id=1, number_of_threads=128)
-
-    @cute.jit
-    def prepare_basis(
-        self,
-        k,
-        decay,
-        beta,
-        head: cutlass.Constexpr,
-        basis,
-        prefixes,
-        warp: Int32,
-        lane: Int32,
-    ):
-        values = cute.make_rmem_tensor(4, Float32)
-        for part in cutlass.range_constexpr(4):
-            values[part] = k[warp, lane + part * 32]
-        for following in cutlass.range_constexpr(4):
-            if following > warp:
-                keys = cute.make_rmem_tensor(4, Float32)
-                projection = Float32(0)
-                for part in cutlass.range_constexpr(4):
-                    keys[part] = k[following, lane + part * 32]
-                    projection += values[part] * keys[part]
-                for shift in cutlass.range_constexpr(5):
-                    projection += cute.arch.shuffle_sync_bfly(projection, 1 << shift)
-                weight = projection * beta[head, following]
-                for part in cutlass.range_constexpr(4):
-                    values[part] = decay[head, following] * (
-                        values[part] - weight * keys[part]
-                    )
-        prefix = Float32(1)
-        for t in cutlass.range_constexpr(4):
-            if t <= warp:
-                prefix *= decay[head, t]
-        if lane == 0:
-            prefixes[warp] = prefix
-        for part in cutlass.range_constexpr(4):
-            basis[warp, lane + part * 32] = beta[head, warp] * values[part]
-        cute.arch.barrier(barrier_id=1, number_of_threads=128)
-
-    @cute.jit
-    def convert_coefficients(self, phi, weights, tid: Int32, k):
-        queries = cute.make_rmem_tensor(4, Float32)
-        keys = cute.make_rmem_tensor(4, Float32)
-        for row in cutlass.range_constexpr(4):
-            queries[row] = phi[row, tid]
-            keys[row] = k[row, tid]
-        replay_keys = cute.make_rmem_tensor(4, Float32)
-        for row in cutlass.range_constexpr(4):
-            replay_keys[row] = k[row + 4, tid]
-        weight = Float32(0)
-        if tid < 64:
-            weight = weights[tid // 8, tid % 8]
-        cute.arch.barrier(barrier_id=1, number_of_threads=128)
-        qp = cute.recast_tensor(phi, cutlass.BFloat16)
-        kp = cute.recast_tensor(k, cutlass.BFloat16)
-        qh = cute.make_tensor(qp.iterator, cute.make_layout((4, 128), stride=(136, 1)))
-        ql = cute.make_tensor(
-            qp.iterator + 4 * 136, cute.make_layout((4, 128), stride=(136, 1))
-        )
-        kh = cute.make_tensor(kp.iterator, cute.make_layout((4, 128), stride=(136, 1)))
-        kl = cute.make_tensor(
-            kp.iterator + 4 * 136, cute.make_layout((4, 128), stride=(136, 1))
-        )
-        for row in cutlass.range_constexpr(4):
-            high = cutlass.BFloat16(queries[row])
-            qh[row, tid] = high
-            ql[row, tid] = cutlass.BFloat16(queries[row] - Float32(high))
-            high = cutlass.BFloat16(keys[row])
-            kh[row, tid] = high
-            kl[row, tid] = cutlass.BFloat16(keys[row] - Float32(high))
-        rh = cute.make_tensor(
-            kp.iterator + 8 * 136, cute.make_layout((128, 4), stride=(4, 1))
-        )
-        rl = cute.make_tensor(
-            kp.iterator + 8 * 136 + 128 * 4, cute.make_layout((128, 4), stride=(4, 1))
-        )
-        for row in cutlass.range_constexpr(4):
-            high = cutlass.BFloat16(replay_keys[row])
-            rh[tid, row] = high
-            rl[tid, row] = cutlass.BFloat16(replay_keys[row] - Float32(high))
-        wp = cute.recast_tensor(weights, cutlass.BFloat16)
-        if tid < 64:
-            high = cutlass.BFloat16(weight)
-            wp.iterator[tid] = high
-            wp.iterator[tid + 64] = cutlass.BFloat16(weight - Float32(high))
-        cute.arch.barrier(barrier_id=1, number_of_threads=128)
-
-    @cute.jit
     def verify(
         self,
         h,
-        v,
-        phi,
-        weights,
+        values,
+        packed,
+        gains,
+        coefficients,
+        prefixes,
+        beta,
         out,
         batch: Int32,
         hv: Int32,
         value_tile: Int32,
-        warp: Int32,
         lane: Int32,
-        predictions,
-        k,
+        accepted: Int32,
+        correction,
+        coefficients_ready,
+        replay_ready,
+        stage_reusable,
     ):
-        qp = cute.recast_tensor(phi, cutlass.BFloat16)
-        kp = cute.recast_tensor(k, cutlass.BFloat16)
-        qh = cute.make_tensor(qp.iterator, cute.make_layout((4, 128), stride=(136, 1)))
-        ql = cute.make_tensor(
-            qp.iterator + 4 * 136, cute.make_layout((4, 128), stride=(136, 1))
-        )
-        kh = cute.make_tensor(kp.iterator, cute.make_layout((4, 128), stride=(136, 1)))
-        kl = cute.make_tensor(
-            kp.iterator + 4 * 136, cute.make_layout((4, 128), stride=(136, 1))
-        )
-        wp = cute.recast_tensor(weights, cutlass.BFloat16)
-        wh = cute.make_tensor(wp.iterator, cute.make_layout((8, 8), stride=(8, 1)))
-        wl = cute.make_tensor(wp.iterator + 64, cute.make_layout((8, 8), stride=(8, 1)))
-        state_products = _mixed_state_product(h, qh, ql, kh, kl, lane)
-        for group in cutlass.range_constexpr(self.value_tile // (16 * self.wy_warps)):
-            value_base = (warp + group * self.wy_warps) * 16
-            vs = cute.make_tensor(
-                v.iterator + value_base * 8, cute.make_layout((16, 8), stride=(8, 1))
-            )
-            state_product = state_products[group]
-            states = cute.make_rmem_tensor(4, Float32)
-            states.store(state_product)
-            result = cute.make_rmem_tensor(4, Float32)
-            result.store(state_product + _dot_bf16_hilo(vs, wh, wl, lane, 8))
-            for element in cutlass.range_constexpr(4):
-                token = (lane % 4) * 2 + element % 2
-                value = value_base + lane // 4 + (element // 2) * 8
-                if token < 4:
-                    out[
-                        ((Int64(batch) * 4 + token) * self.vheads + hv) * 128
-                        + value_tile * self.value_tile
-                        + value
-                    ] = out.element_type(result[element])
+        products = cute.make_rmem_tensor((4, 2, 2), Float32)
+        products.store(_checkpoint_products(h, packed, lane))
+        projected = cute.make_rmem_tensor(12, Float32)
+        projected.store(_projected_checkpoint_rows(products, gains, lane))
+        value = lane // 4 + (lane % 4) * 8
+
+        # State/QK projection is independent of the forward Gram.
+        cute.arch.mbarrier_wait(coefficients_ready, 0)
+        # All tokens of a value row now belong to the same lane.
+        updates = cute.make_rmem_tensor(8, Float32)
+        current_v = cute.make_rmem_tensor(4, Float32)
+        for token in cutlass.range_constexpr(8):
+            if cutlass.const_expr(token == 4):
+                # Finish the current V loads before releasing the stage.
+                for t in cutlass.range_constexpr(4):
+                    current_v[t] = Float32(values[t + 4, value])
+                cute.arch.sync_warp()
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive(replay_ready)
+                    cute.arch.mbarrier_arrive(stage_reusable)
+            u = Float32(0.0)
+            if (token >= 4) | (token < accepted):
+                base_weight = prefixes[token]
+                base_key = Float32(0.0)
+                if base_weight > 0:
+                    base_key = base_weight * projected[token]
+                if cutlass.const_expr(token < 4):
+                    residual = Float32(values[token, value]) - base_key
                 else:
-                    predictions[token - 4, value] = states[element]
+                    residual = current_v[token - 4] - base_key
+                for past_token in cutlass.range_constexpr(token):
+                    residual -= coefficients[token, past_token] * updates[past_token]
+                u = beta[0, token] * residual
+            updates[token] = u
+            if cutlass.const_expr(token < 4):
+                correction[token, value] = u
+            else:
+                q_row = 8 + token - 4
+                result = Float32(0.0)
+                weight = prefixes[token]
+                if weight > 0:
+                    result = weight * projected[q_row]
+                for past_token in cutlass.range_constexpr(token + 1):
+                    result += coefficients[q_row, past_token] * updates[past_token]
+                out[
+                    ((Int64(batch) * 4 + token - 4) * self.vheads + hv) * 128
+                    + value_tile * self.value_tile
+                    + value
+                ] = out.element_type(result)
 
     @cute.jit
     def replay(
@@ -745,20 +843,15 @@ class GdnDeferredWYKernel:
         h,
         v,
         prefixes,
-        state_out,
-        out_stride: Int64,
-        destination: Int64,
         accepted: Int32,
-        hv: Int32,
-        value_tile: Int32,
         warp: Int32,
         lane: Int32,
-        predictions,
-        projections_ready,
-        phase: Int32,
-        k,
+        correction,
+        packed,
+        gains,
+        segments,
+        replay_keys,
     ):
-        cute.arch.mbarrier_wait(projections_ready, phase)
         value = warp * 16 + lane % 16
         first_rank = (lane // 16) * 2
         delta = cute.make_rmem_tensor(2, Float32)
@@ -766,52 +859,82 @@ class GdnDeferredWYKernel:
         for part in cutlass.range_constexpr(2):
             rank = first_rank + part
             if rank < accepted:
-                delta[part] = (
-                    Float32(v[rank, value]) - prefixes[rank] * predictions[rank, value]
-                )
-        # Keep the high and residual halves in the owning warp's value rows.
-        cute.arch.sync_warp()
-        address = v.iterator.toint() + (value * 8 + first_rank) * 2
-        _write_delta_pair(address, address + 4 * 2, delta[0], delta[1])
-        cute.arch.sync_warp()
-        pair = (lane % 2) * 2
+                weight = gains[rank] * segments[3, rank]
+                delta[part] = correction[rank, value] * weight
         row = warp * 16 + lane // 4
-        address = v.iterator.toint() + (row * 8 + pair) * 2
-        if lane % 4 >= 2:
-            address += 4 * 2
-        a0 = _shared_word(address)
-        a1 = _shared_word(address + 8 * 8 * 2)
-        words = cute.recast_tensor(k, cutlass.BFloat16)
-        rh = words.iterator.toint() + 8 * 136 * 2
-        rl = rh + 128 * 4 * 2
+        if cutlass.const_expr(self.stages == 3):
+            a0, a1 = _shuffle_replay_delta(delta[0], delta[1], lane)
+        else:
+            cute.arch.sync_warp()
+            address = v.iterator.toint() + (value * 8 + first_rank) * 2
+            _write_delta_pair(address, address + 4 * 2, delta[0], delta[1])
+            cute.arch.sync_warp()
+            pair = (lane % 2) * 2
+            address = v.iterator.toint() + (row * 8 + pair) * 2
+            if lane % 4 >= 2:
+                address += 4 * 2
+            a0 = _shared_word(address)
+            a1 = _shared_word(address + 8 * 8 * 2)
+        # The K8 operand repeats four exact BF16 keys for the high and
+        # residual correction halves.
+        # Each eight-lane group supplies addresses for one feature block.
+        key_row = packed.iterator.toint() + ((lane % 4) * 136 + (lane // 8) * 8) * 2
         scale = prefixes[3]
         for group in cutlass.range_constexpr(16 // self.store_group):
-            bh = cute.make_rmem_tensor(self.store_group, Int32)
-            bl = cute.make_rmem_tensor(self.store_group, Int32)
+            keys = cute.make_rmem_tensor(self.store_group, Int32)
+            if cutlass.const_expr(self.retain_replay_keys):
+                keys.store(replay_keys[None, group].load())
+            else:
+                keys.store(
+                    _ldmatrix_previous_keys(key_row + group * self.store_group * 8 * 2)
+                )
             accumulators = cute.make_rmem_tensor((4, self.store_group), Float32)
-            for part in cutlass.range_constexpr(self.store_group):
-                block = group * self.store_group + part
-                key = block * 8 + lane // 4
-                bh[part] = _shared_word(rh + (key * 4 + pair) * 2)
-                bl[part] = _shared_word(rl + (key * 4 + pair) * 2)
-                column = block * 8 + (lane % 4) * 2
-                accumulators[0, part] = scale * Float32(h[row, column])
-                accumulators[1, part] = scale * Float32(h[row, column + 1])
-                accumulators[2, part] = scale * Float32(h[row + 8, column])
-                accumulators[3, part] = scale * Float32(h[row + 8, column + 1])
+            if cutlass.const_expr(self.stages == 3):
+                state_row = (
+                    h.iterator.toint()
+                    + ((warp * 16 + lane % 16) * 136 + (lane // 16) * 8) * 2
+                )
+                for pair in cutlass.range_constexpr(self.store_group // 2):
+                    block = group * self.store_group + pair * 2
+                    state_words = cute.make_rmem_tensor(4, Int32)
+                    state_words.store(_ldmatrix4(state_row + block * 8 * 2))
+                    # Each seed word contains the two BF16 columns this lane owns.
+                    for member in cutlass.range_constexpr(2):
+                        part = pair * 2 + member
+                        first = _scale_checkpoint_word(state_words[2 * member], scale)
+                        second = _scale_checkpoint_word(
+                            state_words[2 * member + 1], scale
+                        )
+                        accumulators[0, part] = first[0]
+                        accumulators[1, part] = first[1]
+                        accumulators[2, part] = second[0]
+                        accumulators[3, part] = second[1]
+            else:
+                for part in cutlass.range_constexpr(self.store_group):
+                    block = group * self.store_group + part
+                    column = block * 8 + (lane % 4) * 2
+                    accumulators[0, part] = scale * Float32(h[row, column])
+                    accumulators[1, part] = scale * Float32(h[row, column + 1])
+                    accumulators[2, part] = scale * Float32(h[row + 8, column])
+                    accumulators[3, part] = scale * Float32(h[row + 8, column + 1])
             for part in cutlass.range_constexpr(self.store_group):
                 accumulators[None, part].store(
-                    _mma_bf16(
-                        a0,
-                        a1,
-                        a0,
-                        a1,
-                        bh[part],
-                        bl[part],
-                        accumulators[None, part].load(),
-                    )
+                    _mma_bf16_k8(a0, a1, keys[part], accumulators[None, part].load())
                 )
-            if destination >= 0:
+            if cutlass.const_expr(self.stages == 3):
+                # Each eight-lane group supplies row addresses for one
+                # of the four 8x8 matrices in two K8 output fragments.
+                store_row = warp * 16 + lane % 16
+                for pair in cutlass.range_constexpr(self.store_group // 2):
+                    part = pair * 2
+                    block = group * self.store_group + part + lane // 16
+                    address = h.iterator.toint() + (store_row * 136 + block * 8) * 2
+                    _store_checkpoint_matrices(
+                        address,
+                        accumulators[None, part].load(),
+                        accumulators[None, part + 1].load(),
+                    )
+            else:
                 for part in cutlass.range_constexpr(self.store_group):
                     block = group * self.store_group + part
                     column = block * 8 + (lane % 4) * 2
@@ -828,6 +951,19 @@ class GdnDeferredWYKernel:
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_warp()
 
+    @cute.jit
+    def prefetch_previous_key(self, raw_qk, atom, source, key_head, row, bank, barrier):
+        target = raw_qk[None, None, 2]
+        key = cute.local_tile(source, (4, 128), (0, 0, key_head, row, bank))
+        dst, src = cpasync.tma_partition(
+            atom,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(target, 0, 2),
+            cute.group_modes(key, 0, 2),
+        )
+        cute.copy(atom, src, dst, tma_bar_ptr=barrier)
+
     @cute.kernel
     def run(
         self,
@@ -839,8 +975,12 @@ class GdnDeferredWYKernel:
         sources: tuple,
         state_atom,
         state_source,
+        state_geometry,
         store_atom,
         store_source,
+        terminal_atom,
+        terminal_source,
+        store_geometry,
     ):
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
@@ -868,40 +1008,37 @@ class GdnDeferredWYKernel:
             pending_rows,
             accepts,
             pending_pages,
-            state_out,
             out,
         ) = tensors
-        ast, bst, past, pbst, out_stride, payload_bank_stride, page_bank_stride = (
-            strides
-        )
+        ast, bst, past, pbst, payload_bank_stride, page_bank_stride = strides
         index = Int64(indices[batch])
         code = Int32(pending_rows[batch])
+        if cutlass.const_expr(self.prepared_lengths):
+            prepared_count = Int32(accepts[batch])
         old_row, old_bank = Int32(0), Int32(0)
         accepted, destination = Int32(0), Int64(-1)
-        if code >= 0 and index > 0:
+        if code >= 0 and Int64(code) < Int64(capacity) * 2 and index > 0:
             old_bank = Int32(code >= capacity)
             old_row = code - old_bank * capacity
-            page = Int64(pending_pages[Int64(old_bank) * page_bank_stride + old_row])
-            if page == index:
-                accepted = Int32(accepts[code])
-                if accepted < 0:
-                    accepted = Int32(0)
-                if accepted > 4:
-                    accepted = Int32(4)
-                if accepted > 0:
-                    destination = page
+            if cutlass.const_expr(self.prepared_lengths):
+                accepted = prepared_count
+            else:
+                page = Int64(
+                    pending_pages[Int64(old_bank) * page_bank_stride + old_row]
+                )
+                if page == index:
+                    accepted = Int32(accepts[code])
+            if accepted < 0:
+                accepted = Int32(0)
+            if accepted > 4:
+                accepted = Int32(4)
+            if accepted > 0:
+                destination = index
         smem = cutlass.utils.SmemAllocator()
         raw_qk = smem.allocate_tensor(
             cutlass.BFloat16,
             cute.make_layout((4, 128, 3), stride=(128, 1, 512)),
             byte_alignment=128,
-        )
-        predictions = smem.allocate_tensor(
-            Float32,
-            cute.make_layout(
-                (4, self.value_tile, self.stages),
-                stride=(self.value_tile + 8, 1, 4 * (self.value_tile + 8)),
-            ),
         )
         qk_bar = smem.allocate_tensor(Int64, cute.make_layout(1), byte_alignment=8)
         state = smem.allocate_tensor(
@@ -935,35 +1072,33 @@ class GdnDeferredWYKernel:
         projections_ready = smem.allocate_tensor(
             Int64, cute.make_layout(self.stages), byte_alignment=8
         )
-        gates_ready = smem.allocate_tensor(Int64, cute.make_layout(1), byte_alignment=8)
         coefficients_ready = smem.allocate_tensor(
             Int64, cute.make_layout(1), byte_alignment=8
         )
-        # Raw Q/K is dead once all four warps have loaded their registers.
-        q = cute.make_tensor(
+        normalized_ready = smem.allocate_tensor(
+            Int64, cute.make_layout(1), byte_alignment=8
+        )
+        gates_ready = smem.allocate_tensor(Int64, cute.make_layout(1), byte_alignment=8)
+        packed = smem.allocate_tensor(
+            cutlass.BFloat16,
+            cute.make_layout((12, 136), stride=(136, 1)),
+            byte_alignment=16,
+        )
+        gain = smem.allocate_tensor(Float32, cute.make_layout(12))
+        coefficients = smem.allocate_tensor(
+            Float32, cute.make_layout((12, 8), stride=(8, 1))
+        )
+        segments = smem.allocate_tensor(
+            Float32, cute.make_layout((8, 8), stride=(8, 1))
+        )
+        prefixes = smem.allocate_tensor(Float32, cute.make_layout(8))
+        # The accepted corrections reuse the retired Q/K TMA storage.
+        corrections = cute.make_tensor(
             cute.recast_tensor(raw_qk, Float32).iterator,
-            cute.make_layout((4, 136), stride=(136, 1)),
-        )
-        key_storage = smem.allocate_tensor(
-            Float32, cute.make_layout(8 * 136 + 16), byte_alignment=128
-        )
-        # A single ldmatrix reads four query rows and four retained key rows.
-        # Start the key rows 64 bytes later to use the other half of the banks.
-        k = cute.make_tensor(
-            key_storage.iterator + 16, cute.make_layout((8, 136), stride=(136, 1))
-        )
-        replay_basis = cute.make_tensor(
-            k.iterator + 4 * 136,
-            cute.make_layout((4, 128, 1), stride=(136, 1, 4 * 136)),
-        )
-        prefixes = smem.allocate_tensor(
-            Float32, cute.make_layout((4, 1), stride=(1, 4))
-        )
-        phi = cute.make_tensor(
-            q.iterator, cute.make_layout((4, 136, 1), stride=(136, 1, 4 * 136))
-        )
-        weights = smem.allocate_tensor(
-            Float32, cute.make_layout((8, 8, self.heads_per_cta), stride=(8, 1, 64))
+            cute.make_layout(
+                (4, self.value_tile, self.stages),
+                stride=(self.value_tile + 8, 1, 4 * (self.value_tile + 8)),
+            ),
         )
         decay = smem.allocate_tensor(
             Float32, cute.make_layout((self.heads_per_cta, 8), stride=(8, 1))
@@ -971,17 +1106,12 @@ class GdnDeferredWYKernel:
         beta = smem.allocate_tensor(
             Float32, cute.make_layout((self.heads_per_cta, 8), stride=(8, 1))
         )
-        for item in cutlass.range_constexpr(
-            (64 * self.heads_per_cta + self.block_threads - 1) // self.block_threads
-        ):
-            offset = tid + item * self.block_threads
-            if offset < 64 * self.heads_per_cta:
-                weights[(offset % 64) // 8, offset % 8, offset // 64] = Float32(0)
         if warp == 0:
             with cute.arch.elect_one():
                 cute.arch.mbarrier_init(qk_bar.iterator, 1)
-                cute.arch.mbarrier_init(gates_ready.iterator, 1)
                 cute.arch.mbarrier_init(coefficients_ready.iterator, 1)
+                cute.arch.mbarrier_init(normalized_ready.iterator, 4)
+                cute.arch.mbarrier_init(gates_ready.iterator, 1)
                 for stage in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(bars.iterator + stage, 1)
                     cute.arch.mbarrier_init(
@@ -997,26 +1127,47 @@ class GdnDeferredWYKernel:
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     qk_bar.iterator, 3 * 4 * 128 * 2
                 )
-            for role in cutlass.range_constexpr(3):
-                target = raw_qk[None, None, role]
-                if cutlass.const_expr(role == 2):
-                    source = cute.local_tile(
-                        sources[role], (4, 128), (0, 0, key_head, old_row, old_bank)
+            for role in cutlass.range_constexpr(2):
+                if cutlass.const_expr(self.packed_current_qk and role == 0):
+                    target = cute.make_tensor(
+                        raw_qk.iterator,
+                        cute.make_layout((128, 1, 2, 4), stride=(1, 128, 128, 256)),
                     )
-                else:
+                    source = cute.local_tile(
+                        sources[0], (128, 1, 2, 4), (0, key_head, 0, 0, batch)
+                    )
+                    dst, src = cpasync.tma_partition(
+                        atoms[0],
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(target, 0, 4),
+                        cute.group_modes(source, 0, 4),
+                    )
+                    cute.copy(atoms[0], src, dst, tma_bar_ptr=qk_bar.iterator)
+                elif cutlass.const_expr(not self.packed_current_qk):
+                    target = raw_qk[None, None, role]
                     source = cute.local_tile(
                         sources[role], (4, 128), (0, 0, key_head, batch)
                     )
-                dst, src = cpasync.tma_partition(
-                    atoms[role],
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(target, 0, 2),
-                    cute.group_modes(source, 0, 2),
-                )
-                cute.copy(atoms[role], src, dst, tma_bar_ptr=qk_bar.iterator)
+                    dst, src = cpasync.tma_partition(
+                        atoms[role],
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(target, 0, 2),
+                        cute.group_modes(source, 0, 2),
+                    )
+                    cute.copy(atoms[role], src, dst, tma_bar_ptr=qk_bar.iterator)
+            self.prefetch_previous_key(
+                raw_qk,
+                atoms[2],
+                sources[2],
+                key_head,
+                old_row,
+                old_bank,
+                qk_bar.iterator,
+            )
         for tile in cutlass.range_constexpr(self.stages):
-            if cutlass.const_expr(tile < self.tiles):
+            if cutlass.const_expr(tile < self.tiles and (self.stages < 3 or tile == 0)):
                 self.prefetch(
                     tile,
                     state,
@@ -1026,6 +1177,7 @@ class GdnDeferredWYKernel:
                     sources,
                     state_atom,
                     state_source,
+                    state_geometry,
                     batch,
                     first_hv,
                     index,
@@ -1075,17 +1227,42 @@ class GdnDeferredWYKernel:
             decay[head, token] = cute.math.exp(gate, fastmath=True)
             beta[head, token] = bt
         cute.arch.mbarrier_wait(qk_bar.iterator, 0)
+        if cutlass.const_expr(self.stages == 3):
+            self.prefetch(
+                1,
+                state,
+                raw_v,
+                bars,
+                atoms,
+                sources,
+                state_atom,
+                state_source,
+                state_geometry,
+                batch,
+                first_hv,
+                index,
+                old_row,
+                old_bank,
+                first_value_tile,
+            )
         if warp < 4:
             rq = cute.make_rmem_tensor(4, Float32)
             rk = cute.make_rmem_tensor(4, Float32)
             rp = cute.make_rmem_tensor(4, Float32)
             sum_q, sum_k, sum_p = Float32(0), Float32(0), Float32(0)
-            address = raw_qk.iterator.toint() + (warp * 128 + lane * 4) * 2
+            base = raw_qk.iterator.toint() + lane * 4 * 2
+            prior_address = base + (8 + warp) * 128 * 2
+            if cutlass.const_expr(self.packed_current_qk):
+                address = base + warp * 256 * 2
+                key_address = address + 128 * 2
+            else:
+                address = base + warp * 128 * 2
+                key_address = address + 4 * 128 * 2
             rq.store(_load_raw_four(address))
-            rk.store(_load_raw_four(address + 4 * 128 * 2))
+            rk.store(_load_raw_four(key_address))
             rp.fill(0.0)
             if warp < accepted:
-                rp.store(_load_raw_four(address + 8 * 128 * 2))
+                rp.store(_load_raw_four(prior_address))
             for part in cutlass.range_constexpr(4):
                 sum_q += rq[part] * rq[part]
                 sum_k += rk[part] * rk[part]
@@ -1099,63 +1276,73 @@ class GdnDeferredWYKernel:
                 iq *= cute.math.rsqrt(sum_q + 1e-6, fastmath=True)
                 ik = cute.math.rsqrt(sum_k + 1e-6, fastmath=True)
                 ip = cute.math.rsqrt(sum_p + 1e-6, fastmath=True)
-            # Raw inputs may be overwritten only after every normalization warp
-            # has loaded its complete row into registers.
-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
-            _store_normalized_four(
-                q.iterator.toint() + (warp * 136 + lane * 4) * 4,
-                rq[0] * iq,
-                rq[1] * iq,
-                rq[2] * iq,
-                rq[3] * iq,
-            )
-            _store_normalized_four(
-                k.iterator.toint() + ((warp + 4) * 136 + lane * 4) * 4,
-                rk[0] * ik,
-                rk[1] * ik,
-                rk[2] * ik,
-                rk[3] * ik,
-            )
-            _store_normalized_four(
-                k.iterator.toint() + (warp * 136 + lane * 4) * 4,
-                rp[0] * ip,
-                rp[1] * ip,
-                rp[2] * ip,
-                rp[3] * ip,
-            )
-        cute.arch.sync_threads()
-        # All head coefficients are ready before consumers start independent loops.
-        if warp < 4:
-            for head in cutlass.range_constexpr(self.heads_per_cta):
-                self.prepare_queries(
-                    q,
-                    k,
-                    phi[None, None, head],
-                    weights[None, None, head],
-                    decay,
-                    beta,
-                    head,
-                    warp,
-                    lane,
-                )
-            for head in cutlass.range_constexpr(self.heads_per_cta):
-                self.prepare_basis(
-                    k,
-                    decay,
-                    beta,
-                    head,
-                    replay_basis[None, None, head],
-                    prefixes[None, head],
-                    warp,
-                    lane,
-                )
-            for head in cutlass.range_constexpr(self.heads_per_cta):
-                self.convert_coefficients(
-                    phi[None, None, head], weights[None, None, head], tid, k
-                )
-        cute.arch.sync_threads()
+            power_p, gain_p = _split_normalizer(ip)
+            if cutlass.const_expr(self.normalize):
+                # Keep the rank weight at most one when scaling the
+                # correction. The key carries the inverse power of two.
+                power_p *= 2.0
+                gain_p *= 0.5
+            power_k, gain_k = _split_normalizer(ik)
+            power_q, gain_q = _split_normalizer(iq)
+            for part in cutlass.range_constexpr(4):
+                feature = lane * 4 + part
+                packed[warp, feature] = cutlass.BFloat16(rp[part] * power_p)
+                packed[warp + 4, feature] = cutlass.BFloat16(rk[part] * power_k)
+                packed[warp + 8, feature] = cutlass.BFloat16(rq[part] * power_q)
+            if lane == 0:
+                gain[warp] = gain_p
+                gain[warp + 4] = gain_k
+                gain[warp + 8] = gain_q
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive(normalized_ready.iterator)
+        if warp == self.consumer_warps + 1:
+            cute.arch.sync_warp()
+        if (warp == self.consumer_warps + 1) & (lane < 8):
+            cumulative = Float32(1.0)
+            for step in cutlass.range_constexpr(8):
+                token = 7 - step
+                if token <= lane:
+                    segments[lane, token] = cumulative
+                    cumulative *= decay[0, token]
+                else:
+                    segments[lane, token] = Float32(0.0)
+            prefixes[lane] = cumulative
+        if warp == self.consumer_warps + 1:
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive(gates_ready.iterator)
         if warp == 0:
-            for tile in cutlass.range(self.tiles):
+            cute.arch.mbarrier_wait(normalized_ready.iterator, 0)
+            cute.arch.mbarrier_wait(gates_ready.iterator, 0)
+            _store_forward_gram(packed, gain, segments, coefficients, lane)
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive(coefficients_ready.iterator)
+            if cutlass.const_expr(self.stages == 3):
+                # The third resident tile follows the first two projections.
+                self.prefetch(
+                    2,
+                    state,
+                    raw_v,
+                    bars,
+                    atoms,
+                    sources,
+                    state_atom,
+                    state_source,
+                    state_geometry,
+                    batch,
+                    first_hv,
+                    index,
+                    old_row,
+                    old_bank,
+                    first_value_tile,
+                )
+            if cutlass.const_expr(self.stages == 3):
+                retirement_tiles = self.tiles - self.stages
+            else:
+                retirement_tiles = self.tiles
+            for tile in cutlass.range(retirement_tiles):
                 stage = tile % self.stages
                 head = tile // self.tiles_per_head
                 value_tile = first_value_tile + tile % self.tiles_per_head
@@ -1163,23 +1350,28 @@ class GdnDeferredWYKernel:
                 cute.arch.mbarrier_wait(
                     free_bars.iterator + stage, (tile // self.stages) % 2
                 )
-                if destination >= 0:
-                    target = cute.local_tile(
-                        store_source,
-                        (self.value_tile, 136),
-                        (value_tile, 0, hv, destination),
-                    )
-                    shared, target = cpasync.tma_partition(
-                        store_atom,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(state[None, None, stage], 0, 2),
-                        cute.group_modes(target, 0, 2),
-                    )
-                    with cute.arch.elect_one():
-                        cute.copy(store_atom, shared, target)
-                        cute.arch.cp_async_bulk_commit_group()
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                if cutlass.const_expr(self.stages != 3):
+                    if destination >= 0:
+                        target = self.checkpoint_tile(
+                            store_source,
+                            store_geometry,
+                            destination,
+                            hv,
+                            value_tile,
+                            self.value_tile,
+                        )
+                        shared, target = cpasync.tma_partition(
+                            store_atom,
+                            0,
+                            cute.make_layout(1),
+                            cute.group_modes(state[None, None, stage], 0, 2),
+                            cute.group_modes(target, 0, 2),
+                        )
+                        with cute.arch.elect_one():
+                            cute.copy(store_atom, shared, target)
+                            cute.arch.cp_async_bulk_commit_group()
+                            if tile + self.stages < self.tiles:
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
                 if tile + self.stages < self.tiles:
                     self.prefetch(
                         tile + self.stages,
@@ -1190,6 +1382,7 @@ class GdnDeferredWYKernel:
                         sources,
                         state_atom,
                         state_source,
+                        state_geometry,
                         batch,
                         first_hv,
                         index,
@@ -1197,10 +1390,42 @@ class GdnDeferredWYKernel:
                         old_bank,
                         first_value_tile,
                     )
-            with cute.arch.elect_one():
-                cute.arch.cp_async_bulk_wait_group(0)
+            if cutlass.const_expr(self.stages == 3):
+                if destination >= 0:
+                    # Each terminal slab is now immutable. The existing
+                    # consumer barrier publishes both halves before one store.
+                    for tile in cutlass.range(retirement_tiles, self.tiles):
+                        stage = tile % self.stages
+                        cute.arch.mbarrier_wait(
+                            free_bars.iterator + stage, (tile // self.stages) % 2
+                        )
+                        hv = first_hv + tile // self.tiles_per_head
+                        value_tile = first_value_tile + tile % self.tiles_per_head
+                        target = self.checkpoint_tile(
+                            terminal_source,
+                            store_geometry,
+                            destination,
+                            hv,
+                            value_tile,
+                            self.value_tile,
+                        )
+                        shared, target = cpasync.tma_partition(
+                            terminal_atom,
+                            0,
+                            cute.make_layout(1),
+                            cute.group_modes(state[None, None, stage], 0, 2),
+                            cute.group_modes(target, 0, 2),
+                        )
+                        with cute.arch.elect_one():
+                            cute.copy(terminal_atom, shared, target)
+                            cute.arch.cp_async_bulk_commit_group()
+                    with cute.arch.elect_one():
+                        cute.arch.cp_async_bulk_wait_group(0)
+            else:
+                with cute.arch.elect_one():
+                    cute.arch.cp_async_bulk_wait_group(0)
         elif warp < 1 + self.wy_warps:
-            wy_warp = warp - 1
+            cute.arch.mbarrier_wait(normalized_ready.iterator, 0)
             for tile in cutlass.range(self.tiles):
                 stage = tile % self.stages
                 head = tile // self.tiles_per_head
@@ -1209,103 +1434,105 @@ class GdnDeferredWYKernel:
                 cute.arch.mbarrier_wait(
                     bars.iterator + stage, (tile // self.stages) % 2
                 )
-                if wy_warp == 0:
-                    token = (lane % 4) * 2
-                    mask = Int32(0)
-                    if (token >= 4) | (token < accepted):
-                        mask = mask | Int32(65535)
-                    if (token + 1 >= 4) | (token + 1 < accepted):
-                        mask = mask | Int32(-65536)
-                    if cutlass.const_expr(self.value_tile == 16):
-                        source = (
-                            raw_v.iterator.toint()
-                            + (
-                                stage * 8 * self.value_tile
-                                + (lane % 8) * self.value_tile
-                                + ((lane % 16) // 8) * 8
-                            )
-                            * 2
-                        )
-                        target = (
-                            values.iterator.toint()
-                            + (stage * 8 * self.value_tile + (lane % 16) * 8) * 2
-                        )
-                        _transpose_values2(source, target, mask)
-                    else:
-                        for chunk in cutlass.range_constexpr(self.value_tile // 32):
-                            source = (
-                                raw_v.iterator.toint()
-                                + (
-                                    stage * 8 * self.value_tile
-                                    + (lane % 8) * self.value_tile
-                                    + (lane // 8) * 8
-                                    + chunk * 32
-                                )
-                                * 2
-                            )
-                            target = (
-                                values.iterator.toint()
-                                + (
-                                    stage * 8 * self.value_tile
-                                    + (lane + chunk * 32) * 8
-                                )
-                                * 2
-                            )
-                            _transpose_values4(source, target, mask)
-                if cutlass.const_expr(self.wy_warps == 1):
-                    cute.arch.sync_warp()
-                else:
-                    cute.arch.barrier(
-                        barrier_id=2, number_of_threads=32 * self.wy_warps
-                    )
+
                 self.verify(
                     state[None, None, stage],
-                    values[None, None, stage],
-                    phi[None, None, head],
-                    weights[None, None, head],
+                    raw_v[None, None, stage],
+                    packed,
+                    gain,
+                    coefficients,
+                    prefixes,
+                    beta,
                     out,
                     batch,
                     hv,
                     value_tile,
-                    wy_warp,
                     lane,
-                    predictions[None, None, stage],
-                    k,
+                    accepted,
+                    corrections[None, None, stage],
+                    coefficients_ready.iterator,
+                    projections_ready.iterator + stage,
+                    free_bars.iterator + stage,
                 )
-                cute.arch.sync_warp()
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive(projections_ready.iterator + stage)
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive(free_bars.iterator + stage)
         elif warp < 1 + self.consumer_warps:
             replay_warp = warp - 1 - self.wy_warps
+            cute.arch.mbarrier_wait(normalized_ready.iterator, 0)
+            if cutlass.const_expr(self.retain_replay_keys):
+                # Key fragments belong to the head, so every value tile can
+                # consume the same four fragments after normalized_ready.
+                replay_keys = cute.make_rmem_tensor(
+                    (self.store_group, 16 // self.store_group), Int32
+                )
+                if destination >= 0:
+                    key_row = (
+                        packed.iterator.toint()
+                        + ((lane % 4) * 136 + (lane // 8) * 8) * 2
+                    )
+                    for group in cutlass.range_constexpr(16 // self.store_group):
+                        replay_keys[None, group].store(
+                            _ldmatrix_previous_keys(
+                                key_row + group * self.store_group * 8 * 2
+                            )
+                        )
+            else:
+                replay_keys = None
             for tile in cutlass.range(self.tiles):
                 stage = tile % self.stages
-                head = tile // self.tiles_per_head
-                value_tile = first_value_tile + tile % self.tiles_per_head
-                hv = first_hv + head
                 cute.arch.mbarrier_wait(
                     bars.iterator + stage, (tile // self.stages) % 2
                 )
-                self.replay(
-                    state[None, None, stage],
-                    values[None, None, stage],
-                    prefixes[None, head],
-                    state_out,
-                    out_stride,
-                    destination,
-                    accepted,
-                    hv,
-                    value_tile,
-                    replay_warp,
-                    lane,
-                    predictions[None, None, stage],
-                    projections_ready.iterator + stage,
-                    (tile // self.stages) % 2,
-                    k,
+                cute.arch.mbarrier_wait(
+                    projections_ready.iterator + stage, (tile // self.stages) % 2
                 )
+                if destination >= 0:
+                    self.replay(
+                        state[None, None, stage],
+                        values[None, None, stage],
+                        prefixes,
+                        accepted,
+                        replay_warp,
+                        lane,
+                        corrections[None, None, stage],
+                        packed,
+                        gain,
+                        segments,
+                        replay_keys,
+                    )
+                    if cutlass.const_expr(self.stages == 3):
+                        if tile + self.stages < self.tiles:
+                            rows = self.value_tile // 2
+                            value_tile = first_value_tile + tile % self.tiles_per_head
+                            hv = first_hv + tile // self.tiles_per_head
+                            source = cute.make_tensor(
+                                state[None, None, stage].iterator
+                                + replay_warp * rows * 136,
+                                cute.make_layout((rows, 136), stride=(136, 1)),
+                            )
+                            target = self.checkpoint_tile(
+                                store_source,
+                                store_geometry,
+                                destination,
+                                hv,
+                                value_tile * 2 + replay_warp,
+                                rows,
+                            )
+                            shared, target = cpasync.tma_partition(
+                                store_atom,
+                                0,
+                                cute.make_layout(1),
+                                cute.group_modes(source, 0, 2),
+                                cute.group_modes(target, 0, 2),
+                            )
+                            with cute.arch.elect_one():
+                                cute.copy(store_atom, shared, target)
+                                cute.arch.cp_async_bulk_commit_group()
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(free_bars.iterator + stage)
+            if cutlass.const_expr(self.stages == 3):
+                if destination >= 0:
+                    with cute.arch.elect_one():
+                        cute.arch.cp_async_bulk_wait_group(0)
 
 
 _COMPILED: dict[tuple, dict[tuple, object]] = {}
@@ -1352,7 +1579,12 @@ def launch_gdn_deferred_wy(
     if initial_state.data_ptr() % 16 or row_stride * initial_state.element_size() % 16:
         raise ValueError("pending replay requires 16-byte aligned state rows")
 
-    capacity = pending.steps.shape[1]
+    capacity = pending.payload.shape[2] // tokens
+    prepared_lengths = pending.steps.shape[0] == 1
+    # The banked convolution and this replay kernel share the execution stream.
+    # Use a completion dependency on both sides of replay while other ops keep PDL.
+    pdl = pdl_enabled() and not isinstance(pending, GdnConvolutionPendingReplay)
+    flat_checkpoint_tma = False
     out = q.new_empty((batch, 4, vheads, 128))
     state = from_dlpack(initial_state, assumed_align=16).mark_layout_dynamic(
         leading_dim=3
@@ -1369,8 +1601,37 @@ def launch_gdn_deferred_wy(
         )
     ):
         kernel = GdnDeferredWYKernel
-        tile_configs = ((1,), (4,))
-        tile_config = (1,) if batch * vheads < 768 else (4,)
+        packed = (4, True)
+        tile_configs = ((1, False), (4, False), packed)
+        head_ctas = batch * vheads
+        if head_ctas < 768:
+            tile_config = (1, False)
+        else:
+            packed_current_qk = (
+                q.dtype == k.dtype == torch.bfloat16
+                and q.stride() == k.stride()
+                and q.stride(2) == 128
+                and q.stride(1) >= 2 * heads * 128
+                and q.stride(0) >= 4 * q.stride(1)
+                and k.data_ptr() - q.data_ptr() == heads * 128 * q.element_size()
+                and q.untyped_storage().data_ptr() == k.untyped_storage().data_ptr()
+            )
+            tile_config = (4, packed_current_qk)
+        single_wave = head_ctas <= _ROLLING_CTAS_PER_SM * current_platform().sm_count
+        retain_replay_keys = prepared_lengths and single_wave and tile_config == packed
+        # Bound the signed flat tile coordinate before narrowing it in device code.
+        state_pages = initial_state.shape[0]
+        flat_checkpoint_tma = (
+            state_pages > 0
+            and row_stride % (32 * 128) == 0
+            and state_pages * (row_stride // 128) < 2**31
+        )
+        tile_configs = tuple(
+            (*config, flat_checkpoint_tma, False) for config in tile_configs
+        )
+        if prepared_lengths:
+            tile_configs += ((*packed, flat_checkpoint_tma, True),)
+        tile_config = (*tile_config, flat_checkpoint_tma, retain_replay_keys)
         width = pending.payload.shape[-1]
         bank_stride = pending.payload.stride(0)
         layer_offset = (
@@ -1402,13 +1663,11 @@ def launch_gdn_deferred_wy(
             pending.rows,
             pending.steps,
             pending.pages[:, pending.layer],
-            initial_state,
             out,
         )
         strides = tuple(tuple(Int64(s) for s in x.stride()) for x in (a, b)) + (
             (Int64(4 * width), Int64(width), Int64(1)),
             (Int64(4 * width), Int64(width), Int64(1)),
-            Int64(row_stride),
             Int64(bank_stride),
             Int64(pending.pages.stride(0)),
         )
@@ -1460,12 +1719,12 @@ def launch_gdn_deferred_wy(
         )
         for x in tensors
     )
-    pdl = pdl_enabled()
-    kernel_config = (heads, vheads, use_qk_l2norm, pdl)
+    kernel_config = (heads, vheads, use_qk_l2norm, pdl, prepared_lengths)
     key = (
         kernel,
         q.device.index,
         *kernel_config,
+        flat_checkpoint_tma,
         tuple(x.dtype for x in tensors),
     )
     stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
@@ -1482,8 +1741,8 @@ def launch_gdn_deferred_wy(
         if key not in _COMPILED:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("deferred GDN WY must be warmed before capture")
-            # Warm both fixed tile counts together. Small batches need more
-            # CTAs to occupy the GPU, without specializing on their row counts.
+            # Warm all fixed tile layouts together. Runtime changes to batch
+            # size or packed input storage reuse compiled functions.
             _COMPILED[key] = {
                 config: cute.compile(kernel(*kernel_config, *config), *args)
                 for config in tile_configs

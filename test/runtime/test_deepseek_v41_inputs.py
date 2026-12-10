@@ -910,7 +910,10 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None
     executor._active_multimodal_context = None
-    executor.prefill_graph = SimpleNamespace(select_buckets=lambda ctx, mm: None)
+    executor.prefill_graph = SimpleNamespace(
+        select_buckets=lambda ctx, mm: None,
+        eager_padded_rows=lambda ctx, mm, kwargs: None,
+    )
     ctx = SimpleNamespace(
         input_num_tokens=num_tokens, forward_mode=mode, bs=1, query_shard=None
     )
@@ -1024,6 +1027,8 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.drafter = None
     executor.full_vocab_topk = None
     executor._samples_from_vocab_shard = False
+    executor.attn_backend = SimpleNamespace(warmup_prefill_kernels=lambda: None)
+    executor.draft_attn_backend = None
     pg = PrefillGraph.__new__(PrefillGraph)
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.config = executor.config
@@ -1033,6 +1038,11 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     pg.dp_size = 1
     pg.drafter = None
+    executor.token_to_kv_pool = pg.token_to_kv_pool
+    executor.draft_token_to_kv_pool = None
+    executor.sampling_backend = SimpleNamespace(
+        warmup_sampling_offsets=lambda valid_cache_lengths: None
+    )
     executor.prefill_graph = pg
     monkeypatch.setattr(model_executor, "autotune", tuner)
     monkeypatch.setattr(

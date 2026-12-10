@@ -37,71 +37,141 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  select:
-    name: Check Ascend NPU ARM changes
-    if: |
-      (github.repository == 'lightseekorg/tokenspeed' ||
-       github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY) &&
-      github.event.deleted != true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      should_run: ${{ steps.changes.outputs.should_run }}
-      reason: ${{ steps.changes.outputs.reason }}
-      matrix: ${{ steps.scan.outputs.matrix || '{"include":[]}' }}
-    steps:
-      - name: Check out event commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Select operator tests
-        id: changes
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py
-          python3 -B test/ci_system/npu/changes.py \
-            --repo-root "$GITHUB_WORKSPACE" \
-            --manifest test/ci/npu/manifest.json \
-            --event-name "$GITHUB_EVENT_NAME" \
-            --event-path "$GITHUB_EVENT_PATH" \
-            --repository "$GITHUB_REPOSITORY" \
-            --github-output "$GITHUB_OUTPUT" \
-            | tee "$RUNNER_TEMP/npu-change-selection.json"
-
-      - name: Scan shared CI tasks
-        id: scan
-        if: steps.changes.outputs.should_run == 'true'
-        run: |
-          python3 -m pip install PyYAML==6.0.3
-          case "$GITHUB_EVENT_NAME" in
-            pull_request) trigger=per-commit ;;
-            push) trigger=post-submit ;;
-            workflow_dispatch) trigger=manual ;;
-            *) exit 1 ;;
-          esac
-          matrix=$(python3 -B test/ci_system/pipeline.py scan \
-            --repo-root "$GITHUB_WORKSPACE" --runner-group npu \
-            --workflow-stage unit-test --trigger "$trigger")
-          echo "$matrix" | jq -e '.include | length > 0' >/dev/null
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
-  npu:
-    name: Ascend NPU ARM operator tests
-    needs: select
+  plan:
+    # test/ci/npu/manifest.json selects the operator tests, and plan.py's NPU
+    # model paths select the model tests.
     # Fork pull_request runs do not receive repository configuration variables.
     if: |
       (github.repository == 'lightseekorg/tokenspeed' ||
-       vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true') &&
-      needs.select.outputs.should_run == 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    uses: ./.github/workflows/run-ci-task-matrix.yml
-    with:
-      matrix: ${{ needs.select.outputs.matrix }}
-      install_tokenspeed_mla_from_source: ${{ 'false' }}
-      checkout_ref: ${{ github.sha }}
-      timeout_minutes: 60
+       (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
+        vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
+      github.event.deleted != true
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      unit_test_matrix: ${{ steps.plan.outputs.unit_test_matrix }}
+      unit_test_has_tasks: ${{ steps.plan.outputs.unit_test_has_tasks }}
+      model_test_matrix: ${{ steps.plan.outputs.model_test_matrix }}
+      model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Test the NPU change selection
+        run: python3 -B -m unittest discover -s test/ci_system/npu -p test_changes.py
+
+      - name: Plan tasks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 test/ci_system/plan.py --runner-group npu --stages unit-test model-test
+          --selector npu --model-multi-node exclude
+
+  unit-test:
+    name: unit-test / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.unit_test_has_tasks == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-npu
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          checkout-ref: ${{ github.sha }}
+          npu-repository: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
+
+  model-test:
+    name: model-test / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: [plan, unit-test]
+    if: |
+      !cancelled() &&
+      needs.plan.outputs.model_test_has_tasks == 'true' &&
+      (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-npu
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          checkout-ref: ${{ github.sha }}
+          npu-repository: ${{ vars.TOKENSPEED_NPU_CI_REPOSITORY }}
+
+  # The default-branch ruleset requires a check named `finish`. A stage that
+  # has tasks must succeed; a stage without tasks may only be skipped.
+  finish:
+    if: |
+      always() &&
+      ((github.repository == 'lightseekorg/tokenspeed' ||
+         (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
+          vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
+        github.event.deleted != true)
+    needs: [plan, unit-test, model-test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Finish
+        env:
+          PLAN: ${{ needs.plan.result }}
+          UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ needs.unit-test.result }}
+          MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ needs.model-test.result }}
+        run: |
+          if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
+            echo "plan did not finish successfully: result=$PLAN"
+            exit 1
+          fi
+          for stage in UNIT_TEST MODEL_TEST; do
+            expected=${!stage%%:*}
+            result=${!stage#*:}
+            if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
+              echo "$stage did not finish successfully: has_tasks=$expected result=$result"
+              exit 1
+            fi
+          done
+          echo "PR Test finished."

@@ -83,7 +83,7 @@ logger = logging.getLogger(__name__)
 
 _MULTIMEM_AR_MIN_TOKENS = 1024
 
-_IRIS_MAX_TOKENS = 8192
+_IRIS_MAX_TOKENS = 16384
 _IRIS_ATTN_PRODUCER_DIRECT_MIN_TOKENS = 16
 # Stays above the Iris K3 fused decode rows: a sharded prefix turns off the
 # replicated mix and gather tail.
