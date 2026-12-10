@@ -2456,7 +2456,7 @@ class DeepseekV41Attention(nn.Module):
             scale_layout=self._q_scale_layout(None, False),
             return_normalized=indexer is not None and not index_fp8,
             override=None,
-            solution="triton",
+            solution=self._q_norm_quant_solution,
             plan=self._q_norm_quant_plan,
         )
         out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
