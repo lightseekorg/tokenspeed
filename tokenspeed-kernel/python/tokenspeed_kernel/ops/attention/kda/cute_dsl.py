@@ -149,6 +149,19 @@ def cutedsl_kda_nvidia_segment_paged_prefill(
     serves every shape the serial chain does with the same plan and traits.
     Exact-length calls decide from their host lengths; a capacity shape, which
     replays other lengths, decides from its shape.
+
+    Args:
+        capacity: The capacity shape a captured prefill replays, or None for an
+            exact-length call.
+        plan: The per-forward KDA prefill plan, holding the segment schedule.
+        plan_layer: This layer's index into the plan's per-layer state.
+        **kwargs: The serial chain's inputs, passed through unchanged: ``q``,
+            ``k``, ``v``, the gate and beta inputs, the initial state and
+            ``cu_seqlens`` with its host copy ``cu_seqlens_cpu``.
+
+    Returns:
+        The prefill output and each sequence's final state, as the serial
+        chain returns them.
     """
     q = kwargs["q"]
     splits = kda_segment_scan_splits(

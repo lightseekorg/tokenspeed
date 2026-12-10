@@ -45,8 +45,9 @@ public wrapper's in-place state updates and persistent GPU scratch.
 The decomposed chain walks each sequence's 16-token chunks serially with one
 CTA per head and value half, so a lone long prefill fills few SMs.
 `cutedsl_kda_nvidia_segment_paged_prefill` ranks above it and splits a batch
-when one such wave has room for three pseudo-sequences beyond the batch's own
-(`kda_segment_slots`) and the token extent is at least 2048. The plan refresh
+when one such wave has room for at least three more scans than the unsplit
+batch runs, one scan per sequence or segment walk (`kda_segment_slots`), and the
+token extent is at least 2048. The plan refresh
 splits the longest sequences at 128-token multiples into segments of at least
 512 tokens, only where that shortens the longest segment. Exact-length calls
 mirror that rule on their host boundaries (`kda_segment_scan_splits`) and run
@@ -60,8 +61,11 @@ from identity state with zero values (the transition `Phi`, outputs `O_i`);
 identity scans sit at rows past the value tensor's extent, which TMA reads as
 zeros, and write their outputs past it in a twice-as-tall output buffer. Their
 initial states are built on a side stream beside the prep kernel. One finish
-launch chains `S_{j+1} = S_j Phi_j + Psi_j` in TF32 and adds `O_i S_j^T` (BF16
-`S_j`, as the chain rounds S for its outputs) to `O_z`. Its CTAs take work by
+launch chains <i>S</i><sub><i>j</i>+1</sub> = <i>S</i><sub><i>j</i></sub>
+<i>Φ</i><sub><i>j</i></sub> + <i>Ψ</i><sub><i>j</i></sub> in TF32 and adds
+<i>O</i><sub><i>i</i></sub> <i>S</i><sub><i>j</i></sub><sup>T</sup> (with
+<i>S</i><sub><i>j</i></sub> in BF16, as the chain rounds S for its outputs) to
+<i>O</i><sub><i>z</i></sub>. Its CTAs take work by
 arrival ticket, so combine items are claimed before the fixup tiles that wait
 on them whatever order CTAs start in; a fixup waits only for its own segment's
 state, and a wait past two seconds traps. The ticket and ready counts live in
