@@ -1231,11 +1231,19 @@ class ModelExecutor:
         captures every graph.
         """
         workspace_pool(self.device).freeze()
+        counter = self.attn_backend.step_counter
         # Eager and prefill-only boots still validate their managed weights and KV.
         with (
-            contextlib.nullcontext()
-            if self.forward_step.disable and self.prefill_graph.disable
-            else freeze_gc(self.config.enable_cudagraph_gc)
+            (
+                contextlib.nullcontext()
+                if self.forward_step.disable and self.prefill_graph.disable
+                else freeze_gc(self.config.enable_cudagraph_gc)
+            ),
+            (
+                counter.pause_publication()
+                if counter is not None
+                else contextlib.nullcontext()
+            ),
         ):
             if not self.forward_step.disable:
                 self.forward_step.capture(entries=entries, observer=observer)

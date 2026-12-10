@@ -2980,7 +2980,9 @@ def _arm_layerwise_streaming(server_args, executor, kv_transfer, gpu_id: int) ->
         return
     from tokenspeed.runtime.pd.utils import StepCounter
 
-    step_counter = StepCounter(executor.device, gpu_id)
+    step_counter = StepCounter.create(
+        executor.device, gpu_id, memory_saver_adapter=executor.memory_saver_adapter
+    )
     executor.attn_backend.register_step_counter(step_counter)
     if executor.draft_attn_backend is not None:
         executor.register_draft_final_step_counter(step_counter)

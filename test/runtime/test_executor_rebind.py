@@ -31,6 +31,7 @@ from unittest.mock import Mock
 # Executed as a script by run_ci_suite: the test dir must be importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
+import torch  # noqa: E402
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
@@ -38,6 +39,7 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 from tokenspeed.runtime.execution import model_executor as module  # noqa: E402
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
+from tokenspeed.runtime.pd.utils import StepCounter  # noqa: E402
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
     TorchMemorySaverAdapter,
 )
@@ -204,28 +206,41 @@ def test_a_block_drafter_is_rechecked_against_the_targets_new_pool(
     assert [e for e in log if e[0] == "check"] == [("check", "draft model", target)]
 
 
+@pytest.mark.parametrize("layerwise", [False, True])
 def test_capture_hands_both_owners_the_entries_and_the_drafter_its_window(
-    monkeypatch,
+    monkeypatch, layerwise
 ):
     seen = []
+    # Only replace device/pinned allocation; exercise the real publication logic.
+    counter = StepCounter.__new__(StepCounter)
+    counter._publication_paused = False
+    counter.d_ready_cache_step = torch.tensor(0, dtype=torch.int64)
+    counter.h_ready_cache_step = torch.tensor(0, dtype=torch.int64)
+
+    def capture(event):
+        seen.append(event)
+        if layerwise:
+            counter.record_cache()
+
     executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attn_backend = Mock(step_counter=counter if layerwise else None)
     executor.device = "cuda"
     executor.config = SimpleNamespace(enable_cudagraph_gc=False)
     executor.forward_step = SimpleNamespace(
         disable=False,
         stream="stream",
-        capture=lambda *, entries, observer: seen.append(("decode", entries, observer)),
+        capture=lambda *, entries, observer: capture(("decode", entries, observer)),
     )
     executor.prefill_graph = SimpleNamespace(
         disable=False,
         capture_buckets=[16],
-        capture=lambda wrapper, *, entries, observer: seen.append(
+        capture=lambda wrapper, *, entries, observer: capture(
             ("prefill", entries, observer, wrapper)
         ),
     )
     executor.drafter = SimpleNamespace(
         captures_prefill_graph=True,
-        capture_prefill_graph=lambda stream, window: seen.append(
+        capture_prefill_graph=lambda stream, window: capture(
             ("drafter", stream, window)
         ),
         extend_graph_plan=lambda token_buckets: {},
@@ -242,10 +257,14 @@ def test_capture_hands_both_owners_the_entries_and_the_drafter_its_window(
         ("prefill", 3, observer, executor.forward_step),
         ("drafter", "stream", "window:prefill:drafter"),
     ]
+    assert counter.d_ready_cache_step.item() == counter.h_ready_cache_step.item() == 0
+    counter.record_cache()
+    assert counter.h_ready_cache_step.item() == 1
 
 
 def test_graphless_ascend_startup_checks_model_and_kv_ownership(monkeypatch):
     executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attn_backend = Mock(step_counter=None)
     executor.device = "npu"
     executor.config = SimpleNamespace(enable_memory_saver=True)
     executor.forward_step = SimpleNamespace(disable=True, graphs={})

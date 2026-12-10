@@ -21,7 +21,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1057,6 +1059,64 @@ def test_the_draft_residual_buffer_is_reused_and_recleared() -> None:
     assert second.data_ptr() == first.data_ptr()
     assert second.shape == (2, 8)
     assert not second.any()
+
+
+def _check_draft_residual_release_and_growth():
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    global_server_args_dict["enable_memory_saver"] = True
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # The residual owner needs no model parameters for this allocation path.
+    model = DFlashDraftModel.__new__(DFlashDraftModel)
+    model._residual_buffer = None
+    previous_address = None
+    for rows in (2, 4, 8):
+        with saver.named_region("executor_inputs"):
+            template = torch.ones(rows, 8, device="cuda")
+        residual = model._zeroed_residual(template)
+        address = residual.data_ptr()
+        assert address != previous_address
+        residual.fill_(7)
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert (
+            sum(
+                segment["total_size"]
+                for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == torch.cuda.current_device()
+                and tuple(segment["segment_pool_id"]) == (0, 0)
+            )
+            == 0
+        )
+        saver.resume(tag="weights")
+        assert model._residual_buffer.data_ptr() == address
+        assert torch.all(residual == 7)
+        cleared = model._zeroed_residual(template)
+        assert cleared.data_ptr() == address and not cleared.any()
+        previous_address = address
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_draft_residual_release_restores_lazy_and_grown_buffers():
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                "import os, runpy, sys; "
+                "runpy.run_path(sys.argv[1])['_check_draft_residual_release_and_growth'](); "
+                "os._exit(0)",
+                str(Path(__file__).resolve()),
+            ],
+            check=True,
+            timeout=180,
+        )
 
 
 @pytest.mark.parametrize(
