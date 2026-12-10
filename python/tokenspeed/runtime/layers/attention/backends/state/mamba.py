@@ -103,7 +103,10 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
 )
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
-from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    LinearAttnConfig,
+    tree_node_state_nodes,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
@@ -690,15 +693,12 @@ class MambaAttnBackend(AttentionBackend):
                     num_householder=n,
                     decay_lower_bound=self._decay_lower_bound,
                 )
-            if (
-                self.draft_tree
-                and self._tree_node_state_workspace
-                and gdn_tree_verify_needs_node_states(
-                    draft_token_num, state_dtype=ssm.dtype, q_dtype=self.dtype
-                )
-            ):
+            node_state_nodes = tree_node_state_nodes(
+                draft_token_num, state_dtype=ssm.dtype, q_dtype=self.dtype
+            )
+            if self.draft_tree and self._tree_node_state_workspace and node_state_nodes:
                 self._tree_node_states = torch.zeros(
-                    (max_bs, draft_token_num, *ssm.shape[1:]),
+                    (max_bs, node_state_nodes, *ssm.shape[1:]),
                     dtype=ssm.dtype,
                     device=ssm.device,
                 )
@@ -891,12 +891,17 @@ class MambaAttnBackend(AttentionBackend):
 
     def _verify_node_states(self, bs: int, nodes: int) -> torch.Tensor | None:
         """Per-node recurrent states a ``nodes``-node tree verify writes, or
-        None where its kernel needs none (or the workspace is off)."""
+        None where its kernel needs none (or the workspace is off): the
+        workspace's leading ``bs * nodes`` rows as ``[bs, nodes, ...]``."""
         if self._tree_node_states is None or not gdn_tree_verify_needs_node_states(
             nodes, state_dtype=self._tree_node_states.dtype, q_dtype=self.dtype
         ):
             return None
-        return self._tree_node_states[:bs]
+        states = self._tree_node_states
+        assert nodes <= states.shape[1], (nodes, tuple(states.shape))
+        return states.view(-1, *states.shape[2:])[: bs * nodes].view(
+            bs, nodes, *states.shape[2:]
+        )
 
     def _verify_kernel_traits(self, verify_tokens: int) -> VerifyKernelTraits:
         """The verify kernel's traits at ``verify_tokens`` nodes per request.

@@ -435,7 +435,7 @@ def test_tree_cascade_graph_replay_matches_eager(lane_rows, kv_dtype):
 
 
 @pytest.mark.parametrize("bs", [1, 3])
-@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("rows", [4, 8, 16])
 def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     """Requests verifying the first ``rows`` nodes of their 32-node windows
     (the EAGLE-Harness verify width buckets) attend as those rows of the

@@ -756,7 +756,7 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.capture((MAX_BS,))
     drafter = rounds.drafter
     assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
-    assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
+    assert drafter.decode_graph_query_capacities(2) == (8, 16, 32, 2 * NODES)
     rng = random.Random(3)
     widths = {}
     for _ in range(num_rounds):
@@ -788,7 +788,7 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.decode_ctx(2), actual_bs=2, padded_bs=2
     )
     verify_num = int(drafter.policy.verify_num.item())
-    assert rows == 2 * next(w for w in (8, 16, NODES) if w >= verify_num)
+    assert rows == 2 * next(w for w in (4, 8, 16, NODES) if w >= verify_num)
     # With expert load recording, one live request in the two-request graph
     # counts its own rows only.
     mask = torch.zeros((rows,), dtype=torch.bool, device="cuda")
@@ -1215,8 +1215,12 @@ def test_requests_verify_the_full_window_where_widths_cannot_narrow(
     )
     drafter.wire_target(target)
     assert drafter.decode_graph_query_capacities(1) == capacities
-    # A batch narrows (or keeps the full window) as one request does.
-    assert drafter.decode_graph_query_capacities(2) == tuple(2 * c for c in capacities)
+    # A batch narrows (at width 4 too) or keeps the full window as one
+    # request does.
+    narrows = len(capacities) > 1
+    assert drafter.decode_graph_query_capacities(2) == tuple(
+        2 * c for c in ((4,) if narrows else ()) + capacities
+    )
 
 
 @torch.inference_mode()
