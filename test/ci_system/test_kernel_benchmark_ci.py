@@ -277,6 +277,12 @@ def test_compare_classifies_non_regressions(base_time, candidate_time, classific
             12.0,
             "both a regression and an improvement",
         ),
+        (
+            [(10.0, 10.6), (10.0, 12.5)],
+            "inconclusive",
+            12.0,
+            "regression in only 2 of 3 measurement rounds",
+        ),
     ],
 )
 def test_compare_judges_remeasured_cases_on_the_median_round(
