@@ -300,24 +300,58 @@ class AttnResRowJunction:
     that block's index, and :meth:`gather` brings every rank's owned rows of a
     tensor together. Built collectively; calls run in order on one stream.
 
+    A launch can also start before the partial is complete: it then takes each
+    window of ``window_rows`` rows of every share once every rank has signalled
+    it with :meth:`window_ready`, from another stream, after storing the
+    window's rows of its partial. Each rank's producer stream opens a round
+    (:meth:`window_open`), and the launch runs on ``stream`` after ``started``;
+    signals carry the round, and the launch accepts only its own, so signals of a
+    round whose launch never ran satisfy no later launch. The launch holds half
+    the SMs at most, so the producer of the later windows runs beside it.
+
     Args:
         group: The 8-rank process group; every rank constructs with equal arguments.
         max_rows: Most rows a junction reduces.
         hidden_size: Row width; the kernel is built for 7168.
+        timeout_ns: Bound of each window wait, past which the launch traps.
     """
 
     RANKS = 8
     # Source counts (snapshots plus the residual) attn_res_rows_junction is instantiated for.
     MAX_SOURCES = 12
+    # Windows of a share one launch takes as they are signalled.
+    MAX_WINDOWS = 16
 
-    def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        max_rows: int,
+        hidden_size: int,
+        *,
+        timeout_ns: int,
+    ):
         import torch.distributed._symmetric_memory as symm_mem
+        from cuda.bindings import runtime as cudart
 
         device = torch.device("cuda", torch.cuda.current_device())
         properties = torch.cuda.get_device_properties(device)
         self.max_rows = max_rows
         self.hidden_size = hidden_size
         self.rank = group.rank()
+        self.sms = properties.multi_processor_count
+        self.timeout_ns = timeout_ns
+        # A lazy module load beside a waiting launch would wait for it to finish.
+        _load_attn_res_module().attn_res_rows_load(device.index)
+        # Its own stream: torch.cuda.Stream() hands out pool streams that wrap around and other components share.
+        with torch.cuda.device(device):
+            err, created = cudart.cudaStreamCreateWithFlags(
+                cudart.cudaStreamNonBlocking
+            )
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"cudaStreamCreateWithFlags: {err}")
+        self.stream = torch.cuda.ExternalStream(int(created), device=device)
+        # Recorded on the producer stream once a round is open; the launch waits for it.
+        self.started = torch.cuda.Event()
         # One flag per rank for each CTA the device can hold (256 threads each).
         self.flag_ctas = (
             properties.max_threads_per_multi_processor // 256
@@ -330,10 +364,16 @@ class AttnResRowJunction:
             (self.flag_ctas * self.RANKS,), dtype=torch.int32, device=device
         )
         flags.zero_()
+        # Each rank's latest signal of each window, then this rank's round.
+        self.ready = symm_mem.empty(
+            (self.MAX_WINDOWS * self.RANKS + 1,), dtype=torch.int32, device=device
+        )
+        self.ready.zero_()
         hidden_handle = symm_mem.rendezvous(self.hidden, group)
         gathered_handle = symm_mem.rendezvous(self.gathered, group)
         column_handle = symm_mem.rendezvous(self.columns, group)
         flag_handle = symm_mem.rendezvous(flags, group)
+        ready_handle = symm_mem.rendezvous(self.ready, group)
         if not hidden_handle.multicast_ptr or not gathered_handle.multicast_ptr:
             raise RuntimeError("the AttnRes row junction needs NVLink multicast memory")
         self.hidden_multicast = int(hidden_handle.multicast_ptr)
@@ -344,6 +384,11 @@ class AttnResRowJunction:
         )
         self.column_peers = torch.tensor(
             [int(p) for p in column_handle.buffer_ptrs],
+            dtype=torch.int64,
+            device=device,
+        )
+        self.ready_peers = torch.tensor(
+            [int(p) for p in ready_handle.buffer_ptrs],
             dtype=torch.int64,
             device=device,
         )
@@ -364,6 +409,25 @@ class AttnResRowJunction:
         share = -(-rows // cls.RANKS)
         first_row = min(rank * share, rows)
         return first_row, min(share, rows - first_row)
+
+    def window_rows(self, rows: int) -> int | None:
+        """Rows of each window of a share a launch over ``rows`` rows takes as they land, or None.
+
+        A window gives each of the launch's CTAs (half the SMs, in pairs)
+        three rows: smaller windows pay their GEMM launch and signal for too
+        little junction work. With fewer than three windows the first window's
+        GEMM, beside the waiting launch on the other half of the SMs, costs more
+        than the overlap saves (measured).
+
+        Args:
+            rows: Rows of the partial.
+
+        Returns:
+            The window's rows, or None where the partial should be complete at launch.
+        """
+        window = 3 * max(self.sms // 4 * 2, 2)
+        windows = -(-rows // self.RANKS // window)
+        return window if 3 <= windows <= self.MAX_WINDOWS else None
 
     def serves(self, partial: torch.Tensor, num_sources: int) -> bool:
         """Whether a junction reduces this partial and mixes this many sources.
@@ -398,6 +462,7 @@ class AttnResRowJunction:
         rms_eps: float,
         *,
         scatter_columns: bool,
+        window_rows: int | None,
     ) -> torch.Tensor:
         """All-reduce ``partial`` and mix this rank's rows as :func:`attn_res_fwd_packed`.
 
@@ -417,6 +482,10 @@ class AttnResRowJunction:
             rms_eps: Epsilon of both RMS normalizations.
             scatter_columns: Also store the residual rows' column blocks into
                 their ranks' ``columns``.
+            window_rows: Rows of each window of a share that waits for every
+                rank's :meth:`window_ready` of the round opened before this
+                launch, at most ``MAX_WINDOWS`` windows; None when every rank's
+                partial is complete at launch.
 
         Returns:
             BF16 ``[T, H]`` normed mix of every row, ``rmsnorm(mix) *
@@ -440,8 +509,28 @@ class AttnResRowJunction:
             out_norm_weight,
             int(num_blocks),
             float(rms_eps),
+            None if window_rows is None else self.ready,
+            0 if window_rows is None else int(window_rows),
+            int(self.timeout_ns),
         )
         return self.hidden[: partial.shape[0]]
+
+    def window_open(self) -> None:
+        """Open a round of windows on this stream and record ``started``, which the launch that takes them waits for."""
+        _load_attn_res_module().attn_res_rows_windows_open(self.ready)
+        self.started.record(torch.cuda.current_stream())
+
+    def window_ready(self, window: int) -> None:
+        """Signal ``window`` of this rank's partial, stored by earlier work on this stream, to every rank.
+
+        Args:
+            window: The window, rows ``[window * window_rows, (window + 1) *
+                window_rows)`` of every share of the launch that waits for it,
+                in the round last opened on this stream.
+        """
+        _load_attn_res_module().attn_res_rows_window_ready(
+            self.ready_peers, self.ready, self.rank, int(window)
+        )
 
     def gather(self, owned: torch.Tensor, rows: int) -> torch.Tensor:
         """Every row of a tensor of which each rank holds its :meth:`owned_rows`.

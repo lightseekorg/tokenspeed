@@ -212,6 +212,7 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     K3_SHARED_RS_MAX_TOKENS,
     K3AttnComm,
     K3MoeTailComm,
+    RowWindows,
     moe_takes_owned_rows,
     project_attention_partial,
 )
@@ -801,7 +802,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         block_scale: torch.Tensor | None = None,
         attnres_partial_args: tuple | None = None,
         *,
-        projection_out: torch.Tensor | None,
+        projection_out: torch.Tensor | RowWindows | None,
     ) -> torch.Tensor:
         has_tokens = hidden_states.shape[0] > 0
         # Empty owners need QKV only when peers share its projection weights.
@@ -864,7 +865,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         gate: torch.Tensor | None,
         ctx: "ForwardContext",
         *,
-        projection_out: torch.Tensor | None,
+        projection_out: torch.Tensor | RowWindows | None,
     ) -> torch.Tensor:
         """``o_proj(attn_output * sigmoid(gate))``, the gate skipped when None
         (absent, or already applied by the value projection).
@@ -2013,7 +2014,7 @@ class KimiLinearKDA(nn.Module):
         block_scale: torch.Tensor | None = None,
         attnres_partial_args: tuple | None = None,
         *,
-        projection_out: torch.Tensor | None,
+        projection_out: torch.Tensor | RowWindows | None,
         precomputed_projection: torch.Tensor | None = None,
         output_reduce: _GatedProjectionReduce | None = None,
     ) -> torch.Tensor:
@@ -2222,7 +2223,7 @@ class KimiLinearKDA(nn.Module):
         return KdaOutputNorm(out_gate, self.o_norm.weight, self.o_norm.variance_epsilon)
 
     def _o_proj_applies_output_norm(
-        self, out_gate: torch.Tensor, projection_out: torch.Tensor | None
+        self, out_gate: torch.Tensor, projection_out: torch.Tensor | RowWindows | None
     ) -> bool:
         """Whether one o-projection GEMV launch can apply the gated norm too."""
         if projection_out is None and (
@@ -4792,30 +4793,42 @@ class KimiLinearDecoderLayer(nn.Module):
             h,
             self.self_attn.o_proj,
         )
+        mixes_for_moe = (
+            projection_out is not None
+            and self.is_moe_layer
+            and isinstance(self.block_sparse_moe, KimiLinearMoE)
+            and self.block_sparse_moe.native_latent_moe is None
+            and moe_takes_owned_rows(self.mapping)
+        )
+        # The MoE's input mix takes the projection's row windows as they land.
+        windows = (
+            self.k3_comm.row_windows(
+                projection_out,
+                self.prev_valid_blocks + int(self.is_block_write_layer) + 1,
+                eps=self.mlp_res_norm.variance_epsilon,
+                out_norm_eps=self.post_attention_layernorm.variance_epsilon,
+            )
+            if mixes_for_moe
+            else None
+        )
         attn_partial = self.self_attn(
             positions=positions,
             hidden_states=h,
             ctx=ctx,
             comm_manager=self.comm_manager,
             attnres_partial_args=next_partial_args,
-            projection_out=projection_out,
+            projection_out=projection_out if windows is None else windows,
             **attn_kwargs,
         )
         published = (
-            None
-            if projection_out is None
+            windows
+            if windows is not None or projection_out is None
             else self.k3_comm.take_published(attn_partial)
         )
         mixed = None
         # The MoE projects its own rows' inputs while the other rows gather.
         defer_gather = attn_partial.shape[0] >= _IRIS_MOE_ROW_INPUT_MIN_TOKENS
-        if (
-            projection_out is not None
-            and self.is_moe_layer
-            and isinstance(self.block_sparse_moe, KimiLinearMoE)
-            and self.block_sparse_moe.native_latent_moe is None
-            and moe_takes_owned_rows(self.mapping)
-        ):
+        if mixes_for_moe:
             mixed = self.k3_comm.mix_for_moe(
                 attn_partial,
                 None if self.is_block_write_layer else prefix_sum,

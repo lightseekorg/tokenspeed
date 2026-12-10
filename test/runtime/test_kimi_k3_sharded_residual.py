@@ -163,6 +163,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
     pending = object()
     comm = SimpleNamespace(
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
+        row_windows=mock.Mock(return_value=None),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(
             return_value=(shard, mixed, pending) if gathering else (shard, mixed)
@@ -205,6 +206,47 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
     assert stream.sharded_blocks == [3]
 
 
+@pytest.mark.parametrize("writes_block", (False, True))
+def test_projection_row_windows_reach_the_attention_and_the_moe_mix(writes_block):
+    """The o-projection stores the windows the MoE's row junction takes as they land."""
+    blocks = torch.zeros((4, _ROWS, _HIDDEN))
+    moe = mock.Mock(spec=kimi_k3.KimiLinearMoE)
+    moe.return_value = (_peer_rows(5) * 3, torch.randn(_ROWS, _HIDDEN), None)
+    moe.native_latent_moe = None
+    staged = torch.zeros(_ROWS, _HIDDEN)
+    windows = object()
+    comm = SimpleNamespace(
+        acquire_projection_output=mock.Mock(return_value=staged),
+        row_windows=mock.Mock(return_value=windows),
+        take_published=mock.Mock(side_effect=AssertionError("no Iris record")),
+        mix_for_moe=mock.Mock(
+            return_value=(_peer_rows(5) * 2, torch.randn(_ROWS, _HIDDEN))
+        ),
+        reduce_for_attnres=mock.Mock(side_effect=AssertionError("reduced twice")),
+    )
+    layer = _moe_layer(comm, moe, writes_block=writes_block)
+    stream = kimi_k3._ShardedResidualStream("group", 5, 8, _ROWS)
+    stream.sharded, stream.activation = True, torch.randn(_ROWS, _HIDDEN)
+    stream.next_mix = _spec(blocks, write_idx=3)
+
+    with mock.patch.object(
+        kimi_k3, "_apply_attn_res", side_effect=AssertionError("mixed twice")
+    ):
+        kimi_k3.KimiLinearDecoderLayer._forward_fused_attnres_graph(
+            layer, torch.empty(0), _peer_rows(5), _extend_ctx(), blocks, stream, None
+        )
+
+    # The windows cover the sources and epsilons the MoE's mix then takes.
+    comm.row_windows.assert_called_once_with(
+        staged, 2 + int(writes_block) + 1, eps=1e-6, out_norm_eps=1e-6
+    )
+    assert layer.self_attn.call_args.kwargs["projection_out"] is windows
+    assert comm.mix_for_moe.call_args.kwargs["published"] is windows
+    assert comm.mix_for_moe.call_args.kwargs["num_valid_blocks"] == 2 + int(
+        writes_block
+    )
+
+
 def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
     blocks = torch.zeros((4, _ROWS, _HIDDEN))
     residual = _peer_rows(2)
@@ -214,6 +256,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
     moe.native_latent_moe = None
     comm = SimpleNamespace(
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
+        row_windows=mock.Mock(return_value=None),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(return_value=None),
         reduce_and_mix=mock.Mock(return_value=None),
@@ -584,8 +627,9 @@ def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
 
         def __init__(self):
             self.hidden_size, self.max_rows, self.rank = _HIDDEN, 8192, rank
+            self.sms = 212
 
-        def __call__(self, partial, *args, scatter_columns):
+        def __call__(self, partial, *args, scatter_columns, window_rows):
             launches.append(scatter_columns)
             return torch.zeros_like(partial)
 
@@ -763,6 +807,7 @@ def test_kda_layer_takes_the_precomputed_projection():
     moe.native_latent_moe = None
     comm = SimpleNamespace(
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
+        row_windows=mock.Mock(return_value=None),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(return_value=(shard, mixed)),
         reduce_for_attnres=mock.Mock(side_effect=AssertionError("reduced twice")),
