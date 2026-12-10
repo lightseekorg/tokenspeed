@@ -171,11 +171,15 @@ class DeepseekV41Monokernel:
         }
         # A fronted launch before an Engram layer writes its Engram first (the
         # TP-sharded table's rows, all-reduced through the mailbox). Before
-        # any other Engram layer the model applies the Engram itself.
+        # any other Engram layer, and for a table in host memory or sharded
+        # over an Engram group, the model applies the Engram itself.
         self._engram_joining = {
             i
             for i in self._fronted
-            if i + 1 < len(layers) and layers[i + 1].engram is not None
+            if i + 1 < len(layers)
+            and layers[i + 1].engram is not None
+            and layers[i + 1].engram.embed.needs_tp_reduce
+            and not layers[i + 1].engram.embed.host_backed
         }
         # A launch ends with the next boundary only before a fronted layer
         # (whose front computes the boundary's mixes) that no model-side
@@ -490,16 +494,19 @@ class DeepseekV41Monokernel:
                     engram_tail=True,
                 )
             config = self.model.config
-            # One binary a (selection kind, KV source, entry) the layers use.
-            variants = {
-                (
+            # One binary a (selection kind, compressor ratio, entry) the
+            # layers use: the ratio is a constant of the binary.
+            variants = {}
+            for i in self._fronted:
+                attn = self.model.layers[i].attn
+                ratio = attn.compress_ratio if attn.compressor is not None else None
+                key = (
                     self._indexed.get(i),
-                    self.model.layers[i].attn.compressor is not None,
+                    ratio,
                     i in self._entered,
                     i in self._front_mixes,
-                ): i
-                for i in self._fronted
-            }
+                )
+                variants[key] = i
             for (kind, _, entered, mixes), i in variants.items():
                 shapes = ()
                 if kind is not None:

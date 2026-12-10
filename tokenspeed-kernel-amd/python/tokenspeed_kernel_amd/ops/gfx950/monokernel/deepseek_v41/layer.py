@@ -251,6 +251,13 @@ def ffn_plan(
     }
     order = (ORDER_ENGRAM if engram_tail else ORDER_TAIL) if tail else ORDER
     if proj:
+        # woa and wob run one round of tasks (at TP2 past 32 rows woa has 384).
+        for name in ("woa", "wob"):
+            if by_name[name].tasks > GRID:
+                raise ValueError(
+                    f"{name} runs one round of {GRID} tasks, got "
+                    f"{by_name[name].tasks} at {rows} rows and TP{dims.world}"
+                )
         order = ("woa", "wob") + order[1:]
     if core_widths:
         order = ("att", "atc") + order

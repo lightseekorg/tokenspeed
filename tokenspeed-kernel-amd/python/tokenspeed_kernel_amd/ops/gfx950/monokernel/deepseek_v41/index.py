@@ -45,6 +45,7 @@ caches (``mailbox.py``), under a flag a task.
 
 from __future__ import annotations
 
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
@@ -670,6 +671,8 @@ def isl_stage(mb, task, ops, STAGE: gl.constexpr):
         ".cv",
         -float("inf"),
     )
+    # The select's stores land before another wave reads them back.
+    _extern.release_wait_vmem()
     gl.barrier()
     # Gather the picks: their logits and logical rows.
     L: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -821,6 +824,8 @@ def imr_stage(mb, row, ops, STAGE: gl.constexpr):
         _merge_select(mb, row, ops, STAGE)
     else:
         _cand_select(mb, row, ops, STAGE)
+    # The select's stores land before another wave reads them back.
+    _extern.release_wait_vmem()
     gl.barrier()
     # global_slots: the selected rows' slots in the owner's global cache.
     L: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -905,6 +910,8 @@ def ibs_stage(mb, row, ops, STAGE: gl.constexpr):
     gl.store(
         ops.block_count + row, gl.minimum(nb, (seen + BLOCK_ROWS - 1) // BLOCK_ROWS)
     )
+    # The store lands before the select's waves load it.
+    _extern.release_wait_vmem()
     gl.barrier()
     indexer.select_program(
         row.to(gl.int64),
