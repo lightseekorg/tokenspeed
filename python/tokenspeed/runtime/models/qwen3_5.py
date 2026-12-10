@@ -1263,7 +1263,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         input_embeds: torch.Tensor | None = None,
         pp_proxy_tensors=None,
         input_deepstack_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, None]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
         # Initialize hidden states
         if input_embeds is None:
             # Only skip embedding allreduce when the first layer's fused
@@ -1280,7 +1280,8 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states = input_embeds
             residual = None
 
-        aux_hidden_states = [] if self.layers_to_capture else None
+        # EAGLE3/DFLASH taps: the inputs of ``layers_to_capture``.
+        aux_hidden_states: list[torch.Tensor] = []
 
         # Pass through decoder layers
         for layer_idx in range(len(self.layers)):
@@ -1319,7 +1320,9 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states, residual, ctx, self.norm
         )
 
-        return hidden_states, aux_hidden_states
+        if self.layers_to_capture:
+            return hidden_states, aux_hidden_states
+        return hidden_states, None
 
 
 class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
@@ -1516,6 +1519,19 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
+
+    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
+        # The forward taps only layer inputs, so explicit id i (captured at
+        # i + 1) must leave a next layer; there is no post-loop final-norm tap.
+        if layer_ids is not None:
+            num_layers = len(self.model.layers)
+            invalid = [val for val in layer_ids if val + 1 >= num_layers]
+            if invalid:
+                raise ValueError(
+                    "Qwen3.5 taps layer i + 1's input for EAGLE3 target layer "
+                    f"i; got ids {invalid} for {num_layers} target layers."
+                )
+        super().set_eagle3_layers_to_capture(layer_ids)
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         self.require_aux_capture()
