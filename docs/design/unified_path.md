@@ -3212,7 +3212,11 @@ verify workspace and uses the CPU-backed `attention_state` region.
 
 The `rl-bitwise` draft sampler selects the canonical probability recipe through
 kernel traits. It preserves the softmax, Gumbel and argmax leaves and fuses only
-their bookkeeping. The executor's existing `runtime_states` region owns its
+their bookkeeping. On AMD, independent draft positions execute serially with
+the original per-position row count, RNG offsets and output columns. Flattening
+positions into the batch can change ROCm softmax probability bits, so canonical
+sampling does not batch positions on AMD. NVIDIA retains block sampling.
+The executor's existing `runtime_states` region owns its
 persistent scratch, including offsets and finite-check partials. A weights
 release restores their contents and addresses before captured graphs replay.
 The softmax leaf's lazily cached workspace uses the registered persistent

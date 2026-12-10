@@ -212,6 +212,30 @@ def triton_canonical_draft_sample_and_record(
     # parameter preparation, invalid-row detection and the pool write fuse.
     from tokenspeed_kernel.ops.sampling import argmax
 
+    if current_platform().is_amd and logits.ndim == 3:
+        # ROCm softmax can change rounding with the flattened row count.
+        # Keep every leaf's original per-position shape and RNG offsets.
+        for position in range(logits.shape[0]):
+            triton_canonical_draft_sample_and_record(
+                logits[position],
+                slots,
+                write_slots,
+                temperature,
+                top_k,
+                seed,
+                valid_cache_lengths,
+                round_offsets,
+                q,
+                workspace,
+                step=step + position,
+                offset_scale=offset_scale,
+                sentinel=sentinel,
+                inverse_vocab_map=inverse_vocab_map,
+                bias=None if bias is None else bias[position],
+                out=out[:, position],
+            )
+        return out
+
     scratch = workspace.canonical
     assert scratch is not None
     if bias is not None:

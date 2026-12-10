@@ -33,7 +33,14 @@ from utils import assert_no_triton_compile
 @pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
 @pytest.mark.parametrize(
     "rows,vocab,steps",
-    [(4, 163840, 7), (8, 2051, 3), (1, 4096, 1), (32, 32768, 7), (129, 24576, 2)],
+    [
+        (4, 163840, 7),
+        (8, 2051, 3),
+        (8, 2051, 7),
+        (1, 4096, 1),
+        (32, 32768, 7),
+        (129, 24576, 2),
+    ],
 )
 @pytest.mark.parametrize("per_request", [True, False])
 @pytest.mark.parametrize("mapped", [True, False])
@@ -166,7 +173,7 @@ def test_block_matches_serial(
 
         kernels = (_draft_sample_partials, _draft_sample_reduce, _draft_sample_record)
     with assert_no_triton_compile(*kernels):
-        for count in (1, min(3, rows), rows):
+        for count in (1, min(2, rows), min(3, rows), rows):
             run(0, count)
             run(1, count)
             check()
