@@ -209,7 +209,7 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
     is_qwen4 = architecture.startswith("Qwen4Exp")
     assert profile.is_qwen4_exp is is_qwen4
     assert profile.is_qsa is (is_qwen4 and indexer_n_heads is not None)
-    expected_family = "qwen4_exp" if is_qwen4 else "qwen_gdn" if has_gdn else "qwen_mha"
+    expected_family = "qwen4_exp" if is_qwen4 else "qwen_gdn" if has_gdn else "mha"
     assert _resolve_cache_family(profile, config) == expected_family
 
 

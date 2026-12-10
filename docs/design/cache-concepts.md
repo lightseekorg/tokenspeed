@@ -2606,8 +2606,9 @@ every plane its layers' fields touch, so a field on a plane that no other layer
 of its stage uses costs that stage the whole plane.
 
 Qwen decoders use FlatKV by default and require uniform K/V head geometry
-within each compute view. Each stage packs its own fields, including the
-independent draft fields on the last stage. All stages use the same group
+within each compute view. The ordinary MHA recipe derives the target and
+draft layout from the target model. Each stage packs its own fields, including
+the independent draft fields on the last stage. All stages use the same group
 packing, block IDs, and agreed parent count. Capacity accounts for the local
 plane bytes and the int32 address limits of all stages. Qwen3 keeps the
 ordinary one-block packing for full-history and sliding-window groups.

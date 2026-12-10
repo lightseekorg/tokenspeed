@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen3_5_config import QWEN3_5_ARCHITECTURES
 from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -101,7 +102,7 @@ from tokenspeed.runtime.layers.attention.utils import (
 
 logger = logging.getLogger(__name__)
 
-_ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa", "qwen_mha"})
+_ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
     import torch
@@ -174,13 +175,7 @@ def _resolve_heterogeneous_draft_family(
     different family is a layout contradiction, not that pattern, and is
     rejected instead of silently bound to the target's pool factory.
     """
-    # Qwen's ordinary recipe changes the physical layout of the shared MHA
-    # pool, so an ordinary MHA draft still binds through the target factory.
-    if (
-        draft_family is None
-        or draft_family == target_family
-        or {target_family, draft_family} == {"mha", "qwen_mha"}
-    ):
+    if draft_family is None or draft_family == target_family:
         return None
     if target_family == "kimi_k3":
         if draft_family not in ("mla", "mha"):
@@ -300,22 +295,7 @@ def _resolve_backend(name: str):
     return entry
 
 
-_QWEN_MHA_ARCHITECTURES = {
-    "Qwen3ForCausalLM",
-    "Qwen3MoeForCausalLM",
-    "Qwen3ASRForConditionalGeneration",
-    "Qwen3OmniMoeForConditionalGeneration",
-}
-
-_HYBRID_GDN_ARCHITECTURES = {
-    "Qwen3_5MoeForConditionalGeneration",
-    "Qwen3_5MoeForConditionalGenerationNextN",
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen3_5ForConditionalGenerationNextN",
-    "Qwen3_5MoeForCausalLM",
-    "Qwen3_5MoeForCausalLMNextN",
-    *QWEN4_ARCHITECTURES,
-}
+_HYBRID_GDN_ARCHITECTURES = QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
     "NemotronHForCausalLM",
@@ -598,11 +578,6 @@ def _resolve_cache_family(
     if profile.is_inkling:
         return "inkling"
     family = _ordinary_cache_family(config)
-    if family == "mha" and (
-        profile.is_hybrid_gdn
-        or _QWEN_MHA_ARCHITECTURES.intersection(profile.architectures)
-    ):
-        return "qwen_mha"
     if family is None:
         raise RuntimeError(
             "No cache recipe is registered for "

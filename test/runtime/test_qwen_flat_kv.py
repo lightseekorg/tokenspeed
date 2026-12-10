@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from transformers import LlamaConfig
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeConfig,
 )
@@ -60,9 +61,21 @@ def flat_kv(request, monkeypatch):
 
 
 def build_qwen_cache(
-    model_dir, config, *, device, kv_dtype, speculative_algorithm, enable_memory_saver
+    model_dir,
+    config,
+    *,
+    device,
+    kv_dtype,
+    speculative_algorithm,
+    enable_memory_saver,
+    draft_config=None,
 ):
     config.save_pretrained(model_dir)
+    draft_model_path = None
+    if draft_config is not None:
+        draft_dir = model_dir / "draft"
+        draft_config.save_pretrained(draft_dir)
+        draft_model_path = str(draft_dir)
     args = ServerArgs(
         model=str(model_dir),
         device=device,
@@ -75,6 +88,7 @@ def build_qwen_cache(
         chunked_prefill_size=128,
         disable_kvstore=True,
         speculative_algorithm=speculative_algorithm,
+        speculative_draft_model_path=draft_model_path,
         enable_memory_saver=enable_memory_saver,
         weight_memory_policy="cpu_backup" if enable_memory_saver else None,
     )
@@ -213,6 +227,45 @@ def test_qwen_mha_window_and_full_history_use_selected_layout(
             actual_k, actual_v = k_buffer[locations], v_buffer[locations]
         torch.testing.assert_close(actual_k, expected_k, rtol=0, atol=0)
         torch.testing.assert_close(actual_v, expected_v, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "config_cls,architecture,expected_flat_kv",
+    [
+        (Qwen3Config, "Qwen3ForCausalLM", True),
+        (LlamaConfig, "LlamaForCausalLM", False),
+    ],
+)
+def test_mha_target_selects_layout_for_external_draft(
+    tmp_path, monkeypatch, config_cls, architecture, expected_flat_kv
+):
+    monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1")
+    geometry = {
+        "hidden_size": 512,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+    }
+    built = build_qwen_cache(
+        tmp_path,
+        config_cls(architectures=[architecture], num_hidden_layers=2, **geometry),
+        device="cpu",
+        kv_dtype="bfloat16",
+        speculative_algorithm="EAGLE3",
+        enable_memory_saver=False,
+        draft_config=LlamaConfig(
+            architectures=["LlamaForCausalLMEagle3"], num_hidden_layers=1, **geometry
+        ),
+    )
+    target, draft = built.token_to_kv_pool, built.draft_token_to_kv_pool
+    arena = target.arena
+    assert draft.arena is arena
+    draft_field = f"layer.{target.layer_num}.k"
+    target_plane = arena.plan.field("layer.0.k").plane_id
+    draft_plane = arena.plan.field(draft_field).plane_id
+    assert (target_plane == FLAT_KV_PLANE) == expected_flat_kv
+    assert (draft_plane == target_plane) == expected_flat_kv
+    assert draft.get_key_buffer(0).data_ptr() == arena.field_address(draft_field)
 
 
 @pytest.mark.parametrize("full_attention_interval", [1, 4], ids=["full", "gdn"])

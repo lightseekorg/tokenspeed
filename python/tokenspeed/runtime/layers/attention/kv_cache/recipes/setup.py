@@ -38,7 +38,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
 from tokenspeed.runtime.layers.attention.kv_cache.registration import _RECIPES
 
 # A cache family names one registered recipe and pool factory. The in-tree
-# families are mha, mla, dsa, msa, qwen_mha, qwen_gdn, qwen4_exp, mamba2, inkling,
+# families are mha, mla, dsa, msa, qwen_gdn, qwen4_exp, mamba2, inkling,
 # kimi_k3, glm53_flash and deepseek_v41; plugins register their own.
 CacheModelFamily = str
 

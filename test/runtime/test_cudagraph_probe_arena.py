@@ -93,7 +93,6 @@ _NO_FIXTURE = {
     "mla",
     "dsa",
     "msa",
-    "qwen_mha",
     "qwen_gdn",
     "qwen4_exp",
     "inkling",
