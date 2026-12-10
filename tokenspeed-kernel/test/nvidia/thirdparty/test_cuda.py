@@ -1310,6 +1310,9 @@ class TestChainSpeculativeSamplingDraftProb:
 
         n, vocab = 3, 1024
         last = (2**31 // (n * vocab)) + 1
+        needed = (last + 1) * n * vocab * 4 + 2**30
+        if torch.cuda.mem_get_info()[0] < needed:
+            pytest.skip("far-offset pool test needs 9 GiB free")
         pool = torch.empty(last + 1, n, vocab, device="cuda")
         pool[-1].fill_(self.SENTINEL)
         target = torch.full((1, n, vocab), 1.0 / vocab, device="cuda")

@@ -77,6 +77,7 @@ def _fake_kernels(monkeypatch, module, seen: dict) -> None:
 
     def chain(**kwargs):
         seen.update(kwargs)
+        seen["draft_probs_arg"] = kwargs["draft_probs"]
         mapping = kwargs.get("draft_pool_indices")
         if mapping is not None:
             seen["draft_probs"] = kwargs["draft_probs"].index_select(0, mapping)
@@ -147,6 +148,11 @@ def test_verify_gathers_recorded_rows_and_selects_the_draft_prob_rule(
     # The gather lands in the persistent buffer the captured graph records.
     if module is ff:
         assert draft.data_ptr() == backend._draft_probs_gather_buf.data_ptr()
+    else:
+        assert seen["draft_probs_arg"] is recorded
+        assert torch.equal(
+            seen["draft_pool_indices"], torch.tensor([4, 1], dtype=torch.int32)
+        )
     assert seen["target_probs"].shape == (2, N, VOCAB)
 
     # Without recorded distributions the target-only call is unchanged.

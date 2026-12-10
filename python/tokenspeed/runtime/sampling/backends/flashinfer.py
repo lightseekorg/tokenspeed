@@ -443,8 +443,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._accept_index_local_buf: torch.Tensor | None = None
         self._accept_length_local_buf: torch.Tensor | None = None
 
-        # The native chain verifier reads batch-ordered [bs,N,V] rows. The
-        # CuTe verifier addresses the RuntimeStates proposal pool directly.
+        # Block verification and the full backend need batch-ordered [bs,N,V]
+        # rows; native chain and CuTe verification read the proposal pool.
         self._draft_probs_gather_buf: torch.Tensor | None = None
         if config.enable_speculative_sampling:
             if config.vocab_size <= 0:
