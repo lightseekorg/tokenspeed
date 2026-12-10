@@ -574,7 +574,7 @@ lifetime and are reused across layers.
 Token-local Prefill uses complete projections for each rank's query rows.
 A Prefill-only replica loads these weights directly. A unified replica with
 head-sharded Decode keeps the local Decode weights and gathers the Prefill views
-after each weight load. It gathers QB, KC and VC along the head dimension
+after each weight load. It gathers Q-B, KC and VC along the head dimension
 and O along its input dimension. Later loads refresh the same buffers for graph
 replay. A Decode-only replica needs only the local weights.
 

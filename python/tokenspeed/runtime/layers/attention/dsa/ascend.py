@@ -162,8 +162,8 @@ class AscendDSAAttention(nn.Module):
         self.q_lora_rank, self.kv_lora_rank = q_lora_rank, kv_lora_rank
         self.num_heads = num_heads
         if decode_enabled is None:
-            # Legacy callers specify only prefill_enabled. A unified KVP1
-            # worker also decodes, while a Prefill worker needs only full heads.
+            # Full-head KVP1 projections also serve Decode for legacy callers.
+            # A model that shards local Decode heads needs full weights on a Prefill worker.
             role = global_server_args_dict.get("disaggregation_mode")
             if prefill_enabled and mapping.attn.kvp_size > 1 and role in (None, "null"):
                 raise ValueError(
@@ -171,7 +171,8 @@ class AscendDSAAttention(nn.Module):
                     "Upgrade the model plugin or configure a Prefill-only worker."
                 )
             decode_enabled = not prefill_enabled or (
-                mapping.attn.kvp_size == 1 and role != "prefill"
+                mapping.attn.kvp_size == 1
+                and (not self.supports_local_decode_head_shards or role != "prefill")
             )
         use_decode_shards = not prefill_enabled or (
             decode_enabled

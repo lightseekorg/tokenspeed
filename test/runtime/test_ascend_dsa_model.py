@@ -29,7 +29,9 @@ import torch
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.dsa.ascend import AscendDSAAttention
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -144,11 +146,37 @@ def test_local_prefill_only_uses_complete_weights(monkeypatch, decode_options):
     assert not layer.decode_enabled
 
 
-def test_local_decode_keeps_full_projections_without_sharded_backend():
+def test_legacy_kvp1_prefill_worker_accepts_empty_idle_forward(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "prefill")
+    layer = make_attention(
+        nope=True,
+        separate=True,
+        independent=True,
+        mapping=Mapping(rank=7, world_size=8, attn_tp_size=8),
+        num_heads=64,
+        prefill_enabled=True,
+    )
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=0,
+        num_extends=0,
+        input_num_tokens=0,
+        forward_mode=ForwardMode.IDLE,
+        output_layout=ForwardOutputLayout(0, 0, 0, 1),
+    )
+    hidden = torch.empty(0, layer.hidden_size, dtype=torch.bfloat16)
+    torch.testing.assert_close(layer(None, hidden, ctx, None), hidden)
+    assert layer.decode_enabled
+
+
+def test_local_decode_keeps_full_projections_without_sharded_backend(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "null")
     mapping = Mapping(rank=7, world_size=32, attn_tp_size=8)
     options = dict(nope=True, separate=True, independent=True, num_heads=64)
     unified = make_attention(mapping=mapping, prefill_enabled=True, **options)
     reference = make_attention(prefill_enabled=True, **options)
+    assert unified.decode_enabled
     assert unified.q_b_proj.weight.shape == reference.q_b_proj.weight.shape
     with pytest.raises(ValueError, match="Local DSA Decode requires TP1/KVP1"):
         make_attention(mapping=mapping, prefill_enabled=False, **options)
