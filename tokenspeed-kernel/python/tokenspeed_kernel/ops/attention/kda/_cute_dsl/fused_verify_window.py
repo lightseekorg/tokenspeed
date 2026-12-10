@@ -1670,9 +1670,7 @@ class FusedVerifyWindow(RecoverSsmVerify):
             row0 = f_b + ((head * K + key) * GATE_RANK + 4 * quad)
             row1 = f_b + ((head * K + key + 8) * GATE_RANK + 4 * quad)
             half_weights = None
-            if const_expr(self.use_tma_s0 and half == 0):
-                half_weights = gate_weights
-            elif const_expr(self.use_tmem):
+            if const_expr(self.use_tmem):
                 half_weights = [
                     (
                         _ldg_b32x2((row0 + 16 * step).toint()),

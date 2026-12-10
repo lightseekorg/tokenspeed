@@ -255,7 +255,7 @@ def _ldg_b32x4(byte_addr: Int64, *, loc=None, ip=None):
         [Int64(byte_addr)],
         "ld.global.v4.b32 {$0,$1,$2,$3}, [$4];",
         "=r,=r,=r,=r,l",
-        False,
+        True,
         loc,
         ip,
     )
