@@ -276,11 +276,11 @@ rejected:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `max_operations` | `32` | Outstanding operations, including undelivered completions, Ready holds, and quarantine |
-| `max_keys_per_operation` | `256` | Key limit per query, GET, or PUT |
+| `max_keys_per_operation` | `256`; `8192` with a State group | Key limit per query, GET, or PUT |
 | `max_host_blocks` | `max(1, min(256, host_blocks // 2))` | Logical Host references across operations, Ready holds, and quarantine; `host_blocks` is the Host pool's blocks in its densest group (the usable LCM parents times the largest packing) |
 | `metadata_entries` | `max(1, host_blocks * 4)` | Limit for negative-key metadata and for backup candidates |
 | `min_prefetch_tokens` | Model prefix granularity | Minimum extension beyond the local hit worth preparing |
-| `max_prefetch_tokens` | `8192` | Maximum extension beyond the local hit, rather than a prompt-length limit |
+| `max_prefetch_tokens` | `8192`; the model's context length with a State group | Maximum extension beyond the local hit, rather than a prompt-length limit |
 | `wait_timeout_ms` | `2000` | Shared soft wait budget for query and GET |
 | `ready_timeout_ms` | `1000` | Hold time for completed Host results awaiting ordinary admission |
 | `clear_cache_drain_timeout_ms` | `500` | Full-clear budget for healthy outstanding L3 work to retire through normal rounds; `0` skips this wait and isolates pending work immediately |
@@ -293,6 +293,10 @@ rejected:
 Prefetch length is also constrained by keys, Host references, and group
 geometry: Full history, SWA windows, and State checkpoints must fit together.
 Raising `max_prefetch_tokens` alone does not guarantee a longer restore.
+A hybrid model restores only at a published State checkpoint, and a cold
+prompt publishes one only at its end, so a window that stops short of the end
+restores nothing. With a State group the defaults therefore cover the whole
+prompt, with enough keys for about 200K tokens of Kimi K3.1.
 `max_host_blocks` is a logical-reference budget, not bytes or a per-worker
 quota, and cannot exceed `host_blocks`. A hybrid model's GET holds every KV
 page under the State checkpoint it restores, so a long prompt needs a budget

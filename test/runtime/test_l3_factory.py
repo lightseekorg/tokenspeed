@@ -187,6 +187,18 @@ def test_settings_place_the_shared_host_pool(construction):
     assert settings.runtime.scheduler.max_host_blocks <= storage.num_host_lcm_blocks
 
 
+def test_settings_prefetch_whole_prompts_for_state_layouts(construction):
+    args, model, _, factory_kwargs = construction
+    plain = l3_settings(args, model, None, **factory_kwargs).runtime.scheduler
+    state = l3_settings(
+        args, model, None, state_checkpoints=True, **factory_kwargs
+    ).runtime.scheduler
+    assert plain.max_prefetch_tokens == 8192
+    assert state.max_prefetch_tokens == max(
+        model.context_len, plain.min_prefetch_tokens
+    )
+
+
 def test_settings_start_an_executor_over_the_shared_host_pool(construction):
     args, model, storage, factory_kwargs = construction
     executor = L3Executor(l3_settings(args, model, None, **factory_kwargs))

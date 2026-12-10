@@ -368,6 +368,7 @@ def l3_settings(
     *,
     host_cache: HostCacheResources | None,
     world_cpu_group: ProcessGroup | None,
+    state_checkpoints: bool = False,
 ) -> L3Settings | None:
     """The settings the engine host starts this rank's L3 executor from.
 
@@ -379,6 +380,8 @@ def l3_settings(
             None when device construction produced no Host L2 allocation.
         world_cpu_group: The existing Gloo world group for checkpoint agreement;
             None in a single-process deployment.
+        state_checkpoints: Whether the cache has a recurrent State group, which
+            restores only at a published checkpoint.
 
     Returns:
         The settings, with the Host pool by address: the caller keeps
@@ -426,6 +429,8 @@ def l3_settings(
         server_args.kvstore_storage_backend_extra_config,
         host_blocks=host_block_capacity(host_storage, ownership.shard_counts),
         prefix_granularity=host_cache.memory_plan.prefix_granularity,
+        state_checkpoints=state_checkpoints,
+        max_prompt_tokens=model_config.context_len,
     )
     deployment_id = cache_deployment_id(
         server_args,

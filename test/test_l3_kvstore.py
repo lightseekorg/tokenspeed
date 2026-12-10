@@ -1765,6 +1765,26 @@ class TestStorageRuntimeConfigTest:
                 json.dumps({"async": overrides}), host_blocks=32, prefix_granularity=2
             )
 
+    def test_state_layouts_prefetch_the_whole_prompt_by_default(self):
+        def limits(raw=None, **layout):
+            scheduler = StorageRuntimeConfig.from_extra_config(
+                raw, host_blocks=32, prefix_granularity=2, **layout
+            ).scheduler
+            return scheduler.max_prefetch_tokens, scheduler.max_keys_per_operation
+
+        assert limits() == (8192, 256)
+        assert limits(state_checkpoints=False, max_prompt_tokens=10**6) == (8192, 256)
+        state = {"state_checkpoints": True, "max_prompt_tokens": 1048560}
+        assert limits(**state) == (1048560, 8192)
+        explicit = '{"async":{"max_prefetch_tokens":4096,"max_keys_per_operation":64}}'
+        assert limits(explicit, **state) == (4096, 64)
+        assert limits(state_checkpoints=True, max_prompt_tokens=2**40) == (
+            2**31 - 1,
+            8192,
+        )
+        with pytest.raises(ValueError, match="longest prompt"):
+            limits(state_checkpoints=True)
+
     def test_one_credit_pressure_can_recover_on_an_empty_queue(self):
         config = StorageRuntimeConfig.from_extra_config(
             '{"async":{"max_operations":1}}', host_blocks=32, prefix_granularity=2
