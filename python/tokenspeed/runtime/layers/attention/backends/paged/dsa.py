@@ -45,8 +45,15 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
 )
+from tokenspeed_kernel.ops.attention.dsa.mxfp4 import (
+    mxfp4_sparse_mla_decode,
+    mxfp4_sparse_mla_decode_projected_value,
+    mxfp4_sparse_mla_decode_projected_value_supported,
+    mxfp4_sparse_mla_prefill,
+)
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+from tokenspeed_kernel.ops.kvcache.mla_mxfp4 import mla_mxfp8_query_bytes
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
@@ -402,6 +409,10 @@ class DSABackend(PagedAttentionBackend):
         self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
+        # MXFP4 latent rows (uint8): gfx950's Gluon kernels attend them
+        # directly (``mxfp4_sparse_mla_prefill`` / ``_decode``), outside the
+        # registry's cores.
+        self.kv_cache_mxfp4 = config.kv_cache_mxfp4
         self.q_data_type = config.dtype
         self.num_attention_heads = spec.num_attention_heads
         self.num_local_heads = spec.num_attention_heads // spec.attn_tp_size
@@ -811,8 +822,11 @@ class DSABackend(PagedAttentionBackend):
         Under DCP the indexer scores the model-dtype index query and head
         weights against packed index-K pages of this leaf's page size,
         without a solution pin (``select_dsa_topk``); an mxfp4 plane's
-        scorers take mxfp4 queries only.
+        scorers take mxfp4 queries only. An MXFP4 latent cache selects no
+        core: its forward launches ``mxfp4_sparse_mla_prefill`` / ``_decode``.
         """
+        if self.kv_cache_mxfp4:
+            return []
         use_dcp = len(self.kvp_group) > 1
         q_dtype = (
             torch.float8_e4m3fn
@@ -930,6 +944,18 @@ class DSABackend(PagedAttentionBackend):
         """
         if current_platform().is_npu:
             # The Ascend leaf launches its own operators, not these facades.
+            return
+        if self.kv_cache_mxfp4:
+            if ("mxfp4",) not in _LOGGED_SPARSE_LEAVES:
+                _LOGGED_SPARSE_LEAVES.add(("mxfp4",))
+                logger.info(
+                    "DSA sparse leaves (kv_cache=mxfp4): "
+                    "dsa_prefill=mxfp4_sparse_mla_prefill (Gluon gfx950), "
+                    "dsa_decode=mxfp4_sparse_mla_decode (Gluon gfx950; split reduce + "
+                    "value projection fused: mxfp4_sparse_mla_decode_projected_value); "
+                    "both MXFP8 x MXFP4 block-scaled QK; prefill PV block-scaled "
+                    "(E4M3 P x E2M1 V), decode BF16 PV"
+                )
             return
         try:
             if self.kvp_rank != 0:
@@ -1069,7 +1095,21 @@ class DSABackend(PagedAttentionBackend):
         ``topk`` selection merges its key splits straight into a
         ``value_projection`` it is given (``dsa_decode_projected_value``),
         rounding as a projection of its latent output would. Host sizes
-        only."""
+        only. Over an MXFP4 latent cache the merge is
+        ``mxfp4_sparse_mla_decode_projected_value``'s (an all-FMA merge of
+        the core's BF16 split partials, BF16-rounding-close to the unfused
+        reduce and projection), served up to 128 rows (four or more key
+        splits); past that the unfused merge is faster."""
+        if self.kv_cache_mxfp4:
+            return len(
+                self.kvp_group
+            ) == 1 and mxfp4_sparse_mla_decode_projected_value_supported(
+                tokens=tokens,
+                heads=self.num_local_heads,
+                topk=topk,
+                kv_lora_rank=self.kv_lora_rank,
+                value_head_dim=value_head_dim,
+            )
         return (
             len(self.kvp_group) == 1
             and self.decode_kernel_plan is None
@@ -1092,6 +1132,13 @@ class DSABackend(PagedAttentionBackend):
                 solution=self.kernel_solution,
             )
         )
+
+    def reads_mxfp8_decode_query(self, layer) -> bool:
+        """Over an MXFP4 latent cache the sparse decode reads the packed
+        MXFP8 query the MLA prologue quantizes as it stores the rows
+        (``LatentKVCache.mxfp8_query``), so its key splits do not each
+        quantize the BF16 query."""
+        return self.kv_cache_mxfp4
 
     def dcp_decode_query_rider(self, layer, q: torch.Tensor) -> torch.Tensor | None:
         """This rank's decode query heads as the bytes an owned top-k's
@@ -1129,8 +1176,9 @@ class DSABackend(PagedAttentionBackend):
 
     def _decode_query_view(self, q: torch.Tensor, layer, heads: int) -> torch.Tensor:
         """``q`` as the sparse decode cores read it: ``[rows, heads,
-        head_dim]``, FP8 over an FP8 cache."""
-        q_view = q.view(q.shape[0], heads, layer.head_dim)
+        head_dim]``, FP8 over an FP8 cache; the packed MXFP8 query's bytes
+        over an MXFP4 cache."""
+        q_view = q.view(q.shape[0], heads, self._query_head_width(q, layer))
         if self.data_type == torch.float8_e4m3fn:
             q_view = q_view.to(self.data_type)
         return q_view
@@ -1907,6 +1955,13 @@ class DSABackend(PagedAttentionBackend):
     # Validation helpers
     # ------------------------------------------------------------------
 
+    def _query_head_width(self, q: torch.Tensor, layer) -> int:
+        """Elements of one query head: ``layer.head_dim``, or the bytes of a
+        packed MXFP8 decode query head over an MXFP4 cache."""
+        if self.kv_cache_mxfp4 and q.dtype == torch.uint8:
+            return mla_mxfp8_query_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
+        return layer.head_dim
+
     def _query_heads(self, q: torch.Tensor, layer) -> int:
         """The heads ``q`` carries: ``[rows, heads, head_dim]``, or
         ``[rows, heads * head_dim]``.
@@ -1919,17 +1974,17 @@ class DSABackend(PagedAttentionBackend):
         forwards of a head-TP engine, which exchange nothing). Any other
         count is a layout bug, refused here.
         """
+        width = self._query_head_width(q, layer)
         if q.dim() == 3:
             heads, head_dim = q.shape[1], q.shape[2]
         elif q.dim() == 2:
-            heads, head_dim = divmod(q.shape[1], layer.head_dim)
-            head_dim = layer.head_dim if head_dim == 0 else -1
+            heads, head_dim = divmod(q.shape[1], width)
+            head_dim = width if head_dim == 0 else -1
         else:
             raise ValueError(f"DSA query must be 2-D or 3-D, got {tuple(q.shape)}")
-        if head_dim != layer.head_dim:
+        if head_dim != width:
             raise ValueError(
-                f"DSA query {tuple(q.shape)} does not split into heads of "
-                f"{layer.head_dim}"
+                f"DSA query {tuple(q.shape)} does not split into heads of {width}"
             )
         if heads not in (self.num_local_heads, self.num_attention_heads):
             raise ValueError(
@@ -2081,6 +2136,41 @@ class DSABackend(PagedAttentionBackend):
             **kwargs,
         )
 
+    def _mxfp4_attention(
+        self,
+        q_view: torch.Tensor,
+        layer,
+        kv_cache: torch.Tensor,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor | None,
+        *,
+        prefill: bool = False,
+    ) -> torch.Tensor:
+        """Sparse MLA of ``q_view`` over the MXFP4 latent rows ``kv_cache``
+        at ``topk_slots``: the latent product on gfx950's block-scaled MFMA
+        (MXFP8 query, MXFP4 keys), the values decoded to BF16. Prefill and
+        decode rows run gfx950's Gluon prefill and decode kernels, the
+        products of the Triton ``mxfp4_sparse_mla_attention``."""
+        if layer.logit_cap and layer.logit_cap > 0:
+            raise RuntimeError("the MXFP4 latent cache's core has no logit cap")
+        if prefill:
+            return mxfp4_sparse_mla_prefill(
+                q_view,
+                kv_cache,
+                topk_slots,
+                topk_lens,
+                kv_lora_rank=self.kv_lora_rank,
+                softmax_scale=layer.scaling,
+            )
+        return mxfp4_sparse_mla_decode(
+            q_view,
+            kv_cache,
+            topk_slots,
+            topk_lens,
+            kv_lora_rank=self.kv_lora_rank,
+            softmax_scale=layer.scaling,
+        )
+
     def forward_sparse_prefill(
         self,
         *,
@@ -2204,6 +2294,15 @@ class DSABackend(PagedAttentionBackend):
         use_dcp = len(self.kvp_group) > 1
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
         topk_lens = topk_lens.to(device=q.device, dtype=torch.int32).contiguous()
+        if self.kv_cache_mxfp4:
+            # AttnConfig refuses KVP and QCP with it: no history, no partials.
+            # Causality rides on the selection (topk_lens), as in dsa_prefill.
+            out = self._mxfp4_attention(
+                q_view, layer, kv_cache, topk_slots, topk_lens, prefill=True
+            )
+            if self.step_counter is not None:
+                self.step_counter.record_cache()
+            return out.reshape(-1, heads * layer.v_head_dim)
         if self.history_prefill is not None:
             # Over gathered histories: topk_slots are gathered slots
             # (the plan's slot map), attended against each group's gathered
@@ -2628,10 +2727,12 @@ class DSABackend(PagedAttentionBackend):
         allow_fp8_query = (
             self.data_type == torch.float8_e4m3fn and q.dtype == torch.float8_e4m3fn
         )
-        if q.dtype != torch.bfloat16 and not allow_fp8_query:
+        packed_query = self.kv_cache_mxfp4 and q.dtype == torch.uint8
+        if q.dtype != torch.bfloat16 and not (allow_fp8_query or packed_query):
             raise RuntimeError(
-                "DSA sparse decode requires BF16 query tensors, or FP8 query "
-                f"tensors on FP8 KV sparse paths, got {q.dtype}."
+                "DSA sparse decode requires BF16 query tensors, FP8 query "
+                "tensors on FP8 KV sparse paths, or the packed MXFP8 query on "
+                f"the MXFP4 path, got {q.dtype}."
             )
         if topk_indices.dtype != torch.int32:
             topk_indices = topk_indices.to(torch.int32)
@@ -2717,6 +2818,27 @@ class DSABackend(PagedAttentionBackend):
         # gathers heads in and reduce-scatters them back.
         keep_all_heads = use_dcp and self._query_holds_every_head(heads)
         topk_slots = topk_indices.view(num_tokens, -1)
+        if self.kv_cache_mxfp4:
+            if value_projection is not None:
+                if layer.logit_cap and layer.logit_cap > 0:
+                    raise RuntimeError("the MXFP4 latent cache's core has no logit cap")
+                out = mxfp4_sparse_mla_decode_projected_value(
+                    q_view,
+                    kv_cache,
+                    topk_slots,
+                    topk_lens,
+                    value_projection.weight,
+                    kv_lora_rank=self.kv_lora_rank,
+                    softmax_scale=layer.scaling,
+                    gate=value_projection.gate,
+                    out=value_projection.out,
+                )
+                _quantize_projected_groups(value_projection)
+                return out
+            out = self._mxfp4_attention(q_view, layer, kv_cache, topk_slots, topk_lens)
+            return _projected(
+                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+            )
         if (
             value_projection is not None
             and not use_dcp
