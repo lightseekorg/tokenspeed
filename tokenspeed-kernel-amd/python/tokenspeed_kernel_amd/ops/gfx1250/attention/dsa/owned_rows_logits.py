@@ -1115,6 +1115,50 @@ def _balanced_rows_logits_kernel(
     MXFP4: gl.constexpr,
     KEY_RING: gl.constexpr = 0,
     TAIL_ROWS: gl.constexpr = 0,
+    SCORER_PROGRAMS: gl.constexpr = 0,
+    RIDER: gl.constexpr = False,
+    rider_tiles=0,
+    A=None,
+    W=None,
+    O=None,
+    A0: gl.constexpr = 0,
+    A1: gl.constexpr = 0,
+    W0: gl.constexpr = 0,
+    W1: gl.constexpr = 0,
+    O0: gl.constexpr = 0,
+    O1: gl.constexpr = 0,
+    ABSORB_K: gl.constexpr = 0,
+    ABSORB_N: gl.constexpr = 0,
+    ABSORB_BLOCK_M: gl.constexpr = 16,
+    ABSORB_BLOCK_N: gl.constexpr = 64,
+    q_rope=None,
+    k_nope=None,
+    k_rope=None,
+    q_out=None,
+    kv_buffer=None,
+    kv_loc=None,
+    q_nope=None,
+    rider_tokens=0,
+    kv_write_mask=None,
+    kv_loc_stride: gl.constexpr = 0,
+    q_rope_stride_t: gl.constexpr = 0,
+    q_rope_stride_h: gl.constexpr = 0,
+    k_nope_stride_t: gl.constexpr = 0,
+    k_rope_stride_t: gl.constexpr = 0,
+    q_out_stride_t: gl.constexpr = 0,
+    q_out_stride_h: gl.constexpr = 0,
+    kv_stride_t=0,
+    kv_stride_p=0,
+    KV_PAGE_SIZE: gl.constexpr = 1,
+    q_nope_stride_t: gl.constexpr = 0,
+    q_nope_stride_h: gl.constexpr = 0,
+    NUM_Q_HEADS: gl.constexpr = 0,
+    NOPE_DIM: gl.constexpr = 0,
+    ROPE_DIM: gl.constexpr = 0,
+    ASSEMBLE_FULL_QUERY: gl.constexpr = False,
+    SANITIZE: gl.constexpr = False,
+    MAX_FINITE: gl.constexpr = 0.0,
+    ABSORB: gl.constexpr = False,
 ):
     # Every program scores an equal share of all requests' key tiles, taken
     # in request order, so a share may finish one request's span and start
@@ -1123,8 +1167,58 @@ def _balanced_rows_logits_kernel(
     # WORKSPACE. Each warp holds the whole per-request vector, so its scan
     # and sums stay within the warp. KEY_RING > 0 streams mxfp4 page tiles
     # through that many LDS slots; ``plane_rows`` counts the plane's rows of
-    # one key's code bytes.
+    # one key's code bytes. With RIDER, programs past the SCORER_PROGRAMS
+    # make the MLA prologue (_mla_prologue_program).
     program = gl.program_id(0)
+    if RIDER:
+        if program >= SCORER_PROGRAMS:
+            _mla_prologue_program(
+                program - SCORER_PROGRAMS,
+                rider_tiles,
+                A,
+                W,
+                O,
+                A0,
+                A1,
+                W0,
+                W1,
+                O0,
+                O1,
+                ABSORB_K,
+                ABSORB_N,
+                ABSORB_BLOCK_M,
+                ABSORB_BLOCK_N,
+                q_rope,
+                k_nope,
+                k_rope,
+                q_out,
+                kv_buffer,
+                kv_loc,
+                q_nope,
+                rider_tokens,
+                kv_write_mask,
+                kv_loc_stride,
+                q_rope_stride_t,
+                q_rope_stride_h,
+                k_nope_stride_t,
+                k_rope_stride_t,
+                q_out_stride_t,
+                q_out_stride_h,
+                kv_stride_t,
+                kv_stride_p,
+                KV_PAGE_SIZE,
+                q_nope_stride_t,
+                q_nope_stride_h,
+                NUM_Q_HEADS,
+                NOPE_DIM,
+                ROPE_DIM,
+                ASSEMBLE_FULL_QUERY,
+                SANITIZE,
+                MAX_FINITE,
+                ABSORB,
+                NUM_WARPS,
+            )
+            return
     if KEY_RING > 0:
         KEY_BYTES: gl.constexpr = HEAD_DIM // 2
         SCALE_ROWS: gl.constexpr = PAGE_SIZE * (HEAD_DIM // 32) // KEY_BYTES
@@ -1191,7 +1285,10 @@ def _balanced_rows_logits_kernel(
     inclusive = gl.cumsum(tiles, 0)
     exclusive = inclusive - tiles
     total = gl.sum(tiles, axis=0)
-    share = tl.cdiv(total, gl.num_programs(0))
+    if SCORER_PROGRAMS > 0:
+        share = tl.cdiv(total, SCORER_PROGRAMS)
+    else:
+        share = tl.cdiv(total, gl.num_programs(0))
     first = program * share
     last = gl.minimum(first + share, total)
     begin_request = gl.sum((inclusive <= first).to(gl.int32), axis=0)
@@ -1274,6 +1371,265 @@ def _balanced_rows_logits_kernel(
         before += (span_end + BLOCK_N - 1) // BLOCK_N
 
 
+@gluon.constexpr_function
+def _absorb_wmma_layout(NUM_WARPS, BLOCK_N):
+    """A ``[16, BLOCK_N]`` absorbed-query tile, its 16-column blocks over the
+    warps (warps past the blocks repeat them)."""
+    warps = min(NUM_WARPS, BLOCK_N // 16)
+    return gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=[[0, 1 << i] for i in range(warps.bit_length() - 1)]
+        + [[0, 0]] * ((NUM_WARPS // warps).bit_length() - 1),
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+    )
+
+
+@gluon.jit
+def _absorb_query_tile_wmma(
+    A,
+    W,
+    O,
+    tile,
+    num_tokens,
+    A0: gl.constexpr,
+    A1: gl.constexpr,
+    W0: gl.constexpr,
+    W1: gl.constexpr,
+    O0: gl.constexpr,
+    O1: gl.constexpr,
+    HEADS: gl.constexpr,
+    K: gl.constexpr,
+    N: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """dsv41's ``_absorb_query_tile`` on this program's warps: output tile
+    ``tile`` of ``O[t, h] = A[t, h] @ W[h].T``, each element one chain of
+    16x16x32 WMMAs over K in order, rounded to ``A``'s dtype before the
+    store, so its bits are that kernel's."""
+    layout: gl.constexpr = _absorb_wmma_layout(NUM_WARPS, BLOCK_N)
+    a_load: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [NUM_WARPS, 1], [1, 0])
+    w_load: gl.constexpr = gl.BlockedLayout([8, 1], [8, 4], [1, NUM_WARPS], [0, 1])
+    blocks: gl.constexpr = N // BLOCK_N
+    m0 = tile // (HEADS * blocks) * BLOCK_M
+    h = tile // blocks % HEADS
+    n0 = tile % blocks * BLOCK_N
+    a_rows = m0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, a_load))
+    a_k = gl.arange(0, K, layout=gl.SliceLayout(0, a_load))
+    a = gl.load(
+        A + a_rows[:, None] * A0 + h * A1 + a_k[None, :],
+        mask=a_rows[:, None] < num_tokens,
+        other=0.0,
+    )
+    w_k = gl.arange(0, K, layout=gl.SliceLayout(1, w_load))
+    w_n = n0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, w_load))
+    w = gl.load(W + h * W0 + w_n[None, :] * W1 + w_k[:, None])
+    q = gl.amd.cdna5.wmma(
+        gl.convert_layout(a, gl.DotOperandLayout(0, layout, 8)),
+        gl.convert_layout(w, gl.DotOperandLayout(1, layout, 8)),
+        gl.zeros([BLOCK_M, BLOCK_N], gl.float32, layout=layout),
+    )
+    q = gl.convert_layout(q.to(A.dtype.element_ty), a_load)
+    o_rows = m0 + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, a_load))
+    o_n = n0 + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, a_load))
+    gl.store(
+        O + o_rows[:, None] * O0 + h * O1 + o_n[None, :],
+        q,
+        mask=o_rows[:, None] < num_tokens,
+    )
+
+
+@gluon.jit
+def _sanitize_for_store(x, MAX_FINITE: gl.constexpr):
+    """NaN -> 0 and clamp to +-MAX_FINITE, as the MLA write's sanitize."""
+    x = x.to(gl.float32)
+    x = gl.where(x != x, 0.0, x)
+    return gl.minimum(gl.maximum(x, -MAX_FINITE), MAX_FINITE)
+
+
+@gluon.jit
+def _mla_nope_write_program(
+    token,
+    head,
+    q_rope,
+    k_nope,
+    k_rope,
+    q_out,
+    kv_buffer,
+    loc_ptr,
+    q_nope,
+    write_mask,
+    loc_stride: gl.constexpr,
+    q_rope_stride_t: gl.constexpr,
+    q_rope_stride_h: gl.constexpr,
+    k_nope_stride_t: gl.constexpr,
+    k_rope_stride_t: gl.constexpr,
+    q_out_stride_t: gl.constexpr,
+    q_out_stride_h: gl.constexpr,
+    kv_stride_t,
+    kv_stride_p,
+    KV_PAGE_SIZE: gl.constexpr,
+    q_nope_stride_t: gl.constexpr,
+    q_nope_stride_h: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    NOPE_DIM: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    ASSEMBLE_FULL_QUERY: gl.constexpr,
+    SANITIZE: gl.constexpr,
+    MAX_FINITE: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """A NoPE ``_mla_rope_set_kv_buffer_token`` program: query head ``head``
+    below NUM_Q_HEADS (its NoPE part when assembling, then its RoPE columns,
+    copied), the token's latent row at NUM_Q_HEADS (sanitized as there, then
+    cast to the cache's dtype by the store)."""
+    nope_layout: gl.constexpr = gl.BlockedLayout(
+        [max(NOPE_DIM // (32 * NUM_WARPS), 1)], [32], [NUM_WARPS], [0]
+    )
+    rope_layout: gl.constexpr = gl.BlockedLayout(
+        [max(ROPE_DIM // (32 * NUM_WARPS), 1)], [32], [NUM_WARPS], [0]
+    )
+    nope_offsets = gl.arange(0, NOPE_DIM, layout=nope_layout)
+    rope_offsets = gl.arange(0, ROPE_DIM, layout=rope_layout)
+    token = token.to(gl.int64)
+    if head < NUM_Q_HEADS:
+        out = q_out + token * q_out_stride_t + head * q_out_stride_h
+        if ASSEMBLE_FULL_QUERY:
+            gl.store(
+                out + nope_offsets,
+                gl.load(q_nope + token * q_nope_stride_t + head * q_nope_stride_h + nope_offsets),
+            )
+            out = out + NOPE_DIM
+        gl.store(
+            out + rope_offsets,
+            gl.load(q_rope + token * q_rope_stride_t + head * q_rope_stride_h + rope_offsets),
+        )
+    else:
+        loc = gl.load(loc_ptr + token * loc_stride).to(gl.int64)
+        base = kv_buffer + (loc // KV_PAGE_SIZE) * kv_stride_p + (loc % KV_PAGE_SIZE) * kv_stride_t
+        nope = gl.load(k_nope + token * k_nope_stride_t + nope_offsets)
+        rope = gl.load(k_rope + token * k_rope_stride_t + rope_offsets)
+        if SANITIZE:
+            nope = _sanitize_for_store(nope, MAX_FINITE)
+            rope = _sanitize_for_store(rope, MAX_FINITE)
+        if write_mask is None:
+            gl.store(base + nope_offsets, nope)
+            gl.store(base + NOPE_DIM + rope_offsets, rope)
+        else:
+            owned = gl.load(write_mask + token)
+            gl.store(base + nope_offsets, nope, mask=(nope_offsets < NOPE_DIM) & owned)
+            gl.store(base + NOPE_DIM + rope_offsets, rope, mask=(rope_offsets < ROPE_DIM) & owned)
+
+
+@gluon.jit
+def _mla_prologue_program(
+    rider,
+    absorb_tiles,
+    A,
+    W,
+    O,
+    A0: gl.constexpr,
+    A1: gl.constexpr,
+    W0: gl.constexpr,
+    W1: gl.constexpr,
+    O0: gl.constexpr,
+    O1: gl.constexpr,
+    ABSORB_K: gl.constexpr,
+    ABSORB_N: gl.constexpr,
+    ABSORB_BLOCK_M: gl.constexpr,
+    ABSORB_BLOCK_N: gl.constexpr,
+    q_rope,
+    k_nope,
+    k_rope,
+    q_out,
+    kv_buffer,
+    loc_ptr,
+    q_nope,
+    num_tokens,
+    write_mask,
+    loc_stride: gl.constexpr,
+    q_rope_stride_t: gl.constexpr,
+    q_rope_stride_h: gl.constexpr,
+    k_nope_stride_t: gl.constexpr,
+    k_rope_stride_t: gl.constexpr,
+    q_out_stride_t: gl.constexpr,
+    q_out_stride_h: gl.constexpr,
+    kv_stride_t,
+    kv_stride_p,
+    KV_PAGE_SIZE: gl.constexpr,
+    q_nope_stride_t: gl.constexpr,
+    q_nope_stride_h: gl.constexpr,
+    NUM_Q_HEADS: gl.constexpr,
+    NOPE_DIM: gl.constexpr,
+    ROPE_DIM: gl.constexpr,
+    ASSEMBLE_FULL_QUERY: gl.constexpr,
+    SANITIZE: gl.constexpr,
+    MAX_FINITE: gl.constexpr,
+    ABSORB: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Rider program ``rider`` of an index-logits launch: the absorbed MLA
+    query's tiles first, then a token's NoPE query heads and latent row, the
+    jobs the fused index-K write's programs make after its index work. Nothing
+    in the launch reads their outputs, so no program waits."""
+    if ABSORB and rider < absorb_tiles:
+        _absorb_query_tile_wmma(
+            A,
+            W,
+            O,
+            rider,
+            num_tokens,
+            A0,
+            A1,
+            W0,
+            W1,
+            O0,
+            O1,
+            NUM_Q_HEADS,
+            ABSORB_K,
+            ABSORB_N,
+            ABSORB_BLOCK_M,
+            ABSORB_BLOCK_N,
+            NUM_WARPS,
+        )
+    else:
+        rider -= absorb_tiles
+        _mla_nope_write_program(
+            rider // (NUM_Q_HEADS + 1),
+            rider % (NUM_Q_HEADS + 1),
+            q_rope,
+            k_nope,
+            k_rope,
+            q_out,
+            kv_buffer,
+            loc_ptr,
+            q_nope,
+            write_mask,
+            loc_stride,
+            q_rope_stride_t,
+            q_rope_stride_h,
+            k_nope_stride_t,
+            k_rope_stride_t,
+            q_out_stride_t,
+            q_out_stride_h,
+            kv_stride_t,
+            kv_stride_p,
+            KV_PAGE_SIZE,
+            q_nope_stride_t,
+            q_nope_stride_h,
+            NUM_Q_HEADS,
+            NOPE_DIM,
+            ROPE_DIM,
+            ASSEMBLE_FULL_QUERY,
+            SANITIZE,
+            MAX_FINITE,
+            NUM_WARPS,
+        )
+
+
 @gluon.jit(do_not_specialize=("num_rows", "width", "group_size", "plane_rows"))
 def _strided_rows_logits_kernel(
     q,
@@ -1304,14 +1660,107 @@ def _strided_rows_logits_kernel(
     NUM_WARPS: gl.constexpr,
     KEY_RING: gl.constexpr,
     PROGRAMS: gl.constexpr,
+    RIDER: gl.constexpr = False,
+    rider_tiles=0,
+    A=None,
+    W=None,
+    O=None,
+    A0: gl.constexpr = 0,
+    A1: gl.constexpr = 0,
+    W0: gl.constexpr = 0,
+    W1: gl.constexpr = 0,
+    O0: gl.constexpr = 0,
+    O1: gl.constexpr = 0,
+    ABSORB_K: gl.constexpr = 0,
+    ABSORB_N: gl.constexpr = 0,
+    ABSORB_BLOCK_M: gl.constexpr = 16,
+    ABSORB_BLOCK_N: gl.constexpr = 64,
+    q_rope=None,
+    k_nope=None,
+    k_rope=None,
+    q_out=None,
+    kv_buffer=None,
+    kv_loc=None,
+    q_nope=None,
+    rider_tokens=0,
+    kv_write_mask=None,
+    kv_loc_stride: gl.constexpr = 0,
+    q_rope_stride_t: gl.constexpr = 0,
+    q_rope_stride_h: gl.constexpr = 0,
+    k_nope_stride_t: gl.constexpr = 0,
+    k_rope_stride_t: gl.constexpr = 0,
+    q_out_stride_t: gl.constexpr = 0,
+    q_out_stride_h: gl.constexpr = 0,
+    kv_stride_t=0,
+    kv_stride_p=0,
+    KV_PAGE_SIZE: gl.constexpr = 1,
+    q_nope_stride_t: gl.constexpr = 0,
+    q_nope_stride_h: gl.constexpr = 0,
+    NUM_Q_HEADS: gl.constexpr = 0,
+    NOPE_DIM: gl.constexpr = 0,
+    ROPE_DIM: gl.constexpr = 0,
+    ASSEMBLE_FULL_QUERY: gl.constexpr = False,
+    SANITIZE: gl.constexpr = False,
+    MAX_FINITE: gl.constexpr = 0.0,
+    ABSORB: gl.constexpr = False,
 ):
     # One request's ROWS verify rows over mxfp4 pages streamed through a TDM
     # ring of KEY_RING slots, as _balanced_rows_logits_kernel's ring does with
     # SEQ_LENS. Program p scores key pages p, p + P, p + 2P, ... of the
     # PROGRAMS = P programs, so its first pages' ids, its queries and the
-    # sequence length load together rather than one after another.
+    # sequence length load together rather than one after another. With
+    # RIDER, programs past them make the MLA prologue (_mla_prologue_program).
     program = gl.program_id(0)
     programs: gl.constexpr = PROGRAMS
+    if RIDER:
+        if program >= programs:
+            _mla_prologue_program(
+                program - programs,
+                rider_tiles,
+                A,
+                W,
+                O,
+                A0,
+                A1,
+                W0,
+                W1,
+                O0,
+                O1,
+                ABSORB_K,
+                ABSORB_N,
+                ABSORB_BLOCK_M,
+                ABSORB_BLOCK_N,
+                q_rope,
+                k_nope,
+                k_rope,
+                q_out,
+                kv_buffer,
+                kv_loc,
+                q_nope,
+                rider_tokens,
+                kv_write_mask,
+                kv_loc_stride,
+                q_rope_stride_t,
+                q_rope_stride_h,
+                k_nope_stride_t,
+                k_rope_stride_t,
+                q_out_stride_t,
+                q_out_stride_h,
+                kv_stride_t,
+                kv_stride_p,
+                KV_PAGE_SIZE,
+                q_nope_stride_t,
+                q_nope_stride_h,
+                NUM_Q_HEADS,
+                NOPE_DIM,
+                ROPE_DIM,
+                ASSEMBLE_FULL_QUERY,
+                SANITIZE,
+                MAX_FINITE,
+                ABSORB,
+                NUM_WARPS,
+            )
+            return
     KEY_BYTES: gl.constexpr = HEAD_DIM // 2
     GROUPS: gl.constexpr = HEAD_DIM // 32
     SCALE_ROWS: gl.constexpr = PAGE_SIZE * GROUPS // KEY_BYTES
@@ -1539,6 +1988,123 @@ def owned_rows_logits_supported(
     )
 
 
+# The absorbed query's tiles: 16 rows of 64 columns, a 16-column block a warp.
+_ABSORB_BLOCK_M = 16
+_ABSORB_BLOCK_N = 64
+
+
+def _rider_kwargs(mla_rope, mla_absorb):
+    """The rider arguments and program count of an MLA prologue: the NoPE
+    ``mla_rope_set_kv_buffer_args`` write ``mla_rope`` and, optionally, the
+    ``(q_nope, w_kc, out)`` absorption of the fused index-K write."""
+    if mla_rope is None:
+        if mla_absorb is not None:
+            raise ValueError("the MLA absorption rides with its write")
+        return {}, 0
+    (
+        q_rope,
+        k_nope,
+        k_rope,
+        q_out,
+        kv_buffer,
+        loc,
+        _cos_sin_cache,
+        _positions,
+        q_nope,
+        tokens,
+        write_mask,
+        loc_stride,
+        q_rope_stride_t,
+        q_rope_stride_h,
+        k_nope_stride_t,
+        k_rope_stride_t,
+        q_out_stride_t,
+        q_out_stride_h,
+        kv_stride_t,
+        kv_stride_p,
+        kv_page_size,
+        _cos_sin_stride,
+        q_nope_stride_t,
+        q_nope_stride_h,
+        heads,
+        nope_dim,
+        rope_dim,
+    ) = mla_rope.args
+    constexprs = mla_rope.constexprs
+    if constexprs["APPLY_ROPE"]:
+        raise ValueError("the index-logits launch takes a NoPE MLA write only")
+    kwargs = dict(
+        RIDER=True,
+        q_rope=q_rope,
+        k_nope=k_nope,
+        k_rope=k_rope,
+        q_out=q_out,
+        kv_buffer=kv_buffer,
+        kv_loc=loc,
+        q_nope=q_nope,
+        rider_tokens=tokens,
+        kv_write_mask=write_mask,
+        kv_loc_stride=loc_stride,
+        q_rope_stride_t=q_rope_stride_t,
+        q_rope_stride_h=q_rope_stride_h,
+        k_nope_stride_t=k_nope_stride_t,
+        k_rope_stride_t=k_rope_stride_t,
+        q_out_stride_t=q_out_stride_t,
+        q_out_stride_h=q_out_stride_h,
+        kv_stride_t=kv_stride_t,
+        kv_stride_p=kv_stride_p,
+        KV_PAGE_SIZE=kv_page_size,
+        q_nope_stride_t=q_nope_stride_t,
+        q_nope_stride_h=q_nope_stride_h,
+        NUM_Q_HEADS=heads,
+        NOPE_DIM=nope_dim,
+        ROPE_DIM=rope_dim,
+        ASSEMBLE_FULL_QUERY=constexprs["ASSEMBLE_FULL_QUERY"],
+        SANITIZE=constexprs["SANITIZE"],
+        MAX_FINITE=constexprs["MAX_FINITE"],
+    )
+    tiles = 0
+    if mla_absorb is not None:
+        a, w_kc, out = mla_absorb
+        k, n = w_kc.shape[1:]
+        if (
+            a.shape != (tokens, heads, k)
+            or out.shape != (tokens, heads, n)
+            or a.dtype != torch.bfloat16
+            or w_kc.dtype != torch.bfloat16
+            or a.stride(2) != 1
+            or w_kc.stride(1) != 1
+            or out.stride(2) != 1
+            or k % 32
+            or n % _ABSORB_BLOCK_N
+        ):
+            raise ValueError(
+                f"absorbing {tuple(a.shape)} by {tuple(w_kc.shape)} into "
+                f"{tuple(out.shape)} does not match the write's {tokens} tokens "
+                f"and {heads} heads"
+            )
+        weight = w_kc.transpose(1, 2)
+        tiles = triton.cdiv(tokens, _ABSORB_BLOCK_M) * heads * (n // _ABSORB_BLOCK_N)
+        kwargs.update(
+            ABSORB=True,
+            rider_tiles=tiles,
+            A=a,
+            W=weight,
+            O=out,
+            A0=a.stride(0),
+            A1=a.stride(1),
+            W0=weight.stride(0),
+            W1=weight.stride(1),
+            O0=out.stride(0),
+            O1=out.stride(1),
+            ABSORB_K=k,
+            ABSORB_N=n,
+            ABSORB_BLOCK_M=_ABSORB_BLOCK_M,
+            ABSORB_BLOCK_N=_ABSORB_BLOCK_N,
+        )
+    return kwargs, tiles + tokens * (heads + 1)
+
+
 def _launch_rows_logits(
     q,
     q_scales,
@@ -1553,11 +2119,18 @@ def _launch_rows_logits(
     group_size,
     seq_lens,
     ring=None,
+    mla_rope=None,
+    mla_absorb=None,
 ):
-    """``ring`` overrides the choice of the TDM page ring (mxfp4 only)."""
+    """``ring`` overrides the choice of the TDM page ring (mxfp4 only).
+    ``mla_rope`` / ``mla_absorb``: an MLA prologue that rides the launch in
+    programs of its own (:func:`_rider_kwargs`)."""
+    rider, rider_programs = _rider_kwargs(mla_rope, mla_absorb)
     width = pages.shape[1] * page_size
     logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
     if rows == 0 or width == 0:
+        if rider:
+            raise ValueError("an MLA prologue rides a launch with key tiles")
         return logits
     requests = rows // group_size
     group_rows = triton.next_power_of_2(group_size)
@@ -1598,6 +2171,8 @@ def _launch_rows_logits(
         num_warps=num_warps,
     )
     if requests == 1 and not ring:
+        if rider:
+            raise ValueError("an MLA prologue rides the strided or balanced launch")
         # One request leaves nothing to balance, and programs that know their
         # request load its queries without waiting on the lengths first.
         splits = max(1, min(programs, triton.cdiv(width, _BLOCK_N)))
@@ -1615,7 +2190,7 @@ def _launch_rows_logits(
             **meta,
         )
     elif ring and seq_lens and requests == 1 and group_size == group_rows:
-        _strided_rows_logits_kernel[(programs,)](
+        _strided_rows_logits_kernel[(programs + rider_programs,)](
             *inputs,
             lengths,
             pages,
@@ -1633,6 +2208,7 @@ def _launch_rows_logits(
             KEY_RING=_KEY_RING,
             PROGRAMS=programs,
             num_warps=num_warps,
+            **rider,
         )
     else:
         if ring:
@@ -1641,7 +2217,9 @@ def _launch_rows_logits(
                 KEY_RING=_KEY_RING,
                 TAIL_ROWS=2 if group_size == 6 else 0,
             )
-        _balanced_rows_logits_kernel[(programs,)](
+        if rider:
+            meta.update(SCORER_PROGRAMS=programs, **rider)
+        _balanced_rows_logits_kernel[(programs + rider_programs,)](
             *inputs,
             lengths,
             pages,
@@ -1669,6 +2247,8 @@ def launch_gluon_dsa_owned_rows_logits_gfx1250(
     page_size: int,
     softmax_scale: float,
     query_group_size: int,
+    mla_rope=None,
+    mla_absorb=None,
 ) -> torch.Tensor:
     """Score each query row against its compact owned pages, ``query_group_size``
     consecutive rows (one request's verify rows, whose page lists are prefixes
@@ -1678,7 +2258,9 @@ def launch_gluon_dsa_owned_rows_logits_gfx1250(
     row's first ``lengths`` columns are written, NaN and infinite scores as
     -inf; :func:`owned_rows_logits_supported` must hold. A NaN head score (a
     NaN query or key scale) adds zero to its row's logit, as a negative one
-    does.
+    does. ``mla_rope`` and ``mla_absorb``, as the fused index-K write takes
+    them, make that launch's MLA query assembly, latent write and absorption
+    in programs of their own, with the same bits.
     """
     return _launch_rows_logits(
         q,
@@ -1692,6 +2274,8 @@ def launch_gluon_dsa_owned_rows_logits_gfx1250(
         softmax_scale=softmax_scale,
         group_size=query_group_size,
         seq_lens=False,
+        mla_rope=mla_rope,
+        mla_absorb=mla_absorb,
     )
 
 
@@ -1706,6 +2290,8 @@ def launch_gluon_dsa_decode_rows_logits_gfx1250(
     page_size: int,
     softmax_scale: float,
     q_len_per_req: int,
+    mla_rope=None,
+    mla_absorb=None,
 ) -> torch.Tensor:
     """Score each request's ``q_len_per_req`` verify rows together over its
     block-table pages, verify row j seeing ``seq_len - (q_len_per_req - 1) + j``
@@ -1715,7 +2301,8 @@ def launch_gluon_dsa_decode_rows_logits_gfx1250(
     only each row's visible prefix is written, NaN and infinite scores as
     -inf; :func:`owned_rows_logits_supported` (``block_table`` as ``pages``)
     must hold. A NaN head score adds zero to its row's logit, as a negative
-    one does.
+    one does. ``mla_rope`` / ``mla_absorb``: an MLA prologue in programs of
+    its own, as :func:`launch_gluon_dsa_owned_rows_logits_gfx1250` takes it.
     """
     return _launch_rows_logits(
         q,
@@ -1729,6 +2316,8 @@ def launch_gluon_dsa_decode_rows_logits_gfx1250(
         softmax_scale=softmax_scale,
         group_size=q_len_per_req,
         seq_lens=True,
+        mla_rope=mla_rope,
+        mla_absorb=mla_absorb,
     )
 
 

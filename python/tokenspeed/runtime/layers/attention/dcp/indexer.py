@@ -647,8 +647,10 @@ def _score_rows(
     q_scales: torch.Tensor | None,
     query_group_size: int,
     scores_out: torch.Tensor | None = None,
+    mla_prologue: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Local candidates of rows ``[start, end)`` in one tile."""
+    """Local candidates of rows ``[start, end)`` in one tile; ``mla_prologue``
+    (``mla_rope`` / ``mla_absorb``) rides the scorer's launch."""
     return dsa_index_candidates(
         q[start:end],
         weights[start:end],
@@ -672,6 +674,7 @@ def _score_rows(
         ),
         index_k_format=metadata.index_k_format,
         logits_dtype=metadata.logits_dtype,
+        **(mla_prologue or {}),
     )
 
 
@@ -689,6 +692,7 @@ def _score_owned_rows(
     q_scales: torch.Tensor | None,
     query_group_size: int,
     scores_out: torch.Tensor,
+    mla_prologue: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score the owned top-k's decode rows into their local candidates.
 
@@ -703,7 +707,8 @@ def _score_owned_rows(
         "bf16" if index_k_cache.dtype == torch.bfloat16 else "fp8_scaled"
     )
     if (
-        pages is not None
+        mla_prologue is None
+        and pages is not None
         and metadata.logits_dtype == torch.float32
         and q_scales is None
         and q.dtype == torch.bfloat16
@@ -749,6 +754,7 @@ def _score_owned_rows(
         q_scales=q_scales,
         query_group_size=query_group_size,
         scores_out=scores_out,
+        mla_prologue=mla_prologue,
     )
 
 
@@ -861,6 +867,7 @@ def select_owned_dsa_topk(
     out: torch.Tensor,
     lens_out: torch.Tensor,
     send: torch.Tensor | None = None,
+    mla_prologue: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
@@ -902,6 +909,9 @@ def select_owned_dsa_topk(
         send: The score gather's input :func:`acquire_owned_dsa_topk_input`
             acquired for these rows and ``rider``, or None to acquire it
             here; a ``rider`` already in its rider rows is not copied.
+        mla_prologue: ``mla_rope`` / ``mla_absorb`` of the rows' MLA
+            prologue, as the fused index-K write takes them, for the
+            scorer's launch to make, or None.
 
     Returns:
         ``out``: int32 ``[rows, topk]`` local slots, this rank's selected
@@ -956,6 +966,7 @@ def select_owned_dsa_topk(
             query_group_size=query_group_size,
             out=out,
             lens_out=lens_out,
+            mla_prologue=mla_prologue,
         )
     if len(group) > 1:
         # Every rank's chunk is its scores, then its rider rows, written
@@ -978,6 +989,7 @@ def select_owned_dsa_topk(
         q_scales=q_scales,
         query_group_size=query_group_size,
         scores_out=local,
+        mla_prologue=mla_prologue,
     )
     # The rider's producer may run beside the scoring until here.
     if rider_ready is not None:
@@ -1036,6 +1048,7 @@ def _merge_owned_dsa_topk(
     query_group_size: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    mla_prologue: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """:func:`select_owned_dsa_topk` through the group backend's merge of
     every rank's local candidates (:func:`gather_owned_topk`)."""
@@ -1054,6 +1067,7 @@ def _merge_owned_dsa_topk(
         q_scales=q_scales,
         query_group_size=query_group_size,
         scores_out=scores,
+        mla_prologue=mla_prologue,
     )
     gathered_rider = None
     if rider is not None:

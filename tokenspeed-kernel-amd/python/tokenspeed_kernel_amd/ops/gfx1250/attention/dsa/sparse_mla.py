@@ -4412,10 +4412,14 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
     index_k_format: str = "fp8_scaled",
+    mla_rope=None,
+    mla_absorb=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score standard FP8 index keys with Wave32 WMMA and return global slots.
     ``index_k_format="mxfp4"``: mxfp4 queries over an mxfp4 plane, which only
-    the grouped rows scorer reads."""
+    the grouped rows scorer reads. ``mla_rope`` / ``mla_absorb``: an MLA
+    prologue for the grouped rows scorer's launch to make too
+    (:func:`launch_gluon_dsa_decode_rows_logits_gfx1250`)."""
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
         launch_gluon_dsa_decode_rows_logits_gfx1250,
         owned_rows_logits_supported,
@@ -4466,10 +4470,21 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
         out = torch.empty((q.shape[0], topk), dtype=torch.int32, device=q.device)
     if lens_out is None:
         lens_out = torch.empty((q.shape[0],), dtype=torch.int32, device=q.device)
+    max_candidates = int(block_table.shape[1]) * int(page_size)
+    rides = mla_rope is not None and owned_rows_logits_supported(
+        q,
+        q_scales,
+        weights,
+        index_k_cache,
+        block_table,
+        page_size=int(page_size),
+        query_group_size=q_len_per_req,
+    )
+    if mla_rope is not None and (not rides or q.shape[0] == 0 or max_candidates == 0):
+        raise ValueError("an MLA prologue rides the grouped rows scorer's launch only")
     if q.shape[0] == 0:
         return out, lens_out
 
-    max_candidates = int(block_table.shape[1]) * int(page_size)
     if max_candidates == 0:
         out.fill_(-1)
         lens_out.zero_()
@@ -4494,6 +4509,8 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
             page_size=int(page_size),
             softmax_scale=softmax_scale,
             q_len_per_req=q_len_per_req,
+            mla_rope=mla_rope,
+            mla_absorb=mla_absorb,
         )
         return _dsa_topk_indices(
             logits,
