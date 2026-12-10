@@ -1273,3 +1273,104 @@ fn host_cache_occupancy_replaces_gauges_and_reports_empty_pool() {
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn prefill_execution_time_reports_total_and_configured_new_token_buckets() {
+    let directory = scratch_dir("prefill-exec-buckets");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    )
+    .with_prefill_execution_time_new_tokens_buckets(vec![16384, 1024, 16384, 4096]);
+
+    engine.observe_prefill_execution_time(f64::NAN, 100);
+    engine.observe_prefill_execution_time(-0.1, 100);
+    engine.observe_prefill_execution_time(0.1, 0);
+    engine.observe_prefill_execution_time(0.2, 1024);
+    engine.observe_prefill_execution_time(0.4, 1025);
+    engine.observe_prefill_execution_time(0.8, 16384);
+    engine.observe_prefill_execution_time(1.6, 16385);
+
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    assert!(
+        text.contains(
+            "tokenspeed:prefill_execution_time_seconds_count{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 5.0"
+        ),
+        "{text}"
+    );
+    for (bucket, expected_count) in [
+        ("le_1024", "2.0"),
+        ("le_4096", "1.0"),
+        ("le_16384", "1.0"),
+        ("gt_16384", "1.0"),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "tokenspeed:prefill_execution_time_by_new_tokens_seconds_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",new_tokens_bucket=\"{bucket}\"}} {expected_count}"
+            )),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prefill_execution_time_omits_bucket_series_when_unconfigured() {
+    let directory = scratch_dir("prefill-exec-unbucketed");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    engine.observe_prefill_execution_time(0.25, 2048);
+
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    assert!(
+        text.contains(
+            "tokenspeed:prefill_execution_time_seconds_count{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 1.0"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("tokenspeed:prefill_execution_time_by_new_tokens_seconds"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "bucket bounds must be positive")]
+fn prefill_execution_time_rejects_zero_bucket_bound() {
+    let directory = scratch_dir("prefill-exec-zero-bound");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let _ = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    )
+    .with_prefill_execution_time_new_tokens_buckets(vec![0, 1024]);
+}

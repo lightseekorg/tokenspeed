@@ -257,6 +257,7 @@ _SPLIT_PRODUCER_CASES = [
     (17, 2, -5.0, torch.bfloat16, 0),
     (17, 3, None, torch.bfloat16, 10),
     (17, 8, -5.0, torch.float32, 0),
+    (17, 8, None, torch.bfloat16, 10),
     (17, 16, -5.0, torch.bfloat16, 0),
     (40, 3, -5.0, torch.float32, 0),
     (40, 8, -5.0, torch.bfloat16, 10),
@@ -501,6 +502,21 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
         for (*_, copies), batches in buckets.items():
             for batch in batches[1:]:
                 fused(batch, 60 + batch, copies)
+    torch.cuda.synchronize()
+
+
+def test_the_window_ctas_count_the_tiles_its_launch_compiles(monkeypatch):
+    # A value-tile cluster per request and head, at the tile rows the launch compiles.
+    compile_kernel, tiles = window_kernel._compile, []
+    monkeypatch.setattr(
+        window_kernel,
+        "_compile",
+        lambda *args: tiles.append(args[2]) or compile_kernel(*args),
+    )
+    for batch in (1, 4, 16, 24):
+        run_fused(_inputs(batch, 8, seed=70 + batch), 8)
+        ctas = window_kernel.fused_verify_window_ctas(batch, HEADS, 8)
+        assert ctas == batch * HEADS * (DIM // tiles.pop())
     torch.cuda.synchronize()
 
 
