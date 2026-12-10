@@ -33,6 +33,14 @@ Copyright contributors to the Triton project
 
 Licensed under the MIT License, whose full license text is available below.
 
+Notice for deepseek-ai/DeepInfer
+-------------------------------
+Apache License, Version 2.0
+
+The Ascend paged-history loader adapts DeepInfer's FP4 SIMD unpacking
+sequence to TokenSpeed's page-planar cache and per-request block tables.
+The full Apache License, Version 2.0 is included below.
+
 Notice for deepseek-ai/DeepEP
 -------------------------------
 MIT License

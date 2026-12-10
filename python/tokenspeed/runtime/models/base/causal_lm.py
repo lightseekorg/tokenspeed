@@ -67,8 +67,11 @@ def _record_loaded_names(load_weights: Callable) -> Callable:
             if depth == 0:
                 rejected = self._weight_update_non_unit_kv_scales
                 complete = self._weight_update_required_names is not None
-                if rejected is not None or complete:
+                normalize = self.canonical_checkpoint_items
+                if rejected is not None or complete or normalize is not None:
                     weights = args[0] if args else kwargs["weights"]
+                    if normalize is not None:
+                        weights = normalize(weights)
                     if complete:
                         weights = self._record_weight_update_sources(weights)
                     if rejected is not None:
@@ -512,6 +515,12 @@ class BaseCausalLM(nn.Module):
         return model_kwargs
 
     # Weight loading.
+
+    # Models with alternate checkpoint namespaces use the same names for
+    # tensor writes, complete-update accounting and safetensors shape checks.
+    canonical_checkpoint_items: ClassVar[
+        Callable[[Iterable[tuple[str, Any]]], Iterable[tuple[str, Any]]] | None
+    ] = None
 
     def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
 

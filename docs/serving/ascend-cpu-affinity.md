@@ -22,9 +22,11 @@ Before you configure worker affinity, prepare the deployment environment:
 - Expose `/sys/devices/system/node/node*/cpulist` and
   `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` in the
   container.
-- Use a cpuset with equal SMT visibility per physical core so that workers
-  receive equal CPU counts without splitting a core. TokenSpeed partitions a
-  restricted `taskset` or container cpuset; it never expands the allowed CPUs.
+- TokenSpeed partitions a restricted `taskset` or container cpuset; it never
+  expands the allowed CPUs. When a container cpuset exposes mixed SMT widths
+  across physical cores (for example, host system cores reserved linearly),
+  TokenSpeed plans worker masks over the full-width physical cores and leaves
+  partial-SMT cores in the reserved pool.
 - If you run independent launchers on the same host, assign them disjoint CPU
   sets as described in [Multiple engines on one
   host](#multiple-engines-on-one-host).

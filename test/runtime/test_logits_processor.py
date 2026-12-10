@@ -27,6 +27,7 @@ from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     VocabParallelArgmax,
     fused_softcap,
     prepare_logits_communication,
+    prepare_logits_exchanges,
 )
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
     ParallelLMHead,
@@ -1033,6 +1034,8 @@ def test_startup_prepares_shared_head_before_first_forward(monkeypatch, mode, ve
     draft = torch.nn.Module()
     draft.lm_head = language.lm_head
     draft.logits_processor = processor
+    prepare_logits_exchanges(model, max_tokens=4)
+    assert processor._dist_argmax_state is processor._LOGITS_DIST_ARGMAX_UNINITIALIZED
     prepare_logits_communication(model, max_tokens=4)
     prepared = processor._dist_argmax_state
     prepare_logits_communication(draft, max_tokens=4)

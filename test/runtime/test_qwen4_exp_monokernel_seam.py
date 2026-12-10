@@ -212,12 +212,20 @@ class _RegularLayer(torch.nn.Module):
         self.ple = None
         self.forwards = 0
 
-    def forward(self, positions, hidden_states, residual, ctx, input_ids):
+    def forward(
+        self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states=None
+    ):
         self.forwards += 1
+        if aux_hidden_states is not None:
+            aux_hidden_states.append(hidden_states)
         return hidden_states, residual
 
 
 class _MonokernelLayer(QSAMonokernelLayer, _RegularLayer):
+    pass
+
+
+class _DeltaMonokernelLayer(DeltaMonokernelLayer, _RegularLayer):
     pass
 
 
@@ -327,6 +335,63 @@ def test_a_launch_refuses_a_pending_residual() -> None:
             input_ids=None,
         )
     assert layer.forwards == 0
+
+
+def _launch(layer, aux_hidden_states):
+    """Run ``layer`` as a one-row decode launch with the regular layer's
+    keyword arguments, as ``Qwen4ExpModel.forward`` calls it."""
+    layer.monokernel_state = Qwen4ExpMonokernelState(
+        torch.device("cpu"), scratch_pairs=1, layers=1
+    )
+    rows = torch.zeros(1, 2)
+    return layer(
+        positions=None,
+        hidden_states=rows,
+        residual=(rows, rows, rows),
+        ctx=_decode_ctx(1, 1, None),
+        input_ids=None,
+        aux_hidden_states=aux_hidden_states,
+    )
+
+
+@pytest.mark.parametrize("cls", [_MonokernelLayer, _DeltaMonokernelLayer])
+def test_a_launch_takes_the_model_aux_argument_without_a_tap(cls) -> None:
+    """The model passes ``aux_hidden_states=None`` to every layer it does not
+    tap. A launch takes it and goes on (here to the pending residual check,
+    the first thing the launch does with its inputs)."""
+    layer = cls()
+    with pytest.raises(RuntimeError, match="pending residual"):
+        _launch(layer, None)
+    assert layer.forwards == 0
+
+
+@pytest.mark.parametrize("cls", [_MonokernelLayer, _DeltaMonokernelLayer])
+def test_a_launch_refuses_an_aux_tap(cls) -> None:
+    """A launch hands over no attention input, so a tap request fails
+    instead of leaving the tap list short."""
+    layer = cls()
+    taps: list[torch.Tensor] = []
+    with pytest.raises(RuntimeError, match="aux hidden-state tap"):
+        _launch(layer, taps)
+    assert taps == [] and layer.forwards == 0
+
+
+@pytest.mark.parametrize("cls", [_MonokernelLayer, _DeltaMonokernelLayer])
+def test_a_regular_forward_of_a_monokernel_layer_passes_the_tap_on(cls) -> None:
+    """A forward the kernels do not serve runs the regular code, which
+    takes the tap."""
+    layer = cls()
+    rows = torch.zeros(9, 2)
+    taps: list[torch.Tensor] = []
+    layer(
+        positions=None,
+        hidden_states=rows,
+        residual=None,
+        ctx=_decode_ctx(9, 9, None),
+        input_ids=None,
+        aux_hidden_states=taps,
+    )
+    assert len(taps) == 1 and taps[0] is rows and layer.forwards == 1
 
 
 def test_the_switch_refuses_a_model_without_monokernels() -> None:

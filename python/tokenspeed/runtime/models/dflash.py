@@ -775,7 +775,8 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         ):
             if is_current_stream_capturing(template.device):
                 return torch.zeros_like(template)
-            self._residual_buffer = torch.zeros_like(template)
+            with persistent_workspace_region():
+                self._residual_buffer = torch.zeros_like(template)
             return self._residual_buffer
         residual = buffer[:rows]
         residual.zero_()
