@@ -91,6 +91,28 @@ Expert selection scores `sigmoid(logit) + bias` with `torch.sigmoid`'s
 reference. The router projection keeps the FP32 accumulator: `skinny_mm` for
 decode-size rows on NVIDIA, the GEMM facade's FP32 output otherwise.
 
+## Ascend 950 MegaMoE inputs
+
+The Ascend MXFP4 MegaMoE plan exposes its communication buffer through
+`input_buffers(rows, max_rows)` after warmup. The views contain, in order,
+FP8 activations, packed row-major scales for groups of 32 channels, int64
+expert IDs, and FP32 routing weights. They are valid for the current layer
+until the next producer reuses the buffer.
+
+During V4.1 prefill, Mega-mHC writes both the BF16 router input and the
+quantized expert input. The latter goes directly into the activation and
+scale views. For ordinary learned routing, pass the weight and ID views to
+`moe_topk` as `out=(weights, ids)`. MegaGate fills them in the same order
+and with the same routing values as its allocating path. Replica dispatch
+can still remap the expert IDs before MegaMoE stages them.
+
+For a synthetic V4.1 prefill benchmark, set
+`TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE=1`. Leave
+`TOKENSPEED_MOE_ROUTING_SIMULATION` unset. The producer passes a Boolean
+live-row mask and the EP rank to MegaGate. The native random sampler writes
+distinct expert IDs and raw FP32 random weights into the same output views.
+Padding receives ID `-1` and weight zero. Use learned routing for accuracy.
+
 ## Deferred route outputs
 
 `bf16_moe_routes` returns individual, unweighted expert outputs. Deferred MXFP4
@@ -663,25 +685,31 @@ One invocation runs these kernels, all with invocation-owned scratch:
    its routes in eight sharded counters, which avoid contended atomics.
 2. `sort_routes` scans the shards into padded per-expert offsets, then scatters
    source-token gather indices and inverse output indices. Padding rows hold -1.
-3. `_expand_fc1` (swapped FC1 only) expands the quantized inputs and their
+3. `_expand_fc1` expands the quantized inputs and their
    scales to the padded route rows.
-4. FC1 grouped GEMM gathers input rows (CP-async in the original-operand
-   geometries) and fuses SiTU and E8M0 requantization into its epilogue,
+4. FC1 grouped GEMM fuses SiTU and E8M0 requantization into its epilogue,
    storing MXFP8 directly: no global FP32 intermediate.
 5. FC2 grouped GEMM with swapped operands writes one BF16 row per route.
 6. `_finalize` sums the weighted routes in FP32 slot order and stores BF16,
    which keeps TRT-LLM-Gen's rounding boundaries.
 
-A route-density bucket (routes per expert, rounded up to 32) selects a bounded
-set of tile geometries. FC1 uses a swapped 256-by-192 two-CTA MMA through 384
-routes per expert; above that it keeps the original operands with 128-row
-single-CTA tiles, or 256-row two-CTA tiles when the bucket rounds to an even
-number of 128-row tiles. FC2 uses 64-row groups with at most 64 routes in the
-whole batch (an expert cannot need more tiles, even with repeated ids or fully
-skewed routing), 192-row groups through 384 routes per expert, and 256-row
-groups above that. Swapped 192/256-row GEMMs round each tile's live rows up to
-a native MMA width in 16-row steps (minimum 64), carried in a runtime MMA
-instruction descriptor so one load loop and one MMA loop serve every width.
+Both projections use adaptive tiles for every token count, with one persistent
+kernel launch per projection. GPU counts select a 64-row tile for up to
+64 routes and a 128-row tile for up to 128. Larger experts compare the padding
+of 192- and 256-row tiles. When the wide MMA would use overlapping accumulator
+columns, the 192-row tile is preferred with up to 64 additional padded rows.
+
+Each expert's routes are spread across its tiles, with the live MMA width
+rounded up to 16 rows. The tile tables carry the expert and live width. Both
+GEMMs derive input rows from the region base and the tile index. Each cluster
+processes the nonempty capacities using the same shared arena and synchronizes
+before reusing its storage.
+
+The route counts are read on each CUDA Graph replay.
+FC1's expansion skips activation writes for padded dynamic rows and
+still initializes their scales. Each live MMA column reads its own input row.
+The adaptive MMA loop elects one issuing lane for all instructions in an
+operand stage.
 
 FC2's 256-row geometry stores 64 route rows per epilogue subtile. Its first
 TMEM load reads the overlapping accumulator columns, releasing them to MMA
@@ -697,7 +725,7 @@ subtiles retain their padding probes.
 
 Model dimensions, SiTU constants and the tile geometries specialize
 compilation; token, padded-row and expert counts stay runtime arguments, so
-changing counts inside a density bucket reuses the compiled functions.
+changing token or route counts reuses the compiled functions.
 Compilation caches retain no tensors.
 
 The plan requires 128-aligned hidden and per-rank intermediate sizes, all
@@ -1150,6 +1178,11 @@ staged routing excludes EPLB. Only uncaptured forwards stage directly: a padded
 graph replay needs the staging kernel to mask its filler rows. Warmup compiles
 the routing-only staging at every tile size.
 
+A plan can advertise `routed_fp8_input_buffers` to let the producer write
+quantized activations directly to the expert buffers. Plans that omit the
+capability use ordinary activation inputs. Passing `routing_staged=True`
+requires a plan that supports staging.
+
 ## Fused BF16 sqrt-softplus router (`deep_gemm_bf16_mega_gate`)
 
 `moe_topk(None, ..., "sqrt_softplus", "topk", hidden_states=..., gate_weight=...)`
@@ -1246,7 +1279,11 @@ and the all-reduces leave idle, so the chain prefetches weights into L2
 prefetches the MoE front's packed weight after the o-projection exit; the
 o-projection shard and the MoE layer's front, shared-expert and up-projection
 weights after the attention input projection; and, once the routed
-experts launch, the next layer's attention weights up to a cap. At 4-7 rows the
+experts launch, the next layer's attention weights up to a cap. A KDA layer
+skips the attention prefetch where its verify window and the o-projection
+producer it launches leave SMs free for the whole prefetch: the producer then
+loads its own weights beside the window, and the prefetch would only take HBM
+bandwidth from those loads. At 4-7 rows the
 routed experts instead prefetch the up-projection shard and the next attention's
 weights themselves, once their last weight load is issued. The forward rejoins
 the prefetch stream at its end as well. The prefetch tables hold weight

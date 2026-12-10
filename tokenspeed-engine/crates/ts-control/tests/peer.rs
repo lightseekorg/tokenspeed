@@ -160,7 +160,7 @@ struct NoPushes;
 impl PagePusher for NoPushes {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GPU release/resume checks for the DSA top-k's persistent workspace."""
+"""GPU release/resume checks for the DSA top-k persistent buffers."""
 
 import subprocess
 import sys
@@ -43,7 +43,8 @@ def _ordinary_bytes() -> int:
 
 
 def _check_workspace_survives_release() -> None:
-    """Release and resume the GVR workspace the runtime's region allocates."""
+    """Release and resume the GVR workspace and DeepGEMM cached constant buffers
+    allocated under the memory saver."""
     import tokenspeed_kernel.workspace as workspace
     from tokenspeed_kernel.ops.sampling import vocab_shard_topk
     from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -58,6 +59,8 @@ def _check_workspace_survives_release() -> None:
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     # What ModelExecutor registers before warmup and capture.
     workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    workspace.register_workspace_region(partial(saver.named_region, "workspace"))
+    device = torch.device("cuda", torch.cuda.current_device())
     width, q_len_per_req, topk = 1 << 17, 1, 2048
     with saver.named_region("executor_inputs"):
         generator = torch.Generator(device="cuda").manual_seed(5)
@@ -118,6 +121,17 @@ def _check_workspace_survives_release() -> None:
         select_vocab()
 
     from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+
+    # Exercise lazy allocation + growth of DeepGEMM persistent constant buffers.
+    req_rows = dsa_deep_gemm._request_rows(16, device, 4)
+    if req_rows is not None:
+        req_rows = dsa_deep_gemm._request_rows(64, device, 4)
+        req_rows_ptr = req_rows.data_ptr()
+        want_req_rows = req_rows.cpu()
+    else:
+        req_rows_ptr = None
+        want_req_rows = None
 
     def select() -> torch.Tensor:
         select_vocab()
@@ -141,17 +155,25 @@ def _check_workspace_survives_release() -> None:
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
         assert torch.equal(expected[0, row], want.to(torch.int32)), row
         assert torch.equal(expected[1, row], want.to(torch.int32)), row
-    for _ in range(3):
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        saver.pause()
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        ordinary_bytes = _ordinary_bytes()
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume()
-        # A workspace that lost its zeros miscounts the multi-CTA rows.
-        assert torch.equal(select(), expected)
+    try:
+        for _ in range(3):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+            saver.resume()
+            # A workspace that lost its zeros miscounts the multi-CTA rows.
+            assert torch.equal(select(), expected)
+            if req_rows_ptr is not None:
+                resumed_rows = dsa_deep_gemm._request_rows(64, device, 4)
+                assert resumed_rows is not None
+                assert resumed_rows.data_ptr() == req_rows_ptr
+                assert torch.equal(resumed_rows.cpu(), want_req_rows)
+    finally:
+        workspace.register_workspace_region(None)
 
 
 @pytest.mark.skipif(

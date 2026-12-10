@@ -54,6 +54,7 @@ from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl  # noqa
 from tokenspeed_kernel.ops.attention.dsa._triton import (  # noqa: E402
     topk as dsa_triton_topk,
 )
+from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton  # noqa: E402
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # noqa: E402
     virtual_slots_to_local,
 )
@@ -73,7 +74,15 @@ NORM_EPS, KEY_EPS = 1e-5, 1e-6
 PAGES = 24
 
 
-def _case(rows, *, seed, slot_dtype, norm_dtype, positive=False):
+def _case(
+    rows,
+    *,
+    seed,
+    slot_dtype,
+    norm_dtype,
+    positive=False,
+    index_k_format: str = "fp8_scaled",
+):
     """One decode round's inputs as the K3 decode chain hands them.
 
     They are column views of a packed projection, the layer's weights and a
@@ -98,11 +107,12 @@ def _case(rows, *, seed, slot_dtype, norm_dtype, positive=False):
         # BF16 subnormals: RMSNormFusedParallel (-use_fast_math) flushes them.
         q_a[0, :7] = torch.tensor(1e-39, dtype=torch.bfloat16)
         latent[0, 3] = torch.tensor(-5e-40, dtype=torch.bfloat16)
-        key[0, :5] *= 300  # an outlier the key's FP8 scale follows
+        key[0, :5] *= 300  # an outlier the key's scale follows
+    row_bytes = 68 if index_k_format == "mxfp4" else DIM + 4
     plane = torch.randint(
         0,
         256,
-        (PAGES * PAGE, DIM + 4),
+        (PAGES * PAGE, row_bytes),
         dtype=torch.uint8,
         device="cuda",
         generator=generator,
@@ -122,10 +132,11 @@ def _case(rows, *, seed, slot_dtype, norm_dtype, positive=False):
         plane=plane,
         slots=slots.to(slot_dtype),
         slot_owner=None,
+        index_k_format=index_k_format,
     )
 
 
-def _front(case):
+def _front(case, *, weights_dtype=torch.float32):
     return dsa_cute_dsl.cute_dsl_dsa_decode_front(
         case["q_a"],
         case["kv_a"],
@@ -144,6 +155,8 @@ def _front(case):
         slot_owner=case["slot_owner"],
         page_size=PAGE,
         softmax_scale=SOFTMAX_SCALE,
+        index_k_format=case["index_k_format"],
+        weights_dtype=weights_dtype,
     )
 
 
@@ -158,7 +171,7 @@ def _bf16_step(x: torch.Tensor) -> torch.Tensor:
     return torch.exp2(exponent - 7)
 
 
-def _check(case, *, positive):
+def _check(case, *, positive, weights_dtype=torch.float32):
     """Run the front on ``case`` and compare it with the separate launches."""
     rows = case["q_a"].shape[0]
     q_a, kv_a = case["q_a"].clone(), case["kv_a"].clone()
@@ -178,30 +191,68 @@ def _check(case, *, positive):
             rank=rank,
         )
 
-    q_norm, projected, q_fp8, weights = _front(case)
+    q_norm, projected, q_quant, q_scales, folded_w = _front(
+        case, weights_dtype=weights_dtype
+    )
     assert torch.equal(_bits(q_norm), _bits(q_norm_ref))
     assert torch.equal(_bits(case["kv_a"]), _bits(kv_ref))
 
     # The plane and the query quantization of the front's own BF16 index query.
     index_query = projected[:, Q_B:].view(rows, HEADS, DIM)
-    q_ref, w_ref = dsa_triton_topk.index_k_layernorm_fp8_scatter_and_quantize_query(
-        plane_ref,
-        case["key"],
-        case["k_gamma"],
-        case["k_beta"],
-        slots,
-        index_query,
-        case["head_w"],
-        eps=KEY_EPS,
-        page_size=PAGE,
-        group_size=128,
-        write_mask=owned,
-        softmax_scale=SOFTMAX_SCALE,
-    )
-    assert torch.equal(case["plane"], plane_ref)
-    assert q_fp8.shape == (rows, HEADS, DIM) and q_fp8.is_contiguous()
-    assert torch.equal(q_fp8.view(torch.uint8), q_ref.view(torch.uint8))
-    assert torch.equal(_bits(weights), _bits(w_ref))
+    if case["index_k_format"] == "mxfp4":
+        folded_ref = torch.empty_like(folded_w)
+        q_ref, s_ref = dsv41_triton.index_k_layernorm_scatter_and_pack_query(
+            plane_ref,
+            case["key"],
+            case["k_gamma"],
+            case["k_beta"],
+            slots,
+            index_query,
+            eps=KEY_EPS,
+            page_size=PAGE,
+            write_mask=owned,
+            query_weights=case["head_w"],
+            weights_out=folded_ref,
+            softmax_scale=SOFTMAX_SCALE,
+        )
+        assert torch.equal(case["plane"], plane_ref)
+        assert q_quant.shape == (rows, HEADS, DIM // 2) and q_quant.is_contiguous()
+        assert torch.equal(q_quant, q_ref)
+        assert (
+            q_scales is not None
+            and q_scales.shape == (rows, HEADS)
+            and q_scales.dtype == torch.int32
+        )
+        assert torch.equal(q_scales, s_ref)
+        assert folded_w.dtype == weights_dtype and folded_w.is_contiguous()
+        assert torch.equal(_bits(folded_w), _bits(folded_ref))
+        ref_combined = dsa_triton_topk.combine_topk_weights(
+            case["head_w"],
+            None,
+            SOFTMAX_SCALE,
+            out=torch.empty_like(folded_w),
+        )
+        assert torch.equal(_bits(folded_w), _bits(ref_combined))
+    else:
+        q_ref, w_ref = dsa_triton_topk.index_k_layernorm_fp8_scatter_and_quantize_query(
+            plane_ref,
+            case["key"],
+            case["k_gamma"],
+            case["k_beta"],
+            slots,
+            index_query,
+            case["head_w"],
+            eps=KEY_EPS,
+            page_size=PAGE,
+            group_size=128,
+            write_mask=owned,
+            softmax_scale=SOFTMAX_SCALE,
+        )
+        assert torch.equal(case["plane"], plane_ref)
+        assert q_quant.shape == (rows, HEADS, DIM) and q_quant.is_contiguous()
+        assert torch.equal(q_quant.view(torch.uint8), q_ref.view(torch.uint8))
+        assert q_scales is None
+        assert torch.equal(_bits(folded_w), _bits(w_ref))
 
     # The projection: one BF16 step from FP64, plus the FP32 accumulation bound.
     exact = q_norm_ref.double() @ case["weight"].double().T
@@ -215,31 +266,62 @@ def _check(case, *, positive):
     assert ((got - library).abs() <= step + slack).all()
 
 
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize(
     "rows", [1, 3, 8, 16, 17, 24, 33, 48, 64], ids=lambda rows: f"rows{rows}"
 )
 @pytest.mark.parametrize("positive", [False, True], ids=["signed", "positive"])
-def test_the_front_matches_the_launches_it_replaces(rows, positive) -> None:
+def test_the_front_matches_the_launches_it_replaces(
+    index_k_format, rows, positive
+) -> None:
     case = _case(
         rows,
         seed=rows,
         slot_dtype=torch.int64,
         norm_dtype=torch.float32,
         positive=positive,
+        index_k_format=index_k_format,
     )
     _check(case, positive=positive)
 
 
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("rows", [1, 17, 32])
+def test_mxfp4_front_folds_head_weights_in_both_logits_dtypes(
+    weights_dtype, rows
+) -> None:
+    case = _case(
+        rows,
+        seed=100 + rows,
+        slot_dtype=torch.int64,
+        norm_dtype=torch.float32,
+        index_k_format="mxfp4",
+    )
+    _check(case, positive=False, weights_dtype=weights_dtype)
+
+
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("norm_dtype", [torch.float32, torch.bfloat16])
-def test_the_front_takes_either_slot_and_key_norm_dtype(slot_dtype, norm_dtype) -> None:
-    case = _case(13, seed=7, slot_dtype=slot_dtype, norm_dtype=norm_dtype)
+def test_the_front_takes_either_slot_and_key_norm_dtype(
+    index_k_format, slot_dtype, norm_dtype
+) -> None:
+    case = _case(
+        13,
+        seed=7,
+        slot_dtype=slot_dtype,
+        norm_dtype=norm_dtype,
+        index_k_format=index_k_format,
+    )
     _check(case, positive=False)
 
 
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
-def test_a_kvp_placement_writes_only_its_rows_at_local_slots(slot_dtype, rank) -> None:
+def test_a_kvp_placement_writes_only_its_rows_at_local_slots(
+    index_k_format, slot_dtype, rank
+) -> None:
     """A rank writes only its own rows, at local slots, under a placement.
 
     The slots are virtual: a rank writes the rows of its blocks at their local
@@ -249,7 +331,13 @@ def test_a_kvp_placement_writes_only_its_rows_at_local_slots(slot_dtype, rank) -
     rows_per_page, degree = 2 * PAGE, 4
     # 40 virtual blocks fill local blocks 1-10; a past-count write would hit 11.
     blocks = degree * (PAGES * PAGE // rows_per_page - 2) + 1
-    case = _case(24, seed=29 + rank, slot_dtype=slot_dtype, norm_dtype=torch.float32)
+    case = _case(
+        24,
+        seed=29 + rank,
+        slot_dtype=slot_dtype,
+        norm_dtype=torch.float32,
+        index_k_format=index_k_format,
+    )
     generator = torch.Generator(device="cuda").manual_seed(rank)
     virtual = torch.randperm((blocks - 1) * rows_per_page, device="cuda", generator=generator)  # fmt: skip
     virtual = virtual[:24] + rows_per_page
@@ -263,34 +351,87 @@ def test_a_kvp_placement_writes_only_its_rows_at_local_slots(slot_dtype, rank) -
     _check(case, positive=False)
 
 
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
-def test_far_pages_past_int32_offsets(slot_dtype) -> None:
+def test_far_pages_past_int32_offsets(index_k_format, slot_dtype) -> None:
     """Slots in pages past 2**31 bytes of the plane write as near slots do."""
-    near = _case(8, seed=19, slot_dtype=slot_dtype, norm_dtype=torch.float32)
-    far = _case(8, seed=19, slot_dtype=slot_dtype, norm_dtype=torch.float32)
-    page_bytes = PAGE * (DIM + 4)
+    near = _case(
+        8,
+        seed=19,
+        slot_dtype=slot_dtype,
+        norm_dtype=torch.float32,
+        index_k_format=index_k_format,
+    )
+    far = _case(
+        8,
+        seed=19,
+        slot_dtype=slot_dtype,
+        norm_dtype=torch.float32,
+        index_k_format=index_k_format,
+    )
+    row_bytes = 68 if index_k_format == "mxfp4" else DIM + 4
+    page_bytes = PAGE * row_bytes
     (pool,), first = move_pages_past_int32(
         (far["plane"].view(PAGES, page_bytes),), torch.zeros(1, dtype=torch.int64)
     )
     first = int(first)
     assert first * page_bytes > 2**31
-    far["plane"] = pool.view(-1, DIM + 4)
+    far["plane"] = pool.view(-1, row_bytes)
     far["slots"] = far["slots"] + first * PAGE
     for got, want in zip(_front(far), _front(near)):
-        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
-    assert torch.equal(pool[first:].view(-1, DIM + 4), near["plane"])
+        if got is None:
+            assert want is None
+        else:
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    assert torch.equal(pool[first:].view(-1, row_bytes), near["plane"])
     assert torch.equal(_bits(far["kv_a"]), _bits(near["kv_a"]))
 
 
-def test_the_front_replays_in_a_cuda_graph_without_tracing() -> None:
-    """Captured once per row tile, the front replays over refreshed inputs."""
-    case = _case(8, seed=11, slot_dtype=torch.int64, norm_dtype=torch.float32)
-    _front(case)  # compiles the tile's kernel before capture
+@pytest.mark.parametrize(
+    "index_k_format,weights_dtype",
+    [
+        ("fp8_scaled", torch.float32),
+        ("mxfp4", torch.float32),
+        ("mxfp4", torch.bfloat16),
+    ],
+)
+def test_the_front_replays_in_a_cuda_graph_without_tracing(
+    index_k_format, weights_dtype
+) -> None:
+    """Captured once per row tile, the front replays over refreshed inputs and
+    serves varying row counts in the same 16-row tile without recompiling."""
+    case = _case(
+        8,
+        seed=11,
+        slot_dtype=torch.int64,
+        norm_dtype=torch.float32,
+        index_k_format=index_k_format,
+    )
+    _front(
+        case, weights_dtype=weights_dtype
+    )  # compiles the tile's kernel before capture
     torch.cuda.synchronize()
+    # Varying row counts within the same 16-row tile reuse the compiled kernel.
+    with assert_no_cute_compile():
+        for rows in (1, 5, 13, 16):
+            tile_case = _case(
+                rows,
+                seed=20 + rows,
+                slot_dtype=torch.int64,
+                norm_dtype=torch.float32,
+                index_k_format=index_k_format,
+            )
+            _front(tile_case, weights_dtype=weights_dtype)
     graph = torch.cuda.CUDAGraph()
     with assert_no_cute_compile(), torch.cuda.graph(graph):
-        captured = _front(case)
-    fresh = _case(8, seed=12, slot_dtype=torch.int64, norm_dtype=torch.float32)
+        captured = _front(case, weights_dtype=weights_dtype)
+    fresh = _case(
+        8,
+        seed=12,
+        slot_dtype=torch.int64,
+        norm_dtype=torch.float32,
+        index_k_format=index_k_format,
+    )
     for name in ("packed", "weight", "q_gamma", "kv_gamma", "k_gamma", "k_beta"):
         case[name].copy_(fresh[name])
     case["slots"].copy_(fresh["slots"])
@@ -298,19 +439,23 @@ def test_the_front_replays_in_a_cuda_graph_without_tracing() -> None:
     graph.replay()
     torch.cuda.synchronize()
     # The eager front over the same inputs from the same plane.
-    replayed = [t.clone() for t in captured]
+    replayed = [None if t is None else t.clone() for t in captured]
     replayed_plane = case["plane"].clone()
     kv_after = case["kv_a"].clone()
     case["packed"].copy_(fresh["packed"])
     case["plane"].copy_(plane)
-    eager = _front(case)
+    eager = _front(case, weights_dtype=weights_dtype)
     for got, want in zip(replayed, eager):
-        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        if got is None:
+            assert want is None
+        else:
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     assert torch.equal(replayed_plane, case["plane"])
     assert torch.equal(_bits(kv_after), _bits(case["kv_a"]))
 
 
-def test_the_k31_traits_select_the_front() -> None:
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
+def test_the_k31_traits_select_the_front(index_k_format) -> None:
     kernel = selection.select_kernel(
         "attention",
         "dsa_decode_front",
@@ -325,7 +470,7 @@ def test_the_k31_traits_select_the_front() -> None:
             "index_heads": HEADS,
             "head_dim": DIM,
             "page_size": PAGE,
-            "index_k_format": "fp8_scaled",
+            "index_k_format": index_k_format,
             "index_k_layout": "packed",
         },
         solution="cute_dsl",

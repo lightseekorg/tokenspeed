@@ -35,6 +35,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     qwen4_exp_backend,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import DeferredQSASlots
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -68,7 +69,7 @@ def decode_query_lengths(
 class QSASelection:
     """One indexer layer's equivalent logical-block and physical-slot selections."""
 
-    selected_slots: torch.Tensor
+    selected_slots: torch.Tensor | DeferredQSASlots
     selected_blocks: torch.Tensor
     block_size: int
 

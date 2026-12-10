@@ -19,6 +19,14 @@ The following table lists the parameters for selecting model and tokenizer sourc
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
 
+`quantization_config` in `--hf-overrides` applies to the target and a draft
+that shares the target checkpoint. A draft in a separate checkpoint keeps its
+own quantization metadata; the target's override, including an explicit
+`null`, does not replace it. Select an independent draft's quantization with
+`--speculative-draft-model-quantization`. Other HF overrides still apply to
+both models. For a BF16 draft with a quantized target, use a BF16 draft
+checkpoint and `--dtype bfloat16` without selecting draft quantization.
+
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options
 
