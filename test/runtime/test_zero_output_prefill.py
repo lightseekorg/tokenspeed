@@ -823,6 +823,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         ),
         nvtx_range=lambda *args, **kwargs: nullcontext(),
     )
+    pad_graph_inputs = load_symbol(
+        RUNTIME + "execution/forward_step.py",
+        "_pad_graph_inputs",
+        owner="ForwardStepRunner",
+    )
     width, padded_bs = 3, 4
     live_layout = ForwardOutputLayout(0, 0, live_bs, width)
     ctx = SimpleNamespace(
@@ -833,22 +838,30 @@ def test_graph_padding_restores_live_output_layout(live_bs):
     )
     observed = []
     accepted_lengths = []
+    metadata_inputs = []
+    req_pool_indices = torch.arange(7, 7 + padded_bs)
+    seq_lens = torch.tensor([13, 29, 41, 54], dtype=torch.int32)
+
+    def prepare_metadata(padded_bs, actual_bs, indices, lengths, **kwargs):
+        metadata_inputs.append((indices, lengths))
+
     # MegaMoE's (live, padded) request counts, (1, 1) outside a padded replay.
     live_requests = torch.ones(2, dtype=torch.int32)
     runner = SimpleNamespace(
         _can_use_graph=lambda *args: True,
         _padded_bs=lambda *args: padded_bs,
-        _pad_graph_req_pool_indices=lambda indices, bs: torch.nn.functional.pad(
-            indices, (0, bs - len(indices)), value=0
-        ),
         _prepare_request_token_history_graph_inputs=lambda **kwargs: None,
-        _prepare_decode_metadata=lambda *args, **kwargs: None,
+        _prepare_decode_metadata=prepare_metadata,
         _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
         _graph_debug=False,
         _expert_load_rows=None,
         _mega_moe_live_requests=live_requests,
+        moe_source_rows=(),
         device="cuda",
-        config=SimpleNamespace(spec_draft_tree=False),
+        config=SimpleNamespace(
+            spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
+        ),
+        runtime_states=None,
         attn_backend=SimpleNamespace(
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
@@ -859,8 +872,8 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         deepep_adapter=SimpleNamespace(replay=lambda: None),
         token_to_kv_pool=SimpleNamespace(arena=SimpleNamespace(cache_group_specs=[])),
         input_buffers=SimpleNamespace(
-            req_pool_indices_buf=torch.arange(padded_bs),
-            seq_lens_buf=torch.ones(padded_bs),
+            req_pool_indices_buf=req_pool_indices,
+            seq_lens_buf=seq_lens,
         ),
         graphs={
             (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): SimpleNamespace(
@@ -879,6 +892,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             )
         },
     )
+    runner._pad_graph_inputs = pad_graph_inputs.__get__(runner)
     empty = torch.empty(0, dtype=torch.int32)
     tokens, lengths, _, _, _ = run(
         runner,
@@ -904,6 +918,15 @@ def test_graph_padding_restores_live_output_layout(live_bs):
     assert live_requests.tolist() == [1, 1]
     assert ctx.bs == live_bs
     assert ctx.output_layout is live_layout
+    ((prepared_indices, prepared_lengths),) = metadata_inputs
+    assert prepared_indices.data_ptr() == req_pool_indices.data_ptr()
+    assert prepared_lengths.data_ptr() == seq_lens.data_ptr()
+    assert prepared_indices.tolist() == list(range(7, 7 + live_bs)) + [21] * (
+        padded_bs - live_bs
+    )
+    assert prepared_lengths.tolist() == [13, 29, 41, 54][:live_bs] + [1] * (
+        padded_bs - live_bs
+    )
     assert tokens.tolist() == list(range(live_bs * width))
     assert len(lengths) == live_bs
     assert len(accepted_lengths) == 1
