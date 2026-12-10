@@ -211,6 +211,71 @@ if _AVAILABLE:
             use_qk_l2norm=use_qk_l2norm,
             tree_ancestors=tree_ancestors,
             replay_payload=replay_payload,
+            query_start_loc=None,
+            verify_width=T,
+        )
+
+    @register_kernel(
+        "attention",
+        "gdn_decode_packed",
+        name="cute_dsl_gdn_decode_packed",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 0),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=format_signatures(
+            ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+        ),
+        priority=Priority.SPECIALIZED + 2,
+        traits={
+            "head_dim": frozenset({128}),
+            "value_head_dim": frozenset({128}),
+            "verify_tokens": frozenset(range(1, 17)),
+            "output_only": frozenset({True}),
+            "wy_compatible": frozenset({True}),
+        },
+    )
+    def cute_dsl_gdn_decode_packed(
+        q,
+        k,
+        v,
+        *,
+        A_log,
+        a,
+        dt_bias,
+        b,
+        initial_state,
+        initial_state_indices,
+        output_state,
+        output_state_indices,
+        query_start_loc,
+        verify_width,
+        scale,
+        use_qk_l2norm,
+    ):
+        """Apply the output-only WY scan directly to CSR token rows."""
+        if output_state is not None or output_state_indices is not None:
+            raise ValueError("packed WY is output-only")
+        from tokenspeed_kernel.ops.attention.gdn._cute_dsl.wy import launch_gdn_wy
+
+        return launch_gdn_wy(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm,
+            tree_ancestors=None,
+            replay_payload=None,
+            query_start_loc=query_start_loc,
+            verify_width=verify_width,
         )
 
 

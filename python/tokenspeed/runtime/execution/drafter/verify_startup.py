@@ -112,6 +112,44 @@ def plan_profile_cache(
     return tuple(groups)
 
 
+def profile_context_endpoints(
+    endpoints: Sequence[int],
+    *,
+    max_positions: int,
+    verify_width: int,
+    draft_width: int,
+    fits: Callable[[int], bool],
+    host_group: torch.distributed.ProcessGroup | None,
+) -> tuple[int, ...]:
+    """Clip the context ladder to the largest disjoint working set on all ranks.
+
+    The returned endpoints describe context coverage, while fits() receives
+    the actual synthetic position extent (with room left for the draft).
+    """
+    lo, hi = verify_width - 1, max_positions
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        measured = profile_decode_context(
+            mid,
+            max_positions=max_positions,
+            verify_width=verify_width,
+            draft_width=draft_width,
+        )
+        if fits(measured):
+            lo = mid
+        else:
+            hi = mid - 1
+    if host_group is not None:
+        limit = torch.tensor(lo, dtype=torch.int64, device="cpu")
+        torch.distributed.all_reduce(
+            limit, op=torch.distributed.ReduceOp.MIN, group=host_group
+        )
+        lo = int(limit)
+    if lo < verify_width:
+        return ()
+    return tuple(sorted({min(n, lo) for n in (*endpoints, lo) if n >= verify_width}))
+
+
 @contextmanager
 def preserve_profile_tensors(tensors: Sequence[torch.Tensor]):
     """Restore startup scratch contents in place, including on profiling failure.

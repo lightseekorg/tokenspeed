@@ -1862,6 +1862,7 @@ class TestPagedLeafRebindTest:
                 "decode_schedule_buf",
                 "forward_decode_metadata",
                 "forward_extend_metadata",
+                "_packed_seq_lens_buf",
             ],
         )
 

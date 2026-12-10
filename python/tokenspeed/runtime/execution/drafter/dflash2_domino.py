@@ -85,6 +85,8 @@ class DFlash2Domino(DFlash):
         if mapping.attn.dp_size > 1:
             raise ValueError("the Domino corrector does not run under attention DP")
         self.model.set_block_size(self.verify_width)
+        if self._adaptive_enabled:
+            raise ValueError("Domino does not support adaptive verification")
         self.corrector = corrector
         self.num_slots = self.spec_num_tokens - 1
         self.draft_vocab_size = int(self.model.config.vocab_size)

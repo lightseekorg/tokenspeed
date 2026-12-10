@@ -506,6 +506,7 @@ def _ring_drafter(window: int, verify: int, num_slots: int) -> DFlash2Domino:
     """A drafter with only its context window; each projected row is its
     one-value target row."""
     drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter._adaptive_verify = None
     drafter.device = torch.device("cpu")
     drafter.spec_num_tokens = verify
     drafter.context_rows = window + verify
@@ -740,6 +741,7 @@ def _block_drafter(device: torch.device) -> DFlash2Domino:
     num_slots, request_slots = 4, 3
     window = _CORRECTOR["context_window"]
     drafter = DFlash2Domino.__new__(DFlash2Domino)
+    drafter._adaptive_verify = None
     drafter._fused_kv_enabled = False
     drafter.corrector = corrector
     draft = DFlash2DominoDraftModel.__new__(DFlash2DominoDraftModel)

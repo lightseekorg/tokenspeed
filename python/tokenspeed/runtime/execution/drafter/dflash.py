@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +45,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     token_all_gather_rows,
 )
+from tokenspeed.runtime.execution.adaptive_verify_layout import accepted_verify_rows
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     HandoffSlot,
@@ -59,17 +60,26 @@ from tokenspeed.runtime.execution.drafter._dflash_fused_kv import (
     _get_kv_buffer_ptrs,
     forget_kv_buffer_ptrs,
 )
+from tokenspeed.runtime.execution.drafter.adaptive_verify import (
+    AdaptiveVerifyController,
+)
 from tokenspeed.runtime.execution.drafter.base import (
     EXTEND_DECODE_MAX_REQUESTS,
     EXTEND_DECODE_SERIES,
     BaseDrafter,
     DrafterExtendCapture,
 )
+from tokenspeed.runtime.execution.drafter.dflash_verify import (
+    DFlashVerifyState,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.layers.attention.packed_verify import (
+    packed_verify_layer_supported,
+)
 from tokenspeed.runtime.layers.logits_processor import (
     LogitsMetadata,
     LogitsProcessor,
@@ -81,6 +91,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
+from tokenspeed.runtime.sampling.packed_verify import packed_sampling_supported
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
@@ -209,6 +220,7 @@ class DFlash(BaseDrafter):
     supports_pd_layerwise_finalization = True
     uses_shared_context_projection = True
     sample_from_anchor = False
+    publishes_verify_rows_in_graph = True
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
 
@@ -239,6 +251,15 @@ class DFlash(BaseDrafter):
         if not server_args.speculative_draft_model_path:
             raise ValueError("DFLASH requires --speculative-draft-model-path.")
 
+        self._adaptive_verify: AdaptiveVerifyController | None = None
+        self._adaptive_layout = None
+        self._adaptive_target_backend = None
+        self._adaptive_sampling_supported = True
+        self._adaptive_supports_filters = False
+        self._adaptive_sampler = None
+        self._adaptive_state: DFlashVerifyState | None = None
+        self._adaptive_query_extent: int | None = None
+        self._adaptive_enabled = server_args.enable_adaptive_verify
         self.device = torch.device(draft_model_runner.device)
         self.model = draft_model_runner.model
         # Bound by wire_target.
@@ -306,6 +327,48 @@ class DFlash(BaseDrafter):
             ValueError: The flag is on and this drafter proposes greedily, or
                 a DFLASH drafter's verifier does not read the q it records.
         """
+        if self._adaptive_enabled:
+            self._adaptive_sampler = sampling_backend
+            self._adaptive_supports_filters = (
+                sampling_backend.supports_packed_verify_filters
+            )
+            if not self._adaptive_target_backend.supports_packed_verify:
+                raise ValueError(
+                    "target attention does not support packed verification"
+                )
+            if any(
+                not packed_verify_layer_supported(
+                    fp8_kv_scales=layer.fp8_kv_scales,
+                    sliding_window_sink=layer.sliding_window_sink,
+                )
+                for layer in self.target_model.modules()
+                if isinstance(layer, PagedAttention)
+            ):
+                raise ValueError(
+                    "adaptive verification does not support scaled FP8 KV or window sinks"
+                )
+            if self._adaptive_verify is None:
+                self._adaptive_verify, self._adaptive_state = DFlashVerifyState.create(
+                    width=self.spec_num_tokens,
+                    max_bs=self.input_buffers.max_bs,
+                    device=self.device,
+                    mapping=self.target_model.mapping,
+                    variants=sampling_backend.cuda_graph_capture_variants(
+                        self.spec_num_tokens
+                    ),
+                )
+            state = self._adaptive_state
+            self._adaptive_state.validate(
+                participants=(
+                    self._adaptive_target_backend.supports_packed_verify,
+                    self.target_model.supports_packed_verify,
+                    state.supports_packed_verify,
+                    sampling_backend.supports_packed_verify,
+                ),
+                speculative=sampling_backend.config.enable_speculative_sampling,
+                sampler_kinds=sampling_backend.packed_verify_kinds(),
+                proposal_kind="sparse" if self.records_sparse_draft_q else "dense",
+            )
         if sampling_backend.config.enable_speculative_sampling:
             if not self.supports_speculative_sampling:
                 raise ValueError(
@@ -333,6 +396,195 @@ class DFlash(BaseDrafter):
                 )
         # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)
+
+    def bind_target_verify_backend(self, backend) -> None:
+        self._adaptive_target_backend = backend
+
+    def observe_round_outcomes(self, ctx, *, output_lengths, request_ends):
+        if self._adaptive_verify is not None and ctx.num_extends == 0:
+            self._adaptive_state.finish_round(
+                self._adaptive_verify,
+                self.runtime_states,
+                self.input_buffers,
+                actual_bs=len(self._adaptive_verify.feedback.active),
+                outcomes=(output_lengths, request_ends),
+                qlens=(
+                    ctx.adaptive_verify_layout.query_start_loc.diff()
+                    if ctx.adaptive_verify_layout is not None
+                    else torch.full_like(output_lengths, self.spec_num_tokens)
+                ),
+            )
+
+    def profile_startup(self, executor):
+        if self._adaptive_verify is not None:
+            self._adaptive_state.profile_startup(self._adaptive_verify, executor)
+
+    def _invalidate_verify_calibration(self):
+        if self._adaptive_verify is not None:
+            self._adaptive_verify.invalidate()
+            self._adaptive_verify.costs.clear()
+
+    def release_round_graphs(self):
+        self._invalidate_verify_calibration()
+        self._adaptive_layout = None
+
+    @property
+    def requires_full_target_logits(self) -> bool:
+        return self._adaptive_enabled
+
+    @property
+    def select_layout_before_metadata(self):
+        return self._adaptive_verify is not None
+
+    def prepare_request_state(self, admission_ids, request_pool_indices, num_extends):
+        if self._adaptive_verify is not None:
+            self._adaptive_state.prepare_requests(len(request_pool_indices))
+            self._adaptive_verify.prepare_requests(
+                admission_ids, request_pool_indices, num_extends=num_extends
+            )
+
+    def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        if self._adaptive_verify is not None:
+            self._adaptive_verify.invalidate()
+
+    def decode_verify_layout(self, *, batch_size, query_capacity):
+        if query_capacity == batch_size * self.spec_num_tokens:
+            return None
+        layout = self._adaptive_layout
+        if (
+            layout is None
+            or layout.query_capacity != query_capacity
+            or layout.query_start_loc.numel() != batch_size + 1
+        ):
+            layout = self._adaptive_state.allocate(
+                graph_bs=batch_size, query_capacity=query_capacity
+            )
+        return layout
+
+    def decode_graph_query_capacities(self, bs):
+        if self._adaptive_verify is None:
+            return super().decode_graph_query_capacities(bs)
+        return self._adaptive_state.query_capacities(bs)
+
+    def decode_graph_query_variant_supported(self, variant: str) -> bool:
+        return variant in self._adaptive_sampler.packed_profile_variants(
+            self.spec_num_tokens
+        )
+
+    def prepare_decode_graph_token_capture_layout(self, *, bs, query_tokens):
+        if self._adaptive_verify is None or query_tokens == bs * self.spec_num_tokens:
+            self._adaptive_layout = None
+            return super().prepare_decode_graph_token_capture_layout(
+                bs=bs, query_tokens=query_tokens
+            )
+        self._adaptive_layout = self._adaptive_state.capture_layout(
+            batch_size=bs, query_capacity=query_tokens
+        )
+
+    def prepare_round_sampling(self, sampling_params_list):
+        if not self._adaptive_enabled:
+            return
+        self._adaptive_sampling_supported = all(
+            packed_sampling_supported(sp, allow_filters=self._adaptive_supports_filters)
+            for sp in sampling_params_list
+        )
+
+    def prepare_decode_graph_token_layout(self, ctx, *, actual_bs, padded_bs):
+        self._adaptive_layout = None
+        if self._adaptive_verify is None or ctx.num_extends:
+            return padded_bs * self.spec_num_tokens
+        self._adaptive_state.prepare_requests(actual_bs)
+        # All replicas agree on the physical capacity before replay.
+        replay_variant = self._adaptive_sampler.cuda_graph_replay_variant(
+            self.spec_num_tokens
+        )
+        self._adaptive_layout = self._adaptive_state.select(
+            self._adaptive_verify,
+            actual_bs=actual_bs,
+            graph_bs=padded_bs,
+            # An idle DP peer also needs a captured graph at the agreed tier.
+            native_required=(
+                ctx.adaptive_verify_native_required
+                or (
+                    actual_bs > 0
+                    and (
+                        not self.decode_graph_query_variant_supported(replay_variant)
+                        or not self._adaptive_sampling_supported
+                    )
+                )
+            ),
+            replay_variant=replay_variant,
+        )
+        return (
+            padded_bs * self.spec_num_tokens
+            if self._adaptive_layout is None
+            else self._adaptive_layout.query_capacity
+        )
+
+    def set_decode_graph_query_extent(self, num_tokens):
+        self._adaptive_query_extent = num_tokens
+
+    def verify_candidates_for_context(self, ctx):
+        if ctx.adaptive_verify_candidates is None:
+            raise ValueError("packed DFlash has no original candidates")
+        return ctx.adaptive_verify_candidates
+
+    @contextmanager
+    def target_forward_context(self, ctx):
+        ctx.adaptive_verify_layout = None
+        if self._adaptive_verify is not None and ctx.num_extends == 0:
+            self._adaptive_state.prepare_step(
+                self.runtime_states,
+                self.input_buffers,
+                self._adaptive_sampler.speculative_sampling_pools(),
+                bs=ctx.bs,
+                layout=(
+                    self._adaptive_layout
+                    if self._adaptive_query_extent is not None
+                    and self._adaptive_query_extent != ctx.bs * self.spec_num_tokens
+                    else None
+                ),
+            )
+        extent = self._adaptive_query_extent
+        if extent is None or extent == ctx.bs * self.spec_num_tokens or ctx.num_extends:
+            yield
+            return
+        layout = self._adaptive_layout
+        if layout is None or layout.query_capacity != extent:
+            raise ValueError("DFlash capture extent has no matching CSR layout")
+        ctx.adaptive_verify_layout = layout
+        ctx.decode_query_indptr = layout.query_start_loc
+        snapshots = []
+        original_global_tokens = ctx.global_num_tokens
+        ib = self.input_buffers
+        original = ctx.bs * self.spec_num_tokens
+        try:
+            for view in (
+                ib.input_ids_buf[:original],
+                ib.positions_buf[:original],
+                ib.mrope_positions_buf[:, :original].transpose(0, 1),
+                *ib.ngram_model_kwargs(original).values(),
+            ):
+                saved = view.clone()
+                snapshots.append((view, saved))
+                view[:extent].copy_(saved.index_select(0, layout.source_rows))
+            ctx.adaptive_verify_candidates = snapshots[0][1].view(
+                ctx.bs, self.spec_num_tokens
+            )
+            ctx.adaptive_verify_positions = ib.positions_buf[:extent].clone()
+            offsets = ib.input_start_offsets_buf[: ctx.bs + 1]
+            snapshots.append((offsets, offsets.clone()))
+            offsets.copy_(layout.query_start_loc)
+
+            ctx.input_num_tokens = extent
+            if ctx.global_num_tokens is not None:
+                ctx.global_num_tokens = [extent] * len(ctx.global_num_tokens)
+            yield
+        finally:
+            ctx.global_num_tokens = original_global_tokens
+            for view, saved in snapshots:
+                view.copy_(saved)
 
     @override
     def require_full_draft_logits(self) -> None:
@@ -968,7 +1220,7 @@ class DFlash(BaseDrafter):
             return
 
         self._prepare_proposal_features(base_ctx, hidden, accept_lengths)
-        positions = self.input_buffers.positions_buf[: base_ctx.input_num_tokens]
+        positions = self._target_positions(base_ctx)
         cache_locs = self._context_cache_locations(base_ctx)
         self._write_native_cache(
             hidden,
@@ -976,6 +1228,11 @@ class DFlash(BaseDrafter):
             cache_locs[: base_ctx.input_num_tokens],
             decode_only=base_ctx.num_extends == 0,
         )
+
+    def _target_positions(self, ctx):
+        if ctx.adaptive_verify_layout is not None:
+            return ctx.adaptive_verify_positions
+        return self.input_buffers.positions_buf[: ctx.input_num_tokens]
 
     def _context_cache_locations(self, ctx: ForwardContext) -> torch.Tensor:
         """Return the slots of the round's target rows in the draft's own pages.
@@ -994,6 +1251,20 @@ class DFlash(BaseDrafter):
             ``[ctx.input_num_tokens]`` int64 cache slots.
         """
         backend = self.attn_backend
+        layout = ctx.adaptive_verify_layout
+        if layout is not None:
+            starts = layout.query_start_loc[:-1].clamp_max(layout.query_capacity - 1)
+            self.context_starts_buf[: ctx.bs].copy_(
+                self._target_positions(ctx).index_select(0, starts)
+            )
+            backend.draft_write_locations_uniform(
+                self.context_locs_buf,
+                self.context_starts_buf[: ctx.bs],
+                layout.candidate_width,
+            )
+            locations = self.context_locs_buf.index_select(0, layout.source_rows)
+            rows = torch.arange(layout.query_capacity, device=locations.device)
+            return torch.where(rows < layout.query_start_loc[-1], locations, 0)
         if ctx.num_extends == ctx.bs:
             # A PD prefill worker may never publish a decode window.
             return backend.extend_span_locations()
@@ -1033,14 +1304,18 @@ class DFlash(BaseDrafter):
             return
 
         takes, last_row = self._accepted_target_rows(base_ctx, accept_lengths)
-        positions = self.input_buffers.positions_buf[: base_ctx.input_num_tokens]
+        positions = self._target_positions(base_ctx)
         old_lens = self.runtime_states.valid_cache_lengths.index_select(
             0, req_pool_indices
         ).to(torch.int32)
         # Writers may materialize rejected rows too; only this accepted prefix
         # is visible to the next draft, and later rounds overwrite the rest.
         self.draft_seq_lens_buf[:bs].copy_(
-            torch.where(takes > 0, (positions[last_row] + 1).to(torch.int32), old_lens)
+            torch.where(
+                takes > 0,
+                (positions[last_row.clamp_min(0)] + 1).to(torch.int32),
+                old_lens,
+            )
         )
 
     def _accepted_target_rows(
@@ -1048,6 +1323,11 @@ class DFlash(BaseDrafter):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return accepted counts and final packed row per request."""
         bs = base_ctx.bs
+        if base_ctx.adaptive_verify_layout is not None:
+            rows = accepted_verify_rows(
+                base_ctx.adaptive_verify_layout, accept_lengths[:bs]
+            )
+            return rows.counts, rows.last_rows
         # Target verification produces spec_num_tokens rows per decode request;
         # prefill rows retain their actual chunk lengths.
         lengths = self.input_buffers.input_lengths_buf[:bs].to(torch.int64).clone()
@@ -1168,6 +1448,7 @@ class DFlash(BaseDrafter):
         weights: a ``--model-update-draft-weights refresh`` rewrites them."""
         super().on_target_weights_updated()
         self._restack_fused_kv_weights()
+        self._invalidate_verify_calibration()
 
     def _restack_fused_kv_weights(self) -> None:
         """Rewrite the stacked K|V projection rows and norm weights from the

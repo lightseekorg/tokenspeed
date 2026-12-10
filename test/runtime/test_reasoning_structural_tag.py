@@ -544,6 +544,63 @@ def test_a_thinking_budget_leaves_only_the_closer_once_it_is_spent(
     assert allowed() >= {2, 3}
 
 
+def test_thinking_budget_matcher_requires_native_adaptive_verify():
+    from test.runtime.test_dflash_adaptive_verify import controller_for
+
+    from tokenspeed.runtime.execution.drafter.dflash_verify import (
+        DFlashVerifyState,
+    )
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+    from tokenspeed.runtime.grammar.capturable_grammar import GrammarStepInputs
+    from tokenspeed.runtime.sampling.packed_verify import packed_sampling_supported
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    # This routing test needs an active matcher, not the newer structural-tag
+    # compiler. A bounded EBNF also works with older xgrammar releases.
+    info = xgrammar.TokenizerInfo(_VOCAB, stop_token_ids=[_EOS])
+    compiled = xgrammar.GrammarCompiler(info).compile_grammar(
+        'root ::= ("a" | "b") "CLOSE"'
+    )
+    matcher = xgrammar.GrammarMatcher(compiled)
+    assert matcher.accept_token(3)
+    assert not matcher.accept_token(4)
+    # The request has no schema/regex/tag option; only its actual matcher vetoes.
+    sp = SamplingParams(temperature=0.0, thinking_budget=1)
+    assert packed_sampling_supported(sp, allow_filters=True)
+    state = DFlashVerifyState(width=4, max_bs=1, device="cpu", single_rank=True)
+    controller = controller_for(state)
+    controller.costs.install(
+        "default",
+        (VerifyCalibration(1, 1, 100, 4, 10.0, ((2, 0.1),), 8),),
+        policy_ms=0.0,
+    )
+    for _ in range(3):
+        controller.prepare_requests(["r"], [0], num_extends=0)
+        controller.feedback.publish(
+            controller.feedback.snapshot(), [[0.0] * 3], context_lengths=[64]
+        )
+    assert (
+        state.select(
+            controller,
+            actual_bs=1,
+            graph_bs=1,
+            native_required=GrammarStepInputs([None]).has_matchers,
+        )
+        is not None
+    )
+    assert (
+        state.select(
+            controller,
+            actual_bs=1,
+            graph_bs=1,
+            native_required=GrammarStepInputs([matcher]).has_matchers,
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("parser,opener,closer", _THINKING_PARSERS)
 @pytest.mark.parametrize("budget", [0, 1])
 def test_a_thinking_budget_of_zero_or_one_closes_the_block_at_that_token(

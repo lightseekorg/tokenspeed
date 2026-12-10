@@ -159,6 +159,7 @@ class CacheGroupRouter(AttentionBackend):
         query_sharded: Whether this side's config carries a query-context
             shard; False without ``--query-context-parallel-size``.
         """
+        self._verify_layout = None
         self._leaf_factory = leaf_factory
         self._consumed_group_ids = consumed_group_ids
         self.leaves: dict[str, PagedAttentionBackend] = {}
@@ -632,6 +633,11 @@ class CacheGroupRouter(AttentionBackend):
             locs = published.by_group[gid]
             if self._decode_request_offset:
                 locs = locs[self._decode_request_offset * published.tokens_per_req :]
+            if self._verify_layout is not None:
+                layout = self._verify_layout
+                locs = torch.where(
+                    layout.live_rows, locs.index_select(0, layout.source_rows), 0
+                )
             return locs
         if self._extend_write_locations is None:
             raise RuntimeError(
@@ -742,6 +748,9 @@ class CacheGroupRouter(AttentionBackend):
         """
         del extend_prompt_lens_cpu
         reject_bounded_replay(extend_replay_lens_cpu, "CacheGroupRouter")
+        self._verify_layout = None
+        if kwargs.get("verify_layout") is not None:
+            raise ValueError("paged CSR verification requires pure decode metadata")
         del kwargs
         sharded = query_shard is not None and query_shard.size > 1
         # A new forward: the sparse layers' shared top-k is per forward.
@@ -801,6 +810,20 @@ class CacheGroupRouter(AttentionBackend):
             )
             leaf.set_request_slots(req_pool_indices[:bs])
 
+    @property
+    def supports_packed_verify(self):
+        return self._offload_adapter is None and all(
+            leaf.supports_packed_verify for leaf in self.leaves.values()
+        )
+
+    def _packed_metadata_kwargs(self, layout):
+        self._verify_layout = layout
+        return (
+            {}
+            if layout is None
+            else dict(verify_layout=layout, decode_query_indptr=layout.query_start_loc)
+        )
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -818,7 +841,8 @@ class CacheGroupRouter(AttentionBackend):
         derive the decode write window, refresh every leaf in place."""
         if num_extends == 0:
             self._prefill_request_layout = None
-        del kwargs
+        layout = kwargs.get("verify_layout")
+        packed_kwargs = self._packed_metadata_kwargs(layout)
         self.sparse_topk.clear()
         if forward_mode.is_extend_or_mixed():
             raise RuntimeError(
@@ -832,7 +856,7 @@ class CacheGroupRouter(AttentionBackend):
         if num_extends and self._extend_write_locations is not None:
             self._append_decode_rows(bs, num_extends)
         for gid, leaf in self.leaves.items():
-            if targets[gid] is None:
+            if targets[gid] is None or layout is not None:
                 leaf.refresh_decode_metadata(
                     bs,
                     actual_bs,
@@ -840,6 +864,7 @@ class CacheGroupRouter(AttentionBackend):
                     self.stacks.table(gid, bs),
                     num_extends=num_extends,
                     for_graph_replay=for_graph_replay,
+                    **packed_kwargs,
                 )
             else:
                 leaf.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
@@ -886,7 +911,8 @@ class CacheGroupRouter(AttentionBackend):
         """Capture seeding: the idle fill over the same stacks replay
         refreshes, then each leaf's own capture hook (the leaf default is
         its idle refresh; FlashMLA installs its recorded tile schedule)."""
-        del kwargs
+        layout = kwargs.get("verify_layout")
+        packed_kwargs = self._packed_metadata_kwargs(layout)
         self.sparse_topk.clear()
         if not forward_mode.is_decode_or_idle():
             raise NotImplementedError(
@@ -900,7 +926,7 @@ class CacheGroupRouter(AttentionBackend):
         self._refresh_decode_locations(bs, seq_lens)
         for gid, leaf in self.leaves.items():
             leaf.init_forward_metadata_capture_cuda_graph(
-                bs, seq_lens, self.stacks.table(gid, bs)
+                bs, seq_lens, self.stacks.table(gid, bs), **packed_kwargs
             )
             leaf.set_request_slots(req_pool_indices[:bs])
 
@@ -1098,6 +1124,9 @@ class CacheGroupRouter(AttentionBackend):
         # No ambient-ctx override: a MIXED round's halves pass sub-context modes this must honor.
         assert not save_kv_cache, _PREWRITTEN
         leaf = self._leaf_for(layer)
+        layout = self._verify_layout
+        if layout is not None:
+            kwargs["verify_layout"] = layout
         if self._offload_adapter is not None and "topk_indices" in kwargs:
             kwargs["topk_indices"] = self._offload_adapter.read_indices(
                 layer, kwargs["topk_indices"]
@@ -1145,6 +1174,9 @@ class CacheGroupRouter(AttentionBackend):
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
         leaf = self._leaf_for(layer)
+        layout = self._verify_layout
+        if layout is not None:
+            kwargs["verify_layout"] = layout
         if self._offload_adapter is not None and "topk_indices" in kwargs:
             kwargs["topk_indices"] = self._offload_adapter.read_indices(
                 layer, kwargs["topk_indices"]

@@ -230,6 +230,9 @@ class BaseCausalLM(nn.Module):
     expert_placement_local_rows: ClassVar[bool] = False
     # A heterogeneous draft that handles placement, load counters and weight moves.
     supports_draft_eplb: ClassVar[bool] = False
+    # Stateless target rows may be independently packed; stateful attention
+    # and sampling support are checked separately.
+    supports_packed_verify: ClassVar[bool] = False
     # Opt in only when complete checkpoint loading and non-parameter state
     # restoration are both defined for this model.
     supports_weight_discard: ClassVar[bool] = False

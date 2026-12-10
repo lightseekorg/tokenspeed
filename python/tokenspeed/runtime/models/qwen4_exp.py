@@ -914,6 +914,8 @@ def load_qwen4_exp_weights(
 class Qwen4ExpForCausalLM(BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
+    supports_packed_verify = False
+
     bind_checkpoint_dir = bind_checkpoint_dir
     model_cls = Qwen4ExpModel
 

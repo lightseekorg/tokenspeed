@@ -102,6 +102,25 @@ class ExpertLoadRowMask:
             )
         return self.mask[:num_rows]
 
+    def validate_packed(self) -> None:
+        """Reject layouts needing peer masks or reduce-scatter shard offsets.
+
+        Device CSR publication has only this attention rank's live rows;
+        unlike ``mark_padded``, it cannot reconstruct peer segments on the host.
+        """
+        if not self.local_rows and (
+            self._mapping.attn.tp_size != self._mapping.moe.tp_ep_size
+        ):
+            raise ValueError(
+                "packed expert-load rows require rank-local routing or equal "
+                "attention TP and MoE TP-EP sizes"
+            )
+
+    def mark_packed(self, live_rows: torch.Tensor) -> None:
+        """Publish device live rows when attention and MoE row order agree."""
+        self.validate_packed()
+        self.rows(live_rows.numel()).copy_(live_rows)
+
     def mark_local(self, capacity: int, live: int) -> None:
         """Mark the live prefix of a rank-local batch before graph replay."""
         if not 0 <= live <= capacity:

@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.quantization import quantize_mxfp8
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
+from tokenspeed.runtime.execution.adaptive_verify_layout import packed_cache_lengths
 from tokenspeed.runtime.execution.breakable_cuda_graph import slice_to_real_tokens
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -62,6 +63,10 @@ from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     GLUON_MHA_DECODE_PAGE_SIZE,
 )
+from tokenspeed.runtime.layers.attention.packed_verify import (
+    packed_mha_supported,
+    packed_verify_layer_supported,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -70,7 +75,6 @@ if TYPE_CHECKING:
         PagedAttention,
         RMSNormOutputGate,
     )
-
 
 from tokenspeed.runtime.layers.attention.registration import (
     MHA_KERNEL_SOLUTIONS as _KERNEL_SOLUTION_BY_BACKEND,
@@ -142,6 +146,7 @@ class MHAAttnBackend(PagedAttentionBackend):
     """
 
     # Every kernel call site forwards layer.sliding_window_size.
+    supports_packed_verify = True
     supports_layer_sliding_window: bool = True
     # Set from the resolved kernel solution in __init__: a token sink reaches
     # only the Triton decode leaf, so a backend pinned to another solution
@@ -184,6 +189,15 @@ class MHAAttnBackend(PagedAttentionBackend):
         # Map the selected backend to the corresponding kernel solution string.
         backend_name = spec.backend_name or "mha"
         self.kernel_solution = _KERNEL_SOLUTION_BY_BACKEND[backend_name]
+        # Initially admit the SM90 prewritten-cache varlen solutions.
+        self.supports_packed_verify = packed_mha_supported(
+            is_hopper=current_platform().is_hopper,
+            is_draft=config.is_draft,
+            kernel_solution=self.kernel_solution,
+            kv_cache_dtype=config.kv_cache_dtype,
+            is_mxfp8=config.kv_cache_mxfp8,
+            scaled_fp8=config.kv_cache_quant_method != "none",
+        )
         # ``None`` leaves selection free, so the sink-capable leaf is reachable;
         # a pinned solution must be the one that declares the trait.
         self.supports_layer_window_sink = self.kernel_solution in (None, "triton")
@@ -238,6 +252,7 @@ class MHAAttnBackend(PagedAttentionBackend):
         # this forward's first schedule-reading layer has yet to compute it,
         # and which (layer, query rows per request) calls read it.
         self.decode_schedule_buf: torch.Tensor | None = None
+        self._packed_seq_lens_buf: torch.Tensor | None = None
         self._schedule_stale = True
         self._layer_reads_schedule: dict[tuple[int, int], bool] = {}
 
@@ -246,9 +261,11 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.forward_decode_metadata = None
         self.forward_extend_metadata = None
         self.decode_schedule_buf = None
+        self._packed_seq_lens_buf = None
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
         super().init_cuda_graph_state(max_bs)
+        self._packed_seq_lens_buf = None
         # One header row and one row per request (mha_decode_schedule).
         self.decode_schedule_buf = torch.zeros(
             (self.seq_lens_buf.shape[0] + 1, 2), dtype=torch.int32, device=self.device
@@ -454,8 +471,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         *,
         num_extends: int = 0,
         for_graph_replay: bool = False,
+        verify_layout=None,
+        decode_query_indptr=None,
     ) -> None:
-        del num_extends
+        del num_extends, verify_layout, decode_query_indptr
         if self.block_decode_active:
             # DFLASH draft: replicate each request's page table to its
             # block_decode_expansion entries. Under replay the block-end
@@ -480,6 +499,23 @@ class MHAAttnBackend(PagedAttentionBackend):
             self.page_table_buf[:bs].copy_(page_table[:bs])
         self.forward_decode_metadata = self._decode_views(bs)
         self._schedule_stale = True
+
+    def init_forward_metadata_capture_cuda_graph(
+        self, bs, seq_lens, page_table, *, verify_layout=None, **kwargs
+    ):
+        # Capture metadata runs in the named attention_state memory region.
+        # Allocate once at the full decode capacity, only for a real packed graph.
+        if verify_layout is not None and self._packed_seq_lens_buf is None:
+            self._packed_seq_lens_buf = torch.empty_like(self.seq_lens_buf)
+        self.refresh_decode_metadata(
+            bs,
+            0,
+            seq_lens,
+            page_table,
+            for_graph_replay=True,
+            verify_layout=verify_layout,
+            **kwargs,
+        )
 
     def decode_buffer_targets(
         self, bs: int
@@ -573,6 +609,63 @@ class MHAAttnBackend(PagedAttentionBackend):
         # or runs the separate op after where none here can.
         return True
 
+    def _forward_packed_decode(
+        self, q, layer, token_to_kv_pool, metadata, layout, output_gate, sinks
+    ):
+        if not self.supports_packed_verify or not packed_verify_layer_supported(
+            fp8_kv_scales=layer.fp8_kv_scales,
+            sliding_window_sink=layer.sliding_window_sink,
+        ):
+            raise ValueError(
+                "packed MHA does not support this cache format or window sink"
+            )
+        indptr = layout.query_start_loc
+        bs = indptr.numel() - 1
+        lengths = self._packed_seq_lens_buf[:bs]
+        packed_cache_lengths(
+            metadata.seq_lens[:bs], indptr, layout.candidate_width, out=lengths
+        )
+        scale_kwargs = {}
+        if self.is_mxfp8:
+            q, q_sf = self._quantize_mxfp8_tokens(q)
+            k_sf, v_sf = token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+            scale_kwargs = dict(q_scale=q_sf, k_scale=k_sf, v_scale=v_sf)
+        elif self.is_fp8:
+            q = q.to(self.kv_cache_dtype)
+            scale_kwargs = _fp8_scale_kwargs(layer)
+        k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
+        # The cache already contains the projected suffix; no k_new/v_new.
+        cu_q = indptr.to(torch.int32)
+        cu_kv = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        output = mha_extend_with_kvcache(
+            q=q,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_kv,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=metadata.page_table[:bs],
+            cache_seqlens=lengths,
+            max_seqlen_q=layout.candidate_width,
+            max_seqlen_k=self.max_context_len,
+            is_causal=True,
+            window_left=layer.sliding_window_size,
+            logit_cap=layer.logit_cap,
+            sinks=sinks,
+            solution=self.kernel_solution,
+            **scale_kwargs,
+        )
+        output.masked_fill_(~layout.live_rows[:, None, None], 0)
+        if output_gate is not None:
+            return weightless_rmsnorm_gated_sigmoid(
+                output.contiguous(),
+                output_gate.gate,
+                layer.tp_q_head_num,
+                layer.v_head_dim,
+                output_gate.eps,
+                pdl_enabled(),
+            )
+        return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -590,6 +683,17 @@ class MHAAttnBackend(PagedAttentionBackend):
 
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         metadata = self.forward_decode_metadata
+        layout = kwargs.get("verify_layout")
+        if layout is not None:
+            return self._forward_packed_decode(
+                q,
+                layer,
+                token_to_kv_pool,
+                metadata,
+                layout,
+                rmsnorm_output_gate,
+                kwargs.get("sinks"),
+            )
         max_seqlen_q = q.shape[0] // metadata.seq_lens.shape[0]
 
         tree = self._tree_lane_rows(bs) or self._tree_verify_rows(

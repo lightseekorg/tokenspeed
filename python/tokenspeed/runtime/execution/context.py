@@ -34,6 +34,9 @@ from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.adaptive_verify_layout import (
+        AdaptiveVerifyLayout,
+    )
     from tokenspeed.runtime.execution.dspark_context import (
         DSparkContextProducer,
     )
@@ -205,6 +208,12 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+    # Borrowed stable views: W describes candidate/state capacity, T input rows.
+    adaptive_verify_layout: AdaptiveVerifyLayout | None = None
+    adaptive_verify_native_required: bool = False
+    # Per-forward graph temporaries, independent of other (B,T) captures.
+    adaptive_verify_candidates: torch.Tensor | None = None
+    adaptive_verify_positions: torch.Tensor | None = None
 
     # --- spec-decode draft (drafter-attached collaborators, per forward) ---
     # Set on the draft forwards that narrow verify-shaped rows to the

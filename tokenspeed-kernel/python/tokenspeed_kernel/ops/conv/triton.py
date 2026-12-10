@@ -37,7 +37,7 @@ kernels are re-exported for the conv package entry points.
 import functools
 
 import torch
-from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.gdn.triton import (
     CausalConv1dPrefillMetadata,
 )
@@ -813,4 +813,185 @@ def triton_causal_conv1d_update(
     )
     if unsqueeze:
         out = out.squeeze(-1)
+    return out
+
+
+@triton.jit
+def _packed_verify_conv_kernel(
+    X,
+    State,
+    Weight,
+    Bias,
+    Indptr,
+    Read,
+    Write,
+    Out,
+    Payload,
+    A,
+    B,
+    C: tl.constexpr,
+    W: tl.constexpr,
+    VERIFY_WIDTH: tl.constexpr,
+    SX,
+    SS0,
+    SS1: tl.constexpr,
+    SS2: tl.constexpr,
+    SW0: tl.constexpr,
+    SW1: tl.constexpr,
+    WI0,
+    WI1,
+    RI,
+    SP,
+    SA,
+    SB,
+    HAS_BIAS: tl.constexpr,
+    SILU: tl.constexpr,
+    HAS_REPLAY: tl.constexpr,
+    FIRST_CHANNEL: tl.constexpr,
+    HEADS: tl.constexpr,
+    GATE_BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    req = tl.program_id(0).to(tl.int64)
+    start = tl.load(Indptr + req).to(tl.int64)
+    end = tl.load(Indptr + req + 1).to(tl.int64)
+    count = end - start
+    if count == 0:
+        return
+    ch = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = ch < C
+    read = tl.load(Read + req * RI).to(tl.int64)
+    bias = tl.zeros((BLOCK,), tl.float32)
+    if HAS_BIAS:
+        bias = tl.load(Bias + ch, valid, 0).to(tl.float32)
+    # As in the dense chain update, load each input/history/weight once.
+    weights = ()
+    samples = ()
+    for j in tl.static_range(W):
+        weights = weights + (tl.load(Weight + ch * SW0 + j * SW1, valid, 0),)
+    for j in tl.static_range(W - 1):
+        samples = samples + (
+            tl.load(
+                State + read * SS0 + ch * SS1 + j * SS2,
+                valid & (read >= 0),
+                0,
+            ),
+        )
+    for j in tl.static_range(VERIFY_WIDTH):
+        samples = samples + (
+            tl.load(X + (start + j) * SX + ch, valid & (j < count), 0),
+        )
+    for step in tl.static_range(VERIFY_WIDTH):
+        if step < count:
+            acc = bias
+            for j in tl.static_range(W):
+                acc += samples[step + j] * weights[j]
+            if SILU:
+                acc = acc / (1 + tl.exp(-acc))
+            tl.store(Out + (start + step) * C + ch, acc, valid)
+            write = tl.load(Write + req * WI0 + step * WI1).to(tl.int64)
+            for j in tl.static_range(W - 1):
+                tl.store(
+                    State + write * SS0 + ch * SS1 + j * SS2,
+                    samples[step + j + 1],
+                    valid & (write >= 0),
+                )
+            if HAS_REPLAY:
+                payload_row = Payload + (req * VERIFY_WIDTH + step) * SP
+                tl.store(
+                    payload_row + ch - FIRST_CHANNEL, acc, valid & (ch >= FIRST_CHANNEL)
+                )
+                if tl.program_id(1) == 0:
+                    h = tl.arange(0, GATE_BLOCK)
+                    av = tl.load(A + (start + step) * SA + h, h < HEADS, 0)
+                    bv = tl.load(B + (start + step) * SB + h, h < HEADS, 0)
+                    gate_dst = payload_row + C - FIRST_CHANNEL + h
+                    tl.store(gate_dst, av, h < HEADS)
+                    tl.store(gate_dst + HEADS, bv, h < HEADS)
+
+
+@register_kernel(
+    "conv",
+    "causal_conv1d_packed_verify",
+    name="triton_causal_conv1d_packed_verify",
+    solution="triton",
+    signatures=format_signatures("x", "dense", _CONV_DTYPES),
+    priority=Priority.PORTABLE,
+)
+def triton_causal_conv1d_packed_verify(
+    x,
+    conv_state,
+    weight,
+    bias,
+    activation,
+    query_start_loc,
+    conv_state_indices,
+    output_state_indices,
+    replay_payload,
+):
+    """Read private history and write only live CSR token windows."""
+    bs, width = output_state_indices.shape
+    channels, conv_width = weight.shape
+    out = x.new_zeros(x.shape)
+    # No requests means no history or replay payload rows to update.
+    if bs == 0:
+        return out
+    if replay_payload is not None:
+        payload, a, b = replay_payload
+        heads = a.shape[-1]
+        first_channel = channels + 2 * heads - payload.shape[-1]
+        if (
+            payload.shape[0] != bs * width
+            or a.shape != (x.shape[0], heads)
+            or b.shape != a.shape
+            or not 0 <= first_channel < channels
+            or any(
+                t.stride(-1) != 1 or t.dtype != x.dtype or t.device != x.device
+                for t in replay_payload
+            )
+        ):
+            raise ValueError("invalid packed convolution replay payload")
+        strides = (payload.stride(0), a.stride(0), b.stride(0))
+    else:
+        payload = a = b = out
+        heads = first_channel = 0
+        strides = (0, 0, 0)
+    enable_pdl = pdl_enabled()
+    block_n = _UPDATE_BLOCK_CHANNELS
+    _packed_verify_conv_kernel[(bs, triton.cdiv(channels, block_n))](
+        x,
+        conv_state,
+        weight,
+        bias,
+        query_start_loc,
+        conv_state_indices,
+        output_state_indices,
+        out,
+        payload,
+        a,
+        b,
+        channels,
+        conv_width,
+        width,
+        x.stride(0),
+        *conv_state.stride(),
+        *weight.stride(),
+        *output_state_indices.stride(),
+        conv_state_indices.stride(0),
+        *strides,
+        HAS_BIAS=bias is not None,
+        SILU=activation in (True, "silu", "swish"),
+        HAS_REPLAY=replay_payload is not None,
+        FIRST_CHANNEL=first_channel,
+        HEADS=heads,
+        GATE_BLOCK=triton.next_power_of_2(max(heads, 1)),
+        BLOCK=block_n,
+        num_warps=_update_num_warps(),
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
     return out

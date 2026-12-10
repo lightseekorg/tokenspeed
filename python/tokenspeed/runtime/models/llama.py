@@ -204,6 +204,8 @@ class LlamaModel(BaseTransformerModel):
 
 
 class LlamaForCausalLM(BaseCausalLM):
+    supports_packed_verify = True
+
     model_cls = LlamaModel
     supports_aux_capture = True
 
