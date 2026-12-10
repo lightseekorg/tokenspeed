@@ -88,3 +88,26 @@ DeepGEMM prenorm and TileKernels produce the pre, post and Sinkhorn mix
 coefficients. The layer input uses the preceding sublayer's pre coefficients.
 Its weighted sum rounds to BF16 before RMSNorm. An FP8 projection consumes
 the normalized activation and group-32 UE8M0 scales from the norm kernel.
+
+# Hyper-connection combine with a deferred MoE finalize
+
+`gated_residual_finalize_combine_norm` injects a MoE block's output into the
+hyper-connection streams and normalizes them for the next mixer, taking the
+block output in its deferred form: the routed experts' per-route BF16 rows
+(token order, or a row map) with their FP32 weights, plus the shared expert's
+output and its sigmoid gate (`moe_finalize_gate_add`'s operands). The result
+is bitwise `moe_finalize_gate_add` followed by `gated_residual_combine_norm`.
+
+`triton_hyperconnection_finalize_combine_norm` (gfx950) does both in one
+launch: each program finalizes its token's output row with the finalize
+kernel's code, then combines and normalizes one, two or four branches with
+the combine-norm kernel's code (`moe_finalize_gate_add_columns` and
+`gated_residual_combine_norm_store`). Both separate kernels reduce a row with
+four warps up to 2048 columns, so one launch reproduces both reductions there;
+wider rows and other platforms run the two kernels. Every program repeats its
+token's finalize, so programs take more branches as the rows grow (one up to
+255 rows, two up to 2047, four beyond; three compiled variants, warmed at
+startup). On MI350X with Qwen4-35B shapes (H2048, HC4, top-8; cold-cache
+graph replay) the launch is 1.5-1.9 us faster than the two at 8-64 rows,
+0.9 us at 128, even at 256 and 8-25% faster at 1024-4096. In the Qwen4-35B
+MTP decode profile it replaces 39 of the 40 finalize launches per cycle.
