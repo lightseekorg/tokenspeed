@@ -63,8 +63,11 @@ GPU error instead of a hang.
 
 ## Memory
 
-The signal slots and the round live in the junction's symmetric buffer, with
-its other buffers, in the communication lifecycle: a memory release keeps them,
-so the ranks' rounds stay equal across release and resume. The junction's
-peer-pointer tables are ordinary tensors and live in the memory saver's
-`runtime_states` region, so a release leaves no ordinary allocator segment.
+The signal slots and the round live past the barrier flags, in the same
+symmetric allocation: one more symmetric allocation at startup, even unused,
+slowed decode at one request by about 0.2% (measured). Like the junction's
+other symmetric buffers they keep the communication lifecycle: a memory
+release keeps them, so the ranks' rounds stay equal across release and resume.
+The junction's peer-pointer tables are ordinary tensors and live in the memory
+saver's `runtime_states` region, so a release leaves no ordinary allocator
+segment.

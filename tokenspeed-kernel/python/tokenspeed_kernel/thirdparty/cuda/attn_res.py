@@ -360,20 +360,19 @@ class AttnResRowJunction:
         self.hidden = symm_mem.empty((max_rows, hidden_size), **bf16)
         self.gathered = symm_mem.empty((max_rows, hidden_size), **bf16)
         self.columns = symm_mem.empty((max_rows, hidden_size // self.RANKS), **bf16)
+        # Past the flags, each rank's window signals and this rank's round: one more symmetric allocation slowed decode.
+        ready_offset = self.flag_ctas * self.RANKS
         flags = symm_mem.empty(
-            (self.flag_ctas * self.RANKS,), dtype=torch.int32, device=device
+            (ready_offset + self.MAX_WINDOWS * self.RANKS + 1,),
+            dtype=torch.int32,
+            device=device,
         )
         flags.zero_()
-        # Each rank's latest signal of each window, then this rank's round.
-        self.ready = symm_mem.empty(
-            (self.MAX_WINDOWS * self.RANKS + 1,), dtype=torch.int32, device=device
-        )
-        self.ready.zero_()
+        self.ready = flags[ready_offset:]
         hidden_handle = symm_mem.rendezvous(self.hidden, group)
         gathered_handle = symm_mem.rendezvous(self.gathered, group)
         column_handle = symm_mem.rendezvous(self.columns, group)
         flag_handle = symm_mem.rendezvous(flags, group)
-        ready_handle = symm_mem.rendezvous(self.ready, group)
         if not hidden_handle.multicast_ptr or not gathered_handle.multicast_ptr:
             raise RuntimeError("the AttnRes row junction needs NVLink multicast memory")
         self.hidden_multicast = int(hidden_handle.multicast_ptr)
@@ -387,11 +386,7 @@ class AttnResRowJunction:
             dtype=torch.int64,
             device=device,
         )
-        self.ready_peers = torch.tensor(
-            [int(p) for p in ready_handle.buffer_ptrs],
-            dtype=torch.int64,
-            device=device,
-        )
+        self.ready_peers = self.flag_peers + ready_offset * flags.element_size()
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
