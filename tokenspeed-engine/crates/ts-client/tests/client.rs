@@ -123,6 +123,97 @@ fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
 }
 
 #[tokio::test]
+async fn malformed_output_closes_controls_streams_and_late_subscribers() {
+    // A truncated, otherwise valid control reply and an invalid msgpack tag.
+    let mut truncated = ts_wire::EngineOutput::Control(Box::new(ControlOutput::FlushCache(
+        ts_wire::control::FlushCacheReqOutput {
+            rid: None,
+            http_worker_ipc: None,
+            success: true,
+        },
+    )))
+    .to_frames();
+    let last = truncated.last_mut().unwrap();
+    *last = last.slice(..last.len() - 1);
+    let ts_wire::EngineOutput::Batch(mut mismatched) = ts_wire::EngineOutput::from_frames(
+        &common::load_batch(0, &std::collections::HashSet::new()),
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    mismatched.rids = Some(vec!["pending-stream".to_owned()]);
+    for frames in [
+        truncated,
+        vec![bytes::Bytes::from_static(b"\xc1")],
+        ts_wire::EngineOutput::Batch(mismatched).to_frames(),
+    ] {
+        let hs = ipc_address("malformed-output");
+        let listener =
+            ClientListener::bind(config(&hs, 1, Routing::Aggregated(LoadBalance::RoundRobin)))
+                .await
+                .unwrap();
+        let mut engine = common::start_as(&hs, 0, 0, 1, Role::UnansweredScheduler);
+        let client = std::sync::Arc::new(listener.accept().await.unwrap());
+        let mut stream = client
+            .generate(request("pending-stream", None))
+            .await
+            .unwrap();
+        assert!(next(&mut stream).await.unwrap().is_ok());
+        let control = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .control(ControlRequest::FlushCache(FlushCacheReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                    }))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                engine.received.recv().await,
+                Some(EngineRequest::Control(_))
+            ) {}
+        })
+        .await
+        .unwrap();
+        let queued = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .control(ControlRequest::FlushCache(FlushCacheReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                    }))
+                    .await
+            })
+        };
+        engine.raw_output(frames).await;
+        let reason = tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
+            .await
+            .unwrap();
+        assert!(matches!(reason, StreamError::Protocol(_)));
+        for operation in [control, queued] {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), operation)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Err(Error::Unavailable(StreamError::Protocol(_)))
+            ));
+        }
+        assert_eq!(next(&mut stream).await, Some(Err(reason.clone())));
+        assert_eq!(client.in_flight(), [0]);
+        assert_eq!(client.wait_closed().await, reason);
+        assert!(matches!(
+            client.generate(request("after-failure", Some(1))).await,
+            Err(Error::Unavailable(StreamError::Protocol(_)))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn streams_tokens_until_finished() {
     let (client, _engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
     assert_eq!(client.engines()[0].ready.max_model_len, 4096);
@@ -1630,4 +1721,124 @@ async fn partial_control_send_failure_closes_the_connection() {
     ));
     assert_eq!(next(&mut stream).await, None);
     assert_eq!(client.in_flight(), [0, 0]);
+}
+
+fn flush_request() -> ControlRequest {
+    ControlRequest::FlushCache(FlushCacheReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    })
+}
+
+#[tokio::test]
+async fn owned_control_deadline_survives_caller_cancellation() {
+    let address = ipc_address("owned-deadline");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let mut engines: Vec<_> = (0..2)
+        .map(|index| common::start_as(&address, index, i64::from(index), 2, Role::GatedScheduler))
+        .collect();
+    let client = std::sync::Arc::new(connecting.await.unwrap().unwrap());
+    let mut stream = client.generate(request("waiting", None)).await.unwrap();
+    next(&mut stream).await.unwrap().unwrap();
+    // Drain the add request from whichever rank received it.
+    for engine in &mut engines {
+        let _ = engine.received.try_recv();
+    }
+    let owner = client.clone();
+    let operation = tokio::spawn(async move {
+        owner
+            .control_with_timeout(flush_request(), Duration::from_millis(500))
+            .await
+    });
+    for engine in &mut engines {
+        assert!(matches!(
+            engine.next_received().await,
+            EngineRequest::Control(_)
+        ));
+    }
+    engines[0].control_replies.add_permits(1);
+    operation.abort();
+    assert!(operation.await.unwrap_err().is_cancelled());
+    let queued = client.control(flush_request());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .unwrap(),
+        Err(Error::Unavailable(StreamError::ControlTimeout { .. }))
+    ));
+    assert!(matches!(
+        next(&mut stream).await,
+        Some(Err(StreamError::ControlTimeout { .. }))
+    ));
+    assert_eq!(next(&mut stream).await, None);
+    assert_eq!(client.in_flight(), [0, 0]);
+    engines[1].control_replies.add_permits(1);
+    // A late acknowledgement cannot reopen the connection or complete a new call.
+    assert!(matches!(
+        client.control(flush_request()).await,
+        Err(Error::Unavailable(StreamError::ControlTimeout { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn control_queue_timeout_does_not_close_or_dispatch() {
+    let address = ipc_address("queue-deadline");
+    let connecting = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    )));
+    let mut engine = common::start_as(&address, 0, 0, 1, Role::GatedScheduler);
+    let client = std::sync::Arc::new(connecting.await.unwrap().unwrap());
+    let owner = client.clone();
+    let first = tokio::spawn(async move { owner.control(flush_request()).await });
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    assert!(matches!(
+        client
+            .control_with_timeout(flush_request(), Duration::from_millis(50))
+            .await,
+        Err(Error::ControlQueueTimeout { .. })
+    ));
+    engine.control_replies.add_permits(1);
+    assert_eq!(first.await.unwrap().unwrap().len(), 1);
+    assert!(engine.received.try_recv().is_err());
+    let owner = client.clone();
+    let third = tokio::spawn(async move {
+        owner
+            .control_with_timeout(flush_request(), Duration::from_secs(5))
+            .await
+    });
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::Control(_)
+    ));
+    engine.control_replies.add_permits(1);
+    assert_eq!(third.await.unwrap().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_control_deadlines_leave_the_connection_usable() {
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    for budget in [Duration::ZERO, Duration::MAX] {
+        assert!(matches!(
+            client.control_with_timeout(flush_request(), budget).await,
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+    assert!(engines[0].received.try_recv().is_err());
+    assert_eq!(
+        client
+            .control_with_timeout(flush_request(), Duration::from_secs(5))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

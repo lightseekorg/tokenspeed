@@ -62,6 +62,7 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 
 import msgspec
 import torch
@@ -101,6 +102,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.engine import memory_protocol, zmq_wire
+from tokenspeed.runtime.engine.bootstrap_pipe import send_bootstrap
 from tokenspeed.runtime.engine.gc_hooks import (
     FULL_COLLECTION_INTERVAL,
     GcHooks,
@@ -399,6 +401,8 @@ def start_rust_host(
     start_context: AbstractContextManager,
     metrics_relay_endpoint: str | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[HostProcess, Connection]:
     """Start ``binary`` for the rank ``server_args.mapping.rank`` names; the
     caller has checked ``rust_host_refusals``.
@@ -423,9 +427,17 @@ def start_rust_host(
             ``utils.process.set_parent_death_signal``). For a node that is
             the only owner of its ranks.
 
+        stop_requested: Optional launcher shutdown latch, checked while the
+            child reads bootstrap arguments. A cancellation kills the partial rank.
+
     Returns:
         The process and the launcher's end of the pipe.
     """
+    timeout_s = server_args.bootstrap_send_timeout_seconds
+    if not 0 < timeout_s < float("inf"):
+        raise ValueError("--bootstrap-send-timeout-seconds must be finite and positive")
+    # Serialization failures must not leave a child waiting for arguments.
+    payload = ForkingPickler.dumps((server_args, port_args, metrics_relay_endpoint))
     parent, child = Pipe(duplex=True)
     try:
         sentinel, held_until_exit = os.pipe()
@@ -490,7 +502,9 @@ def start_rust_host(
         # Only the host may hold the receiving end while bootstrap is sent.
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
-        parent.send((server_args, port_args, metrics_relay_endpoint))
+        send_bootstrap(
+            parent, payload, timeout_s=timeout_s, stop_requested=stop_requested
+        )
         return (
             HostProcess(
                 popen,
@@ -502,7 +516,12 @@ def start_rust_host(
     except BaseException:
         if popen is not None:
             popen.kill()
-            popen.wait()
+            try:
+                popen.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.error(
+                    f"Bootstrap process {popen.pid} did not exit after SIGKILL"
+                )
             # This spawn failed before a HostProcess could own its cleanup.
             try:
                 if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
@@ -758,6 +777,7 @@ class HostConfig:
     pp_ranks: tuple[int, ...] | None
     dp_ranks: tuple[int, ...] | None
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     multimodal: bool
     memory_saver: bool
     memory_regions: tuple[str, ...]
@@ -1996,6 +2016,7 @@ class HostBootstrap:
                 collective_bind_host=(
                     "127.0.0.1" if mapping.nnodes == 1 else wildcard_host_for(get_ip())
                 ),
+                cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
                 multimodal=model_config.is_multimodal_active,
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),

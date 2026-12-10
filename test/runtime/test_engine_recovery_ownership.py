@@ -62,11 +62,11 @@ def test_partial_launch_closes_prior_rank_and_pipe(tmp_path, monkeypatch, encode
     monkeypatch.setattr(engine, "host_binary", lambda: binary)
     owned = []
 
-    def start(binary, args, *rest):
+    def start(binary, args, *rest, **kwargs):
         # Real child and control pipe; only GPU execution is substituted.
         if args.mapping.rank == 1:
             binary = str(tmp_path / "missing-host")
-        proc, pipe = start_rust_host(binary, args, *rest)
+        proc, pipe = start_rust_host(binary, args, *rest, **kwargs)
         owned.append((proc, pipe))
         return proc, pipe
 
@@ -205,3 +205,31 @@ def test_bootstrap_failures_are_bounded_and_release_resources(check):
             child.kill()
         child.join(timeout=5)
         child.close()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_bootstrap_backpressure_reaps_the_partial_rank(tmp_path, cancel):
+    import time
+
+    binary = tmp_path / "silent-host"
+    binary.write_text(f"#!{sys.executable}\nimport time; time.sleep(60)\n")
+    binary.chmod(0o755)
+    args = ServerArgs(model="unused", device="cpu", bootstrap_send_timeout_seconds=0.2)
+    args.mapping.rank = 0
+    ports = PortArgs.init_new(args)
+    before = {proc.pid for proc in psutil.Process().children()}
+    started = time.monotonic()
+    with pytest.raises(InterruptedError if cancel else TimeoutError):
+        start_rust_host(
+            str(binary),
+            args,
+            ports,
+            contextlib.nullcontext(),
+            "x" * (4 * 1024 * 1024),
+            False,
+            stop_requested=(
+                (lambda: time.monotonic() - started >= 0.05) if cancel else None
+            ),
+        )
+    assert time.monotonic() - started < 3
+    assert {proc.pid for proc in psutil.Process().children()} == before

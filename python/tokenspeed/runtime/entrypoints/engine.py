@@ -37,7 +37,6 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable
 
 import psutil
 from tokenspeed_engine import BootstrapServer
@@ -47,6 +46,12 @@ from tokenspeed.runtime.engine.rust_host import (
     host_binary,
     rust_host_refusals,
     start_rust_host,
+)
+from tokenspeed.runtime.engine.supervision import (
+    join_processes,
+)
+from tokenspeed.runtime.engine.supervision import (
+    supervise_schedulers as _supervise_schedulers,
 )
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.relay import MetricsRelay
@@ -205,8 +210,7 @@ def _cleanup_partial_start(procs: list, readers: list) -> None:
         with contextlib.suppress(psutil.NoSuchProcess):
             descendants.extend(psutil.Process(proc.pid).children(recursive=True))
         proc.kill()
-    for proc in procs:
-        proc.join(timeout=5)
+    join_processes(procs, timeout_s=5.0)
     for descendant in descendants:
         with contextlib.suppress(psutil.NoSuchProcess):
             descendant.kill()
@@ -219,6 +223,8 @@ def _start_ranks(
     port_args: PortArgs,
     metrics_relay: MetricsRelay | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[list, list]:
     """Start this node's engine ranks, one ``ts-host`` process each, and
     return them with their ready pipes. ``parent_death_signal`` asks the
@@ -238,6 +244,8 @@ def _start_ranks(
     procs, readers = [], []
     try:
         for rank in ranks:
+            if stop_requested is not None and stop_requested():
+                raise InterruptedError("rank creation cancelled by launcher shutdown")
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
@@ -248,6 +256,7 @@ def _start_ranks(
                 start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
+                stop_requested=stop_requested,
             )
             procs.append(proc)
             readers.append(reader)
@@ -262,6 +271,8 @@ def _start_encode_ranks(
     port_args: PortArgs,
     metrics_relay: MetricsRelay | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[list, list]:
     """Start this node's EPD encode ranks, one ``ts-host`` process each in
     encode mode (``epd/encode_host.py``), and return them with their ready
@@ -276,6 +287,8 @@ def _start_encode_ranks(
     procs, readers = [], []
     try:
         for rank in ranks:
+            if stop_requested is not None and stop_requested():
+                raise InterruptedError("rank creation cancelled by launcher shutdown")
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
@@ -286,6 +299,7 @@ def _start_encode_ranks(
                 start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
+                stop_requested=stop_requested,
             )
             procs.append(proc)
             readers.append(reader)
@@ -298,7 +312,7 @@ def _start_encode_ranks(
 # How long a headless launcher waits for its schedulers to exit after asking
 # them to, before killing them.
 _SCHEDULER_EXIT_GRACE_S = 30.0
-# How long the launcher's final cleanup joins each scheduler before killing its tree.
+# Total time final cleanup waits for all schedulers before killing their trees.
 _SCHEDULER_CLEANUP_JOIN_S = 5.0
 
 
@@ -317,52 +331,6 @@ def _start_kv_bootstrap_server(server_args: ServerArgs):
     return BootstrapServer(
         server_args.disaggregation_bootstrap_port, cache_layouts=True
     )
-
-
-def _supervise_schedulers(
-    procs: list[mp.Process],
-    terminate: Callable[[], None],
-    terminate_requested_at: list[float],
-    *,
-    exit_grace_s: float,
-) -> bool:
-    """Wait until every scheduler exits; return whether any failed.
-
-    A rank that dies with a nonzero code (e.g. an OOM SIGKILL) takes the
-    others down through ``terminate``, which records its first call in
-    ``terminate_requested_at``. Schedulers still running ``exit_grace_s``
-    after that count as failed and are left for the caller to kill: one
-    blocked in a collective or a transfer never acts on SIGTERM.
-    """
-    failed = False
-    alive = list(procs)
-    while alive:
-        if (
-            terminate_requested_at
-            and time.monotonic() - terminate_requested_at[0] > exit_grace_s
-        ):
-            logger.error(
-                f"{len(alive):d} scheduler(s) still running {exit_grace_s:.0f}s "
-                "after termination; killing them",
-            )
-            return True
-        for proc in list(alive):
-            proc.join(timeout=1)
-            if proc.exitcode is None:
-                continue
-            alive.remove(proc)
-            if proc.exitcode == 0:
-                logger.info(
-                    f"scheduler {proc.pid!s} exited with code {proc.exitcode!s}"
-                )
-            else:
-                logger.error(
-                    f"scheduler {proc.pid!s} exited with code {proc.exitcode!s}; "
-                    "terminating the remaining scheduler(s)",
-                )
-                failed = True
-                terminate()
-    return failed
 
 
 def launch_scheduler_headless(server_args: ServerArgs) -> None:
@@ -454,18 +422,26 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # The selected reporter is node-owned for every Rust host mode.
         if port_args.metrics_producer_configs:
             metrics_relay = MetricsRelay(port_args.metrics_producer_configs)
-        if server_args.disaggregation_mode == "encode":
-            # The encode ranks host the node's EPD bootstrap server themselves.
-            procs, readers = _start_encode_ranks(
-                server_args, port_args, metrics_relay, parent_death_signal
-            )
-        else:
-            procs, readers = _start_ranks(
-                server_args, port_args, metrics_relay, parent_death_signal
-            )
-        scheduler_procs.extend(procs)
-        scheduler_pipe_readers.extend(readers)
         try:
+            if server_args.disaggregation_mode == "encode":
+                # The encode ranks host the node's EPD bootstrap server themselves.
+                procs, readers = _start_encode_ranks(
+                    server_args,
+                    port_args,
+                    metrics_relay,
+                    parent_death_signal,
+                    stop_requested=lambda: bool(terminate_requested_at),
+                )
+            else:
+                procs, readers = _start_ranks(
+                    server_args,
+                    port_args,
+                    metrics_relay,
+                    parent_death_signal,
+                    stop_requested=lambda: bool(terminate_requested_at),
+                )
+            scheduler_procs.extend(procs)
+            scheduler_pipe_readers.extend(readers)
             ready_messages = receive_ready_messages(
                 scheduler_pipe_readers,
                 scheduler_procs,
@@ -497,8 +473,14 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # Backstop: never leak GPU-holding scheduler trees, whichever path
         # (signal, dead rank, readiness failure) unwound this launcher.
         _terminate_schedulers()
-        for proc in scheduler_procs:
-            proc.join(timeout=_SCHEDULER_CLEANUP_JOIN_S)
+        remaining_grace = max(
+            0.0,
+            terminate_requested_at[0] + _SCHEDULER_EXIT_GRACE_S - time.monotonic(),
+        )
+        join_processes(
+            scheduler_procs,
+            timeout_s=min(_SCHEDULER_CLEANUP_JOIN_S, remaining_grace),
+        )
         # The ranks sent their last events: the relay flushes its sinks
         # before the process tree, which it belongs to, goes down.
         try:
@@ -509,9 +491,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
                 kill_process_tree(os.getpid(), include_parent=False)
                 # A prior join may have timed out before the hard kill. Reap
                 # the confirmed exits so HostProcess can retire live gauges.
-                deadline = time.monotonic() + _SCHEDULER_CLEANUP_JOIN_S
-                for proc in scheduler_procs:
-                    proc.join(timeout=max(0.0, deadline - time.monotonic()))
+                join_processes(scheduler_procs, timeout_s=_SCHEDULER_CLEANUP_JOIN_S)
             for descendant in scheduler_descendants:
                 with contextlib.suppress(psutil.NoSuchProcess):
                     descendant.kill()

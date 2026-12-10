@@ -366,6 +366,23 @@ struct TraceConfig {
     provider: Option<ts_control::trace::TraceProvider>,
 }
 
+/// Parse the optional active CPU collective budget.
+fn collective_timeout(value: &Bound<'_, PyAny>) -> PyResult<Option<Duration>> {
+    value
+        .extract::<Option<f64>>()?
+        .map(|seconds| {
+            Duration::try_from_secs_f64(seconds)
+                .ok()
+                .filter(|value| !value.is_zero())
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "CPU collective timeout must be finite and positive",
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// What `rust_host.HostConfig` carries.
 struct HostConfig {
     handshake_address: String,
@@ -390,6 +407,7 @@ struct HostConfig {
     pp_ranks: Option<Vec<usize>>,
     dp_ranks: Option<Vec<usize>>,
     collective_bind_host: String,
+    cpu_collective_timeout: Option<Duration>,
     controls: ControlConfig,
     metrics: Metrics,
     batch_log: BatchLogConfig,
@@ -710,6 +728,9 @@ impl HostConfig {
             pp_ranks: config.getattr("pp_ranks")?.extract()?,
             dp_ranks: config.getattr("dp_ranks")?.extract()?,
             collective_bind_host: config.getattr("collective_bind_host")?.extract()?,
+            cpu_collective_timeout: collective_timeout(
+                &config.getattr("cpu_collective_timeout_seconds")?,
+            )?,
             controls: ControlConfig {
                 memory_saver: config.getattr("memory_saver")?.extract()?,
                 replica_memory_transitions,
@@ -1011,7 +1032,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             .and_then(|addresses| addresses.extract(py))
             .map_err(|error| python_error(py, error))
     })?;
-    let mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    let mut mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    mesh.set_operation_timeout(config.cpu_collective_timeout)?;
     let mut ranks = Ranks {
         mesh,
         replica: Group::new(REPLICA_GROUP, config.replica_ranks.clone(), config.rank)?,

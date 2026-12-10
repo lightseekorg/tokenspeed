@@ -4011,13 +4011,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .chain(replay_completed.map(|id| id.to_le_bytes().to_vec()))
             .collect();
         let (mut storage_reports, mut peer_reports) = (Vec::new(), Vec::new());
+        // The frontend owner may be idle indefinitely; this ingress exchange
+        // is interrupted by shutdown rather than the active-collective deadline.
         let relayed = if reports.is_empty() {
-            self.ranks.mesh.broadcast(replica, 0, payload)?
-        } else {
-            let gathered = self
-                .ranks
+            self.ranks
                 .mesh
-                .all_gather(replica, &relay::join(&payload, &reports))?;
+                .broadcast_with_timeout(replica, 0, payload, None)?
+        } else {
+            let gathered = self.ranks.mesh.all_gather_with_timeout(
+                replica,
+                &relay::join(&payload, &reports),
+                None,
+            )?;
             let mut relayed = Vec::new();
             for (member, part) in gathered.iter().enumerate() {
                 let (relay, parts) = relay::split(part)?;

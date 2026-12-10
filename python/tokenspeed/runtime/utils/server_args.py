@@ -624,7 +624,9 @@ class ServerArgs:
     # Other runtime options
     stream_interval: int = 1
     seed: int | None = None
+    cpu_collective_timeout_seconds: float | None = None
     distributed_timeout_seconds: int | None = None
+    bootstrap_send_timeout_seconds: float = 300.0
     download_dir: str | None = None
     # Used for customizing extensible models
     ext_yaml: str | None = None
@@ -1194,6 +1196,12 @@ class ServerArgs:
             raise ValueError("GDS prefill cost requires finite D > 0 and E >= 0")
 
     def __post_init__(self):
+        if self.cpu_collective_timeout_seconds is not None and not (
+            0 < self.cpu_collective_timeout_seconds < float("inf")
+        ):
+            raise ValueError(
+                "--cpu-collective-timeout-seconds must be finite and positive"
+            )
         self.validate_prefix_cache_eviction()
         self.validate_decode_extra_slots()
         self.validate_weight_memory_policy()
@@ -5075,6 +5083,13 @@ class ServerArgs:
             help="The random seed.",
         )
         parser.add_argument(
+            "--bootstrap-send-timeout-seconds",
+            type=float,
+            default=ServerArgs.bootstrap_send_timeout_seconds,
+            help="Maximum time to send launch arguments to one native rank; "
+            "does not limit model loading or readiness.",
+        )
+        parser.add_argument(
             "--distributed-timeout-seconds",
             metavar="DISTRIBUTED_TIMEOUT_SECONDS",
             type=int,
@@ -5083,6 +5098,12 @@ class ServerArgs:
             "(initialization and collectives); the fused KVP history "
             "all-gather's in-kernel waits end before it (see "
             "docs/serving/parallelism.md).",
+        )
+        parser.add_argument(
+            "--cpu-collective-timeout-seconds",
+            type=float,
+            default=ServerArgs.cpu_collective_timeout_seconds,
+            help="Optional total timeout for active Rust CPU collectives; idle frontend relay waits are excluded. Choose a budget that covers rank skew during model operations.",
         )
         parser.add_argument(
             "--download-dir",

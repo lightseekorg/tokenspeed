@@ -59,6 +59,17 @@ every rank stops after the same round; a frontend that is gone (its input
 socket closed, which does not reconnect) stops the engine the same way. One
 rank is the same path with groups of one.
 
+`--cpu-collective-timeout-seconds` optionally bounds an active Rust CPU
+collective by one budget shared by all sends, frames and peer replies. The
+connection handshake keeps its separate deadline. Expiry shuts down the mesh
+and makes it unusable, so late frames cannot satisfy another operation; the
+rank reports failure and the launcher retires the engine. Set a budget that
+covers legitimate rank skew, including weight and memory operations. It is
+disabled by default. Frontend relay exchanges deliberately remain unbounded:
+a follower may wait while the owner is idle. Shutdown still interrupts them.
+This bounds CPU transport waits, not device kernels or Python model calls;
+external engine/control supervision remains necessary for those hangs.
+
 The launcher (`entrypoints/engine.py`) starts the ranks through
 `start_rust_host`, whatever the deployment: `ts serve` (SMG's gateway on its
 direct ZMQ lane, which binds the frontend sockets) and `ts serve --headless`
@@ -1985,6 +1996,12 @@ the backend receives that slot's readiness hook before its first decode.
 
 ## Startup process ownership
 
+The launcher owns each spawned rank while sending its launch arguments. The
+bootstrap socket send checks shutdown cancellation and a configurable
+`--bootstrap-send-timeout-seconds` budget (300 seconds by default). This bounds
+pipe backpressure, not model loading or readiness. Failure kills and reaps the
+partial rank before propagating to the owner of the earlier ranks.
+
 The launcher starts every local rank before waiting for readiness, and
 watches their ready channels and process exits together. A rank that fails
 startup tells the launcher and exits; it does not finalize its interpreter,
@@ -2005,7 +2022,10 @@ can raise before the callback records a failure or requests shutdown.
 The headless readiness wait also stops once the launcher records a shutdown
 request. The launcher then supervises ranks using the grace period measured
 from the first request, including ranks blocked in startup with their ready
-pipe open.
+pipe open. Serving supervision watches all process sentinels together, so a
+failed rank does not wait behind a join for each healthy rank. Cleanup joins
+share a total budget across the owned ranks and do not restart an expired
+termination grace period.
 
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
@@ -2112,7 +2132,8 @@ when decoding reports from older engines. New engines report zero when idle.
 
 A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, a control send failure, or the client being dropped. Control
+output socket, an undecodable engine output, a control send failure, or the
+client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
 [control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).

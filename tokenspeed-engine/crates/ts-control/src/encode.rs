@@ -359,7 +359,9 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 }
             }
         }
-        let parts = self.mesh.all_gather(&self.group, &part.finish())?;
+        let parts = self
+            .mesh
+            .all_gather_with_timeout(&self.group, &part.finish(), None)?;
         let mut round = Round {
             stop: false,
             messages: Vec::new(),
