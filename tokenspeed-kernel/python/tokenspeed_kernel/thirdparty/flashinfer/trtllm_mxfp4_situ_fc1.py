@@ -59,7 +59,7 @@ def _load(capability):
         raise RuntimeError("Unsupported FlashInfer TRT-LLM JIT source list")
     spec = replace(
         spec,
-        name=f"tokenspeed_trtllm_mxfp4_situ_fc1_sm{capability[0]}{capability[1]}_v1",
+        name=f"tokenspeed_trtllm_mxfp4_situ_fc1_sm{capability[0]}{capability[1]}_v2",
         sources=[*sources, Path(__file__).resolve().with_suffix(".cu")],
     )
     module = spec.build_and_load()
@@ -76,6 +76,13 @@ def fc2_input_scale_layout(tile: int, fc2_config: int, device_index: int) -> str
             torch.device("cuda", device_index)
         ).mxfp4_fc2_input_sf_layout(tile, fc2_config)
     )
+
+
+@cache
+def fc2_mma_k(fc2_config: int, device_index: int) -> int:
+    """K of each block-scaled MMA instruction the trtllm-gen FC2 config issues."""
+    module = load_mxfp4_situ_fc1_module(torch.device("cuda", device_index))
+    return int(module.mxfp4_fc2_mma_k(fc2_config))
 
 
 @cache

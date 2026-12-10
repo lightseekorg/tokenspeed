@@ -18,15 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Persistent MXFP8 x MXFP4 MoE down projection on trtllm-gen route layouts (SM107).
+"""Persistent MXFP8 x MXFP4 MoE down projection on trtllm-gen route layouts.
 
 The inputs are exactly what the trtllm-gen FC1 leaves for its FC2: permuted
 MXFP8 rows with R8c4 group-32 scales, route tiles of ``tile_n`` rows with an
 expert and a row limit each, and the shuffled W2 with R128c4 scales. Each CTA
 walks (route tile, 128-row hidden tile) units through one TMA ring, so the
 next units' weights stream while the current one finishes. Every output is
-the K-ordered chain of K64 block-scaled MMAs into FP32 that the trtllm-gen
-FC2 issues, rounded once to BF16.
+the K-ordered chain of block-scaled MMAs (the native FC2 config's K) into FP32
+that the trtllm-gen FC2 issues, rounded once to BF16.
 """
 
 from __future__ import annotations
@@ -54,6 +54,8 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
 _TILE_M = 128
 _TILE_K = 128
 _SF_VEC = 32
+# Weights stream once per call: evict them from L2 before the reused route rows.
+_EVICT_FIRST = Int64(0x12F0000000000000)
 
 
 class Mxfp4DownKernel:
@@ -65,18 +67,23 @@ class Mxfp4DownKernel:
         hidden: int,
         k: int,
         experts: int,
+        mma_k: int,
         stages: int,
         enable_pdl: bool,
     ):
         if hidden % _TILE_M or k % _TILE_K or tile_n % 8 or not 8 <= tile_n <= 128:
             raise ValueError("unsupported down projection geometry")
+        if mma_k not in (32, 64):
+            raise ValueError(f"unsupported block-scaled MMA K {mma_k}")
         self.enable_pdl = enable_pdl
+        self.mma_k = mma_k
+        # K32 MXF8F6F4 MMAs read E2M1 from byte containers; K64 ones read it packed.
+        self.a_smem_dtype = cutlass.Int8 if mma_k == 32 else cutlass.Float4E2M1FN
         self.tile_n, self.hidden, self.k, self.experts = tile_n, hidden, k, experts
         self.k_tiles = k // _TILE_K
         self.m_tiles = hidden // _TILE_M
         self.num_ab_stage = stages
         self.mma_tiler = (_TILE_M, tile_n, _TILE_K)
-        self.mma_inst_shape = (_TILE_M, tile_n, 64)
         self.cta_group = tcgen05.CtaGroup.ONE
         self.acc_dtype = Float32
         self.num_acc_stage = min(4, 448 // tile_n)
@@ -92,7 +99,7 @@ class Mxfp4DownKernel:
         self.sfb_rows_per_lane = (tile_n + 31) // 32
 
     def _setup(self) -> None:
-        self.tiled_mma = sm107_utils.make_blockscaled_trivial_tiled_mma(
+        operands = (
             cutlass.Float4E2M1FN,
             cutlass.Float8E4M3FN,
             tcgen05.OperandMajorMode.K,
@@ -100,12 +107,20 @@ class Mxfp4DownKernel:
             cutlass.Float8E8M0FNU,
             _SF_VEC,
             self.cta_group,
-            self.mma_inst_shape,
-            a_collector_op=CollectorOp.DISCARD,
-            b_collector_op=CollectorOp.DISCARD,
         )
+        if self.mma_k == 64:
+            self.tiled_mma = sm107_utils.make_blockscaled_trivial_tiled_mma(
+                *operands,
+                (_TILE_M, self.tile_n, 64),
+                a_collector_op=CollectorOp.DISCARD,
+                b_collector_op=CollectorOp.DISCARD,
+            )
+        else:
+            self.tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+                *operands, (_TILE_M, self.tile_n)
+            )
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            self.tiled_mma, self.mma_tiler, cutlass.Float4E2M1FN, self.num_ab_stage
+            self.tiled_mma, self.mma_tiler, self.a_smem_dtype, self.num_ab_stage
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             self.tiled_mma, self.mma_tiler, cutlass.Float8E4M3FN, self.num_ab_stage
@@ -223,6 +238,7 @@ class Mxfp4DownKernel:
             self.mma_tiler,
             self.tiled_mma,
             cluster_layout_vmnk.shape,
+            internal_type=self.a_smem_dtype,
         )
         b_op = sm100_utils.cluster_shape_to_tma_atom_B((1, 1), self.tiled_mma.thr_id)
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
@@ -247,6 +263,7 @@ class Mxfp4DownKernel:
             internal_type=cutlass.Int16,
         )
         self.num_tma_load_bytes = (
+            # TMA transactions count the packed global bytes even when they land in byte containers.
             cute.size_in_bytes(cutlass.Float4E2M1FN, a_smem_layout)
             + cute.size_in_bytes(cutlass.Float8E4M3FN, b_smem_layout)
             + cute.size_in_bytes(cutlass.Float8E8M0FNU, sfa_smem_layout)
@@ -259,7 +276,7 @@ class Mxfp4DownKernel:
             tmem_holding_buf: Int32
             sA: cute.struct.Align[
                 cute.struct.MemRange[
-                    cutlass.Float4E2M1FN, cute.cosize(self.a_smem_layout_staged.outer)
+                    self.a_smem_dtype, cute.cosize(self.a_smem_layout_staged.outer)
                 ],
                 1024,
             ]
@@ -442,6 +459,7 @@ class Mxfp4DownKernel:
                             tAgA[(None, m, kt, expert)],
                             tAsA[(None, state.index)],
                             tma_bar_ptr=bar,
+                            cache_policy=_EVICT_FIRST,
                         )
                         cute.copy(
                             tma_atom_sfa,
@@ -485,6 +503,7 @@ class Mxfp4DownKernel:
                         tAgA[(None, m, kt, current)],
                         tAsA[(None, state.index)],
                         tma_bar_ptr=bar,
+                        cache_policy=_EVICT_FIRST,
                     )
                     cute.copy(
                         tma_atom_b,
@@ -628,22 +647,31 @@ class Mxfp4DownKernel:
             tmem.free(acc_tmem_ptr)
 
 
-def _stages(tile_n: int) -> int:
-    # 8 KB of packed weights, the route rows and two 512-byte scale atoms per 128-K stage.
-    stage_bytes = _TILE_M * _TILE_K // 2 + tile_n * _TILE_K + 2 * 512
+def _stages(tile_n: int, mma_k: int) -> int:
+    # The weights (byte containers for K32 MMAs), the route rows and two 512-byte scale atoms per 128-K stage.
+    weight_bytes = _TILE_M * _TILE_K // (1 if mma_k == 32 else 2)
+    stage_bytes = weight_bytes + tile_n * _TILE_K + 2 * 512
     return min(16, (200 * 1024) // stage_bytes)
 
 
 @functools.cache
 def _compiled(
-    tile_n: int, hidden: int, k: int, experts: int, enable_pdl: bool, device_index: int
+    tile_n: int,
+    hidden: int,
+    k: int,
+    experts: int,
+    mma_k: int,
+    enable_pdl: bool,
+    device_index: int,
 ):
     from cutlass.cute.runtime import make_ptr
 
     def ptr(dtype):
         return make_ptr(dtype, 0, cute.AddressSpace.gmem, assumed_align=16)
 
-    kernel = Mxfp4DownKernel(tile_n, hidden, k, experts, _stages(tile_n), enable_pdl)
+    kernel = Mxfp4DownKernel(
+        tile_n, hidden, k, experts, mma_k, _stages(tile_n, mma_k), enable_pdl
+    )
     with torch.cuda.device(device_index):
         return cute.compile(
             kernel,
@@ -672,6 +700,7 @@ def mxfp4_down(
     out: torch.Tensor,
     *,
     tile_n: int,
+    mma_k: int,
     enable_pdl: bool,
 ) -> None:
     """Write trtllm-gen FC2 rows: ``out = x @ w[e]^T`` per route tile.
@@ -686,6 +715,7 @@ def mxfp4_down(
         num_tiles: int32 [1] count of route tiles to compute.
         out: [>= routed rows, hidden] BF16 output, written for valid rows only.
         tile_n: Route tile rows of the routing metadata.
+        mma_k: K of each block-scaled MMA, as the trtllm-gen FC2 config issues (32 or 64).
         enable_pdl: Launch as a programmatic dependent of the FC1 kernel.
     """
     from cutlass.cute.runtime import make_ptr
@@ -695,8 +725,11 @@ def mxfp4_down(
 
     experts, hidden, half_k = w.shape
     rows = x.shape[0]
+    # Units and TMA row coordinates are int32; decode routing slots (<= 8,192 routes) keep them far below 2**31.
+    if rows // tile_n * (hidden // _TILE_M) >= 2**31:
+        raise ValueError(f"{rows} routed rows overflow the int32 unit indices")
     sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    _compiled(tile_n, hidden, 2 * half_k, experts, enable_pdl, x.device.index)(
+    _compiled(tile_n, hidden, 2 * half_k, experts, mma_k, enable_pdl, x.device.index)(
         ptr(w, cutlass.Float4E2M1FN),
         ptr(w_scale, cutlass.Float8E8M0FNU),
         ptr(x, cutlass.Float8E4M3FN),

@@ -22,8 +22,9 @@
 
 With a tuned tactic, the deferred-finalize path runs the tactic's trtllm-gen FC1
 alone and ``cute_dsl_mxfp4_down`` for FC2. Every routed FC2 row must equal the
-fused trtllm-gen FC2's bit for bit (K-ordered K64 MMAs into FP32, one BF16
-rounding), and row counts must not recompile the down kernel.
+fused trtllm-gen FC2's bit for bit (K-ordered MMAs of the native config's K into
+FP32, one BF16 rounding), row counts must not recompile the down kernel, and the
+tactic lookup must agree with FlashInfer's own.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ ISPP = 384  # Kimi-K3 TP8's down-projection K: three 128-wide K tiles
 requires_down = pytest.mark.skipif(
     not kernel_supported("cute_dsl_mxfp4_down")
     or not kernel_supported("flashinfer_trtllm_mxfp4_situ_moe_apply"),
-    reason="requires the SM107 CuTe DSL MXFP4 down projection and the trtllm-gen MoE",
+    reason="requires the CuTe DSL MXFP4 down projection and the trtllm-gen MoE",
 )
 
 
@@ -143,7 +144,10 @@ def test_down_matches_trtllm_fc2_bitwise(monkeypatch) -> None:
 
 
 @requires_down
-def test_down_row_counts_reuse_one_compile() -> None:
+@pytest.mark.parametrize("mma_k", [32, 64])
+def test_down_row_counts_reuse_one_compile(mma_k: int) -> None:
+    if mma_k == 64 and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("K64 block-scaled MXF8F6F4 MMAs are SM107 instructions")
     w = _weights()
     tile, k = 16, ISPP
 
@@ -170,6 +174,7 @@ def test_down_row_counts_reuse_one_compile() -> None:
             count,
             out,
             tile_n=tile,
+            mma_k=mma_k,
             enable_pdl=False,
         )
         torch.cuda.synchronize()
@@ -179,3 +184,54 @@ def test_down_row_counts_reuse_one_compile() -> None:
     with assert_no_cute_compile():
         run(17)
         run(600)
+
+
+@requires_down
+def test_gemm_configs_follow_flashinfer_tactic(monkeypatch) -> None:
+    """Fails loudly if FlashInfer's private FP4 runner or tuning config changes shape."""
+    from flashinfer.tllm_enums import ActivationType
+    from tokenspeed_kernel.ops import tuning
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
+        trtllm_fp4_block_scale_moe_gemm_configs,
+        trtllm_fp4_block_scale_moe_routing_tile_n,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
+        fc2_input_scale_layout,
+        fc2_mma_k,
+    )
+
+    w = _weights()
+    monkeypatch.setattr(tuning, "_autotune_max_num_tokens", 64)
+    with (
+        torch.no_grad(),
+        tuning.autotune(tune_mode=True, tuning_buckets=None, round_up=None),
+    ):
+        _apply(w, *_routes(64, 1))
+    device = torch.cuda.current_device()
+    for num_tokens in (9, 40, 64):
+        _, ids, weights = _routes(num_tokens, num_tokens)
+        lookup = (
+            (ids, weights),
+            torch.empty(num_tokens, HIDDEN, dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.empty(
+                num_tokens, HIDDEN // 32, dtype=torch.float8_e4m3fn, device="cuda"
+            ),
+            w.w13_weight,
+            w.w13_weight_scale.view(torch.float8_e4m3fn),
+            NUM_EXPERTS,
+            TOP_K,
+            ISPP,
+            NUM_EXPERTS,
+        )
+        options = {
+            "do_finalize": False,
+            "activation_type": ActivationType.Situ,
+            "tune_max_num_tokens": 64,
+        }
+        configs = trtllm_fp4_block_scale_moe_gemm_configs(*lookup, **options)
+        assert configs is not None
+        tile, fc1_config, fc2_config = configs
+        assert tile == trtllm_fp4_block_scale_moe_routing_tile_n(*lookup, **options)
+        assert fc2_mma_k(fc2_config, device) in (32, 64)
+        assert fc2_input_scale_layout(tile, fc2_config, device) in ("8x4", "128x4")
+        assert fc2_config != fc1_config

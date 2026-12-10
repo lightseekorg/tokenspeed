@@ -567,7 +567,7 @@ sessions that share every other tuned tactic:
 Other architectures keep the preceding policy, since the GB300 routings favored
 tile 32 at 256 rows.
 
-### SM107 MXFP4 SiTU down projection
+### MXFP4 SiTU down projection
 
 At TP8, Kimi-K3's down projection has K = 384: a trtllm-gen FC2 work tile
 (128 hidden rows of one route tile) holds two 256-wide K stages, the second
@@ -577,15 +577,16 @@ routing slot and deferred finalize, `flashinfer_trtllm_mxfp4_situ_moe_apply`
 therefore runs the tuned tactic's trtllm-gen FC1 alone
 (`thirdparty/flashinfer/trtllm_mxfp4_situ_fc1.cu`) and the FC2 through the
 `("moe", "mxfp4_down")` op when the platform has one for the tactic's route
-tile and FC2 input scale layout. `cute_dsl_mxfp4_down` (SM107, route tiles of
-8-64 rows, R8c4 input scales) walks (route tile, 128-row hidden tile) units
-in persistent CTAs through one TMA ring of 128-wide K stages, so each unit's
-weights stream while the previous units finish. It reads the trtllm-gen
-layouts as they are (shuffled W2, R128c4 weight scales, R8c4 FC1 scales,
-the routing slot's tile tables) and issues the same K-ordered K64
-block-scaled MMAs into FP32 with one BF16 rounding, so its rows equal the
-trtllm-gen FC2's bit for bit. Prefill tiles (128 rows and up, R128c4 scales)
-keep the fused FlashInfer call.
+tile and FC2 input scale layout. `cute_dsl_mxfp4_down` (tcgen05 GPUs, route
+tiles of 8-64 rows, R8c4 input scales) walks (route tile, 128-row hidden tile)
+units in persistent CTAs through one TMA ring of 128-wide K stages, so each
+unit's weights stream while the previous units finish. It reads the
+trtllm-gen layouts as they are (shuffled W2, R128c4 weight scales, R8c4 FC1
+scales, the routing slot's tile tables) and issues the block-scaled MMAs of
+the native FC2 config's K (K64 on packed E2M1 where the config does, as on
+SM107; K32 on byte-container E2M1 otherwise), in K order into FP32 with one
+BF16 rounding, so its rows equal the trtllm-gen FC2's bit for bit. Prefill
+tiles (128 rows and up, R128c4 scales) keep the fused FlashInfer call.
 
 ### NVFP4 squared ReLU
 

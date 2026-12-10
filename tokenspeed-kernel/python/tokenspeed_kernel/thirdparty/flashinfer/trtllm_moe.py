@@ -404,8 +404,7 @@ def trtllm_fp4_block_scale_moe_gemm_configs(
 
     It is the lookup :func:`trtllm_fp4_block_scale_moe_routing_tile_n` makes,
     split into the batched-GEMM config indices of the tactic's two GEMMs.
-    ``None`` when the cache holds no tactic for the shape. Only shapes and
-    dtypes are read, so the activations may be ``meta`` tensors.
+    ``None`` when the cache holds no tactic for the shape.
     """
     import torch
     from flashinfer.autotuner import AutoTuner
@@ -436,7 +435,7 @@ def trtllm_fp4_block_scale_moe_gemm_configs(
         gemm1_lora_delta=None,
         per_token_scale=None,
     )
-    # Mirrors the FP4 runner and tuning config the routed MoE builds for its lookup.
+    # Mirrors FlashInfer's _fp4_moe_runner_and_tuning_config; a GPU test pins the lookup to FlashInfer's own.
     runner = namespace["TrtllmMoERunner"](
         private_fp4_moe_module().moe_op,
         top_k=top_k,

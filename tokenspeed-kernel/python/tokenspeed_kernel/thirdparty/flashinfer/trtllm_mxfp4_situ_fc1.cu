@@ -80,6 +80,10 @@ tvm::ffi::String mxfp4_fc2_input_sf_layout(int64_t tile, int64_t config) {
   return tvm::ffi::String(btg::sfLayoutToString(runner(2, tile).getSfLayoutB(static_cast<int32_t>(config))));
 }
 
+int64_t mxfp4_fc2_mma_k(int64_t config) {
+  return batchedGemm::batchedGemm::BatchedGemmInterface().getBatchedGemmConfigs()[config].mOptions.mMmaK;
+}
+
 int64_t mxfp4_situ_fc1_workspace(int64_t tile, int64_t hidden, int64_t intermediate, int64_t experts,
                                  int64_t tokens, int64_t top_k, int64_t config) {
   return static_cast<int64_t>(runner(1, tile).getWorkspaceSizeInBytes(
@@ -115,5 +119,6 @@ namespace trtllm_cubin_loader {
 }  // namespace flashinfer
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_input_sf_layout, mxfp4_fc2_input_sf_layout);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_mma_k, mxfp4_fc2_mma_k);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_situ_fc1_workspace, mxfp4_situ_fc1_workspace);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_situ_fc1, mxfp4_situ_fc1);

@@ -2015,6 +2015,7 @@ if platform.is_nvidia:
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
         fc1_workspace_bytes,
         fc2_input_scale_layout,
+        fc2_mma_k,
         launch_mxfp4_situ_fc1,
     )
 
@@ -2370,7 +2371,7 @@ if platform.is_nvidia:
             topk_weights.to(torch.bfloat16).contiguous(),
         )
         if routing_metadata is not None and not do_finalize:
-            down = _mxfp4_situ_down(
+            down_plan = _mxfp4_situ_down(
                 w,
                 x,
                 hidden_states_scale,
@@ -2378,9 +2379,9 @@ if platform.is_nvidia:
                 routing_metadata.tile_n,
                 activation_type,
             )
-            if down is not None:
+            if down_plan is not None:
                 return _run_mxfp4_situ_down(
-                    w, x, hidden_states_scale, routing_metadata, enable_pdl, *down
+                    w, x, hidden_states_scale, routing_metadata, enable_pdl, down_plan
                 )
         result = tokenspeed_trtllm_fp4_block_scale_routed_moe(
             topk_ids=topk,
@@ -2585,6 +2586,14 @@ if platform.is_nvidia:
             ]
         return gemm2_output, expert_weights, expanded_idx
 
+    @dataclasses.dataclass(frozen=True)
+    class _Mxfp4DownPlan:
+        """The registered FC2 and the tuned trtllm-gen FC1 config it follows."""
+
+        down: Callable
+        fc1_config: int
+        mma_k: int
+
     def _mxfp4_situ_down(
         w: torch.nn.Module,
         x: torch.Tensor,
@@ -2592,8 +2601,8 @@ if platform.is_nvidia:
         topk: tuple[torch.Tensor, torch.Tensor],
         tile: int,
         activation_type: int,
-    ) -> tuple[Callable, int] | None:
-        """(FC2 kernel, FC1 config) when a down kernel serves this tuned body.
+    ) -> _Mxfp4DownPlan | None:
+        """The FC2 plan when a registered down kernel serves this tuned body.
 
         The routed MXFP4 SiTU experts then run the tuned trtllm-gen FC1 alone
         and a registered FC2 on its output (``_run_mxfp4_situ_down``).
@@ -2632,8 +2641,11 @@ if platform.is_nvidia:
         }
         if not any(spec_matches_traits(spec, traits) for spec in specs):
             return None
-        down = select_kernel("moe", "mxfp4_down", signature, traits=traits)
-        return down, fc1_config
+        return _Mxfp4DownPlan(
+            down=select_kernel("moe", "mxfp4_down", signature, traits=traits),
+            fc1_config=fc1_config,
+            mma_k=fc2_mma_k(fc2_config, x.device.index),
+        )
 
     def _run_mxfp4_situ_down(
         w: torch.nn.Module,
@@ -2641,8 +2653,7 @@ if platform.is_nvidia:
         hidden_states_scale: torch.Tensor,
         routing: TrtllmMoERoutingMetadataSlot,
         enable_pdl: bool,
-        down: Callable,
-        fc1_config: int,
+        down_plan: _Mxfp4DownPlan,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Deferred-finalize routed experts as trtllm-gen FC1 + the selected FC2."""
         tokens = x.shape[0]
@@ -2670,7 +2681,7 @@ if platform.is_nvidia:
                     local_experts,
                     tokens,
                     top_k,
-                    fc1_config,
+                    down_plan.fc1_config,
                     x.device.index,
                 ),
             ),
@@ -2688,10 +2699,10 @@ if platform.is_nvidia:
             routing=routing,
             workspace=workspace,
             top_k=top_k,
-            config=fc1_config,
+            config=down_plan.fc1_config,
             enable_pdl=enable_pdl,
         )
-        down(
+        down_plan.down(
             fc1_out,
             fc1_scales,
             w.w2_weight,
@@ -2701,6 +2712,7 @@ if platform.is_nvidia:
             routing.num_non_exiting_ctas,
             fc2_out,
             tile_n=tile,
+            mma_k=down_plan.mma_k,
             enable_pdl=enable_pdl,
         )
         return fc2_out, routing.expert_weights, routing.expanded_idx_to_permuted_idx

@@ -186,7 +186,7 @@ trtllm_nvfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignor
     solution="cute_dsl",
     capability=CapabilityRequirement(
         vendors=frozenset({"nvidia"}),
-        min_arch_version=ArchVersion(10, 7),
+        min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 7),
     ),
     signatures=format_signatures("x", "dense", {torch.float8_e4m3fn}),
@@ -208,6 +208,7 @@ def cute_dsl_mxfp4_down(
     out: torch.Tensor,
     *,
     tile_n: int,
+    mma_k: int,
     enable_pdl: bool,
 ) -> None:
     """Persistent MXFP8 x MXFP4 down projection on trtllm-gen route tiles.
@@ -222,6 +223,7 @@ def cute_dsl_mxfp4_down(
         num_tiles: [1] count of route tiles.
         out: [rows, hidden] BF16 FC2 rows, bitwise the trtllm-gen FC2's.
         tile_n: Rows per route tile.
+        mma_k: K of each block-scaled MMA the trtllm-gen FC2 issues (32 or 64).
         enable_pdl: Launch as a programmatic dependent of the FC1 kernel.
     """
     from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_down import mxfp4_down
@@ -236,5 +238,6 @@ def cute_dsl_mxfp4_down(
         num_tiles,
         out,
         tile_n=tile_n,
+        mma_k=mma_k,
         enable_pdl=enable_pdl,
     )
