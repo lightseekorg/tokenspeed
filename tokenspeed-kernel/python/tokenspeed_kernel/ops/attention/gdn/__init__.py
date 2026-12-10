@@ -1539,7 +1539,6 @@ def gdn_pending_metadata(
     operation: str,
     buffers: dict[str, torch.Tensor],
     input_slots: torch.Tensor,
-    input_execution_slots: torch.Tensor,
     input_frontier: torch.Tensor,
     input_stopped: torch.Tensor,
     input_accepted: torch.Tensor,
@@ -1548,7 +1547,6 @@ def gdn_pending_metadata(
     batch: int,
     requested: int,
     verify_width: int,
-    history_capacity: int | None,
 ) -> None:
     """Dispatch stream-ordered pending ownership metadata.
 
@@ -1564,8 +1562,6 @@ def gdn_pending_metadata(
             current row mappings and group indices; payload determines dtype.
         input_slots: Current padded request slots for snapshot, or requested
             unique slots for select_slots and discard_slots.
-        input_execution_slots: Execution slots of the snapshot rows, read
-            when retained history is enabled.
         input_frontier: Slot-indexed logical cache lengths for snapshot/facts.
         input_stopped: Slot-indexed stop flags for accept_facts.
         input_accepted: Current batch's stop-truncated accepted lengths.
@@ -1575,7 +1571,6 @@ def gdn_pending_metadata(
         batch: Current padded request count for snapshot/accept.
         requested: Number of slots for select_slots or discard_slots.
         verify_width: Tokens in the current verify window.
-        history_capacity: Retained record capacity, or None for one-round replay.
 
     Returns:
         None. Updates the workspace metadata on the current stream.
@@ -1588,7 +1583,6 @@ def gdn_pending_metadata(
         operation=operation,
         buffers=buffers,
         input_slots=input_slots,
-        input_execution_slots=input_execution_slots,
         input_frontier=input_frontier,
         input_stopped=input_stopped,
         input_accepted=input_accepted,
@@ -1597,7 +1591,133 @@ def gdn_pending_metadata(
         batch=batch,
         requested=requested,
         verify_width=verify_width,
+    )
+
+
+def gdn_retained_conv_update(
+    qkv: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    conv_state: torch.Tensor,
+    ring: torch.Tensor,
+    heads: torch.Tensor,
+    slots: torch.Tensor,
+    read_indices: torch.Tensor,
+    write_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    verify_width: int,
+    activation: str | None,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Convolve the verify window and save its raw candidates in execution slots.
+
+    `heads` encodes each row's next ring position plus one, or zero to seed
+    from `read_indices` in the dense `conv_state`. `write_indices` and
+    `query_start_loc` select the live rows. Returns the convolved packed QKV.
+    """
+    kernel = select_kernel(
+        "attention",
+        "gdn_retained_conv_update",
+        _attention_format_signature(q=qkv, k=qkv, v=qkv),
+    )
+    return kernel(
+        qkv,
+        weights,
+        conv_state=conv_state,
+        ring=ring,
+        heads=heads,
+        slots=slots,
+        read_indices=read_indices,
+        write_indices=write_indices,
+        query_start_loc=query_start_loc,
+        verify_width=verify_width,
+        activation=activation,
+        bias=bias,
+    )
+
+
+def gdn_retained_round(
+    *,
+    slot_state: torch.Tensor,
+    slots: torch.Tensor,
+    read_pages: torch.Tensor,
+    write_pages: torch.Tensor,
+    request_slots: torch.Tensor,
+    stopped: torch.Tensor | None,
+    accepted: torch.Tensor | None,
+    prepared_lengths: torch.Tensor,
+    prepared_heads: torch.Tensor,
+    fold_lengths: torch.Tensor,
+    fold_heads: torch.Tensor,
+    selected: torch.Tensor,
+    verify_width: int,
+    history_capacity: int,
+    taps: int,
+) -> None:
+    """Prepare a verify round or publish its slot state after acceptance.
+
+    `slot_state` holds accepted counts and encoded ring heads. `slots` maps
+    verify rows to execution slots, and `request_slots` indexes `stopped`.
+    `read_pages` and `write_pages` are group-major page tables.
+    If `accepted` is None, this prepares effective lengths and heads and
+    selects rows whose dense base must move or fold. Otherwise it advances
+    the slot state using the accepted counts and selects ended rows to fold.
+    It writes the selection and its size into `selected` and returns None.
+    """
+    signature = _attention_format_signature(q=slot_state, k=slot_state, v=slot_state)
+    kernel = select_kernel("attention", "gdn_retained_round", signature)
+    kernel(
+        slot_state=slot_state,
+        slots=slots,
+        read_pages=read_pages,
+        write_pages=write_pages,
+        request_slots=request_slots,
+        stopped=stopped,
+        accepted=accepted,
+        prepared_lengths=prepared_lengths,
+        prepared_heads=prepared_heads,
+        fold_lengths=fold_lengths,
+        fold_heads=fold_heads,
+        selected=selected,
+        verify_width=verify_width,
         history_capacity=history_capacity,
+        taps=taps,
+    )
+
+
+def gdn_retained_conv_writeback(
+    ring: torch.Tensor,
+    *,
+    slots: torch.Tensor,
+    heads: torch.Tensor,
+    pages: torch.Tensor,
+    selected: torch.Tensor,
+    conv_addresses: torch.Tensor,
+    conv_strides: torch.Tensor,
+    group_indices: torch.Tensor,
+    taps: int,
+) -> None:
+    """Write accepted ring taps into group-major State pages.
+
+    `ring` stores [layers, slots, rows, channels]. Each row's `heads` entry
+    encodes its next position plus one or zero to skip it. `selected`
+    lists the selected rows followed by the count at the end. The destination
+    pools are described by their device addresses and three element strides.
+    `group_indices` maps each layer to its page table row.
+    The operation updates those pools in place and returns None.
+    """
+    signature = _attention_format_signature(q=ring, k=ring, v=ring)
+    kernel = select_kernel("attention", "gdn_retained_conv_writeback", signature)
+    kernel(
+        ring,
+        slots=slots,
+        heads=heads,
+        pages=pages,
+        selected=selected,
+        conv_addresses=conv_addresses,
+        conv_strides=conv_strides,
+        group_indices=group_indices,
+        taps=taps,
     )
 
 
@@ -1614,23 +1734,25 @@ def gdn_retained_commit(
     request_workspace: torch.Tensor,
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
+    group_indices: torch.Tensor | None = None,
 ) -> None:
     """Materialize accepted GDN records across layers and requests.
 
     Args:
         records: Contiguous FP32 [layers, slots, capacity, width] records in
             the format of GdnRetainedReplay.
-        slots: Per-request resident slot IDs.
+        slots: Per-request execution slot IDs.
         lengths: Per-request accepted record counts.
         state_addresses: One uint64 recurrent pool address per layer.
         state_row_strides: One int64 pool page stride per layer, in elements.
-        read_indices: [layers, requests] source pages.
-        write_indices: [layers, requests] destination pages, nonpositive to skip.
+        read_indices: [groups, requests] source pages.
+        write_indices: [groups, requests] destination pages, nonpositive to skip.
         request_mask: Device bool selection, or None for a precompacted selection.
         request_workspace: Device int32 [requests + 1] selection storage with
             the count at the end. When a mask is given it is compacted here.
         geometry: Number of key heads, value heads, key dim and value dim.
         state_dtype: Element dtype of the recurrent pools.
+        group_indices: Group row per layer, or None for one page table row per layer.
 
     Returns:
         None. Writes only the selected destination pages.
@@ -1644,8 +1766,13 @@ def gdn_retained_commit(
         or records.shape[-1] != width
         or slots.shape != (batch,)
         or lengths.shape != (batch,)
-        or read_indices.shape != (layers, batch)
-        or write_indices.shape != (layers, batch)
+        or read_indices.ndim != 2
+        or read_indices.shape[1] != batch
+        or read_indices.shape != write_indices.shape
+        or group_indices is None
+        and read_indices.shape[0] != layers
+        or group_indices is not None
+        and group_indices.shape != (layers,)
         or state_addresses.shape != (layers,)
         or state_row_strides.shape != (layers,)
         or request_workspace.shape != (batch + 1,)
@@ -1659,20 +1786,25 @@ def gdn_retained_commit(
         (lengths, torch.int32),
         (state_addresses, torch.uint64),
         (state_row_strides, torch.int64),
-        (read_indices, torch.int32),
-        (write_indices, torch.int32),
         (request_workspace, torch.int32),
     )
+    if group_indices is not None:
+        tensors += ((group_indices, torch.int64),)
     if request_mask is not None:
         tensors += ((request_mask, torch.bool),)
     if any(
+        table.dtype != torch.int32
+        or table.device != records.device
+        or table.stride(1) != 1
+        for table in (read_indices, write_indices)
+    ) or any(
         tensor.dtype != dtype
         or tensor.device != records.device
         or not tensor.is_contiguous()
         for tensor, dtype in tensors
     ):
         raise ValueError(
-            "GDN retained replay needs contiguous tables on the records device"
+            "GDN retained replay needs contiguous page rows and operands on the records device"
         )
     if batch == 0:
         return
@@ -1697,6 +1829,7 @@ def gdn_retained_commit(
             request_workspace=request_workspace,
             geometry=geometry,
             state_dtype=state_dtype,
+            group_indices=group_indices,
         )
 
 
@@ -1905,6 +2038,9 @@ __all__ = [
     "gdn_pending_metadata",
     "gdn_pending_replay_supported",
     "gdn_retained_commit",
+    "gdn_retained_conv_update",
+    "gdn_retained_conv_writeback",
+    "gdn_retained_round",
     "gdn_retained_replay_supported",
     "gdn_replay_commit",
     "gdn_replay_commit_supported",

@@ -1420,6 +1420,7 @@ def triton_gdn_retained_commit(
     request_workspace: torch.Tensor,
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
+    group_indices: torch.Tensor | None,
 ) -> None:
     """Fold selected accepted GDN records into their destination pages."""
     batch = slots.numel()
@@ -1452,12 +1453,15 @@ def triton_gdn_retained_commit(
         lengths,
         state_addresses,
         state_row_strides,
+        group_indices,
         read_indices,
         write_indices,
         request_workspace,
         batch,
         records.stride(1),
         records.stride(0),
+        read_indices.stride(0),
+        write_indices.stride(0),
         H=heads,
         HV=value_heads,
         K=key_dim,
@@ -1471,8 +1475,178 @@ def triton_gdn_retained_commit(
         }[state_dtype],
         DOT_PRECISION="bf16" if use_bf16_dot else "tf32x3" if is_nvidia else "ieee",
         SINGLE_HISTORY_TILE=single_history_tile,
+        GROUPED=group_indices is not None,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_conv_update",
+    name="triton_gdn_retained_conv_update",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(
+        ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_conv_update(
+    qkv,
+    weights,
+    *,
+    conv_state,
+    ring,
+    heads,
+    slots,
+    read_indices,
+    write_indices,
+    query_start_loc,
+    verify_width,
+    activation,
+    bias,
+):
+    from tokenspeed_kernel.ops.conv._triton.ring import retained_conv1d_update
+
+    return retained_conv1d_update(
+        qkv,
+        weights,
+        read_indices,
+        live_indices=write_indices,
+        ring=ring,
+        ring_heads=heads,
+        record_slots=slots,
+        page_count=conv_state.shape[0],
+        conv_state=conv_state,
+        activation=activation,
+        draft_token_num=verify_width,
+        query_start_loc=query_start_loc,
+        bias=bias,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_round",
+    name="triton_gdn_retained_round",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.int32}),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_round(
+    *,
+    slot_state,
+    slots,
+    read_pages,
+    write_pages,
+    request_slots,
+    stopped,
+    accepted,
+    prepared_lengths,
+    prepared_heads,
+    fold_lengths,
+    fold_heads,
+    selected,
+    verify_width,
+    history_capacity,
+    taps,
+):
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_round_kernel,
+    )
+
+    groups, batch = write_pages.shape
+    if batch == 0:
+        return
+    gdn_retained_round_kernel[(1,)](
+        slot_state,
+        slots,
+        read_pages,
+        write_pages,
+        request_slots,
+        stopped,
+        accepted,
+        prepared_lengths,
+        prepared_heads,
+        fold_lengths,
+        fold_heads,
+        selected,
+        batch,
+        slot_state.shape[0],
+        0 if stopped is None else stopped.numel(),
+        read_pages.stride(0),
+        write_pages.stride(0),
+        GROUPS=groups,
+        GROUP_BLOCK=triton.next_power_of_2(groups),
+        WIDTH=verify_width,
+        CAPACITY=history_capacity,
+        TAPS=taps,
+        ACCEPT=accepted is not None,
+        BLOCK=128,
+        num_warps=4,
+    )
+
+
+@register_kernel(
+    "attention",
+    "gdn_retained_conv_writeback",
+    name="triton_gdn_retained_conv_writeback",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(
+        ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_gdn_retained_conv_writeback(
+    ring,
+    *,
+    slots,
+    heads,
+    pages,
+    selected,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    taps,
+):
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_conv_writeback_kernel,
+    )
+
+    layers, slot_count, rows, channels = ring.shape
+    batch = slots.numel()
+    if batch == 0 or taps == 0:
+        return
+    block = 256
+    ctas_per_layer = min(
+        batch * triton.cdiv(channels, block), triton.cdiv(1024, layers)
+    )
+    gdn_retained_conv_writeback_kernel[(ctas_per_layer, layers)](
+        ring,
+        slots,
+        heads,
+        pages,
+        selected,
+        conv_addresses,
+        conv_strides,
+        group_indices,
+        batch,
+        slot_count,
+        ring.stride(1),
+        ring.stride(0),
+        pages.stride(0),
+        CHANNELS=channels,
+        TAPS=taps,
+        RING_ROWS=rows,
+        CONV_DTYPE={
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+        }[ring.dtype],
+        BLOCK=block,
     )
 
 
@@ -2266,7 +2440,6 @@ def triton_gdn_pending_metadata(
     operation,
     buffers,
     input_slots,
-    input_execution_slots,
     input_frontier,
     input_stopped,
     input_accepted,
@@ -2275,7 +2448,6 @@ def triton_gdn_pending_metadata(
     batch,
     requested,
     verify_width,
-    history_capacity,
 ):
     """Refresh/complete GDN ownership using stable buffers; no state data is read."""
     from tokenspeed_kernel.ops.attention.gdn._triton.pending import pending_metadata
@@ -2283,8 +2455,6 @@ def triton_gdn_pending_metadata(
     capacity = buffers["slots"].numel()
     layers = buffers["pages"].shape[1]
     slot_count = buffers["records"].shape[0]
-    retained_records = buffers.get("retained_records")
-    execution_slot_count = 0 if retained_records is None else retained_records.shape[1]
     operations = {
         "begin": 0,
         "snapshot": 1,
@@ -2314,8 +2484,6 @@ def triton_gdn_pending_metadata(
         buffers["bank"],
         buffers["rows"],
         buffers["slots"],
-        buffers.get("current_execution_slots", buffers["slots"]),
-        buffers.get("bank_execution_slots", buffers["row_slots"]),
         buffers["immediate"],
         buffers["current_steps"],
         buffers["current_stopped"],
@@ -2325,7 +2493,6 @@ def triton_gdn_pending_metadata(
         buffers["group_indices"],
         buffers["request_workspaces"],
         input_slots,
-        input_execution_slots,
         input_frontier,
         input_stopped,
         input_accepted,
@@ -2334,14 +2501,11 @@ def triton_gdn_pending_metadata(
         capacity,
         batch,
         slot_count,
-        execution_slot_count,
         requested,
         verify_width,
-        0 if history_capacity is None else history_capacity - verify_width,
         L=layers,
         LB=triton.next_power_of_2(layers),
         OP=op,
         BLOCK=128,
-        RETAIN_HISTORY=history_capacity is not None,
         num_warps=4,
     )

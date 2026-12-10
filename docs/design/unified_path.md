@@ -3196,26 +3196,23 @@ before serving. Pipeline-parallel execution commits immediately.
 
 ### Retained GDN history
 
-`--linear-attn-history-capacity` extends deferred replay across verify
-rounds. The same slot and page ownership checks select each row's accepted
-prefix.
-Each verify layer applies that prefix to the current query and key products
-of the dense checkpoint and appends its candidates in FP32. Acceptance
-commits the convolution and advances the shared record count by the
-accepted prefix length. The next verify overwrites rejected candidates.
+`--linear-attn-history-capacity` enables cross-round replay and selects it
+when both GDN options are set. Each execution slot owns its accepted count,
+FP32 records, and pre-convolution ring. Those survive batch reordering and
+rounds where the request is absent. A fresh owner starts with an empty slot.
+Eager and captured verify read the same in-place metadata buffers.
 
-Setting a history capacity is sufficient to enable cross-round replay and
-selects that mode when both options are set. Retained records use the
-request's execution slot. The metadata banks keep
-the execution-slot ID so reuse requires a matching owner and writeback can
-find the old records before a new request takes the slot.
+Before verify, the runtime folds the accepted records when the next full
+window would exceed capacity. A State page move copies the dense base and
+keeps the records when they still fit. The ring is seeded from the input
+page on the first verify and follows the execution slot across page moves.
+Verify writes candidate convolution inputs and recurrent records. Acceptance
+advances the ring head and record count by the committed prefix length.
 
-Preparation folds a row's accepted records into its dense page when the
-next full window would exceed capacity. Stopped rows and page moves commit
-immediately. Dropouts, prefill, and mixed forwards materialize pending rows
-before execution. At retraction, the scheduler names the pages and execution
-slots to fold, as it does for KDA. Released requests clear bank ownership
-so their old pages can be reused. Eager and captured verification use the
-same history and metadata buffers, including execution-slot IDs refreshed
-in place. The arena is reserved with the verify workspace and uses the
-CPU-backed `attention_state` region.
+The runtime writes dense recurrent state and accepted convolution taps for
+requests that stop in the current forward, prefill continuations, and
+scheduler-planned retractions. In a mixed batch the leading extend rows
+materialize before prefill while the trailing decode rows keep their own
+verify history. Retraction uses the same State fold and peer acknowledgment
+as KDA. The cache recipe budgets the records, rings, and verify metadata in
+the CPU-backed `attention_state` region.

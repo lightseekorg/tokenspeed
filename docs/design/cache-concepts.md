@@ -3901,13 +3901,13 @@ request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
-With retained GDN history, the two banks track ownership, accepted counts
-and each pending row's execution slot. The FP32 records hold normalized
-keys, corrections and one log decay per value head. The cache recipe
-reserves them for `RequestSlotLayout(max_bs).capacity` rows, the same
-execution-slot layout used by KDA. The retraction plan identifies the live
-State pages by group and execution slot. The runtime folds the matching
-records before snapshot or reuse, then clears the old request's bank ownership.
+Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
+same execution-slot layout as KDA. Each row owns an FP32 record arena for
+normalized keys, corrections, and log decays, plus a pre-convolution ring
+and its accepted count and head. A retraction plan names live pages by
+group and execution slot. The runtime writes accepted state into those
+pages before snapshot, then clears the slot. The snapshot carries the
+dense pages, and the recovered request starts with an empty history slot.
 
 ## Hybrid recovery eviction
 

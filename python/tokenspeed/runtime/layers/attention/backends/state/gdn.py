@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_chunk_prefill_supports_state_pages,
     gdn_decode_supports,
     gdn_pending_replay_supported,
+    gdn_retained_conv_update,
     gdn_retained_replay_supported,
     gdn_tree_verify_needs_node_states,
     gdn_verify_fuses_output_norm,
@@ -40,7 +41,12 @@ from tokenspeed_kernel.ops.attention.gdn import (
 from tokenspeed_kernel.ops.attention.gdn.triton import pack_gdn_projection
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+from tokenspeed.runtime.execution.slot_state import stream_scope
+from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
+    GdnRetainedHistory,
+)
 from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
     CapacityPrefillBackend,
 )
@@ -114,6 +120,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.history_capacity
         self._pending_state: GdnPendingState | None = None
+        self._retained_history: GdnRetainedHistory | None = None
+        self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
         ).capacity
@@ -134,6 +142,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         if self._pending_state is not None:
             self._pending_state.materialize(None)
             self._pending_state = None
+        self._retained_history = None
         super()._publish_cache_pool(cache_pool)
         # In-forward checkpoints sit at prefix-page multiples of a chunk start,
         # so the scan must store at that granularity.
@@ -239,8 +248,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         return pack_gdn_projection(mixed_qkv, a, b)
 
     def _ensure_verify_scratch(self, bs: int, draft_token_num: int) -> None:
+        if self._history_capacity is not None and not self.is_draft:
+            if self._retained_history is None:
+                self._allocate_retained_history(draft_token_num)
+            return
         if (
-            (self._history_capacity is None and not self._defer_recurrent_state)
+            not self._defer_recurrent_state
             or not self.replay_ssm
             or self.draft_tree
             or self.is_draft
@@ -260,22 +273,37 @@ class GdnAttnBackend(CapacityPrefillBackend):
             super()._ensure_verify_scratch(bs, draft_token_num)
             self._allocate_pending_state(draft_token_num)
 
-    def _allocate_pending_state(self, draft_token_num: int) -> None:
-        replay = self._gdn_replay
-        if self._history_capacity is None:
-            if draft_token_num != 4 or not gdn_pending_replay_supported(
-                self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
-            ):
-                return
-        elif (
-            self._history_capacity < draft_token_num
-            or not gdn_retained_replay_supported(
-                self.dtype, state_dtype=replay.state_dtype, verify_width=draft_token_num
-            )
+    def _allocate_retained_history(self, draft_token_num: int) -> None:
+        layers = self._state_layer_ids()
+        states = [self._state_components(layer) for layer in layers]
+        history_capacity = self._history_capacity
+        assert history_capacity is not None
+        if history_capacity < draft_token_num or not gdn_retained_replay_supported(
+            self.dtype, state_dtype=states[0][1].dtype, verify_width=draft_token_num
         ):
             raise ValueError(
                 "unsupported GDN retained history capacity, verify width or dtype"
             )
+        group_index = {group: index for index, group in enumerate(self._state_groups())}
+        with self._verify_workspace_region():
+            history = GdnRetainedHistory(
+                states,
+                [group_index[self._state_group_for(layer)] for layer in layers],
+                len(group_index),
+                batch_capacity=self._execution_slot_layout.max_requests,
+                execution_slot_count=self._execution_slot_layout.capacity,
+                history_capacity=history_capacity,
+                verify_width=draft_token_num,
+            )
+        history.warmup()
+        self._retained_history = history
+
+    def _allocate_pending_state(self, draft_token_num: int) -> None:
+        replay = self._gdn_replay
+        if draft_token_num != 4 or not gdn_pending_replay_supported(
+            self.dtype, geometry=replay.geometry, state_dtype=replay.state_dtype
+        ):
+            return
         from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
             GdnPendingState,
         )
@@ -285,9 +313,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             replay.payload,
             replay.parameters,
             request_slot_count=self._request_slot_count,
-            execution_slot_count=self._execution_slot_layout.capacity,
             verify_width=draft_token_num,
-            history_capacity=self._history_capacity,
             geometry=replay.geometry,
             state_dtype=replay.state_dtype,
             state_addresses=tables["ssm_comp"],
@@ -296,16 +322,19 @@ class GdnAttnBackend(CapacityPrefillBackend):
             group_indices=tables["group_sel"],
         )
         pending.warmup()
-        if self._history_capacity is None:
-            replay.payload = pending.payload[0]
+        replay.payload = pending.payload[0]
         self._pending_state = pending
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
+        if self._history_capacity is not None and not self.is_draft:
+            self._ensure_verify_scratch(max_bs, draft_token_num)
+            history = self._retained_history
+            assert history is not None
+            return history.nbytes
         size = super().preallocate_verify_workspace(max_bs, draft_token_num)
         if self._pending_state is not None:
             size += self._pending_state.nbytes
-            if self._history_capacity is None:
-                size -= self._gdn_replay.payload.nbytes
+            size -= self._gdn_replay.payload.nbytes
         return size
 
     def _deferred_verify_metadata(
@@ -332,22 +361,32 @@ class GdnAttnBackend(CapacityPrefillBackend):
             )
         self._execution_slots = execution_slots
 
-    def replay_retirement_enabled(self) -> bool:
-        return self._pending_state is not None and self._history_capacity is None
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        if stopped.ndim != 1 or stopped.dtype != torch.bool:
+            raise ValueError("request stop flags must be a bool vector")
+        self._request_stopped = stopped
 
-    def replay_discard_enabled(self) -> bool:
-        return self._pending_state is not None and self._history_capacity is not None
+    def replay_retirement_enabled(self) -> bool:
+        return self._pending_state is not None
 
     def deferred_decode_state_groups(self) -> frozenset[str]:
-        if self.replay_discard_enabled():
+        if self._retained_history is not None:
             return frozenset(self._state_groups())
         return frozenset()
+
+    def reset_execution_workspace(
+        self, execution_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        super().reset_execution_workspace(execution_slots, stream=stream)
+        if self._retained_history is not None:
+            with stream_scope(stream):
+                self._retained_history.slot_state.index_fill_(0, execution_slots, 0)
 
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
-        pending = self._pending_state
-        if pending is None or pending.retained_records is None:
+        history = self._retained_history
+        if history is None:
             return
         groups = self._state_groups()
         if not any(group in state_folds for group in groups):
@@ -364,7 +403,120 @@ class GdnAttnBackend(CapacityPrefillBackend):
             pairs = state_folds.get(group)
             if pairs is not None:
                 pages[index].index_copy_(0, pairs[:, 1].long(), pairs[:, 0])
-        pending.fold_retained(pages, stream=stream)
+        slots = (pages > 0).any(dim=0).nonzero().flatten()
+        if slots.numel():
+            with stream_scope(stream):
+                group_pages = (
+                    pages.index_select(1, slots)
+                    .pin_memory()
+                    .to(self.device, non_blocking=True)
+                )
+                device_slots = slots.pin_memory().to(self.device, non_blocking=True)
+                history.materialize(group_pages, group_pages, device_slots)
+
+    def refresh_decode_metadata(
+        self,
+        bs: int,
+        actual_bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        forward_mode: ForwardMode,
+        block_tables: Mapping[str, torch.Tensor],
+        num_extends: int = 0,
+        for_graph_replay: bool = False,
+        **kwargs,
+    ) -> None:
+        super().refresh_decode_metadata(
+            bs,
+            actual_bs,
+            req_pool_indices,
+            seq_lens,
+            forward_mode=forward_mode,
+            block_tables=block_tables,
+            num_extends=num_extends,
+            for_graph_replay=for_graph_replay,
+            **kwargs,
+        )
+        history = self._retained_history
+        if history is not None and self._verify_commit_ctx is not None:
+            assert self._execution_slots is not None
+            history.prepare(
+                self._execution_slots[num_extends : num_extends + bs],
+                req_pool_indices[:bs],
+                self.state_in_tables[bs - 1],
+                self.state_out_tables[bs - 1],
+            )
+
+    def _prepare_prefill_state_inputs(
+        self,
+        layer_id,
+        conv_states,
+        recurrent_states,
+        source_indices,
+        live_indices,
+        *,
+        dtype: torch.dtype,
+    ):
+        history = self._retained_history
+        if history is not None and layer_id == self._state_layer_ids()[0]:
+            assert self._execution_slots is not None
+            metadata = self.forward_metadata
+            groups = self._state_groups()
+            sources = [metadata.state_in_blocks_by_group[group] for group in groups]
+            destinations = [
+                metadata.state_out_blocks_by_group[group] for group in groups
+            ]
+            # Extend rows lead the batch. Fold all their layers once before
+            # any prefill reads its state, then use the materialized pages.
+            pending = history.materialize(
+                torch.stack(sources),
+                torch.stack(destinations),
+                self._execution_slots[: source_indices.numel()],
+            )
+            for source, live in zip(sources, destinations):
+                source.copy_(torch.where(pending & (live > 0), live, source))
+        return super()._prepare_prefill_state_inputs(
+            layer_id,
+            conv_states,
+            recurrent_states,
+            source_indices,
+            live_indices,
+            dtype=dtype,
+        )
+
+    def _verify_conv_from_ring(
+        self,
+        mixed_qkv,
+        conv_weights,
+        conv_state,
+        read_indices,
+        write_indices,
+        *,
+        layer_id,
+        batch_size,
+        verify_width,
+        activation,
+        bias,
+    ) -> torch.Tensor | None:
+        history = self._retained_history
+        if history is None:
+            return None
+        layer = self._state_layer_ids().index(layer_id)
+        return gdn_retained_conv_update(
+            mixed_qkv,
+            conv_weights,
+            conv_state=conv_state,
+            ring=history.ring[layer],
+            heads=history.heads[:batch_size],
+            slots=history.decode_slots[:batch_size],
+            read_indices=read_indices[:batch_size],
+            write_indices=write_indices[:batch_size],
+            query_start_loc=self.forward_metadata.query_start_loc[: batch_size + 1],
+            verify_width=verify_width,
+            activation=activation,
+            bias=bias,
+        )
 
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
@@ -384,7 +536,6 @@ class GdnAttnBackend(CapacityPrefillBackend):
         pending.prepare(
             slots,
             frontier,
-            execution_slots=self._execution_slots,
             enabled=metadata is not None,
             reads=reads,
         )
@@ -412,13 +563,13 @@ class GdnAttnBackend(CapacityPrefillBackend):
             self._pending_state.discard(slots)
 
     def _replay_inputs(self, layer_id, seq_len, a, b, *, A_log, dt_bias):
+        if self._retained_history is not None:
+            return None
         payload, av, bv = super()._replay_inputs(
             layer_id, seq_len, a, b, A_log=A_log, dt_bias=dt_bias
         )
         pending = self._pending_state
         if pending is not None and pending.enabled:
-            if pending.retained_records is not None:
-                return None
             return BankedConvReplayPayload(
                 payload, av, bv, pending.bank, pending.payload.stride(0)
             )
@@ -427,6 +578,9 @@ class GdnAttnBackend(CapacityPrefillBackend):
     def _pending_replay_descriptor(
         self, layer_id: int, batch: int
     ) -> GdnPendingReplay | GdnRetainedReplay | None:
+        if self._retained_history is not None:
+            index = self._state_layer_ids().index(layer_id)
+            return self._retained_history.descriptor(index, batch)
         pending = self._pending_state
         if pending is not None and pending.enabled:
             # Banked chain convolution waits for the snapshot and old state
@@ -453,6 +607,19 @@ class GdnAttnBackend(CapacityPrefillBackend):
             )
         else:
             super()._replay_commit(payload, parameters, **tables)
+
+    def commit_verified_state(
+        self, accepted_length: torch.Tensor, *, accepted_path: torch.Tensor | None
+    ) -> None:
+        if self._retained_history is None:
+            super().commit_verified_state(accepted_length, accepted_path=accepted_path)
+        elif self._verify_commit_ctx is not None:
+            if self._request_stopped is None or accepted_path is not None:
+                raise RuntimeError(
+                    "retained GDN commit requires stop flags and a chain verify"
+                )
+            self._retained_history.commit(accepted_length, self._request_stopped)
+            self._verify_commit_ctx = None
 
     def slot_state_exporters(self):
         owners = super().slot_state_exporters()

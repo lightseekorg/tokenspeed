@@ -237,19 +237,30 @@ def apply_gdn_history(
     return state
 
 
-@triton.jit(do_not_specialize=["batch", "slot_stride", "layer_stride"])
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "slot_stride",
+        "layer_stride",
+        "read_stride",
+        "write_stride",
+    ]
+)
 def gdn_retained_commit_kernel(
     records,
     slots,
     lengths,
     state_addresses,
     state_strides,
+    group_indices,
     read_indices,
     write_indices,
     selected,
     batch,
     slot_stride,
     layer_stride,
+    read_stride,
+    write_stride,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -259,6 +270,7 @@ def gdn_retained_commit_kernel(
     STATE_DTYPE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     SINGLE_HISTORY_TILE: tl.constexpr,
+    GROUPED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -273,7 +285,7 @@ def gdn_retained_commit_kernel(
         base = tl.load(state_addresses + layer).to(tl.pointer_type(STATE_DTYPE))
         stride = tl.load(state_strides + layer)
         layer_records = records + layer * layer_stride
-        table = layer * batch
+        group = tl.load(group_indices + layer) if GROUPED else layer
         for work in tl.range(
             tl.program_id(0).to(tl.int64),
             count * TILES,
@@ -282,11 +294,13 @@ def gdn_retained_commit_kernel(
         ):
             tile = (work % TILES).to(tl.int32)
             row = tl.load(selected + work // TILES)
-            source = tl.load(read_indices + table + row).to(tl.int64)
-            destination = tl.load(write_indices + table + row).to(tl.int64)
-            if destination > 0:
+            source = tl.load(read_indices + group * read_stride + row).to(tl.int64)
+            destination = tl.load(write_indices + group * write_stride + row).to(
+                tl.int64
+            )
+            length = tl.load(lengths + row)
+            if (destination > 0) & ((source != destination) | (length > 0)):
                 slot = tl.load(slots + row).to(tl.int64)
-                length = tl.load(lengths + row)
                 value_head = tile // (NK * NV)
                 key_head = value_head // (HV // H)
                 keys = (tile % NK) * BK + tl.arange(0, BK)
@@ -338,3 +352,149 @@ def gdn_retained_commit_kernel(
                             DOT_PRECISION,
                         )
                 tl.store(base + destination * stride + offset, state, mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "slot_count",
+        "request_count",
+        "read_stride",
+        "write_stride",
+    ]
+)
+def gdn_retained_round_kernel(
+    slot_state,
+    slots,
+    read_pages,
+    write_pages,
+    request_slots,
+    stopped,
+    accepted,
+    prepared_lengths,
+    prepared_heads,
+    fold_lengths,
+    fold_heads,
+    selected,
+    batch,
+    slot_count,
+    request_count,
+    read_stride,
+    write_stride,
+    GROUPS: tl.constexpr,
+    GROUP_BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    TAPS: tl.constexpr,
+    ACCEPT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Prepare effective lengths or commit accepted lengths and select writebacks."""
+    group = tl.arange(0, GROUP_BLOCK).to(tl.int64)
+    count = tl.full((), 0, tl.int32)
+    for first in range(tl.cdiv(batch, BLOCK)):
+        row = first.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        within = row < batch
+        slot = tl.load(slots + row, within, 0).to(tl.int64)
+        page_mask = (group[:, None] < GROUPS) & within[None, :]
+        destination = tl.load(
+            write_pages + group[:, None] * write_stride + row[None, :], page_mask, -1
+        )
+        live = within & (slot > 0) & (slot < slot_count - 1)
+        live &= tl.sum((destination > 0).to(tl.int32), 0) > 0
+        if ACCEPT:
+            request = tl.load(request_slots + row, within, 0).to(tl.int64)
+            live &= (request > 0) & (request < request_count - 1)
+            ended = tl.load(stopped + request, live, False)
+            # Every live verify commits at least its target token.
+            keep = tl.maximum(1, tl.minimum(WIDTH, tl.load(accepted + row, within, 0)))
+            length = tl.load(prepared_lengths + row, within, 0) + keep
+            previous_head = tl.load(prepared_heads + row, within, 0)
+            head = (tl.where(previous_head > 0, previous_head - 1, TAPS) + keep) % (
+                WIDTH + TAPS
+            ) + 1
+            tl.store(slot_state + slot * 2, tl.where(ended, 0, length), live)
+            tl.store(slot_state + slot * 2 + 1, tl.where(ended, 0, head), live)
+            fold = live & ended
+            tl.store(fold_heads + row, tl.where(fold, head, 0), within)
+        else:
+            source = tl.load(
+                read_pages + group[:, None] * read_stride + row[None, :], page_mask, -1
+            )
+            moves = (
+                tl.sum(((source != destination) & (destination > 0)).to(tl.int32), 0)
+                > 0
+            )
+            saved = tl.load(slot_state + slot * 2, live, 0)
+            head = tl.load(slot_state + slot * 2 + 1, live, 0)
+            overflow = saved > CAPACITY - WIDTH
+            tl.store(prepared_lengths + row, tl.where(overflow, 0, saved), within)
+            tl.store(prepared_heads + row, head, within)
+            length = tl.where(overflow, saved, 0)
+            fold = live & (moves | overflow)
+        tl.store(fold_lengths + row, length, within)
+        prefix = tl.cumsum(fold.to(tl.int32))
+        tl.store(selected + (count + prefix - 1).to(tl.int64), row.to(tl.int32), fold)
+        count += tl.sum(fold.to(tl.int32))
+    tl.store(selected + batch, count)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "slots_count",
+        "ring_slot_stride",
+        "ring_layer_stride",
+        "page_stride",
+    ]
+)
+def gdn_retained_conv_writeback_kernel(
+    ring,
+    slots,
+    heads,
+    pages,
+    selected,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    batch,
+    slots_count,
+    ring_slot_stride,
+    ring_layer_stride,
+    page_stride,
+    CHANNELS: tl.constexpr,
+    TAPS: tl.constexpr,
+    RING_ROWS: tl.constexpr,
+    CONV_DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    TILES: tl.constexpr = tl.cdiv(CHANNELS, BLOCK)
+    layer = tl.program_id(1).to(tl.int64)
+    count = tl.load(selected + batch).to(tl.int64)
+    if count > 0:
+        base = tl.load(conv_addresses + layer).to(tl.pointer_type(CONV_DTYPE))
+        stride = conv_strides + layer * 3
+        group = tl.load(group_indices + layer)
+        conv_page_stride = tl.load(stride)
+        channel_stride = tl.load(stride + 1)
+        tap_stride = tl.load(stride + 2)
+        for work in tl.range(
+            tl.program_id(0).to(tl.int64), count * TILES, tl.num_programs(0)
+        ):
+            row = tl.load(selected + work // TILES).to(tl.int64)
+            page = tl.load(pages + group * page_stride + row).to(tl.int64)
+            slot = tl.load(slots + row).to(tl.int64)
+            head = tl.load(heads + row)
+            if (page > 0) & (slot > 0) & (slot < slots_count - 1) & (head > 0):
+                channel = (work % TILES) * BLOCK + tl.arange(0, BLOCK)
+                destination = base + page * conv_page_stride + channel * channel_stride
+                ring_base = ring + layer * ring_layer_stride + slot * ring_slot_stride
+                for tap in tl.static_range(TAPS):
+                    source = head - 1 - TAPS + tap
+                    source = tl.where(source < 0, source + RING_ROWS, source)
+                    value = tl.load(
+                        ring_base + source.to(tl.int64) * CHANNELS + channel,
+                        mask=channel < CHANNELS,
+                        other=0.0,
+                    )
+                    tl.store(destination + tap * tap_stride, value, channel < CHANNELS)

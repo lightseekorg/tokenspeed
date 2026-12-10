@@ -110,8 +110,9 @@ The following table describes the parameters that control scheduling, prefix reu
 Capacity must cover the effective verify width, with a width of 1 for
 ordinary KDA decode. For example, capacity 16 leaves room for 12 saved
 records when the verify width is 4. A larger capacity reserves more
-workspace from the KV cache budget and reduces dense-state folds.
-Prefill-only workers skip the decode record allocation.
+workspace from the KV cache budget and reduces dense-state folds. Each
+execution slot also holds a convolution ring sized by the verify width and
+convolution window. Prefill-only workers skip the decode workspace.
 
 - KDA defaults to capacity 16. Wider verify windows require an explicit
   capacity.

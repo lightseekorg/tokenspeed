@@ -342,7 +342,6 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         requires_forward_coordination=False,
         spec_num_steps=0,
         replay_retirement_enabled=False,
-        replay_discard_enabled=False,
         cache_state_group_ids=(),
         uses_eager_grammar=False,
         host_cache_block_bytes=0,
@@ -1197,11 +1196,7 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle,
-    *,
-    defer_recurrent_state=False,
-    discard_recurrent_state=False,
-    epd_publisher=None,
+    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
 ) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
@@ -1224,7 +1219,6 @@ def _data_plane(
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
-        discard_recurrent_state=discard_recurrent_state,
     )
 
 

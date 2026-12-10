@@ -384,6 +384,9 @@ class QwenGDNRecipe(CacheRecipe):
 
     def _verify_workspace_field_suffixes(self) -> tuple[str, ...]:
         """Return cache-field suffixes staged during target verification."""
+        linear = self.attn_config.component(LinearAttnConfig)
+        if linear is not None and linear.history_capacity is not None:
+            return ()
         return (".conv",) if self.replay_ssm else (".conv", ".ssm")
 
     def _tree_state_bytes(self) -> int:
@@ -412,7 +415,7 @@ class QwenGDNRecipe(CacheRecipe):
         draft position in the model dtype, plus the per-layer fp32
         ``A_log``/``dt_bias`` pair.
         """
-        conv_shape, _, ssm_shape, state_dtype = self._state_shapes
+        conv_shape, conv_dtype, ssm_shape, state_dtype = self._state_shapes
         num_v_heads, head_v_dim, head_k_dim = ssm_shape
         key_width = (conv_shape[0] - num_v_heads * head_v_dim) // 2
         row_width = key_width + num_v_heads * head_v_dim + 2 * num_v_heads
@@ -438,6 +441,8 @@ class QwenGDNRecipe(CacheRecipe):
             from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
             from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
                 deferred_gdn_metadata_bytes,
+            )
+            from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
                 gdn_retained_workspace_bytes,
             )
 
@@ -458,7 +463,7 @@ class QwenGDNRecipe(CacheRecipe):
                     raise ValueError(
                         "this platform does not support the configured GDN retained verify"
                     )
-                retained = gdn_retained_workspace_bytes(
+                return gdn_retained_workspace_bytes(
                     layers=num_layers,
                     batch_capacity=self.attn_config.max_bs,
                     execution_slot_count=RequestSlotLayout(
@@ -466,8 +471,10 @@ class QwenGDNRecipe(CacheRecipe):
                     ).capacity,
                     history_capacity=history_capacity,
                     geometry=geometry,
+                    conv_shape=conv_shape,
+                    conv_dtype_bytes=cache_dtype_bytes(conv_dtype),
+                    verify_width=verify_width,
                 )
-                return payload + parameters + metadata + retained
             if (
                 self.server_args.enable_deferred_gdn_state
                 and verify_width == 4

@@ -109,9 +109,26 @@ class VerifyCase:
             None,
             None,
             layer=None,
-            out_cache_loc=None,
             token_to_kv_pool=self.pool,
             bs=_BATCH,
+            **self._layer_inputs(),
+        )
+
+    def forward_with_metadata(self, forward_mode):
+        return self.backend.forward_extend(
+            None,
+            None,
+            None,
+            layer=None,
+            token_to_kv_pool=self.pool,
+            bs=_BATCH,
+            forward_mode=forward_mode,
+            save_kv_cache=True,
+            **self._layer_inputs(),
+        )
+
+    def _layer_inputs(self):
+        return dict(
             mixed_qkv=self.inputs["mixed_qkv"].clone(),
             conv_weights=self.inputs["conv_weights"],
             bias=None,

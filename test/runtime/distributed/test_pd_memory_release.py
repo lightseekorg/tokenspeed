@@ -251,7 +251,6 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         epd_publisher=None,
         starting=False,
         defer_recurrent_state=False,
-        discard_recurrent_state=False,
         replica_memory_transitions=False,
     )
     executor.capture_graphs(entries=None, observer=None)

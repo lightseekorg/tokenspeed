@@ -33,6 +33,9 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_decode_mtp,
     gdn_replay_commit,
     gdn_retained_commit,
+    gdn_retained_conv_update,
+    gdn_retained_conv_writeback,
+    gdn_retained_round,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
     gdn_chain_verify_kernel,
@@ -42,6 +45,7 @@ from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify_gluon import (
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
     gdn_retained_commit_kernel,
+    gdn_retained_round_kernel,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import ArchVersion, current_platform
@@ -296,6 +300,139 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
             expected = torch.where(actual == neighbor, neighbor, expected)
         torch.testing.assert_close(actual, expected, atol=1e-4, rtol=6e-3)
     torch.testing.assert_close(base[2:], before[2:], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_retained_round_reuses_kernels_for_different_batch_sizes():
+    def round_state(batch):
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
+        slot_state = torch.zeros((batch + 2, 2), device="cuda", dtype=torch.int32)
+        slot_state[1 : batch + 1, 0] = 3
+        slot_state[1 : batch + 1, 1] = 7
+        # The second row's previous history needs folding to make room.
+        if batch > 1:
+            slot_state[2, 0] = 6
+            slot_state[2, 1] = 3
+        read = torch.ones((1, batch + 31), device="cuda", dtype=torch.int32)[:, :batch]
+        write = torch.full((1, batch + 31), 2, device="cuda", dtype=torch.int32)[
+            :, :batch
+        ]
+        reqs = slots.to(torch.int32)
+        stopped = torch.zeros(batch + 2, device="cuda", dtype=torch.bool)
+        stopped[-2] = True
+        accepted = torch.full_like(reqs, 2)
+        lengths = torch.empty_like(reqs)
+        heads = torch.empty_like(reqs)
+        fold_lengths = torch.empty_like(reqs)
+        fold_heads = torch.empty_like(reqs)
+        selected = torch.empty(batch + 1, device="cuda", dtype=torch.int32)
+        gdn_retained_round(
+            slot_state=slot_state,
+            slots=slots,
+            read_pages=read,
+            write_pages=write,
+            request_slots=reqs,
+            stopped=None,
+            accepted=None,
+            prepared_lengths=lengths,
+            prepared_heads=heads,
+            fold_lengths=fold_lengths,
+            fold_heads=fold_heads,
+            selected=selected,
+            verify_width=4,
+            history_capacity=9,
+            taps=3,
+        )
+        gdn_retained_round(
+            slot_state=slot_state,
+            slots=slots,
+            read_pages=write,
+            write_pages=write,
+            request_slots=reqs,
+            stopped=stopped,
+            accepted=accepted,
+            prepared_lengths=lengths,
+            prepared_heads=heads,
+            fold_lengths=fold_lengths,
+            fold_heads=fold_heads,
+            selected=selected,
+            verify_width=4,
+            history_capacity=9,
+            taps=3,
+        )
+        return lengths, slot_state, selected
+
+    round_state(1)
+    with assert_no_triton_compile(gdn_retained_round_kernel):
+        lengths, slot_state, selected = round_state(3)
+    torch.testing.assert_close(
+        lengths.cpu(), torch.tensor([3, 0, 3], dtype=torch.int32)
+    )
+    assert slot_state[1:4].tolist() == [[5, 2], [2, 5], [0, 0]]
+    assert (selected[0].item(), selected[-1].item()) == (2, 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_retained_convolution_seeds_and_writes_back_a_far_page():
+    channels, taps, width = 32, 3, 4
+    page_stride = 2**30 + 64
+    storage = torch.empty(
+        2 * page_stride + channels * taps, device="cuda", dtype=torch.bfloat16
+    )
+    conv_state = storage.as_strided((3, channels, taps), (page_stride, 1, channels))
+    generator = torch.Generator(device="cuda").manual_seed(4103)
+    initial = torch.randn(channels, taps, device="cuda", generator=generator).bfloat16()
+    raw = torch.randn(width, channels, device="cuda", generator=generator).bfloat16()
+    weights = torch.randn(
+        channels, taps + 1, device="cuda", generator=generator
+    ).bfloat16()
+    conv_state[1].zero_()
+    conv_state[2].copy_(initial)
+    ring = torch.empty((1, 3, taps + width, channels), device="cuda", dtype=raw.dtype)
+    slots = torch.tensor([1], device="cuda", dtype=torch.int64)
+    page = torch.tensor([2], device="cuda", dtype=torch.int32)
+    actual = gdn_retained_conv_update(
+        raw,
+        weights,
+        conv_state=conv_state,
+        ring=ring[0],
+        heads=torch.zeros_like(page),
+        slots=slots,
+        read_indices=page,
+        write_indices=page,
+        query_start_loc=torch.tensor([0, width], device="cuda", dtype=torch.int32),
+        verify_width=width,
+        activation="silu",
+        bias=None,
+    )
+    inputs = torch.cat((initial.T, raw))
+    expected = torch.nn.functional.conv1d(
+        inputs.T[None].float(), weights[:, None].float(), groups=channels
+    )
+    expected = torch.nn.functional.silu(expected[0].T).to(raw.dtype)
+    torch.testing.assert_close(actual, expected, rtol=8e-3, atol=1e-4)
+    torch.testing.assert_close(conv_state[2], initial, atol=0, rtol=0)
+
+    accepted = 2
+    gdn_retained_conv_writeback(
+        ring,
+        slots=slots,
+        heads=torch.tensor([taps + accepted + 1], device="cuda", dtype=torch.int32),
+        pages=page[None],
+        selected=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        conv_addresses=torch.tensor(
+            [conv_state.data_ptr()], device="cuda", dtype=torch.uint64
+        ),
+        conv_strides=torch.tensor(
+            [conv_state.stride()], device="cuda", dtype=torch.int64
+        ),
+        group_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
+        taps=taps,
+    )
+    torch.testing.assert_close(
+        conv_state[2], inputs[accepted : accepted + taps].T, atol=0, rtol=0
+    )
+    torch.testing.assert_close(conv_state[1], torch.zeros_like(initial), atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
