@@ -194,9 +194,8 @@ multiplies by the window's decayed keys and queries while the base copy lands,
 and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
 
-Once a whole-head window grid holds more CTAs than SMs (FP32 checkpoint,
-factored rows, windows of 4 to 8 tokens), the fused window multiplies on
-tcgen05 tensor cores in TF32 instead: one MMA chain takes the base tile, copied
+On whole-head tiles (FP32 checkpoint, factored rows, windows of 4 to 8
+tokens), the fused window multiplies on tcgen05 tensor cores in TF32 instead: one MMA chain takes the base tile, copied
 into a swizzled K-major layout, times the records' decay-scaled M, and another
 the factored and history rows times M, both into TMEM. Key and query norms,
 coefficients, the records' share and the solve stay FP32 on CUDA cores, so

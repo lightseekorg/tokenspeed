@@ -183,13 +183,7 @@ def _takes_tensor_cores(x, capacity):
         and window * abs(x["lower_bound"]) <= recoverssm_kernel.FACTORED_DECAY
     )
     return window_kernel._multiplies_on_tensor_cores(
-        rows,
-        batch * HEADS * (DIM // rows),
-        window,
-        capacity,
-        factored,
-        x["state_pool"].dtype,
-        device,
+        rows, window, capacity, factored, x["state_pool"].dtype
     )
 
 
@@ -239,7 +233,7 @@ def _assert_matches(x, expected, actual, capacity):
 # and the retained history specialize the kernel independently of the shape,
 # so each rides on the shapes that select a tile rather than crossing them
 # all: a BF16 state on a 128-row tile stages the base through TMEM, and an
-# FP32 one past one wave of 128-row tiles multiplies on tensor cores.
+# FP32 one multiplies on tensor cores.
 _SPLIT_PRODUCER_CASES = [
     (1, 2, -5.0, torch.float32, 0),
     (1, 16, None, torch.float32, 0),
@@ -467,7 +461,7 @@ def _compile_buckets(window, *, packed):
         ctas = batch * HEADS * (DIM // rows)
         copies = packed and rows == 64 and ctas <= sms
         tensor_cores = window_kernel._multiplies_on_tensor_cores(
-            rows, ctas, window, capacity, True, torch.float32, device
+            rows, window, capacity, True, torch.float32
         )
         buckets.setdefault(
             (rows, sms < ctas <= 2 * sms, tensor_cores, copies), []
@@ -540,9 +534,7 @@ def test_grids_of_one_to_two_ctas_per_sm_spread_over_all_sms():
 @pytest.mark.parametrize(
     ("sms", "version"), [(212, ArchVersion(10, 7)), (152, ArchVersion(10, 3))]
 )
-def test_tensor_cores_take_whole_head_grids_of_more_ctas_than_sms(
-    sms, version, monkeypatch
-):
+def test_tensor_cores_take_every_whole_head_tile(sms, version, monkeypatch):
     if not current_platform().is_blackwell:
         pytest.skip("requires tcgen05")
     _on_device(monkeypatch, sms, version)
@@ -550,28 +542,24 @@ def test_tensor_cores_take_whole_head_grids_of_more_ctas_than_sms(
     multiplies = window_kernel._multiplies_on_tensor_cores
     for batch in range(1, 65):
         rows = window_kernel._window_value_tile_rows(batch, HEADS, 8, device)
-        ctas = batch * HEADS * (DIM // rows)
-        assert multiplies(rows, ctas, 8, 16, True, torch.float32, device) == (
-            rows == DIM and ctas > sms
-        )
+        assert multiplies(rows, 8, 16, True, torch.float32) == (rows == DIM)
     # Windows under 4, unbounded gates, BF16 checkpoints and history past a warp's lanes keep CUDA cores.
-    ctas = 2 * sms
-    assert multiplies(DIM, ctas, 4, 16, True, torch.float32, device)
-    assert not multiplies(DIM, ctas, 3, 16, True, torch.float32, device)
-    assert not multiplies(DIM, ctas, 9, 9, True, torch.float32, device)
-    assert not multiplies(DIM, ctas, 8, 16, False, torch.float32, device)
-    assert not multiplies(DIM, ctas, 8, 16, True, torch.bfloat16, device)
-    assert not multiplies(DIM, ctas, 8, 25, True, torch.float32, device)
+    assert multiplies(DIM, 4, 16, True, torch.float32)
+    assert not multiplies(DIM, 3, 16, True, torch.float32)
+    assert not multiplies(DIM, 9, 9, True, torch.float32)
+    assert not multiplies(DIM, 8, 16, False, torch.float32)
+    assert not multiplies(DIM, 8, 16, True, torch.bfloat16)
+    assert not multiplies(DIM, 8, 25, True, torch.float32)
 
 
 @pytest.mark.parametrize(
-    ("batch", "window"), [(18, 8), (40, 8), (64, 8), (40, 5), (64, 4)]
+    ("batch", "window"), [(12, 8), (18, 8), (40, 8), (64, 8), (40, 5), (64, 4)]
 )
 @pytest.mark.parametrize("history_length", [0, 5, 12])
 def test_tensor_core_product_matches_cuda_cores(
     batch, window, history_length, monkeypatch
 ):
-    """Grids of more whole-head CTAs than SMs multiply on tensor cores in TF32.
+    """Whole-head tiles multiply on tensor cores in TF32.
 
     Against the CUDA-core product of the same launch: ring rows, decays and
     padding outputs are identical, normalized keys move by the FP32 rounding of
@@ -580,7 +568,7 @@ def test_tensor_core_product_matches_cuda_cores(
     """
     x = _inputs(batch, window, seed=300 + batch + window + history_length)
     if not _takes_tensor_cores(x, 20):
-        pytest.skip("requires tcgen05 and more whole-head CTAs than SMs")
+        pytest.skip("requires tcgen05 and whole-head tiles")
     pool = x["state_pool"].clone()
     norm = make_output_norm(x, torch.bfloat16)
     tensor = _fused_packed(x, 20, history_length, norm)

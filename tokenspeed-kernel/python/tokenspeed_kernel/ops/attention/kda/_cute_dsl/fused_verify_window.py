@@ -40,7 +40,7 @@ every CTA of the cluster, and each CTA adds the head's four sums in order,
 as the one-token kernel does. Both exchanges are asynchronous stores that
 the receiving CTA's mbarrier counts, so a CTA waits only for its own rows.
 
-A whole-head grid of more CTAs than SMs multiplies on tensor cores instead
+A whole-head tile of an FP32 checkpoint multiplies on tensor cores instead
 (``tensor_product``): the tile and the factored and history rows times M as
 two 1xTF32 tcgen05 MMA chains into TMEM, while the norms, coefficients and
 solve stay FP32.
@@ -2539,20 +2539,17 @@ def _window_value_tile_rows(
 
 def _multiplies_on_tensor_cores(
     value_tile_rows: int,
-    ctas: int,
     window: int,
     capacity: int,
     factored: bool,
     state_dtype: torch.dtype,
-    device: torch.device,
 ) -> bool:
     """Whether a launch multiplies its tile by M on tensor cores (``tensor_product``).
 
     Whole-head tiles of an FP32 checkpoint with factored rows do, on GPUs
-    with tcgen05, once the grid holds more CTAs than SMs, for windows of 4 to
-    8 tokens whose factored and history rows fit one warp's TMEM lanes.
+    with tcgen05, for windows of 4 to 8 tokens whose factored and history
+    rows fit one warp's TMEM lanes.
     """
-    sms, _ = _two_per_sm(device.index)
     small_rows = _round_up(2 * window, 16) + _round_up(max(capacity - window, 0), 16)
     return (
         value_tile_rows == DIM
@@ -2564,7 +2561,6 @@ def _multiplies_on_tensor_cores(
         and small_rows <= 32
         and state_dtype == torch.float32
         and current_platform().is_blackwell
-        and ctas > sms
     )
 
 
@@ -2817,13 +2813,7 @@ def fused_verify_window(
         qkv_ring.rows.stride(1) == qkv_ring.rows.shape[2]
         and (value_tile_rows == 32 or copy_records),
         _multiplies_on_tensor_cores(
-            value_tile_rows,
-            ctas,
-            window,
-            capacity,
-            factored,
-            checkpoint_state.dtype,
-            mixed_qkv.device,
+            value_tile_rows, window, capacity, factored, checkpoint_state.dtype
         ),
         copy_records,
         pdl_enabled(),
