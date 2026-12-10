@@ -235,17 +235,19 @@ def _regular_moe(x, x8, x8s, module, shared, gate_w, bias):
     return routed + _mm8(h, hs, w2, s2)
 
 
-def _assert_mostly_close(got, want):
-    """Check the MoE output against the regular path's.
+def _assert_moe_close(got, want):
+    """Check every element of the MoE output against the regular path's.
 
-    The MoE output against the regular path's: the shared expert's sums
-    add in another order than the regular GEMM's, so some E4M3 codes of its
-    SiLU output sit one step off, and every output column moves a little.
+    The shared expert's MXFP8 GEMMs add their K splits in another order than
+    the regular GEMM, so some E4M3 codes of its SiLU output sit one step off.
+    An output element then moves by up to about one BF16 step of the
+    output's largest magnitude, whatever its own size: at most 0.0063 of
+    that magnitude past the relative bound, measured at 1 to 24 rows. So
+    every element must lie within 2^-6 of its value plus 2^-7 of the largest
+    magnitude (one BF16 step there).
     """
     top = want.float().abs().max().item()
-    close = torch.isclose(got, want, rtol=2**-6, atol=2**-7 * top)
-    err = (got.float() - want.float()).abs().max().item()
-    assert close.float().mean().item() > 0.999 and err <= 2**-4 * top, (err, top)
+    torch.testing.assert_close(got, want, rtol=2**-6, atol=2**-7 * top)
 
 
 def _check_boundary(
@@ -257,7 +259,7 @@ def _check_boundary(
     shifted collapse), x's codes from its x, the tap from res''."""
     res2, pre2, post2, comb2, x2, x8, x8s, tap, _ = boundary
     want_res2 = mhc_post(moe, res_out, post_out.unsqueeze(-1), comb_out)
-    _assert_mostly_close(res2, want_res2)
+    _assert_moe_close(res2, want_res2)
     # The next layer's DSpark input tap: res'' 's mean over the streams.
     assert torch.equal(tap, res2.mean(dim=1))
     want_pre2, want_post2, want_comb2 = mhc_mixes(
@@ -441,7 +443,7 @@ def _worker(rank, port, rows, chain, same, tail):
                     norm2,
                 )
             else:
-                _assert_mostly_close(x_out, want)
+                _assert_moe_close(x_out, want)
             dist.barrier()
     finally:
         dist.destroy_process_group()
