@@ -141,20 +141,28 @@ def _custom_attention(args, model, is_draft):
     )
 
 
-@pytest.mark.parametrize("backend", ["gdn", "kda"])
-@pytest.mark.parametrize("legacy", [False, True])
+def test_history_capacity_help_lists_the_shared_option(capsys):
+    with pytest.raises(SystemExit) as exc:
+        prepare_server_args(["--help"])
+
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--linear-attn-history-capacity" in help_text
+    assert "--gdn-history-capacity" not in help_text
+
+
+@pytest.mark.parametrize(
+    ("backend", "legacy"), [("gdn", False), ("kda", False), ("kda", True)]
+)
 def test_history_capacity_reaches_the_target_linear_attention(
     model_and_args, backend, legacy
 ):
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention=backend)
-    option = (
-        f"--{backend}-history-capacity" if legacy else "--linear-attn-history-capacity"
-    )
+    option = "--kda-history-capacity" if legacy else "--linear-attn-history-capacity"
     args = [base.model, option, "8"]
     if backend == "gdn":
         args += [
-            "--enable-deferred-gdn-state",
             "--speculative-algorithm",
             "MTP",
             "--speculative-num-steps",
@@ -203,12 +211,7 @@ def test_history_capacity_prefill_worker_skips_retained_history(
         _create_attn_config(args, model)
 
 
-@pytest.mark.parametrize(
-    "option", ["--linear-attn-history-capacity", "--gdn-history-capacity"]
-)
-def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
-    model_and_args, option
-):
+def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")
     with pytest.raises(
@@ -218,9 +221,8 @@ def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
         args = prepare_server_args(
             [
                 base.model,
-                option,
+                "--linear-attn-history-capacity",
                 "3",
-                "--enable-deferred-gdn-state",
                 "--speculative-algorithm",
                 "MTP",
                 "--speculative-num-steps",
@@ -238,11 +240,10 @@ def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
     [
         ("kda", ["--kda-history-capacity", "4"], "conflicts with"),
         (
-            "kda",
+            "gdn",
             [
-                "--gdn-history-capacity",
+                "--kda-history-capacity",
                 "8",
-                "--enable-deferred-gdn-state",
                 "--speculative-algorithm",
                 "MTP",
                 "--speculative-num-steps",
@@ -250,7 +251,7 @@ def test_gdn_history_capacity_reports_an_invalid_value_for_either_option(
                 "--speculative-num-draft-tokens",
                 "4",
             ],
-            "requires a GDN target",
+            "requires a KDA target",
         ),
         ("gdn", [], "requires speculative verification"),
         (

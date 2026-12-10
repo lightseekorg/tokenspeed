@@ -410,7 +410,7 @@ def test_deferred_workspace_budget_matches_owned_storage(
     args = ServerArgs(
         model="unused",
         enable_deferred_gdn_state=single_round,
-        gdn_history_capacity=history_capacity,
+        linear_attn_history_capacity=history_capacity,
         mamba_ssm_dtype="bfloat16",
         speculative_algorithm="MTP" if history_capacity is not None else None,
         speculative_num_steps=3,

@@ -362,14 +362,6 @@ class QwenGDNRecipe(CacheRecipe):
     @override
     def workspace_bytes(self) -> int:
         """Return bytes needed to stage the GDN verify window."""
-        if (
-            self.server_args.gdn_history_capacity is not None
-            and self.server_args.disaggregation_mode != "prefill"
-            and not self.replay_ssm
-        ):
-            raise ValueError(
-                "retained GDN history requires supported ReplaySSM verification"
-            )
         if not self.num_draft_layers:
             return 0
         verify_rows = self.attn_config.max_bs * (
@@ -485,11 +477,7 @@ class QwenGDNRecipe(CacheRecipe):
             ):
                 return 2 * payload + parameters + metadata
         if history_capacity is not None:
-            if not self.server_args.enable_deferred_gdn_state:
-                raise ValueError(
-                    "GDN retained history requires --enable-deferred-gdn-state"
-                )
             raise ValueError(
-                "GDN history requires a supported deferred replay configuration"
+                "GDN retained history requires a supported replay configuration"
             )
         return payload + parameters

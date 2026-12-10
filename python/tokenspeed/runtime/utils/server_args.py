@@ -925,7 +925,6 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
-    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -3940,44 +3939,19 @@ class ServerArgs:
                 "all-reduce does not produce"
             )
 
-    def _validate_gdn_history_capacity(
-        self, capacity: int, *, verify_width: int
-    ) -> int:
-        if self.speculative_algorithm is None or verify_width < 2:
-            raise ValueError(
-                "GDN history requires speculative verification with a verify width of at least 2 tokens"
-            )
-        if (
-            self.speculative_draft_tree
-            or self.decode_monokernel
-            or self.pipeline_parallel_size != 1
-        ):
-            raise ValueError(
-                "GDN history requires chain verify with one pipeline stage and no monokernel"
-            )
-        return validate_linear_attn_history_capacity(
-            capacity, verify_width=verify_width
-        )
-
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
-        for family, legacy_capacity in (
-            ("gdn", self.gdn_history_capacity),
-            ("kda", self.kda_history_capacity),
-        ):
-            if legacy_capacity is None:
-                continue
-            if backend != family:
-                raise ValueError(
-                    f"--{family}-history-capacity requires a {family.upper()} target"
-                )
+        legacy_capacity = self.kda_history_capacity
+        if legacy_capacity is not None:
+            if backend != "kda":
+                raise ValueError("--kda-history-capacity requires a KDA target")
             if capacity is not None and capacity != legacy_capacity:
                 raise ValueError(
-                    f"--{family}-history-capacity conflicts with --linear-attn-history-capacity"
+                    "--kda-history-capacity conflicts with --linear-attn-history-capacity"
                 )
             warnings.warn(
-                f"--{family}-history-capacity is deprecated. "
+                "--kda-history-capacity is deprecated. "
                 "Use --linear-attn-history-capacity instead.",
                 FutureWarning,
                 stacklevel=2,
@@ -4001,7 +3975,18 @@ class ServerArgs:
         if backend == "gdn":
             if not self.enable_replay_ssm:
                 raise ValueError("GDN history requires ReplaySSM")
-            return self._validate_gdn_history_capacity(capacity, verify_width=width)
+            if width < 2:
+                raise ValueError(
+                    "GDN history requires speculative verification with a verify width of at least 2 tokens"
+                )
+            if (
+                self.speculative_draft_tree
+                or self.decode_monokernel
+                or self.pipeline_parallel_size != 1
+            ):
+                raise ValueError(
+                    "GDN history requires chain verify with one pipeline stage and no monokernel"
+                )
         return validate_linear_attn_history_capacity(capacity, verify_width=width)
 
     def validate(self):
@@ -4012,15 +3997,6 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
-        if self.gdn_history_capacity is not None:
-            if not self.enable_replay_ssm:
-                raise ValueError(
-                    "--gdn-history-capacity requires ReplaySSM for speculative verification"
-                )
-            width = self.speculative_num_draft_tokens or 1
-            self._validate_gdn_history_capacity(
-                self.gdn_history_capacity, verify_width=width
-            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -5466,8 +5442,9 @@ class ServerArgs:
             "--linear-attn-history-capacity",
             type=int,
             default=ServerArgs.linear_attn_history_capacity,
-            help="FP32 decode records per history slot and GDN or KDA layer, "
-            "including the full verify window. KDA defaults to 16.",
+            help="FP32 decode records per execution slot and GDN or KDA layer, "
+            "including the full verify window. Enables cross-round replay on "
+            "GDN targets. KDA defaults to 16.",
         )
         legacy_history_args = parser.add_argument_group(
             "Deprecated linear-attention capacity options"
@@ -6063,14 +6040,7 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
             help="Defer accepted GDN recurrent replay by one round (BF16 T4 chains) "
-            "when the history capacity is omitted.",
-        )
-        legacy_history_args.add_argument(
-            "--gdn-history-capacity",
-            type=int,
-            default=ServerArgs.gdn_history_capacity,
-            help="Enable cross-round GDN replay with this many records per "
-            "execution slot and layer, including the verify window.",
+            "when --linear-attn-history-capacity is omitted.",
         )
         parser.add_argument(
             "--disable-replay-ssm",
