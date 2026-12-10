@@ -432,10 +432,15 @@ class DFlash2Domino(DFlash):
         # the clamp keeps rows with no request, such as graph padding, in range.
         anchors = block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
         next_tokens[:, 0] = block_ids[:, 0]
+        terms = self.rollout_plan.hidden_terms(draft_hidden)
+        if terms is None:
+            terms = (F.linear(hidden, self.corrector.input_hidden.weight), None)
+        hidden_query, head_hidden = terms
         domino_propose(
             self.rollout_plan,
             hidden=hidden,
-            hidden_query=F.linear(hidden, self.corrector.input_hidden.weight),
+            hidden_query=hidden_query,
+            head_hidden=head_hidden,
             anchors=anchors,
             token_table=self.token_table,
             context=context,

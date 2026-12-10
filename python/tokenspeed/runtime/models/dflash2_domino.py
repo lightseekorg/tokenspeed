@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     domino_start_streams,
     domino_take_best,
 )
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -152,10 +153,46 @@ class DominoRolloutPlan:
     # ``[layers * 2 * width, hidden]``: every layer's context key and value
     # projections, stacked so a context write is one GEMM.
     context_kv: torch.Tensor
+    # BF16 ``[width + emb, hidden]`` on CDNA5: ``input_hidden``'s rows, then
+    # the correction head's hidden rows, for ``hidden_terms``; None elsewhere.
+    hidden_rows: torch.Tensor | None = None
 
     @property
     def head_dim(self) -> int:
         return self.width // self.heads
+
+    def hidden_terms(
+        self, block_hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Each slot's hidden query and correction-head hidden term as one GEMM.
+
+        Args:
+            block_hidden: Contiguous BF16 ``[bs, slots + 1, hidden]`` backbone
+                states of the whole block; slot 0 is the anchor's row.
+
+        Returns:
+            The BF16 ``[bs, slots, width]`` hidden query and the FP32
+            ``[bs, slots, emb]`` hidden term, or None without ``hidden_rows``
+            or for other states. Both sum their BF16 products, exact in FP32,
+            in another order than ``F.linear``; the query rounds once to BF16.
+        """
+        rows = self.hidden_rows
+        if (
+            rows is None
+            or block_hidden.dtype != torch.bfloat16
+            or not block_hidden.is_contiguous()
+            or block_hidden.shape[1] != self.num_slots + 1
+        ):
+            return None
+        from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+            gluon_mm_a16w16_gfx1250,
+        )
+
+        bs, block, size = block_hidden.shape
+        terms = gluon_mm_a16w16_gfx1250(
+            block_hidden.view(bs * block, size), rows, torch.float32
+        ).view(bs, block, -1)[:, 1:]
+        return terms[..., : self.width].to(torch.bfloat16), terms[..., self.width :]
 
     def project_context(self, ctx_hidden: torch.Tensor) -> torch.Tensor:
         """Committed context rows' keys and values, ``[rows, layers, 2 * width]``
@@ -268,6 +305,19 @@ class DominoCorrector(nn.Module):
             )
         head_in = embed_proj[0].weight
         hidden_size = self.input_hidden.weight.shape[1]
+        hidden_rows = None
+        if (
+            current_platform().is_cdna5
+            and head_in.is_cuda
+            and dtype == head_in.dtype == torch.bfloat16
+            and hidden_size % 128 == 0
+            and (width + head_in.shape[0]) % 16 == 0
+        ):
+            # Only for a BF16 head: its FP32 copy above is then exact, and so
+            # is every BF16 product the GEMM sums in FP32.
+            hidden_rows = torch.cat(
+                (self.input_hidden.weight, head_in[:, :hidden_size])
+            ).contiguous()
         return DominoRolloutPlan(
             num_slots=num_slots,
             width=width,
@@ -281,6 +331,7 @@ class DominoCorrector(nn.Module):
             head_state=head_in[:, hidden_size:].float().mT.contiguous(),
             head_out=embed_proj[2].weight.detach(),
             context_kv=torch.cat([block.cross_kv.weight for block in self.blocks]),
+            hidden_rows=hidden_rows,
         )
 
 
@@ -352,6 +403,7 @@ def domino_propose(
     candidate_ids: torch.Tensor,
     out: torch.Tensor | None = None,
     pick: DominoPick | None = None,
+    head_hidden: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Propose ``[bs, slots]`` tokens; slot 0 follows the anchor.
 
@@ -379,12 +431,16 @@ def domino_propose(
         pick: Optional ``pick(slot, scores, candidate_ids)`` returning the
             slot's ``[bs]`` token ids, one of each row's candidates, from its
             ``[bs, pool]`` FP32 corrected ``scores``.
+        head_hidden: Optional ``[bs, slots, emb]`` FP32 correction-head
+            hidden term (``hidden @ plan.head_hidden.T``), such as
+            ``plan.hidden_terms`` returns; computed here if not given.
 
     Returns:
         ``[bs, slots]`` token ids: ``out`` if given, else int64.
     """
     bs, num_slots = hidden.shape[:2]
-    head_hidden = F.linear(hidden.float(), plan.head_hidden)
+    if head_hidden is None:
+        head_hidden = F.linear(hidden.float(), plan.head_hidden)
     inputs = dict(
         hidden_query=hidden_query,
         head_hidden=head_hidden,
