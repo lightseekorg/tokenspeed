@@ -265,25 +265,15 @@ pub trait PagePusher: Send + Sync {
 
     /// Authorize holder-side Disk pushes tagged with `(incarnation, epoch, offer_id)`
     /// once the offer's blocks are pinned on this member.
-    fn activate_offer(
+    /// Authorize pushes for the negotiated submission window.
+    fn activate_offer_for(
         &self,
         _incarnation: u64,
         _epoch: u64,
         _offer_id: u64,
         _pages: &[PeerPageView],
-    ) {
-    }
-
-    /// Authorize pushes for the negotiated submission window.
-    fn activate_offer_for(
-        &self,
-        incarnation: u64,
-        epoch: u64,
-        offer_id: u64,
-        pages: &[PeerPageView],
         _submit_window: Duration,
     ) {
-        self.activate_offer(incarnation, epoch, offer_id, pages);
     }
 
     /// Revoke authorization for `(incarnation, epoch, offer_id)` and signal any
@@ -3072,10 +3062,6 @@ impl Drop for PushEndpoint {
 }
 
 impl PagePusher for PushEndpoint {
-    fn activate_offer(&self, incarnation: u64, epoch: u64, offer_id: u64, pages: &[PeerPageView]) {
-        PushEndpoint::activate_offer(self, incarnation, epoch, offer_id, pages);
-    }
-
     fn activate_offer_for(
         &self,
         incarnation: u64,

@@ -387,9 +387,13 @@ impl Offers {
         let pages = event.pages.clone();
         // Use precomputed total bytes per (group, tier) across all source members
         // as a conservative upper bound without re-scanning field geometry.
-        let bytes = pages.iter().fold(0u64, |total, page| {
-            total.saturating_add(layout.page_bytes(page.group_id, page.tier))
-        });
+        let Some(bytes) = pages.iter().try_fold(0u64, |total, page| {
+            let page_bytes = layout.page_bytes(page.group_id, page.tier)?;
+            Some(total.saturating_add(page_bytes))
+        }) else {
+            tracing::warn!("peer offer referenced out-of-range group_id; answering as miss");
+            return miss();
+        };
         let offer = Offer {
             id,
             end,
@@ -1007,8 +1011,9 @@ mod verification {
             regions: vec![(0x10000, 0x100000)],
         };
         let layout = Replica::register([5; 32], &contract, &[member.encode(0)], true).unwrap();
-        assert_eq!(layout.page_bytes(0, PeerTier::Device), 64);
-        assert_eq!(layout.page_bytes(1, PeerTier::Host), 64);
+        assert_eq!(layout.page_bytes(0, PeerTier::Device), Some(64));
+        assert_eq!(layout.page_bytes(1, PeerTier::Host), Some(64));
+        assert_eq!(layout.page_bytes(99, PeerTier::Host), None);
 
         let gen = |name: &str| Generation {
             name: name.into(),

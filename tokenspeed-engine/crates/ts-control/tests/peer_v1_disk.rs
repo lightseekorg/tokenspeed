@@ -1806,17 +1806,6 @@ impl PagePusher for ToggleDiskPusher {
         self.can_serve.load(Ordering::Acquire) && self.inner.can_serve_disk()
     }
 
-    fn activate_offer(
-        &self,
-        incarnation: u64,
-        epoch: u64,
-        offer_id: u64,
-        pages: &[ts_scheduler::PeerPageView],
-    ) {
-        self.inner
-            .activate_offer(incarnation, epoch, offer_id, pages);
-    }
-
     fn activate_offer_for(
         &self,
         incarnation: u64,

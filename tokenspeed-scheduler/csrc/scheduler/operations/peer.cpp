@@ -305,6 +305,10 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
     const auto num_prefix_pages = static_cast<std::size_t>(num_tokens / grain);
     const auto token_count = static_cast<std::size_t>(num_tokens);
     if (num_prefix_pages > grant->lookup.prefix_hashes.size() || token_count > grant->lookup.tokens.size()) {
+        spdlog::warn(
+            "ReservePeerHost: declining out-of-range peer offer (lease={}, num_tokens={}, prefix_pages={}, "
+            "lookup_hashes={}, lookup_tokens={})",
+            lease.id, num_tokens, num_prefix_pages, grant->lookup.prefix_hashes.size(), grant->lookup.tokens.size());
         return std::nullopt;
     }
     const auto hashes = std::span(grant->lookup.prefix_hashes).first(num_prefix_pages);

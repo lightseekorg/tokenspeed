@@ -167,13 +167,14 @@ impl Replica {
     }
 
     /// Conservative upper bound on transfer bytes for one offered page across
-    /// all source members of this replica.
-    pub fn page_bytes(&self, group_id: u32, tier: PeerTier) -> u64 {
+    /// all source members of this replica. Returns `None` if `group_id` is out
+    /// of range for this replica's contract.
+    pub fn page_bytes(&self, group_id: u32, tier: PeerTier) -> Option<u64> {
         let table = match tier {
             PeerTier::Host | PeerTier::Disk => &self.host_bytes_by_group,
             _ => &self.device_bytes_by_group,
         };
-        table.get(group_id as usize).copied().unwrap_or(0)
+        table.get(group_id as usize).copied()
     }
 
     /// Construct a descriptor from a common contract and registered rank contributions.

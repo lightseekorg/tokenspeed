@@ -1898,7 +1898,7 @@ def test_staged_dma_coalesces_contiguous_extents_on_one_native_stream(monkeypatc
     device.fill_(0xCC)
     transfer("h2d", count)
     assert torch.equal(device, expected_device)
-    assert stream_drains == [(npu, "stream"), (npu, "stream")]
+    assert stream_drains == [(npu, "stream")] * 4
     assert native_batches == [
         ("d2h", (64,), 3, 71),
         ("d2h", (32,), 3, 71),

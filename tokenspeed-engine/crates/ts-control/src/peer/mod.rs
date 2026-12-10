@@ -430,6 +430,13 @@ fn start_endpoint(
                                     queue.push_back((Instant::now(), message));
                                     versioned_wake.notify();
                                 }
+                            } else {
+                                tracing::debug!(
+                                    kind = ?kind,
+                                    bytes = payload.len(),
+                                    version = payload.get(1),
+                                    "dropped unrecognized or cross-version peer v1 frame"
+                                );
                             }
                         }
                         continue;
