@@ -376,7 +376,7 @@ executable and only refreshes apt metadata and installs `ninja-build` when it is
 missing. This keeps source checkouts independently installable without making
 every ephemeral GPU runner wait on package mirrors before installation.
 
-For model evaluation and performance jobs, the reusable PR task workflow puts
+For model evaluation and performance jobs, the `run-arc` and `run-npu` actions put
 uv's cache in `.uv-cache` under the job's work directory, overriding an inherited
 shared uv cache. The existing always-run work-directory cleanup removes this
 general task cache on success or failure. EvalScope downloads use the dedicated
