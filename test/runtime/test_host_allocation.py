@@ -297,14 +297,26 @@ class _MockCudaRegistration:
         self.releases = []
         self.register_status = lambda address, size: 0
         self.unregister_status = 0
+        self.last_error = 0
 
     def cudaHostRegister(self, address, size, flags):
+        assert self.last_error == 0
         self.registrations.append((address, size))
-        return _CudaStatus(self.register_status(address, size))
+        status = self.register_status(address, size)
+        if status:
+            self.last_error = status
+        return _CudaStatus(status)
 
     def cudaHostUnregister(self, address):
         self.releases.append(address)
+        if self.unregister_status:
+            self.last_error = self.unregister_status
         return _CudaStatus(self.unregister_status)
+
+    def cudaGetLastError(self):
+        status = self.last_error
+        self.last_error = 0
+        return _CudaStatus(status)
 
 
 @pytest.fixture
@@ -347,7 +359,12 @@ def test_register_retries_with_backoff_and_aligned_smaller_chunks(
     chunk = 5 * alignment
     size = chunk + page_stride
     delays = []
-    monkeypatch.setattr(host_allocation, "sleep", delays.append)
+
+    def sleep(delay):
+        assert cuda_registration.last_error == 0
+        delays.append(delay)
+
+    monkeypatch.setattr(host_allocation, "sleep", sleep)
     cuda_registration.register_status = lambda address, size: 2 if size == chunk else 0
 
     buffer = allocate_host_buffer(
@@ -359,6 +376,7 @@ def test_register_retries_with_backoff_and_aligned_smaller_chunks(
         chunk_alignment_bytes=alignment,
     )
     start = buffer.data_ptr()
+    assert cuda_registration.last_error == 0
     assert delays == [0.25, 1.0]
     assert cuda_registration.registrations == [
         (start, chunk),
@@ -412,6 +430,7 @@ def test_register_failure_reports_numeric_code_and_unwinds(
         [(second, chunk)] * 3 + [(second, mmap.PAGESIZE)] * 3
     )
     assert cuda_registration.releases == [first]
+    assert cuda_registration.last_error == 0
 
 
 def test_unregister_failure_reports_numeric_code(cuda_registration):
@@ -431,6 +450,7 @@ def test_unregister_failure_reports_numeric_code(cuda_registration):
             RuntimeError, match=r"cudaHostUnregister.*status=713 \(cudaError\.\?\?\?\)"
         ):
             owner.close()
+        assert cuda_registration.last_error == 0
     finally:
         cuda_registration.unregister_status = 0
         owner.close()
@@ -476,7 +496,8 @@ def test_registered_host_prefault_is_serialized_by_numa_node(
 
     def register_status(address, size):
         assert numa_policy == [numa_node]
-        assert_locked(node_lock)
+        with node_lock.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert_locked(cuda_lock)
         assert faulted == [(address, size)]
         assert ctypes.string_at(address, size) == bytes([37]) * size

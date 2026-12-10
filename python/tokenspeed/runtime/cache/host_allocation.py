@@ -30,6 +30,7 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from functools import cache
 from time import sleep
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
@@ -46,6 +47,30 @@ _HOST_REGISTER_RETRY_DELAYS = (0.25, 1.0)
 
 # Keep mappings alive if CUDA refuses to release their registrations.
 _failed_registrations: list[mmap.mmap] = []
+
+
+@cache
+def _find_cuda_get_last_error():
+    try:
+        return ctypes.CDLL(None).cudaGetLastError
+    except (AttributeError, OSError):
+        pass
+    try:
+        return ctypes.CDLL(
+            ctypes.util.find_library("cudart") or "libcudart.so"
+        ).cudaGetLastError
+    except (AttributeError, OSError):
+        return None
+
+
+def _clear_cuda_last_error(runtime) -> None:
+    """Keep a handled registration failure out of the next launch check."""
+    if hasattr(runtime, "cudaGetLastError"):
+        runtime.cudaGetLastError()
+    else:
+        get_last_error = _find_cuda_get_last_error()
+        if get_last_error is not None:
+            get_last_error()
 
 
 def host_register_enabled() -> bool:
@@ -156,11 +181,12 @@ def allocate_registered_host_buffer(
         if prefault
         else nullcontext()
     )
-    with lock, pages_on_node(numa_node):
-        backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
-        if prefault:
-            address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
-            ctypes.memset(address, 0, len(backing))
+    with pages_on_node(numa_node):
+        with lock:
+            backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
+            if prefault:
+                address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
+                ctypes.memset(address, 0, len(backing))
         backing.register(
             register_chunk_bytes,
             serialize=serialize,
@@ -305,6 +331,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                         self._registered.append(pointer + offset)
                         offset += size
                         continue
+                    _clear_cuda_last_error(self._runtime)
                     error = (
                         f"cudaHostRegister failed on device {self._device}: "
                         f"offset={offset}, bytes={size}, total={len(self)}, "
@@ -339,6 +366,7 @@ class _RegisteredHostBuffer(mmap.mmap):
         for delay in _HOST_REGISTER_RETRY_DELAYS:
             if int(result) not in _RETRYABLE_HOST_REGISTER_ERRORS:
                 break
+            _clear_cuda_last_error(self._runtime)
             sleep(delay)
             result = self._runtime.cudaHostRegister(address, size, 0)
         return result
@@ -352,6 +380,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                 pointer = self._registered[-1]
                 result = self._runtime.cudaHostUnregister(pointer)
                 if int(result):
+                    _clear_cuda_last_error(self._runtime)
                     raise RuntimeError(
                         f"cudaHostUnregister failed: status={int(result)} ({result})"
                     )

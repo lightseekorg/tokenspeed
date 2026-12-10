@@ -22,9 +22,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "cache/prefix/segmented_location_index.h"
 #include "integration_test_helper.h"
 #include "scheduler/capacity_model.h"
 
@@ -88,6 +90,27 @@ void ExpectHistoryPages(const ForwardBatch& batch, std::int32_t usable_pages) {
         EXPECT_GE(page, 1);
         EXPECT_LE(page, usable_pages);
     }
+}
+
+TEST(IndependentPoolTest, LocationIndexUsesOnlyItsIndependentParent) {
+    constexpr std::int32_t shared_parents = 1 << 16;
+    constexpr std::int32_t independent_pages = 1 << 16;
+    BlockPool pool{shared_parents, {1}};
+    pool.RegisterIndependentGroup(kHostGroup, independent_pages);
+    SegmentedLocationIndex<int> index{pool.Packing(kHostGroup), pool.LocationParentCount(kHostGroup), 0,
+                                      pool.FirstLocationParentId(kHostGroup)};
+    const CacheBlockLocation first{shared_parents + 1, 0};
+    const CacheBlockLocation last{shared_parents + 1, independent_pages - 1};
+    index.Set(first, 11);
+    index.Set(last, 17);
+    EXPECT_EQ(index.DirectoryCount(), 1u);
+    EXPECT_EQ(index.Find(first), 11);
+    EXPECT_EQ(index.Find(last), 17);
+    EXPECT_EQ(index.Find({1, 0}), 0);
+    EXPECT_EQ(index.Find({shared_parents, 0}), 0);
+    EXPECT_EQ(index.Find({shared_parents + 2, 0}), 0);
+    EXPECT_THROW(index.Set({1, 0}, 23), std::runtime_error);
+    EXPECT_THROW(index.Set({shared_parents, 0}, 23), std::runtime_error);
 }
 
 TEST(IndependentPoolTest, HostCapacityDoesNotChangeGpuParentsOrPageIds) {

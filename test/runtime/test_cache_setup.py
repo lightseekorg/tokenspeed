@@ -44,6 +44,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_context_field,
@@ -53,6 +54,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecip
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.capacity import (
     local_cache_capacity,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import OrdinaryRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     pack,
@@ -68,6 +70,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
 from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 register_cuda_ci(
     est_time=10,
@@ -205,6 +208,49 @@ def _mha_config() -> AttnConfig:
         cache_layer_types=(),
     )
     return AttnConfig(components=(spec,), **_model_wide_kwargs())
+
+
+@pytest.mark.parametrize("probe_batch_rows,expected_parents", [(None, 4), (2, 2)])
+def test_recipe_sizes_an_all_independent_layout(probe_batch_rows, expected_parents):
+    class IndependentRecipe(OrdinaryRecipe):
+        @property
+        def num_target_layers(self):
+            return 1
+
+        def offload_policy(self):
+            ((group, fields),) = self.groups()
+            return KVOffloadPolicy(
+                field_ids=tuple(field.field_id for field in fields),
+                hot_tokens=64,
+                reserved_tokens=4,
+                topk=16,
+                queries=1,
+                host_budget_bytes=8192,
+                overlap=True,
+                cyclic_tokens=0,
+                selection_consumers=(),
+                independent_group_ids=(group.group_id,),
+            )
+
+    recipe = IndependentRecipe(
+        family="mha",
+        server_args=ServerArgs(
+            model="unused", device="cpu", max_total_tokens=256, chunked_prefill_size=64
+        ),
+        model_config=None,
+        attn_config=_mha_config(),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 20,
+        probe_batch_rows=probe_batch_rows,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    spec = recipe.setup().spec
+    assert spec.memory_plan.num_lcm_blocks == expected_parents
+    assert spec.memory_plan.group(FULL_ATTENTION).independent
+    assert spec.storage_plan.device_history_bytes == 0
+    assert spec.token_capacity == expected_parents * 64
 
 
 @pytest.mark.parametrize(

@@ -449,9 +449,43 @@ def test_independent_host_budget_does_not_limit_device_parents():
         independent_offload_page_counts(layout, replace(cfg, field_ids=("device",)))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires pinned host memory")
+def test_independent_host_arena_uses_pinned_allocator_without_nvidia_cuda(monkeypatch):
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    layout, groups, cfg = independent_geometry()
+    plan = layout.bind(2, independent_group_page_counts={"history": 5})
+    storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
+    assert storage.register_host
+    zeros = torch.zeros
+    pinned_allocations = []
+
+    def zeros_without_pinning(*size, pin_memory=False, **kwargs):
+        if pin_memory:
+            assert kwargs["device"] == "cpu"
+            pinned_allocations.append(size)
+        return zeros(*size, **kwargs)
+
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "zeros", zeros_without_pinning)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+
+    arena = CacheArena(
+        plan, device="cpu", cache_group_specs=groups, storage_plan=storage
+    )
+    assert pinned_allocations == [(storage.host_bytes,)]
+    assert arena.field("host").shape == (5 * 8, 32)
+
+
 def test_independent_host_arena_binds_sparse_rows():
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+        pytest.skip("sparse KV offload CuTe kernels require NVIDIA SM90+")
 
     layout, groups, cfg = independent_geometry()
     cfg = replace(cfg, host_budget_bytes=4096)

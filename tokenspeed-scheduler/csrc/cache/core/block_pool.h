@@ -179,6 +179,13 @@ public:
     bool IsIndependentGroup(std::uint32_t group_id) const noexcept {
         return placement(group_id).independent != nullptr;
     }
+    std::int32_t FirstLocationParentId(std::uint32_t group_id) const noexcept {
+        const auto& group = placement(group_id);
+        return group.independent ? group.independent->location_parent : 1;
+    }
+    std::int32_t LocationParentCount(std::uint32_t group_id) const noexcept {
+        return IsIndependentGroup(group_id) ? 1 : num_lcm_blocks_;
+    }
     std::int32_t MaxLocationParentId(std::uint32_t group_id) const noexcept {
         const auto& group = placement(group_id);
         return group.independent ? group.independent->location_parent : num_lcm_blocks_;

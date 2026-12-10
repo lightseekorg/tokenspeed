@@ -983,10 +983,14 @@ pub(crate) mod tests {
             0x1000 + 512
         );
         assert_eq!(
-            independent.field_page_byte_offset("layer.0.kv", 63).unwrap(),
+            independent
+                .field_page_byte_offset("layer.0.kv", 63)
+                .unwrap(),
             512 + 63 * 32
         );
-        assert!(independent.field_page_byte_offset("layer.0.kv", 64).is_err());
+        assert!(independent
+            .field_page_byte_offset("layer.0.kv", 64)
+            .is_err());
     }
 
     #[test]

@@ -1117,7 +1117,8 @@ private:
     };
 
     struct CacheEntries {
-        CacheEntries(std::int32_t packing, std::int32_t parents) : by_location{packing, parents, entries.end()} {}
+        CacheEntries(std::int32_t packing, std::int32_t parents, std::int32_t first_parent)
+            : by_location{packing, parents, entries.end(), first_parent} {}
         // The entry list allocates from entry_memory, the order indices and
         // lookup tables point into the list, and cursors and common peers
         // point at this object: it never copies or moves.
@@ -1299,7 +1300,8 @@ private:
         }
         return *cache_entries_by_pool_
                     .emplace_back(&pool, std::make_unique<CacheEntries>(pool.Packing(group_id_),
-                                                                        pool.MaxLocationParentId(group_id_)))
+                                                                        pool.LocationParentCount(group_id_),
+                                                                        pool.FirstLocationParentId(group_id_)))
                     .second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {

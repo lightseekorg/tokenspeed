@@ -26,6 +26,7 @@ placement describes authoritative storage and never creates an L2 owner.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from math import lcm, prod
 from typing import TYPE_CHECKING, Literal
@@ -196,18 +197,23 @@ def compute_offload_capacity(
     max_lcm_blocks: int,
     probe_lcm_blocks: int | None,
     device: torch.device | str | None = None,
+    independent_group_page_counts: Mapping[str, int] | None = None,
 ) -> tuple[int, KVOffloadConfig]:
     """Compute history capacity after reserving every configured hot partition.
 
     Request-slot ownership grants a complete hot partition, including during
     PD landing. Insufficient memory is a startup error, never a lower implicit
     concurrency limit. Probe and final rebind use the same fixed hot geometry.
+    Supply independent page counts if the caller has already budgeted them.
 
     Returns the history LCM block count (excluding the null parent) and the
     offload configuration with page-aligned device rows. No buffers are allocated.
     """
-    independent = independent_offload_page_counts(layout, offload)
-    unit_plan = layout.bind(1, independent_group_page_counts=independent)
+    if independent_group_page_counts is None:
+        independent_group_page_counts = independent_offload_page_counts(layout, offload)
+    unit_plan = layout.bind(
+        1, independent_group_page_counts=independent_group_page_counts
+    )
     unit = plan_cache_storage(unit_plan, group_specs, offload=offload, device=device)
     specs = {s.group_id: s for s in group_specs}
     alignment = lcm(
@@ -223,7 +229,7 @@ def compute_offload_capacity(
         for w in unit.workspaces
     )
     device_parent = unit.device_history_bytes // 2
-    host_parent = 0 if independent else unit.host_bytes // 2
+    host_parent = 0 if independent_group_page_counts else unit.host_bytes // 2
     rows = ((offload.minimum_device_rows + alignment - 1) // alignment) * alignment
     if rows > 2**63:
         raise ValueError("KV offload fixed hot row IDs must fit int64")

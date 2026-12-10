@@ -174,6 +174,7 @@ class CacheRecipe(ABC):
         probe_parents = None
         if self.probe_batch_rows is not None:
             probe_parents = max(
+                1,
                 self.probe_batch_rows,
                 self.parents_needed(layout, 1),
                 sum(
@@ -223,6 +224,7 @@ class CacheRecipe(ABC):
                     ),
                     probe_lcm_blocks=probe_parents,
                     device=offload_device,
+                    independent_group_page_counts=independent_counts,
                 )
             elif probe_parents is not None:
                 local_limit = probe_parents
@@ -638,9 +640,12 @@ class CacheRecipe(ABC):
     def _max_packing(self, layout: CacheLayout) -> int:
         """Virtual CacheBlocks per parent of the most finely packed group."""
         return max(
-            count * self._shard_counts[group_id]
-            for group_id, count in layout.group_packing
-            if group_id not in self.independent_group_ids
+            (
+                count * self._shard_counts[group_id]
+                for group_id, count in layout.group_packing
+                if group_id not in self.independent_group_ids
+            ),
+            default=1,
         )
 
     # ------------------------------------------------------------------

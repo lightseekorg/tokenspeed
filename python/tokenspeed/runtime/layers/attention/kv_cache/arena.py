@@ -224,7 +224,9 @@ class CacheArena:
         host_regions = tuple(
             r for r in self.storage_plan.regions if r.placement == "host"
         )
-        register_host = self.storage_plan.register_host
+        register_host = (
+            self.storage_plan.register_host and torch.version.cuda is not None
+        )
         host_page_strides = {}
         if register_host:
             # The storage planner ensures one contiguous field per Host plane.

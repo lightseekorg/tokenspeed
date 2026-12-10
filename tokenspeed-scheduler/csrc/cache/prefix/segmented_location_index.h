@@ -44,11 +44,12 @@ namespace tokenspeed {
 template <typename T>
 class SegmentedLocationIndex {
 public:
-    SegmentedLocationIndex(std::int32_t packing, std::int32_t parents, T empty)
-        : packing_{packing}, parents_{parents}, empty_{empty} {}
+    SegmentedLocationIndex(std::int32_t packing, std::int32_t parents, T empty, std::int32_t first_parent = 1)
+        : packing_{packing}, parents_{parents}, first_parent_{first_parent}, empty_{empty} {}
 
     // Locations per LCM parent.
     std::int32_t Packing() const noexcept { return packing_; }
+    std::size_t DirectoryCount() const noexcept { return directories_.size(); }
 
     // The entry at `location`, or the empty value.
     T Find(CacheBlockLocation location) const noexcept {
@@ -118,16 +119,17 @@ private:
         std::size_t size{0};
     };
     bool valid(CacheBlockLocation location) const noexcept {
-        return location.lcm_block_id > 0 && location.lcm_block_id <= parents_ && location.slot_index >= 0 &&
-               location.slot_index < packing_;
+        return location.lcm_block_id >= first_parent_ && location.lcm_block_id - first_parent_ < parents_ &&
+               location.slot_index >= 0 && location.slot_index < packing_;
     }
     std::size_t offset(CacheBlockLocation location) const noexcept {
-        return static_cast<std::size_t>(location.lcm_block_id - 1) * static_cast<std::size_t>(packing_) +
+        return static_cast<std::size_t>(location.lcm_block_id - first_parent_) * static_cast<std::size_t>(packing_) +
                static_cast<std::size_t>(location.slot_index);
     }
 
     std::int32_t packing_;
     std::int32_t parents_;
+    std::int32_t first_parent_;
     T empty_;
     std::vector<std::unique_ptr<Directory>> directories_;
 };
