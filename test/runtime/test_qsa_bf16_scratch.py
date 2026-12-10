@@ -255,7 +255,7 @@ def _recipe(
         overlap_schedule_depth=0,
     )
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "0")
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0")
         return recipe_class(**recipe_args)
 
 

@@ -134,14 +134,14 @@ def _load_config(path, *, multimodal: bool, ple: bool, device: str):
 def test_qwen4_moe_routes_gdn_qsa_and_ple_cache(
     tmp_path, multimodal, monkeypatch, flat_kv_env, flat_kv
 ):
-    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "0" if flat_kv else "1")
+    monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0" if flat_kv else "1")
     args, model_config = _load_config(
         tmp_path, multimodal=multimodal, ple=True, device="cpu"
     )
     if flat_kv_env is None:
-        monkeypatch.delenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", raising=False)
+        monkeypatch.delenv("TOKENSPEED_QWEN_FLAT_KV", raising=False)
     else:
-        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", flat_kv_env)
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", flat_kv_env)
     attn_config = _create_attn_config(args, model_config)
     profile = _resolve_attn_side(model_config, requested_backend=args.attention_backend)
     softmax = attn_config.component(SoftmaxAttnConfig)

@@ -35,7 +35,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
 def make_qwen4_exp_recipe(*, flat_kv: bool, **kwargs) -> Qwen4ExpRecipe:
     """Select the layout for recipe construction and restore the environment."""
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "1" if flat_kv else "0")
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1" if flat_kv else "0")
         return Qwen4ExpRecipe(**kwargs)
 
 

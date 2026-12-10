@@ -31,6 +31,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
     STATE_LAYER_TYPES,
 )
+from tokenspeed.runtime.utils.env import envs
 
 _QWEN_GDN_PREFIX_GRANULARITY = 128
 
@@ -40,7 +41,7 @@ class QwenGDNRecipe(CacheRecipe):
 
     The full-history group includes the independent MTP layers. State layers
     are distributed round-robin across the existing checkpoint groups.
-    Their fields and the K/V fields share a FlatKV plane in each stage.
+    Their fields and the K/V fields share a FlatKV plane in each stage by default.
     """
 
     family = "qwen_gdn"
@@ -48,6 +49,10 @@ class QwenGDNRecipe(CacheRecipe):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
+        self._uses_flat_kv: bool = (
+            self.family in ("qwen_gdn", "qwen4_exp")
+            and envs.TOKENSPEED_QWEN_FLAT_KV.get()
+        )
         self._retained_replay_bytes: int | None = None
         if self.attn_config.kv_cache_mxfp8 and not self.uses_flat_kv:
             raise RuntimeError(
@@ -73,7 +78,7 @@ class QwenGDNRecipe(CacheRecipe):
     @property
     @override
     def uses_flat_kv(self) -> bool:
-        return self.family == "qwen_gdn"
+        return self._uses_flat_kv
 
     # ---- layer vocabulary ----
 

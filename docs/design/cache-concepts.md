@@ -2584,9 +2584,9 @@ field geometry, strides and block-size limits, and the profiled byte budget
 still bounds capacity. Grouping, packing, and allocation are unchanged.
 
 Qwen3.5 and Qwen3.8 keep one full-history group for target and draft K/V.
-They distribute state layers round-robin, with as many SSM states per group
-as there are K/V fields of the target and byte-matching draft layers.
-FlatKV packs these groups into one plane per stage (`recipes/qwen35.py`).
+They distribute state layers round-robin across checkpoint groups. In the
+plane-based layout, each group holds as many SSM states as there are K/V
+fields in the target and byte-matching draft layers (`recipes/qwen35.py`).
 Nemotron-H's Mamba2 runs are four or five layers long, so its recipe splits
 the attention layers into two KV groups and balances their segment-based
 planes against the SSM states (`recipes/mamba2.py`). The convolution planes

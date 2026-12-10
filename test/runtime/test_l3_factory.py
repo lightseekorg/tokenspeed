@@ -316,9 +316,9 @@ def test_settings_ignore_flat_kv_flag_for_an_unchanged_layout(
     construction, monkeypatch
 ):
     args, model, _, factory_kwargs = construction
-    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "1")
+    monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1")
     with_flat_kv = l3_settings(args, model, None, **factory_kwargs)
-    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "0")
+    monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0")
     without_flat_kv = l3_settings(args, model, None, **factory_kwargs)
     assert with_flat_kv.deployment_id == without_flat_kv.deployment_id
 
@@ -350,7 +350,7 @@ def test_qwen4_flat_and_ordinary_layouts_have_distinct_namespaces(
         )
         signature = cache_layout_signature(layout, cache_dtype="bfloat16")
         for flag in (False, True):
-            monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_FLAT_KV", "1" if flag else "0")
+            monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1" if flag else "0")
             identities[flat, flag] = storage_deployment_id(
                 "qwen4-exp-test",
                 revision="checkpoint",

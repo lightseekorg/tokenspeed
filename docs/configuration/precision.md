@@ -35,7 +35,8 @@ them in separate planes.
 
 For dense Qwen MHA/GQA, FlatKV stores MXFP8 scales on a separate plane with the
 same atom page IDs as K/V. The reader requires SM100, block-scaled FA4, 128-wide
-KV heads, and 128-token kernel pages.
+KV heads, and 128-token kernel pages. The Qwen GDN and Qwen4-Exp cache recipes
+require FlatKV for MXFP8 target K/V.
 
 ## Qwen FP8 attention projections
 

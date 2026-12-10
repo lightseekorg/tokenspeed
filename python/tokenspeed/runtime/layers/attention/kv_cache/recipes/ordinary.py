@@ -64,6 +64,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     layer_attn_kind_windows,
     layer_group_ids,
 )
+from tokenspeed.runtime.utils.env import envs
 
 # The identity grain when no kernel needs a wider page: a flexible kernel runs
 # at the block span, and 64 tokens is the page of the fixed-page MHA, MLA and
@@ -322,17 +323,18 @@ class OrdinaryRecipe(CacheRecipe):
 
 
 class QwenMHARecipe(OrdinaryRecipe):
-    """The ordinary MHA groups used by Qwen decoders with FlatKV storage."""
+    """The ordinary MHA groups used by Qwen decoders."""
 
     family = "qwen_mha"
 
     def __init__(self, **kwargs) -> None:
         super().__init__(family=self.family, **kwargs)
+        self._uses_flat_kv: bool = envs.TOKENSPEED_QWEN_FLAT_KV.get()
 
     @property
     @override
     def uses_flat_kv(self) -> bool:
-        return True
+        return self._uses_flat_kv
 
 
 def _config_group_ids(config, num_layers: int) -> tuple[str, ...]:

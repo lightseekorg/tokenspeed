@@ -229,5 +229,5 @@ explicit strides. No KV gather is introduced.
 
 This layout requires uniform K/V heads within each compute view. QSA supports
 BF16, FP8 and NVFP4 KV formats. Under pipeline parallelism, each prefill stage
-owns its local FlatKV plane. Set `TOKENSPEED_QWEN4_EXP_FLAT_KV=0` before startup
+owns its local FlatKV plane. Set `TOKENSPEED_QWEN_FLAT_KV=0` before startup
 to select the plane-based layout. L3 compatibility follows the selected layout.

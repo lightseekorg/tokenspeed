@@ -50,6 +50,15 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
+@pytest.fixture(params=[True, False], ids=["default-flat", "plane-based"])
+def flat_kv(request, monkeypatch):
+    if request.param:
+        monkeypatch.delenv("TOKENSPEED_QWEN_FLAT_KV", raising=False)
+    else:
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0")
+    return request.param
+
+
 def build_qwen_cache(
     model_dir, config, *, device, kv_dtype, speculative_algorithm, enable_memory_saver
 ):
@@ -121,8 +130,8 @@ def qwen_gdn_config(*, full_attention_interval: int):
         (Qwen3MoeConfig, "Qwen3MoeForCausalLM", "mxfp8"),
     ],
 )
-def test_qwen_mha_window_and_full_history_write_flat_kv(
-    tmp_path, config_cls, architecture, kv_dtype
+def test_qwen_mha_window_and_full_history_use_selected_layout(
+    tmp_path, config_cls, architecture, kv_dtype, flat_kv
 ):
     config = config_cls(
         architectures=[architecture],
@@ -145,9 +154,12 @@ def test_qwen_mha_window_and_full_history_write_flat_kv(
     )
     pool, router = built.token_to_kv_pool, built.attn_backend
     plan = pool.arena.plan
-    assert {plan.field(f"layer.{layer_id}.k").plane_id for layer_id in range(3)} == {
-        FLAT_KV_PLANE
-    }
+    k_planes = {plan.field(f"layer.{layer_id}.k").plane_id for layer_id in range(3)}
+    if flat_kv:
+        assert k_planes == {FLAT_KV_PLANE}
+    else:
+        assert FLAT_KV_PLANE not in k_planes
+        assert len(k_planes) > 1
     router.init_cuda_graph_state(1)
     blocks = dict(zip(router.group_ids, (1, 2), strict=True))
     lengths = torch.tensor([1], dtype=torch.int32, device="cuda")
@@ -204,7 +216,9 @@ def test_qwen_mha_window_and_full_history_write_flat_kv(
 
 
 @pytest.mark.parametrize("full_attention_interval", [1, 4], ids=["full", "gdn"])
-def test_qwen_mtp_keeps_distinct_fields_on_flat_kv(tmp_path, full_attention_interval):
+def test_qwen_mtp_keeps_distinct_fields_in_selected_layout(
+    tmp_path, full_attention_interval, flat_kv
+):
     built = build_qwen_cache(
         tmp_path,
         qwen_gdn_config(full_attention_interval=full_attention_interval),
@@ -216,7 +230,8 @@ def test_qwen_mtp_keeps_distinct_fields_on_flat_kv(tmp_path, full_attention_inte
     target, draft = built.token_to_kv_pool, built.draft_token_to_kv_pool
     arena = target.arena
     assert draft.arena is arena
-    assert {plane.plane_id for plane in arena.plan.planes} == {FLAT_KV_PLANE}
+    planes = {plane.plane_id for plane in arena.plan.planes}
+    assert (FLAT_KV_PLANE in planes) == flat_kv
     target_layer_id = full_attention_interval - 1
     group_id = target.history_group_by_layer()[target_layer_id]
     assert draft.history_group_by_layer()[0] == group_id
@@ -239,7 +254,8 @@ def test_qwen_mtp_keeps_distinct_fields_on_flat_kv(tmp_path, full_attention_inte
         )
 
 
-def test_qwen_gdn_flat_kv_keeps_pd_checkpoint_groups_across_tp(tmp_path):
+def test_qwen_gdn_flat_kv_keeps_pd_checkpoint_groups_across_tp(tmp_path, monkeypatch):
+    monkeypatch.delenv("TOKENSPEED_QWEN_FLAT_KV", raising=False)
     target_path = tmp_path / "target"
     target = qwen_gdn_config(full_attention_interval=4)
     target.text_config.num_key_value_heads = 2
@@ -307,7 +323,9 @@ def test_qwen_gdn_flat_kv_keeps_pd_checkpoint_groups_across_tp(tmp_path):
         (Qwen3OmniMoeConfig, "Qwen3OmniMoeForConditionalGeneration"),
     ],
 )
-def test_qwen_multimodal_language_kv_uses_flat_kv(tmp_path, config_cls, architecture):
+def test_qwen_multimodal_language_kv_uses_selected_layout(
+    tmp_path, config_cls, architecture, flat_kv
+):
     config = config_cls(
         architectures=[architecture],
         thinker_config={
@@ -330,6 +348,7 @@ def test_qwen_multimodal_language_kv_uses_flat_kv(tmp_path, config_cls, architec
     )
     pool = built.token_to_kv_pool
     arena = pool.arena
-    assert {plane.plane_id for plane in arena.plan.planes} == {FLAT_KV_PLANE}
+    planes = {plane.plane_id for plane in arena.plan.planes}
+    assert (FLAT_KV_PLANE in planes) == flat_kv
     assert pool.get_key_buffer(1).data_ptr() == arena.field_address("layer.1.k")
     assert pool.get_key_buffer(1).is_contiguous()
