@@ -317,6 +317,27 @@ per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
 
+`cute_dsl_ll_broadcast` overwrites a tensor of whole 32-bit words on every
+rank with one root rank's, in place, through the same LL units: the root stores
+each unit into every peer's slot of the call's parity (one store through the
+multicast address where it maps), and each peer polls its own slot. A final
+unit of fewer than four words carries zeros past them. Since only the root
+stores, nothing a peer sends tells the root it finished reading: each peer
+acks the call (its count, released at system scope) into the root's workspace
+once all its CTAs have read, and the root's call `n` waits for every peer's
+ack of call `n - 1` after its stores, so call `n + 1` never overwrites a slot
+a peer still reads, while the wait stays off the peers' critical path. The
+state (`create_ll_broadcast_state`, collective, voted as above) holds its call
+count, peer addresses and acks in the head of its own symmetric workspace of
+`4 * cap_bytes` plus 128 bytes or more, and no other device memory.
+`AutoBackend` prepares one for the attention TP group (`prepare_broadcast`),
+sized for the sampler's packed verify outputs, and routes
+`broadcast_from_first_rank` calls that fit it there; larger calls and partial
+words keep the generic broadcast, as does the NCCL-only switch. On 8 GPUs over
+two nodes (212-SM GPUs), a captured 4352-byte broadcast behind a 1 us
+kernel takes about 4.2 us through multicast and 5.3 us with per-peer stores,
+where NCCL's takes 14 to 17 us.
+
 
 ## BF16 TP projections
 

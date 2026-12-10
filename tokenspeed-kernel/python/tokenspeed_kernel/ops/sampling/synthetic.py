@@ -21,6 +21,37 @@
 """Verify outputs of a synthetic acceptance length."""
 
 import torch
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+
+def sample_synthetic_targets(
+    target_probs: torch.Tensor,
+    lengths: torch.Tensor,
+    slots: torch.Tensor,
+    seeds: torch.Tensor,
+    frontiers: torch.Tensor,
+) -> torch.Tensor:
+    """Draw the target token at each synthetic acceptance cutoff.
+
+    Args:
+        target_probs: FP32 ``[rows, width, vocab]`` filtered probabilities.
+        lengths: ``[rows]`` acceptance lengths in ``[1, width]``.
+        slots: ``[rows]`` request-pool indices in target row order.
+        seeds: Pool-indexed int64 request seeds.
+        frontiers: Pool-indexed accepted input lengths before this forward.
+
+    Returns:
+        Int64 ``[rows]`` target token IDs, sampled with position-keyed
+        Gumbel-max. Zero-probability tokens cannot win.
+    """
+    kernel = select_kernel(
+        "sampling",
+        "synthetic_targets",
+        format_signature(probs=dense_tensor_format(target_probs.dtype)),
+        solution="torch" if target_probs.device.type == "cpu" else None,
+    )
+    return kernel(target_probs, lengths, slots, seeds, frontiers)
 
 
 def write_synthetic_verify_outputs(

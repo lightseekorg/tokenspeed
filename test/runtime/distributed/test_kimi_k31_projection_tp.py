@@ -36,7 +36,7 @@ sys.path.insert(0, str(_TEST_DIR))
 sys.path.insert(0, str(_TEST_DIR.parent))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=180, suite="runtime-2gpu")
+register_cuda_ci(est_time=180, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _forward(attention, comm, router, pool, hidden, prefix, counts, rank, decode):

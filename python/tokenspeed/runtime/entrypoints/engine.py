@@ -507,6 +507,11 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         finally:
             if scheduler_procs:
                 kill_process_tree(os.getpid(), include_parent=False)
+                # A prior join may have timed out before the hard kill. Reap
+                # the confirmed exits so HostProcess can retire live gauges.
+                deadline = time.monotonic() + _SCHEDULER_CLEANUP_JOIN_S
+                for proc in scheduler_procs:
+                    proc.join(timeout=max(0.0, deadline - time.monotonic()))
             for descendant in scheduler_descendants:
                 with contextlib.suppress(psutil.NoSuchProcess):
                     descendant.kill()

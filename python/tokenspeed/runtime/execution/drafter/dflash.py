@@ -1683,9 +1683,7 @@ class DFlash(BaseDrafter):
             )
 
         is_capturing = is_current_stream_capturing(block_positions.device)
-        # MLA block rows are all decode rows. Treating them as extends makes
-        # MLA backends slice the entire block out of their decode metadata.
-        metadata_num_extends = 0 if self.attention_kind == "kimi_mla" else bs
+        metadata_num_extends = self._block_num_extends(bs)
         if not is_capturing:
             # Same unified refresh the wrapper's decode path uses; a captured
             # graph instead re-derives the block-end seq_lens in-graph.
@@ -1820,6 +1818,12 @@ class DFlash(BaseDrafter):
                 hidden, self.block_ids_buf[:0], self.next_tokens_buf[:0], base_ctx=ctx
             )
 
+    def _block_num_extends(self, bs: int) -> int:
+        """The block forward's extend count, the same in every round."""
+        # MLA block rows are all decode rows. Treating them as extends makes
+        # MLA backends slice the entire block out of their decode metadata.
+        return 0 if self.attention_kind == "kimi_mla" else bs
+
     def _block_context(self, bs: int, num_extends: int) -> ForwardContext:
         """The block forward's context: ``bs`` requests of the draft query width."""
         return ForwardContext(
@@ -1917,18 +1921,14 @@ class DFlash(BaseDrafter):
     def _block_graphs_supported(self) -> bool:
         """Whether a pure extend round can replay its block draft as a graph.
 
-        The block rows of an MLA draft are decode rows whatever the round
+        The block forward reads the draft's decode metadata whatever the round
         (``_draft_native``), so one graph per request count serves every
         prefill round of that count. Every rank running the drafter's
         collectives must reach the same replay decision: attention DP decides
         per rank, and pipeline stages are not validated.
         """
         mapping = self.draft_model_runner.mapping
-        return (
-            self.attention_kind == "kimi_mla"
-            and mapping.attn.dp_size == 1
-            and mapping.pp_size == 1
-        )
+        return mapping.attn.dp_size == 1 and mapping.pp_size == 1
 
     @override
     def extend_graph_plan(
@@ -1987,12 +1987,13 @@ class DFlash(BaseDrafter):
         observer: AbstractContextManager[None],
     ) -> _BlockGraph:
         """Warm up and capture the block draft for ``bs`` requests."""
-        ctx = self._block_context(bs, 0)
+        ctx = self._block_context(bs, self._block_num_extends(bs))
         current_tokens = self.block_ids_buf[:bs, 0]
         cap = BreakableCapture(
             pool=self._block_graph_pool,
             stream=capture.stream,
             handoff_storage=self._block_graph_handoffs,
+            memory_saver_adapter=capture.memory_saver_adapter,
             run_segments_while_capturing=True,
         )
         cap.stream.wait_stream(torch.cuda.current_stream())
@@ -2031,7 +2032,7 @@ class DFlash(BaseDrafter):
             seq_lens_after,
             forward_mode=ForwardMode.DECODE,
             block_tables=self.round_block_tables,
-            num_extends=0,
+            num_extends=self._block_num_extends(bs),
             for_graph_replay=True,
         )
 

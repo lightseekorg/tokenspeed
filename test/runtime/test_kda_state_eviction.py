@@ -50,6 +50,7 @@ from test.runtime.conftest import (  # noqa: E402
     KIMI_STATE_GROUPS,
     requires_cuda,
 )
+from test.runtime.kda_torch_reference import kda_logical_conv
 from test.runtime.scheduler_driver import make_extend_result_event  # noqa: E402
 from test.runtime.test_kimi_k3_kda import (  # noqa: E402
     _LOWER_BOUND,
@@ -308,7 +309,12 @@ class _ScheduledKDA:
                         batch.execution_slots[0],
                     )
                     if component == "recurrent_state"
-                    else self.pool.get_component(layer, component)[state_block].clone()
+                    else kda_logical_conv(
+                        self.kernel.backend,
+                        layer,
+                        state_block,
+                        batch.execution_slots[0],
+                    )
                 )
             # Convolution stores raw projections, not the post-convolution
             # values. This independent check also detects a wrong read/write id.

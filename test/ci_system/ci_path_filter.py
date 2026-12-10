@@ -42,7 +42,8 @@ SHARED_DIRECTORIES = (
 )
 SHARED_FILES = frozenset(
     {
-        ".github/workflows/run-ci-task-matrix.yml",
+        ".github/workflows/ci-pipeline.yml",
+        ".github/workflows/ci-run-arc.yml",
     }
 )
 
@@ -110,6 +111,9 @@ RUNNER_GROUP_PATHS = {
     ".github/workflows/run-ut-pack.yml": frozenset({"nvidia-x86"}),
     ".github/workflows/run-slurm-ut-pack.yml": frozenset({"nvidia-x86"}),
     "test/ci/run_slurm.sh": frozenset({"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
+    ".github/workflows/ci-run-slurm.yml": frozenset(
+        {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}
+    ),
     "test/ci_system/slurm_submit.py": frozenset(
         {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}
     ),

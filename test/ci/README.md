@@ -65,7 +65,8 @@ NVIDIA kernel unit tests are split by path to keep individual jobs around
 | `part-v` | Remaining NVIDIA `ops/` tests |
 
 Parts ii–v run their test files in four pytest-xdist workers that share the
-GPU (`-n 4 --dist loadfile`), which keeps each file's tests in one worker.
+GPU (`-n 4`). The `--dist loadfile` option keeps each file's tests in one
+worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
@@ -87,12 +88,26 @@ once on the task's GPUs. A file that reads device-wide free memory, starts an
 engine (which sizes its cache from that memory and binds default ports), or
 asserts on timing registers `exclusive_gpu="<reason>"` and runs alone, before
 the shared files. A pre-commit check requires it for runtime tests that call
-`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`.
+`mem_get_info(` or start an engine through `WireDriver` or `RTRunner`. Files
+registering the same `exclusive_group` run one at a time, each next to other
+files; tests that start multi-process groups use `"process-groups"`, since two
+of them sharing the GPUs can cross rendezvous ports or time out a collective,
+and a pre-commit check requires it of them. Such files run their cases on
+ranks kept for the whole file (`RankWorkers` in
+`test/runtime/rank_workers_test_utils.py`): a new rank process spends seconds
+on imports and on compiling every kernel a case launches.
 `--runner-max-parallel-files PATTERN=N,...` sets the limit on runners whose
 `CI_RUNNER_LABEL` matches: `runtime-1gpu` runs 16 files on the Slurm nodes
 that host packed tasks, whose CPUs and host memory carry them, and
 `runtime-2gpu` runs serially on AMD, where concurrent two-rank tests have hung
 in Iris initialization.
+
+Each file's process, and every process it starts, gets `OMP_NUM_THREADS` set to
+`TEST_FILE_CPU_THREADS` (`test/ci_system/ci_utils.py`) unless the runner's
+environment sets it. PyTorch otherwise starts an intra-op thread per host core,
+and the small CPU tensor ops that runtime tests build fixtures and checkpoints
+from spend most of their time waking those threads, more so when files run side
+by side on a busy host.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
@@ -290,7 +305,7 @@ A reviewer can widen a pull request's tests. The `ci-full-tests` label turns
 off every changed-path narrowing (vendor path filtering, `ignore_changes`,
 and `changed_paths`), and each `CI-Extra-Changes: <path>` line in the description
 counts as a changed path, such as a kernel family directory whose tests should
-also run. The scan job reads both from the pull request
+also run. The scan or plan job reads both from the pull request
 (`test/ci_system/pr_test_scope.py`), so re-run the workflows after adding the
 label or editing the description.
 
@@ -431,17 +446,26 @@ The CI system derives `SM` from common runner label prefixes by default:
 override or extend the defaults for a single runner label.
 
 PR workflows split runner labels by vendor and host architecture. `NVIDIA
-B200 Tests` uses the `nvidia-x86` runner group, while the disabled `PR Test
-NVIDIA ARM` workflow uses the `nvidia-arm` runner group. The CI system
+B200 Tests` uses the `nvidia-x86` runner group, while the disabled `NVIDIA ARM
+Tests` workflow uses the `nvidia-arm` runner group. The CI system
 classifies GB300 as NVIDIA ARM, but no task YAML declares GB300, so it does
 not enter default CI matrices.
 
 ### Vendor path filtering
 
-Each vendor PR workflow starts with a `scan` job that classifies the changed
-files with `test/ci_system/ci_path_filter.py --runner-group <group>` and skips
-its GPU matrix jobs when nothing requires that runner group. The first
-matching rule decides (`ci_path_filter.py` holds the full lists):
+Each vendor PR workflow starts with a job that classifies the changed files
+with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
+matrix jobs when nothing requires that runner group. The per-commit test
+workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
+`NVIDIA GB300 Nightly Tests`, call the shared
+`.github/workflows/ci-pipeline.yml`, whose `plan` job runs
+`test/ci_system/plan.py --runner-group <group>`; those two have their own
+`scan` job. The pipeline's stage jobs run the tasks
+on ARC runner pods (`ci-run-arc.yml`), Ascend NPU runners
+(`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
+The Ascend workflows select with their own NPU manifest instead of the rules
+below. The first matching rule decides (`ci_path_filter.py` holds the full
+lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
@@ -535,7 +559,7 @@ discovers it as a dedicated `kernel-benchmark` stage and runs it without
 waiting for `AMD Tests`, so the benchmark starts alongside unit tests. A
 benchmark failure fails `AMD Kernel Benchmark`, not `AMD Tests`. Like the other
 PR test workflows, its `finish` job reports the `finish` check that the default
-branch requires. A failed benchmark, or a failed scan that keeps the benchmark
+branch requires. A failed benchmark, or a failed plan that keeps the benchmark
 from running, therefore blocks merging.
 
 Pull request runs compare the pull request's merge base with its head commit.
@@ -779,7 +803,7 @@ test is never rerun on another cluster. Reports retain the exact source SHA
 and effective GPU runner.
 
 B200 overflow expands each Slurm pack into independent tasks through
-`run-ci-task-matrix.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+`ci-run-arc.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
 Tasks keep their original selection, device count, source checkout and
 artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
 pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
@@ -835,9 +859,9 @@ thresholds.
 
 It runs automatically for relevant pushes to `main` and non-draft,
 same-repository pull requests. Manual dispatch selects the `manual` trigger.
-The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The dedicated
-Slurm scan clears `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS`, so the Kubernetes
-`gb200` exclusion does not disable these tasks. Closing a PR cancels its run.
+The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The shared
+pipeline does not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS` to its Slurm
+executor, so the Kubernetes `gb200` exclusion does not disable these tasks. Closing a PR cancels its run.
 The approved-PR and latest-main retry workflows also cover this workflow.
 
 `Slurm Dispatch` includes `slurm-gb200-4gpu` in its default bulk runners.
@@ -858,7 +882,7 @@ does not cancel a running run; only the newest waiting run is kept.
 Submission is fail-closed and requires the repository variable
 `TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED` to equal `true`. The dedicated
 switch is separate from `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS`: this workflow
-does not pass that variable to its matrix scan, so entries such as `gb300`
+does not pass that variable to its task plan, so entries such as `gb300`
 cannot filter the matrix here. During this workflow's
 bootstrap only, leave the switch unset. After dispatcher support reaches
 `main`, set it to `true` and re-run the merge commit's workflow.
