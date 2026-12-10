@@ -109,12 +109,18 @@ def _run(inputs, valid_blocks, write_block, live_rows=None):
 @pytest.mark.parametrize(
     "delta,write_block", [(False, False), (True, False), (False, True)]
 )
-def test_attn_res_candidate_tiles(valid_blocks, tokens, delta, write_block):
+# A drafter's AttnRes tap reads the mix without the output norm.
+@pytest.mark.parametrize("output_norm", [True, False])
+def test_attn_res_candidate_tiles(
+    valid_blocks, tokens, delta, write_block, output_norm
+):
     if valid_blocks == 11 and write_block:
         pytest.skip("at most 11 snapshots exist")
     inputs = _inputs(
         tokens, valid_blocks, delta=delta, write_block=write_block, seed=valid_blocks
     )
+    if not output_norm:
+        inputs["output_weight"] = None
     expected, expected_layer, expected_blocks = _reference(
         inputs, valid_blocks, write_block
     )
@@ -136,8 +142,9 @@ def _bits(tensor):
 @pytest.mark.parametrize(
     "delta,write_block", [(False, False), (True, False), (False, True)]
 )
+@pytest.mark.parametrize("output_norm", [True, False])
 def test_attn_res_padding_rows_store_the_zero_mix(
-    valid_blocks, tokens, delta, write_block
+    valid_blocks, tokens, delta, write_block, output_norm
 ):
     if valid_blocks == 11 and write_block:
         pytest.skip("at most 11 snapshots exist")
@@ -148,6 +155,8 @@ def test_attn_res_padding_rows_store_the_zero_mix(
     inputs["output_weight"] = torch.randn(
         HIDDEN, device="cuda", generator=torch.Generator(device="cuda").manual_seed(3)
     ).to(torch.bfloat16)
+    if not output_norm:
+        inputs["output_weight"] = None
     for live in sorted({tokens, tokens - 1, tokens // 2 + 1, 1, 0}):
         padded = {
             name: value.clone() if isinstance(value, torch.Tensor) else value
@@ -251,12 +260,15 @@ def _per_token(monkeypatch, inputs, valid_blocks):
 
 @pytest.mark.parametrize("valid_blocks,delta", _RING_CASES)
 @pytest.mark.parametrize("tokens", [512, 1000])
+@pytest.mark.parametrize("output_norm", [True, False])
 def test_attn_res_ring_matches_per_token_kernels(
-    monkeypatch, valid_blocks, delta, tokens
+    monkeypatch, valid_blocks, delta, tokens, output_norm
 ):
     # 1000 tokens leave the programs uneven shares of tokens.
     assert attn_res._ring_plan(tokens, HIDDEN, valid_blocks, delta, -1) is not None
     inputs = _ring_inputs(tokens, valid_blocks, delta, seed=valid_blocks)
+    if not output_norm:
+        inputs["output_weight"] = None
     per_token = {name: _clone(value) for name, value in inputs.items()}
     expected = _per_token(monkeypatch, per_token, valid_blocks)
     actual = _run(inputs, valid_blocks, False)
@@ -270,14 +282,17 @@ def _clone(value):
 
 
 @pytest.mark.parametrize("valid_blocks,delta", [(2, True), (4, False), (7, False)])
+@pytest.mark.parametrize("output_norm", [True, False])
 def test_attn_res_ring_padding_rows_store_the_zero_mix(
-    monkeypatch, valid_blocks, delta
+    monkeypatch, valid_blocks, delta, output_norm
 ):
     tokens = 600
     inputs = _ring_inputs(tokens, valid_blocks, delta, seed=valid_blocks + 7)
     inputs["output_weight"] = torch.randn(
         HIDDEN, device="cuda", generator=torch.Generator(device="cuda").manual_seed(3)
     ).to(torch.bfloat16)
+    if not output_norm:
+        inputs["output_weight"] = None
     for live in (tokens, tokens - 1, tokens // 2 + 1, 1, 0):
         padded = {name: _clone(value) for name, value in inputs.items()}
         padded["layer"][live:] = 0

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Fused Kimi K3 AttnRes mixing and output RMSNorm for gfx1250."""
+"""Fused Kimi K3 AttnRes mixing and optional output RMSNorm for gfx1250."""
 
 from __future__ import annotations
 
@@ -195,10 +195,11 @@ def _store_padding_row(
     HAS_DELTA: gl.constexpr,
     WRITE_BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    OUTPUT_NORM: gl.constexpr,
 ):
     """A padding row's stores, which its zero candidates and delta make: the
-    zero residual (and snapshot) and the zero mix times the output RMSNorm
-    weight, signed as the full mix rounds it."""
+    zero residual (and snapshot) and the zero mix, times the output RMSNorm
+    weight when there is one, signed as the full mix rounds it."""
     layout: gl.constexpr = gl.BlockedLayout([_WORDS], [32], [NUM_WARPS], [0])
     pairs = gl.arange(0, _BLOCK_P, layout=layout)
     mask = pairs < H // 2
@@ -215,13 +216,18 @@ def _store_padding_row(
             zero,
             zero,
         )
-    out_even, out_odd = _load_pairs(output_rms_weight, pairs, mask)
+    out_even = zero
+    out_odd = zero
+    if OUTPUT_NORM:
+        weight_even, weight_odd = _load_pairs(output_rms_weight, pairs, mask)
+        out_even = zero * weight_even
+        out_odd = zero * weight_odd
     _store_pairs(
         output,
         token * (stride_output_t // 2) + pairs,
         mask,
-        zero * out_even,
-        zero * out_odd,
+        out_even,
+        out_odd,
     )
 
 
@@ -269,6 +275,7 @@ def gluon_attn_res_fwd_gfx1250(
     OUTPUT_EPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     HAS_LIVE_ROWS: gl.constexpr = False,
+    OUTPUT_NORM: gl.constexpr = True,
 ):
     # One workgroup per token. The N - 1 snapshots form one [BLOCK_ROWS, H/2]
     # tile of BF16 pairs whose rows all live in the same lane: every load is
@@ -294,6 +301,7 @@ def gluon_attn_res_fwd_gfx1250(
                 HAS_DELTA,
                 WRITE_BLOCK,
                 NUM_WARPS,
+                OUTPUT_NORM,
             )
             return
     tile_layout: gl.constexpr = gl.BlockedLayout(
@@ -335,7 +343,8 @@ def gluon_attn_res_fwd_gfx1250(
             mask=pair_mask,
             other=0,
         )
-    out_even, out_odd = _load_pairs(output_rms_weight, pairs, pair_mask)
+    if OUTPUT_NORM:
+        out_even, out_odd = _load_pairs(output_rms_weight, pairs, pair_mask)
 
     prefix_even, prefix_odd = _unpack(prefix_words)
     if HAS_DELTA:
@@ -409,16 +418,19 @@ def gluon_attn_res_fwd_gfx1250(
     # Preserve the AttnRes BF16 boundary before output RMSNorm.
     mixed_even = mixed_even.to(gl.bfloat16).to(gl.float32)
     mixed_odd = mixed_odd.to(gl.bfloat16).to(gl.float32)
-    inverse_rms = gl.rsqrt(
-        gl.sum(mixed_even * mixed_even + mixed_odd * mixed_odd, axis=0) * (1.0 / H)
-        + OUTPUT_EPS
-    )
+    if OUTPUT_NORM:
+        inverse_rms = gl.rsqrt(
+            gl.sum(mixed_even * mixed_even + mixed_odd * mixed_odd, axis=0) * (1.0 / H)
+            + OUTPUT_EPS
+        )
+        mixed_even = mixed_even * inverse_rms * out_even
+        mixed_odd = mixed_odd * inverse_rms * out_odd
     _store_pairs(
         output,
         token * (stride_output_t // 2) + pairs,
         pair_mask,
-        mixed_even * inverse_rms * out_even,
-        mixed_odd * inverse_rms * out_odd,
+        mixed_even,
+        mixed_odd,
     )
 
 
@@ -448,6 +460,7 @@ def gluon_attn_res_staged_fwd_gfx1250(
     OUTPUT_EPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     HAS_LIVE_ROWS: gl.constexpr = False,
+    OUTPUT_NORM: gl.constexpr = True,
 ):
     # gluon_attn_res_fwd_gfx1250 with the token's snapshots staged in LDS by
     # one TDM load and read back in column chunks, once to score and once to
@@ -473,6 +486,7 @@ def gluon_attn_res_staged_fwd_gfx1250(
                 HAS_DELTA,
                 WRITE_BLOCK,
                 NUM_WARPS,
+                OUTPUT_NORM,
             )
             return
     NUM_BLOCKS: gl.constexpr = N - 1
@@ -537,14 +551,15 @@ def gluon_attn_res_staged_fwd_gfx1250(
                     other=0,
                 ),
             )
-        out_words += (
-            cdna5.buffer_load(
-                output_rms_weight.to(gl.pointer_type(gl.int32)),
-                pairs,
-                mask=mask,
-                other=0,
-            ),
-        )
+        if OUTPUT_NORM:
+            out_words += (
+                cdna5.buffer_load(
+                    output_rms_weight.to(gl.pointer_type(gl.int32)),
+                    pairs,
+                    mask=mask,
+                    other=0,
+                ),
+            )
 
     prefix_even = ()
     prefix_odd = ()
@@ -627,19 +642,26 @@ def gluon_attn_res_staged_fwd_gfx1250(
             .to(gl.bfloat16)
             .to(gl.float32)
         )
-        mixed_square += mix_even * mix_even + mix_odd * mix_odd
+        if OUTPUT_NORM:
+            mixed_square += mix_even * mix_even + mix_odd * mix_odd
         mixed_even += (mix_even,)
         mixed_odd += (mix_odd,)
-    inverse_rms = gl.rsqrt(gl.sum(mixed_square, axis=0) * (1.0 / H) + OUTPUT_EPS)
+    if OUTPUT_NORM:
+        inverse_rms = gl.rsqrt(gl.sum(mixed_square, axis=0) * (1.0 / H) + OUTPUT_EPS)
     for chunk in gl.static_range(CHUNKS):
         pairs = chunk * CHUNK + chunk_pairs
-        out_even, out_odd = _unpack(out_words[chunk])
+        store_even = mixed_even[chunk]
+        store_odd = mixed_odd[chunk]
+        if OUTPUT_NORM:
+            out_even, out_odd = _unpack(out_words[chunk])
+            store_even = store_even * inverse_rms * out_even
+            store_odd = store_odd * inverse_rms * out_odd
         _store_pairs(
             output,
             token * (stride_output_t // 2) + pairs,
             pairs < H // 2,
-            mixed_even[chunk] * inverse_rms * out_even,
-            mixed_odd[chunk] * inverse_rms * out_odd,
+            store_even,
+            store_odd,
         )
 
 
@@ -857,6 +879,7 @@ def gluon_attn_res_ring_fwd_gfx1250(
     NUM_WARPS: gl.constexpr,
     HOLD: gl.constexpr,
     HAS_LIVE_ROWS: gl.constexpr = False,
+    OUTPUT_NORM: gl.constexpr = True,
 ):
     # gluon_attn_res_staged_fwd_gfx1250's mix, token for token and bit for
     # bit, in persistent programs that load the next token's snapshots,
@@ -918,9 +941,12 @@ def gluon_attn_res_ring_fwd_gfx1250(
         )
         scorer_even += (res_even * score_even,)
         scorer_odd += (res_odd * score_odd,)
-        out_words += (
-            cdna5.buffer_load(output_rms_weight.to(gl.pointer_type(gl.int32)), pairs),
-        )
+        if OUTPUT_NORM:
+            out_words += (
+                cdna5.buffer_load(
+                    output_rms_weight.to(gl.pointer_type(gl.int32)), pairs
+                ),
+            )
     rows = gl.arange(0, BLOCK_ROWS, layout=row_layout)
 
     for token in range(first, tokens, programs):
@@ -940,6 +966,7 @@ def gluon_attn_res_ring_fwd_gfx1250(
                 HAS_DELTA,
                 WRITE_BLOCK,
                 NUM_WARPS,
+                OUTPUT_NORM,
             )
         else:
             following = token + programs
@@ -1053,7 +1080,8 @@ def gluon_attn_res_ring_fwd_gfx1250(
                     .to(gl.bfloat16)
                     .to(gl.float32)
                 )
-                mixed_square += mix_even * mix_even + mix_odd * mix_odd
+                if OUTPUT_NORM:
+                    mixed_square += mix_even * mix_even + mix_odd * mix_odd
                 mixed_even += (mix_even,)
                 mixed_odd += (mix_odd,)
                 if not HOLD and (
@@ -1074,18 +1102,24 @@ def gluon_attn_res_ring_fwd_gfx1250(
                         BLOCK_ROWS,
                         (chunk > SEGMENT_END_A) + (chunk > SEGMENT_END_B),
                     )
-            inverse_rms = gl.rsqrt(
-                gl.sum(mixed_square, axis=0) * (1.0 / H) + OUTPUT_EPS
-            )
+            if OUTPUT_NORM:
+                inverse_rms = gl.rsqrt(
+                    gl.sum(mixed_square, axis=0) * (1.0 / H) + OUTPUT_EPS
+                )
             for chunk in gl.static_range(CHUNKS):
                 pairs = chunk * CHUNK + chunk_pairs
-                out_even, out_odd = _unpack(out_words[chunk])
+                store_even = mixed_even[chunk]
+                store_odd = mixed_odd[chunk]
+                if OUTPUT_NORM:
+                    out_even, out_odd = _unpack(out_words[chunk])
+                    store_even = store_even * inverse_rms * out_even
+                    store_odd = store_odd * inverse_rms * out_odd
                 _store_pairs(
                     output,
                     token * (stride_output_t // 2) + pairs,
                     pairs < H // 2,
-                    mixed_even[chunk] * inverse_rms * out_even,
-                    mixed_odd[chunk] * inverse_rms * out_odd,
+                    store_even,
+                    store_odd,
                 )
     cdna5.tdm.async_wait(0)
 
@@ -1116,6 +1150,7 @@ def gluon_attn_res_ring_register_fwd_gfx1250(
     OUTPUT_EPS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     HAS_LIVE_ROWS: gl.constexpr = False,
+    OUTPUT_NORM: gl.constexpr = True,
 ):
     # gluon_attn_res_fwd_gfx1250's mix on its register tile, token for token
     # and bit for bit, in persistent programs: each token's snapshots,
@@ -1165,7 +1200,8 @@ def gluon_attn_res_ring_register_fwd_gfx1250(
     score_even, score_odd = _load_pairs(score_rms_weight, pairs, pair_mask)
     weight_even = res_even * score_even
     weight_odd = res_odd * score_odd
-    out_even, out_odd = _load_pairs(output_rms_weight, pairs, pair_mask)
+    if OUTPUT_NORM:
+        out_even, out_odd = _load_pairs(output_rms_weight, pairs, pair_mask)
     rows = gl.arange(0, BLOCK_ROWS, layout=row_layout)
 
     for token in range(first, tokens, programs):
@@ -1185,6 +1221,7 @@ def gluon_attn_res_ring_register_fwd_gfx1250(
                 HAS_DELTA,
                 WRITE_BLOCK,
                 NUM_WARPS,
+                OUTPUT_NORM,
             )
         else:
             following = token + programs
@@ -1279,17 +1316,20 @@ def gluon_attn_res_ring_register_fwd_gfx1250(
             # Preserve the AttnRes BF16 boundary before output RMSNorm.
             mixed_even = mixed_even.to(gl.bfloat16).to(gl.float32)
             mixed_odd = mixed_odd.to(gl.bfloat16).to(gl.float32)
-            inverse_rms = gl.rsqrt(
-                gl.sum(mixed_even * mixed_even + mixed_odd * mixed_odd, axis=0)
-                * (1.0 / H)
-                + OUTPUT_EPS
-            )
+            if OUTPUT_NORM:
+                inverse_rms = gl.rsqrt(
+                    gl.sum(mixed_even * mixed_even + mixed_odd * mixed_odd, axis=0)
+                    * (1.0 / H)
+                    + OUTPUT_EPS
+                )
+                mixed_even = mixed_even * inverse_rms * out_even
+                mixed_odd = mixed_odd * inverse_rms * out_odd
             _store_pairs(
                 output,
                 token * (stride_output_t // 2) + pairs,
                 pair_mask,
-                mixed_even * inverse_rms * out_even,
-                mixed_odd * inverse_rms * out_odd,
+                mixed_even,
+                mixed_odd,
             )
     cdna5.tdm.async_wait(0)
 
@@ -1349,7 +1389,7 @@ def attn_res_rmsnorm_gfx1250(
     res_weight: torch.Tensor,
     score_rms_weight: torch.Tensor,
     score_eps: float,
-    output_rms_weight: torch.Tensor,
+    output_rms_weight: torch.Tensor | None,
     output_eps: float,
     num_valid_blocks: int,
     delta: torch.Tensor | None = None,
@@ -1357,6 +1397,9 @@ def attn_res_rmsnorm_gfx1250(
     live_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mix AttnRes candidates and apply the following RMSNorm in one launch.
+
+    Without ``output_rms_weight`` the mixture itself is returned, rounded to
+    BF16 as the norm would read it.
 
     ``live_rows``, an int32 device count, marks the rows from it on as zero
     padding (zero residual, delta and snapshots): their workgroups store
@@ -1400,7 +1443,9 @@ def attn_res_rmsnorm_gfx1250(
         raise ValueError("gfx1250 AttnRes delta must match layer_residual")
     if layer_residual.stride(1) != 1 or block_residual.stride(2) != 1:
         raise ValueError("gfx1250 AttnRes requires a contiguous hidden dimension")
-    weights = (res_weight, score_rms_weight, output_rms_weight)
+    weights = (res_weight, score_rms_weight)
+    if output_rms_weight is not None:
+        weights += (output_rms_weight,)
     if any(
         w.dtype != torch.bfloat16 or w.shape != (hidden,) or w.stride(0) != 1
         for w in weights
@@ -1420,6 +1465,8 @@ def attn_res_rmsnorm_gfx1250(
         raise ValueError("gfx1250 AttnRes live_rows must be one int32 on the device")
 
     output = torch.empty_like(layer_residual)
+    output_norm = output_rms_weight is not None
+    output_weight = output_rms_weight if output_norm else res_weight
     ring = _ring_plan(
         tokens, hidden, num_valid_blocks, delta is not None, block_write_idx
     )
@@ -1431,7 +1478,7 @@ def attn_res_rmsnorm_gfx1250(
             block_residual,
             res_weight,
             score_rms_weight,
-            output_rms_weight,
+            output_weight,
             output,
             layer_residual if live_rows is None else live_rows,
             tokens,
@@ -1450,6 +1497,7 @@ def attn_res_rmsnorm_gfx1250(
             OUTPUT_EPS=output_eps,
             NUM_WARPS=_STAGED_NUM_WARPS,
             HAS_LIVE_ROWS=live_rows is not None,
+            OUTPUT_NORM=output_norm,
             num_warps=_STAGED_NUM_WARPS,
             **({} if hold is None else {"HOLD": hold}),
         )
@@ -1466,7 +1514,7 @@ def attn_res_rmsnorm_gfx1250(
         block_residual,
         res_weight,
         score_rms_weight,
-        output_rms_weight,
+        output_weight,
         output,
         layer_residual if live_rows is None else live_rows,
         0 if live_rows is None else _live_floor(tokens),
@@ -1485,6 +1533,7 @@ def attn_res_rmsnorm_gfx1250(
         OUTPUT_EPS=output_eps,
         NUM_WARPS=num_warps,
         HAS_LIVE_ROWS=live_rows is not None,
+        OUTPUT_NORM=output_norm,
         num_warps=num_warps,
     )
     return output
