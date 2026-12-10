@@ -1018,8 +1018,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 launch that starts from the rotated query; else None.
             engram_tail: Whether the launch writes the next layer's Engram
                 before its boundary (needs ``tail``, a layer packed with
-                ``engram`` and at most the Engram write's rows); False for
-                every other launch.
+                ``engram`` and at most ``_dsv41_layer.ENGRAM_MAX_ROWS``
+                rows); False for every other launch.
         """
         H = weights.dims.hidden
         part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
