@@ -110,7 +110,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
 
         self._defer_recurrent_state = defer_recurrent_state
-        self._history_capacity = linear_attn.gdn_history_capacity
+        self._history_capacity = linear_attn.history_capacity
         self._pending_state: GdnPendingState | None = None
         self._pending_slot_count = RequestSlotLayout(
             config.max_resident_requests

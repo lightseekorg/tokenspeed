@@ -47,6 +47,49 @@ def raw_metrics_enabled(args: ServerArgs) -> bool:
     )
 
 
+def parse_prefill_execution_time_new_tokens_buckets(
+    raw: str | list[int] | tuple[int, ...] | None,
+) -> list[int] | None:
+    """Parse and normalize positive integer upper bounds for new-token buckets."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",")]
+        if not parts or any(not part for part in parts):
+            raise ValueError(
+                "prefill_execution_time_new_tokens_buckets must be a comma-separated "
+                "list of positive integers"
+            )
+        try:
+            values = [int(part) for part in parts]
+        except ValueError as exc:
+            raise ValueError(
+                "prefill_execution_time_new_tokens_buckets must contain integers"
+            ) from exc
+    elif isinstance(raw, (list, tuple)):
+        if not raw:
+            raise ValueError(
+                "prefill_execution_time_new_tokens_buckets must not be empty"
+            )
+        values = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError(
+                    "prefill_execution_time_new_tokens_buckets must contain integers"
+                )
+            values.append(item)
+    else:
+        raise ValueError(
+            "prefill_execution_time_new_tokens_buckets must be a comma-separated "
+            "string or sequence of positive integers"
+        )
+    if any(value <= 0 for value in values):
+        raise ValueError(
+            "prefill_execution_time_new_tokens_buckets values must be positive"
+        )
+    return sorted(set(values))
+
+
 def resolve_metrics_options(args: ServerArgs) -> None:
     """Normalize CLI options without discovering or constructing plugins."""
     reporters = args.metrics_reporters
@@ -57,6 +100,11 @@ def resolve_metrics_options(args: ServerArgs) -> None:
     ):
         raise ValueError("metrics reporters must contain nonempty names")
     args.metrics_reporters = list(dict.fromkeys(reporters))
+    raw_buckets = args.prefill_execution_time_new_tokens_buckets
+    if raw_buckets is not None:
+        args.prefill_execution_time_new_tokens_buckets = (
+            parse_prefill_execution_time_new_tokens_buckets(raw_buckets)
+        )
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

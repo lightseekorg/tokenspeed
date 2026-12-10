@@ -48,7 +48,9 @@ from test.runtime.test_gdn_state_paging import (
 )
 
 from tokenspeed_kernel.ops.attention.gdn import (
+    GDN_CHAIN_VERIFY_MAX_TOKENS,
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
     gdn_replay_commit_supported,
     gdn_tree_verify_needs_node_states,
 )
@@ -315,6 +317,11 @@ def test_qwen_replay_commit_matches_per_position_scratch_fallback(state_dtype):
             [[-1, 0, 0, 1, 1, 2, 2, 3, 5], list(range(-1, 8))],
             [[0, 2, 5, 8], list(range(9))],
         ),
+        # A 32-node tree (chunked on gfx950): the branch 0 -> 2 -> 7 -> 22, and a whole chain.
+        (
+            [[-1] + [(t - 1) // 3 for t in range(1, 32)], list(range(-1, 31))],
+            [[0, 2, 7, 22], list(range(32))],
+        ),
     ),
 )
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
@@ -503,7 +510,7 @@ def test_gdn_backend_resolves_verify_state_path_from_the_kernel():
     )
 
 
-@pytest.mark.parametrize("draft_tokens", [3, GDN_TREE_VERIFY_CHUNKED_MAX_NODES])
+@pytest.mark.parametrize("draft_tokens", [3, GDN_CHAIN_VERIFY_MAX_TOKENS])
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
     """Unsupported WY geometry retains exact chain outputs and read-only state."""
@@ -524,11 +531,26 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
 
 
 @pytest.mark.parametrize(
-    ("draft_tokens", "node_states"), [(7, True), (8, False), (16, False), (17, True)]
+    "draft_tokens",
+    sorted(
+        {
+            GDN_TREE_VERIFY_CHUNKED_MIN_NODES - 1,
+            GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
+            16,
+            17,
+            GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+            GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1,
+        }
+    ),
 )
 def test_qwen_replay_tree_keeps_node_states_only_outside_the_chunked_sizes(
-    draft_tokens, node_states
+    draft_tokens,
 ):
+    node_states = not (
+        GDN_TREE_VERIFY_CHUNKED_MIN_NODES
+        <= draft_tokens
+        <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES
+    )
     conv, recurrent = _initial_pools()
     backend, _ = _make_backend(
         conv, recurrent, replay=True, draft_tree=True, draft_tokens=draft_tokens
