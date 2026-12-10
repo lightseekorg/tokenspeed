@@ -217,9 +217,8 @@ def test_attn_res_without_output_norm_matches_reference(
         num_valid_blocks=valid_blocks,
         block_write_idx=-1,
     )
-    # gfx1250's kernel fuses the output norm unconditionally.
     assert kernel.name == (
-        "gluon_attn_res_fwd_gfx950" if is_cdna4() else "torch_attn_res_fwd"
+        "gluon_attn_res_fwd_gfx950" if is_cdna4() else "gluon_attn_res_fwd_gfx1250"
     )
     actual = attn_res_fwd(layer, history, res_weight, score_weight)
     expected = torch_attn_res_fwd(
