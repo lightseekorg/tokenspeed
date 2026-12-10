@@ -108,8 +108,8 @@ def _up_base(dims: _dims.Dims, down_base: int) -> int:
     """The base of the MXFP4 M4 for M5 at ``down_base``: CTA 93 (its routed
     tasks then cover M5's CTAs), or later where the shared expert's tasks,
     which follow the routed ones and end last, would else take CTAs with an
-    M5 task and delay it."""
-    return max(93, down_base + dims.column_tasks - dims.top_k * dims.rank_blocks)
+    M5 task and delay it. The base wraps to the grid, as the tasks do."""
+    return max(93, down_base + dims.column_tasks - dims.top_k * dims.rank_blocks) % GRID
 
 
 def _tail(

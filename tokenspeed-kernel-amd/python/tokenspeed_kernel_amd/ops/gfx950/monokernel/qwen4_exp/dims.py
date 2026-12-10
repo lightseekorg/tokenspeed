@@ -34,10 +34,13 @@ hyper-connection streams, 128-wide Gated DeltaNet heads with a 4-tap conv,
 with 4-token blocks and a 512-block top-k, and the PLE block's 16 n-gram
 heads with a 9-tap state.
 
-:meth:`Dims.unsupported` states the geometries a stage's structure serves
+:meth:`Dims.unsupported` states the structural preconditions of the stages
 (task counts that fit the grid, tiles that divide a width, the MFMA rows of
-a head group, LDS layouts of powers of two). For any other geometry the
-kernel boundary's ``prepare_*`` returns None.
+a head group, LDS layouts of powers of two). These preconditions are
+necessary, and they are not sufficient: a geometry that meets them can still
+break a stage. So the method also refuses every geometry that is not in
+:data:`TESTED`, the checkpoints whose launches the tests compile and compare.
+For a refused geometry the kernel boundary's ``prepare_*`` returns None.
 """
 
 from __future__ import annotations
@@ -49,6 +52,15 @@ from tokenspeed_kernel_amd._triton import gl
 STREAMS = gl.constexpr(4)  # hyper-connection streams
 EPS = gl.constexpr(1e-6)  # RMS norm epsilon
 GRID = 256  # resident CTAs of a launch (one per CU)
+
+# The geometries the tests cover, by checkpoint: hidden, lowrank, experts,
+# top_k and inter, then the Gated DeltaNet key and value heads, then the
+# attention query and KV heads. A new checkpoint joins this table with its
+# geometry in the tests' reference geometries.
+TESTED = {
+    "Qwen3.8-Flash-Next": ((2560, 320, 512, 10, 640), (16, 48), (24, 2)),
+    "Qwen4-35B-A3B": ((2048, 256, 256, 8, 512), (16, 32), (16, 2)),
+}
 
 GDN_HEAD = 128  # Gated DeltaNet key and value head width
 QSA_HEAD = 256  # attention head width
@@ -182,16 +194,35 @@ class Dims:
         """Values of one n-gram head's table row (16 heads a row)."""
         return self.hidden // 16
 
+    def untested(self, kind: int, heads: tuple[int, int]) -> list[str]:
+        """The reason when no checkpoint of :data:`TESTED` has this geometry.
+
+        Args:
+            kind: The layer kind's entry of a :data:`TESTED` value: 1 for
+                Gated DeltaNet, 2 for attention.
+            heads: The layer kind's head counts, as in that entry.
+        """
+        shared = (self.hidden, self.lowrank, self.experts, self.top_k, self.inter)
+        if any(t[0] == shared and t[kind] == heads for t in TESTED.values()):
+            return []
+        return [
+            f"hidden {self.hidden}, lowrank {self.lowrank}, {self.experts} "
+            f"experts, top_k {self.top_k}, inter {self.inter}, heads {heads}: "
+            f"not a tested geometry ({', '.join(TESTED)})"
+        ]
+
     def unsupported(self) -> list[str]:
         """The structural preconditions of the shared stages that this
-        geometry breaks (none: the stages serve it)."""
+        geometry breaks. The layer kinds add their own preconditions, and
+        then :meth:`untested` (none: the stages serve the geometry)."""
         reasons = []
-        if self.hidden % 256 or not 512 <= self.hidden <= 4096:
+        if self.hidden % 256 or not 768 <= self.hidden <= 4096:
             # MXFP4 K cells of 256; PLE conv tasks of 256 channels; C1 / M5
             # tasks of 16 columns fit one round of the grid; a stream tile of
-            # at most 128 groups.
+            # 32 to 128 groups (a tile of 16 groups leaves a thread of the
+            # mailbox pair layout without a value).
             reasons.append(
-                f"hidden {self.hidden}: not a multiple of 256 in [512, 4096]"
+                f"hidden {self.hidden}: not a multiple of 256 in [768, 4096]"
             )
         if self.lowrank % 32 or not 32 <= self.lowrank <= 512:
             # The up projection's k-iterations fill at most 16 LDS slots.
@@ -273,7 +304,7 @@ class DeltaDims(Dims):
             )
         if self.proj_tasks > GRID:
             reasons.append(f"in_proj_qkvz: {self.proj_tasks} B1 tasks exceed the grid")
-        return reasons
+        return reasons or self.untested(1, (self.key_heads, self.value_heads))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -383,7 +414,7 @@ class QsaDims(Dims):
         if 2 * self.merge_tasks > 96:
             # Q6's tasks of 2 rows fit on the CTAs before C1's (layer.C1_BASE).
             reasons.append(f"{self.heads} query heads: Q6 tasks exceed CTAs 0-95")
-        return reasons
+        return reasons or self.untested(2, (self.heads, self.kv_heads))
 
 
 __all__ = [
@@ -401,5 +432,6 @@ __all__ = [
     "SELECT_CHUNK",
     "SELECT_GROUP",
     "STREAMS",
+    "TESTED",
     "TILE_ROWS",
 ]

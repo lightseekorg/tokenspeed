@@ -2030,6 +2030,45 @@ def test_index_block_counts_the_selection_does_not_serve_report_their_cause():
     ]
 
 
+@pytest.mark.parametrize("geo", qref.GEOMETRIES)
+def test_the_stages_serve_the_tested_geometries_only(geo):
+    """A geometry can meet every structural precondition and still break a
+    stage (4 routed experts leave M5's chain slots short of an MFMA's 16
+    rows). So the stages refuse a geometry that no test covers."""
+    assert geo.delta_dims().unsupported() == []
+    assert geo.qsa_dims().unsupported() == []
+    names = ", ".join(qwen4_dims.TESTED)
+    for dims, heads in (
+        (geo.delta_dims(), (geo.key_heads, geo.value_heads)),
+        (geo.qsa_dims(), (geo.heads, geo.kv_heads)),
+    ):
+        reasons = dataclasses.replace(dims, top_k=4).unsupported()
+        assert reasons == [
+            f"hidden {geo.hidden}, lowrank {geo.lowrank}, {geo.experts} experts, "
+            f"top_k 4, inter {geo.inter}, heads {heads}: not a tested geometry "
+            f"({names})"
+        ]
+
+
+def test_a_stream_tile_of_16_groups_is_refused():
+    """A hidden size of 512 leaves a thread of the mixers' mailbox pair
+    layout without a value."""
+    reasons = dataclasses.replace(qref.QWEN4_35B.qsa_dims(), hidden=512).unsupported()
+    assert reasons == ["hidden 512: not a multiple of 256 in [768, 4096]"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"hidden": 4096, "inter": 128}, {"hidden": 3072, "top_k": 4, "inter": 256}],
+)
+def test_m4_base_wraps_to_the_grid(change):
+    """M4 starts past M5's tasks where the shared expert's tasks would else
+    delay them. That base wraps to the grid, as the stage's tasks do."""
+    dims = dataclasses.replace(qref.QWEN4_35B.delta_dims(), **change)
+    plan = layer_kernels.delta_plan(dims, False, 1, 1, "mxfp4")
+    assert 0 <= plan.stage("m4").base < plan.grid
+
+
 @pytest.mark.parametrize("inter, served", [(512, True), (640, True), (576, False)])
 def test_bf16_expert_widths_the_stages_serve(inter, served):
     """576 is 512 plus a power of two, but its 288 pairs are not parts of 64."""
