@@ -426,8 +426,7 @@ def _malformed_fuzz_arrays(seed: int):
     span, all-padding rows, all-hole rows, a width-1 group, and extreme int32
     values. ``packed_block_tables_from_forward_op``/``expand_block_table_rows``
     must handle these exactly through either span kind -- the real scheduler
-    never produces them, so this is the only way to cover them (see AGENTS.md
-    on mocks)."""
+    never produces them, so this is the only way to cover them."""
     import numpy as np
 
     rng = np.random.default_rng(seed)

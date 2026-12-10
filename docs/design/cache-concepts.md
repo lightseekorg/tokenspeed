@@ -1171,7 +1171,7 @@ reseeded from the control plane's token list as on any slot handoff.
 components allocate with a slot-sized dimension, failing when one is neither
 exported nor declared in the exporter's `token_derived_slot_state` /
 `constant_slot_state` (required class attributes, empty or not): backend-
-private per-slot state is the exception (`AGENTS.md`), and when it exists it
+private per-slot state is the exception, and when it exists it
 must have an exporter -- and a builder in that test to be guarded.
 
 **One ownership translation for every leg.** The scheduler places every Host

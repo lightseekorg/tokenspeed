@@ -195,8 +195,8 @@ run once a launch keep compute-light loops rolled, not unrolled.
 **Compile-time plans are canonical text.** A plan is a compile-time argument
 of the kernel, and Triton's compile hooks serialize every compile-time
 argument to JSON. So a kernel takes its plan as its canonical JSON text, never
-as a Python object. One plan per row count is a static value, as the
-compile-time parameter rule in `AGENTS.md` requires.
+as a Python object. One plan per row count is a static value, so it is safe
+as a compile-time parameter.
 
 **Operands travel in bundles.** Each stage module declares bundles of the
 operands its stages read. A kernel takes one argument per bundle and builds

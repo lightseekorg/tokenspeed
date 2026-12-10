@@ -335,8 +335,8 @@ class CachePoolBinding:
         """This node's own per-slot rows a retraction snapshot images.
 
         Backend-private state keyed by ``req_pool_index`` -- a recurrent
-        ring, a partial index pool not yet in a page -- is the exception
-        (``AGENTS.md``); a backend that keeps some lists it here, in a fixed
+        ring, a partial index pool not yet in a page -- is the exception;
+        a backend that keeps some lists it here, in a fixed
         order, so a restore carries it with the pages. Paged state is in
         cache groups and never listed. A node lists its own rows only; the
         tree is flattened by :meth:`slot_state_exporters`. A leaf's default
