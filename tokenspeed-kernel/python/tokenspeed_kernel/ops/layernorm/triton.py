@@ -561,10 +561,29 @@ def gated_residual_combine_norm_store(
     eps: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
 ):
-    """Combine one branch group from FP32 operands and store it and its norm.
+    """Combine one branch group and store the result and its norm in place.
 
-    The arithmetic of ``gated_residual_combine_norm``; kernels that fuse it
-    with a producer call this to reproduce it bit for bit.
+    Computes ``residual + block_output * 2 * sigmoid(logit)``. It rounds that
+    sum to the dtype of ``residual_out_ptr`` and stores it there. It stores
+    the Gemma RMSNorm of the rounded sum at ``norm_out_ptr``. This is the
+    arithmetic of ``gated_residual_combine_norm``. Kernels that fuse it with
+    a producer call this to reproduce it bit for bit.
+
+    Args:
+        residual: FP32 column vector of the group's residual stream.
+        weight: FP32 column vector of the group's Gemma weight offsets.
+            The norm scales by ``1 + weight``.
+        block_output: FP32 column vector of the block output to inject.
+        logit: FP32 scalar injection logit of the group.
+        positions: Element offsets of the group's columns in both outputs.
+            Shaped like ``residual``.
+        mask: Boolean vector shaped like ``residual``. Set where the column
+            is below ``GROUP_SIZE``. Masked columns are neither stored nor
+            counted in the norm, so their operand values do not matter.
+        residual_out_ptr: Pointer to the combined residual streams. Written.
+        norm_out_ptr: Pointer to the normalized streams. Written.
+        eps: Epsilon added to the group's mean square.
+        GROUP_SIZE: Columns in the group, the mean square's divisor.
     """
     combined = residual + block_output * 2.0 * tl.sigmoid(logit)
     # Match a standalone combine store before the following norm reads it.

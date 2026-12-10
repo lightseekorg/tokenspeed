@@ -123,13 +123,15 @@ def _fp64_reference(normalized, projection, up, projection_scale):
     )
 
 
-# Up to MAX_ROWS (256) rows run the split-K pair; larger batches run the GEMM
-# down projection and the pipelined up projection, including partial tiles.
+# Rows that supports_gluon_hyperconnection_mix_gfx950 accepts run the split-K
+# pair. All other rows run the GEMM down projection and the pipelined up
+# projection, including partial tiles.
 def _epilogue_cases():
     """Both sides of every down and up tiling's row bound (<= 16, 32, 48, 64,
-    96, 128, 192, up to MAX_ROWS), then one partial,
-    two whole and a multi-tile partial 128-row tile past it, with and without the inject rows, padded or not; the
-    projection scale, a runtime multiplier, once per weight layout."""
+    96, 128, 192, up to MAX_ROWS), then one partial, two whole and a
+    multi-tile partial 128-row tile past it, with and without the inject rows,
+    padded or not; the projection scale, a runtime multiplier, once per weight
+    layout."""
     cases = []
     # Serving stores the projection padded to eight rows (324 -> 328).
     for padded in (True, False):
