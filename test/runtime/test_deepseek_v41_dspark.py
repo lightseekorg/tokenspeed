@@ -23,6 +23,7 @@
 DEEPSEEK_V41_REFERENCE_DIR enables JSON-only local checkpoint coverage.
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -2758,24 +2759,8 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     assert not drafter._verify_budget_buffers
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
-    """Warms every anchor and window-row variant launched by DSpark run().
-
-    A prefill-only role skips the decode warmup that reaches run(), so
-    warmup_extend must compile both anchor layouts and the context-KV write
-    at the runtime dtypes.
-    """
-    import importlib.util
-
-    from tokenspeed_kernel.ops.attention.dsv41.triton import (
-        _dspark_anchors_kernel,
-        _dspark_rows_kernel,
-    )
-    from tokenspeed_kernel.ops.tuning import kernel_warmup
-
-    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-
+def _load_kernel_test_utils():
+    """Load shared kernel compile-monitor helpers from tokenspeed-kernel."""
     helper_path = (
         Path(__file__).resolve().parents[2] / "tokenspeed-kernel" / "test" / "utils.py"
     )
@@ -2784,6 +2769,160 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     )
     helper = importlib.util.module_from_spec(helper_spec)
     helper_spec.loader.exec_module(helper)
+    return helper
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@torch.inference_mode()
+def test_dp_local_device_budget_warmup_avoids_finish_round_compile(monkeypatch):
+    """Verify capture_round_graphs warms select_verify_budget for serving."""
+    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+        _select_verify_budget_kernel,
+    )
+
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    helper = _load_kernel_test_utils()
+    vocab, pool_rows, width, steps, max_bs = 64, 64, 6, 5, 64
+    mapping = _mapping(0, 1, 1)
+    draft_model = SimpleNamespace(
+        mapping=mapping,
+        model=SimpleNamespace(
+            block_size=steps,
+            target_layer_ids=(0,),
+            hidden_size=128,
+            markov_projection=SimpleNamespace(num_embeddings_per_partition=vocab),
+            embed_tokens=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
+        ),
+    )
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 2)
+    states = RuntimeStates(
+        req_pool_size=pool_rows,
+        input_vocab_size=vocab,
+        vocab_size=vocab,
+        output_length=width,
+        device="cuda",
+    )
+    ib = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_bs * width,
+        state_write_padding_pool_index=pool_rows,
+        device="cuda",
+    )
+    assert ib.req_pool_indices_buf.dtype == torch.int64
+    assert ib.seq_lens_buf.dtype == torch.int32
+    drafter = DeepseekV41DSpark(
+        spec_num_tokens=width,
+        spec_num_steps=steps,
+        draft_model_runner=SimpleNamespace(model=draft_model, device="cuda"),
+        attn_backend=None,
+        token_to_kv_pool=None,
+        runtime_states=states,
+        input_buffers=ib,
+        vocab_size=vocab,
+    )
+    drafter.dp_local_graph = True
+    drafter._verify_cache_initialized = True
+    cached_caps = drafter.decode_graph_query_capacities(4)[:-1]
+    drafter._cached_verify_profiles = (
+        VerifyCalibration(
+            4,
+            1,
+            8192,
+            width,
+            100.0,
+            tuple((cap, 1.0 if cap == 12 else 99.0) for cap in cached_caps),
+            8,
+        ),
+    )
+    stream = torch.cuda.Stream()
+    pool = torch.cuda.graph_pool_handle()
+
+    def warm() -> None:
+        """Warm cached-table and cold-table capture_round_graphs buckets."""
+        for graph_bs in (4, 32, 48, 64):
+            drafter.capture_round_graphs(graph_bs, stream=stream, pool=pool)
+        assert drafter._verify_budget_buffers[4].device_cal is not None
+        assert drafter._verify_budget_buffers[32].device_cal is None
+        drafter.install_verify_calibration(
+            (
+                *drafter.adaptive_verify.costs.profiles("default"),
+                VerifyCalibration(32, 1, 8192, width, 100.0, ((64, 1.0),), 8),
+                VerifyCalibration(48, 1, 8192, width, 100.0, ((96, 1.0),), 8),
+                VerifyCalibration(64, 1, 8192, width, 100.0, ((128, 1.0),), 8),
+            ),
+            policy_ms=0.0,
+        )
+
+    def run_serving_step(case: tuple[int, int, int]) -> None:
+        """Run finish_round with real InputBuffers dtypes and check budget."""
+        graph_bs, bs, expected_cap = case
+        ids = list(range(1, bs + 1))
+        slots = list(range(bs))
+        ib.req_pool_indices_buf[:bs].copy_(
+            torch.tensor(slots, dtype=ib.req_pool_indices_buf.dtype, device="cuda")
+        )
+        ib.seq_lens_buf[:bs].fill_(128)
+        drafter.prepare_request_state(ids, slots, num_extends=0)
+        drafter.confidence_scores[:bs].fill_(0.0)
+        ctx = ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=bs,
+            num_extends=0,
+            input_num_tokens=bs * width,
+            forward_mode=ForwardMode.DECODE,
+            output_layout=ForwardOutputLayout(0, 0, bs, width),
+        )
+        drafter.finish_round(ctx, graph_bs=graph_bs)
+        torch.cuda.synchronize()
+        drafter.prepare_request_state(ids, slots, num_extends=0)
+        assert (
+            drafter.prepare_decode_graph_token_layout(
+                ctx, actual_bs=bs, padded_bs=graph_bs
+            )
+            == expected_cap
+        )
+
+    sweep = (
+        (4, 2, 12),
+        (4, 3, 12),
+        (4, 4, 12),
+        (32, 16, 64),
+        (32, 17, 64),
+        (32, 32, 64),
+        (48, 32, 96),
+        (48, 48, 96),
+        (64, 16, 128),
+        (64, 33, 128),
+        (64, 64, 128),
+    )
+    try:
+        helper.assert_warmup_covers(
+            (_select_verify_budget_kernel,), warm, run_serving_step, sweep
+        )
+    finally:
+        drafter.release_round_graphs()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
+    """Warms every anchor and window-row variant launched by DSpark run().
+
+    A prefill-only role skips the decode warmup that reaches run(), so
+    warmup_extend must compile both anchor layouts and the context-KV write
+    at the runtime dtypes.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+        _dspark_anchors_kernel,
+        _dspark_rows_kernel,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    helper = _load_kernel_test_utils()
 
     config = _draft_config()
     config.hidden_size = 256

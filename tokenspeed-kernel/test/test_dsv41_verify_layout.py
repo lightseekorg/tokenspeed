@@ -26,7 +26,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import select_verify_budget, verify_l
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _select_verify_budget_kernel,
 )
-from utils import assert_no_triton_compile
+from utils import assert_warmup_covers
 
 
 def reference_layout(
@@ -523,11 +523,20 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
     )
     out = torch.empty(3, dtype=torch.int32, device="cuda")
 
-    def check(slot_list, ctx_list, *, padded_bs=8, adv=12, min_bs=2, min_gain=0.02):
+    def check(
+        slot_list,
+        ctx_list,
+        *,
+        padded_bs=8,
+        adv=12,
+        min_bs=2,
+        min_gain=0.02,
+        slots_dtype=torch.int32,
+    ):
         # Trailing padded slots hold non-finite poison ignored past bs.
         all_slots = torch.tensor(
             slot_list + [slots_total - 1] * (padded_bs - len(slot_list)),
-            dtype=torch.int32,
+            dtype=slots_dtype,
             device="cuda",
         )[: len(slot_list)]
         seq_lens = torch.tensor(ctx_list, dtype=torch.int32, device="cuda")
@@ -562,7 +571,9 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
     # Poison unused tail row to verify padded_bs > bs skips tail slots.
     latest[slots_total - 1] = float("nan")
     check(list(range(8)), [4000] * 8)
+    check(list(range(8)), [4000] * 8, slots_dtype=torch.int64)
     check([0, 1, 4, 5, 6], [100, 200, 300, 8180, 128])
+    check([0, 1, 4, 5, 6], [100, 200, 300, 8180, 128], slots_dtype=torch.int64)
     check([0, 1, 4, 5, 6], [100, 200, 300, 8181, 128])
     # Uncalibrated upper bound -> native full width (8 * 6 = 48).
     check([0, 1, 4, 5], [100, 200, 300, 32760])
@@ -619,61 +630,83 @@ def test_select_verify_budget_matches_policy_and_edge_cases():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_select_verify_budget_runtime_shapes_do_not_compile():
-    """Verify runtime batch and table sizes trigger no Triton recompiles."""
+@pytest.mark.parametrize("slots_dtype", [torch.int32, torch.int64])
+def test_select_verify_budget_runtime_shapes_do_not_compile(slots_dtype):
+    """Verify runtime batch, alignment, and table sizes trigger no compiles."""
     draft = 5
-    latest_full = torch.randn(64, draft, dtype=torch.float32, device="cuda")
+    padded_bs = 48
+    latest_full = torch.randn(65, draft, dtype=torch.float32, device="cuda")
     ranges_full = torch.tensor(
-        [[1, 4096], [4097, 16384], [16385, 65536]], dtype=torch.int32, device="cuda"
+        [[1, 4096], [4097, 16384], [16385, 65536], [65537, 131072]],
+        dtype=torch.int32,
+        device="cuda",
     )
-    native_full = torch.tensor([10.0, 12.0, 15.0], dtype=torch.float32, device="cuda")
-    caps_full = torch.tensor([64, 48, 32, 24], dtype=torch.int32, device="cuda")
+    native_full = torch.tensor(
+        [10.0, 12.0, 15.0, 18.0], dtype=torch.float32, device="cuda"
+    )
+    caps_full = torch.tensor([256, 192, 128, 96, 64], dtype=torch.int32, device="cuda")
     step_full = torch.tensor(
         [
-            [6.0, 5.0, 4.0, 3.0],
-            [7.0, 6.0, 5.0, 4.0],
-            [11.0, 10.0, 9.0, 8.0],
+            [8.0, 6.0, 5.0, 4.0, 3.0],
+            [9.0, 7.0, 6.0, 5.0, 4.0],
+            [12.0, 11.0, 10.0, 9.0, 8.0],
+            [14.0, 13.0, 12.0, 11.0, 10.0],
         ],
         dtype=torch.float32,
         device="cuda",
     )
-    out = torch.empty(3, dtype=torch.int32, device="cuda")
-    slots = torch.arange(16, dtype=torch.int32, device="cuda")
-    seq_lens = torch.full((16,), 1024, dtype=torch.int32, device="cuda")
+    out_buf = torch.empty(4, dtype=torch.int32, device="cuda")
+    slots = torch.arange(padded_bs + 1, dtype=slots_dtype, device="cuda")
+    seq_lens = torch.full((padded_bs + 1,), 1024, dtype=torch.int32, device="cuda")
 
-    select_verify_budget(
-        latest_full,
-        request_slots=slots,
-        seq_lens=seq_lens,
-        profile_ranges=ranges_full,
-        profile_native_ms=native_full,
-        profile_capacities=caps_full,
-        profile_step_ms=step_full,
-        selected_out=out,
-        padded_bs=16,
-        context_advance=12,
-        min_batch_size=1,
-        min_gain=0.02,
-    )
-    with assert_no_triton_compile(_select_verify_budget_kernel):
-        for bs in (1, 5, 11, 16):
-            for n_prof in (1, 2, 3):
-                for n_cap in (1, 2, 4):
-                    select_verify_budget(
-                        latest_full[:32] if bs <= 5 else latest_full,
-                        request_slots=slots[:bs],
-                        seq_lens=seq_lens[:bs],
-                        profile_ranges=ranges_full[:n_prof],
-                        profile_native_ms=native_full[:n_prof],
-                        profile_capacities=caps_full[:n_cap],
-                        profile_step_ms=step_full[:n_prof, :n_cap].contiguous(),
-                        selected_out=out,
-                        padded_bs=16,
-                        context_advance=6,
-                        min_batch_size=2,
-                        min_gain=0.05,
-                    )
-        assert out[0].item() > 0
+    def warm_bucket() -> None:
+        """Warm the bucket once with bs=1 aligned inputs from a cold cache."""
+        select_verify_budget(
+            latest_full,
+            request_slots=slots[:1],
+            seq_lens=seq_lens[:1],
+            profile_ranges=ranges_full[:1],
+            profile_native_ms=native_full[:1],
+            profile_capacities=caps_full[:4],
+            profile_step_ms=step_full[:1, :4].contiguous(),
+            selected_out=out_buf[:3],
+            padded_bs=padded_bs,
+            context_advance=12,
+            min_batch_size=1,
+            min_gain=0.02,
+        )
+
+    def run_case(case: tuple[int, int, int, int]) -> None:
+        """Run one serving shape, including unaligned slices at offset=1."""
+        bs, n_prof, n_cap, offset = case
+        out = out_buf[offset : offset + 3]
+        latest = latest_full[offset : offset + (49 if bs <= 16 else 64)]
+        select_verify_budget(
+            latest,
+            request_slots=slots[offset : offset + bs],
+            seq_lens=seq_lens[offset : offset + bs],
+            profile_ranges=ranges_full[offset : offset + n_prof],
+            profile_native_ms=native_full[offset : offset + n_prof],
+            profile_capacities=caps_full[offset : offset + n_cap],
+            profile_step_ms=step_full[
+                offset : offset + n_prof, offset : offset + n_cap
+            ].contiguous(),
+            selected_out=out,
+            padded_bs=padded_bs,
+            context_advance=6 if offset else 12,
+            min_batch_size=2 if offset else 1,
+            min_gain=0.05 if offset else 0.02,
+        )
+        if bs == 0:
+            assert out.tolist() == [padded_bs * (draft + 1), 0, 0]
+        else:
+            assert out[0].item() > 0
+
+    sweep = []
+    for offset in (0, 1):
+        for idx, bs in enumerate((0, 1, 2, 3, 15, 16, 17, 32, 47, 48)):
+            sweep.append((bs, 1 + (idx % 3), 1 + (idx % 4), offset))
+    assert_warmup_covers((_select_verify_budget_kernel,), warm_bucket, run_case, sweep)
 
     # Large bucket (graph_bs=416, spec_num_tokens=6) has 130 candidates
     # (>128 floor), so warming with the bucket's candidate count avoids JIT.
@@ -687,44 +720,57 @@ def test_select_verify_budget_runtime_shapes_do_not_compile():
     )
     assert large_caps.numel() == 130
     large_latest = torch.randn(large_bs, draft, dtype=torch.float32, device="cuda")
-    large_slots = torch.arange(large_bs, dtype=torch.int32, device="cuda")
+    large_slots = torch.arange(large_bs, dtype=slots_dtype, device="cuda")
     large_lens = torch.full((large_bs,), 1024, dtype=torch.int32, device="cuda")
     large_steps = torch.ones(
         (ranges_full.shape[0], large_caps.numel()),
         dtype=torch.float32,
         device="cuda",
     )
-    select_verify_budget(
-        large_latest,
-        request_slots=large_slots[:1],
-        seq_lens=large_lens[:1],
-        profile_ranges=ranges_full[:1],
-        profile_native_ms=native_full[:1],
-        profile_capacities=torch.full(
-            (large_caps.numel(),), large_bs, dtype=torch.int32, device="cuda"
-        ),
-        profile_step_ms=torch.ones(
-            (1, large_caps.numel()), dtype=torch.float32, device="cuda"
-        ),
-        selected_out=out,
-        padded_bs=large_bs,
-        context_advance=12,
-        min_batch_size=2,
-        min_gain=0.02,
-    )
-    with assert_no_triton_compile(_select_verify_budget_kernel):
+    large_out = out_buf[:3]
+
+    def warm_large() -> None:
+        """Warm the >128-candidate bucket once with bs=1 inputs."""
         select_verify_budget(
             large_latest,
-            request_slots=large_slots,
-            seq_lens=large_lens,
-            profile_ranges=ranges_full,
-            profile_native_ms=native_full,
-            profile_capacities=large_caps,
-            profile_step_ms=large_steps,
-            selected_out=out,
+            request_slots=large_slots[:1],
+            seq_lens=large_lens[:1],
+            profile_ranges=ranges_full[:1],
+            profile_native_ms=native_full[:1],
+            profile_capacities=torch.full(
+                (large_caps.numel(),), large_bs, dtype=torch.int32, device="cuda"
+            ),
+            profile_step_ms=torch.ones(
+                (1, large_caps.numel()), dtype=torch.float32, device="cuda"
+            ),
+            selected_out=large_out,
             padded_bs=large_bs,
             context_advance=12,
             min_batch_size=2,
             min_gain=0.02,
         )
-        assert out[0].item() > 0
+
+    def run_large(bs: int) -> None:
+        """Verify large-bucket serving calls hit the warmed kernel."""
+        select_verify_budget(
+            large_latest,
+            request_slots=large_slots[:bs],
+            seq_lens=large_lens[:bs],
+            profile_ranges=ranges_full,
+            profile_native_ms=native_full,
+            profile_capacities=large_caps,
+            profile_step_ms=large_steps,
+            selected_out=large_out,
+            padded_bs=large_bs,
+            context_advance=12,
+            min_batch_size=2,
+            min_gain=0.02,
+        )
+        assert large_out[0].item() > 0
+
+    assert_warmup_covers(
+        (_select_verify_budget_kernel,),
+        warm_large,
+        run_large,
+        (1, 16, 32, 48, large_bs),
+    )
