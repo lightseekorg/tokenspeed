@@ -3614,6 +3614,48 @@ def test_an_owned_decode_round_writes_its_query_where_the_score_gather_sends_it(
         assert torch.equal(got, expected), name
 
 
+@pytest.mark.parametrize(
+    "width,requests,folds",
+    [(6, 4, False), (6, 8, False), (8, 1, True), (8, 2, True), (8, 8, True)],
+)
+def test_a_kvp1_round_of_6_row_requests_keeps_its_fused_index_k_write(
+    monkeypatch, width, requests, folds
+) -> None:
+    """A decode round without KV placement writes its index keys in the
+    projections only for 8-row requests, whose top-k scorers (the TDM ring
+    launches) the MLA prologue is checked riding: 6-row requests at 24 and
+    48 rows, which pass every other check, keep the fused index-K write,
+    while 8-row requests at 8, 16 and 64 rows fold."""
+    from tokenspeed.runtime.models import kimi_k31
+
+    monkeypatch.setattr(
+        kimi_k31, "current_platform", lambda: SimpleNamespace(is_cdna5=True)
+    )
+    attention = SimpleNamespace(
+        packed_decode_rounds=True,
+        decode_projection=torch.empty(
+            kimi_k31._PACKED_DECODE_K31_SHAPE, device="meta"
+        ),
+        q_b_wq_b_weight=torch.empty(0, device="meta"),
+        index_query_mxfp4=True,
+        index_k_write_quantizes_query=False,
+        skip_indexer_topk=False,
+        indexer=SimpleNamespace(k_norm=object()),
+        attn_mqa=object(),
+    )
+    ctx = SimpleNamespace(
+        bs=requests,
+        num_extends=0,
+        token_to_kv_pool=SimpleNamespace(index_k_format="mxfp4"),
+        attn_backend=SimpleNamespace(cache_placement=lambda layer: None),
+    )
+    rows = width * requests
+    assert (
+        kimi_k31.KimiK31SparseMLAAttention._index_folds_round(attention, ctx, rows)
+        is folds
+    )
+
+
 @requires_gpu
 @pytest.mark.parametrize("spec_width,requests", [(6, 2), (8, 9)])
 def test_an_owned_decode_round_projects_its_values_as_it_merges(

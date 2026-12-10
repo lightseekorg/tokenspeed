@@ -1060,10 +1060,11 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
 
         That branch runs on every decode round of an mxfp4 plane with key
         LayerNorm and no quantizing write; the projections take it on rounds
-        without KV placement of width-8 rows (8-64 in eights, the counts at
-        which the direct calls are checked against mm's and mv_rmsnorm's
-        kernels) through the packed projection and the stacked [q_b; wq_b],
-        outside breakable captures. Host values only."""
+        without KV placement of 8-row requests (the scorers' TDM ring
+        launches, the only ones the prologue is checked riding) and 8-64 rows
+        (the counts at which the direct calls are checked against mm's and
+        mv_rmsnorm's kernels) through the packed projection and the stacked
+        [q_b; wq_b], outside breakable captures. Host values only."""
         if not (
             current_platform().is_cdna5
             and self.packed_decode_rounds
@@ -1073,7 +1074,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             and not self.index_k_write_quantizes_query
             and not self.skip_indexer_topk
             and self.indexer.k_norm is not None
-            and rows % 8 == 0
+            and rows == 8 * ctx.bs
             and 8 <= rows <= 64
             and ctx.num_extends == 0
         ):
