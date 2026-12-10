@@ -2435,6 +2435,17 @@ class ModelExecutor:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
+            prefill_slice = ctx.output_layout.prefill_slice
+            decode_slice = ctx.output_layout.decode_request_slice
+            if (
+                getattr(self.drafter, "supports_fused_state_publish", False)
+                and self.tree_spec is None
+                and prefill_slice.start == prefill_slice.stop
+                and decode_slice.start == 0
+                and decode_slice.stop == ctx.bs
+                and ctx.bs > 0
+            ):
+                self.drafter.arm_state_publish(indices)
             next_round_input_ids = self.drafter.run(
                 base_ctx=ctx,
                 logits_output=logits_output,
@@ -2444,20 +2455,20 @@ class ModelExecutor:
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.
-            for requests in (
-                ctx.output_layout.prefill_slice,
-                ctx.output_layout.decode_request_slice,
-            ):
-                if requests.start == requests.stop:
-                    continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
-                )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
-                if self.tree_spec is not None:
-                    self.runtime_states.future_parent_map[indices[requests]] = (
-                        self.tree_spec.draft_parent_buf[requests]
+            consume_published = getattr(
+                self.drafter, "consume_published_in_draft", None
+            )
+            if consume_published is None or not consume_published():
+                for requests in (prefill_slice, decode_slice):
+                    if requests.start == requests.stop:
+                        continue
+                    self.runtime_states.write_spec_candidates_drafted(
+                        indices[requests], next_round_input_ids[requests]
                     )
+                    if self.tree_spec is not None:
+                        self.runtime_states.future_parent_map[indices[requests]] = (
+                            self.tree_spec.draft_parent_buf[requests]
+                        )
             self._record_draft_final_cache_step(ctx.num_extends)
 
         if self.capturable_grammar is not None:

@@ -106,6 +106,24 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
+def _load_npu_draft_ops():
+    try:
+        from tokenspeed_kernel_npu.ops import dflash
+
+        return dflash
+    except ImportError:
+        return None
+
+
+def _load_npu_draft_sampling_ops():
+    try:
+        from tokenspeed_kernel_npu.ops import draft_sampling
+
+        return draft_sampling
+    except ImportError:
+        return None
+
+
 @dataclass(frozen=True)
 class _BlockGraph:
     """A prefill round's captured block draft and the context it replays under."""
@@ -179,7 +197,11 @@ def _gqa_fused_kv_rows(layers) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     attns = [layer.self_attn for layer in layers]
     return (
         [
-            attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            (
+                attn.kv_proj_weight()
+                if hasattr(attn, "kv_proj_weight")
+                else attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            )
             for attn in attns
         ],
         [attn.k_norm.weight for attn in attns],
@@ -211,6 +233,7 @@ class DFlash(BaseDrafter):
     sample_from_anchor = False
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
+    supports_fused_state_publish = True
 
     def __init__(
         self,
@@ -281,6 +304,21 @@ class DFlash(BaseDrafter):
         self._first_layer_input = "full"
         self._greedy_gathered_ids: torch.Tensor | None = None
         self._greedy_gather_cap = 0
+        self._packed_argmax_local_buf: torch.Tensor | None = None
+        self._packed_argmax_gather_buf: torch.Tensor | None = None
+        self._packed_argmax_cap = 0
+        self._proposal_hidden_buf: torch.Tensor | None = None
+        self._proposal_hidden_cap = 0
+        self._draft_embeds_buf: torch.Tensor | None = None
+        self._draft_embeds_cap = 0
+        self._pending_publish_indices: torch.Tensor | None = None
+        self._published_in_draft: bool = False
+        self._draft_tokens_finalized: bool = False
+        self._active_publish_ctx: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._fused_embed_ctx: tuple[torch.Tensor, int, torch.Tensor | None] | None = (
+            None
+        )
+        self._fused_embed_done: bool = False
         self._shares_dp_head = False
         self._head_max_bs = int(self.input_buffers.max_bs)
         self._init_fused_kv_helper()
@@ -552,6 +590,96 @@ class DFlash(BaseDrafter):
         self.lm_head = target_model.lm_head
         self.logits_processor = language_model.logits_processor
         self._configure_target_head()
+        if (
+            self.mask_embedding_partial is not None
+            and self.device.type == "npu"
+            and _load_npu_draft_ops() is not None
+        ):
+            self._ensure_draft_embeds_buf(
+                self.mask_embedding_partial.dtype, self.device
+            )
+            if hasattr(self.model, "ensure_residual_buffer"):
+                self.model.ensure_residual_buffer(
+                    self.input_buffers.max_bs * self.draft_query_width,
+                    self.hidden_size,
+                    self.mask_embedding_partial.dtype,
+                    self.device,
+                )
+
+    def arm_state_publish(self, indices: torch.Tensor) -> None:
+        """Arm single-kernel state publish inside draft reduction for decode rounds."""
+        self._pending_publish_indices = indices
+        self._published_in_draft = False
+
+    def consume_published_in_draft(self) -> bool:
+        """Return and reset whether draft reduction already published runtime state."""
+        published = getattr(self, "_published_in_draft", False)
+        self._published_in_draft = False
+        return published
+
+    def _alloc_workspace_tensor(
+        self, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        runner = getattr(self, "draft_model_runner", None)
+        saver = getattr(runner, "memory_saver_adapter", None)
+        if saver is not None:
+            with saver.named_region("workspace"):
+                return torch.empty(shape, dtype=dtype, device=device)
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def _ensure_draft_embeds_buf(
+        self, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        cap = self.input_buffers.max_bs * self.draft_query_width
+        buf = getattr(self, "_draft_embeds_buf", None)
+        if (
+            buf is None
+            or getattr(self, "_draft_embeds_cap", 0) < cap
+            or buf.dtype != dtype
+            or buf.device != device
+        ):
+            buf = self._alloc_workspace_tensor((cap, self.hidden_size), dtype, device)
+            self._draft_embeds_buf = buf
+            self._draft_embeds_cap = cap
+        return buf
+
+    def _ensure_proposal_hidden_buf(
+        self, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        head_max_bs = getattr(self, "_head_max_bs", self.input_buffers.max_bs)
+        cap = head_max_bs * max(self.spec_num_tokens - 1, 1)
+        buf = getattr(self, "_proposal_hidden_buf", None)
+        if (
+            buf is None
+            or getattr(self, "_proposal_hidden_cap", 0) < cap
+            or buf.dtype != dtype
+            or buf.device != device
+        ):
+            buf = self._alloc_workspace_tensor((cap, self.hidden_size), dtype, device)
+            self._proposal_hidden_buf = buf
+            self._proposal_hidden_cap = cap
+        return buf
+
+    def _ensure_packed_argmax_buffers(
+        self, tp_size: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        head_max_bs = getattr(self, "_head_max_bs", self.input_buffers.max_bs)
+        max_rows = head_max_bs * max(self.spec_num_tokens - 1, 1)
+        cap = tp_size * max_rows
+        local_buf = getattr(self, "_packed_argmax_local_buf", None)
+        gather_buf = getattr(self, "_packed_argmax_gather_buf", None)
+        if (
+            local_buf is None
+            or gather_buf is None
+            or getattr(self, "_packed_argmax_cap", 0) < cap
+            or local_buf.device != device
+        ):
+            local_buf = self._alloc_workspace_tensor((max_rows,), torch.int64, device)
+            gather_buf = self._alloc_workspace_tensor((cap,), torch.int64, device)
+            self._packed_argmax_local_buf = local_buf
+            self._packed_argmax_gather_buf = gather_buf
+            self._packed_argmax_cap = cap
+        return local_buf, gather_buf
 
     def _first_layer_embeds(self, flat_ids: torch.Tensor) -> torch.Tensor:
         """This rank's embedding input to the draft's first layer.
@@ -565,6 +693,73 @@ class DFlash(BaseDrafter):
         :meth:`_first_layer_input_mode`). Adding zero rows is exact, so every
         mode hands the first layer the same embedding.
         """
+        fused_ctx = getattr(self, "_fused_embed_ctx", None)
+        if fused_ctx is not None:
+            self._fused_embed_ctx = None
+            anchor_ids, bs, residual = fused_ctx
+            ops = _load_npu_draft_ops()
+            if ops is not None:
+                embeds_out = self._ensure_draft_embeds_buf(
+                    self.mask_embedding_partial.dtype, flat_ids.device
+                )[: bs * self.draft_query_width]
+                if (
+                    self._first_layer_input == "first_rank"
+                    and self.model.mapping.dense.tp_rank != 0
+                ):
+                    ops.dflash_embed_and_init_residual_npu(
+                        anchor_ids,
+                        self.mask_embedding_partial.unsqueeze(0),
+                        self.mask_embedding_partial,
+                        embeds_out,
+                        residual,
+                        0,
+                        self.draft_query_width,
+                        zero_anchor=True,
+                    )
+                    self._fused_embed_done = True
+                    return embeds_out
+                embed = self.embed_tokens
+                quant_method = getattr(embed, "quant_method", None)
+                if (
+                    getattr(embed, "tp_size", 1) == 1
+                    and hasattr(embed, "weight")
+                    and hasattr(embed, "num_embeddings")
+                    and getattr(embed, "num_added_embeddings", 0) == 0
+                    and (
+                        quant_method is None
+                        or type(quant_method).__name__ == "UnquantizedEmbeddingMethod"
+                    )
+                ):
+                    ops.dflash_embed_and_init_residual_npu(
+                        anchor_ids,
+                        embed.weight,
+                        self.mask_embedding_partial,
+                        embeds_out,
+                        residual,
+                        int(embed.num_embeddings),
+                        self.draft_query_width,
+                        zero_anchor=False,
+                    )
+                    self._fused_embed_done = True
+                    return embeds_out
+                anchor_embeds = embed(
+                    anchor_ids, reduce_results=self._first_layer_input == "full"
+                )
+                if (
+                    self._first_layer_input == "first_rank"
+                    and self.model.mapping.dense.tp_rank != 0
+                ):
+                    anchor_embeds.zero_()
+                ops.dflash_scatter_anchor_embed_and_init_residual_npu(
+                    anchor_embeds,
+                    self.mask_embedding_partial,
+                    embeds_out,
+                    residual,
+                    self.draft_query_width,
+                )
+                self._fused_embed_done = True
+                return embeds_out
+
         input_embeds = self.embed_tokens(
             flat_ids, reduce_results=self._first_layer_input == "full"
         )
@@ -845,6 +1040,74 @@ class DFlash(BaseDrafter):
 
         chunk_len = int(hidden_states.shape[0])
         dist_state = self._dist_argmax_state
+        tp_size = int(self.logits_processor.tp_size)
+        if (
+            num_org > 0
+            and num_added == 0
+            and bias_fn is None
+            and dist_state is None
+            and hidden_states.device.type == "npu"
+            and (base_logits is None or base_logits.ndim == 2)
+            and (ops := _load_npu_draft_sampling_ops()) is not None
+        ):
+            if base_logits is None:
+                if num_org == weight.shape[0]:
+                    base_logits = kernel_mm(hidden_states, weight)
+                else:
+                    base_logits = torch.matmul(hidden_states, weight[:num_org].T)
+            local_buf, gathered_buf = self._ensure_packed_argmax_buffers(
+                tp_size, hidden_states.device
+            )
+            local_packed = local_buf[:chunk_len]
+            ops.draft_local_argmax_pack_npu(
+                base_logits, org_vocab_start, out=local_packed
+            )
+            if tp_size == 1:
+                gathered_view = local_packed.unsqueeze(0)
+            else:
+                gathered_packed = gathered_buf[: tp_size * chunk_len]
+                all_gather_single(
+                    gathered_packed,
+                    local_packed,
+                    self.logits_processor.tp_group,
+                )
+                gathered_view = gathered_packed.view(tp_size, chunk_len)
+
+            publish_ctx = getattr(self, "_active_publish_ctx", None)
+            if publish_ctx is not None:
+                block_ids, next_tokens = publish_ctx
+                publish_indices = getattr(self, "_pending_publish_indices", None)
+                runtime_states = getattr(self, "runtime_states", None)
+                can_publish = (
+                    publish_indices is not None
+                    and runtime_states is not None
+                    and not getattr(self, "_shares_dp_head", False)
+                    and getattr(self, "draft_sampler", None) is None
+                    and int(block_ids.shape[0]) == int(publish_indices.shape[0])
+                )
+                ops.draft_reduce_and_publish_npu(
+                    gathered_view,
+                    block_ids,
+                    next_tokens,
+                    indices=publish_indices if can_publish else None,
+                    future_input_map=(
+                        runtime_states.future_input_map if can_publish else None
+                    ),
+                    spec_candidates_ready=(
+                        runtime_states.spec_candidates_ready if can_publish else None
+                    ),
+                )
+                self._published_in_draft = can_publish
+                self._draft_tokens_finalized = True
+                return out if out is not None else next_tokens[:, 1:]
+
+            best_words = gathered_view.max(dim=0).values
+            result = (0xFFFFFFFF - (best_words & 0xFFFFFFFF)).to(torch.int32)
+            if out is not None:
+                out.copy_(result.view_as(out))
+                return out
+            return result
+
         if num_org > 0:
             if base_logits is None:
                 base_logits = torch.matmul(hidden_states, weight[:num_org].T)
@@ -1169,6 +1432,10 @@ class DFlash(BaseDrafter):
         super().on_target_weights_updated()
         self._restack_fused_kv_weights()
 
+    def _prepare_fused_kv_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Prepare the stacked GQA projection weight for its GEMM."""
+        return weight.contiguous()
+
     def _restack_fused_kv_weights(self) -> None:
         """Rewrite the stacked K|V projection rows and norm weights from the
         draft's current weights, in place: captured graphs read them."""
@@ -1185,7 +1452,8 @@ class DFlash(BaseDrafter):
         else:
             weight_rows, norm_rows = _gqa_fused_kv_rows(layers)
             self._fused_kv_flat_weight = bind_or_copy(
-                self._fused_kv_flat_weight, torch.cat(weight_rows, dim=0)
+                self._fused_kv_flat_weight,
+                self._prepare_fused_kv_weight(torch.cat(weight_rows, dim=0)),
             )
         self._fused_kv_k_norm_weight = bind_or_copy(
             self._fused_kv_k_norm_weight, torch.stack(norm_rows, dim=0)
@@ -1280,7 +1548,9 @@ class DFlash(BaseDrafter):
                 float(layer.self_attn.k_norm.variance_epsilon) for layer in layers
             ]
 
-            self._fused_kv_flat_weight = torch.cat(kv_weight_rows, dim=0).contiguous()
+            self._fused_kv_flat_weight = self._prepare_fused_kv_weight(
+                torch.cat(kv_weight_rows, dim=0)
+            )
             self._fused_kv_k_norm_weight = torch.stack(k_norm_rows, dim=0).contiguous()
             self._fused_kv_eps = torch.tensor(
                 eps_values, dtype=torch.float32, device=self.device
@@ -1299,6 +1569,22 @@ class DFlash(BaseDrafter):
                 self.token_to_kv_pool.get_value_buffer(layer.self_attn.attn.layer_id)
                 for layer in layers
             ]
+
+            if self.device.type == "npu":
+                kv_buf_dtype = self._fused_kv_k_buffers[0].dtype
+                ws_dtype_check = self.draft_model_runner.model.fc.weight.dtype
+                if (
+                    kv_buf_dtype != ws_dtype_check
+                    or ws_dtype_check not in (torch.bfloat16, torch.float16)
+                    or head_dim > 512
+                    or rotary_dim % 2 != 0
+                ):
+                    logger.info(
+                        "DFLASH fused KV materialization disabled on NPU: "
+                        f"cache_dtype={kv_buf_dtype}, weight_dtype={ws_dtype_check}, "
+                        f"head_dim={head_dim}, rotary_dim={rotary_dim}."
+                    )
+                    return
 
             _get_kv_buffer_ptrs(self._fused_kv_k_buffers, self._fused_kv_v_buffers)
 
@@ -1454,6 +1740,7 @@ class DFlash(BaseDrafter):
         concatenated hidden states the target returns instead.
         """
         self._tap_rows: torch.Tensor | None = None
+        self._tap_planes: torch.Tensor | None = None
         self._tap_count = 0
         self._sink_tokens = 0
         self._sink_positions: torch.Tensor | None = None
@@ -1484,6 +1771,12 @@ class DFlash(BaseDrafter):
             dtype=model.context_dtype,
             device=self.device,
         )
+        if tap_count > 1 and self.device.type == "npu" and _load_npu_draft_ops() is not None:
+            self._tap_planes = torch.empty(
+                (tap_count, max_tokens, self.hidden_size),
+                dtype=model.context_dtype,
+                device=self.device,
+            )
 
     def _sink_allowed(self, ctx: ForwardContext) -> bool:
         """Whether this round's taps go straight to the context projection.
@@ -1536,6 +1829,23 @@ class DFlash(BaseDrafter):
                 f"DFLASH target capture {capture_idx} carries {num_tokens} rows, "
                 f"but this forward was armed for {self._sink_tokens}"
             )
+        tap_planes = getattr(self, "_tap_planes", None)
+        if tap_planes is not None:
+            tap_planes[capture_idx, :num_tokens].copy_(hidden)
+            if capture_idx != self._tap_count - 1:
+                return
+            rows = self._tap_rows[:num_tokens]
+            ops = _load_npu_draft_ops()
+            if ops is not None:
+                ops.pack_context_taps_npu(tap_planes, rows, num_tokens)
+            else:
+                rows.copy_(tap_planes[:, :num_tokens, :].permute(1, 0, 2).reshape(num_tokens, -1))
+            self._write_native_cache(
+                rows, self._sink_positions, self._sink_cache_locs, decode_only=True
+            )
+            self._context_written = True
+            return
+
         hidden_size = self.hidden_size
         rows = self._tap_rows[:num_tokens]
         rows[:, capture_idx * hidden_size : (capture_idx + 1) * hidden_size].copy_(
@@ -1711,20 +2021,47 @@ class DFlash(BaseDrafter):
         ctx = self._block_context(bs, metadata_num_extends)
 
         flat_ids = block_ids.reshape(-1)
-        input_embeds = self._first_layer_embeds(flat_ids)
-        if self.mask_embedding_partial is not None:
+        residual = None
+        self._fused_embed_done = False
+        self._fused_embed_ctx = None
+        if (
+            self.mask_embedding_partial is not None
+            and self.draft_query_width > 1
+            and block_ids.device.type == "npu"
+            and _load_npu_draft_ops() is not None
+        ):
+            if hasattr(self.model, "ensure_residual_buffer"):
+                residual = self.model.ensure_residual_buffer(
+                    bs * self.draft_query_width,
+                    self.hidden_size,
+                    self.mask_embedding_partial.dtype,
+                    block_ids.device,
+                )
+            self._fused_embed_ctx = (block_ids[:, 0], bs, residual)
+        try:
+            input_embeds = self._first_layer_embeds(flat_ids)
+        finally:
+            self._fused_embed_ctx = None
+        if self.mask_embedding_partial is not None and not self._fused_embed_done:
             # Row 0 is the anchor; every later row is the mask token.
             input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
                 self.mask_embedding_partial
             )
+            residual = None
+        elif not self._fused_embed_done:
+            residual = None
 
         with torch.inference_mode():
+            fwd_kwargs = {}
+            if residual is not None:
+                fwd_kwargs["residual"] = residual
             logits_output = self.draft_model_runner.forward(
                 ctx=ctx,
                 input_ids=flat_ids,
                 positions=block_positions.reshape(-1),
                 captured_hidden_states=None,
                 input_embeds=input_embeds,
+                **fwd_kwargs,
             )
 
         draft_hidden = logits_output.hidden_states
@@ -1851,22 +2188,51 @@ class DFlash(BaseDrafter):
         block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
-        next_tokens[:, 0] = block_ids[:, 0]
         if self.draft_sampler is None:
             projected = (
                 None
                 if block_logits is None
                 else block_logits.transpose(0, 1).reshape(-1, block_logits.shape[-1])
             )
-            self._greedy_sample_from_vocab_parallel_head(
-                draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
-                out=next_tokens[:, 1:],
-                base_logits=projected,
-            )
-        else:
-            self._sample_block_from_q(
-                draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
-            )
+            if (
+                projected is None
+                and draft_hidden.device.type == "npu"
+                and (ops := _load_npu_draft_ops()) is not None
+            ):
+                bs = int(draft_hidden.shape[0])
+                num_steps = int(draft_hidden.shape[1]) - 1
+                if bs > 1 and num_steps > 0:
+                    prop_buf = self._ensure_proposal_hidden_buf(
+                        draft_hidden.dtype, draft_hidden.device
+                    )[: bs * num_steps]
+                    proposal_hidden = ops.extract_draft_proposal_hidden_npu(
+                        draft_hidden, out=prop_buf
+                    )
+                else:
+                    proposal_hidden = draft_hidden[:, 1:, :].reshape(
+                        -1, self.hidden_size
+                    )
+            else:
+                proposal_hidden = draft_hidden[:, 1:, :].reshape(-1, self.hidden_size)
+            self._draft_tokens_finalized = False
+            self._active_publish_ctx = (block_ids, next_tokens)
+            try:
+                self._greedy_sample_from_vocab_parallel_head(
+                    proposal_hidden,
+                    out=next_tokens[:, 1:],
+                    base_logits=projected,
+                )
+            finally:
+                self._active_publish_ctx = None
+            if not getattr(self, "_draft_tokens_finalized", False):
+                next_tokens[:, 0] = block_ids[:, 0]
+                next_tokens.clamp_(min=0)
+            self._draft_tokens_finalized = False
+            return next_tokens
+        next_tokens[:, 0] = block_ids[:, 0]
+        self._sample_block_from_q(
+            draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
+        )
         next_tokens.clamp_(min=0)
         return next_tokens
 
@@ -2062,53 +2428,58 @@ class DFlash(BaseDrafter):
         output_tokens: torch.Tensor,
         accept_lengths: torch.Tensor,
     ) -> torch.Tensor:
-        if self.target_model is None:
-            raise RuntimeError("DFLASH drafter is not bound to a target model.")
+        try:
+            if self.target_model is None:
+                raise RuntimeError("DFLASH drafter is not bound to a target model.")
 
-        if self.draft_sampler is not None:
-            self.draft_sampler.prepare_round(
-                accept_lengths, num_extends=base_ctx.num_extends
-            )
-        if base_ctx.target_capture_sink is self and not self._context_written:
-            raise RuntimeError(
-                "DFLASH armed the capture sink, but the target never handed "
-                "over its last tap."
-            )
-        if not self._context_written:
-            self._update_native_cache_from_target(
-                base_ctx, logits_output, accept_lengths
-            )
-        bs = base_ctx.bs
-        current_tokens = self.block_ids_buf[:bs, 0]
-        if base_ctx.num_extends == 0:
-            history = self.attn_backend.draft_history_view()
-            max_draft_prefix = history.max_tokens - self.draft_query_width
-            dflash_prepare_decode(
-                output_tokens=output_tokens,
-                accept_lengths=accept_lengths[:bs],
-                req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
-                valid_cache_lengths=self.runtime_states.valid_cache_lengths,
-                draft_seq_lens=self.draft_seq_lens_buf[:bs],
-                block_end_lens=self.draft_block_end_lens_buf[:bs],
-                block_ids=self.block_ids_buf[:bs],
-                block_positions=self.block_positions_buf[:bs],
-                verify_width=self.spec_num_tokens,
-                draft_query_width=self.draft_query_width,
-                max_draft_prefix=max_draft_prefix,
-            )
-            return self._draft_native(current_tokens, prepared=True, base_ctx=base_ctx)
+            if self.draft_sampler is not None:
+                self.draft_sampler.prepare_round(
+                    accept_lengths, num_extends=base_ctx.num_extends
+                )
+            if base_ctx.target_capture_sink is self and not self._context_written:
+                raise RuntimeError(
+                    "DFLASH armed the capture sink, but the target never handed "
+                    "over its last tap."
+                )
+            if not self._context_written:
+                self._update_native_cache_from_target(
+                    base_ctx, logits_output, accept_lengths
+                )
+            bs = base_ctx.bs
+            current_tokens = self.block_ids_buf[:bs, 0]
+            if base_ctx.num_extends == 0:
+                history = self.attn_backend.draft_history_view()
+                max_draft_prefix = history.max_tokens - self.draft_query_width
+                dflash_prepare_decode(
+                    output_tokens=output_tokens,
+                    accept_lengths=accept_lengths[:bs],
+                    req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
+                    valid_cache_lengths=self.runtime_states.valid_cache_lengths,
+                    draft_seq_lens=self.draft_seq_lens_buf[:bs],
+                    block_end_lens=self.draft_block_end_lens_buf[:bs],
+                    block_ids=self.block_ids_buf[:bs],
+                    block_positions=self.block_positions_buf[:bs],
+                    verify_width=self.spec_num_tokens,
+                    draft_query_width=self.draft_query_width,
+                    max_draft_prefix=max_draft_prefix,
+                )
+                return self._draft_native(
+                    current_tokens, prepared=True, base_ctx=base_ctx
+                )
 
-        self._current_tokens_from_output(
-            output_tokens,
-            accept_lengths,
-            base_ctx.num_extends,
-            self.spec_num_tokens,
-            out=current_tokens,
-        )
-        if self._replays_block(base_ctx):
-            self._stage_block(bs)
-            graph = self._block_graphs[bs]
-            with active_forward(graph.ctx):
-                graph.capture.replay()
-            return self.next_tokens_buf[:bs]
-        return self.draft(current_tokens, base_ctx=base_ctx)
+            self._current_tokens_from_output(
+                output_tokens,
+                accept_lengths,
+                base_ctx.num_extends,
+                self.spec_num_tokens,
+                out=current_tokens,
+            )
+            if self._replays_block(base_ctx):
+                self._stage_block(bs)
+                graph = self._block_graphs[bs]
+                with active_forward(graph.ctx):
+                    graph.capture.replay()
+                return self.next_tokens_buf[:bs]
+            return self.draft(current_tokens, base_ctx=base_ctx)
+        finally:
+            self._pending_publish_indices = None

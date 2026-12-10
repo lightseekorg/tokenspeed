@@ -615,6 +615,30 @@ class RuntimeStates:
         """
         self.spec_candidates_ready.index_fill_(0, req_pool_indices, True)
 
+    def write_spec_candidates_drafted(
+        self, req_pool_indices: torch.Tensor, candidate_ids: torch.Tensor
+    ) -> None:
+        """Write next-step candidate IDs and mark those slots ready in one launch on NPU."""
+        if req_pool_indices.numel() == 0:
+            return
+        if self.future_input_map.device.type == "npu":
+            try:
+                from tokenspeed_kernel_npu.ops.dflash import (
+                    write_spec_candidates_drafted_npu,
+                )
+            except ImportError:
+                write_spec_candidates_drafted_npu = None
+            if write_spec_candidates_drafted_npu is not None:
+                write_spec_candidates_drafted_npu(
+                    self.future_input_map,
+                    self.spec_candidates_ready,
+                    req_pool_indices,
+                    candidate_ids,
+                )
+                return
+        self.future_input_map[req_pool_indices] = candidate_ids.to(torch.int32)
+        self.mark_spec_candidates_drafted(req_pool_indices)
+
     def write_remote_spec_candidate_ids(
         self, req_pool_idx: int, candidate_ids: list[int]
     ) -> None:

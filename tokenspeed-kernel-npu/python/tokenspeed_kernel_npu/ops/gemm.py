@@ -20,8 +20,151 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch_npu
+
+_M128_WNZ_GEMM_ENV = "TOKENSPEED_NPU_M128_WNZ_GEMM"
+_M128_WNZ_GEMM_NAME = "npu_m128_wnz_shufflek_gemm"
+_M128_WNZ_GEMM_SHAPES = frozenset(
+    {
+        (4096, 4352),
+        (1024, 4096),
+        (2048, 2304),
+        (512, 2048),
+        (2048, 16640),
+        (4096, 33024),
+        (4096, 2048),
+        (8192, 4096),
+        (4096, 6144),
+        (4096, 4096),
+        (16384, 4096),
+        (4096, 12288),
+        (4096, 20480),
+        (4096, 3072),
+        (1536, 4096),
+    }
+)
+_M128WnzGemmOps = tuple[torch._ops.OpOverload, torch._ops.OpOverload | None]
+_m128_wnz_gemm_ops: _M128WnzGemmOps | None = None
+
+
+def m128_wnz_supported_shapes() -> frozenset[tuple[int, int]]:
+    """Return the supported (K, N) dimension pairs for the Weight-NZ GEMM."""
+    return _M128_WNZ_GEMM_SHAPES
+
+
+def _has_npu_and_meta_kernel(op: torch._ops.OpOverload) -> bool:
+    return all(
+        torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), key)
+        for key in ("PrivateUse1", "Meta")
+    )
+
+
+def _resolve_m128_wnz_gemm_ops() -> _M128WnzGemmOps | None:
+    global _m128_wnz_gemm_ops
+    if _m128_wnz_gemm_ops is not None:
+        return _m128_wnz_gemm_ops
+
+    # flash_ops may register the optional kernel after TokenSpeed is loaded.
+    packet = getattr(torch.ops.custom, _M128_WNZ_GEMM_NAME, None)
+    default_op = getattr(packet, "default", None)
+    if default_op is None or not _has_npu_and_meta_kernel(default_op):
+        return None
+    # The extension registers both overloads together when it supports out.
+    out_op = getattr(packet, "out", None)
+    if out_op is not None and not _has_npu_and_meta_kernel(out_op):
+        out_op = None
+    _m128_wnz_gemm_ops = (default_op, out_op)
+    return _m128_wnz_gemm_ops
+
+
+def try_npu_m128_wnz_gemm(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Multiply BF16 ND activations [M, K] by Weight-NZ weights [N, K].
+
+    Optional bias is added after GEMM. An optional validated [M, N] buffer
+    receives the result. Return None when this kernel cannot handle the inputs.
+    """
+    enabled = os.environ.get(_M128_WNZ_GEMM_ENV) or "1"
+    if enabled == "0":
+        return None
+    if enabled != "1":
+        raise ValueError(f"{_M128_WNZ_GEMM_ENV} must be '0' or '1', got {enabled!r}")
+
+    if (
+        A.device.type != "npu"
+        or B.device != A.device
+        or A.ndim != 2
+        or B.ndim != 2
+        or A.dtype != torch.bfloat16
+        or B.dtype != torch.bfloat16
+        or A.requires_grad
+        or B.requires_grad
+    ):
+        return None
+    M, K = A.shape
+    N, weight_k = B.shape
+    if (
+        not 1 <= M <= 128
+        or weight_k != K
+        or (K, N) not in _M128_WNZ_GEMM_SHAPES
+        or not A.is_contiguous()
+        or not B.is_contiguous()
+        or A.data_ptr() % 32 != 0
+    ):
+        return None
+
+    ops = _resolve_m128_wnz_gemm_ops()
+    if (
+        ops is None
+        or torch_npu.get_npu_format(A) != 2
+        or torch_npu.get_npu_format(B) != 29
+    ):
+        return None
+
+    from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
+
+    default_op, out_op = ops
+    shape_params = {"M": M, "N": N, "K": K}
+    ShapeCapture.get().record("gemm", "mm", _M128_WNZ_GEMM_NAME, A.dtype, shape_params)
+    with kernel_scope(
+        "gemm",
+        "mm",
+        A.dtype,
+        kernel_name=_M128_WNZ_GEMM_NAME,
+        **shape_params,
+        has_out=out is not None,
+    ):
+        if (
+            out is not None
+            and out_op is not None
+            and out.is_contiguous()
+            and not out.requires_grad
+            and torch_npu.get_npu_format(out) == 2
+            and out.untyped_storage().data_ptr()
+            not in (A.untyped_storage().data_ptr(), B.untyped_storage().data_ptr())
+        ):
+            result = out_op(A, B, True, out)
+        else:
+            result = default_op(A, B, True)
+            if out is not None:
+                out.copy_(result)
+                result = out
+
+    if bias is not None:
+        bias = bias.to(dtype=result.dtype)
+        if out is not None:
+            result.add_(bias)
+        else:
+            result = result + bias
+    return result
 
 
 def prepare_weight_nz(weight: torch.Tensor, *, transpose: bool = False) -> torch.Tensor:
