@@ -556,6 +556,9 @@ class _Shared(NamedTuple):
     weight_barrier: object
     norm_barrier: object
     records_barrier: object | None
+    # Subclasses with ``tensor_product``: the MMAs' mbarriers and the TMEM address.
+    mma_barriers: object | None = None
+    tmem_holder: object | None = None
 
 
 class RecoverSsmVerify:
@@ -619,6 +622,8 @@ class RecoverSsmVerify:
         )
         self.padded_columns = _round_up(2 * window, 4)
         self.column_vectors = self.padded_columns // 4
+        # Words of M per key (a ``tensor_product`` subclass keeps its MMAs' B operands there).
+        self.column_words = self.padded_columns
         # tile_times_columns works on multiples of 16 rows, so the factored
         # rows round up to one; the TMEM path does not use it and keeps only
         # the 2 * window active rows.
@@ -675,6 +680,8 @@ class RecoverSsmVerify:
         # into shared memory (``copy_records``); word offsets of the three
         # [history_rows, ...] parts of that region and its size.
         self.copy_records = False
+        # Subclasses may multiply the base rows on tensor cores (``tensor_product``).
+        self.tensor_product = False
         self.record_keys = 0
         self.record_decays = 0
         self.record_us = 0
@@ -1471,12 +1478,14 @@ class RecoverSsmVerify:
             )
         else:
             tile = smem.allocate_tensor(
-                Float32, cute.make_layout((self.tile_words,)), byte_alignment=128
+                Float32,
+                cute.make_layout((self.tile_words,)),
+                byte_alignment=1024 if self.tensor_product else 128,
             )
             columns = smem.allocate_tensor(
                 Float32,
-                cute.make_layout((self.key_dim * self.padded_columns,)),
-                byte_alignment=128,
+                cute.make_layout((self.key_dim * self.column_words,)),
+                byte_alignment=1024 if self.tensor_product else 128,
             )
         sums = smem.allocate_tensor(
             Float32, cute.make_layout((self.sums.words,)), byte_alignment=16
@@ -1514,6 +1523,10 @@ class RecoverSsmVerify:
             )
             tmem_addr = Int32(tmem.iterator.toint())
         barriers = smem.allocate_array(Int64, num_elems=5 if self.copy_records else 4)
+        mma_barriers = tmem_holder = None
+        if const_expr(self.tensor_product):
+            mma_barriers = smem.allocate_array(Int64, num_elems=2)
+            tmem_holder = smem.allocate_array(Int32, num_elems=1)
         return _Shared(
             tile=tile,
             tile_addr=Int32(tile.iterator.toint()),
@@ -1534,6 +1547,8 @@ class RecoverSsmVerify:
             weight_barrier=barriers + 2,
             norm_barrier=barriers + 3,
             records_barrier=barriers + 4 if self.copy_records else None,
+            mma_barriers=mma_barriers,
+            tmem_holder=tmem_holder,
         )
 
     @cute.jit
@@ -2626,11 +2641,14 @@ class RecoverSsmVerify:
 
     @cute.jit
     def _solve_window(self, shared: _Shared, channel: Int32, projections_in=None):
-        """Corrections c_t and outputs out_t of one value channel, by forward substitution."""
+        """Corrections c_t and outputs out_t of one value channel, by forward substitution.
+
+        ``projections_in`` is the channel's P row when the caller has it; None sums it from the partials.
+        """
         W = self.window
         table = self.sums
         # P[channel, :]: the checkpoint seen through every decayed key and query.
-        if const_expr(self.use_tmem):
+        if const_expr(projections_in is not None):
             projections = [projections_in[c] for c in range(2 * W)]
         else:
             projections = [Float32(0.0) for _ in range(self.padded_columns)]
