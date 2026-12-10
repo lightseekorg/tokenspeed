@@ -108,26 +108,51 @@ def test_packed_decode_positions_and_window():
     assert read_slots[0, :9].tolist() == list(range(64, 72)) + [-1]
 
 
-@pytest.mark.parametrize("strided", [False, True])
-def test_native_index_selects_scored_rows_and_candidate_blocks(strided):
+@pytest.mark.parametrize(
+    "strides,offset,heads,padded_weights",
+    [
+        ((72 * 68, 68, 1), 0, 8, False),
+        ((64 * 143, 143, 2), 3, 8, False),
+        ((64 * 68 + 2, 68, 1), 0, 8, False),
+        ((64 * 68, 68, 1), 1, 8, False),
+        ((72 * 68, 68, 1), 0, 12, False),
+        ((72 * 68, 68, 1), 0, 12, True),
+    ],
+)
+def test_native_index_selects_scored_rows_and_candidate_blocks(
+    strides, offset, heads, padded_weights
+):
     pytest.importorskip("deep_gemm")
     # Each row has a different score equal to the number of nonzero keys.
     # Reverse physical page order and leave a hole between the live pages.
-    width, heads = 128, 8
+    width = 128
     ids = torch.arange(width)
     keys = (torch.arange(width)[None, :] <= ids[:, None]).bfloat16().npu()
-    arena = torch.zeros((3, 64, 143), dtype=torch.uint8, device="npu")
-    cache = (
-        arena[:, :, 3:139:2]
-        if strided
-        else torch.zeros((3, 72, 68), dtype=torch.uint8, device="npu")[:, :64]
-    )
+    arena = torch.zeros(3 * strides[0] + offset, dtype=torch.uint8, device="npu")
+    cache = arena.as_strided((3, 64, 68), strides, offset)
     physical = torch.cat([torch.arange(128, 192), torch.arange(64, 128)]).npu()
     dsv41.cache_scatter(keys, cache, physical, "index")
     table = torch.tensor([[2, -1, 1]], dtype=torch.int32, device="npu").expand(2, -1)
     visible = torch.tensor([0, 188], dtype=torch.int32, device="npu")
     q = torch.ones((2, heads, width), dtype=torch.bfloat16, device="npu")
     weights = torch.ones((2, heads), dtype=torch.bfloat16, device="npu")
+    if heads % 8:
+        from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+            _pack_queries,
+        )
+
+        stride = (heads + 7) // 8 * 8
+        if padded_weights:
+            # A caller can own a wider row. Its tail must not affect scores.
+            backing = weights.new_full((2, stride), float("nan"))
+            backing[:, :heads].copy_(weights)
+            weights = backing[:, :heads]
+        _, packed_weights = _pack_queries(q, weights)
+        if padded_weights:
+            assert packed_weights is weights
+        else:
+            physical = packed_weights.as_strided((2, stride), (stride, 1))
+            assert not physical[:, heads:].count_nonzero().item()
 
     def select(candidates, block_count, history_rows=None):
         return dsv41.index_topk(
@@ -160,6 +185,37 @@ def test_native_index_selects_scored_rows_and_candidate_blocks(strided):
     dense = select(None, 2, history_rows=(2,))
     assert dense[0].tolist() == [[-1] * 4, [184, 185, 186, 187]]
     assert dense[2].tolist() == [[-1, -1], [22, 23]]
+
+
+@pytest.mark.parametrize(
+    "topk,candidate_topk", [(513, 0), (1, 2049), (4097, 0), (1, 4097)]
+)
+def test_index_rejects_capacities_outside_shared_contract(topk, candidate_topk):
+    pytest.importorskip("deep_gemm")
+    q = torch.ones((1, 8, 128), dtype=torch.bfloat16, device="npu")
+    cache = torch.zeros((1, 64, 68), dtype=torch.uint8, device="npu")
+    table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    visible = torch.ones(1, dtype=torch.int32, device="npu")
+    with pytest.raises(
+        ValueError, match="1 <= topk <= 512, 0 <= candidate_topk <= 2048"
+    ):
+        dsv41.index_topk(
+            q,
+            q[:, :, 0].contiguous(),
+            cache,
+            table,
+            visible,
+            None,
+            topk,
+            candidate_topk,
+            8,
+            1,
+            64,
+            None,
+            None,
+            "deep_gemm",
+            dsv41.new_index_metadata(table, visible, None, history_rows=(1,)),
+        )
 
 
 def test_native_topk_reads_only_visible_scores():
@@ -823,6 +879,32 @@ def test_dense_mqa_compacts_holes_and_restores_logical_indices(runs):
         assert picks == sorted(selected) + [-1] * (4 - len(selected))
         assert count == len(selected)
     assert outputs[3].tolist() == [0] * 8
+
+
+def test_dense_index_pages_copy_aligned_field_in_unaligned_storage():
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend_dense import (
+        pack_dense_histories,
+    )
+
+    # The field starts at byte 4 of the allocation, byte 3 of the imported storage.
+    page_bytes = 64 * 68
+    raw = torch.randint(
+        256,
+        (4 + 2 * page_bytes,),
+        dtype=torch.uint8,
+        generator=torch.Generator().manual_seed(7),
+    )
+    arena = raw.npu()
+    storage = torch.from_dlpack(arena[1:])
+    cache = storage.as_strided((2, 64, 68), (page_bytes, 68, 1), 3)
+    table = torch.tensor([[1, 0]], dtype=torch.int32, device="npu")
+    ends = torch.tensor([128], dtype=torch.int32, device="npu")
+    (keys, scales), *_ = pack_dense_histories(
+        cache, table, ends, (1,), None, compact_pages=False
+    )
+    pages = raw[4:].view(2, page_bytes).flip(0)
+    assert torch.equal(keys.cpu().view(torch.uint8).reshape(2, -1), pages[:, :4096])
+    assert torch.equal(scales.cpu().view(torch.uint8).reshape(2, -1), pages[:, 4096:])
 
 
 @pytest.mark.parametrize("compact_pages", [True, False])

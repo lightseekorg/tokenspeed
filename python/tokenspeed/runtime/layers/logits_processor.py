@@ -1334,7 +1334,11 @@ class LogitsProcessor(nn.Module):
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)
-        return torch.matmul(cast_hidden, lm_head.weight.T)
+        return self._dense_logits_matmul(cast_hidden, lm_head.weight)
+
+    def _dense_logits_matmul(self, hidden_states: torch.Tensor, weight: torch.Tensor):
+        """Dense vocabulary projection after quantized and bitwise plans are resolved."""
+        return torch.matmul(hidden_states, weight.T)
 
     def _get_logits(
         self,

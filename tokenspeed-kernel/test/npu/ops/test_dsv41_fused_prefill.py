@@ -104,13 +104,21 @@ def _read_swa_rstd(X, R, M, STRIDE, EPS: tl.constexpr):
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
 @pytest.mark.parametrize("fmt,width", [("swa", 528), ("swa_v4", 584)])
-def test_prefill_swa_cache_and_workspace(fmt, width):
+@pytest.mark.parametrize(
+    "channel_stride,weight_dtype",
+    [(1, torch.bfloat16), (2, torch.bfloat16), (1, torch.float32)],
+)
+def test_prefill_swa_cache_and_workspace(fmt, width, channel_stride, weight_dtype):
     # Keep the projection's row stride and the arena field's padded page stride.
     gen = torch.Generator().manual_seed(117)
     n = 4097
-    rows = torch.randn(n, 1792, generator=gen).bfloat16().npu()[:, 1280:]
+    rows = (
+        torch.randn(n, 1280 + 512 * channel_stride, generator=gen)
+        .bfloat16()
+        .npu()[:, 1280::channel_stride]
+    )
     rows[0].zero_()
-    weight = torch.randn(512, generator=gen).bfloat16().npu()
+    weight = torch.randn(512, generator=gen).bfloat16().to(weight_dtype).npu()
     positions = torch.arange(n).npu() * 241
     positions[0] = -1
     inv_freq = (10000 ** (-torch.arange(0, 64, 2).float() / 64)).npu()
@@ -120,10 +128,22 @@ def test_prefill_swa_cache_and_workspace(fmt, width):
     # Check the device reduction against an independent FP64 oracle first.
     # With that statistic fixed, every rotary, quantized and cache byte below
     # must match the unfused reference, including near BF16 midpoints.
-    rstd = torch.empty(n, dtype=torch.float32, device=rows.device)
-    _read_swa_rstd[(triton.cdiv(n, 4),)](
-        rows, rstd, n, rows.stride(0), 1e-6, enable_fp_fusion=False
-    )
+    if weight_dtype == torch.bfloat16:
+        from tile_kernels.quant import norm_forward
+
+        # Independent TileKernels RMSNorm has the same four FP32 accumulators.
+        _, rstd, _ = norm_forward(
+            rows if channel_stride == 1 else rows.contiguous(),
+            weight,
+            1e-6,
+            with_rstd=True,
+        )
+        rstd = rstd.reshape(n)
+    else:
+        rstd = torch.empty(n, dtype=torch.float32, device=rows.device)
+        _read_swa_rstd[(triton.cdiv(n, 4),)](
+            rows.contiguous(), rstd, n, 512, 1e-6, enable_fp_fusion=False
+        )
     ideal = (rows.cpu().double().square().mean(-1) + 1e-6).rsqrt().float()
     ulps = (rstd.cpu().view(torch.int32) - ideal.view(torch.int32)).abs()
     assert int(ulps.max()) <= 4
@@ -133,7 +153,11 @@ def test_prefill_swa_cache_and_workspace(fmt, width):
     rotated = torch.view_as_real(tail * torch.polar(torch.ones_like(theta), theta))
     reference = torch.cat((norm[:, :-64], rotated.flatten(1).bfloat16()), dim=1)
     slots = torch.arange(64, 64 + n, device="npu")
+    # Whole tiles may have no retained slots while all their workspace rows
+    # remain live. Include a partially retained tile and a masked final tile.
     slots[0] = -1
+    slots[32:56] = -1
+    slots[77] = 0
     expected_cache = torch.full(
         (67, 64 * width + 208), 19, dtype=torch.uint8, device="npu"
     )
@@ -142,7 +166,9 @@ def test_prefill_swa_cache_and_workspace(fmt, width):
     def field(storage):
         return storage[:, : 64 * width].view(67, 64, width)
 
-    dsv41.cache_scatter(reference, field(expected_cache), slots, fmt)
+    # Mapped SWA writes leave the arena's reserved page zero untouched.
+    reference_slots = slots.masked_fill(slots < 64, -1)
+    dsv41.cache_scatter(reference, field(expected_cache), reference_slots, fmt)
     restored = dsv41.cache_unpack(dsv41.cache_pack(reference, fmt, None), fmt, None)
     expected_out = torch.full((n + 9, 512), -13, device="npu", dtype=torch.bfloat16)
     actual_out = expected_out.clone()
@@ -163,6 +189,40 @@ def test_prefill_swa_cache_and_workspace(fmt, width):
     )
     torch.testing.assert_close(actual_cache.cpu(), expected_cache.cpu(), atol=0, rtol=0)
     torch.testing.assert_close(actual_out.cpu(), expected_out.cpu(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_swa_prefill_planar_page_offset_exceeds_int32():
+    device = torch.device("npu")
+    page_bytes = 64 * 528
+    stride = (1 << 31) + 32
+    storage = torch.empty(stride + page_bytes, dtype=torch.uint8, device=device)
+    cache = storage.as_strided((2, 64, 528), (stride, 528, 1))
+    storage[:page_bytes].fill_(19)
+    storage[stride:].fill_(19)
+    x = torch.ones(1, 512, dtype=torch.bfloat16, device=device)
+    pos = torch.zeros(1, dtype=torch.int32, device=device)
+    table = torch.zeros(1, 64, dtype=torch.float32, device=device)
+    table[:, :32] = 1
+    out = torch.empty_like(x)
+    dsv41.swa_rope_scatter(
+        x,
+        pos,
+        table,
+        cache,
+        torch.full_like(pos, 64),
+        "swa",
+        out,
+        x[0],
+        1e-6,
+        out_rows=(pos, pos),
+    )
+    torch.testing.assert_close(out, x, atol=0, rtol=0)
+    assert storage[:page_bytes].eq(19).all().item()
+    expected = torch.full((page_bytes,), 19, dtype=torch.uint8)
+    expected[:512] = 0x78  # E4M3 encodes 256 with an exponent byte of 119.
+    expected[64 * 512 : 64 * 512 + 16] = 119
+    torch.testing.assert_close(storage[stride:].cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")

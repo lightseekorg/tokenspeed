@@ -391,6 +391,7 @@ protected:
         const PeerAnswer pinned = servicer_.Pin(fetch.lease);
         // Every destination has a holder page at its slot.
         const PeerAnswer& looked_up = servicer_.Answer(fetch.lease);
+        const std::int32_t looked_up_tokens = looked_up.num_tokens;
         for (const PeerPage& destination : fetch.destinations) {
             EXPECT_TRUE(std::ranges::any_of(looked_up.pages,
                                             [&](const PeerPage& page) {
@@ -403,11 +404,11 @@ protected:
             servicer_.Head();
             Plan(holder_);
         }
+        // Release erases the lookup entry that `looked_up` references.
         const PeerAnswer released = servicer_.Release(fetch.lease, read_succeeds && pinned.held);
         const std::int32_t confirmed =
-            read_succeeds && pinned.held && released.held && looked_up.num_tokens == fetch.end_tokens
-                ? fetch.end_tokens
-                : fetch.begin_tokens;
+            read_succeeds && pinned.held && released.held && looked_up_tokens == fetch.end_tokens ? fetch.end_tokens
+                                                                                                  : fetch.begin_tokens;
         Send(reader_, cache::PeerFetchDone{.request_id = fetch.request_id, .num_tokens = confirmed});
         servicer_.Head();
         return confirmed;
