@@ -181,6 +181,8 @@ per activation).
 In the fused solutions the steps compute in fp32. Outputs normally round once.
 For FP4 caches the Triton prologue preserves activation rounding after Q/K
 normalization and RoPE before packing the cache or casting the query.
+On gfx950, native FP16 cache and query outputs use the rotation's direct FP16
+rounding, matching the standalone RoPE kernel at halfway cases.
 Relative head steps are `rel_mha_head_norms`'
 numerics: each clipped or normalized head rounds once, the relative logits are
 the matmul of the stored clipped heads, and the cache rows are the rounded

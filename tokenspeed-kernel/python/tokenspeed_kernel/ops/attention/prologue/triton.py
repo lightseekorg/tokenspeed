@@ -1055,7 +1055,16 @@ def triton_gqa_prologue(
         launch_options = {"launch_pdl": True} if enable_pdl else {}
         if not parallel:
             launch_options["DIRECT_FP16_ROUNDING"] = (
-                fp4 and platform.is_cdna4 and q.dtype == torch.float16
+                platform.is_cdna4
+                and q.dtype == torch.float16
+                and (
+                    fp4
+                    or (
+                        cache_format is KVCacheFormat.NATIVE
+                        and cache.k_cache.dtype == torch.float16
+                        and query_dtype == torch.float16
+                    )
+                )
             )
         kernel_launcher(
             kernel,
