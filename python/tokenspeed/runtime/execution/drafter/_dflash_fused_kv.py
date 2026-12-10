@@ -45,6 +45,14 @@ from tokenspeed.runtime.utils.triton import tl, triton
 _cached_kv_ptrs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
+def _native_dflash_kv_scatter():
+    try:
+        import flash_ops  # noqa: F401
+    except ImportError:
+        return None
+    return getattr(torch.ops.custom, "npu_dflash_kv_scatter", None)
+
+
 def forget_kv_buffer_ptrs() -> None:
     """Drop the cached pointer tensors; the pool they name has been replaced."""
     _cached_kv_ptrs.clear()
@@ -232,10 +240,43 @@ def _fused_norm_rope_stacked_scatter(
 
     kv_size = num_kv_heads * head_dim
     half_rotary_dim = rotary_dim // 2
-    BLOCK_HD = triton.next_power_of_2(head_dim)
     k_ptrs, v_ptrs, geometry = _get_kv_buffer_ptrs(k_buffers, v_buffers)
 
     is_fp8 = k_buffers[0].dtype == torch.float8_e4m3fn
+    if kv.device.type == "npu":
+        if (
+            is_fp8
+            or kv.dtype not in (torch.bfloat16, torch.float16)
+            or k_buffers[0].dtype != kv.dtype
+            or head_dim > 512
+            or not (0 <= rotary_dim <= head_dim and rotary_dim % 2 == 0)
+        ):
+            raise RuntimeError(
+                "Ascend DFlash fused KV scatter requires BF16/FP16 matching KV cache with "
+                "head_dim <= 512 and even rotary_dim <= head_dim (Zero-Triton AscendC policy)"
+            )
+        native_op = _native_dflash_kv_scatter()
+        if native_op is None:
+            raise RuntimeError(
+                "Missing native AscendC custom::npu_dflash_kv_scatter; rebuild flash_ops"
+            )
+        native_op(
+            kv,
+            k_norm_weight,
+            eps,
+            cos_sin_cache,
+            positions,
+            loc,
+            k_ptrs,
+            v_ptrs,
+            geometry,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+        )
+        return
+
+    BLOCK_HD = triton.next_power_of_2(head_dim)
 
     _fused_norm_rope_scatter_kernel[(total_ctx, num_kv_heads, n_layers)](
         kv,

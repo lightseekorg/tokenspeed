@@ -1044,6 +1044,12 @@ def mm(
         and out_dtype == torch.bfloat16
         and B.shape[-1] == K
     ):
+        if _platform.is_npu and A.device.type == "npu":
+            from tokenspeed_kernel_npu.ops.gemm import try_npu_m128_wnz_gemm
+
+            result = try_npu_m128_wnz_gemm(A, B, bias=bias, out=out)
+            if result is not None:
+                return result
         # Row-parallel layers add bias only on rank 0. All ranks must expose
         # the same bias-free tuning branch for FI's timing collectives, even
         # when this rank's actual GEMM retains the generic biased path.
