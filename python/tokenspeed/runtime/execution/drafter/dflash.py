@@ -181,6 +181,8 @@ def _gqa_fused_kv_rows(layers) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     attns = [layer.self_attn for layer in layers]
     return (
         [
+            # Non-DFlashAttention layers (e.g. lightweight test stubs in
+            # test_dflash2._GqaAttention) do not define kv_proj_weight().
             (
                 attn.kv_proj_weight()
                 if hasattr(attn, "kv_proj_weight")

@@ -141,8 +141,8 @@ def try_create_dflash_shmem_tp_owner(
     tp_rank: int,
     tp_size: int,
     group,
-    max_tokens: int = 128,
-    hidden_size: int = 4096,
+    max_tokens: int,
+    hidden_size: int,
 ):
     """Attach active SHMEM region 'dflash_shmem_tp' or initialize ACL IPC peer arena."""
     global _SHMEM_TP_UNAVAILABLE_LOGGED
@@ -155,8 +155,7 @@ def try_create_dflash_shmem_tp_owner(
         if not _SHMEM_TP_UNAVAILABLE_LOGGED:
             _SHMEM_TP_UNAVAILABLE_LOGGED = True
             logger.warning(
-                "DFlash SHMEM TP8 unavailable (missing flash_ops.dflash.shmem_tp): %s",
-                exc,
+                f"DFlash SHMEM TP8 unavailable (missing flash_ops.dflash.shmem_tp): {exc}"
             )
         return None
 
@@ -167,8 +166,7 @@ def try_create_dflash_shmem_tp_owner(
             )
         except (RuntimeError, OSError) as exc:
             logger.debug(
-                "Active SHMEM attachment for DFlash TP8 failed; falling back to ACL IPC: %s",
-                exc,
+                f"Active SHMEM attachment for DFlash TP8 failed; falling back to ACL IPC: {exc}"
             )
     try:
         return DflashShmemTp.from_ipc_group(
@@ -182,8 +180,7 @@ def try_create_dflash_shmem_tp_owner(
         if not _SHMEM_TP_UNAVAILABLE_LOGGED:
             _SHMEM_TP_UNAVAILABLE_LOGGED = True
             logger.warning(
-                "DFlash SHMEM TP8 ACL IPC initialization failed; falling back to HCCL: %s",
-                exc,
+                f"DFlash SHMEM TP8 ACL IPC initialization failed; falling back to HCCL: {exc}"
             )
         return None
 

@@ -310,13 +310,25 @@ def test_first_layer_embeds_stateless_on_bare_instance() -> None:
     assert torch.equal(out, torch.tensor([[1.0], [2.0], [3.0]]))
 
 
-def test_prepare_first_layer_inputs_cpu_skips_npu_helper_before_embed() -> None:
+def test_prepare_first_layer_inputs_fills_mask_and_returns_none_residual() -> None:
     drafter = DFlash.__new__(DFlash)
     drafter.draft_query_width = 4
+    drafter.mask_embedding_partial = torch.tensor([10.0, 20.0, 30.0])
+    drafter._first_layer_embeds = lambda ids: torch.stack(
+        [ids.float(), ids.float() + 1.0, ids.float() + 2.0], dim=-1
+    )
 
-    class _Stop(Exception):
-        pass
+    block_ids = torch.tensor([[1, 9, 9, 9], [5, 9, 9, 9]], dtype=torch.int32)
+    embeds, residual = drafter._prepare_first_layer_inputs(block_ids)
 
-    drafter._first_layer_embeds = lambda _ids: (_ for _ in ()).throw(_Stop())
-    with pytest.raises(_Stop):
-        drafter._prepare_first_layer_inputs(torch.ones((2, 4), dtype=torch.int32))
+    assert residual is None
+    view = embeds.view(2, 4, 3)
+    torch.testing.assert_close(
+        view[:, 0], torch.tensor([[1.0, 2.0, 3.0], [5.0, 6.0, 7.0]]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        view[:, 1:],
+        drafter.mask_embedding_partial.view(1, 1, 3).expand(2, 3, 3),
+        rtol=0,
+        atol=0,
+    )

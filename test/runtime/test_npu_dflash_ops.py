@@ -206,6 +206,8 @@ def test_try_create_dflash_shmem_tp_owner_returns_none_when_unavailable(
             tp_rank=0,
             tp_size=8,
             group=None,
+            max_tokens=128,
+            hidden_size=4096,
         )
         is None
     )
