@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""W8A16 dummy operands survive loader processing and checkpoint replacement."""
+"""Block-FP8 and W8A16 dummy operands survive real checkpoint publication."""
 
 import os
 import sys
@@ -37,6 +37,7 @@ from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.moe.types import MoELayerSpec
 from tokenspeed.runtime.layers.moe.weights import create_layer_weights
+from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
     W8A16Fp8BlockConfig,
     initialize_w8a16_dummy_codes,
@@ -48,9 +49,11 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 class _ExpertWeights(nn.Module):
-    def __init__(self, tp_size, *, tp_rank, hidden_size, intermediate_size):
+    def __init__(
+        self, tp_size, *, tp_rank, hidden_size, intermediate_size, quant_config
+    ):
         super().__init__()
-        self.quant_config = W8A16Fp8BlockConfig(ignored_layers=[])
+        self.quant_config = quant_config
         spec = MoELayerSpec(
             top_k=2,
             num_experts=4,
@@ -63,7 +66,7 @@ class _ExpertWeights(nn.Module):
             ep_rank=1,
             ep_size=2,
         )
-        create_layer_weights(spec, self, "w8a16_fp8_block", self.quant_config)
+        create_layer_weights(spec, self, quant_config.get_name(), quant_config)
 
 
 class _Model(nn.Module):
@@ -81,6 +84,7 @@ class _Model(nn.Module):
             tp_rank=tp_size - 1,
             hidden_size=256,
             intermediate_size=512,
+            quant_config=W8A16Fp8BlockConfig(ignored_layers=[]),
         )
         self.before_processing = None
 
@@ -155,6 +159,7 @@ def _publish_expert_checkpoint(model, intermediate_size, value):
     hidden_size = model.w2_weight.shape[1]
     block_rows = (intermediate_size + 127) // 128
     block_cols = (hidden_size + 127) // 128
+    serialized = model.quant_config.is_checkpoint_fp8_serialized
     for expert in range(model.w2_weight.shape[0]):
         for shard_id, weight, scale, shape, scale_shape in (
             (
@@ -181,16 +186,22 @@ def _publish_expert_checkpoint(model, intermediate_size, value):
         ):
             weight.weight_loader(
                 weight,
-                torch.full(shape, value, dtype=weight.dtype, device="cpu"),
+                torch.full(
+                    shape,
+                    value,
+                    dtype=weight.dtype if serialized else torch.bfloat16,
+                    device="cpu",
+                ),
                 shard_id,
                 local_expert_id=expert,
             )
-            scale.weight_loader(
-                scale,
-                torch.ones(scale_shape, dtype=scale.dtype, device="cpu"),
-                shard_id,
-                local_expert_id=expert,
-            )
+            if serialized:
+                scale.weight_loader(
+                    scale,
+                    torch.ones(scale_shape, dtype=scale.dtype, device="cpu"),
+                    shard_id,
+                    local_expert_id=expert,
+                )
 
 
 def _expert_output(model, x):
@@ -208,24 +219,50 @@ def _expert_output(model, x):
     return (torch.nn.functional.silu(gate) * up) @ weights[1].transpose(-2, -1)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "quant_kind,serialized,device",
+    [
+        pytest.param("w8a16_fp8_block", True, "cpu", id="w8a16-cpu"),
+        pytest.param("w8a16_fp8_block", True, "cuda", id="w8a16-cuda"),
+        pytest.param("fp8", True, "cpu", id="fp8-cpu"),
+        pytest.param("fp8", True, "cuda", id="fp8-cuda"),
+        pytest.param("fp8", False, "cuda", id="fp8-online-cuda"),
+    ],
+)
 @pytest.mark.parametrize(
     "intermediate_size,padded_size,tp_size",
-    [(192, 256, 1), (192, 256, 2), (320, 512, 4)],
+    [(192, 256, 1), (192, 256, 2), (320, 512, 2), (320, 512, 4)],
 )
 def test_dummy_to_real_experts_clear_padding(
-    monkeypatch, device, intermediate_size, padded_size, tp_size
+    monkeypatch, device, intermediate_size, padded_size, tp_size, quant_kind, serialized
 ):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     ispp = padded_size // tp_size
+    quant_config = (
+        W8A16Fp8BlockConfig(ignored_layers=[])
+        if quant_kind == "w8a16_fp8_block"
+        else Fp8Config(
+            is_checkpoint_fp8_serialized=serialized,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+    )
     for rank in range(tp_size):
         with torch.device(device):
             model = _ExpertWeights(
-                tp_size, tp_rank=rank, hidden_size=128, intermediate_size=padded_size
+                tp_size,
+                tp_rank=rank,
+                hidden_size=128,
+                intermediate_size=padded_size,
+                quant_config=quant_config,
             )
             cold = _ExpertWeights(
-                tp_size, tp_rank=rank, hidden_size=128, intermediate_size=padded_size
+                tp_size,
+                tp_rank=rank,
+                hidden_size=128,
+                intermediate_size=padded_size,
+                quant_config=quant_config,
             )
         monkeypatch.setattr(
             loader, "_initialize_model", lambda model_config, load_config: model
@@ -243,7 +280,8 @@ def test_dummy_to_real_experts_clear_padding(
         for value in (0.0, 0.25):
             _publish_expert_checkpoint(model, intermediate_size, value)
             _publish_expert_checkpoint(cold, intermediate_size, value)
-            initialize_dummy_weights(model)
+            if quant_kind == "w8a16_fp8_block":
+                initialize_dummy_weights(model)
             for actual, expected in zip(model.parameters(), cold.parameters()):
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             for padding in (

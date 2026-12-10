@@ -93,6 +93,25 @@ def _narrow_block_scale(
     return scale.narrow(shard_dim, block_start, num_blocks)
 
 
+def _restore_block_scale_padding(
+    scale: torch.Tensor | None,
+    block_shape: tuple[int, int] | None,
+    shard_dim: int,
+    block_start: int,
+    loaded_size: int,
+    shard_size: int,
+) -> None:
+    """Restore unit scales in whole blocks left unwritten by online quantization."""
+    if scale is None or block_shape is None or shard_dim not in (0, 1):
+        return
+    block = block_shape[shard_dim]
+    loaded_blocks = round_up(loaded_size, block) // block
+    total_blocks = round_up(shard_size, block) // block
+    scale.narrow(
+        shard_dim, block_start + loaded_blocks, total_blocks - loaded_blocks
+    ).fill_(1.0)
+
+
 def load_w13(
     expert_data: torch.Tensor,
     loaded_weight: torch.Tensor,
@@ -135,20 +154,29 @@ def load_w13(
 
     expert_data = expert_data.narrow(shard_dim, start, shard_size)
     loaded_size = loaded_weight.shape[shard_dim]
+    block_start = 0
+    if start and block_shape is not None and shard_dim in (0, 1):
+        block = block_shape[shard_dim]
+        block_start = round_up(shard_size, block) // block
     if padding_value is not None and loaded_size < shard_size:
         expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
             padding_value
         )
+        if not is_bias:
+            _restore_block_scale_padding(
+                expert_scale,
+                block_shape,
+                shard_dim,
+                block_start,
+                loaded_size,
+                shard_size,
+            )
     if loaded_size == 0:
         return
 
     dst = expert_data.narrow(shard_dim, 0, loaded_weight.shape[shard_dim])
     scale_dst = None
     if not is_bias:
-        block_start = 0
-        if start and block_shape is not None and shard_dim in (0, 1):
-            block = block_shape[shard_dim]
-            block_start = round_up(shard_size, block) // block
         scale_dst = _narrow_block_scale(
             expert_scale,
             block_shape,
@@ -203,6 +231,10 @@ def load_w2(
         expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
             padding_value
         )
+        if not is_bias:
+            _restore_block_scale_padding(
+                expert_scale, block_shape, shard_dim, 0, loaded_size, shard_size
+            )
     if loaded_size == 0:
         return
 

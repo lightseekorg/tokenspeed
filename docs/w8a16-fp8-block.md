@@ -64,6 +64,10 @@ and online updates replace these values normally and retain scale validation.
 Expert checkpoint loaders restore zero codes and unit scales in padding left
 unwritten by the checkpoint, including TP tail and entirely empty shards, so
 dummy values cannot contribute to inference after a real-weight update.
+The same padding restoration applies to ordinary FP8 experts with FP32 block
+scales, both for serialized FP8 checkpoints and for BF16 checkpoints quantized
+during loading. Online quantization restores unit scales in whole padding
+blocks without changing the scales of blocks containing real weights.
 
 ## Online updates and validation
 
