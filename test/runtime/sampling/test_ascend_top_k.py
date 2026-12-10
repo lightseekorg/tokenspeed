@@ -172,8 +172,9 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
     assert torch.isfinite(output.next_token_logprobs.cpu()).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize("verify", [False, True], ids=["sample", "verify"])
-def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify):
+def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify, dtype):
     import tokenspeed.runtime.sampling.backends.ascend_full as ascend_full
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
@@ -217,7 +218,7 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify)
     info = SamplingBatchInfo(req_pool_indices=torch.tensor([1], device="npu"))
     output = LogitsProcessorOutput(
         next_token_logits=torch.linspace(
-            -1.0, 1.0, width * vocab, device="npu", dtype=torch.bfloat16
+            -1.0, 1.0, width * vocab, device="npu", dtype=dtype
         ).view(width, vocab)
     )
     if verify:
@@ -225,7 +226,7 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify)
         backend.verify(output, info, candidates, tree=None)
     else:
         backend.sample(output, info)
-    assert calls == [(torch.float32, verify)]
+    assert calls == [(dtype, verify)]
 
 
 @pytest.mark.parametrize("width", [1, 8], ids=["sample", "verify-w8"])
