@@ -7,7 +7,7 @@ of rows: a request's, or single rows for a Reindex source): the FFN half
 as one launch,
 and for most layers the whole layer as two launches, the attention front,
 then the FFN launch from the rotated query (the attention core, the output
-projections and the FFN half). They use the building blocks in
+projections, and the FFN half). They use the building blocks in
 [`../README.md`](../README.md). That file also gives the launch contract and
 the rules for writing a stage.
 
