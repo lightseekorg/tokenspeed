@@ -606,7 +606,9 @@ def test_ergo_bf16_selects_the_named_table_over_the_checkpoint_template(tmp_path
     )
     split = split_argv([model])
     engine, gateway = _args_with_default_model_parsers(split.engine, split.gateway)
-    gateway = _gateway_args_with_defaults(gateway, str(tmp_path))
+    gateway = _gateway_args_with_defaults(
+        gateway, attn_dp_size=1, tokenizer=str(tmp_path)
+    )
 
     assert _get_from_args(gateway, "--parser") == "symphony"
     assert _get_from_args(gateway, "--reasoning-parser") == "ergo"
