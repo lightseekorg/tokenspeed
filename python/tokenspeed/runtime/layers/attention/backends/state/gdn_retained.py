@@ -43,7 +43,24 @@ def gdn_retained_workspace_bytes(
     conv_dtype_bytes: int,
     verify_width: int,
 ) -> int:
-    """Budget retained records, convolution rings and graph-stable metadata."""
+    """Compute total retained GDN workspace size in bytes.
+
+    Accounts for the FP32 retained-record arena, the per-slot convolution ring,
+    and graph-stable slot/batch/layer metadata buffers.
+
+    Args:
+        layers: Number of GDN state layers.
+        batch_capacity: Maximum decode batch size for graph-stable metadata.
+        execution_slot_count: Number of execution-slot rows in the arena.
+        history_capacity: Maximum FP32 records retained per slot and layer.
+        geometry: ``(key_heads, value_heads, key_dim, value_dim)`` tuple.
+        conv_shape: ``(channels, taps)`` convolution state shape per layer.
+        conv_dtype_bytes: Element size in bytes of the convolution ring dtype.
+        verify_width: Tokens verified per decode round (1 for ordinary decode).
+
+    Returns:
+        Total workspace size in bytes.
+    """
     heads, value_heads, key_dim, value_dim = geometry
     channels, taps = conv_shape
     record_width = heads * key_dim + value_heads * (value_dim + 1)
@@ -68,7 +85,30 @@ def gdn_retained_workspace_bytes(
 
 
 class GdnRetainedHistory:
-    """Keep accepted history until the execution slot is retracted or reused."""
+    """Keep accepted history until the execution slot is retracted or reused.
+
+    Attributes:
+        geometry: ``(key_heads, value_heads, key_dim, value_dim)`` head layout.
+        records: FP32 retained-record arena with shape
+            ``(num_layers, execution_slot_count, history_capacity, record_width)``,
+            storing normalized keys, corrections, and per-head log decays.
+        ring: Per-slot pre-convolution ring buffer with shape
+            ``(num_layers, execution_slot_count, taps + verify_width, channels)``
+            in the convolution state dtype.
+        slot_state: INT32 per-slot status table with shape
+            ``(execution_slot_count, 2)``; column 0 holds the accepted record
+            count and column 1 holds the encoded convolution ring head
+            (``next_pos + 1``, or ``0`` when unseeded/empty). Cleared on
+            retraction, prefill consumption, or execution-slot reset.
+        decode_slots: Graph-stable INT64 vector of shape ``(batch_capacity,)``
+            holding the active decode batch's execution-slot indices, updated
+            in place by ``prepare``.
+        lengths: Graph-stable INT32 two-bank tensor of shape
+            ``(2, batch_capacity)`` shared with the verify descriptor; row 0
+            holds the prepared record counts indexed by batch row.
+        heads: Graph-stable INT32 vector of shape ``(batch_capacity,)`` holding
+            the prepared encoded convolution ring heads for the current batch.
+    """
 
     def __init__(
         self,
@@ -286,6 +326,29 @@ class GdnRetainedHistory:
         live_pages: torch.Tensor,
         slots: torch.Tensor,
     ) -> None:
+        """Fold retained history into prefill inputs for one GDN layer in place.
+
+        Folds each slot's retained FP32 recurrent records into the gathered
+        ``initial`` state, marks restored rows in ``has_history``, and writes
+        accepted convolution ring taps back into ``conv`` at ``live_pages``.
+        Does not clear ``slot_state``; the caller clears it once the last
+        layer has consumed the shared counts.
+
+        Args:
+            layer: Zero-based GDN state layer index into ``records`` and
+                ``ring``.
+            initial: Gathered FP32 initial recurrent-state tensor for the
+                prefill batch, updated in place.
+            has_history: Boolean vector of length equal to the prefill batch
+                size, set to ``True`` in place for rows whose history is
+                restored.
+            conv: Layer convolution state pool indexed by ``live_pages``,
+                updated in place with accepted ring taps.
+            live_pages: Destination State page indices for the prefill rows in
+                ``conv``.
+            slots: INT64 execution-slot indices mapping each prefill row to its
+                row in ``records``, ``ring``, and ``slot_state``.
+        """
         gdn_retained_prefill(
             self.records[layer],
             self.ring[layer],

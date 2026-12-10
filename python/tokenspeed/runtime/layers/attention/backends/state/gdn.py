@@ -366,6 +366,20 @@ class GdnAttnBackend(CapacityPrefillBackend):
         return None
 
     def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
+        """Bind the execution-slot vector used to index retained GDN history.
+
+        Retains a direct reference to ``execution_slots`` without copying and
+        slices it in place by batch position during prefill (``[:num_extends]``)
+        and decode (``[num_extends : num_extends + bs]``).
+
+        Args:
+            execution_slots: One-dimensional ``torch.int64`` tensor with at
+                least ``self._execution_slot_layout.max_requests`` elements.
+
+        Raises:
+            ValueError: If ``execution_slots`` is not 1D, not ``torch.int64``,
+                or shorter than ``max_requests``.
+        """
         max_bs = self._execution_slot_layout.max_requests
         if (
             execution_slots.ndim != 1

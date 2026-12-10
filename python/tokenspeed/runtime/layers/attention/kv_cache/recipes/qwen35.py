@@ -89,6 +89,37 @@ class QwenGDNRecipe(CacheRecipe):
             )
 
     def _resolve_history_capacity(self, configured: int | None) -> int | None:
+        """Resolve and validate the effective GDN retained-history capacity.
+
+        When ``configured`` is ``None``, automatically selects
+        ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16) on supported CUDA
+        ReplaySSM chain-verify configurations whose verify width fits in the
+        default capacity; returns ``None`` for unsupported recipes, non-CUDA
+        devices, disabled ReplaySSM, single-round deferred mode
+        (``--enable-deferred-gdn-state``), prefill-only disaggregation, verify
+        widths wider than the default, or unsupported kernel/runtime modes
+        (draft tree, decode monokernel, pipeline parallelism > 1, or
+        unsupported dtypes).
+
+        When ``configured`` is an explicit integer, returns ``None`` for
+        prefill-only workers (which skip decode workspace allocation),
+        validates the value against the verify width on supported
+        configurations, and raises ``ValueError`` if the recipe or runtime
+        configuration does not support retained GDN history or if the
+        capacity is invalid.
+
+        Args:
+            configured: Explicit ``--linear-attn-history-capacity`` value, or
+                ``None`` to use automatic selection.
+
+        Returns:
+            Validated retained-history capacity per execution slot and layer,
+            or ``None`` when retained history is disabled.
+
+        Raises:
+            ValueError: If ``configured`` is provided on an unsupported recipe
+                or configuration, or fails capacity validation.
+        """
         if not self.supports_retained_history or not self._num_state_layers:
             if configured is not None:
                 raise ValueError(

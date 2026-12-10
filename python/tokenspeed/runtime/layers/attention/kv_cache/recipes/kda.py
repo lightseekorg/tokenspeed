@@ -37,9 +37,6 @@ from tokenspeed.runtime.utils.server_args import (
     validate_linear_attn_history_capacity,
 )
 
-# Accepted records a request slot keeps per KDA layer, counting the verify
-# window, when --linear-attn-history-capacity is omitted.
-
 
 def kda_recurrent_state_dtype(server_args) -> torch.dtype:
     """Return the dense-state dtype selected by ``--mamba-ssm-dtype``.
