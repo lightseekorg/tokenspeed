@@ -1077,6 +1077,7 @@ class ServerArgs:
     disaggregation_decode_allocation_policy: str | None = None
     # None keeps waiting for a remote-write fence after cancellation.
     disaggregation_retirement_timeout: float | None = None
+    disaggregation_unsafe_retirement_on_timeout: bool = False
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -2916,6 +2917,15 @@ class ServerArgs:
 
     def resolve_disaggregation(self):
         timeout = self.disaggregation_retirement_timeout
+        unsafe_retirement = self.disaggregation_unsafe_retirement_on_timeout
+        if type(unsafe_retirement) is not bool:
+            raise ValueError(
+                "--disaggregation-unsafe-retirement-on-timeout must be a boolean"
+            )
+        if unsafe_retirement and self.disaggregation_mode != "decode":
+            raise ValueError(
+                "--disaggregation-unsafe-retirement-on-timeout requires --disaggregation-mode decode"
+            )
         if timeout is not None:
             if not 0 < timeout < float("inf"):
                 raise ValueError(
@@ -2924,6 +2934,13 @@ class ServerArgs:
             if self.disaggregation_mode != "decode":
                 raise ValueError(
                     "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
+                )
+            if unsafe_retirement:
+                logger.warning(
+                    "--disaggregation-unsafe-retirement-on-timeout uses "
+                    "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT from manifest publication. "
+                    "Remove --disaggregation-retirement-timeout from this configuration. "
+                    "It only controls the engine-stop policy."
                 )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
@@ -6774,9 +6791,16 @@ class ServerArgs:
             "--disaggregation-retirement-timeout",
             type=float,
             default=ServerArgs.disaggregation_retirement_timeout,
-            help="Decode only: seconds to wait for a failed receive's remote-write "
-            "fence before failing the engine. Does not release unfenced KV pages. "
-            "Requires an external restart supervisor. Omitted: keep waiting.",
+            help="Seconds from cancellation or failure until Decode stops the engine "
+            "if a remote-write fence is still missing. Requires an external restart "
+            "supervisor. Applies only when unsafe retirement is disabled.",
+        )
+        parser.add_argument(
+            "--disaggregation-unsafe-retirement-on-timeout",
+            action="store_true",
+            help="Allow Decode to reuse a failed receive's unfenced KV pages when "
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT expires, measured from "
+            "manifest publication. Late writes can corrupt other requests' KV and outputs.",
         )
         parser.add_argument(
             "--epd-admission-max-waiting",

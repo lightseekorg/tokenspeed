@@ -55,6 +55,7 @@ fn setup_with_retirement_timeout(
         tp_rank: 0,
         waiting_timeout,
         retirement_timeout,
+        unsafe_retirement_on_timeout: false,
         heartbeat_interval,
         heartbeat_max_failures: 2,
     })
@@ -630,6 +631,7 @@ fn revocation_outcomes_are_logged_as_events() {
         tp_rank: 0,
         waiting_timeout: Duration::from_secs(60),
         retirement_timeout: None,
+        unsafe_retirement_on_timeout: false,
         heartbeat_interval: Duration::from_secs(60),
         heartbeat_max_failures: 2,
     })

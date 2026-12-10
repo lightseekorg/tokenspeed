@@ -190,18 +190,17 @@ The `deferred` policy has the following known limits:
   allocated or one of the two timeouts fails it.
 - **Prefill failure after notice:** If a prefill server stops after its
   notice, the Decode server fails the request at its waiting timeout. Pages
-  it had already allocated go back only when the prefill ranks acknowledge
-  the cancellation, which a dead prefill process never does, as under `early`.
+  it has already advertised follow the same retirement policy as under `early`.
 
 ## Failed decode receive retirement
 
-After a receive fails or is cancelled, its destination KV pages stay pinned
+By default, after a receive fails or is cancelled, its destination KV pages stay pinned
 until every writer acknowledges cancellation or the transport establishes a
 remote-write fence. A request error alone does not permit reuse. RDMA can
 revoke a registration; TCP cannot currently provide that guarantee when a
 Prefill process dies before acknowledging.
 
-You can set `--disaggregation-retirement-timeout SECONDS` on Decode servers
+Set only `--disaggregation-retirement-timeout SECONDS` on Decode servers
 to fail the engine if a cancelled receive remains unfenced for that long. The
 deadline starts at cancellation or failure, not at request arrival. The
 timeout never releases unfenced pages, and every member of the attention
@@ -211,7 +210,43 @@ that engine can fail as well, so configure routing, retry behavior, and
 restart budgets together. If you rely on RDMA revocation first, allow more
 time than `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus transport cleanup.
 
-Omitting this option preserves the existing wait-for-fence behavior. It does
-not change fused or Prefill serving, normal request timeouts, or successful
-cancellation. A `ts_decode_retirement_timeout` error identifies this recovery
-cause; it is not a successful cancellation acknowledgement.
+The `ts_decode_retirement_timeout` error identifies this engine stop.
+
+### Opting into KV reuse without a write fence
+
+**Risk of silent data corruption.** To permit late writes into recycled KV,
+set the following option on every Decode rank. Give all ranks the same
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` and upgrade the native host
+extension and Decode ranks together.
+
+```text
+--disaggregation-unsafe-retirement-on-timeout
+```
+
+The receive deadline starts when Decode publishes its destination manifest.
+A cancellation after publication uses the remaining receive time. If the
+receive itself timed out, the rank can vote to release immediately. A fence
+permits earlier retirement. Each rank must have a fence or reach its deadline
+before the replica permits the scheduler to recycle pages after local forwards
+finish. The request still fails. A healthy replica can continue making releases
+without a count limit.
+
+If your configuration previously set both retirement options, remove
+`--disaggregation-retirement-timeout`. Unsafe retirement uses the original
+receive deadline even when the old option is still present. Configurations
+that set only `--disaggregation-retirement-timeout` keep the engine-stop policy.
+
+Every rank logs `event=ts_decode_kv_timeout_release` with the request ID,
+bootstrap room, cache ID, local missing ranks and wait time. Filter on
+`leader=true` for one record per room. With metrics enabled, the leader
+increments [`tokenspeed:decode_kv_timeout_releases_total`](observability.md)
+once per affected room. These events measure permission to reuse pages.
+They do not measure physical deallocation or confirmed corruption.
+
+An old writer can still change recycled pages after the deadline. The risk
+extends to cached prefixes and later outputs. On transports where
+deregistration cannot fence writes, a forced release prevents subsequent
+unmapping of this cache for the peer's lifetime. Recreate the engine for
+that operation. If Prefill cannot track a failed native write to completion,
+it retains the affected pages and escalates to instance recovery.
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS` controls unsafe EPD retirement only.

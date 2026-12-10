@@ -53,6 +53,12 @@ unsafe extern "C" fn unregister(_: *mut c_void, _: *mut c_void) -> c_int {
     0
 }
 
+type PageWrite = (String, PageGrid, usize);
+thread_local! {
+    // Each synchronous ABI call runs on its test's thread.
+    static PAGE_WRITES: std::cell::RefCell<Vec<PageWrite>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 unsafe extern "C" fn write(
     _: *mut c_void,
     _: *const c_char,
@@ -66,14 +72,28 @@ unsafe extern "C" fn write(
 
 unsafe extern "C" fn write_pages(
     _: *mut c_void,
-    _: *const c_char,
-    _: *const i64,
-    _: *const i64,
-    _: usize,
-    _: *const i64,
-    _: usize,
-    _: usize,
+    target: *const c_char,
+    src_pages: *const i64,
+    dst_pages: *const i64,
+    num_pages: usize,
+    fields: *const i64,
+    num_fields: usize,
+    max_batch_size: usize,
 ) -> c_int {
+    // SAFETY: the wrapper supplies the target C string, num_pages indices in
+    // each page column, and num_fields contiguous five-element field rows.
+    let call = unsafe {
+        (
+            CStr::from_ptr(target).to_str().unwrap().to_owned(),
+            PageGrid {
+                src_pages: std::slice::from_raw_parts(src_pages, num_pages).to_vec(),
+                dst_pages: std::slice::from_raw_parts(dst_pages, num_pages).to_vec(),
+                fields: std::slice::from_raw_parts(fields.cast::<[i64; 5]>(), num_fields).to_vec(),
+            },
+            max_batch_size,
+        )
+    };
+    PAGE_WRITES.with_borrow_mut(|calls| calls.push(call));
     0
 }
 
@@ -235,6 +255,133 @@ fn selected_protocol_reaches_the_native_engine() {
         );
         assert_eq!(engine.session_id(), "127.0.0.1:4321");
     }
+}
+
+#[test]
+fn an_admitted_grid_is_one_native_write_and_the_next_grid_can_be_cancelled() {
+    let engine = Engine::start(library(), "127.0.0.1", "ascend_direct", "").unwrap();
+    let grid = PageGrid {
+        src_pages: (0..4097).collect(),
+        dst_pages: (0..4097).rev().collect(),
+        fields: (0..32)
+            .map(|f| {
+                [
+                    1_000_000 + f * 500_000,
+                    64,
+                    20_000_000 + f * 500_000,
+                    96,
+                    f + 1,
+                ]
+            })
+            .collect(),
+    };
+    let next_grid = PageGrid {
+        src_pages: vec![3],
+        dst_pages: vec![8],
+        fields: vec![[1000, 16, 2000, 32, 8]],
+    };
+    for limit in [0, 1, 4096, usize::MAX] {
+        let mut checks = 0;
+        let mut may_submit = || {
+            checks += 1;
+            checks == 1
+        };
+        engine
+            .write_pages_while("peer:1", &grid, limit, &mut may_submit)
+            .unwrap();
+        assert!(matches!(
+            engine.write_pages_while("peer:1", &next_grid, limit, may_submit),
+            Err(Error::WriteCancelled)
+        ));
+        assert_eq!(checks, 2);
+        let calls = PAGE_WRITES.take();
+        assert_eq!(calls.len(), 1);
+        let (target, submitted, native_limit) = &calls[0];
+        assert_eq!(target, "peer:1");
+        assert_eq!(submitted, &grid);
+        assert_eq!(*native_limit, limit);
+    }
+}
+
+#[test]
+fn an_empty_page_write_skips_admission_and_native_submission() {
+    let engine = Engine::start(library(), "127.0.0.1", "ascend_direct", "").unwrap();
+    for grid in [
+        PageGrid {
+            fields: vec![[1000, 4, 2000, 8, 3]],
+            ..PageGrid::default()
+        },
+        PageGrid {
+            src_pages: vec![0],
+            dst_pages: vec![1],
+            fields: Vec::new(),
+        },
+    ] {
+        engine
+            .write_pages_while("peer:1", &grid, 1, || {
+                panic!("empty grid reached admission")
+            })
+            .unwrap();
+    }
+    assert!(PAGE_WRITES.take().is_empty());
+}
+
+#[test]
+fn a_native_page_write_error_preserves_the_target_and_status() {
+    unsafe extern "C" fn fail_page_write(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const i64,
+        _: *const i64,
+        _: usize,
+        _: *const i64,
+        _: usize,
+        _: usize,
+    ) -> c_int {
+        -37
+    }
+    let mut lib = library();
+    Arc::get_mut(&mut lib).unwrap().write_pages = fail_page_write;
+    let engine = Engine::start(lib, "127.0.0.1", "ascend_direct", "").unwrap();
+    let grid = PageGrid {
+        src_pages: vec![0, 1],
+        dst_pages: vec![1, 0],
+        fields: vec![[1000, 4, 2000, 8, 3]],
+    };
+    let result = engine.write_pages_while("peer:1", &grid, 1, || true);
+    assert!(matches!(result, Err(Error::Transfer { target, status: -37 }) if target == "peer:1"));
+}
+
+#[test]
+fn page_writes_validate_the_entire_grid_before_admission() {
+    let mut grid = PageGrid {
+        src_pages: vec![0, 1],
+        dst_pages: vec![0, 2],
+        fields: vec![[10, 1, 20, 1, 1], [30, 1, i64::MAX - 2, 1, 1]],
+    };
+    let ascend = Engine::start(library(), "127.0.0.1", "ascend_direct", "").unwrap();
+    let rdma = Engine::start(library(), "127.0.0.1", "rdma", "").unwrap();
+    let no_calls = || panic!("invalid grid reached admission");
+    assert!(matches!(
+        ascend.write_pages_while("peer:1", &grid, 1, no_calls),
+        Err(Error::InvalidWrite(_))
+    ));
+    assert!(PAGE_WRITES.take().is_empty());
+    // The unsigned device address range is valid for RDMA.
+    grid.fields[1][0] = i64::MIN + 32;
+    rdma.write_pages_while("peer:1", &grid, 1, || true).unwrap();
+    assert_eq!(PAGE_WRITES.take(), [("peer:1".to_owned(), grid.clone(), 1)]);
+    grid.dst_pages[1] = -1;
+    assert!(matches!(
+        rdma.write_pages_while("peer:1", &grid, 1, no_calls),
+        Err(Error::InvalidWrite(_))
+    ));
+    grid.dst_pages.pop();
+    assert!(matches!(
+        rdma.write_pages_while("peer:1", &grid, 1, no_calls),
+        Err(Error::Shape(_))
+    ));
+    assert!(PAGE_WRITES.take().is_empty());
 }
 
 #[test]

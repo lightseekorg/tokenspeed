@@ -75,7 +75,6 @@ fn shared(native: &NativeLibrary) -> Shared {
         deferred: false,
         interval_fields: vec![],
         metadata_ready: Condvar::new(),
-        unsafe_retirement_timeout: None,
     }
 }
 

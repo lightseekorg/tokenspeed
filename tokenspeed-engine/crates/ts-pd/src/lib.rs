@@ -132,6 +132,9 @@ const DESCRIPTOR_BATCH: usize = 4096;
 /// A peer that failed to start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
+    /// Decode was asked to reuse unfenced KV without a positive deadline.
+    #[error("unsafe Decode retirement requires a positive Decode waiting timeout")]
+    InvalidRetirementTimeout,
     /// The transfer engine failed.
     #[error(transparent)]
     Engine(#[from] ts_mooncake::Error),
@@ -183,6 +186,11 @@ struct Transport {
     /// Cache writes can replace their engine without changing the address
     /// advertised to EPD senders that still use the public engine.
     cache_sender: Mutex<CacheSender>,
+    /// An opaque failed WRITE may outlive its call, even on a sender
+    /// replaced by another worker. Keep those exact registrations alive
+    /// until the failed Prefill instance exits. This lock never covers
+    /// native initialization, registration, or transfer.
+    untracked_engines: Mutex<Vec<Arc<Engine>>>,
     sockets: net::Sockets,
 }
 
@@ -228,6 +236,7 @@ impl Transport {
                 engine,
                 sessions: HashMap::new(),
             }),
+            untracked_engines: Mutex::new(Vec::new()),
             sockets,
         }))
     }
@@ -252,6 +261,9 @@ impl Transport {
             .cache_sender
             .lock()
             .expect("the cache sender lock is poisoned");
+        if !self.untracked_engines.lock().unwrap().is_empty() {
+            return Err("cannot release regions after an untracked cache WRITE".to_owned());
+        }
         let mut engines = vec![engine.clone()];
         if !Arc::ptr_eq(&engine, &sender.engine) {
             engines.push(sender.engine.clone());
@@ -413,7 +425,7 @@ impl Transport {
     /// Run one transfer's copies to `session`.
     fn write(&self, session: &str, copies: &[Copy]) -> Result<(), ts_mooncake::Error> {
         let engine = self.engine();
-        Self::write_on_engine(&engine, session, copies)
+        Self::write_on_engine(&engine, session, copies, || true)
     }
 
     /// Address one cache incarnation without retaining the native keys of
@@ -424,12 +436,19 @@ impl Transport {
         session: &str,
         cache_id: &str,
         copies: &[Copy],
+        may_submit: impl Fn() -> bool,
     ) -> Result<(), ts_mooncake::Error> {
+        if session.is_empty() {
+            return Err(ts_mooncake::Error::InvalidWrite("empty target session"));
+        }
         let engine = {
             let mut sender = self
                 .cache_sender
                 .lock()
                 .expect("the cache sender lock is poisoned");
+            if !self.untracked_engines.lock().unwrap().is_empty() {
+                return Err(ts_mooncake::Error::WriteCancelled);
+            }
             if sender
                 .sessions
                 .get(session)
@@ -452,30 +471,46 @@ impl Transport {
                 .insert(session.to_owned(), cache_id.to_owned());
             sender.engine.clone()
         };
-        Self::write_on_engine(&engine, session, copies)
+        let result = Self::write_on_engine(&engine, session, copies, may_submit);
+        if matches!(result, Err(ts_mooncake::Error::Transfer { .. })) {
+            let mut untracked = self.untracked_engines.lock().unwrap();
+            if !untracked.iter().any(|old| Arc::ptr_eq(old, &engine)) {
+                untracked.push(engine);
+            }
+        }
+        result
     }
 
     fn write_on_engine(
         engine: &Engine,
         session: &str,
         copies: &[Copy],
+        may_submit: impl Fn() -> bool,
     ) -> Result<(), ts_mooncake::Error> {
         for copy in copies {
             match copy {
-                Copy::Pages(grid) => engine.write_pages(session, grid, DESCRIPTOR_BATCH)?,
+                Copy::Pages(grid) => {
+                    engine.write_pages_while(session, grid, DESCRIPTOR_BATCH, &may_submit)?
+                }
                 Copy::Spans {
                     sources,
                     destinations,
                     lengths,
                 } => {
-                    for start in (0..sources.len()).step_by(DESCRIPTOR_BATCH) {
-                        let end = (start + DESCRIPTOR_BATCH).min(sources.len());
-                        engine.write(
-                            session,
-                            &sources[start..end],
-                            &destinations[start..end],
-                            &lengths[start..end],
-                        )?;
+                    if sources.len() != destinations.len() || sources.len() != lengths.len() {
+                        return Err(ts_mooncake::Error::Shape(
+                            "sources, destinations and lengths",
+                        ));
+                    }
+                    for ((sources, destinations), lengths) in sources
+                        .chunks(DESCRIPTOR_BATCH)
+                        .zip(destinations.chunks(DESCRIPTOR_BATCH))
+                        .zip(lengths.chunks(DESCRIPTOR_BATCH))
+                    {
+                        if !may_submit() {
+                            return Err(ts_mooncake::Error::WriteCancelled);
+                        }
+                        engine.write(session, sources, destinations, lengths)?;
                     }
                 }
             }

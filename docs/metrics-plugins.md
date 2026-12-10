@@ -351,3 +351,9 @@ These events do not release memory or change cancellation deadlines.
 missing acknowledgments generate stall events, not fictitious deregistration
 failures. Explicit memory-release deregistration can still fail and emits
 `memory_release`. Automatic PD revocation currently requires `rdma`.
+
+`tokenspeed:decode_kv_timeout_releases_total` emits one `inc(1)` from the
+decode replica leader for each room the replica agrees to release on timeout
+without a confirmed remote-write fence. Its labels are `model_name`, `app_key`,
+and `protocol`. Normal retirement, stall reports and timeouts that stop the
+engine leave this counter unchanged.

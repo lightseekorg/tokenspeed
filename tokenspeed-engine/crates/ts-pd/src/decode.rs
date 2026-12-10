@@ -95,13 +95,14 @@ pub struct DecodeConfig {
     /// See `arena_base`.
     pub tp_rank: i64,
     /// Maximum wait in each phase: registration through manifest publication,
-    /// then publication through KV arrival. Failure still waits for write
-    /// retirement; a failed receive still unretired after another such wait
-    /// revokes the transfer engine (`Shared::revoke`).
+    /// then publication through KV arrival. If unfenced reuse is enabled,
+    /// cancellation shares the second phase's original deadline.
     pub waiting_timeout: Duration,
-    /// Optional deadline after a failed receive starts draining. Expiry
-    /// fails the engine; it never authorizes reuse of unfenced destination pages.
+    /// Legacy engine-stop deadline relative to the first replica-agreed
+    /// failure. Only used when unsafe retirement is disabled.
     pub retirement_timeout: Option<Duration>,
+    /// Allow reuse of unfenced KV at the manifest's receive deadline.
+    pub unsafe_retirement_on_timeout: bool,
     /// How often the Prefill nodes' health is checked.
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
@@ -126,7 +127,7 @@ struct Target {
     is_dummy: bool,
 }
 
-/// The first valid value each Prefill rank reported for a room.
+/// The agreed first token and the first available auxiliary fields for a room.
 #[derive(Debug, Clone, Default)]
 struct Landed {
     bootstrap_token: Option<i32>,
@@ -192,6 +193,9 @@ struct State {
     /// A revocation could not deregister the cache from the engine it
     /// replaced, whose keys may still reach the cache: it is never released.
     revocation_unfenced: bool,
+    /// A forced release permits reuse within this arena only. A transport
+    /// without a deregistration fence cannot safely unmap the arena later.
+    forced_without_fence: bool,
     /// When a failed revocation may be tried again.
     revocation_not_before: Option<Instant>,
     /// Rooms whose manifests named a transfer engine that was replaced and
@@ -212,6 +216,32 @@ impl State {
         }
         self.rooms.record_failure(room, reason);
         self.rooms.update(room, TransferPoll::Failed);
+    }
+
+    fn fail_first_token(&mut self, room: u64, reason: &'static str) {
+        tracing::error!(
+            bootstrap_room = room,
+            reason,
+            "event=ts_decode_first_token_error"
+        );
+        self.pending.remove(&room);
+        self.landed.remove(&room);
+        self.fail(room, reason);
+    }
+
+    /// Read the token under the same lock as the poll. A locally completed
+    /// room keeps its landing until the whole replica agrees to consume it.
+    fn replica_vote(&mut self, room: u64, poll: TransferPoll) -> i64 {
+        if poll != TransferPoll::Success {
+            return poll as i64;
+        }
+        match self.landed.get(&room).and_then(|item| item.bootstrap_token) {
+            Some(token) if token >= 0 => TOKEN_VOTE_BASE + i64::from(token),
+            _ => {
+                self.fail_first_token(room, "Decode completion is missing a valid first token");
+                TransferPoll::Failed as i64
+            }
+        }
     }
 
     fn awaiting_connection(&self, room: u64) -> bool {
@@ -239,7 +269,10 @@ impl State {
         }
         match message.status {
             TransferPoll::Success => {
-                let Some(expected) = self.expected.get(&room).cloned() else {
+                if self.rooms.get(room) == Some(TransferPoll::Failed) {
+                    return;
+                }
+                let Some(expected) = self.expected.get(&room) else {
                     self.fail(
                         room,
                         "Received KV completion before its transfer route was registered",
@@ -253,9 +286,12 @@ impl State {
                     );
                     return;
                 }
-                let responses = self.responses.entry(room).or_default();
-                responses.insert(message.prefill_rank);
-                let arrived = responses.clone();
+                // Keep the rank set through landing. A replay must not amend
+                // partial metadata or rebuild a result waiting for poll().
+                let arrived = self.responses.entry(room).or_default();
+                if !arrived.insert(message.prefill_rank) {
+                    return;
+                }
                 // TP ranks describe overlapping prefixes, not disjoint ranges.
                 let cached = self.cached_tokens.entry(room).or_insert(0);
                 *cached = (*cached).max(message.cached_tokens);
@@ -278,7 +314,14 @@ impl State {
                 };
                 let pending = self.pending.entry(room).or_default();
                 if let Some(token) = token {
-                    pending.bootstrap_token.get_or_insert(token);
+                    if pending.bootstrap_token.is_some_and(|first| first != token) {
+                        self.fail_first_token(
+                            room,
+                            "Prefill ranks reported conflicting first tokens",
+                        );
+                        return;
+                    }
+                    pending.bootstrap_token = Some(token);
                 }
                 if let Some(ids) = message.spec_candidate_ids {
                     pending.spec_candidate_ids.get_or_insert(ids);
@@ -616,6 +659,53 @@ impl Shared {
             Ok(true) => Ok(Some(state)),
             Ok(false) => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Record the replica decision before forgetting the room. Only the
+    /// leader counts it, even when another rank was the one missing an ACK.
+    fn record_timeout_release(
+        &self,
+        drain: &Draining,
+        now: Instant,
+        timeout: Duration,
+        leader: bool,
+    ) {
+        let room = drain.room;
+        let mut state = self.state();
+        if !self.transport.deregistration_fences_writes() {
+            state.forced_without_fence = true;
+        }
+        let cancellation = &state.cancellations[&room];
+        let waited = state.waiting_since.get(&room).map(|since| now - *since);
+        let missing_ranks: Vec<_> = state
+            .targets
+            .get(&room)
+            .into_iter()
+            .flat_map(|targets| targets.iter())
+            .map(|target| target.rank)
+            .filter(|rank| !cancellation.acknowledged.contains(rank))
+            .collect();
+        let cache_id = cancellation.cache_id.clone();
+        drop(state);
+        let protocol = self.transport.protocol.as_str();
+        tracing::warn!(
+            rid = %drain.rid,
+            bootstrap_room = room,
+            cache_id,
+            rank = self.engine_rank,
+            leader,
+            protocol,
+            timeout_secs = timeout.as_secs_f64(),
+            waited_secs = waited.map(|elapsed| elapsed.as_secs_f64()),
+            draining_secs = (now - drain.since).as_secs_f64(),
+            ?missing_ranks,
+            "event=ts_decode_kv_timeout_release releasing failed KV for reuse without a replica-wide write fence"
+        );
+        if leader {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_decode_kv_timeout_release(protocol);
+            }
         }
     }
 
@@ -1118,6 +1208,12 @@ impl DecodeOutbox {
                     .to_owned(),
             );
         }
+        if state.forced_without_fence {
+            return Err(
+                "cannot unmap the cache after an unfenced Decode timeout release on this transport"
+                    .to_owned(),
+            );
+        }
         let mut receiving: Vec<u64> = state.tracked.iter().copied().collect();
         if !receiving.is_empty() {
             receiving.sort_unstable();
@@ -1355,7 +1451,7 @@ fn receive_manifest(
         return;
     }
     state.admissions.insert(room, request_pool_index);
-    state.waiting_since.insert(room, Instant::now());
+    state.waiting_since.entry(room).or_insert_with(Instant::now);
     state.rooms.update(room, TransferPoll::WaitingForInput);
     let targets = state.targets.get(&room).cloned();
     let Some(targets) = targets else {
@@ -1406,6 +1502,80 @@ struct Receiver {
     draining: Option<Draining>,
 }
 
+// Only replica-internal Decode polls use this representation. Non-success
+// states retain their MIN ordering. Success carries the entire nonnegative
+// i32 token in the same i64 slot, above all ordinary status codes.
+const TOKEN_VOTE_BASE: i64 = TransferPoll::Success as i64 + 1;
+
+fn agree_decode_poll(min: i64, max: i64) -> Result<TransferPoll, &'static str> {
+    if min < TransferPoll::Success as i64 {
+        return TransferPoll::from_wire(min).ok_or("Invalid Decode replica status");
+    }
+    if min < TOKEN_VOTE_BASE || max > TOKEN_VOTE_BASE + i64::from(i32::MAX) || min > max {
+        return Err("Invalid Decode replica first token vote");
+    }
+    if min != max {
+        return Err("Decode ranks received conflicting first tokens");
+    }
+    Ok(TransferPoll::Success)
+}
+
+/// The replica takes MIN. A fatal timeout wins over a pending rank, a
+/// pending rank delays reuse, and a single unfenced vote marks the whole
+/// retirement as forced even if the replica leader has a fence.
+const STOP_ENGINE: i64 = -1;
+const WAIT: i64 = 0;
+const FORCE_RELEASE: i64 = 1;
+const FENCED: i64 = 2;
+
+#[derive(Clone, Copy)]
+enum RetirementPolicy {
+    Wait,
+    StopAfter(Duration),
+    ReleaseAtReceiveTimeout(Duration),
+}
+
+impl RetirementPolicy {
+    fn new(
+        waiting_timeout: Duration,
+        retirement_timeout: Option<Duration>,
+        allow_unsafe: bool,
+    ) -> Result<Self, StartError> {
+        if allow_unsafe {
+            if waiting_timeout.is_zero() {
+                return Err(StartError::InvalidRetirementTimeout);
+            }
+            return Ok(Self::ReleaseAtReceiveTimeout(waiting_timeout));
+        }
+        Ok(retirement_timeout.map_or(Self::Wait, Self::StopAfter))
+    }
+
+    fn vote(
+        self,
+        fenced: bool,
+        manifest_since: Option<Instant>,
+        failed_since: Instant,
+        now: Instant,
+    ) -> i64 {
+        if fenced {
+            return FENCED;
+        }
+        match self {
+            Self::StopAfter(timeout) if now - failed_since >= timeout => STOP_ENGINE,
+            Self::ReleaseAtReceiveTimeout(timeout)
+                if manifest_since.is_some_and(|start| now - start >= timeout) =>
+            {
+                FORCE_RELEASE
+            }
+            _ => WAIT,
+        }
+    }
+}
+
+fn must_stop(vote: i64, allow_unsafe: bool) -> bool {
+    vote == STOP_ENGINE || (vote == FORCE_RELEASE && !allow_unsafe)
+}
+
 /// A Decode rank's PD transfer peer.
 pub struct DecodePeer {
     shared: Arc<Shared>,
@@ -1413,7 +1583,7 @@ pub struct DecodePeer {
     stop: Arc<AtomicBool>,
     _heartbeat_stop: mpsc::Sender<()>,
     waiting_timeout: Duration,
-    retirement_timeout: Option<Duration>,
+    retirement: RetirementPolicy,
     /// Tracked requests, in registration order (every replica member
     /// registers the same requests in the same order).
     order: Vec<String>,
@@ -1429,6 +1599,11 @@ impl DecodePeer {
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        let retirement = RetirementPolicy::new(
+            config.waiting_timeout,
+            config.retirement_timeout,
+            config.unsafe_retirement_on_timeout,
+        )?;
         let layout = Contract::from_wire(&config.layout)?;
         let cache_id = crate::new_instance_id().map_err(StartError::CacheIdentity)?;
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
@@ -1515,7 +1690,7 @@ impl DecodePeer {
                 stop,
                 _heartbeat_stop: heartbeat_stop,
                 waiting_timeout: config.waiting_timeout,
-                retirement_timeout: config.retirement_timeout,
+                retirement,
                 order: Vec::new(),
                 receivers: HashMap::new(),
                 active_rooms: HashMap::new(),
@@ -1560,7 +1735,8 @@ impl DecodePeer {
 
     /// Whether a failed receive has waited the whole receive budget for its
     /// writers to acknowledge the cancellation while its manifest named the
-    /// current transfer engine: only a revocation can retire it now.
+    /// current transfer engine. Revocation can still fence it before an
+    /// explicitly configured retirement deadline.
     fn needs_revocation(&self, now: Instant) -> bool {
         let state = self.shared.state();
         self.receivers.values().any(|receiver| {
@@ -1684,6 +1860,11 @@ impl TransferPeer for DecodePeer {
                     receiver.noticed.get_or_insert(now);
                 }
                 let poll = match receiver.concluded {
+                    Some(TransferPoll::Success)
+                        if state.rooms.get(receiver.room) == Some(TransferPoll::Failed) =>
+                    {
+                        TransferPoll::Failed
+                    }
                     Some(poll) => poll,
                     None => match state
                         .rooms
@@ -1748,47 +1929,68 @@ impl TransferPeer for DecodePeer {
                         status => status,
                     },
                 };
-                polls.push(poll as i64);
+                polls.push(if replica.size() > 1 {
+                    state.replica_vote(receiver.room, poll)
+                } else {
+                    poll as i64
+                });
             }
         }
-        let agreed = if replica.size() > 1 {
-            mesh.all_reduce(replica, &polls, Reduce::Min)?
-        } else {
-            polls
-        };
+        if replica.size() > 1 {
+            // One gather, as for the old MIN. Keep the maximum as well to
+            // detect divergent tokens when every rank reports success.
+            let bounds = mesh.all_reduce_min_max(replica, &polls)?;
+            for (index, (min, max)) in bounds.into_iter().enumerate() {
+                polls[index] = match agree_decode_poll(min, max) {
+                    Ok(status) => status as i64,
+                    Err(reason) => {
+                        let room = self.receivers[&self.order[index]].room;
+                        self.shared.state().fail_first_token(room, reason);
+                        TransferPoll::Failed as i64
+                    }
+                };
+            }
+        }
+        let agreed = polls;
 
-        // A failure report, timeout or client abort is not a remote-write
-        // fence. Every replica member must cancel every target before the
-        // scheduler may recycle any rank's destination pages.
-        let mut retired = Vec::with_capacity(self.order.len());
+        // Continue cancelling through the deadline. Only a replica-agreed
+        // release can let the scheduler recycle destination pages.
+        let mut retired = Vec::with_capacity(self.order.len() + 1);
         let mut has_failure = false;
         for (rid, &poll) in self.order.iter().zip(&agreed) {
             let receiver = self.receivers.get_mut(rid).expect("tracked");
             let failed = poll == TransferPoll::Failed as i64;
-            if failed {
-                has_failure = true;
-                receiver.concluded = Some(TransferPoll::Failed);
-                self.shared.cancel(receiver.room);
+            if !failed {
+                retired.push(FENCED);
+                continue;
             }
-            let safe = !failed || self.shared.state().cancellation_retired(receiver.room);
-            // Use the existing replica agreement: one rank timing out must
-            // stop every rank before any scheduler recycles these pages.
-            let expired = !safe
-                && self.retirement_timeout.is_some_and(|timeout| {
-                    receiver
-                        .draining
-                        .as_ref()
-                        .is_some_and(|drain| now - drain.since >= timeout)
-                });
-            retired.push(if expired { -1 } else { i64::from(safe) });
+            has_failure = true;
+            receiver.concluded = Some(TransferPoll::Failed);
+            self.shared.cancel(receiver.room);
+            let state = self.shared.state();
+            retired.push(self.retirement.vote(
+                state.cancellation_retired(receiver.room),
+                state.waiting_since.get(&receiver.room).copied(),
+                receiver.draining.as_ref().map_or(now, |drain| drain.since),
+                now,
+            ));
         }
-        let retired = if replica.size() > 1 && has_failure {
-            mesh.all_reduce(replica, &retired, Reduce::Min)?
-        } else {
-            retired
-        };
+        // Include consent even from ranks that already have an ACK. A
+        // mismatched configuration must never silently opt them into reuse.
+        let mut allow_unsafe = matches!(
+            self.retirement,
+            RetirementPolicy::ReleaseAtReceiveTimeout(_)
+        );
+        if replica.size() > 1 && has_failure {
+            retired.push(i64::from(allow_unsafe));
+            retired = mesh.all_reduce(replica, &retired, Reduce::Min)?;
+            allow_unsafe = retired.pop() == Some(1);
+        }
 
-        if let Some(index) = retired.iter().position(|&status| status < 0) {
+        if let Some(index) = retired
+            .iter()
+            .position(|&status| must_stop(status, allow_unsafe))
+        {
             let rid = &self.order[index];
             tracing::error!(
                 rid,
@@ -1834,7 +2036,17 @@ impl TransferPeer for DecodePeer {
                     );
                     events.push(PdEvent::Failed(rid.clone()));
                 }
-                if retired != 0 {
+                if let (FORCE_RELEASE, RetirementPolicy::ReleaseAtReceiveTimeout(timeout)) =
+                    (retired, self.retirement)
+                {
+                    self.shared.record_timeout_release(
+                        receiver.draining.as_ref().expect("failed receive"),
+                        now,
+                        timeout,
+                        replica.index() == 0,
+                    );
+                }
+                if retired != WAIT {
                     events.push(PdEvent::Stopped(rid.clone()));
                     ended.push(rid.clone());
                 }
@@ -1936,6 +2148,99 @@ impl TransferPeer for DecodePeer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unsafe_retirement_uses_the_manifest_deadline_even_on_the_first_failure_vote() {
+        let t = Duration::from_secs(30);
+        let published = Instant::now();
+        let deadline = published + t;
+        let early_failure = published + Duration::from_secs(5);
+        let old_timeout = Some(Duration::from_secs(90));
+        for legacy in [None, old_timeout] {
+            assert!(RetirementPolicy::new(Duration::ZERO, legacy, true).is_err());
+            let release = RetirementPolicy::new(t, legacy, true).unwrap();
+            let vote = |fenced, failure, now| release.vote(fenced, Some(published), failure, now);
+            assert_eq!(
+                vote(false, early_failure, deadline - Duration::from_nanos(1)),
+                WAIT
+            );
+            assert_eq!(vote(false, early_failure, deadline), FORCE_RELEASE);
+            assert_eq!(vote(false, deadline, deadline), FORCE_RELEASE);
+            assert_eq!(vote(true, early_failure, deadline), FENCED);
+            assert_eq!(release.vote(false, None, early_failure, deadline), WAIT);
+        }
+        let wait = RetirementPolicy::new(t, None, false).unwrap();
+        assert_eq!(
+            wait.vote(false, Some(published), early_failure, deadline),
+            WAIT
+        );
+        let stop = RetirementPolicy::new(t, Some(t), false).unwrap();
+        assert_eq!(
+            stop.vote(false, Some(published), early_failure, deadline),
+            WAIT
+        );
+        assert_eq!(
+            stop.vote(false, Some(published), early_failure, early_failure + t),
+            STOP_ENGINE
+        );
+    }
+
+    #[test]
+    fn retirement_policy_agrees_on_unfenced_release_across_ranks() {
+        let t = Duration::from_secs(10);
+        let start = Instant::now();
+        let policies = [
+            RetirementPolicy::Wait,
+            RetirementPolicy::StopAfter(t),
+            RetirementPolicy::ReleaseAtReceiveTimeout(t),
+        ];
+        let cases: Vec<_> = policies
+            .into_iter()
+            .flat_map(|policy| {
+                [(true, t), (false, Duration::ZERO), (false, t)]
+                    .map(|(fenced, age)| (policy, fenced, age))
+            })
+            .collect();
+        for &a in &cases {
+            for &b in &cases {
+                for &c in &cases {
+                    let ranks = [a, b, c];
+                    let agreed = ranks
+                        .map(|(policy, fenced, age)| {
+                            policy.vote(fenced, Some(start), start, start + age)
+                        })
+                        .into_iter()
+                        .min()
+                        .unwrap();
+                    let consent = ranks.iter().all(|(policy, _, _)| {
+                        matches!(policy, RetirementPolicy::ReleaseAtReceiveTimeout(_))
+                    });
+                    let actual = if must_stop(agreed, consent) {
+                        STOP_ENGINE
+                    } else {
+                        agreed
+                    };
+                    let expired_stop = ranks.iter().any(|(policy, fenced, age)| {
+                        !fenced && *age >= t && matches!(policy, RetirementPolicy::StopAfter(_))
+                    });
+                    let expected = if ranks.iter().all(|(_, fenced, _)| *fenced) {
+                        FENCED
+                    } else if expired_stop {
+                        STOP_ENGINE
+                    } else if ranks.iter().any(|(policy, fenced, age)| {
+                        !fenced && (*age < t || matches!(policy, RetirementPolicy::Wait))
+                    }) {
+                        WAIT
+                    } else if consent {
+                        FORCE_RELEASE
+                    } else {
+                        STOP_ENGINE
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
     fn success(room: u64, prefill_rank: i64, bootstrap_token: i64) -> StatusMessage {
         StatusMessage {
             room,
@@ -1964,6 +2269,88 @@ mod tests {
         state.tracked.insert(room);
         state.rooms.update(room, TransferPoll::Bootstrapping);
         assert!(state.attach(room, addr, &route(), Arc::new(Vec::new())));
+    }
+
+    #[test]
+    fn replica_poll_compares_first_tokens_across_disjoint_routes() {
+        // Each receiver can succeed locally with only its own Prefill rank.
+        let landed_vote = |rank, token| {
+            let mut state = State::default();
+            let single = PrefillRoute {
+                target_tp_ranks: vec![rank],
+                expected_prefill_ranks: vec![rank],
+                ..route()
+            };
+            state.tracked.insert(1);
+            state.rooms.update(1, TransferPoll::Bootstrapping);
+            assert!(state.attach(1, "p:1", &single, Arc::new(Vec::new())));
+            state.apply(success(1, rank, token));
+            let poll = state.rooms.get(1).unwrap();
+            assert_eq!(poll, TransferPoll::Success);
+            let vote = state.replica_vote(1, poll);
+            assert_eq!(state.replica_vote(1, poll), vote);
+            assert_eq!(state.landed[&1].bootstrap_token, Some(token as i32));
+            vote
+        };
+        for left in [0, 1, 7, i64::from(i32::MAX)] {
+            for right in [0, 1, 7, i64::from(i32::MAX)] {
+                let a = landed_vote(0, left);
+                let b = landed_vote(1, right);
+                let agreed = agree_decode_poll(a.min(b), a.max(b));
+                if left == right {
+                    assert_eq!(agreed, Ok(TransferPoll::Success));
+                } else {
+                    assert!(agreed.unwrap_err().contains("conflicting first tokens"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replica_poll_conflict_discards_a_locally_landed_token() {
+        let mut state = State::default();
+        connected(&mut state, 1, "p:1");
+        state.apply(success(1, 0, 7));
+        state.apply(success(1, 1, 7));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
+        let local = state.replica_vote(1, TransferPoll::Success);
+        let reason = agree_decode_poll(local, local + 1).unwrap_err();
+        state.fail_first_token(1, reason);
+        state.apply(success(1, 1, 7));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+        assert_eq!(state.rooms.failure(1), Some(reason));
+        assert!(!state.landed.contains_key(&1));
+        assert!(!state.pending.contains_key(&1));
+    }
+
+    #[test]
+    fn replica_poll_preserves_min_until_every_rank_succeeds() {
+        use TransferPoll::*;
+        let states = [
+            Failed,
+            Bootstrapping,
+            Bootstrapped,
+            WaitingForInput,
+            Transferring,
+        ];
+        let mut state = State::default();
+        for a in states {
+            for b in states {
+                let votes = [
+                    TOKEN_VOTE_BASE,
+                    state.replica_vote(1, a),
+                    TOKEN_VOTE_BASE + 1,
+                    state.replica_vote(1, b),
+                ];
+                let min = *votes.iter().min().unwrap();
+                let max = *votes.iter().max().unwrap();
+                assert_eq!(agree_decode_poll(min, max), Ok(a.min(b)));
+            }
+        }
+        connected(&mut state, 1, "p:1");
+        assert_eq!(state.replica_vote(1, Success), Failed as i64);
+        assert_eq!(state.rooms.get(1), Some(Failed));
+        assert!(agree_decode_poll(Success as i64, TOKEN_VOTE_BASE).is_err());
     }
 
     #[test]
@@ -2006,6 +2393,88 @@ mod tests {
         state.apply(success(1, 0, 7));
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
         assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn replaying_a_tokenless_success_does_not_fail_a_landed_room() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        state.apply(success(1, 0, 7));
+        state.apply(success(1, 1, -1));
+        state.apply(success(1, 1, -1));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
+        assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn replaying_success_preserves_the_other_ranks_metadata() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        let mut first = success(1, 0, 7);
+        first.spec_candidate_ids = Some(vec![4, 5]);
+        first.bootstrap_logprob = Some(-0.5);
+        first.bootstrap_topk_row = Some(vec![3; 16]);
+        state.apply(first);
+        state.apply(success(1, 1, 7));
+        state.apply(success(1, 1, 7));
+        let landed = &state.landed[&1];
+        assert_eq!(landed.spec_candidate_ids, Some(vec![4, 5]));
+        assert_eq!(landed.bootstrap_logprob, Some(-0.5));
+        assert_eq!(landed.bootstrap_topk_row, Some(vec![3; 16]));
+    }
+
+    #[test]
+    fn a_rank_contributes_only_its_first_success_before_landing() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        state.apply(success(1, 1, -1));
+        let mut replay = success(1, 1, 9);
+        replay.cached_tokens = 512;
+        replay.spec_candidate_ids = Some(vec![2]);
+        state.apply(replay);
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Bootstrapped));
+        let mut last = success(1, 0, 7);
+        last.cached_tokens = 128;
+        state.apply(last);
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
+        assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+        assert_eq!(state.landed[&1].spec_candidate_ids, None);
+        assert_eq!(state.cached_tokens[&1], 128);
+    }
+
+    #[test]
+    fn conflicting_first_tokens_fail_in_either_rank_order() {
+        for first in [0, 1] {
+            let mut state = State::default();
+            connected(&mut state, 1, "prefill:80");
+            state.apply(success(1, first, 7 + first));
+            state.apply(success(1, 1 - first, 8 - first));
+            assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+            assert!(state.rooms.failure(1).unwrap().contains("first token"));
+            assert!(!state.landed.contains_key(&1));
+        }
+    }
+
+    #[test]
+    fn a_conflict_discards_partial_metadata_and_ignores_later_successes() {
+        let mut state = State::default();
+        let route = PrefillRoute {
+            target_tp_ranks: vec![0, 1, 2],
+            expected_prefill_ranks: vec![0, 1, 2],
+            ..route()
+        };
+        state.tracked.insert(1);
+        state.rooms.update(1, TransferPoll::Bootstrapping);
+        assert!(state.attach(1, "prefill:80", &route, Arc::new(Vec::new())));
+        let mut first = success(1, 0, 7);
+        first.bootstrap_topk_row = Some(vec![3; 16]);
+        state.apply(first);
+        state.apply(success(1, 1, 8));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+        assert!(!state.pending.contains_key(&1));
+        state.apply(success(1, 2, 7));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));
+        assert!(!state.landed.contains_key(&1));
     }
 
     #[test]

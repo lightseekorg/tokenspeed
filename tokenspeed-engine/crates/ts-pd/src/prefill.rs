@@ -275,10 +275,9 @@ struct State {
     tracked: HashSet<u64>,
     // Queued and executing jobs that can still read source pages.
     pending_chunks: HashMap<u64, usize>,
-    /// A native write error does not establish a remote DMA fence. Such a
-    /// room must never acknowledge cancellation and release its destinations
-    /// unless the opt-in unsafe retirement timeout expires.
-    uncertain: HashMap<u64, Instant>,
+    /// First room for which the native WRITE returned without a completion
+    /// handle. Its registered buffers belong to this engine until teardown.
+    untracked_write: Option<u64>,
     /// Cancelled room ids, retained until their associated cache identities
     /// retire. An empty set has not received a manifest yet: no TTL proves
     /// that a delayed manifest can no longer arrive. Failures/timeouts also
@@ -325,46 +324,40 @@ struct State {
 }
 
 impl State {
-    /// Take cancellation replies only after all writers retired with no
-    /// uncertain native write (unless the opt-in unsafe retirement timeout
-    /// expired with no chunks still pending). Failure notices alone never
-    /// release D pages.
-    #[allow(clippy::type_complexity)]
-    fn take_cancellation_replies(
-        &mut self,
-        unsafe_retirement_timeout: Option<Duration>,
-        now: Instant,
-    ) -> Vec<((u64, String), (String, u16))> {
-        if let Some(timeout) = unsafe_retirement_timeout {
-            let expired: Vec<u64> = self
-                .uncertain
-                .iter()
-                .filter(|(&room, since)| {
-                    !self.pending_chunks.contains_key(&room)
-                        && now.saturating_duration_since(**since) >= timeout
-                })
-                .map(|(&room, _)| room)
-                .collect();
-            if !expired.is_empty() {
-                for &room in &expired {
-                    self.uncertain.remove(&room);
-                }
-                let sample_rooms: Vec<u64> = expired.iter().copied().take(8).collect();
-                tracing::warn!(
-                    stage = "pd_kv_send",
-                    timeout_secs = timeout.as_secs_f64(),
-                    expired_rooms = expired.len(),
-                    ?sample_rooms,
-                    "event=ts_transfer_retirement_forced force-retiring uncertain PD KV room(s) after unsafe retirement timeout"
-                );
-            }
+    fn sender_status(&self, room: u64, concluded: Option<TransferPoll>) -> TransferPoll {
+        let observed = self.rooms.get(room).unwrap_or(TransferPoll::Failed);
+        // A local success may still be waiting for the replica or the last
+        // job. Cancellation or a native error during that wait wins.
+        if self.untracked_write == Some(room)
+            || self.cancelled.contains_key(&room)
+            || observed == TransferPoll::Failed
+        {
+            TransferPoll::Failed
+        } else {
+            concluded.unwrap_or(observed)
         }
+    }
+
+    fn writes_retired(&self, room: u64) -> bool {
+        self.untracked_write.is_none() && !self.pending_chunks.contains_key(&room)
+    }
+
+    // The existing failure-cause column uses MIN: an untracked write on
+    // any rank takes precedence over ordinary handshake or transfer failure.
+    fn failure_vote(&self, room: u64) -> i64 {
+        if self.untracked_write == Some(room) {
+            UNTRACKED_WRITE
+        } else {
+            i64::from(!self.handshake_failures.contains(&room))
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_cancellation_replies(&mut self) -> Vec<((u64, String), (String, u16))> {
         let ready: Vec<_> = self
             .cancellation_replies
             .keys()
-            .filter(|(room, _)| {
-                !self.pending_chunks.contains_key(room) && !self.uncertain.contains_key(room)
-            })
+            .filter(|(room, _)| self.writes_retired(*room))
             .cloned()
             .collect();
         ready
@@ -511,6 +504,8 @@ enum FailureStage {
     Transfer,
 }
 
+const UNTRACKED_WRITE: i64 = -1;
+
 struct Shared {
     transport: Arc<Transport>,
     layout: PrefillLayout,
@@ -526,7 +521,6 @@ struct Shared {
     interval_fields: Vec<Option<BTreeSet<String>>>,
     /// Signaled when a layerwise room's bootstrap payload arrives.
     metadata_ready: Condvar,
-    unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl Shared {
@@ -717,9 +711,7 @@ impl Shared {
     /// This also runs without any registered Prefill request: an unclaimed
     /// room's cancellation must not wait for the bootstrap TTL or a forward.
     fn flush_cancellations(&self) {
-        let replies = self
-            .state()
-            .take_cancellation_replies(self.unsafe_retirement_timeout, Instant::now());
+        let replies = self.state().take_cancellation_replies();
         for ((room, cache_id), (endpoint, port)) in replies {
             let _ = self.transport.sockets.send_coalesced(
                 &endpoint,
@@ -1232,16 +1224,36 @@ impl Shared {
         {
             return Err("CachePD transfer references a retired cache instance".to_owned());
         }
-        if self.state().ended(room) {
+        let may_submit = || {
+            let state = self.state();
+            !state.ended(room) && state.untracked_write.is_none()
+        };
+        if !may_submit() {
             return Err("CachePD transfer room was cancelled or ended".to_owned());
         }
         let started = Instant::now();
-        if let Err(error) =
-            self.transport
-                .write_cache(&registration.session_id, &registration.cache_id, copies)
-        {
-            self.state().uncertain.insert(room, Instant::now());
-            self.mark_session_failed(&registration.cache_id);
+        if let Err(error) = self.transport.write_cache(
+            &registration.session_id,
+            &registration.cache_id,
+            copies,
+            may_submit,
+        ) {
+            if matches!(error, ts_mooncake::Error::Transfer { .. }) {
+                self.state().untracked_write.get_or_insert(room);
+                tracing::error!(
+                    room,
+                    %error,
+                    "event=ts_prefill_write_untracked native WRITE failed without a retirement result"
+                );
+            }
+            if matches!(
+                error,
+                ts_mooncake::Error::Transfer { .. }
+                    | ts_mooncake::Error::Create(_)
+                    | ts_mooncake::Error::Register { .. }
+            ) {
+                self.mark_session_failed(&registration.cache_id);
+            }
             return Err(format!(
                 "Mooncake transfer failed for {}:{}: {error}",
                 registration.endpoint, registration.port
@@ -1263,31 +1275,25 @@ impl Shared {
         bootstrap_token: i64,
         spec_candidate_ids: &Option<Vec<i32>>,
     ) {
-        let (cached_tokens, bootstrap_logprob, bootstrap_topk_row) = {
-            let state = self.state();
-            if state.ended(room) {
-                return;
-            }
-            (
-                state.cached_tokens.get(&room).copied().unwrap_or(0),
-                state.bootstrap_logprobs.get(&room).copied(),
-                state.bootstrap_topk_rows.get(&room).cloned(),
-            )
-        };
+        let mut state = self.state();
+        if state.ended(room) || state.untracked_write.is_some() {
+            return;
+        }
+        // Publish to the local outbound queues under the same lock as
+        // cancellation. The socket workers perform network I/O separately.
         let message = StatusMessage {
             room,
             status: TransferPoll::Success,
             prefill_rank: self.status_rank,
             bootstrap_token,
             spec_candidate_ids: spec_candidate_ids.clone(),
-            cached_tokens,
-            bootstrap_logprob,
-            bootstrap_topk_row,
+            cached_tokens: state.cached_tokens.get(&room).copied().unwrap_or(0),
+            bootstrap_logprob: state.bootstrap_logprobs.get(&room).copied(),
+            bootstrap_topk_row: state.bootstrap_topk_rows.get(&room).cloned(),
         };
         for registration in registrations {
             self.notify((registration.endpoint.clone(), registration.port), &message);
         }
-        let mut state = self.state();
         state.rooms.update(room, TransferPoll::Success);
         state.destinations.remove(&room);
     }
@@ -1518,7 +1524,14 @@ impl PrefillOutbox {
     /// refused while a tracked request's KV may still go out. A room no
     /// request here claimed sends nothing, so it does not hold the release.
     pub fn release_registration(&self) -> Result<(), String> {
-        let mut sending: Vec<u64> = self.shared.state().tracked.iter().copied().collect();
+        let state = self.shared.state();
+        if let Some(room) = state.untracked_write {
+            return Err(format!(
+                "cannot deregister after an untracked native WRITE in room {room}"
+            ));
+        }
+        let mut sending: Vec<u64> = state.tracked.iter().copied().collect();
+        drop(state);
         if !sending.is_empty() {
             sending.sort_unstable();
             return Err(format!(
@@ -1843,7 +1856,6 @@ impl PrefillPeer {
             deferred: config.bootstrap_payload["decode_allocation_policy"] == "deferred",
             interval_fields,
             metadata_ready: Condvar::new(),
-            unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -2075,43 +2087,40 @@ impl TransferPeer for PrefillPeer {
                 } else {
                     Some(sender.started)
                 };
-                let poll = match sender.concluded {
-                    Some(poll) => poll,
-                    None => match state.rooms.get(sender.room).unwrap_or(TransferPoll::Failed) {
-                        status @ (TransferPoll::Success | TransferPoll::Failed) => {
-                            sender.concluded = Some(status);
-                            status
-                        }
-                        TransferPoll::Bootstrapping
-                            if since.is_some_and(|since| now - since >= self.bootstrap_timeout) =>
-                        {
-                            let elapsed = since.map_or(0.0, |since| (now - since).as_secs_f64());
-                            if !self.timeout_logged {
-                                self.timeout_logged = true;
-                                tracing::warn!(
-                                    "Some requests timed out waiting for their decode cache \
+                let poll = match state.sender_status(sender.room, sender.concluded) {
+                    status @ (TransferPoll::Success | TransferPoll::Failed) => {
+                        sender.concluded = Some(status);
+                        status
+                    }
+                    TransferPoll::Bootstrapping
+                        if since.is_some_and(|since| now - since >= self.bootstrap_timeout) =>
+                    {
+                        let elapsed = since.map_or(0.0, |since| (now - since).as_secs_f64());
+                        if !self.timeout_logged {
+                            self.timeout_logged = true;
+                            tracing::warn!(
+                                "Some requests timed out waiting for their decode cache \
                                      manifest. Raise TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT \
                                      if a longer TTFT is acceptable."
-                                );
-                            }
-                            // The room's abort below replaces this reason.
-                            state.rooms.record_failure(
-                                sender.room,
-                                format!(
-                                    "Request {} timed out after {elapsed:.1}s in \
-                                     TransferPoll.Bootstrapping",
-                                    sender.room
-                                ),
                             );
-                            if let Some(metrics) = &self.shared.metrics {
-                                metrics.record_timeout("bootstrapping");
-                            }
-                            state.handshake_failures.insert(sender.room);
-                            sender.concluded = Some(TransferPoll::Failed);
-                            TransferPoll::Failed
                         }
-                        status => status,
-                    },
+                        // The room's abort below replaces this reason.
+                        state.rooms.record_failure(
+                            sender.room,
+                            format!(
+                                "Request {} timed out after {elapsed:.1}s in \
+                                     TransferPoll.Bootstrapping",
+                                sender.room
+                            ),
+                        );
+                        if let Some(metrics) = &self.shared.metrics {
+                            metrics.record_timeout("bootstrapping");
+                        }
+                        state.handshake_failures.insert(sender.room);
+                        sender.concluded = Some(TransferPoll::Failed);
+                        TransferPoll::Failed
+                    }
+                    status => status,
                 };
                 polls.push(poll as i64);
                 waits.push(since);
@@ -2131,7 +2140,17 @@ impl TransferPeer for PrefillPeer {
             if TransferPoll::from_wire(poll) == Some(TransferPoll::Failed) {
                 let sender = self.senders.get_mut(rid).expect("tracked");
                 sender.concluded = Some(TransferPoll::Failed);
-                if self.shared.state().rooms.get(sender.room) != Some(TransferPoll::Failed) {
+                let (failed, untracked) = {
+                    let state = self.shared.state();
+                    (
+                        state.rooms.get(sender.room) == Some(TransferPoll::Failed),
+                        state.untracked_write == Some(sender.room),
+                    )
+                };
+                if !failed && untracked {
+                    self.shared
+                        .abort_room(sender.room, "native WRITE completion is untracked");
+                } else if !failed {
                     // The detecting rank already counted its local error or
                     // timeout. Replica convergence only cancels remaining work.
                     self.shared
@@ -2150,7 +2169,15 @@ impl TransferPeer for PrefillPeer {
             let mut fields: Vec<i64> = self
                 .order
                 .iter()
-                .map(|rid| i64::from(!state.pending_chunks.contains_key(&self.senders[rid].room)))
+                .zip(&agreed)
+                .map(|(rid, &poll)| {
+                    let sender = &self.senders[rid];
+                    // A cancellation can arrive during the status collective.
+                    let still_success = poll != TransferPoll::Success as i64
+                        || state.sender_status(sender.room, sender.concluded)
+                            == TransferPoll::Success;
+                    i64::from(still_success && state.writes_retired(sender.room))
+                })
                 .collect();
             // A follower can be the only rank to see a handshake rejection.
             // The agreed status determines which rooms carry a cause on the
@@ -2159,7 +2186,7 @@ impl TransferPeer for PrefillPeer {
                 for (rid, poll) in self.order.iter().zip(&agreed) {
                     let sender = &self.senders[rid];
                     if *poll == TransferPoll::Failed as i64 {
-                        fields.push(i64::from(!state.handshake_failures.contains(&sender.room)));
+                        fields.push(state.failure_vote(sender.room));
                     }
                 }
             }
@@ -2186,11 +2213,17 @@ impl TransferPeer for PrefillPeer {
                     PdEvent::Bootstrapped(rid.clone())
                 });
             } else if poll == TransferPoll::Failed {
-                let handshake_failed = *causes.next().expect("one cause per agreed failure") == 0;
+                let cause = *causes.next().expect("one cause per agreed failure");
+                if cause == UNTRACKED_WRITE && sender.local == TransferPoll::Failed {
+                    return Err(PdError::Peer(format!(
+                        "untracked native WRITE in room {} for request {rid}; Prefill replica recovery required",
+                        sender.room
+                    )));
+                }
                 if sender.local != TransferPoll::Failed {
                     if replica.index() == 0 {
                         if let Some(metrics) = &self.shared.metrics {
-                            let outcome = if handshake_failed {
+                            let outcome = if cause == 0 {
                                 "handshake_failed"
                             } else {
                                 "failed"
@@ -2653,7 +2686,6 @@ mod tests {
     #[test]
     fn cancellation_ack_waits_for_the_last_pending_chunk() {
         let mut state = State::default();
-        let now = Instant::now();
         let key = (4, "cache".to_owned());
         let route = ("decode".to_owned(), 7000);
         state.cancel_room(4, Some("cache"));
@@ -2661,61 +2693,49 @@ mod tests {
             .cancellation_replies
             .insert(key.clone(), route.clone());
         state.pending_chunks.insert(4, 2);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.take_cancellation_replies().is_empty());
         *state.pending_chunks.get_mut(&4).unwrap() -= 1;
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.take_cancellation_replies().is_empty());
         state.pending_chunks.remove(&4);
-        assert_eq!(state.take_cancellation_replies(None, now), [(key, route)]);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.writes_retired(4));
+        assert_eq!(state.take_cancellation_replies(), [(key, route)]);
+        assert!(state.take_cancellation_replies().is_empty());
     }
 
     #[test]
-    fn uncertain_writes_never_acknowledge_cancellation() {
+    fn cancellation_and_untracked_write_override_cached_success_before_retirement() {
         let mut state = State::default();
-        let now = Instant::now();
+        for room in [1, 2, 3] {
+            state.rooms.update(room, TransferPoll::Success);
+        }
+        state.cancel_room(1, None);
+        state.untracked_write = Some(2);
+        let cached = Some(TransferPoll::Success);
+        assert_eq!(state.sender_status(1, cached), TransferPoll::Failed);
+        assert_eq!(state.sender_status(2, cached), TransferPoll::Failed);
+        assert_eq!(state.sender_status(3, cached), TransferPoll::Success);
+    }
+
+    #[test]
+    fn untracked_native_write_requires_instance_recovery_before_page_reuse() {
+        let mut state = State::default();
         let key = (5, "cache".to_owned());
         state.cancel_room(5, Some("cache"));
         state
             .cancellation_replies
             .insert(key.clone(), ("decode".to_owned(), 7000));
-        state.uncertain.insert(5, now);
+        state.untracked_write = Some(5);
         state.pending_chunks.insert(5, 1);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.take_cancellation_replies().is_empty());
         state.pending_chunks.remove(&5);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert_eq!(state.failure_vote(5), UNTRACKED_WRITE);
+        assert!(!state.writes_retired(5));
+        assert!(state.take_cancellation_replies().is_empty());
         state.clear(5);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert_eq!(state.failure_vote(5), UNTRACKED_WRITE);
+        assert!(!state.writes_retired(5));
+        assert!(state.take_cancellation_replies().is_empty());
         assert!(state.cancellation_replies.contains_key(&key));
-    }
-
-    #[test]
-    fn uncertain_writes_acknowledge_after_unsafe_retirement_timeout() {
-        let mut state = State::default();
-        let start = Instant::now();
-        let timeout = Some(Duration::from_secs(300));
-        let key = (6, "cache".to_owned());
-        let route = ("decode".to_owned(), 7000);
-        state.cancel_room(6, Some("cache"));
-        state
-            .cancellation_replies
-            .insert(key.clone(), route.clone());
-        state.uncertain.insert(6, start);
-        state.pending_chunks.insert(6, 1);
-        // Never force-retire while a chunk is still executing, even past timeout.
-        assert!(state
-            .take_cancellation_replies(timeout, start + Duration::from_secs(600))
-            .is_empty());
-        state.pending_chunks.remove(&6);
-        // Before timeout elapses, keep holding the cancellation ack.
-        assert!(state
-            .take_cancellation_replies(timeout, start + Duration::from_secs(299))
-            .is_empty());
-        // Once timeout elapses with no chunks pending, acknowledge cancellation.
-        assert_eq!(
-            state.take_cancellation_replies(timeout, start + Duration::from_secs(300)),
-            [(key, route)]
-        );
-        assert!(!state.uncertain.contains_key(&6));
     }
 }
 

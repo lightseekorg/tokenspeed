@@ -215,6 +215,39 @@ fn independent_exporters_aggregate_and_retire_without_losing_history() {
 }
 
 #[test]
+fn decode_kv_timeout_releases_count_rooms_by_protocol() {
+    let directory = scratch_dir("decode-kv-timeout-releases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let transfer = KvTransferMetrics::new(&exporter, "m", "app");
+    transfer.record_timeout("waiting_for_input");
+    transfer.record_retirement_error("rdma", "pd_receive", 0);
+    transfer.record_decode_kv_timeout_release("rdma");
+    transfer.record_decode_kv_timeout_release("ascend_direct");
+    transfer.record_decode_kv_timeout_release("rdma");
+
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains("# TYPE tokenspeed:decode_kv_timeout_releases_total counter"));
+    let samples: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("tokenspeed:decode_kv_timeout_releases_total{"))
+        .collect();
+    assert_eq!(
+        samples,
+        [
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="ascend_direct"} 1.0"#,
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="rdma"} 2.0"#,
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn decode_ready_wait_exports_duration_and_the_100ms_bucket() {
     let directory = scratch_dir("decode-ready-wait");
     let exporter = Exporter::new(&MetricsConfig {

@@ -24,7 +24,8 @@
 use std::collections::HashMap;
 
 /// A transfer's state, in the order it advances. The values are the wire
-/// encoding of the P/D status messages and of the replica's MIN agreement.
+/// encoding of the P/D status messages. Decode replica votes additionally
+/// encode the first token on success, preserving this order for pending states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TransferPoll {
     /// The transfer failed; sticky.

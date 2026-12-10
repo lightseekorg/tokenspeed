@@ -26,7 +26,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use ts_pd::{BootstrapInfo, PdEvent, TransferPeer};
+use ts_pd::{BootstrapInfo, PdError, PdEvent, TransferPeer};
 
 #[path = "../src/tests_support.rs"]
 mod native;
@@ -56,6 +56,13 @@ fn prepare(
     assert_eq!(
         next_event(&mut pair.prefill, mesh, group),
         PdEvent::Bootstrapped(rid.to_owned())
+    );
+}
+
+fn assert_prefill_recovery_required(error: PdError) {
+    assert!(
+        matches!(&error, PdError::Peer(reason) if reason.contains("Prefill replica recovery required")),
+        "unexpected error: {error:?}"
     );
 }
 
@@ -320,16 +327,32 @@ fn a_cancellation_unacknowledged_past_the_receive_budget_is_retired_by_revoking_
     // The pages hold other data now; the writer, released, cannot reach them.
     destination.fill(0xa5);
     library.release_writes();
-    expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
-    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Failed(rid.to_owned())
+    );
+    // Cancellation can reach Prefill before the worker returns the native
+    // error for the revoked destination. Its source pages must stay pinned.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match pair.prefill.poll(&mut mesh, &group) {
+            Ok(events) => assert!(events.is_empty(), "unexpected events: {events:?}"),
+            Err(error) => {
+                assert_prefill_recovery_required(error);
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Prefill did not report the native write error"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pair.prefill.has_in_flight());
     assert!(
         destination.iter().all(|&byte| byte == 0xa5),
         "a revoked write reached recycled pages"
     );
-    // The same Prefill rank serves the next request through the fresh engine.
-    destination.fill(0);
-    transfer_one(&mut pair, "next", 4444, &mut mesh, &group);
-    assert!(landed(&destination, &source));
 }
 
 #[test]
@@ -632,7 +655,7 @@ fn an_uninstrumented_follower_reports_its_handshake_failure_through_the_replica_
 }
 
 #[test]
-fn a_followers_native_write_failure_ends_the_request_on_every_rank_and_counts_once() {
+fn a_followers_native_write_failure_requires_recovery_on_every_rank_and_counts_once() {
     run_replica(4, |rank, mesh, replica| {
         let library = native::NativeLibrary::new();
         let (directory, metrics) = rank_metrics("write", rank);
@@ -655,8 +678,12 @@ fn a_followers_native_write_failure_ends_the_request_on_every_rank_and_counts_on
         prepare(&mut pair, "r", &mut local_mesh, &local_group);
         pair.send("r", 7, Vec::new()).unwrap();
 
-        expect_cancelled(&mut pair.prefill, "r", mesh, replica);
-        assert!(pair.prefill.poll(mesh, replica).unwrap().is_empty());
+        assert_eq!(
+            next_event(&mut pair.prefill, mesh, replica),
+            PdEvent::Failed("r".to_owned())
+        );
+        assert_prefill_recovery_required(pair.prefill.poll(mesh, replica).unwrap_err());
+        assert!(pair.prefill.has_in_flight());
         let outcomes = "tokenspeed:kv_handoffs_total";
         let expected = if rank == 0 { 1.0 } else { 0.0 };
         assert_eq!(transfer_counter(&directory, outcomes), expected);

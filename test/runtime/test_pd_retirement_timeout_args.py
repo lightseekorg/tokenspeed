@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Decode retirement is an opt-in failure policy, not a request deadline."""
+"""Decode configuration for stopping the engine and reusing KV on timeout."""
 
 import sys
 from pathlib import Path
@@ -38,12 +38,9 @@ from tokenspeed.runtime.utils.server_args import (  # noqa: E402
 
 @pytest.mark.parametrize("role", ["null", "prefill", "decode", "encode"])
 def test_default_preserves_unbounded_retirement(role):
-    assert (
-        ServerArgs(
-            model="unused", disaggregation_mode=role
-        ).disaggregation_retirement_timeout
-        is None
-    )
+    args = ServerArgs(model="unused", disaggregation_mode=role)
+    assert args.disaggregation_retirement_timeout is None
+    assert args.disaggregation_unsafe_retirement_on_timeout is False
 
 
 @pytest.mark.parametrize("role", ["null", "prefill", "encode"])
@@ -78,3 +75,41 @@ def test_cli_preserves_explicit_retirement_deadline():
         ]
     )
     assert args.disaggregation_retirement_timeout == 12.5
+    assert args.disaggregation_unsafe_retirement_on_timeout is False
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "encode"])
+def test_unsafe_retirement_requires_decode(role):
+    with pytest.raises(ValueError, match="requires --disaggregation-mode decode"):
+        ServerArgs(
+            model="unused",
+            disaggregation_mode=role,
+            disaggregation_unsafe_retirement_on_timeout=True,
+        )
+
+
+def test_unsafe_retirement_rejects_truthy_strings():
+    with pytest.raises(ValueError, match="must be a boolean"):
+        ServerArgs(
+            model="unused",
+            disaggregation_mode="decode",
+            disaggregation_retirement_timeout=30,
+            disaggregation_unsafe_retirement_on_timeout="false",
+        )
+
+
+@pytest.mark.parametrize(
+    "legacy_timeout_args", [[], ["--disaggregation-retirement-timeout", "12.5"]]
+)
+def test_cli_opts_into_unsafe_retirement_at_the_receive_deadline(legacy_timeout_args):
+    args = prepare_server_args(
+        [
+            "--model",
+            "unused",
+            "--disaggregation-mode",
+            "decode",
+            "--disaggregation-unsafe-retirement-on-timeout",
+            *legacy_timeout_args,
+        ]
+    )
+    assert args.disaggregation_unsafe_retirement_on_timeout is True
