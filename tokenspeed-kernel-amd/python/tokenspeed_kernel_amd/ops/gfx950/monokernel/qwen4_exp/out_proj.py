@@ -20,9 +20,11 @@
 
 """Attention output projection and residual combine (C1).
 
-160 tasks, each 16 hidden columns. A task computes ``out = o @ W_o.T``
-(BF16 ``[HIDDEN, VALUE]``, 192 KiB a task, or weight-only FP8 with FP32 row
-scales, on the attention output's BF16 row, K split over 8 waves). Then it runs TokenSpeed's ``gated_residual_combine`` for the 4
+``HIDDEN / 16`` tasks, each 16 hidden columns. A task computes ``out = o @
+W_o.T`` (BF16 ``[HIDDEN, K]``, ``32 K`` bytes a task, or weight-only FP8 with
+FP32 row scales, on the attention output's BF16 row, K split over 8 waves;
+``K = Dims.out_k``, the Gated DeltaNet value width or the attention heads'
+width). Then it runs TokenSpeed's ``gated_residual_combine`` for the 4
 streams of those columns: ``h_b + bf16(out) * 2 sigmoid(bf16(inject_b))``.
 The combine uses the attention mixer's inject logits (sums of the two stream
 halves). The new streams go to the ``w`` region for the MLP mixer.
@@ -33,20 +35,26 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import HIDDEN
-
-VALUE = gl.constexpr(6144)
-TASKS = gl.constexpr(160)
-
-REGIONS = (("w", 5120),)  # BF16 pairs of the 4 combined streams
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 
 
-def stages(bases: dict[str, int], P: str, src: tuple[str, ...]) -> tuple[Stage, ...]:
+def regions(dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
+    """C1's region: BF16 pairs of the 4 combined streams."""
+    return (("w", dims.width // 2),)
+
+
+def stages(
+    bases: dict[str, int], P: str, src: tuple[str, ...], dims: _dims.Dims
+) -> tuple[Stage, ...]:
     """C1, placed by ``bases``. It reads the attention output (``obf``) and
     the inject logits of the mixer with prefix ``P``. It also reads the
     mailbox region ``src`` of the input streams, if any."""
     (c1,) = placement(bases, ("c1",))
-    return (Stage("c1", int(TASKS), c1, reads=("obf", P + "inj") + src, writes=("w",)),)
+    return (
+        Stage(
+            "c1", dims.column_tasks, c1, reads=("obf", P + "inj") + src, writes=("w",)
+        ),
+    )
 
 
 @gluon.constexpr_function
@@ -77,14 +85,17 @@ def out_stage(
 
     Args:
         w: ``o_proj`` / ``out_proj`` as ``(weight, scales)``: BF16 ``[HIDDEN,
-            VALUE]`` (``weights.bf16_tiles``) and None, or FP8 E4M3 and its
-            FP32 row scales.
+            K]`` (``weights.bf16_tiles``) and None, or FP8 E4M3 and its FP32
+            row scales.
         streams: The layer's input :class:`hc.Streams`.
         O: Region prefix of the attention output's BF16 row (``obf``).
         P: Region prefix of the attention mixer (its ``inj`` logits).
     """
     R: gl.constexpr = schedule.rows(mb.plan)
     SRC: gl.constexpr = streams.src
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    VALUE: gl.constexpr = D.out_k
     mb.stamp(STAGE, trace.START)
     tiles = bf16.load_weight_tiles(
         w[0],
