@@ -2003,6 +2003,19 @@ leaves ignore it; it carries no table or page vocabulary.
 
 ## Write locations have one owner
 
+DFLASH's batch-invariant GQA context writer can project all layers' K/V
+columns together. The model prepares the stacked weights and GEMM plan
+before cache budgeting, in the persistent workspace region. The model runner
+registers that region before invoking model preparation; the executor is built
+later and cannot retroactively manage allocations made during this pass. Weight
+loading refreshes the stack in place so captured addresses survive an update.
+Each layer keeps its original K norm. For a native cache with the same dtype,
+the attention prologue rotates the normalized K and writes K/V together.
+A cache conversion keeps the separate RoPE result before conversion, preserving
+both rounding steps. The decode/mixed-round behavior is unchanged.
+Quantized or otherwise unsupported projection layouts keep their existing
+per-layer projection.
+
 `write_locations(layer, forward_mode)` on the top-level backend addresses
 authoritative history — models, drafters, and the runner neither compute nor
 thread location vectors. `forward_write_locations(layer, forward_mode)`
@@ -3219,6 +3232,16 @@ immediately. Dropouts, prefill, mixed forwards, and request retirement use
 the existing materialization boundaries. Eager and captured verification
 use the same history and metadata buffers. The arena is reserved with the
 verify workspace and uses the CPU-backed `attention_state` region.
+
+Stacked context projections require the original batch-invariant,
+unquantized `DFlashAttention` projection contract. Ordinary GEMMs and
+DFlash2 projection layouts retain their per-layer projection path. Fused
+RoPE/cache writes keep `apply_k_rope`'s raw-position semantics rather than
+introducing a subclass position remapping in this optimization.
+
+Context projection preparation publishes the stacked plan only after its weights
+are initialized, and requires matching layer weight dtypes. Pools without an
+attention-prologue write target retain the separate RoPE and cache scatter.
 
 ## Canonical draft sampling scratch
 
