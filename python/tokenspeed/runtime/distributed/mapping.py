@@ -759,7 +759,7 @@ class Mapping(MappingBase):
 
     @property
     def coordinated_attn_dp_size(self) -> int:
-        """Attention-DP ranks whose forwards are kept in step each round.
+        """Number of attention-DP ranks whose forwards are kept in step each round.
 
         ``attn.dp_size`` when a forward spans the ranks
         (``requires_forward_coordination``): their graph shapes and replay

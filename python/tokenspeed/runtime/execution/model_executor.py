@@ -503,9 +503,10 @@ class ModelExecutorConfig:
     # the memory saver's ``cuda_graph`` region so a release can free them.
     enable_memory_saver: bool
     # Whether the attention-DP ranks' forwards are kept in step each round
-    # (Mapping.requires_forward_coordination). Ranks that are not advance
-    # independently: their decode and prefill graphs follow the rank's own
-    # batch (coordinated_dp_size). Selects the graph paths, so it is explicit.
+    # (Mapping.requires_forward_coordination). Ranks whose forwards are not
+    # kept in step advance independently: their decode and prefill graphs
+    # follow the rank's own batch (coordinated_dp_size). This field selects
+    # the graph paths, so it is explicit.
     requires_forward_coordination: bool
     enable_nan_detection: bool = False
     disable_autotune: bool = False
@@ -564,7 +565,7 @@ class ModelExecutorConfig:
 
     @property
     def coordinated_dp_size(self) -> int:
-        """Attention-DP ranks whose forwards are kept in step each round.
+        """Number of attention-DP ranks whose forwards are kept in step each round.
 
         ``data_parallel_size`` when a forward spans the ranks
         (``requires_forward_coordination``): their graph shapes and replay

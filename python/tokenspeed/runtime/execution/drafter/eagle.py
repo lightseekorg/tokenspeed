@@ -423,8 +423,8 @@ class Eagle(HiddenStateDrafter):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (input_ids, gather_ids) for the first draft step.
 
-        ``decode_gather_ids`` are the decode requests' rows of
-        ``_AcceptedRound``.
+        ``decode_gather_ids`` contains each decode request's last accepted
+        row index among the first step's input rows.
 
         The first-step input shape matches the base model's: ragged
         ``[prefill_part || decode_part]`` under MIXED, full prefill chunks
@@ -911,7 +911,11 @@ class Eagle(HiddenStateDrafter):
     # The decode steps replay per request count; a split draft's cache, per tile.
 
     def _split_extend_supported(self) -> bool:
-        """Whether extend rounds split: a split draft's chain, without attention DP."""
+        """Whether extend rounds split.
+
+        A split draft's chain splits them without coordinated attention DP.
+        Attention-DP ranks that advance independently are allowed.
+        """
         return (
             self._split_draft
             and self.coordinated_dp_size == 1
