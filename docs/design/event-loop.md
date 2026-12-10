@@ -316,6 +316,14 @@ begin_try_generate_with_retirement and preserve the existing capacity decision.
 Remote enrollment enters the native output FIFO before its certificate, and
 only a positive exclusive grant upgrades an import to a frontend receipt.
 
+A local executor shares the source's positively installed native admission.
+Its Hello may bind that existing ticket before ClaimConfirmed arrives; neither
+notification completes retirement or removes the separate source-confirmation
+gate on execution. A remote Hello still requires positive import enrollment.
+An already retired source admission cannot bind a reused request or nonce;
+the original registration's retirement bound distinguishes it from live
+admissions that finish out of order.
+
 With a zero generation budget, the engine still prefills the prompt and can
 score it, then returns an empty completion. KV readiness is recorded when
 prefill completes, with zero output tokens.

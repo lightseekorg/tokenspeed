@@ -2426,6 +2426,106 @@ async fn cancelling_before_atomic_acceptance_keeps_late_native_enrollment_bound_
 }
 
 #[tokio::test]
+async fn local_hello_first_keeps_native_retirement_and_execution_gates_independent() {
+    let address = ipc_address("retirement-local-hello-first");
+    let client = tokio::spawn(EngineClient::connect(config(
+        &address,
+        1,
+        Routing::BootstrapRoom,
+    )));
+    let mut engine = common::start_as(&address, 0, 0, 1, Role::RetirementReady("local-native"));
+    let client = client.await.unwrap().unwrap();
+    client.enable_request_retirement(1).unwrap();
+    let mut input = ready_request("hello-first-receipt", 17);
+    input.retirement_nonce = Some("local-nonce".into());
+    let (pending, ticket) = client
+        .begin_try_generate_with_retirement(input)
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine.next_received().await,
+        EngineRequest::TryAdd(_)
+    ));
+    engine.admission_installed("hello-first-receipt", 23);
+    let ts_client::AdmissionResult::Accepted(stream) = pending.accepted().await.unwrap() else {
+        panic!("positive native local admission");
+    };
+    let mut claim = ready_claim("hello-first-receipt", "local-native", "local-native");
+    claim.residency_id = claim.reservation_id;
+    let mut hello = ts_wire::ReadyNotice {
+        kind: "ExecutorHello".into(),
+        claim: claim.clone(),
+        reply_route: "test-route".into(),
+        prefix_end_seq: 1,
+        migration: None,
+        producer_engine_index: Some(0),
+        retirement_nonce: Some("local-nonce".into()),
+    };
+    for _ in 0..2 {
+        engine.ready_notice(hello.clone());
+        notice(&client, "ExecutorHello", &claim).await;
+    }
+    let executor = client
+        .observe_executor_retirement(0, &claim, "local-nonce")
+        .unwrap();
+    assert!(matches!(
+        executor.wait(Duration::ZERO).await,
+        Err(Error::RetirementTimeout { .. })
+    ));
+    assert!(matches!(
+        client.accept_executor(0, claim.clone()).await,
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), engine.next_received())
+            .await
+            .is_err()
+    );
+    hello.kind = "ClaimConfirmed".into();
+    engine.ready_notice(hello.clone());
+    notice(&client, "ClaimConfirmed", &claim).await;
+    assert!(client
+        .accept_executor(0, claim.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        engine.next_received().await,
+        EngineRequest::ExecutorAccepted(Box::new(claim.clone()))
+    );
+    engine.ready_token(&claim, 2, Some("length"));
+    assert_eq!(tokens(&collect(stream).await), [2]);
+    let proof = ts_wire::RequestRetired {
+        rid: claim.rid.clone(),
+        retirement_nonce: "local-nonce".into(),
+        admission_id: 23,
+        observer_id: "local-native".into(),
+        producer_engine_index: 0,
+        replica_ranks: vec![0],
+        outcome: "completed".into(),
+        remaining: Default::default(),
+        claim: Some(claim),
+        observed_at_unix_ms: 123,
+        retired_preparations: Vec::new(),
+    };
+    engine.retired(proof.clone());
+    assert_eq!(ticket.wait(Duration::from_secs(2)).await.unwrap(), proof);
+    assert_eq!(executor.wait(Duration::from_secs(2)).await.unwrap(), proof);
+    assert_eq!(client.next_retired_notice().await.unwrap(), proof);
+    engine.ready_notice(hello);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), client.next_ready_notice())
+            .await
+            .is_err()
+    );
+    assert!(client.closed().is_none());
+    let (_pending, _ticket) = client
+        .begin_try_generate_with_retirement(ready_request("hello-first-receipt", 18))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_late_hello_after_consumed_native_retirement_cannot_reopen_the_ticket_on_the_wire() {
     let address = ipc_address("retirement-late-hello");
     let client = tokio::spawn(EngineClient::connect(config(

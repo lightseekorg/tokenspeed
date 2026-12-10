@@ -476,15 +476,29 @@ impl Registry {
         if notice.kind == "ClaimConfirmed" {
             let state = lock(&self.state);
             let key = (engine.index, notice.claim.rid.clone(), nonce.to_owned());
-            let ticket = state
-                .pending
-                .get(&key)
-                .map(|pending| pending.ticket.clone())
-                .ok_or_else(|| {
-                    Error::InvalidRequest(
-                        "Ready source nonce has no submitted retirement attempt".into(),
-                    )
-                })?;
+            let admission = notice.claim.residency_id;
+            let Some(pending) = state.pending.get(&key) else {
+                if admission != 0
+                    && state
+                        .high_water
+                        .get(&engine.index)
+                        .is_some_and(|high| admission <= *high)
+                {
+                    return Ok(false);
+                }
+                return Err(Error::InvalidRequest(
+                    "Ready source nonce has no submitted retirement attempt".into(),
+                ));
+            };
+            // Reusing a nonce must not let an already retired admission bind
+            // the next request. Keep the registration's own retirement bound.
+            if admission != 0
+                && admission <= pending.lower_bound
+                && pending.admission != Some(admission)
+            {
+                return Ok(false);
+            }
+            let ticket = pending.ticket.clone();
             drop(state);
             self.bind_claim(&ticket, &notice.claim).map(|_| true)
         } else if notice.kind == "RetirementEnrolled" {
@@ -496,6 +510,19 @@ impl Registry {
         } else {
             let state = lock(&self.state);
             let key = (engine.index, notice.claim.rid.clone(), nonce.to_owned());
+            if let Some(pending) = state.pending.get(&key).filter(|pending| {
+                pending.installed
+                    && pending.observer_id == notice.claim.landing_id
+                    && notice.claim.landing_id == notice.claim.executor_id
+                    && notice.claim.residency_id == notice.claim.reservation_id
+                    && pending.admission == Some(notice.claim.residency_id)
+            }) {
+                // A local executor already has a positively installed source
+                // ticket; Hello may bind it before source confirmation arrives.
+                let ticket = pending.ticket.clone();
+                drop(state);
+                return self.bind_claim(&ticket, &notice.claim).map(|_| true);
+            }
             let known = state
                 .pending
                 .get(&key)
@@ -925,5 +952,139 @@ mod tests {
         assert!(registry
             .register(&ready_engine(), "new", "new-n", None)
             .is_ok());
+    }
+
+    fn local_claim(admission: u64) -> ReadyClaim {
+        let mut claim = imported_claim(admission);
+        claim.rid = "local".into();
+        claim.landing_id = claim.executor_id.clone();
+        claim.residency_id = admission;
+        claim
+    }
+
+    fn local_notice(kind: &str, claim: ReadyClaim, nonce: &str) -> ts_wire::ReadyNotice {
+        ts_wire::ReadyNotice {
+            kind: kind.into(),
+            claim,
+            reply_route: "route".into(),
+            prefix_end_seq: 1,
+            migration: None,
+            producer_engine_index: Some(7),
+            retirement_nonce: Some(nonce.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_executor_hello_before_claim_confirmation_uses_the_installed_ticket() {
+        let registry = Registry::default();
+        registry.enable(1).unwrap();
+        let ticket = registry
+            .register(&ready_engine(), "local", "n", None)
+            .unwrap();
+        registry.installed(7, "local", "n", 7).unwrap();
+        let claim = local_claim(7);
+        let hello = local_notice("ExecutorHello", claim.clone(), "n");
+        assert!(registry.observe_ready(&ready_engine(), &hello).unwrap());
+        assert!(registry.observe_ready(&ready_engine(), &hello).unwrap());
+        let executor = registry
+            .observe_executor(&ready_engine(), &claim, "n")
+            .unwrap();
+        assert!(matches!(
+            executor.wait(Duration::ZERO).await,
+            Err(Error::RetirementTimeout { .. })
+        ));
+        assert!(registry
+            .observe_ready(
+                &ready_engine(),
+                &local_notice("ClaimConfirmed", claim.clone(), "n")
+            )
+            .unwrap());
+        let mut proof = receipt("local", "n", 7);
+        proof.claim = Some(claim);
+        assert!(registry.receive(proof.clone()).unwrap());
+        assert_eq!(ticket.wait(Duration::from_secs(1)).await.unwrap(), proof);
+        assert_eq!(executor.wait(Duration::from_secs(1)).await.unwrap(), proof);
+        assert_eq!(registry.next().await.unwrap(), proof);
+        registry
+            .register(&ready_engine(), "next", "next-n", None)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_hello_cannot_replace_positive_admission_or_change_the_reservation() {
+        let registry = Registry::default();
+        registry.enable(1).unwrap();
+        let ticket = registry
+            .register(&ready_engine(), "local", "n", None)
+            .unwrap();
+        let claim = local_claim(7);
+        assert!(registry
+            .observe_ready(
+                &ready_engine(),
+                &local_notice("ExecutorHello", claim.clone(), "n")
+            )
+            .is_err());
+        registry.installed(7, "local", "n", 7).unwrap();
+        let mut wrong = claim.clone();
+        wrong.reservation_id = 8;
+        assert!(registry
+            .observe_ready(&ready_engine(), &local_notice("ExecutorHello", wrong, "n"))
+            .is_err());
+        assert!(matches!(
+            ticket.wait(Duration::ZERO).await,
+            Err(Error::RetirementTimeout { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn retired_local_notices_cannot_disturb_a_reused_rid() {
+        for reuse_nonce in [false, true] {
+            let registry = Registry::default();
+            registry.enable(1).unwrap();
+            registry
+                .register(&ready_engine(), "local", "old-n", None)
+                .unwrap();
+            registry.installed(7, "local", "old-n", 7).unwrap();
+            let old_claim = local_claim(7);
+            let old_notice = local_notice("ClaimConfirmed", old_claim.clone(), "old-n");
+            assert!(registry
+                .observe_ready(&ready_engine(), &old_notice)
+                .unwrap());
+            let mut proof = receipt("local", "old-n", 7);
+            proof.claim = Some(old_claim.clone());
+            assert!(registry.receive(proof).unwrap());
+            registry.next().await.unwrap();
+
+            let nonce = if reuse_nonce { "old-n" } else { "new-n" };
+            let ticket = registry
+                .register(&ready_engine(), "local", nonce, None)
+                .unwrap();
+            registry.installed(7, "local", nonce, 8).unwrap();
+            assert!(!registry
+                .observe_ready(&ready_engine(), &old_notice)
+                .unwrap());
+            assert!(!registry
+                .observe_ready(
+                    &ready_engine(),
+                    &local_notice("ExecutorHello", old_claim, "old-n")
+                )
+                .unwrap());
+            assert!(matches!(
+                ticket.wait(Duration::ZERO).await,
+                Err(Error::RetirementTimeout { .. })
+            ));
+            let mut claim = local_claim(8);
+            claim.request_generation += 1;
+            assert!(registry
+                .observe_ready(
+                    &ready_engine(),
+                    &local_notice("ClaimConfirmed", claim.clone(), nonce)
+                )
+                .unwrap());
+            let mut proof = receipt("local", nonce, 8);
+            proof.claim = Some(claim);
+            assert!(registry.receive(proof.clone()).unwrap());
+            assert_eq!(ticket.wait(Duration::from_secs(1)).await.unwrap(), proof);
+        }
     }
 }
