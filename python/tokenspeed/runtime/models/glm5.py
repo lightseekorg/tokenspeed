@@ -232,6 +232,9 @@ class GlmDsaIndexerOutput:
     # The decode rows' index queries the index-K write quantized, with their
     # per-(token, head) scales: mxfp4 codes and scale words, or E4M3 and FP32.
     scaled_query: tuple[torch.Tensor, torch.Tensor] | None = None
+    # Contiguous head weights already multiplied by softmax_scale (in
+    # indexer_logits_dtype) when folded into the mxfp4 query pack or front.
+    folded_weights: torch.Tensor | None = None
 
     def query_rows(self, start: int, end: int) -> torch.Tensor:
         rows = self.query[start:end]
@@ -546,7 +549,9 @@ class GlmDsaSparseAttentionMixin:
     group_value_weight: torch.Tensor | None = None
 
     def _scorer_index_query(
-        self, q: torch.Tensor, index_k_cache: torch.Tensor
+        self,
+        q: torch.Tensor,
+        index_k_cache: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The index query and its scales as the paged top-k scorer takes them.
 
@@ -583,6 +588,29 @@ class GlmDsaSparseAttentionMixin:
             group_size=head_dim,
         )
         return q_fp8.view(tokens, heads, head_dim), q_scales
+
+    def _scorer_index_query_and_weights(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, float]:
+        """Quantize ``q`` for the scorer, folding ``weights * softmax_scale``
+        into the mxfp4 query-pack launch when ``index_query_mxfp4`` is active."""
+        softmax_scale = self.indexer.weights_softmax_scale
+        if self.index_query_mxfp4:
+            folded = torch.empty(
+                weights.shape, dtype=self.indexer_logits_dtype, device=q.device
+            )
+            codes, scales = dsa_quantize_index_query_mxfp4(
+                q,
+                query_weights=weights,
+                weights_out=folded,
+                softmax_scale=softmax_scale,
+            )
+            return codes, scales, folded, 1.0
+        q_out, q_scales = self._scorer_index_query(q, index_k_cache)
+        return q_out, q_scales, weights, softmax_scale
 
     def _quantizes_fp8_index_query(self) -> bool:
         """Whether the scorers of an ``fp8_scaled`` plane take FP8 E4M3 index
@@ -894,8 +922,13 @@ class GlmDsaSparseAttentionMixin:
                     "the index-K write quantized rows outside the decode window"
                 )
             q, q_scales = indexer_output.scaled_query
+            if indexer_output.folded_weights is not None:
+                weights = indexer_output.folded_weights
+                softmax_scale = 1.0
         elif quantized is None:
-            q, q_scales = self._scorer_index_query(q, index_k_cache)
+            q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
+                q, weights, index_k_cache
+            )
         else:
             # Unit query scales: the weights carry them and the score scale.
             q_scales, softmax_scale = None, 1.0
@@ -1224,18 +1257,21 @@ class GlmDsaSparseAttentionMixin:
             return _select_every_candidate(row_starts, row_ends, topk)
 
         def select(rows: slice, out=None, lens_out=None):
-            query, q_scales = self._scorer_index_query(
-                q[rows] if query_proj is None else query_proj(q[rows]),
-                index_k_cache,
+            query, q_scales, row_weights, softmax_scale = (
+                self._scorer_index_query_and_weights(
+                    q[rows] if query_proj is None else query_proj(q[rows]),
+                    weights[rows],
+                    index_k_cache,
+                )
             )
             return dsa_prefill_topk(
                 query,
-                weights[rows],
+                row_weights,
                 kv_workspace_slots,
                 row_starts[rows],
                 row_ends[rows],
                 topk=topk,
-                softmax_scale=self.indexer.weights_softmax_scale,
+                softmax_scale=softmax_scale,
                 batch_invariant=False,
                 index_k_cache=index_k_cache,
                 page_size=page_size,
@@ -1361,8 +1397,9 @@ class GlmDsaSparseAttentionMixin:
         elif placement is not None:
             if indexer_output.query_proj is not None:
                 q = indexer_output.query_proj(q)
-            q, q_scales = self._scorer_index_query(q, index_k_cache)
-            softmax_scale = self.indexer.weights_softmax_scale
+            q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
+                q, weights, index_k_cache
+            )
             # Both gates read host values equal on every KVP rank, so the ranks issue the same collectives.
             row_owner = q.shape[0] >= _KVP_PREFILL_ROW_OWNER_MIN_ROWS
             global_starts, global_ends = row_starts, row_ends
@@ -1763,7 +1800,9 @@ class GlmDsaSparseAttentionMixin:
         projected_q: torch.Tensor | None = None,
         index_query: torch.Tensor | None = None,
         index_key_weights: torch.Tensor | None = None,
-        written_index_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        written_index_query: (
+            tuple[torch.Tensor, torch.Tensor | None, torch.Tensor] | None
+        ) = None,
         q_norm_fp8: GroupFp8Rows | None = None,
         output_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
@@ -1793,16 +1832,17 @@ class GlmDsaSparseAttentionMixin:
                 ahead from the attention input, unit inner stride; the
                 indexer then skips its own projection of ``hidden_states``.
                 None projects them in the indexer.
-            written_index_query: Optional decode-round E4M3 index queries
-                ``[T, index_heads, index_head_dim]`` and FP32 head weights
-                ``[T, index_heads]`` (``quantize_index_query_weights``' outputs)
-                from a launch that also wrote the round's index keys
-                (``index_k_layernorm_fp8_scatter``'s bytes); the core then skips
-                its index-K write. Every row must decode, under
-                ``index_k_write_quantizes_query``, and the keys must be the
-                caller's ``index_key_weights``. Under KV placement the launch
-                wrote only this rank's keys and the KV-parallel top-k
-                quantizes its own index queries. None writes the keys here.
+            written_index_query: Optional decode-round quantized index query
+                triple ``(q_quant, q_scales, folded_weights)`` from a launch
+                that also wrote the round's index keys: E4M3 queries, ``None``
+                scales, and FP32 folded weights under
+                ``index_k_write_quantizes_query``, or MXFP4 codes, int32 UE8M0
+                scale words, and folded weights under ``index_query_mxfp4``.
+                The core then skips its index-K write. Every row must decode,
+                and the keys must be the caller's ``index_key_weights``. Under
+                KV placement the launch wrote only this rank's keys and, for
+                FP8, the KV-parallel top-k quantizes its own index queries.
+                None writes the keys here.
             q_norm_fp8: ``q_norm`` as its producer quantized it
                 (``takes_group_fp8_rows`` of ``q_b_proj``), or None; ``q_b_proj``
                 and the indexer's ``wq_b`` then skip their quantization.
@@ -1818,13 +1858,14 @@ class GlmDsaSparseAttentionMixin:
         """
         if written_index_query is not None and (
             ctx.num_extends > 0
-            or not self.index_k_write_quantizes_query
+            or not (self.index_k_write_quantizes_query or self.index_query_mxfp4)
             or index_key_weights is None
         ):
             raise ValueError(
                 "a written index query serves decode rounds whose index-K write "
-                "quantizes the query (index_k_write_quantizes_query) over the "
-                "keys the caller projected (index_key_weights)"
+                "quantizes the query (index_k_write_quantizes_query or "
+                "index_query_mxfp4) over the keys the caller projected "
+                "(index_key_weights)"
             )
         decode_metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         num_attn_tokens = int(q_norm.shape[0])
@@ -1998,10 +2039,17 @@ class GlmDsaSparseAttentionMixin:
             if written_index_query is not None:
                 if num_prefill_tokens > 0:
                     raise RuntimeError("a written index query needs a decode round")
-                # The KV-parallel top-k quantizes its own index queries.
-                if placement is None:
+                q_quant, q_scales, folded_weights = written_index_query
+                if self.index_query_mxfp4:
                     indexer_output = replace(
-                        indexer_output, quantized_query=written_index_query
+                        indexer_output,
+                        scaled_query=(q_quant, q_scales),
+                        folded_weights=folded_weights,
+                    )
+                elif placement is None:
+                    # The KV-parallel FP8 top-k quantizes its own index queries.
+                    indexer_output = replace(
+                        indexer_output, quantized_query=(q_quant, folded_weights)
                     )
             # Decode rounds only (every row decodes); the KV-parallel top-k
             # quantizes its own index queries.
@@ -2027,26 +2075,37 @@ class GlmDsaSparseAttentionMixin:
             elif (
                 self.index_query_mxfp4
                 and num_prefill_tokens == 0
-                and placement is None
                 and indexer_output.key_norm is not None
                 and ctx.token_to_kv_pool.index_k_format == "mxfp4"
             ):
-                # A decode round packs its mxfp4 index queries in the write's
-                # launch, which also makes the MLA prologue's absorption and
-                # write when the query was projected ahead.
+                # A decode round packs its mxfp4 index queries (and folds head
+                # weights) in the write's launch, which also makes the MLA
+                # prologue's absorption and write when unsharded and single-stream.
                 index_slots, index_mask = resolve_write_slots(
                     out_cache_loc, placement, shared_topk
                 )
+                # Folding the MLA prologue into the index-K write saves one
+                # launch on a single stream, but when decode_topk_fork carries
+                # an aux stream it would serialize query absorption ahead of
+                # the forked top-k instead of overlapping them.
                 if (
-                    projected_q is not None
+                    placement is None
+                    and projected_q is not None
                     and decode_query is None
                     and decode_ctx is not None
                     and decode_start == 0
                     and decode_end == num_attn_tokens
+                    and self.decode_topk_fork.aux_stream is None
                 ):
                     folded_prologue = self._index_launch_prologue(
                         projected_q, latent_cache, decode_ctx, decode_locs
                     )
+                query_weights = indexer_output.weights[:num_attn_tokens]
+                folded_weights = torch.empty(
+                    query_weights.shape,
+                    device=query_weights.device,
+                    dtype=self.indexer_logits_dtype,
+                )
                 packed = ctx.token_to_kv_pool.set_index_k_buffer_and_pack_query(
                     self.attn_mqa.layer_id,
                     index_slots,
@@ -2054,9 +2113,16 @@ class GlmDsaSparseAttentionMixin:
                     write_mask=index_mask,
                     key_norm=indexer_output.key_norm,
                     query=indexer_output.query_rows(0, num_attn_tokens),
+                    query_weights=query_weights,
+                    weights_out=folded_weights,
+                    softmax_scale=self.indexer.weights_softmax_scale,
                     **({} if folded_prologue is None else folded_prologue[1]),
                 )
-                indexer_output = replace(indexer_output, scaled_query=packed)
+                indexer_output = replace(
+                    indexer_output,
+                    scaled_query=packed,
+                    folded_weights=folded_weights,
+                )
             elif indexer_output.key_rope is not None:
                 # The key LayerNorm and the key and query RoPE ride the write.
                 index_slots, index_mask = resolve_write_slots(

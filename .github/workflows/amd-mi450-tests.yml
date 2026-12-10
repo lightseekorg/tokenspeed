@@ -16,8 +16,7 @@ on:
       - "tokenspeed-scheduler/**"
       - "test/**"
       - ".github/workflows/amd-mi450-tests.yml"
-      - ".github/workflows/ci-pipeline.yml"
-      - ".github/workflows/ci-run-arc.yml"
+      - ".github/actions/run-arc/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -41,37 +40,167 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pipeline:
+  plan:
     # Run for pull requests, or for push/manual events in the official
     # repository or a repository whose full name matches TOKENSPEED_CI_REPOSITORY.
     if: |
       github.event_name == 'pull_request' ||
       github.repository == 'lightseekorg/tokenspeed' ||
       github.repository == vars.TOKENSPEED_CI_REPOSITORY
-    uses: ./.github/workflows/ci-pipeline.yml
-    with:
-      runner_group: amd-mi450
-      stages: import-check unit-test model-test
-      b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL }}
-    secrets: inherit
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      import_check_matrix: ${{ steps.plan.outputs.import_check_matrix }}
+      import_check_has_tasks: ${{ steps.plan.outputs.import_check_has_tasks }}
+      unit_test_matrix: ${{ steps.plan.outputs.unit_test_matrix }}
+      unit_test_has_tasks: ${{ steps.plan.outputs.unit_test_has_tasks }}
+      model_test_matrix: ${{ steps.plan.outputs.model_test_matrix }}
+      model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Plan tasks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+        run: >-
+          python3 test/ci_system/plan.py --runner-group amd-mi450
+          --stages import-check unit-test model-test
+          --selector path-filter --model-multi-node exclude
+
+  import-check:
+    name: import-check / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.import_check_has_tasks == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.import_check_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+
+  unit-test:
+    name: unit-test / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.unit_test_has_tasks == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+
+  model-test:
+    name: model-test / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: [plan, unit-test]
+    if: |
+      !cancelled() &&
+      needs.plan.outputs.model_test_has_tasks == 'true' &&
+      (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+
+  # The default-branch ruleset requires a check named `finish`. A stage that
+  # has tasks must succeed; a stage without tasks may only be skipped.
   finish:
     if: |
       always() &&
-      (
-        github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' ||
         github.repository == 'lightseekorg/tokenspeed' ||
-        github.repository == vars.TOKENSPEED_CI_REPOSITORY
-      )
-    needs: pipeline
+        github.repository == vars.TOKENSPEED_CI_REPOSITORY)
+    needs: [plan, import-check, unit-test, model-test]
     runs-on: ubuntu-latest
     steps:
       - name: Finish
         env:
-          PIPELINE_RESULT: ${{ needs.pipeline.result }}
+          PLAN: ${{ needs.plan.result }}
+          IMPORT_CHECK: ${{ needs.plan.outputs.import_check_has_tasks }}:${{ needs.import-check.result }}
+          UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ needs.unit-test.result }}
+          MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ needs.model-test.result }}
         run: |
-          if [[ "$PIPELINE_RESULT" != "success" && "$PIPELINE_RESULT" != "skipped" ]]; then
-            echo "PR Test did not finish successfully: pipeline result=$PIPELINE_RESULT"
+          if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
+            echo "plan did not finish successfully: result=$PLAN"
             exit 1
           fi
+          for stage in IMPORT_CHECK UNIT_TEST MODEL_TEST; do
+            expected=${!stage%%:*}
+            result=${!stage#*:}
+            if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
+              echo "$stage did not finish successfully: has_tasks=$expected result=$result"
+              exit 1
+            fi
+          done
           echo "PR Test finished."

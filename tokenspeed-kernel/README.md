@@ -241,8 +241,10 @@ stream. A graph captured inside `capture_session` gets buffers of its own,
 zeroed once after capture outside the graph and kept alive as long as the
 graph, so replays carry no zeroing node. The runtime opens a session around
 every graph it captures.
-Prepared plans can use `retain_for_capture` in that session to keep their
-allocations alive until the graph owner is released.
+Inside a session, `current_capture_owner()` returns the innermost graph owner
+on the calling thread. Prepared plans can use `retain_for_capture` to keep
+allocations alive until that owner is released, including on devices without
+a CUDA/HIP workspace arena.
 
 Operators can prepare compilation variants during ordinary execution with
 `ops.tuning.kernel_warmup(enabled=True)` and `is_warming_up()`. FlashInfer

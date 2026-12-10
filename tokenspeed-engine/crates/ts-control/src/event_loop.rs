@@ -1788,6 +1788,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for seconds in request.ttft_seconds {
                 metrics.observe_time_to_first_token(seconds);
             }
+            for (seconds, new_tokens) in request.prefill_execution_samples {
+                metrics.observe_prefill_execution_time(seconds, new_tokens);
+            }
             for seconds in request.request_seconds {
                 metrics.observe_request_time(seconds);
             }

@@ -560,3 +560,57 @@ def test_selection_leaves_rows_past_the_last_measured_win_to_the_default():
             m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
         )
         assert (selected is registered_gemv) is expected, m
+
+
+# Qwen3.8-27B TP1 shapes whose tuned hipBLASLt solutions beat the GEMV from
+# the given row count through 16 rows: MLP gate-up, GDN in_proj, MLP down and
+# attention QKV.
+_TUNED_DEFAULT_FROM = {
+    (34816, 5120): 11,
+    (16480, 5120): 5,
+    (5120, 17408): 12,
+    (14336, 5120): 13,
+}
+# The software stack the tuned rows were picked on (ROCm 7.2).
+_TUNED_STACK_HIPBLASLT = "100202-dabb6df2b9"
+
+
+def _tn(m: int, n: int, k: int) -> tuple[str, str]:
+    return "GemmTunableOp_BFloat16_TN", f"tn_{n}_{m}_{k}_ld_{k}_{k}_{n}"
+
+
+@pytest.mark.parametrize("tuned", [True, False], ids=["tuned", "untuned"])
+@pytest.mark.parametrize("n, k", list(_TUNED_DEFAULT_FROM))
+def test_selection_leaves_rows_to_a_faster_tuned_default(n, k, tuned, request):
+    from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
+
+    # What this process replays: the tuned rows (a section for the running
+    # stack was loaded) or nothing (another stack, such as TheRock).
+    replayed = frozenset(_tn(m, n, k) for m in range(5, 17)) if tuned else frozenset()
+    saved = tuning._replayed
+    tuning._set_replayed(replayed)
+    request.addfinalizer(lambda: tuning._set_replayed(saved))
+    first = _TUNED_DEFAULT_FROM[(n, k)]
+    for m in range(5, 17):
+        selected = _select_mv(
+            m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
+        )
+        to_default = tuned and m >= first
+        assert (selected is registered_gemv) is not to_default, m
+        if to_default:
+            assert selected.__name__ == "torch_decode_gemv", m
+
+
+def test_tuned_stack_section_lists_the_rows_left_to_the_default():
+    from tokenspeed_kernel.ops.gemm._hipblaslt import tuning
+
+    path = tuning.find_hipblaslt_tuned_file("gfx950:sramecc+:xnack-")
+    (rows,) = [
+        rows
+        for stamp, rows in tuning.hipblaslt_file_sections(path)
+        if stamp.get("HIPBLASLT_VERSION") == _TUNED_STACK_HIPBLASLT
+    ]
+    listed = {tuple(row.split(",")[:2]) for row in rows}
+    for (n, k), first in _TUNED_DEFAULT_FROM.items():
+        for m in range(first, 17):
+            assert _tn(m, n, k) in listed, (m, n, k)
