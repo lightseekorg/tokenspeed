@@ -73,6 +73,7 @@ struct Settings {
     tp_rank: usize,
     tp_ranks: Vec<usize>,
     collective_bind_host: String,
+    cpu_collective_timeout: Option<Duration>,
     frontend: Option<FrontendDial>,
     bootstrap_port: Option<u16>,
     sender: SenderConfig,
@@ -112,6 +113,9 @@ impl Settings {
             rank,
             tp_rank: get("attn_tp_rank")?.extract()?,
             collective_bind_host: get("collective_bind_host")?.extract()?,
+            cpu_collective_timeout: super::collective_timeout(&get(
+                "cpu_collective_timeout_seconds",
+            )?)?,
             frontend: match get("handshake_address")?.extract::<Option<String>>()? {
                 Some(handshake_address) => Some(FrontendDial {
                     handshake_address,
@@ -197,7 +201,8 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
             .and_then(|addresses| addresses.extract(py))
             .map_err(|error| python_error(py, error))
     })?;
-    let mesh = Mesh::connect(settings.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    let mut mesh = Mesh::connect(settings.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    mesh.set_operation_timeout(settings.cpu_collective_timeout)?;
     let group = Group::new(TP_GROUP, settings.tp_ranks.clone(), settings.rank)?;
     let intake = match &settings.frontend {
         Some(dial) => {

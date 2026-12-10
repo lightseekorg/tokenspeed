@@ -758,6 +758,7 @@ class HostConfig:
     pp_ranks: tuple[int, ...] | None
     dp_ranks: tuple[int, ...] | None
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     multimodal: bool
     memory_saver: bool
     memory_regions: tuple[str, ...]
@@ -1996,6 +1997,7 @@ class HostBootstrap:
                 collective_bind_host=(
                     "127.0.0.1" if mapping.nnodes == 1 else wildcard_host_for(get_ip())
                 ),
+                cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
                 multimodal=model_config.is_multimodal_active,
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),

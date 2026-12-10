@@ -260,6 +260,7 @@ class EncodeSettings:
     rank: int
     tp_ranks: tuple[int, ...]
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     handshake_address: str | None
     engine_index: int
     ready_response: bytes | None
@@ -612,6 +613,7 @@ class EncodeBootstrap:
             rank=global_rank,
             tp_ranks=tp_ranks,
             collective_bind_host=self._collective_host,
+            cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
             handshake_address=(server_args.zmq_handshake_endpoint() if first else None),
             engine_index=server_args.zmq_engine_index,
             ready_response=zmq_wire.encode(ready_response) if first else None,
