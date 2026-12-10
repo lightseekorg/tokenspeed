@@ -2112,7 +2112,8 @@ when decoding reports from older engines. New engines report zero when idle.
 
 A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, a control send failure, or the client being dropped. Control
+output socket, an undecodable engine output, a control send failure, or the
+client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
 [control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
