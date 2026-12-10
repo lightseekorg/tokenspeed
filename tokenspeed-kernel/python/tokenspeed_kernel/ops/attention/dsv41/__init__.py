@@ -2099,7 +2099,7 @@ def global_slots(rows, positions, requests, table, ratio, pages):
 
 
 def prefill_workspace_rows(
-    requests, spans, first_request, first_row, prefix_rows, window
+    requests, spans, first_request, first_row, prefix_rows, window, *, rope_io=None
 ):
     """Build addresses of one unsharded group of canonical prefill requests.
 
@@ -2109,6 +2109,9 @@ def prefill_workspace_rows(
     one history base per compression ratio. first_row is the group's offset
     in the forward. prefix_rows counts retained rows across the group, and
     each retained prefix is shorter than window.
+
+    Optional rope_io pairs the absolute query positions with a contiguous int32
+    output in the same row order. Padding positions map to zero.
 
     Return prefix and current (source, target) maps, SWA-relative indices
     [queries, window] and history bases [ratios, queries].
@@ -2125,10 +2128,30 @@ def prefill_workspace_rows(
         or prefix_rows < 0
     ):
         raise ValueError("invalid canonical prefill workspace geometry")
+    if rope_io is not None:
+        positions, out = rope_io
+        if (
+            positions.shape != requests.shape
+            or out.shape != requests.shape
+            or positions.device != requests.device
+            or out.device != requests.device
+            or positions.dtype not in (torch.int32, torch.int64)
+            or out.dtype != torch.int32
+            or not out.is_contiguous()
+        ):
+            raise ValueError("invalid workspace RoPE position buffers")
     if requests.device.type != "cpu":
         return _kernel("prefill_workspace_rows", requests)(
-            requests, spans, first_request, first_row, prefix_rows, window
+            requests,
+            spans,
+            first_request,
+            first_row,
+            prefix_rows,
+            window,
+            rope_io=rope_io,
         )
+    if rope_io is not None:
+        out.copy_(positions.clamp_min(0))
     rows = torch.arange(requests.numel(), dtype=torch.int64)
     geometry = spans[requests.long() - first_request]
     query_start, prefix_start, prefix_source, count = geometry[:, :4].unbind(1)
@@ -2315,6 +2338,43 @@ def selection_table(positions, requests, table, ratio):
     return _kernel("selection_table", positions)(positions, requests, table, ratio)
 
 
+def prefill_addresses(
+    counts,
+    prefixes,
+    floors,
+    seq_lens,
+    width,
+    tail_table,
+    swa_table,
+    tail_pages,
+    swa_pages,
+    compressor,
+    kept_counts,
+):
+    """Produce V4.1 prefill token coordinates, SWA slots and per-request write floors.
+
+    Counts cover the whole request-major batch. Prefixes and write floors cover
+    its leading extend requests. Trailing verify requests use their live lengths
+    minus verify width, clamped at zero. The six compressor destinations are
+    filled in place. Optional kept counts select each decoder suffix; its four
+    output planes are source row, position, request and SWA slot. Page tables
+    may be strided and absent pages resolve to -1.
+    """
+    return _kernel("prefill_addresses", seq_lens)(
+        counts,
+        prefixes,
+        floors,
+        seq_lens,
+        width,
+        tail_table,
+        swa_table,
+        tail_pages,
+        swa_pages,
+        compressor,
+        kept_counts,
+    )
+
+
 def compressor_metadata(
     positions,
     requests,
@@ -2341,7 +2401,11 @@ def compressor_metadata(
     in place, including padding, so callers can reuse storage under CUDA graphs.
     Returns None. Inputs and destinations must not alias.
     """
-    if not positions.is_cuda:
+    from tokenspeed_kernel.platform import current_platform
+
+    if not positions.is_cuda and not (
+        positions.device.type == "npu" and current_platform().is_ascend_950
+    ):
         active.copy_((positions >= 0) & (positions % 2 == 1))
         pair_positions.copy_((positions - 1).masked_fill(~active, -1))
         pair_requests.copy_(requests.masked_fill(~active, -1))

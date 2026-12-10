@@ -60,8 +60,11 @@ def _load_dense_index_pages(Cache, Table, Prefix, Data, Scales, PAGES, NP, T0, T
     word = tl.arange(0, 1024)
     row = tl.arange(0, 64)
     if live:
-        tl.store(Data + dest * 1024 + word, tl.load(Cache + physical * C0 + word))
-        tl.store(Scales + dest * 64 + row, tl.load(Cache + physical * C0 + 1024 + row))
+        # The caller checks the byte pointer and page stride for word alignment.
+        # An imported storage can start unaligned even when its field is aligned.
+        src = Cache.to(tl.pointer_type(tl.int32)) + physical * C0
+        tl.store(Data + dest * 1024 + word, tl.load(src + word))
+        tl.store(Scales + dest * 64 + row, tl.load(src + 1024 + row))
     elif Prefix is None:
         tl.store(Data + dest * 1024 + word, 0)
         tl.store(Scales + dest * 64 + row, 0x7F7F7F7F)
@@ -132,9 +135,8 @@ def pack_dense_histories(cache, table, lengths, runs, block_counts, *, compact_p
     total = histories * pages * 64
     data = cache.new_empty((total, 64), dtype=torch.int8)
     scales = lengths.new_empty((total,), dtype=torch.int32)
-    words = cache.view(torch.int32)
     _load_dense_index_pages[(histories * pages,)](
-        words,
+        cache,
         tables,
         prefix,
         data.view(torch.int32),
@@ -142,7 +144,7 @@ def pack_dense_histories(cache, table, lengths, runs, block_counts, *, compact_p
         pages,
         cache.size(0),
         *tables.stride(),
-        words.stride(0)
+        cache.stride(0) // 4
     )
     starts, stops, ends = lengths.new_empty((3, n), dtype=torch.int32).unbind()
     _dense_mqa_ranges[(triton.cdiv(n, 128),)](
