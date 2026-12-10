@@ -26,7 +26,7 @@ each tile's keys gathered by TDM ahead of the compute."""
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
 
 # Tiles whose K and V gathers are in flight while one is scored.
 _KV_RING = 4
@@ -445,14 +445,16 @@ def launch_gluon_mha_folded_stage1_gfx1250(
     kv_group_num: int,
     row_blocks: int,
     block_m: int,
+    compile_only: bool = False,
 ) -> None:
     """Write the folded decode's ``att_out`` / ``att_lse`` partials as
     ``_fwd_folded_kernel_stage1`` with ``SINK_FREE`` and 64-key tiles does,
     bit for bit; :func:`gluon_mha_folded_stage1_supported_gfx1250` must
-    hold."""
+    hold. ``compile_only`` compiles this launch's kernel without running
+    it."""
     bs = cache_seqlens.shape[0]
     kv_heads = k_buffer.shape[2]
-    gluon_mha_folded_stage1_gfx1250[(bs, kv_heads * row_blocks, kv_splits)](
+    args = (
         q,
         k_buffer,
         v_buffer,
@@ -478,6 +480,8 @@ def launch_gluon_mha_folded_stage1_gfx1250(
         page_table.stride(0),
         _view_rows(k_buffer),
         _view_rows(v_buffer),
+    )
+    options = dict(
         PAGE_SIZE=page_size,
         MAX_SEQLEN_Q=max_seqlen_q,
         WINDOW_LEFT=window_left,
@@ -489,6 +493,12 @@ def launch_gluon_mha_folded_stage1_gfx1250(
         KV_RING=_KV_RING,
         num_warps=4,
     )
+    if compile_only:
+        compile_ahead(gluon_mha_folded_stage1_gfx1250, *args, **options)
+    else:
+        gluon_mha_folded_stage1_gfx1250[(bs, kv_heads * row_blocks, kv_splits)](
+            *args, **options
+        )
 
 
 __all__ = [

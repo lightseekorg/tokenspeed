@@ -22,7 +22,9 @@ import math
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
 @triton.jit
@@ -382,6 +384,44 @@ def _folded_kv_splits(bs: int, programs_per_split: int, programs_per_cu: int) ->
     )
 
 
+def _draft_groups_warmup_variants(args: dict) -> tuple[dict, ...]:
+    """Every launch option a CDNA5 draft group's stage 1 takes at some request
+    count (see decode_attention_fwd_folded): eager rounds decode at their own
+    count, so the startup warmup prepares them all."""
+    if not (
+        current_platform().is_cdna5
+        and args["kv_group_num"] == 6
+        and args["BLOCK_DMODEL"] == 64
+    ):
+        return ()
+    tiles = _folded_tiles(
+        args["MAX_SEQLEN_Q"] * args["kv_group_num"],
+        max(args["BLOCK_DMODEL"], args["BLOCK_DV"]),
+    )
+    waves = (tiles["waves_per_eu"], _FOLDED_OVERFLOW_WAVES_PER_EU_CDNA5)
+    variants = [
+        {
+            "num_stages": (tiles["num_stages"],),
+            "SINK_FREE": (False,),
+            "waves_per_eu": waves,
+        }
+    ]
+    if args["WINDOW_SINK"] == 0:
+        variants.append(
+            {
+                "num_stages": (_FOLDED_DEEP_NUM_STAGES_CDNA5,),
+                "SINK_FREE": (True,),
+                "waves_per_eu": waves,
+            }
+        )
+    return tuple(variants)
+
+
+register_triton_warmup(
+    _fwd_folded_kernel_stage1, variants=_draft_groups_warmup_variants
+)
+
+
 def decode_attention_fwd_folded(
     q: torch.Tensor,
     k_buffer: torch.Tensor,
@@ -443,6 +483,7 @@ def decode_attention_fwd_folded(
     extra_kargs = {}
     num_stages = tiles["num_stages"]
     gluon_stage1 = False
+    gluon_supported = False
     if current_platform().is_amd:
         waves_per_eu = tiles["waves_per_eu"]
         draft_groups = (
@@ -465,12 +506,14 @@ def decode_attention_fwd_folded(
         ):
             num_stages = _FOLDED_DEEP_NUM_STAGES_CDNA5
             extra_kargs["SINK_FREE"] = True
-        if draft_groups and splits <= _FOLDED_GLUON_MAX_KV_SPLITS_CDNA5:
+        if draft_groups and (
+            splits <= _FOLDED_GLUON_MAX_KV_SPLITS_CDNA5 or is_warming_up()
+        ):
             from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.folded_stage1 import (
                 gluon_mha_folded_stage1_supported_gfx1250,
             )
 
-            gluon_stage1 = gluon_mha_folded_stage1_supported_gfx1250(
+            gluon_supported = gluon_mha_folded_stage1_supported_gfx1250(
                 q,
                 k_buffer,
                 v_buffer,
@@ -479,11 +522,16 @@ def decode_attention_fwd_folded(
                 window_sink=window_sink,
                 logit_cap=logit_cap,
             )
-    if bs > 0 and gluon_stage1:
+            gluon_stage1 = (
+                gluon_supported and splits <= _FOLDED_GLUON_MAX_KV_SPLITS_CDNA5
+            )
+    if bs > 0 and gluon_supported:
         from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.folded_stage1 import (
             launch_gluon_mha_folded_stage1_gfx1250,
         )
 
+        # A warmup batch that the Triton stage 1 serves also compiles the
+        # Gluon stage 1 that larger batches take.
         launch_gluon_mha_folded_stage1_gfx1250(
             q,
             k_buffer,
@@ -500,9 +548,12 @@ def decode_attention_fwd_folded(
             kv_group_num=kv_group_num,
             row_blocks=row_blocks,
             block_m=block_m,
+            compile_only=not gluon_stage1,
         )
-    elif bs > 0:
-        _fwd_folded_kernel_stage1[(bs, kv_head_num * row_blocks, splits)](
+    if bs > 0 and not gluon_stage1:
+        kernel_launcher(
+            _fwd_folded_kernel_stage1, (bs, kv_head_num * row_blocks, splits)
+        )(
             q,
             k_buffer,
             v_buffer,
