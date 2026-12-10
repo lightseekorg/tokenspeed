@@ -1041,6 +1041,19 @@ def _select_load(ptr, offsets, mask, other, CACHE: gl.constexpr):
 
 
 @gluon.jit
+def _select_store(ptr, values, mask, CACHE: gl.constexpr):
+    """Store the selection's outputs.
+
+    With ``CACHE``, the stores write through (``.wt``): a reader in the same
+    launch loads them past the caches.
+    """
+    if CACHE == "":
+        gl.store(ptr, values, mask=mask)
+    else:
+        gl.store(ptr, values, mask=mask, cache_modifier=".wt")
+
+
+@gluon.jit
 def _select_values(row, col, mask, floor, CACHE: gl.constexpr):
     """A row's logits at ``col``: -inf when masked or below ``floor``."""
     values = _select_load(row, col, mask, -float("inf"), CACHE)
@@ -1348,7 +1361,8 @@ def select_program(
         VEC: The row capacity is a multiple of four columns (vector loads).
         CACHE: The cache modifier of the loads of ``logits`` and ``ids``
             ("" or ".cv": past the caches, for scores written in the same
-            launch).
+            launch). With ".cv" the stores of ``row_out`` and ``row_lens``
+            write through, for a reader in the same launch.
         floor: Logits below it count as -inf.
     """
     BLOCK: gl.constexpr = 4 * 64 * NUM_WARPS
@@ -1569,7 +1583,7 @@ def select_program(
                 axis=0,
             )
         else:
-            gl.store(out + rank, col, mask=pick)
+            _select_store(out + rank, col, pick, CACHE)
     else:
         # Fallback: three-pass MSD radix select over the row. After each pass,
         # ``prefix`` holds the fixed high bits of the K-th key, ``remaining``
@@ -1680,13 +1694,14 @@ def select_program(
                     (gl.expand_dims(other, 0) < gl.expand_dims(mine, 1)).to(gl.int32),
                     axis=1,
                 )
-        gl.store(out + rank, mine.to(gl.int32), mask=i < count)
-    gl.store(
+        _select_store(out + rank, mine.to(gl.int32), i < count, CACHE)
+    _select_store(
         out + i,
         gl.full([TOPK], -1, gl.int32, layout=LR),
-        mask=(i >= count) & (i < topk),
+        (i >= count) & (i < topk),
+        CACHE,
     )
-    gl.store(row_lens + pid, count)
+    _select_store(row_lens + pid, count, None, CACHE)
 
 
 def launch_gluon_dsv41_index_topk_select_gfx950(
