@@ -461,7 +461,7 @@ class ArgmaxKernel(ReductionBase):
         mO_max: cute.Tensor,
         mO_idx: cute.Tensor,
         stream: cuda.CUstream,
-        active_mask: Optional[cute.Tensor] = None,
+        active_mask: Optional[cute.Pointer] = None,
     ):
         self._set_cluster_n()
         tiler_mn, tv_layout = self._get_tv_layout()
@@ -488,7 +488,7 @@ class ArgmaxKernel(ReductionBase):
         mO_idx: cute.Tensor,
         tv_layout: cute.Layout,
         tiler_mn: cute.Shape,
-        active_mask: Optional[cute.Tensor],
+        active_mask: Optional[cute.Pointer],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         row_block, col_block, _ = cute.arch.block_idx()

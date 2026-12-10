@@ -649,6 +649,9 @@ def test_masked_argmax_far_mask_offset():
     from tokenspeed_kernel.ops.sampling import argmax
 
     stride = 2**31 + 17
+    if torch.cuda.mem_get_info()[0] < stride + 1 + 2**30:
+        pytest.skip("far-offset mask test needs 3 GiB free")
+    # The wrapper compacts this mask; this tests its strided copy, not kernel strides.
     storage = torch.empty(stride + 1, dtype=torch.bool, device="cuda")
     mask = storage[::stride]
     mask.copy_(torch.tensor([False, True], device="cuda"))

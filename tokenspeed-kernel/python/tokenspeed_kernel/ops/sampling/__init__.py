@@ -28,6 +28,10 @@ from __future__ import annotations
 import functools
 
 import torch as _torch
+from tokenspeed_kernel.ops.sampling._argmax_mask import (
+    _mask_argmax_result,
+    _validate_argmax_mask,
+)
 from tokenspeed_kernel.ops.sampling._constants import (
     SELECTED_LOGPROBS_BLOCK,
     VOCAB_SHARD_DRAFT_BLOCK,
@@ -185,21 +189,6 @@ def _argmax_torch_fallback(
     if out is not None:
         out.copy_(result)
         return out
-    return result
-
-
-def _validate_argmax_mask(logits: _torch.Tensor, active_mask: _torch.Tensor) -> None:
-    if logits.ndim != 2 or active_mask.shape != (logits.shape[0],):
-        raise ValueError("active_mask requires 2D logits and one bool per row")
-    if active_mask.dtype != _torch.bool or active_mask.device != logits.device:
-        raise ValueError("active_mask must be bool on the logits device")
-
-
-def _mask_argmax_result(
-    result: _torch.Tensor, active_mask: _torch.Tensor | None
-) -> _torch.Tensor:
-    if active_mask is not None:
-        result.masked_fill_(~active_mask, 0)
     return result
 
 

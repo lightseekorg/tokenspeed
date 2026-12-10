@@ -53,7 +53,10 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as _dist
 import torch.distributed._symmetric_memory as _symm_mem
-from tokenspeed_kernel.ops.sampling import _mask_argmax_result, _validate_argmax_mask
+from tokenspeed_kernel.ops.sampling._argmax_mask import (
+    _mask_argmax_result,
+    _validate_argmax_mask,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -165,7 +168,7 @@ if _ARCH_SUPPORTED and _has_cluster_launch_support():
         import cutlass
         import cutlass.cute as cute
         from cutlass._mlir.dialects import llvm
-        from cutlass.cute.runtime import from_dlpack
+        from cutlass.cute.runtime import from_dlpack, make_ptr
         from cutlass.cute.typing import Int32
         from cutlass.cutlass_dsl import T, dsl_user_op
         from tokenspeed_kernel.thirdparty.cute_dsl.argmax import (
@@ -261,9 +264,13 @@ def _invoke_kernel(
     mask_tensor = None
     if active_mask is not None:
         active_mask = active_mask.contiguous()
-        mask_tensor = from_dlpack(
-            CUDAGraphCompatibleWrapper(active_mask), assumed_align=1
-        ).mark_compact_shape_dynamic(mode=0, stride_order=(0,))
+        # DLPack can give singleton masks a zero stride; pass the contiguous pointer.
+        mask_tensor = make_ptr(
+            cutlass.Boolean,
+            active_mask.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=1,
+        )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     # Blackwell (sm_100/103) supports redux.sync.max.f32; Hopper falls back to
