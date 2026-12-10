@@ -189,7 +189,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
                 raise FinalCapture
 
     model = SimpleNamespace(
-        model=SimpleNamespace(),
+        model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
     )
