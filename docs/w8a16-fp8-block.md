@@ -53,6 +53,15 @@ The following constraints apply to kernel planning and selection:
 - Mixture-of-experts (MoE) execution requires a registered kernel advertising
   `w8a16_fp8_block`. Unsupported backends fail selection.
 
+## Dummy startup
+
+`--load-format dummy` uses the checkpoint configuration without reading its
+weight tensors. Dense and expert weights receive finite random E4M3 codes in
+`[-1, 1]` and FP32 block scales of `0.001`, keeping decoded weights small.
+Initialization uses bounded CPU scratch and writes into the existing owners;
+the loader's later generic fill preserves both tensors. Real checkpoint loads
+and online updates replace these values normally and retain scale validation.
+
 ## Online updates and validation
 
 Complete online updates must include both codes and scales. If you maintain a

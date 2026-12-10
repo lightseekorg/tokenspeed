@@ -33,6 +33,10 @@ from tokenspeed.runtime.layers.moe.weights.mxfp4 import (
 from tokenspeed.runtime.layers.moe.weights.mxint4 import create_mxint4_weight_pair
 from tokenspeed.runtime.layers.moe.weights.nvfp4 import create_nvfp4_weight_pair
 from tokenspeed.runtime.layers.moe.weights.unquant import create_dense_weight_pair
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
+    initialize_w8a16_dummy_codes,
+    initialize_w8a16_dummy_scales,
+)
 
 
 def create_layer_weights(
@@ -71,6 +75,11 @@ def create_layer_weights(
             intermediate_size_per_partition=ispp,
             block_shape=quant_config.weight_block_size,
         )
+        if quant_kind == "w8a16_fp8_block":
+            layer.w13_weight.dummy_initializer = initialize_w8a16_dummy_codes
+            layer.w2_weight.dummy_initializer = initialize_w8a16_dummy_codes
+            layer.w13_weight_scale_inv.dummy_initializer = initialize_w8a16_dummy_scales
+            layer.w2_weight_scale_inv.dummy_initializer = initialize_w8a16_dummy_scales
         return
 
     if quant_kind == "fp8_channel":
