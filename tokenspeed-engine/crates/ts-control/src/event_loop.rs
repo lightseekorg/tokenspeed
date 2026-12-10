@@ -1537,7 +1537,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if self.mixed_peer_memory.is_none() {
             self.check_memory_participation()?;
         }
-        if stop_requested {
+        // Only the frontend owner publishes local stop state. Followers must
+        // wait for the relay so probe admission sees the same lifecycle.
+        if self.owns_frontend() && stop_requested {
             self.stopping = true;
             self.begin_health_maintenance();
         }
@@ -1574,8 +1576,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
-        let stop_requested = stop_requested || self.frontend.closed();
+        let stop_requested = self.owns_frontend() && (stop_requested || self.frontend.closed());
         if stop_requested {
+            self.stopping = true;
             self.begin_health_maintenance();
         }
         if received
@@ -1621,6 +1624,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             health_command,
         )?;
         if stop {
+            self.stopping = true;
             self.begin_health_maintenance();
         }
         if !self.owns_frontend()
@@ -4741,6 +4745,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         *stop = rows.iter().any(|row| row[3] != 0);
         if *stop {
+            self.stopping = true;
             self.begin_health_maintenance();
         }
         let any_work = rows.iter().any(|row| row[0] > 0);

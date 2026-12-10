@@ -3830,6 +3830,130 @@ async fn forward_health_pause_and_memory_release_invalidate_recent_business() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn follower_local_stop_keeps_idle_probe_collectives_aligned() {
+    let layout = Layout::Tp(2);
+    let setup = health_setup();
+    let health: Vec<_> = (0..2)
+        .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
+        .collect();
+    let (listeners, addresses) = mesh_listeners(2);
+    let (ready, ready_ranks) = std::sync::mpsc::channel();
+    let (reports, outcomes) = std::sync::mpsc::channel();
+    let mut commands = Vec::new();
+    let mut released = Vec::new();
+    let mut threads = Vec::new();
+    for (rank, listener) in listeners.into_iter().enumerate() {
+        let device = fake_device(layout, rank, &setup);
+        released.push(device.released.clone());
+        let (send, receive) = std::sync::mpsc::channel();
+        commands.push(send);
+        let (ready, reports) = (ready.clone(), reports.clone());
+        let (setup, health, addresses) = (setup.clone(), health[rank].clone(), addresses.clone());
+        threads.push(thread::spawn(move || {
+            let mesh = Mesh::connect(rank, listener, &addresses, Duration::from_secs(5)).unwrap();
+            let replica = Group::new(1, vec![0, 1], rank).unwrap();
+            let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
+                Tiers::DeviceOnly,
+                Role::Plain,
+                1,
+                &setup,
+            )));
+            let outputs = OutputProcessor::new(
+                None,
+                1,
+                None,
+                Role::Plain,
+                false,
+                FinishLog {
+                    enabled: false,
+                    request_stats: false,
+                },
+                false,
+                None,
+            );
+            let mut event_loop = EventLoop::new(
+                scheduler,
+                device,
+                None::<ScriptedFrontend>,
+                outputs,
+                loop_config(0, false, &setup),
+                Ranks {
+                    mesh,
+                    replica,
+                    pp: None,
+                    dp: None,
+                    ep: None,
+                },
+                Subsystems::default(),
+            );
+            event_loop.attach_health(health.clone());
+            health.mark_serving(Instant::now());
+            ready.send(rank).unwrap();
+            while let Ok(stop) = receive.recv() {
+                let outcome = event_loop.round(stop).map_err(|error| error.to_string());
+                let finished = outcome != Ok(false);
+                reports.send((rank, outcome.clone())).unwrap();
+                if finished {
+                    return outcome.map(|_| ());
+                }
+            }
+            Ok(())
+        }));
+    }
+    for _ in 0..2 {
+        ready_ranks.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    for member in &health {
+        assert_eq!(member.snapshot().lifecycle, HealthLifecycle::Serving);
+    }
+    let mut check = Box::pin(health[0].check_forward());
+    tokio::select! {
+        biased;
+        result = &mut check => panic!("idle check bypassed its probe: {result}"),
+        () = std::future::ready(()) => {}
+    }
+    let round = |stops: [bool; 2]| {
+        for (send, stop) in commands.iter().zip(stops) {
+            send.send(stop).unwrap();
+        }
+        let mut results: Vec<_> = (0..2)
+            .map(|_| {
+                outcomes
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("replica rounds must not hang on a follower's local stop")
+            })
+            .collect();
+        results.sort_by_key(|(rank, _)| *rank);
+        results
+    };
+    let mut result = None;
+    for _ in 0..16 {
+        // The owner starts the pending probe in this exact round. A local
+        // follower signal must not change only its admission or collectives.
+        assert_eq!(round([false, true]), [(0, Ok(false)), (1, Ok(false))]);
+        for member in &health {
+            assert_eq!(member.snapshot().lifecycle, HealthLifecycle::Serving);
+        }
+        tokio::select! {
+            biased;
+            healthy = &mut check => { result = Some(healthy); break; },
+            () = std::future::ready(()) => {}
+        }
+    }
+    assert_eq!(result, Some(true), "the probe must compute and retire");
+    let owner_release = released[0].lock().unwrap().clone();
+    assert_eq!(owner_release.len(), 1);
+    assert_eq!(*released[1].lock().unwrap(), owner_release);
+    assert_eq!(round([true, false]), [(0, Ok(true)), (1, Ok(true))]);
+    for member in &health {
+        assert_eq!(member.snapshot().lifecycle, HealthLifecycle::Maintenance);
+    }
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), Ok(()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn forward_health_does_not_use_startup_requests_as_business_evidence() {
     let engine = start_ranks_with(
         Layout::Single,

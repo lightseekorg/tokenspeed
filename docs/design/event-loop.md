@@ -2036,6 +2036,11 @@ normal DP/TP/PP planning sequence. Before an unstarted probe is planned,
 all replica members reach a readiness barrier and the owner authorizes
 that round against its original deadline.
 
+Only the frontend owner applies a local stop request or closed frontend
+before the replica relay. Followers enter stopping and maintenance from
+the relayed stop, or the subsequent world agreement, so probe admission
+and readiness collectives remain consistent across replica members.
+
 Only a current-generation pending check is shared by new callers. A
 terminal or older-generation claimed check keeps ownership until retirement,
 but cannot mask independent healthy business evidence or a valid current
