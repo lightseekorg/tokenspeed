@@ -921,6 +921,7 @@ impl EmbeddingReceiver for FakeReceiver {
                     row_start: 0,
                     row_count: item.rows,
                     rows: item.rows,
+                    rvq_bytes: None,
                 });
             }
             if !newly.is_empty() {
