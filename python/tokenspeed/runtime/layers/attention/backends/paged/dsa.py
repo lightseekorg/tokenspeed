@@ -52,6 +52,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -1316,13 +1317,16 @@ class DSABackend(PagedAttentionBackend):
             # First refresh at a lazily-built bs (no capture ran): allocate the
             # per-token rows once on the dense leaf's per-bs view; later
             # refreshes (and the drafter's re-anchor) rewrite them in place.
-            metadata._dsa_seq_lens_2d = _k_row_context_lengths(
-                seq_lens[:bs], self.spec_num_tokens
-            ).contiguous()
-            metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=metadata._dsa_seq_lens_2d.view(bs, self.spec_num_tokens),
-                page_size=self.kernel_page_size,
-            )
+            with persistent_workspace_region():
+                metadata._dsa_seq_lens_2d = _k_row_context_lengths(
+                    seq_lens[:bs], self.spec_num_tokens
+                ).contiguous()
+                metadata._dsa_plan = dsa_plan(
+                    seq_lens_2d=metadata._dsa_seq_lens_2d.view(
+                        bs, self.spec_num_tokens
+                    ),
+                    page_size=self.kernel_page_size,
+                )
             self._publish_kv_seq_lens(metadata, bs)
         elif metadata._dsa_kv_seq_lens is None:
             self._publish_k_row_indexer_rows(metadata, seq_lens, bs, None)
@@ -1373,7 +1377,10 @@ class DSABackend(PagedAttentionBackend):
         allocated, so a captured graph replays the edit."""
         if self.is_draft or self.spec_num_tokens <= 1:
             return
-        causal = _k_row_causal_lengths(metadata.seq_lens_k[:bs], self.spec_num_tokens)
+        with persistent_workspace_region():
+            causal = _k_row_causal_lengths(
+                metadata.seq_lens_k[:bs], self.spec_num_tokens
+            )
         if metadata._dsa_kv_seq_lens is None:
             metadata._dsa_kv_seq_lens = causal
         else:
@@ -1495,9 +1502,10 @@ class DSABackend(PagedAttentionBackend):
         # after this init (the unified draft contract).
         if forward_mode.is_mixed() and not self.is_draft:
             metadata = self.forward_decode_metadata
-            metadata._dsa_seq_lens_2d = _k_row_context_lengths(
-                seq_lens, self.spec_num_tokens
-            ).contiguous()
+            with persistent_workspace_region():
+                metadata._dsa_seq_lens_2d = _k_row_context_lengths(
+                    seq_lens, self.spec_num_tokens
+                ).contiguous()
             self._publish_kv_seq_lens(metadata, bs)
             if num_extends < bs:
                 # Decode rows only: skip the extend requests' per-token block.
@@ -1508,10 +1516,11 @@ class DSABackend(PagedAttentionBackend):
                 # The dsa_plan is unused, alias to full-batch seq_lens_2d to
                 # generate dsa_plan as a placeholder
                 seq_lens_2d = metadata._dsa_seq_lens_2d
-            metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
-                page_size=self.kernel_page_size,
-            )
+            with persistent_workspace_region():
+                metadata._dsa_plan = dsa_plan(
+                    seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
+                    page_size=self.kernel_page_size,
+                )
 
         self._prefill_page_table = None
         if num_extends > 0 and forward_mode.is_extend_or_mixed():

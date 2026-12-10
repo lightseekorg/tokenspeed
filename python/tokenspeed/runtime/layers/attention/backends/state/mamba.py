@@ -77,6 +77,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     store_state_rows,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     scrub_padding_tail,
@@ -816,7 +817,7 @@ class MambaAttnBackend(AttentionBackend):
         grid = cache.get((bs, draft_token_num))
         if grid is not None:
             return grid
-        with self._verify_workspace_region():
+        with persistent_workspace_region():
             base = self._verify_scratch_base_rows(bs, draft_token_num).unsqueeze(1)
             steps = torch.arange(
                 1, draft_token_num + 1, dtype=torch.int32, device=self.device
@@ -831,7 +832,7 @@ class MambaAttnBackend(AttentionBackend):
         key = (bs, draft_token_num)
         rows = cache.get(key)
         if rows is None:
-            with self._verify_workspace_region():
+            with persistent_workspace_region():
                 rows = torch.arange(bs, dtype=torch.int32, device=self.device) * (
                     draft_token_num + 1
                 )

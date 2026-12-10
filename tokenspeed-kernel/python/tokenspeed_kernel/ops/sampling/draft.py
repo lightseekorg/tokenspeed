@@ -30,14 +30,33 @@ DRAFT_SAMPLE_BLOCK = 1024
 
 
 @dataclass(frozen=True)
+class CanonicalDraftSampleWorkspace:
+    temperatures: torch.Tensor
+    finite_partials: torch.Tensor
+    slots_i32: torch.Tensor
+    offsets: torch.Tensor
+    tokens: torch.Tensor
+    local_ids: torch.Tensor
+    local_scores: torch.Tensor
+    seeds: torch.Tensor
+
+
+@dataclass(frozen=True)
 class DraftSampleWorkspace:
     partial_stats: torch.Tensor
     partial_ids: torch.Tensor
     normalizers: torch.Tensor
+    probability_order: str
+    canonical: CanonicalDraftSampleWorkspace | None
 
 
 def draft_sample_workspace(
-    max_rows: int, vocab_size: int, device: torch.device | str
+    max_rows: int,
+    vocab_size: int,
+    device: torch.device | str,
+    *,
+    probability_order: str,
+    pool_rows: int,
 ) -> DraftSampleWorkspace:
     """Allocate reusable sampling scratch for up to ``max_rows`` logits rows.
 
@@ -45,15 +64,41 @@ def draft_sample_workspace(
         max_rows: Maximum batch rows served by the sampler.
         vocab_size: Number of draft vocabulary columns.
         device: Device holding the logits and recorded probabilities.
+        probability_order: ``canonical`` preserves the existing softmax,
+            Gumbel and argmax leaves; ``tiled`` uses the tiled fused recipe.
+        pool_rows: Number of slots in the parameter pools.
 
     Returns:
         Tile reductions and row normalizers; no vocabulary-sized temporary.
     """
+    if probability_order not in ("canonical", "tiled"):
+        raise ValueError(f"Unknown draft probability order: {probability_order}")
+    canonical = None
+    if probability_order == "canonical":
+        from tokenspeed_kernel.ops.sampling.triton.gumbel import gumbel_scratch_shape
+
+        shape = gumbel_scratch_shape(max_rows, vocab_size)
+        canonical = CanonicalDraftSampleWorkspace(
+            torch.empty(max_rows, dtype=torch.float32, device=device),
+            torch.empty(
+                (max_rows, (vocab_size + 2047) // 2048),
+                dtype=torch.int32,
+                device=device,
+            ),
+            torch.empty(max_rows, dtype=torch.int32, device=device),
+            torch.zeros(max(pool_rows, max_rows), dtype=torch.int64, device=device),
+            torch.empty(max_rows, dtype=torch.int32, device=device),
+            torch.empty(shape, dtype=torch.int32, device=device),
+            torch.empty(shape, dtype=torch.float32, device=device),
+            torch.empty(max_rows, dtype=torch.int64, device=device),
+        )
     tiles = (vocab_size + DRAFT_SAMPLE_BLOCK - 1) // DRAFT_SAMPLE_BLOCK
     return DraftSampleWorkspace(
         torch.empty((max_rows, tiles, 3), dtype=torch.float32, device=device),
         torch.empty((max_rows, tiles), dtype=torch.int32, device=device),
         torch.empty((max_rows, 2), dtype=torch.float32, device=device),
+        probability_order,
+        canonical,
     )
 
 
@@ -79,7 +124,8 @@ def draft_sample_and_record(
     """Sample one proposal per row and record its FP32 distribution in place.
 
     Args:
-        logits: Floating-point ``[B, V_draft]`` logits; strides are preserved.
+        logits: Floating-point ``[B, V_draft]`` logits, or step-major
+            ``[S, B, V_draft]`` independent proposals starting at ``step``.
         slots: ``[B]`` read slots for the parameter pools.
         write_slots: ``[B]`` destination request slots; padding uses its sink.
         temperature: Per-slot temperatures.
@@ -96,19 +142,37 @@ def draft_sample_and_record(
         inverse_vocab_map: ``[V_record]`` draft column for each recorded column,
             -1 for absent columns, or None for identical vocabularies.
         bias: Optional additive logits bias, rounded to the logits dtype.
-        out: Int32 or int64 ``[B]`` destination token IDs, possibly strided.
+        out: Int32 or int64 ``[B]`` destination, or ``[B, S]`` for a block;
+            both dimensions may be strided.
 
     Returns:
         ``out``, with IDs in the draft vocabulary. Greedy rows record a point
         mass; invalid distributions record the existing sentinel.
     """
-    if logits.shape[0] == 0:
+    if logits.ndim not in (2, 3):
+        raise ValueError("draft logits must have shape [B, V] or [S, B, V]")
+    bs = logits.shape[-2]
+    steps = 1 if logits.ndim == 2 else logits.shape[0]
+    expected = (bs,) if logits.ndim == 2 else (bs, steps)
+    if tuple(out.shape) != expected or slots.numel() != bs or write_slots.numel() != bs:
+        raise ValueError("draft output and slot shapes must match the proposal rows")
+    if step < 0 or steps < 1 or step + steps > q.shape[1]:
+        raise ValueError("draft steps exceed the recorded probability table")
+    if bs * steps > workspace.partial_ids.shape[0]:
+        raise ValueError("draft workspace is smaller than the proposal block")
+    if bs == 0:
         return out
     return select_kernel(
         "sampling",
         "draft_sample_and_record",
         format_signature(
             logits=dense_tensor_format(logits.dtype), q=dense_tensor_format(q.dtype)
+        ),
+        traits={"probability_order": workspace.probability_order},
+        features=(
+            {"canonical_probability"}
+            if workspace.probability_order == "canonical"
+            else set()
         ),
     )(
         logits,

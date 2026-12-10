@@ -28,6 +28,7 @@ from typing import Optional, Union
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
 
@@ -49,7 +50,8 @@ def _load_module():
 
 @functools.cache
 def _get_workspace(device: torch.device) -> torch.Tensor:
-    return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+    with persistent_workspace_region():
+        return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
 
 
 def softmax(
@@ -98,4 +100,34 @@ def softmax(
         skip_greedy_top_ks,
         enable_pdl,
     )
+    return output
+
+
+def softmax_independent_steps(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    *,
+    rows_per_step: int,
+) -> torch.Tensor:
+    """Normalize flattened independent steps with the serial step's reduction.
+
+    ``logits`` is contiguous ``[steps * rows_per_step, vocab]`` and
+    ``temperature`` holds one FP32 scalar per row. Return FP32 probabilities.
+    The CUDA dispatch uses the map/reduce recipe for at most 128 rows and
+    vocabulary size at least 24576; grouping steps must not cross that boundary.
+    """
+    rows, vocab = logits.shape
+    if rows_per_step <= 0 or rows % rows_per_step:
+        raise ValueError("softmax step rows must divide the flattened row count")
+    # Match SMALL_BATCH_THRESHOLD / LARGE_VOCAB_THRESHOLD in flashinfer_softmax.cu.
+    chunk_rows = 128 if rows_per_step <= 128 and vocab >= 24576 else rows
+    if rows <= chunk_rows:
+        return softmax(logits, temperature=temperature)
+    output = torch.empty_like(logits, dtype=torch.float32)
+    for start in range(0, rows, chunk_rows):
+        softmax(
+            logits[start : start + chunk_rows],
+            temperature=temperature[start : start + chunk_rows],
+            out=output[start : start + chunk_rows],
+        )
     return output
