@@ -176,6 +176,7 @@ class TestPrefillCaptureArgsTest:
             query_shard_size=1,
             query_shard_rank=0,
             enable_memory_saver=False,
+            requires_forward_coordination=False,
             enable_dp_local_cuda_graph=False,
         )
         with pytest.raises((TypeError), match=("prefill_graph_capture_batch_sizes")):
@@ -227,6 +228,9 @@ class TestPrefillCaptureStreamTest:
             """Minimal owner with the shared buffers used by real bucket captures."""
 
             def __init__(self):
+                self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+                    enable=False, device="cpu"
+                )
                 self.num_warmup = 2
                 self.memory_saver_adapter = TorchMemorySaverAdapter.create(
                     False, device="cuda"
@@ -781,7 +785,7 @@ class TestDummyGroupTablesTest:
             query_shard_size=query_shard[0],
             query_shard_rank=query_shard[1],
         )
-        pg.dp_size = 1
+        pg.coordinated_dp_size = 1
         pg.drafter = drafter
         pg.input_buffers = InputBuffers(
             max_bs=16,
@@ -1070,6 +1074,7 @@ class TestDummyGroupTablesTest:
             disable_prefill_graph=False,
             enable_eager_prefill_padding=False,
             data_parallel_size=1,
+            coordinated_dp_size=1,
         )
         pool = _fake_pool(runtime_contract=object())
         with (
@@ -1302,6 +1307,7 @@ class TestNarrowingPrefillGraphTest:
                 disable_prefill_graph=False,
                 enable_eager_prefill_padding=False,
                 data_parallel_size=1,
+                coordinated_dp_size=1,
                 max_num_seqs=3,
                 context_len=512,
                 chunked_prefill_size=1024,
@@ -1350,6 +1356,7 @@ class TestNarrowingPrefillGraphTest:
                 disable_prefill_graph=False,
                 enable_eager_prefill_padding=False,
                 data_parallel_size=2,
+                coordinated_dp_size=2,
                 max_num_seqs=8,
             )
             with (
@@ -1380,7 +1387,7 @@ class TestNarrowingPrefillGraphTest:
         pg._dp_stage_live_counts = None
         pg._expert_load_rows = None
         pg.decoder_buckets = decoder_buckets
-        pg.dp_size = 1
+        pg.coordinated_dp_size = 1
         pg.disable = False
         pg._captured_hidden_mode = self.mod.CaptureHiddenMode.NULL
         pg._engaged_logged = set()
@@ -1492,7 +1499,7 @@ class TestNarrowingPrefillGraphTest:
     def _dp_graph(self):
         model, state = self._model(0, [])
         graph = self._bare(model, state, [64, 128], [])
-        graph.dp_size = 4
+        graph.coordinated_dp_size = 4
         graph.disable = False
         graph.capture_buckets = [256]
         graph._dp_stage_live_counts = self.torch.ones(2, dtype=self.torch.int32)
@@ -1744,6 +1751,7 @@ class TestPrefillRoleGraphsTest:
             query_shard_size=1,
             query_shard_rank=0,
             enable_memory_saver=False,
+            requires_forward_coordination=False,
             prefill_graph_max_tokens=256,
             acl_graph_memory_policy="discard",
         )
@@ -2018,6 +2026,9 @@ def test_all_capture_stages_warm_the_execution_stream():
             x = torch.zeros(17, 32, device="cuda")
             fresh = torch.ones_like(x)
             owner = PrefillGraph.__new__(PrefillGraph)
+            owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
+                enable=False, device="cpu"
+            )
             owner.num_warmup = 2
             owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
                 False, device="cuda"

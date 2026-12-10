@@ -100,6 +100,11 @@ class GroupTableSpec:
 
 # Groups one packed fill serves; a router with more launches once per group.
 _PACKED_MAX_GROUPS = 8
+# Table columns one fill program writes. A program walks its columns in a
+# serial loop of load/store pairs, so one program a request made the fill of a
+# 16384-page table (1M tokens of 64-token pages) take 22 us on MI350X whatever
+# the batch; 1024 columns a program cut that to about a third.
+_FILL_PROGRAM_COLS = 1024
 # The type of the decode and extend write slots GroupTableStacks computes (router K/V).
 GROUP_WRITE_SLOT_DTYPE = torch.int64
 
@@ -117,11 +122,16 @@ def _unpack_row(
     max_num_pages,  # kernel pages per request the leaf reads
     dst_stride_b,
     stack_max_num_pages,  # the stack's column count (widest group)
+    col_program,  # this program's index among the row's column programs
     BLOCK_COLS: tl.constexpr,
+    PROGRAM_COLS: tl.constexpr,
 ):
-    """Expand one request row of a group's raw block table into its stack."""
+    """Expand ``PROGRAM_COLS`` columns of one request row of a group's raw
+    block table into its stack."""
     col_off = tl.arange(0, BLOCK_COLS)
-    for col0 in range(0, stack_max_num_pages, BLOCK_COLS):
+    col_begin = col_program * PROGRAM_COLS
+    col_end = tl.minimum(col_begin + PROGRAM_COLS, stack_max_num_pages)
+    for col0 in range(col_begin, col_end, BLOCK_COLS):
         col = col0 + col_off
         block = col // ratio
         # Columns past this group's own max_num_pages are the padding
@@ -141,7 +151,7 @@ def _unpack_row(
         tl.store(
             dst_ptr + b * dst_stride_b + col,
             vals.to(tl.int32),
-            mask=col < stack_max_num_pages,
+            mask=col < col_end,
         )
 
 
@@ -161,11 +171,12 @@ def _unpack_group_kernel(
     stack_max_num_pages,
     actual_bs,
     BLOCK_COLS: tl.constexpr,
+    PROGRAM_COLS: tl.constexpr,
 ):
     """Expand one group's raw block table into its kernel-page stack, one
-    request per program (arguments as :func:`_unpack_row`): the fill of
-    tables that do not share the bridge's packed upload."""
-    b = tl.program_id(0)  # grid == padded bs
+    (request, column program) per program (arguments as :func:`_unpack_row`):
+    the fill of tables that do not share the bridge's packed upload."""
+    b = tl.program_id(0)  # grid == (padded bs, column programs)
     _unpack_row(
         src_ptr,
         dst_ptr,
@@ -178,7 +189,9 @@ def _unpack_group_kernel(
         max_num_pages,
         dst_stride_b,
         stack_max_num_pages,
+        tl.program_id(1),
         BLOCK_COLS,
+        PROGRAM_COLS,
     )
 
 
@@ -218,15 +231,17 @@ def _unpack_packed_groups_kernel(
     MAX_NUM_PAGES: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
+    PROGRAM_COLS: tl.constexpr,
 ):
-    """Every group's fill in one launch, one (request, group) per program.
+    """Every group's fill in one launch, one (request, group, column program)
+    per program.
 
     Group ``i`` reads the row-major ``[>= actual_bs, blocks_i]`` table at
     element ``offset_i`` of the packed upload. Offsets and block counts change
     every step, so they are plain scalars kept out of the compile key (Triton
     would specialize them inside a tuple); groups past ``NUM_GROUPS`` are 0.
     """
-    b = tl.program_id(0)  # grid == (padded bs, groups)
+    b = tl.program_id(0)  # grid == (padded bs, groups, column programs)
     g = tl.program_id(1)
     offsets = (offset0, offset1, offset2, offset3, offset4, offset5, offset6, offset7)
     blocks = (blocks0, blocks1, blocks2, blocks3, blocks4, blocks5, blocks6, blocks7)
@@ -244,7 +259,9 @@ def _unpack_packed_groups_kernel(
                 MAX_NUM_PAGES[i],
                 dst_stride_b,
                 stack_max_num_pages,
+                tl.program_id(2),
                 BLOCK_COLS,
+                PROGRAM_COLS,
             )
 
 
@@ -439,11 +456,12 @@ class GroupTableStacks:
         if self.tables.is_cuda:
             stack_max_num_pages = self.tables.shape[2]
             block_cols = 128 if stack_max_num_pages >= 128 else 64
+            col_programs = triton.cdiv(stack_max_num_pages, _FILL_PROGRAM_COLS)
             packed = _packed_layout(srcs)
             if packed is not None:
                 base, offsets = packed
                 pad = [0] * (_PACKED_MAX_GROUPS - len(srcs))
-                _unpack_packed_groups_kernel[(bs, len(srcs))](
+                _unpack_packed_groups_kernel[(bs, len(srcs), col_programs)](
                     base,
                     self.tables,
                     *offsets,
@@ -459,12 +477,13 @@ class GroupTableStacks:
                     MAX_NUM_PAGES=self._max_num_pages,
                     NUM_GROUPS=len(srcs),
                     BLOCK_COLS=block_cols,
+                    PROGRAM_COLS=_FILL_PROGRAM_COLS,
                 )
                 return
             for i, src in enumerate(srcs):
                 if src.stride(1) != 1:
                     src = src.contiguous()
-                _unpack_group_kernel[(bs,)](
+                _unpack_group_kernel[(bs, col_programs)](
                     src,
                     self.tables[i],
                     src.shape[1],
@@ -476,6 +495,7 @@ class GroupTableStacks:
                     stack_max_num_pages,
                     actual_bs,
                     BLOCK_COLS=block_cols,
+                    PROGRAM_COLS=_FILL_PROGRAM_COLS,
                 )
             return
         self._fill_torch(bs, actual_bs, srcs)

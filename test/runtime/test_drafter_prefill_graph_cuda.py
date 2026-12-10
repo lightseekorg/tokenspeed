@@ -54,6 +54,7 @@ from test.runtime.drafter_prefill_graph_test_utils import (
     ToySplitDraftModel,
     capture_input,
     extend_input,
+    lone_replica_mapping,
     make_eagle,
     prepare_extend,
 )
@@ -156,8 +157,8 @@ def _inputs(lengths, generator):
 def test_replays_match_the_eager_round() -> None:
     """Decode steps replayed after an eager step 0 leave the eager round's state."""
     generator = torch.Generator().manual_seed(0)
-    graphed, graphed_backend = make_eagle(device="cuda")
-    eager, eager_backend = make_eagle(device="cuda")
+    graphed, graphed_backend = make_eagle(device="cuda", mapping=lone_replica_mapping())
+    eager, eager_backend = make_eagle(device="cuda", mapping=lone_replica_mapping())
     _capture(graphed, graphed_backend, [16, 32, 64])
     cases = [
         # (lengths, prefixes, final)
@@ -199,8 +200,10 @@ def test_replays_match_the_eager_round() -> None:
 def test_a_split_round_replays_what_the_narrowed_eager_round_drafts() -> None:
     """Replayed split rounds leave the narrowed eager round's window and cache."""
     generator = torch.Generator().manual_seed(0)
-    split, split_backend = make_eagle(device="cuda", model=ToySplitDraftModel("cuda"))
-    eager, eager_backend = make_eagle(device="cuda")
+    split, split_backend = make_eagle(
+        device="cuda", model=ToySplitDraftModel("cuda"), mapping=lone_replica_mapping()
+    )
+    eager, eager_backend = make_eagle(device="cuda", mapping=lone_replica_mapping())
     _capture(split, split_backend, [32, 64])
     assert split._kv_tile.ids.shape[0] == 64
     # The tile stages both locations the toy names, zero past the live rows.
@@ -257,8 +260,8 @@ def test_a_publication_recorded_into_the_graph_diverges_from_eager(
     The publications go through run_eager for this reason."""
     monkeypatch.setattr(eagle_module, "run_eager", lambda fn: fn())
     generator = torch.Generator().manual_seed(1)
-    graphed, graphed_backend = make_eagle(device="cuda")
-    eager, eager_backend = make_eagle(device="cuda")
+    graphed, graphed_backend = make_eagle(device="cuda", mapping=lone_replica_mapping())
+    eager, eager_backend = make_eagle(device="cuda", mapping=lone_replica_mapping())
     _capture(graphed, graphed_backend, [2, 16])
     lengths, prefixes = [1, 1], [20, 30]
     inputs = _inputs(lengths, generator)
@@ -281,7 +284,9 @@ def test_the_kv_writer_waits_for_a_host_load_into_the_draft_cache() -> None:
     lengths, prefixes = [16], [40]
     pages = slice(1 + prefixes[0], 1 + prefixes[0] + lengths[0])
     generator = torch.Generator().manual_seed(2)
-    drafter, backend = make_eagle(device="cuda", model=ToySplitDraftModel("cuda"))
+    drafter, backend = make_eagle(
+        device="cuda", model=ToySplitDraftModel("cuda"), mapping=lone_replica_mapping()
+    )
     _capture(drafter, backend, [16])
     load_stream = torch.cuda.Stream()
 

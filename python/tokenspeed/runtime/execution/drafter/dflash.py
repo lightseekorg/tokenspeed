@@ -1921,11 +1921,13 @@ class DFlash(BaseDrafter):
         The block forward reads the draft's decode metadata whatever the round
         (``_draft_native``), so one graph per request count serves every
         prefill round of that count. Every rank running the drafter's
-        collectives must reach the same replay decision: attention DP decides
-        per rank, and pipeline stages are not validated.
+        collectives must reach the same replay decision: attention-DP ranks
+        kept in step decide per rank, and pipeline stages are not validated.
+        Attention-DP ranks that advance independently replay like a lone
+        replica.
         """
         mapping = self.draft_model_runner.mapping
-        return mapping.attn.dp_size == 1 and mapping.pp_size == 1
+        return mapping.coordinated_attn_dp_size == 1 and mapping.pp_size == 1
 
     @override
     def extend_graph_plan(

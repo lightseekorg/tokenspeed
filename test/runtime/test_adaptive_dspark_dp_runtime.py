@@ -603,6 +603,83 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
             gc.enable()
 
 
+def _full_replica_dp_mapping(rank):
+    """Two attention-DP ranks that each hold every layer whole."""
+    return Mapping(
+        rank=rank,
+        world_size=2,
+        attn_tp_size=1,
+        attn_dp_size=2,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_only_dp_ranks_kept_in_step_agree_one_verify_budget(rank):
+    """Attention-DP ranks sharing the MoE agree one budget across the world;
+    ranks that each hold a full replica budget alone, like a lone replica."""
+    drafter = object.__new__(DeepseekV41DSpark)
+    drafter.dp_local_graph = False
+
+    shared = Mapping(rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2)
+    drafter.draft_model = DraftModel(shared)
+    drafter.tp_group = shared.attn.tp_group
+    assert drafter._verification_group == (0, 1)
+    assert drafter._verification_rank == rank
+
+    independent = _full_replica_dp_mapping(rank)
+    drafter.draft_model = DraftModel(independent)
+    drafter.tp_group = independent.attn.tp_group
+    assert drafter._verification_group == (rank,)
+    assert drafter._verification_rank == 0
+
+    lone = Mapping(rank=0, world_size=1)
+    drafter.draft_model = DraftModel(lone)
+    drafter.tp_group = lone.attn.tp_group
+    assert drafter._verification_group == (0,)
+    assert drafter._verification_rank == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_full_replica_dp_rank_budgets_like_a_lone_replica():
+    """A full-replica attention-DP rank captures, selects and lays out its
+    packed verification with no peer: this process has no process group, so a
+    collective with the other rank would fail."""
+    drafter = _make_drafter(_full_replica_dp_mapping(1))
+    stream = torch.cuda.Stream()
+    pool = torch.cuda.graph_pool_handle()
+    drafter.capture_round_graphs(4, stream=stream, pool=pool)
+    assert drafter._verify_budget_graphs
+    drafter.install_verify_calibration(
+        (VerifyCalibration(4, 1, 16384, 6, 100.0, ((12, 1.0),), 8),), policy_ms=0.0
+    )
+    ids, slots = [f"full-replica-{i}" for i in range(4)], list(range(4))
+
+    def serving_budget():
+        # The rank gathers no peer counts: its context names its own batch.
+        ctx = ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=4,
+            num_extends=0,
+            input_num_tokens=24,
+            forward_mode=ForwardMode.DECODE,
+            output_layout=ForwardOutputLayout(0, 0, 4, 6),
+        )
+        return drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=4)
+
+    # Without feedback the rank keeps native verification.
+    drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
+    assert serving_budget() == 24
+    _publish_context_feedback(drafter, ids, slots, [120] * 4)
+    assert serving_budget() == 12
+    assert drafter._verify_indptr[4].item() == 12
+    assert drafter._verify_budget_buffers[4].valid.item()
+
+
 @pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) < 2,
     reason="requires torchrun with multiple GPUs",

@@ -208,6 +208,33 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     assert transposed[:5].eq(1).all() and transposed[5:].eq(0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_batches_tensors_of_any_width_and_dtype():
+    """One scrub call zeroes the padding rows of every tensor it is given:
+    several per launch, each with its own row stride, width and dtype, and
+    tensors of another row count apart; live rows and the columns outside
+    each view keep their values."""
+    retained = prepare_capacity_prefill_metadata(
+        _live_metadata([3, 2], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+    )
+    projection = torch.ones(8, 3000, device="cuda", dtype=torch.bfloat16)
+    tensors = [
+        projection[:, 16:2600],
+        torch.ones(8, 7, device="cuda", dtype=torch.float32),
+        torch.ones(8, 4, 33, device="cuda", dtype=torch.bfloat16),
+        torch.ones(8, 1, device="cuda", dtype=torch.int32),
+        torch.ones(12, 5, device="cuda", dtype=torch.bfloat16),
+    ]
+    retained.scrub_padding(tensors[0], None, *tensors[1:])
+    for tensor in tensors:
+        assert tensor[:5].eq(1).all() and tensor[5:].eq(0).all()
+    assert projection[5:, :16].eq(1).all() and projection[5:, 2600:].eq(1).all()
+
+
 def _kernel_test_utils():
     """tokenspeed-kernel's test helpers, for ``assert_no_triton_compile``."""
     import importlib.util
@@ -223,7 +250,7 @@ def _kernel_test_utils():
 def test_capacity_scrub_compiles_nothing_new_across_forwards():
     """The live total, the token capacity and the request count (which moves
     the bound's address) vary per forward; none compiles a new scrub kernel."""
-    from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
+    from tokenspeed.runtime.layers.attention.backends.state.utils import (
         _zero_rows_from_kernel,
     )
 
@@ -258,8 +285,8 @@ def test_capacity_scrub_reaches_rows_past_int32_offsets():
     """A padding row starting past 2**31 elements is zeroed in place; the
     stride fits int32, so only an int64 row offset reaches it. Only the far
     end of the 2 GiB view is touched."""
-    from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
-        _zero_rows_from,
+    from tokenspeed.runtime.layers.attention.backends.state.utils import (
+        zero_rows_from,
     )
 
     row_stride, rows = 1 << 16, (1 << 15) + 2
@@ -267,7 +294,7 @@ def test_capacity_scrub_reaches_rows_past_int32_offsets():
     view = torch.as_strided(storage, (rows, 64), (row_stride, 1))
     view[-2:].fill_(1)
     storage[-row_stride + 64 :].fill_(7)
-    _zero_rows_from(view, torch.tensor([rows - 1], dtype=torch.int32, device="cuda"))
+    zero_rows_from(torch.tensor([rows - 1], dtype=torch.int32, device="cuda"), view)
     assert view[-2].eq(1).all() and view[-1].eq(0).all()
     assert storage[-row_stride + 64 :].eq(7).all()
 
@@ -291,7 +318,10 @@ def test_hybrid_initializes_prefill_graph_state_on_both_children():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
-    from tokenspeed.runtime.execution.breakable_cuda_graph import BreakableCapture
+    from tokenspeed.runtime.execution.breakable_cuda_graph import (
+        BreakableCapture,
+        break_point,
+    )
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
         HybridLinearAttnBackend,
@@ -325,10 +355,14 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
     full.device = torch.device("cuda")
     hybrid = HybridLinearAttnBackend(full, leaf, [1])
 
+    # The full-attention layer's break belongs to the model-facing
+    # PagedAttention.attend; the hybrid backend breaks only state layers.
+    attend = break_point(hybrid.forward)
+
     def forward():
         out = value * 2
         for layer_id in (0, 1, 2):
-            out = hybrid.forward(
+            out = (attend if layer_id == 1 else hybrid.forward)(
                 out,
                 None,
                 None,
@@ -691,7 +725,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
         prefill_graph_capture_batch_sizes=[batch_size],
     )
     owner.disable = False
-    owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.coordinated_dp_size, owner.num_warmup, owner._pool = 1, 1, None
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}
@@ -1026,7 +1060,7 @@ def test_outer_owner_selects_matching_graph_and_refreshes_before_replay(
     }
     if not captured:
         del owner._captures[8, capture_bs]
-    owner.dp_size = 1
+    owner.coordinated_dp_size = 1
     owner.attn_backend = SimpleNamespace(
         step_counter=object() if transfer else None,
         prepare_prefill_metadata=prepare,
@@ -1121,7 +1155,7 @@ def test_replay_waits_for_the_whole_host_load_before_the_first_segment(consumers
         (8, None): (capture("ordinary"), CapturedForward(torch.ones(8, 4), None)),
         (8, 1): (capture("inline"), CapturedForward(torch.ones(8, 4), None)),
     }
-    owner.dp_size = 1
+    owner.coordinated_dp_size = 1
     owner.attn_backend = SimpleNamespace(
         step_counter=None,
         prepare_prefill_metadata=prepare,
@@ -1196,7 +1230,7 @@ def test_request_bucket_selection_reserves_dummy_scan_tokens(bs, tokens, expecte
     # KDA has no CED narrowing; the split encoder/decoder capture stays off.
     owner._narrowing = None
     owner.disable = False
-    owner.dp_size = 1
+    owner.coordinated_dp_size = 1
     owner.attn_backend = SimpleNamespace(
         step_counter=None, prefill_graph_allows_empty_slots=False
     )
@@ -1273,7 +1307,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
         prefill_graph_capture_batch_sizes=[1, 2],
     )
     owner.disable = False
-    owner.dp_size = 1
+    owner.coordinated_dp_size = 1
     owner.capture_buckets = [8]
     owner._captures = {}
     owner.input_buffers = SimpleNamespace(input_ids_buf=torch.ones(8))
@@ -1339,7 +1373,9 @@ def test_executor_prepares_eager_prefill_metadata_before_any_layer(
         output_layout=ForwardOutputLayout(1, 1, 1, 1),
     )
     executor = object.__new__(ModelExecutor)
-    executor.config = SimpleNamespace(pp_size=1, data_parallel_size=dp_size)
+    executor.config = SimpleNamespace(
+        pp_size=1, data_parallel_size=dp_size, coordinated_dp_size=dp_size
+    )
     executor._active_positions_override = torch.arange(7)
     executor._active_multimodal_context = None
     executor.runtime_states = SimpleNamespace(has_request_token_history=False)
@@ -1505,7 +1541,7 @@ def kimi_host_cache():
     owner._encoders = {}
     owner._decoders = {}
     owner._captured_load_tracker = None
-    owner.dp_size = 1
+    owner.coordinated_dp_size = 1
     owner.attn_backend = hybrid
     owner.token_to_kv_pool = pool
     owner.config = SimpleNamespace(

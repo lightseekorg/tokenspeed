@@ -90,7 +90,9 @@ class QSALayout:
 
     ``request_indices`` stores the int32 batch-local request ID of each query row.
     Compressed and recent write locations are int64 token slots; their page
-    tables retain int32 physical IDs.
+    tables retain int32 physical IDs. ``accepted_write_mask`` marks the rows
+    a draft's first step writes (extend rows and the accepted prefix of the
+    verify rows); None on every other forward.
     """
 
     seq_lens: torch.Tensor
@@ -104,6 +106,7 @@ class QSALayout:
     full_page_table: torch.Tensor
     full_kernel_page_size: int
     reset_draft_tags: torch.Tensor | None
+    accepted_write_mask: torch.Tensor | None
 
 
 def qsa_forward_layout(
@@ -114,8 +117,14 @@ def qsa_forward_layout(
     recent_page_size: int,
     compress_ratio: int,
     reset_draft_tags: torch.Tensor | None,
+    accepted_seq_lens: torch.Tensor | None,
 ) -> QSALayout:
-    """Build or reuse the QSA row layout shared by every local QSA layer."""
+    """Build or reuse the QSA row layout shared by every local QSA layer.
+
+    ``accepted_seq_lens`` is a draft first step's accepted length per request
+    (``DraftNarrowing.frontier``): its layout also carries the accepted rows'
+    write mask. None on every other forward.
+    """
 
     cached = ctx.attn_backend.sparse_topk.qsa_metadata
     if cached is not None:
@@ -131,12 +140,42 @@ def qsa_forward_layout(
             and cached.reset_draft_tags is not reset_draft_tags
         ):
             reset_draft_tags.fill_(torch.iinfo(torch.int64).min)
+        if (accepted_seq_lens is None) != (cached.accepted_write_mask is None):
+            raise RuntimeError("stale QSA per-forward write mask memo")
         return cached
 
     backend = qwen4_exp_backend(ctx.attn_backend).indexer_backend
     if backend is None:
         raise RuntimeError("QSA requires an indexer backend")
     metadata = backend.metadata_for(ctx.forward_mode)
+    prefill_rows = backend.prefill_rows()
+    if prefill_rows is not None:
+        # A prefill graph's shape: the rows were laid out over the token
+        # bucket before the forward (QSAIndexerBackend.prepare_prefill_metadata),
+        # padding rows included, at the addresses its capture reads.
+        if (
+            prefill_rows.logical_positions.shape[0] != total_tokens
+            or reset_draft_tags is not None
+            or accepted_seq_lens is not None
+        ):
+            raise RuntimeError("QSA prefill rows do not match this forward")
+        full = backend.full_attn_backend.group_view(FULL_ATTENTION, ctx.bs)
+        layout = QSALayout(
+            seq_lens=metadata.seq_lens[: ctx.bs],
+            logical_positions=prefill_rows.logical_positions,
+            request_indices=prefill_rows.request_indices,
+            qsa_locs=prefill_rows.qsa_locs,
+            recent_locs=prefill_rows.recent_locs,
+            complete_blocks=prefill_rows.complete_blocks,
+            queries_per_request=None,
+            qsa_page_table=backend.capacity_block_table(ctx.bs),
+            full_page_table=full.page_table,
+            full_kernel_page_size=full.kernel_page_size,
+            reset_draft_tags=None,
+            accepted_write_mask=None,
+        )
+        ctx.attn_backend.sparse_topk.qsa_metadata = layout
+        return layout
     query_lengths = decode_query_lengths(
         ctx,
         total_tokens,
@@ -154,6 +193,11 @@ def qsa_forward_layout(
     qsa_page_table = metadata.qsa_block_table
     recent_page_table = metadata.recent_block_table
     seq_lens = metadata.seq_lens[: ctx.bs]
+    accepted_write_mask = None
+    if accepted_seq_lens is not None:
+        accepted_write_mask = torch.empty(
+            (total_tokens,), dtype=torch.bool, device=seq_lens.device
+        )
     logical, requests, qsa_locs, recent_locs, complete_blocks = (
         qwen4_exp_qsa_prepare_metadata(
             seq_lens,
@@ -166,6 +210,9 @@ def qsa_forward_layout(
             compress_ratio,
             enable_pdl=pdl_enabled(),
             draft_logical_positions=reset_draft_tags,
+            accepted_seq_lens=accepted_seq_lens,
+            num_extends=None if accepted_seq_lens is None else ctx.num_extends,
+            accepted_write_mask=accepted_write_mask,
         )
     )
     layout = QSALayout(
@@ -180,6 +227,7 @@ def qsa_forward_layout(
         full_page_table=full.page_table,
         full_kernel_page_size=full.kernel_page_size,
         reset_draft_tags=reset_draft_tags,
+        accepted_write_mask=accepted_write_mask,
     )
     ctx.attn_backend.sparse_topk.qsa_metadata = layout
     return layout

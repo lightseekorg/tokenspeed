@@ -1472,6 +1472,7 @@ def _check_fp4_qsa_workspace_on_cuda(*, inline_scales: bool, kernel_name: str):
                 full_page_table=page_table,
                 full_kernel_page_size=PAGE,
                 reset_draft_tags=None,
+                accepted_write_mask=None,
             )
             ctx = ForwardContext(
                 attn_backend=router,
@@ -1781,6 +1782,7 @@ def _check_bf16_prims_qsa_workspace_on_cuda():
                 full_page_table=page_table,
                 full_kernel_page_size=page_size,
                 reset_draft_tags=None,
+                accepted_write_mask=None,
             )
             ctx = ForwardContext(
                 attn_backend=router,

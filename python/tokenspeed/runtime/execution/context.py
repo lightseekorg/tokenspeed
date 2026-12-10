@@ -70,18 +70,25 @@ class DraftNarrowing(Protocol):
     for every row, and from the attention onward each layer keeps only the
     ``gather_ids`` live rows. The drafter attaches this for exactly those
     forwards; ``None`` on every other draft step and on every target forward.
+
+    ``frontier`` is the accepted prefix per request (``[bs]``: the target's
+    length of a prompt request, ``valid_cache_len + accept_len`` of a decode
+    request). A verify-shaped kernel that needs it before the publication
+    (the QSA indexer's layout, which masks the rows past it) reads it here.
     """
+
+    frontier: torch.Tensor
 
     def publish_accepted_prefix(self) -> None:
         """Republish the draft's decode lengths as the accepted prefix
-        (``valid_cache_len + accept_len`` per decode request) — the context
-        the live row attends over. The drafter owns the lengths and the
-        backend call; the model names the moment, right before the first
-        kernel that reads the live rows. Idempotent. A layer that first runs
-        verify-shaped kernels over the whole window (the QSA indexer's
-        layout) calls it after them; a draft whose step 0 attends the whole
-        verify window never calls it — the drafter's step loop publishes for
-        the following steps."""
+        (``frontier``) — the context the live row attends over. The drafter
+        owns the lengths and the backend call; the model names the moment,
+        right before the first kernel that reads the live rows. Idempotent.
+        A layer that runs verify-shaped kernels over the whole window (the
+        QSA indexer's layout) runs them before it and reads ``frontier``
+        where it needs the accepted prefix; a draft whose step 0 attends the
+        whole verify window never calls it — the drafter's step loop
+        publishes for the following steps."""
 
 
 @dataclass(frozen=True)

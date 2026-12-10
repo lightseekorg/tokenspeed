@@ -52,6 +52,8 @@ from tokenspeed.runtime.layers.attention.registry import (
 )
 from tokenspeed.runtime.model_loader.loader import _initialize_model
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+from tokenspeed.runtime.models.registry import ModelRegistry
+from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 register_cuda_ci(est_time=8, suite="runtime-1gpu")
@@ -205,3 +207,33 @@ def test_qwen4_moe_loads_exp_checkpoint_weight_layout(tmp_path, multimodal):
     actual = dict(model.named_parameters())
     for name, value in expected.items():
         torch.testing.assert_close(actual[name].cpu(), value.to(actual[name].dtype))
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+def test_qwen4_moe_mtp_draft_uses_qwen4_exp_nextn(tmp_path, multimodal):
+    _load_config(tmp_path, multimodal=multimodal, ple=True, device="cpu")
+
+    draft = get_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        is_draft_worker=True,
+        speculative_algorithm="MTP",
+    )
+
+    assert draft.architectures == ["Qwen4ExpForCausalLMNextN"]
+    text_config = draft.text_config if multimodal else draft
+    assert text_config.num_hidden_layers == 1
+    assert text_config.layer_types == ["full_attention"]
+    assert text_config.ple_layer_ids == []
+    model_class, _ = ModelRegistry.resolve_model_cls(draft.architectures)
+    assert model_class.__name__ == "Qwen4ExpForCausalLMNextN"
+
+
+@pytest.mark.parametrize(
+    "architecture", ["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"]
+)
+def test_qwen4_moe_architectures_resolve_model_classes(architecture):
+    model_class, resolved = ModelRegistry.resolve_model_cls([architecture])
+
+    assert resolved == architecture
+    assert model_class.__name__ == architecture

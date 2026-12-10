@@ -1169,18 +1169,19 @@ class TestGDNStatePagingGPUTest:
         assert (ssm_scratch) is None
 
     def test_gating_reads_a_row_strided_decay_view(self):
-        """The prefill scan gates over a row-strided view of the projection."""
+        """The prefill scan gates over row-strided views of the projection."""
         torch = self.torch
         from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
 
         heads = 12
         projection = torch.randn(37, 4 * heads, device="cuda", dtype=torch.bfloat16)
         a = projection[:, 3 * heads :]
+        b = projection[:, 2 * heads : 3 * heads]
         A_log = torch.randn(heads, device="cuda")
         dt_bias = torch.randn(heads, device="cuda")
-        expected = fused_gdn_gating(A_log, a.contiguous(), dt_bias)
+        expected = fused_gdn_gating(A_log, a.contiguous(), dt_bias, b.contiguous())
         torch.testing.assert_close(
-            fused_gdn_gating(A_log, a, dt_bias), expected, rtol=0, atol=0
+            fused_gdn_gating(A_log, a, dt_bias, b), expected, rtol=0, atol=0
         )
 
     def test_paged_states_match_fla_oracle(self):
@@ -1243,7 +1244,7 @@ class TestGDNStatePagingGPUTest:
         q_ref = q_ref.view(1, total, H, D)
         k_ref = k_ref.view(1, total, H, D)
         v_ref = v_ref.view(1, total, H, D)
-        g_ref = fused_gdn_gating(A_log, a_full, dt_bias).view(1, total, H)
+        g_ref = fused_gdn_gating(A_log, a_full, dt_bias, b_full)[0].view(1, total, H)
         beta_ref = b_full.sigmoid().to(torch.bfloat16).view(1, total, H)
         o_ref, st_ref = chunk_gated_delta_rule(
             q=q_ref,

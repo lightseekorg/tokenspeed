@@ -1611,9 +1611,8 @@ class TritonSamplingBackend(SamplingBackend):
                 candidates=candidates,
                 target_sampled=target_sampled,
                 write_rejected_targets=self.config.enable_output_logprobs,
-                count_bonus_token=False,
+                count_bonus_token=True,
             )
-            accept_length += 1
 
         # Rank 0 remains the source of truth for attention-TP agreement.
         self.broadcast_verify_outputs()

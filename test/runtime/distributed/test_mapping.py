@@ -801,5 +801,45 @@ class TestMapping:
             m.rank = 5
 
 
+@pytest.mark.parametrize(
+    "sizes,expected",
+    [
+        # One rank, and tensor-parallel ranks: no attention DP.
+        (dict(world_size=1), 1),
+        (dict(world_size=4), 1),
+        # Attention-DP ranks sharing the MoE or the dense layers keep in step.
+        (dict(world_size=4, attn_tp_size=1, attn_dp_size=4), 4),
+        (dict(world_size=4, attn_tp_size=2, attn_dp_size=2), 2),
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            2,
+        ),
+        # Attention-DP ranks that each hold every layer whole advance alone.
+        (
+            dict(
+                world_size=4,
+                attn_tp_size=1,
+                attn_dp_size=4,
+                dense_tp_size=1,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            1,
+        ),
+    ],
+)
+def test_coordinated_attn_dp_size_counts_only_ranks_kept_in_step(sizes, expected):
+    mapping = Mapping(rank=0, **sizes)
+
+    assert mapping.coordinated_attn_dp_size == expected
+    assert (expected > 1) == mapping.requires_forward_coordination
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

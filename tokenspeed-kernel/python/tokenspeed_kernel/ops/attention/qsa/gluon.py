@@ -39,6 +39,17 @@ if current_platform().is_amd:
         launch_gluon_qsa_sparse_attention_gfx950,
     )
 
+    # Smallest FP32 score bytes of one streamed chunk. The selection runs one
+    # program per row, each limited by the loads one CU keeps in flight, so a
+    # chunk of a few hundred rows (a 32 MiB budget over a long context) leaves
+    # most CUs idle and its time grows with the context. Chunks of a few
+    # thousand rows keep every CU busy: at 512k tokens, 4096-row chunks select
+    # 5x faster than 85-row ones (ops/README.md, "gfx950 QSA indexer"). Kept
+    # below 2 GiB: Triton compiles a second variant of the kernels for scores
+    # in a buffer of 2 GiB or more (the allocator rounds one just under up to
+    # it), which would JIT-compile while serving.
+    _STREAM_CHUNK_BYTES = 3 << 29
+
     @register_kernel(
         "attention",
         "qsa_sparse_attention",
@@ -234,7 +245,7 @@ if current_platform().is_amd:
             complete_blocks,
             page_size=page_size,
             block_topk=block_topk,
-            max_partial_bytes=max_partial_bytes,
+            max_partial_bytes=max(max_partial_bytes, _STREAM_CHUNK_BYTES),
         )
 
     __all__ = [

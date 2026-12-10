@@ -2291,6 +2291,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         disable_prefill_graph=False,
         prefill_graph_max_tokens=bucket,
         prefill_graph_capture_sizes=[bucket],

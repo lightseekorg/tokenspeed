@@ -19,7 +19,8 @@
 # SOFTWARE.
 
 """The Qwen4-Exp decode monokernel seam: which forwards take the kernels, how
-the layers are packed, and which layer classes the switch builds. CPU only."""
+the layers are packed, and which layer classes the switch builds. CPU only,
+but for the admission of a backbone with a Gated DeltaNet layer."""
 
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig  # noqa: E402
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import (  # noqa: E402
     AcceptedPrefixPublisher,
@@ -53,6 +55,10 @@ from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
     UnquantizedLinearMethod,
 )
 from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod  # noqa: E402
+from tokenspeed.runtime.layers.moe.deferred_output import (  # noqa: E402
+    DeferredSharedGateMoEOutput,
+)
+from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config  # noqa: E402
 from tokenspeed.runtime.layers.quantization.w8a8_fp8 import (  # noqa: E402
     W8A8Fp8Config,
 )
@@ -69,6 +75,7 @@ from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
 )
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     ATTENTION_TP,
+    EXPERT_PARALLEL,
     NOT_MXFP4,
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
@@ -85,6 +92,7 @@ from tokenspeed.runtime.models.qwen4_exp_nextn import (  # noqa: E402
 from tokenspeed.runtime.utils.server_args import (  # noqa: E402
     DECODE_MONOKERNEL_ARCHITECTURES,
     decode_monokernel_refusal,
+    draft_takes_decode_monokernel,
 )
 
 
@@ -288,6 +296,162 @@ def test_packing_shares_one_state_and_folds_the_final_mixer(last) -> None:
     ]
 
 
+def _tiny_moe_backbone(
+    mapping: Mapping, layer_types: list[str], mxfp4_experts: bool, device: str
+) -> Qwen4ExpModel:
+    """A Qwen4-Exp backbone built from the monokernel layer classes under
+    ``mapping``: sparse MoE layers with a shared expert, a QSA indexer, the
+    output gate and a 64-dim FP32 rotary cache, so that parallelism is the
+    only thing an expert kernel of the monokernel leaves to refuse before
+    packing. Its dimensions are too small for any platform's monokernel."""
+    config = Qwen4ExpTextConfig(
+        vocab_size=128,
+        hidden_size=256,
+        intermediate_size=256,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=256,
+        layer_types=layer_types,
+        ple_layer_ids=[],
+        hc_count=2,
+        hc_lowrank=8,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        decode_monokernel=True,
+    )
+    quant_config = (
+        Mxfp4Config.from_config({"quant_method": "mxfp4"}) if mxfp4_experts else None
+    )
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device(device):
+            return Qwen4ExpModel(config, mapping, quant_config)
+    finally:
+        torch.set_default_dtype(previous)
+
+
+def _monokernel_refusal(
+    mapping_kwargs: dict, layer_types: list[str], mxfp4_experts: bool, device: str
+) -> str:
+    """The startup error of ``--decode-monokernel`` for the tiny backbone
+    under a mapping."""
+    model = _tiny_moe_backbone(
+        Mapping(rank=0, **mapping_kwargs), layer_types, mxfp4_experts, device
+    )
+    with pytest.raises(ValueError) as error:
+        enable_decode_monokernels(model)
+    assert model.monokernel_state is None
+    return str(error.value)
+
+
+@pytest.mark.parametrize(
+    "layer_types,device,layers",
+    [
+        pytest.param(["full_attention"], "cpu", "layer 0", id="qsa"),
+        # A Gated DeltaNet layer builds its norm on the current GPU.
+        pytest.param(
+            ["linear_attention", "full_attention"],
+            "cuda",
+            "layers 0, 1",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs a GPU"
+            ),
+            id="gdn_qsa",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "mapping_kwargs,mxfp4_experts,expected",
+    [
+        # Attention DP with every expert whole on each rank (--moe-tp-size 1):
+        # the MoE group is a DP group and the layer runs like a lone replica.
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            False,
+            [],
+        ),
+        (
+            dict(
+                world_size=4,
+                attn_tp_size=1,
+                attn_dp_size=4,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            False,
+            [],
+        ),
+        # Attention DP with the experts split across the ranks (the default
+        # MoE TP, or EP): every MoE layer exchanges tokens between ranks.
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=2,
+                moe_ep_size=1,
+            ),
+            False,
+            [EXPERT_PARALLEL],
+        ),
+        # MXFP4 experts here: unquantized experts have no kernel that runs
+        # under EP, so that layer cannot be built.
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=1,
+                moe_ep_size=2,
+            ),
+            True,
+            [EXPERT_PARALLEL],
+        ),
+        (
+            dict(world_size=2, attn_tp_size=2, moe_tp_size=2, moe_ep_size=1),
+            False,
+            [ATTENTION_TP, EXPERT_PARALLEL],
+        ),
+    ],
+    ids=["dp2_whole", "dp4_whole", "dp2_moe_tp2", "dp2_moe_ep2", "tp2"],
+)
+def test_monokernel_admission_follows_split_experts_not_data_parallel_ranks(
+    mapping_kwargs, mxfp4_experts, expected, layer_types, device, layers
+) -> None:
+    """The startup error names expert parallelism for the ranks that split
+    the experts between them, and attention TP for those that split the
+    attention. Ranks that each hold every expert whole are refused only what
+    one replica is refused: here the dimensions, which no kernel serves."""
+    refusal = _monokernel_refusal(mapping_kwargs, layer_types, mxfp4_experts, device)
+    named = [
+        reason
+        for reason in (ATTENTION_TP, EXPERT_PARALLEL)
+        if f"{reason}: {layers}" in refusal
+    ]
+    assert named == expected
+    if not expected:
+        one_replica = _monokernel_refusal(
+            dict(world_size=1), layer_types, mxfp4_experts, device
+        )
+        assert refusal == one_replica
+        assert ATTENTION_TP not in refusal and EXPERT_PARALLEL not in refusal
+
+
 def test_packing_fails_and_names_every_unserved_layer() -> None:
     layers = [
         _PackingDelta(0, (ATTENTION_TP,)),
@@ -316,6 +480,48 @@ def test_a_monokernel_layer_runs_other_forwards_with_its_regular_code() -> None:
         input_ids=None,
     )
     assert out[0] is rows and layer.forwards == 1
+
+
+def _pending_moe_output(rows: int) -> DeferredSharedGateMoEOutput:
+    """The MoE output that a regular layer hands the next one pending."""
+    return DeferredSharedGateMoEOutput(
+        route_outputs=torch.zeros(rows * 2, 2),
+        route_rows=None,
+        route_weights=torch.zeros(rows, 2),
+        moe_input=torch.zeros(rows, 2),
+        shared_gate_weight=torch.zeros(2),
+        shared_output=torch.zeros(rows, 2),
+    )
+
+
+def test_a_pending_moe_output_takes_the_regular_code_or_fails_a_launch() -> None:
+    """A regular layer may hand its MoE output to the next layer pending.
+    The forward's rows are its MoE input's: past the kernels' plans the
+    layer runs its regular code with it; a launch refuses it (every layer of
+    a forward launches or none)."""
+    layer = _MonokernelLayer()
+    layer.monokernel_state = Qwen4ExpMonokernelState(
+        torch.device("cpu"), scratch_pairs=1, layers=1
+    )
+    pending = _pending_moe_output(9)
+    out = layer(
+        positions=None,
+        hidden_states=pending,
+        residual=(pending.moe_input,) * 3,
+        ctx=_decode_ctx(9, 9, None),
+        input_ids=None,
+    )
+    assert out[0] is pending and layer.forwards == 1
+    pending = _pending_moe_output(1)
+    with pytest.raises(RuntimeError, match="pending residual"):
+        layer(
+            positions=None,
+            hidden_states=pending,
+            residual=(pending.moe_input,) * 3,
+            ctx=_decode_ctx(1, 1, None),
+            input_ids=None,
+        )
+    assert layer.forwards == 1
 
 
 def test_a_launch_refuses_a_pending_residual() -> None:
@@ -399,6 +605,19 @@ def test_the_switch_refuses_a_model_without_monokernels() -> None:
         assert decode_monokernel_refusal([architecture]) is None
     refusal = decode_monokernel_refusal(["Qwen3ForCausalLM"])
     assert refusal is not None and "Qwen3ForCausalLM" in refusal
+
+
+@pytest.mark.parametrize(
+    "architecture", ["Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"]
+)
+def test_a_qwen4_moe_target_and_its_draft_take_the_switch(architecture) -> None:
+    """A Qwen4 MoE checkpoint (the Qwen4-Exp layers at its own dimensions)
+    has monokernels, and so does its MTP draft (renamed to the Qwen4-Exp
+    draft architecture)."""
+    assert decode_monokernel_refusal([architecture]) is None
+    draft = ["Qwen4ExpForCausalLMNextN"]
+    assert draft_takes_decode_monokernel(True, [architecture], draft)
+    assert not draft_takes_decode_monokernel(False, [architecture], draft)
 
 
 @pytest.mark.parametrize("switch", [False, True])

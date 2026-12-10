@@ -17,6 +17,9 @@ the resulting server with the following pages.
 <a id="pinning-a-request-to-an-attention-dp-rank"></a>
 - [Pin a request to an attention-DP rank](parallelism/split-parallelism.md#pin-a-request-to-an-attention-dp-rank)
 
+<a id="full-replicas-under-attention-dp"></a>
+- [Full replicas under attention DP](parallelism/split-parallelism.md#full-replicas-under-attention-dp)
+
 ## MoE deployments
 
 - [Configure MoE deployments](parallelism/moe.md)

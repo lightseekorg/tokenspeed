@@ -416,6 +416,54 @@ def test_gdn_probe_floor_covers_its_default_inline_capacity(
     )
 
 
+@pytest.mark.parametrize(
+    "parallelism,expected",
+    [
+        # Every expert whole on each rank: the ranks advance independently and
+        # capture the inline capacity a lone replica does.
+        (dict(data_parallel_size=2, moe_tp_size=1), 64),
+        # Experts split across the ranks keep their forwards in step: no
+        # inline capture, so the floor stays at the default request count.
+        (dict(data_parallel_size=2, moe_tp_size=2), 4),
+    ],
+)
+def test_gdn_probe_floor_follows_whether_dp_ranks_are_kept_in_step(
+    tmp_path, parallelism, expected
+) -> None:
+    from tokenspeed.runtime.configs import Qwen3_5MoeConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    Qwen3_5MoeConfig(
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+    ).save_pretrained(tmp_path)
+    server_args = ServerArgs(
+        model=str(tmp_path),
+        device="cpu",
+        max_num_seqs=64,
+        chunked_prefill_size=2048,
+        prefill_graph_max_tokens=2048,
+        disable_kvstore=True,
+        **parallelism,
+    )
+    assert server_args.mapping.requires_forward_coordination is (
+        parallelism["moe_tp_size"] > 1
+    )
+    model_config = ModelConfig(
+        str(tmp_path),
+        trust_remote_code=False,
+        model_override_args="{}",
+        context_length=8192,
+        server_args=server_args,
+    )
+    assert (
+        device.probe_arena_floor(
+            server_args, model_config, 2048, decoder_rows_per_request=None
+        )
+        == expected
+    )
+
+
 def _callee(node: ast.Call) -> str | None:
     return getattr(node.func, "id", getattr(node.func, "attr", None))
 

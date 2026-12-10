@@ -105,6 +105,7 @@ def _graph(inner, *, is_generation=True, requires_history=False, **config_change
         disable_prefill_graph=False,
         enable_eager_prefill_padding=True,
         data_parallel_size=1,
+        coordinated_dp_size=1,
         pp_size=1,
         world_size=8,
         model_is_mrope=False,
@@ -169,7 +170,7 @@ class TestRowTileResolution:
             (SimpleNamespace(embed_tokens=lambda ids: ids), {}),
             (_TiledInner(row_tile=None), {}),
             (_TiledInner(), {"pp_size": 2}),
-            (_TiledInner(), {"data_parallel_size": 2}),
+            (_TiledInner(), {"data_parallel_size": 2, "coordinated_dp_size": 2}),
             (_TiledInner(), {"model_is_mrope": True}),
             (_TiledInner(), {"is_generation": False}),
             # A history embedding the padded forward does not supply.
@@ -310,7 +311,7 @@ def test_executor_runs_padded_eager_extends_through_the_graph_owner():
     ctx = _ctx(5)
     executor = object.__new__(ModelExecutor)
     executor.config = SimpleNamespace(
-        pp_size=1, data_parallel_size=1, model_is_mrope=False
+        pp_size=1, data_parallel_size=1, coordinated_dp_size=1, model_is_mrope=False
     )
     executor._active_positions_override = None
     executor._active_multimodal_context = None

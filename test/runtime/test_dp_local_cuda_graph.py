@@ -68,12 +68,14 @@ def _runner(
     capture_bs: list[int],
     disable_padding: bool = False,
     verify_width: int = 1,
+    coordinated: bool,
 ):
     # Avoid constructing model/cache/GPU resources; exercise the real routing
     # methods with the runner state those methods read.
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
     runner.disable = False
     runner.dp_size = 4
+    runner.coordinated_dp = coordinated
     runner.disable_padding = disable_padding
     runner.dp_local_graph = local
     runner.capture_bs = capture_bs
@@ -104,7 +106,7 @@ def _context(
 
 
 def test_global_graph_padding_uses_max_dp_batch_for_every_rank():
-    runner = _runner(local=False, capture_bs=[1, 2, 4, 8])
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=True)
     global_bs = [8, 5, 2, 0]
 
     for local_bs in global_bs:
@@ -118,7 +120,9 @@ def test_global_graph_padding_uses_max_dp_batch_for_every_rank():
 def test_local_graph_padding_rounds_up_each_rank_and_idle_uses_smallest(
     local_bs, expected, verify_width
 ):
-    runner = _runner(local=True, capture_bs=[1, 2, 4, 8], verify_width=verify_width)
+    runner = _runner(
+        local=True, capture_bs=[1, 2, 4, 8], verify_width=verify_width, coordinated=True
+    )
     ctx = _context(local_bs, [8, 5, 2, 0], verify_width=verify_width)
 
     assert runner.can_run(local_bs, ctx)
@@ -126,7 +130,7 @@ def test_local_graph_padding_rounds_up_each_rank_and_idle_uses_smallest(
 
 
 def test_mixed_step_and_global_batch_over_ladder_force_the_whole_group_eager():
-    runner = _runner(local=True, capture_bs=[1, 2, 4, 8])
+    runner = _runner(local=True, capture_bs=[1, 2, 4, 8], coordinated=True)
 
     mixed_ctx = _context(2, [8, 5, 2, 0], all_decode_or_idle=False)
     assert not runner.can_run(2, mixed_ctx)
@@ -147,7 +151,11 @@ def test_idle_respects_the_smallest_explicit_capture_bucket(disable_padding):
         )
     )
     runner = _runner(
-        local=True, capture_bs=sizes, disable_padding=disable_padding, verify_width=6
+        local=True,
+        capture_bs=sizes,
+        disable_padding=disable_padding,
+        verify_width=6,
+        coordinated=True,
     )
     ctx = _context(0, [8, 0, 0, 0], verify_width=6)
 
@@ -157,8 +165,42 @@ def test_idle_respects_the_smallest_explicit_capture_bucket(disable_padding):
 
 
 def test_disable_padding_requires_every_nonzero_peer_graph_to_be_captured():
-    runner = _runner(local=True, capture_bs=[1, 2], disable_padding=True)
+    runner = _runner(
+        local=True, capture_bs=[1, 2], disable_padding=True, coordinated=True
+    )
     global_bs = [4, 2, 0, 0]
 
     for local_bs in global_bs:
         assert not runner.can_run(local_bs, _context(local_bs, global_bs))
+
+
+def _independent_rank_context(local_bs: int) -> ForwardContext:
+    # Ranks that advance independently gather no DP metadata, so the forward
+    # carries neither global token counts nor the group's decode agreement.
+    ctx = _context(local_bs, [local_bs])
+    ctx.global_num_tokens = None
+    ctx.all_decode_or_idle = False
+    return ctx
+
+
+@pytest.mark.parametrize("local_bs,expected", [(8, 8), (5, 8), (3, 4), (1, 1)])
+def test_independent_dp_rank_replays_the_graph_sized_by_its_own_batch(
+    local_bs, expected
+):
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=False)
+    ctx = _independent_rank_context(local_bs)
+
+    assert runner.can_run(local_bs, ctx)
+    assert runner.padded_bs(local_bs, ctx) == expected
+
+
+def test_independent_dp_rank_over_the_ladder_runs_eager():
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=False)
+
+    assert not runner.can_run(9, _independent_rank_context(9))
+
+
+def test_coordinated_dp_rank_without_gathered_counts_runs_eager():
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=True)
+
+    assert not runner.can_run(4, _independent_rank_context(4))

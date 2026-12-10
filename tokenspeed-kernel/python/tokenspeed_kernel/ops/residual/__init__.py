@@ -350,15 +350,25 @@ def prepare_gated_residual_up_weight(
         lowrank: Mix gate bottleneck rank.
 
     Returns:
-        A packed tensor for supported prefill kernels, or None. Its owner must
-        refresh it whenever ``weight`` changes, preserving storage during graph
-        replay. Other kernels continue to consume the canonical weight.
+        The weight in the layout this platform's kernels read (the SM107
+        prefill up-mix kernel; the GFX950 decode up projection, which requires
+        it), or None. Its owner must refresh it whenever ``weight`` changes,
+        preserving storage during graph replay. Other kernels continue to
+        consume the canonical weight.
     """
     from tokenspeed_kernel.ops.residual.cute_dsl import prepare_up_mix_weight
 
     if weight.shape != (hc_count * hidden_size, lowrank):
         raise ValueError(
             "up weight shape must match hc_count * hidden_size and lowrank"
+        )
+    if Platform.get().is_cdna4:
+        from tokenspeed_kernel.ops.residual.gluon import (
+            pack_gluon_hyperconnection_up_weight_gfx950,
+        )
+
+        return pack_gluon_hyperconnection_up_weight_gfx950(
+            weight, hc_count, hidden_size, lowrank
         )
     return prepare_up_mix_weight(weight, hc_count, hidden_size, lowrank)
 
@@ -382,7 +392,8 @@ def select_gated_residual_mix_kernel(
         flat: Normalized residual streams shaped ``[rows, hc_count * hidden_size]``.
         projection_weight: Fused down/inject weight (see ``gated_residual_mix``).
         up_weight: Mix-up weight shaped ``[hc_count * hidden_size, lowrank]``.
-        packed_up_weight: Optional load-time layout of up_weight for prefill.
+        packed_up_weight: Optional load-time layout of up_weight
+            (``prepare_gated_residual_up_weight``).
         hc_count: Number of residual branches.
         hidden_size: Width of one branch.
         lowrank: Rank of the mix gate bottleneck.

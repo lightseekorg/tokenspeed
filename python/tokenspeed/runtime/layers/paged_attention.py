@@ -33,6 +33,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.prologue import (
     FP8TensorScales,
     GQAPrologueOutput,
@@ -282,7 +283,6 @@ class PagedAttention(nn.Module):
             q, k, v = out.q, out.k, out.v
         return self.attend(q, k, v, ctx, **kwargs)
 
-    @break_point
     def attend(
         self,
         q: torch.Tensor,
@@ -290,21 +290,76 @@ class PagedAttention(nn.Module):
         v: torch.Tensor | None,
         ctx: ForwardContext,
         rmsnorm_output_gate: RMSNormOutputGate | None = None,
+        sigmoid_output_gate: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Core attention over prepared inputs, the eager break: the prologue's
-        query and, for a forward that is not a decode, its returned key and
-        value rows. A model that runs :meth:`prologue` inside its own stream
-        scope calls this afterwards.
+        """Core attention over prepared inputs: the prologue's query and, for
+        a forward that is not a decode, its returned key and value rows. A
+        model that runs :meth:`prologue` inside its own stream scope calls
+        this afterwards.
+
+        It is an eager break of a breakable graph unless the backend reports
+        this forward's metadata for the layer at fixed addresses
+        (``AttentionBackend.attention_is_capture_ready``); the graph then
+        records it inline.
 
         ``rmsnorm_output_gate`` returns the gated output instead. A decode
         whose backend ``gates_decode_output`` applies it where the kernel
         stores the output, with the same bits; every other forward runs the
         separate ``weightless_rmsnorm_gated_sigmoid`` after.
+
+        ``sigmoid_output_gate`` (``[tokens, heads, head_dim]`` logits, or
+        ``[tokens, heads * head_dim]``) returns the output times
+        ``sigmoid(gate)`` instead. A backend that
+        ``applies_sigmoid_output_gate`` takes it into the kernel store that
+        writes the output, with the same bits; every other forward runs the
+        separate ``sigmoid_mul`` after. The two gates exclude each other.
         """
+        if rmsnorm_output_gate is not None and sigmoid_output_gate is not None:
+            raise ValueError("an attention output takes one gate")
+        if ctx.attn_backend.attention_is_capture_ready(self, ctx.forward_mode):
+            return self._attend(
+                q, k, v, ctx, rmsnorm_output_gate, sigmoid_output_gate, **kwargs
+            )
+        return self._attend_break(
+            q, k, v, ctx, rmsnorm_output_gate, sigmoid_output_gate, **kwargs
+        )
+
+    @break_point
+    def _attend_break(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        ctx: ForwardContext,
+        rmsnorm_output_gate: RMSNormOutputGate | None = None,
+        sigmoid_output_gate: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """:meth:`attend` as an eager break over the live metadata."""
+        return self._attend(
+            q, k, v, ctx, rmsnorm_output_gate, sigmoid_output_gate, **kwargs
+        )
+
+    def _attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        ctx: ForwardContext,
+        rmsnorm_output_gate: RMSNormOutputGate | None,
+        sigmoid_output_gate: torch.Tensor | None,
+        **kwargs,
+    ) -> torch.Tensor:
         if k is not None:
             k = k.view(-1, self.tp_k_head_num, self.qk_head_dim)
             v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
+        sigmoid_in_kernel = (
+            sigmoid_output_gate is not None
+            and ctx.attn_backend.applies_sigmoid_output_gate(self)
+        )
+        if sigmoid_in_kernel:
+            kwargs["sigmoid_output_gate"] = sigmoid_output_gate
         in_kernel = (
             rmsnorm_output_gate is not None
             and ctx.forward_mode.is_decode()
@@ -324,6 +379,10 @@ class PagedAttention(nn.Module):
             ctx=ctx,
             **kwargs,
         )
+        if sigmoid_output_gate is not None:
+            if sigmoid_in_kernel:
+                return output
+            return sigmoid_mul(output.contiguous(), sigmoid_output_gate)
         if rmsnorm_output_gate is None or in_kernel:
             return output
         return weightless_rmsnorm_gated_sigmoid(

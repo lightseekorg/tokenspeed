@@ -4116,8 +4116,8 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
         with_bias = plan(with_bias=True)
         bf16_activations = plan(internal_activation_dtype="input")
         # GLM-5.3 at TP4: 512 intermediate values a rank, which the
-        # deferred-finalize EP kernel also serves, but only for callers that
-        # defer the finalize (Muse Spark at TP8).
+        # deferred-finalize EP kernel serves only for callers that defer the
+        # finalize at hidden 4096 (Muse Spark at TP8).
         glm_tp4 = plan(ispp=512, hidden=6144, a2a_backend="none", ep_size=1)
         glm_tp4_deferred = plan(
             ispp=512,
@@ -4136,10 +4136,7 @@ def test_gfx950_dynamic_mxfp4_moe_selects_gluon_a4w4(
         preprocessor="gluon_mxfp4_a4w4_moe_weights_gfx950",
     )
     assert glm_tp4["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
-    assert (
-        glm_tp4_deferred["apply_kernel_name"]
-        == "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
-    )
+    assert glm_tp4_deferred["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
     assert with_bias["apply_kernel_name"] == "triton_mxfp4_precomputed_moe_apply"
     assert bf16_activations["apply_kernel_name"] == "gluon_mxfp4_precomputed_moe_apply"
 
@@ -4881,7 +4878,7 @@ def test_gluon_mxfp4_a4w4_deferred_traits_select_matching_kernel(
             internal_activation_dtype="mxfp4",
             with_bias=False,
             solution="gluon",
-            hidden=8192,
+            hidden=4096,
             swiglu_form="standard",
             activation_clamped=False,
             expert_id_repeats=False,
@@ -4896,6 +4893,82 @@ def test_gluon_mxfp4_a4w4_deferred_traits_select_matching_kernel(
     assert plan["apply_kernel_name"] == kernel_name
     assert plan["supports_prequantized_input"] is True
     assert plan["deferred_output_is_token_order"] is True
+
+
+_EP_DEFERRED_A4W4 = "gluon_mxfp4_a4w4_ep_deferred_precomputed_moe_apply"
+_N16_A4W4 = "gluon_mxfp4_a4w4_moe_apply_gfx950"
+
+
+@pytest.mark.parametrize(
+    "ep_size,ispp,hidden,kernel_name",
+    [
+        # One EP rank at 512 intermediate values a rank, where the N16 kernel
+        # also serves and measured faster at every width: Qwen4-35B-A3B at
+        # TP1, a 3072-wide model, GLM-5.3 at TP4 and an 8192-wide model.
+        pytest.param(1, 512, 2048, _N16_A4W4, id="qwen4-tp1"),
+        pytest.param(1, 512, 3072, _N16_A4W4, id="hidden-3072"),
+        pytest.param(1, 512, 6144, _N16_A4W4, id="glm53-tp4"),
+        pytest.param(1, 512, 8192, _N16_A4W4, id="hidden-8192"),
+        # Muse Spark, whose runtime depends on the EP deferred kernel: TP8,
+        # EP4, EP8 and one rank holding whole experts.
+        pytest.param(1, 512, 4096, _EP_DEFERRED_A4W4, id="muse-spark-tp8"),
+        pytest.param(4, 4096, 4096, _EP_DEFERRED_A4W4, id="muse-spark-ep4"),
+        pytest.param(8, 4096, 4096, _EP_DEFERRED_A4W4, id="muse-spark-ep8"),
+        pytest.param(1, 4096, 4096, _EP_DEFERRED_A4W4, id="muse-spark-tp1"),
+        # 4096 intermediate values a rank keep the EP deferred kernel at
+        # other widths, as do widths the N16 kernel does not serve.
+        pytest.param(1, 4096, 6144, _EP_DEFERRED_A4W4, id="wide-intermediate"),
+        pytest.param(1, 512, 3840, _EP_DEFERRED_A4W4, id="hidden-not-512-aligned"),
+    ],
+)
+def test_gluon_mxfp4_a4w4_deferred_selection_by_shape(
+    mi350_platform: PlatformInfo,
+    ep_size: int,
+    ispp: int,
+    hidden: int,
+    kernel_name: str,
+) -> None:
+    """A caller that defers the finalize takes the EP deferred A4W4 kernel
+    except where the N16 A4W4 kernel serves it faster."""
+    registry = KernelRegistry.get()
+    if (
+        registry.get_by_name(_EP_DEFERRED_A4W4) is None
+        or registry.get_by_name(_N16_A4W4) is None
+    ):
+        pytest.skip("the gfx950 Gluon A4W4 MoE kernels are unavailable")
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        registry.clear_cache()
+        plan = kernel_moe_plan(
+            "mxfp4",
+            input_dtype=torch.bfloat16,
+            activation="silu",
+            requires_deferred_finalize=True,
+            routing_mode="precomputed_topk",
+            a2a_backend="none",
+            ep_size=ep_size,
+            ispp=ispp,
+            internal_activation_dtype="mxfp4",
+            with_bias=False,
+            solution="gluon",
+            hidden=hidden,
+            num_experts=256,
+            top_k=8,
+            swiglu_form="standard",
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fast_math=False,
+            combine_order="rank",
+            features=frozenset(),
+        )
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+
+    assert plan["apply_kernel_name"] == kernel_name
+    assert plan["supports_deferred_finalize"] is True
 
 
 def test_kimi3_mxfp4_situ_ep8_bias_avoids_a8_apply(

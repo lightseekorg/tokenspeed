@@ -127,6 +127,27 @@ def test_greedy_chain_full_outputs_match_torch(device, bs, width, pattern):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("pattern", ["none", "all", "partial"])
+def test_greedy_chain_counts_the_bonus_token_in_the_same_launch(device, pattern):
+    """With ``count_bonus_token`` the lengths are the tokens each chain
+    emits (accepted drafts plus the bonus token); the other outputs do not
+    change."""
+    candidates, target = _inputs(8, 6, pattern, device)
+    expected = _reference(candidates, target)
+    actual = _outputs(8, 6, device)
+    verify_chain_target_sampled(
+        *actual,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        count_bonus_token=True,
+        enable_pdl=False,
+    )
+    torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(actual[2], expected[2] + 1, rtol=0, atol=0)
+
+
 def test_sampled_chain_keeps_rejected_tails(device):
     candidates, target = _inputs(8, 6, "partial", device)
     full = _reference(candidates, target)

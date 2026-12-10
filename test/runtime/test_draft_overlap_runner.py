@@ -27,7 +27,10 @@ graph-state hook stands in, as the backends are model-sized.
 import logging
 from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-from test.runtime.drafter_prefill_graph_test_utils import make_eagle
+from test.runtime.drafter_prefill_graph_test_utils import (
+    lone_replica_mapping,
+    make_eagle,
+)
 
 import pytest
 import torch
@@ -98,6 +101,7 @@ def _config(**changes) -> ModelExecutorConfig:
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         data_parallel_size=1,
         attention_tp_size=1,
         moe_tp_ep_size=1,
@@ -138,7 +142,9 @@ def _runner(
     draft_offset: int = 1,
     supports: bool = True,
 ) -> ForwardStepRunner:
-    drafter, _ = make_eagle(device="cuda", spec_num_steps=3)
+    drafter, _ = make_eagle(
+        device="cuda", spec_num_steps=3, mapping=lone_replica_mapping()
+    )
     drafter.draft_model_runner.model = OverlapDraft(supports_draft_overlap=supports)
     target_pool, draft_pool = _pools(draft_offset=draft_offset)
     target_backend = Backend()

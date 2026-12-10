@@ -474,6 +474,55 @@ class TestGroupTableStacksTest:
         torch.testing.assert_close(stacks_cuda.tables, stacks_ref.tables)
 
     @pytest.mark.skipif(not (torch.cuda.is_available()), reason=("needs CUDA"))
+    def test_cuda_fill_of_wide_tables_matches_torch_reference(self):
+        """A long-context table spans several fill programs a row; the last
+        one is partial, and the narrower group's tail stays the null page."""
+        torch.manual_seed(3)
+        specs = [
+            GroupTableSpec(
+                FULL,
+                block_granularity=8,
+                kernel_page_size=4,
+                max_num_pages=2 * 1024 + 300,
+                atom_pages_per_block=2,
+            ),
+            GroupTableSpec(
+                SWA,
+                block_granularity=4,
+                kernel_page_size=4,
+                max_num_pages=1024 + 1,
+                atom_pages_per_block=1,
+            ),
+        ]
+        stacks_cuda, stacks_ref = (
+            GroupTableStacks(
+                specs,
+                max_bs=4,
+                max_tokens_per_req=1,
+                max_extend_tokens=0,
+                device="cuda",
+            )
+            for _ in range(2)
+        )
+        bs, full_blocks, swa_blocks = 3, 1100, 1024
+        packed = torch.randint(
+            -1, 500, (bs * (full_blocks + swa_blocks),), dtype=torch.int32
+        ).cuda()
+        full = packed[: bs * full_blocks].view(bs, full_blocks)
+        swa = packed[bs * full_blocks :].view(bs, swa_blocks)
+        # The packed upload takes the all-groups kernel, lone copies the
+        # per-group one; both overwrite whatever the stack held.
+        for raw in ({FULL: full, SWA: swa}, {FULL: full.clone(), SWA: swa.clone()}):
+            for stacks in (stacks_cuda, stacks_ref):
+                stacks.tables.fill_(7)
+            stacks_cuda.fill(4, bs, raw)
+            stacks_ref._fill_torch(4, bs, [full, swa])
+            assert torch.equal(stacks_cuda.tables, stacks_ref.tables)
+        assert stacks_cuda.tables[0, :bs, 2 * 1024 :].any()
+        assert not stacks_cuda.tables[1, :, 1024 + 1 :].any()
+        assert not stacks_cuda.tables[:, bs:].any()
+
+    @pytest.mark.skipif(not (torch.cuda.is_available()), reason=("needs CUDA"))
     def test_cuda_fill_reads_any_packed_order_and_in_place_padding(self):
         from unittest.mock import patch
 

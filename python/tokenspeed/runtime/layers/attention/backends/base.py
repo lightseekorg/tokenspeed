@@ -320,6 +320,13 @@ class CachePoolBinding:
         (:meth:`PagedAttention.attend`)."""
         return False
 
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        """Whether ``forward`` for ``layer`` takes ``sigmoid_output_gate`` and
+        returns the output times ``sigmoid(gate)``: from the store of a
+        kernel that can gate, else by running the separate op itself
+        (:meth:`PagedAttention.attend`)."""
+        return False
+
     def query_dtype(
         self, layer: PagedAttention, forward_mode: ForwardMode, activation: torch.dtype
     ) -> torch.dtype:
@@ -662,6 +669,20 @@ class AttentionBackend(CachePoolBinding, ABC):
     @property
     def prefill_graph_allows_empty_slots(self) -> bool:
         """Whether unused request slots can have zero scan tokens."""
+        return False
+
+    def attention_is_capture_ready(
+        self, layer: PagedAttention, forward_mode: ForwardMode
+    ) -> bool:
+        """Whether ``layer``'s core attention can be recorded in a breakable graph.
+
+        True when this forward's metadata for the layer sits at fixed
+        addresses that are refreshed in place before every use: a prefill
+        graph's captured shape (``prepare_prefill_metadata``), or decode
+        metadata, which follows the refresh-in-place decode contract.
+        ``PagedAttention.attend`` then runs without its eager break. Default:
+        False, the break stays.
+        """
         return False
 
     def admits_prefill_graph(

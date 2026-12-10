@@ -513,12 +513,15 @@ class EagleHarness(Eagle4):
         k = self.lanes_per_request
         pool, state = self._pool, self._round
 
-        next_tokens = self._last_verified_window(bs, draft_input)
+        accepted = self._accepted_round(bs, draft_input)
+        next_tokens = accepted.next_tokens
         self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
 
-        frontier = self._accepted_frontier(bs, draft_input)
+        frontier = accepted.frontier
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
-        logits_output, _ = self._run_first_step(bs, draft_input, narrowing)
+        logits_output, _ = self._run_first_step(
+            bs, draft_input, narrowing, accepted.decode_gather_ids
+        )
 
         # Depth 1: the root's K best children (head softmax, best first).
         top_p, top_tokens = logits_output.draft_topk

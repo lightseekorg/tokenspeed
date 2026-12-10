@@ -56,8 +56,10 @@ serves them in order:
 
 The first client requests then compile nothing that this path reaches. This
 flag is not supported with `--disaggregation-mode`,
-`--kvstore-storage-backend`, or `--shared-l2-config`. It is off by default. For
-more information, see [Startup requests](../design/event-loop.md#startup-requests).
+`--kvstore-storage-backend`, or `--shared-l2-config`. It is off by default,
+except for Qwen4 checkpoints (`Qwen4Moe*` and `Qwen4Exp*` architectures), where
+it is on by default where supported; `--no-enable-startup-requests` turns it
+off. For more information, see [Startup requests](../design/event-loop.md#startup-requests).
 
 ## Run and batch invariance
 

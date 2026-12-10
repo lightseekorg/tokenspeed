@@ -471,12 +471,15 @@ def test_accepted_frontier_is_vc_plus_accept_for_decode_rows():
         req_pool_indices=[3, 0, 1, 2],
         valid_cache_lengths=[100, 100, 100, 5],
     )
+    drafter.spec_num_tokens = 4
     draft_input = SimpleNamespace(
         num_extends=1,
+        input_num_tokens=5 + 3 * 4,
+        base_model_output=torch.arange(1 + 3 * 4, dtype=torch.int32),
         accept_lengths=torch.tensor([1, 2, 1, 4], dtype=torch.int32),
     )
 
-    frontier = drafter._accepted_frontier(4, draft_input)
+    frontier = drafter._accepted_round(4, draft_input).frontier
 
     assert frontier.tolist() == [17, 102, 101, 104]
     # A fresh tensor: publishing it must not alias the runner's seq_lens buffer.

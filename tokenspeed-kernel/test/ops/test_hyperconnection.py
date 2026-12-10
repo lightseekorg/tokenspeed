@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.residual import (
     gated_residual_combine,
     gated_residual_mix,
     pad_gated_residual_projection_weight,
+    prepare_gated_residual_up_weight,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture
@@ -185,6 +186,10 @@ def _mix(
         solution=None,
         projection_scale=projection_scale,
         weights_independent=weights_independent,
+        # As model loading does: some platforms' kernels read this layout.
+        packed_up_weight=prepare_gated_residual_up_weight(
+            inputs[2], HC_COUNT, HIDDEN_SIZE, LOWRANK
+        ),
     )
 
 

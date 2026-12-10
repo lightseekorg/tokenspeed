@@ -1014,7 +1014,7 @@ Every L2 copy is ordered after the prerequisite stream the caller names per
 submission: the stream whose completed work the copy must observe. Writeback
 runs on the executor's write stream, ordered after the model executor's
 execution stream, where the forwards wrote the source pages. (Page zeroing
-likewise orders itself behind that stream inside `zero_cache_pages`; there is
+runs on that stream inside `zero_cache_pages`, behind the forwards; there is
 no caller-side fence to remember.)
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
@@ -1024,12 +1024,16 @@ kernel-IO writes before launch below). An unpinned op's sources (a retraction im
 pages, or what an admission or a restore evicted under the write-back policy)
 may be re-granted in the same plan, so it is launched first and the fence
 stream the caller names --
-the default stream, where the plan's page zeroing runs -- waits on its
+the default stream, which the plan's page zeroing waits on -- waits on its
 completion event before the zeroing is enqueued — the zeroing, load-backs,
-forwards and RDMA triggers behind it inherit the fence (the forward by
-waiting on the default stream in its prologue; that wait is one-way, the
-zeroing's and the writeback's own waits are what order the default and write
-streams behind the forwards). A load-back's prerequisite stream is the
+forwards and RDMA triggers behind it inherit the fence (the zeroing and the
+forward by waiting on the default stream from the execution stream; those
+waits are one-way, the copies' and the writeback's own waits are what order
+the default and write streams behind the forwards). The zeroing runs on the
+execution stream, not the default stream: a default-stream wait on the
+execution stream would stay pending in another hardware queue while the
+forward in flight runs, which on ROCm slows every launch of that forward's
+decode graph. A load-back's prerequisite stream is the
 default stream, where its start event is recorded rather than on whatever
 stream is current. Load-back destinations are never zeroed, and an abort
 frees its request's blocks while that request's forward may still be in

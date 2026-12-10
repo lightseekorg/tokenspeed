@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tensor padding and packed host-to-device transfers."""
+"""Tensor padding, row selection and packed host-to-device transfers."""
 
 from __future__ import annotations
 
@@ -59,6 +59,25 @@ def prepare_padded_rows(
     padded.zero_()
     padded[: inputs.shape[0]].copy_(inputs)
     return padded
+
+
+def select_rows(values: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Return ``values[rows]``, the rows of a tensor of two or more dimensions.
+
+    Args:
+        values: Tensor whose leading dimension is indexed.
+        rows: One-dimensional integer row ids on the same device.
+
+    Returns:
+        A new contiguous tensor equal to ``values.index_select(0, rows)``.
+
+    This is advanced indexing on purpose. Below 17 indices the GPU
+    ``index_select`` copies the rows one after the other inside every thread,
+    so a decode step that keeps one row per request pays for each request in
+    turn (MI350X, CUDA graph replay: 4.6 us for 8 rows and 6.9 us for 16,
+    against 1.9 us for either here). From 17 indices on both cost the same.
+    """
+    return values[rows]
 
 
 def upload_packed(

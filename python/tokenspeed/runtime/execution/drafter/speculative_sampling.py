@@ -212,6 +212,10 @@ class DraftProposalSampler:
         For leading extend rows this is the end of the chunk, including the
         cached prefix. For decode it's the previous frontier plus the accepted
         length. The executor publishes that new frontier after drafting.
+
+        A stopped decode request (accepted length 0) is keyed as one that
+        kept one token: the drafter continues it from one row, whether the
+        executor or the drafter's own round floors the length.
         """
         round_offsets = self._round_offsets
         if round_offsets is None:
@@ -223,7 +227,7 @@ class DraftProposalSampler:
         offsets[:num_extends].copy_(seq_lens[:num_extends])
         decode_slots = self._req_pool_indices_buf[num_extends:bs]
         offsets[num_extends:].copy_(self._valid_cache_lengths[decode_slots])
-        offsets[num_extends:].add_(accept_lengths[num_extends:])
+        offsets[num_extends:].add_(accept_lengths[num_extends:].clamp(min=1))
         offsets.mul_(self._spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
 
     def _refresh_offsets(self, step: int, bs: int) -> None:

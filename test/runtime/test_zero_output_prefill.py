@@ -600,6 +600,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
             target_forward_context=lambda ctx: nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
+            floors_accept_lengths=False,
         ),
         config=SimpleNamespace(pp_size=1),
         nan_guard=NanGuard(4, "cpu"),

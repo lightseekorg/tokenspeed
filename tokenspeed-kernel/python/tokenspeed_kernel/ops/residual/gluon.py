@@ -359,6 +359,7 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
         launch_gluon_hyperconnection_mix_gfx950,
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
+        pack_gluon_hyperconnection_up_weight_gfx950,
         supports_gluon_hyperconnection_mix_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
@@ -526,7 +527,8 @@ if current_platform().is_amd:
         Batches the split-K pair serves (``supports_gluon_hyperconnection_mix_gfx950``:
         up to 256 rows, fewer when the down launch would pass its workgroup
         bound) run the split-K down projection and the gated
-        up projection. Larger batches, where the weights are no longer the
+        up projection, which reads ``packed_up_weight``, the load-time layout
+        from ``prepare_gated_residual_up_weight``. Larger batches, where the weights are no longer the
         dominant traffic, keep the down projection a GEMM with its scale/SiLU
         epilogue and fuse the up projection with the gated branch sum, so the
         ``[rows, hc_count * hidden_size]`` gate never reaches memory.
@@ -539,10 +541,16 @@ if current_platform().is_amd:
         if supports_gluon_hyperconnection_mix_gfx950(
             rows, hc_count, hidden_size, lowrank
         ):
+            if packed_up_weight is None:
+                raise ValueError(
+                    "the GFX950 hyper-connection decode mix reads the up weight "
+                    "layout from prepare_gated_residual_up_weight; pass it as "
+                    "packed_up_weight"
+                )
             return launch_gluon_hyperconnection_mix_gfx950(
                 normalized,
                 projection_weight,
-                up_weight,
+                packed_up_weight,
                 hc_count,
                 hidden_size,
                 lowrank,
