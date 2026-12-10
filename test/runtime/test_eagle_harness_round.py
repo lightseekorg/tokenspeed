@@ -60,6 +60,7 @@ register_cuda_ci(
 
 from test.runtime.scheduler_driver import advance_scheduler  # noqa: E402
 
+import tokenspeed.runtime.execution.drafter.eagle_harness.device_policy as device_policy_module  # noqa: E402
 import tokenspeed.runtime.execution.drafter.eagle_harness.drafter as drafter_module  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.scheduler_utils import make_config  # noqa: E402
@@ -786,6 +787,87 @@ def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) 
     )
     assert drafter.decode_graph_query_capacities(1) == (NODES,)
     assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+
+
+class _PublishLaunches:
+    """``_publish_verify_num_kernel``, logging whether each launch's stream
+    is capturing a graph."""
+
+    def __init__(self, kernel) -> None:
+        self.kernel = kernel
+        self.capturing: list[bool] = []
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def run(*args, **kwargs):
+            self.capturing.append(torch.cuda.is_current_stream_capturing())
+            return launch(*args, **kwargs)
+
+        return run
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_the_verify_num_publish_is_warmed_up_before_its_capture(
+    tmp_path, monkeypatch
+) -> None:
+    """The finalize graph captures ``select_verify``'s Triton publish kernel
+    without a warm-up round, so capturing the round graphs launches it once
+    outside capture first (its JIT compile and module load cannot run inside
+    one) and leaves the host mirror untagged; replayed rounds publish."""
+    launches = _PublishLaunches(device_policy_module._publish_verify_num_kernel)
+    monkeypatch.setattr(device_policy_module, "_publish_verify_num_kernel", launches)
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    rounds.capture((MAX_BS,))
+    assert launches.capturing == [False, True]
+    policy = rounds.drafter.policy
+    assert int(policy.verify_host.item()) == 0
+    rounds.draft(1, random.Random(3))
+    rounds.finish_round(1)
+    rounds.drafter.complete_round()
+    torch.cuda.synchronize()
+    assert policy.verify_ready() == int(policy.verify_num.item())
+
+
+@torch.inference_mode()
+def test_device_chained_policies_publish_no_verify_num(tmp_path, monkeypatch) -> None:
+    """Where rounds chain on the device (CUDA) the host never reads a round's
+    ``verify_num``, so ``select_verify`` launches no publish kernel."""
+    launches = _PublishLaunches(device_policy_module._publish_verify_num_kernel)
+    monkeypatch.setattr(device_policy_module, "_publish_verify_num_kernel", launches)
+    monkeypatch.setattr(
+        device_policy_module, "eagle_harness_device_chain_available", lambda: True
+    )
+    _write_cost_data(str(tmp_path))
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    assert not rounds.drafter.policy.publishes_verify_num
+    rounds.capture((MAX_BS,))
+    rng = random.Random(3)
+    for bs in (1, 2):
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.drafter.complete_round()
+    torch.cuda.synchronize()
+    assert launches.capturing == []
+    assert int(rounds.drafter.policy.verify_host.item()) == 0
+
+
+@torch.inference_mode()
+def test_a_narrower_verify_marks_its_rows_live_for_expert_load(tmp_path) -> None:
+    """With expert load recording, a narrower verify's MoE rows all count,
+    as the full window's do for one request; batches verify the full window
+    and never mark packed rows."""
+    _write_cost_data(str(tmp_path))
+    drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    mask = torch.zeros((NODES,), dtype=torch.bool, device="cuda")
+    drafter.mark_packed_verify_rows(mask[:8], bs=1)
+    assert mask[:8].all() and not mask[8:].any()
+    with pytest.raises(ValueError, match="full window"):
+        drafter.mark_packed_verify_rows(mask[:16], bs=2)
 
 
 def _target_logits_processor(
