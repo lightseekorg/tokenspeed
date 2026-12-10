@@ -532,7 +532,7 @@ class K3AttnComm:
         """Return prepared storage for an eligible attention producer, or None."""
         from tokenspeed.runtime.layers.dense import UnquantizedLinearMethod
 
-        if not current_platform().is_cdna4:
+        if not (current_platform().is_cdna4 or current_platform().is_cdna5):
             # Prepared on NVIDIA only (prepare_staged_projection).
             staged = self.staged_projection
             if (

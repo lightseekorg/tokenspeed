@@ -557,7 +557,9 @@ def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
     monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "row_junction", RecordingRowJunction())
     monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "attnres_junction", None)
     monkeypatch.setattr(
-        kimi_k3_comm, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        kimi_k3_comm,
+        "current_platform",
+        lambda: SimpleNamespace(is_cdna4=False, is_cdna5=False),
     )
     monkeypatch.setattr(
         kimi_k3_comm, "multimem_view", lambda count, hidden, group: staging[:count]
