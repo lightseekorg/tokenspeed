@@ -219,6 +219,8 @@ def _start_ranks(
     port_args: PortArgs,
     metrics_relay: MetricsRelay | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[list, list]:
     """Start this node's engine ranks, one ``ts-host`` process each, and
     return them with their ready pipes. ``parent_death_signal`` asks the
@@ -238,6 +240,8 @@ def _start_ranks(
     procs, readers = [], []
     try:
         for rank in ranks:
+            if stop_requested is not None and stop_requested():
+                raise InterruptedError("rank creation cancelled by launcher shutdown")
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
@@ -248,6 +252,7 @@ def _start_ranks(
                 start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
+                stop_requested=stop_requested,
             )
             procs.append(proc)
             readers.append(reader)
@@ -262,6 +267,8 @@ def _start_encode_ranks(
     port_args: PortArgs,
     metrics_relay: MetricsRelay | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[list, list]:
     """Start this node's EPD encode ranks, one ``ts-host`` process each in
     encode mode (``epd/encode_host.py``), and return them with their ready
@@ -276,6 +283,8 @@ def _start_encode_ranks(
     procs, readers = [], []
     try:
         for rank in ranks:
+            if stop_requested is not None and stop_requested():
+                raise InterruptedError("rank creation cancelled by launcher shutdown")
             rank_server_args = copy.copy(server_args)
             rank_server_args.mapping = copy.deepcopy(server_args.mapping)
             rank_server_args.mapping.rank = rank
@@ -286,6 +295,7 @@ def _start_encode_ranks(
                 start_context(rank_server_args.mapping),
                 metrics_relay.endpoint if metrics_relay is not None else None,
                 parent_death_signal,
+                stop_requested=stop_requested,
             )
             procs.append(proc)
             readers.append(reader)
@@ -454,18 +464,26 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # The selected reporter is node-owned for every Rust host mode.
         if port_args.metrics_producer_configs:
             metrics_relay = MetricsRelay(port_args.metrics_producer_configs)
-        if server_args.disaggregation_mode == "encode":
-            # The encode ranks host the node's EPD bootstrap server themselves.
-            procs, readers = _start_encode_ranks(
-                server_args, port_args, metrics_relay, parent_death_signal
-            )
-        else:
-            procs, readers = _start_ranks(
-                server_args, port_args, metrics_relay, parent_death_signal
-            )
-        scheduler_procs.extend(procs)
-        scheduler_pipe_readers.extend(readers)
         try:
+            if server_args.disaggregation_mode == "encode":
+                # The encode ranks host the node's EPD bootstrap server themselves.
+                procs, readers = _start_encode_ranks(
+                    server_args,
+                    port_args,
+                    metrics_relay,
+                    parent_death_signal,
+                    stop_requested=lambda: bool(terminate_requested_at),
+                )
+            else:
+                procs, readers = _start_ranks(
+                    server_args,
+                    port_args,
+                    metrics_relay,
+                    parent_death_signal,
+                    stop_requested=lambda: bool(terminate_requested_at),
+                )
+            scheduler_procs.extend(procs)
+            scheduler_pipe_readers.extend(readers)
             ready_messages = receive_ready_messages(
                 scheduler_pipe_readers,
                 scheduler_procs,
