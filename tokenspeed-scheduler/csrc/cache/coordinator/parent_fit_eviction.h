@@ -203,8 +203,8 @@ inline ParentFitOutcome PlanParentFitEviction(
                 const std::array<std::uint32_t, 1> one{g};
                 hole_cursors[g].emplace(groups, one, pool, CheckpointAging{});
             }
-            const std::optional<CacheEvictionCandidates::Candidate> candidate = hole_cursors[g]->NextUpTo(
-                max_epoch, {}, protected_locations, request_reclaim_locations, not_selected);
+            const std::optional<CacheEvictionCandidates::Candidate> candidate =
+                hole_cursors[g]->NextUpTo(max_epoch, {}, protected_locations, request_reclaim_locations, not_selected);
             if (!candidate) {
                 break;
             }
@@ -318,8 +318,7 @@ inline ParentFitOutcome PlanParentFitEviction(
                         shadow.Remove(child.group_id, child.location);
                         const std::size_t first_member = result.members.size();
                         result.members.emplace_back(child.group_id, child.location);
-                        result.entries.push_back(
-                            {.trigger = child, .first_member = first_member, .num_members = 1});
+                        result.entries.push_back({.trigger = child, .first_member = first_member, .num_members = 1});
                     }
                 }
                 parents.PopEarliest();
