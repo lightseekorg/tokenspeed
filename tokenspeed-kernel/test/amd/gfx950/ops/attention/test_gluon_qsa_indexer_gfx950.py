@@ -607,6 +607,28 @@ def test_gluon_qsa_block_topk_select_chunks_long_rows(rows, cols) -> None:
     )
 
 
+# Below topk 128 a score group is wider than a histogram lane's load (16
+# scores). Chunked rows (12) and one-program rows (17) still select alike.
+@pytest.mark.parametrize("topk", [1, 2, 4, 32, 64, 128])
+@pytest.mark.parametrize("rows", [12, 17])
+def test_gluon_qsa_block_topk_select_long_rows_at_small_topk(rows, topk) -> None:
+    cols = 65536
+    generator = torch.Generator(device="cpu").manual_seed(rows + topk)
+    cases = _selection_rows(cols, generator)
+    logits = cases.repeat(rows // cases.shape[0] + 1, 1)[:rows].cuda()
+    lengths = torch.tensor(
+        [cols - 1001 * row if row % 3 else 30000 - 7 * row for row in range(rows)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+
+
 # A decode graph is captured at the score width of the longest context and
 # replays any live lengths: chunked and one-program rows change places.
 def test_gluon_qsa_block_topk_select_chunks_replay_in_a_captured_graph() -> None:

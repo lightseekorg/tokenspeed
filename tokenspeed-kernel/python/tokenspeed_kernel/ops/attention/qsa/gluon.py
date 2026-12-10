@@ -82,7 +82,29 @@ if current_platform().is_amd:
         v_scale: float | torch.Tensor | None,
         sparse_metadata,
     ) -> torch.Tensor:
-        # The kernel reads the slots only.
+        """Sparse attention of each query row over its selected cache slots.
+
+        Args:
+            q: BF16 queries shaped ``[rows, q_heads, head_dim]``.
+            k_cache: BF16 or FP8 E4M3 keys shaped ``[slots, kv_heads, head_dim]``.
+            v_cache: Values shaped ``[slots, kv_heads, value_head_dim]``, in
+                the key dtype.
+            selected_slots: Int32 slots shaped ``[rows, width]``. Slots of 0
+                or below are ignored.
+            scale: Softmax scale applied to the scores.
+            max_seqlen_q: Rows of each decode request, or None for prefill.
+                It picks row pairs and the gather cache hint only.
+            metadata_capacity_rows: Unused. The kernels keep no metadata
+                workspace.
+            k_scale: Scalar key descale for FP8 caches. None means 1.
+            v_scale: Scalar value descale for FP8 caches. None means 1.
+            sparse_metadata: Unused. The kernel reads the slots only.
+
+        Returns:
+            Output in the query dtype, shaped
+            ``[rows, q_heads, value_head_dim]``. Rows without a valid slot
+            are zero.
+        """
         del sparse_metadata
         return launch_gluon_qsa_sparse_attention_gfx950(
             q,
