@@ -28,6 +28,9 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
     launch_gluon_dsv41_index_block_select_gfx950,
     launch_gluon_dsv41_index_topk_select_gfx950,
 )
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.rope import (
+    launch_gluon_dsv41_rope_inplace_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected import (
     launch_gluon_dsv41_selected_attention_gfx950,
 )
@@ -37,5 +40,6 @@ __all__ = [
     "dsv41_index_logits_gfx950",
     "launch_gluon_dsv41_index_block_select_gfx950",
     "launch_gluon_dsv41_index_topk_select_gfx950",
+    "launch_gluon_dsv41_rope_inplace_gfx950",
     "launch_gluon_dsv41_selected_attention_gfx950",
 ]

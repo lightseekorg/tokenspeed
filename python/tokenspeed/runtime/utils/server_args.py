@@ -1126,6 +1126,9 @@ class ServerArgs:
     _beam_checkpoint: bool | None = dataclasses.field(
         default=False, init=False, repr=False
     )
+    _dsv41_checkpoint: bool | None = dataclasses.field(
+        default=False, init=False, repr=False
+    )
     _beam_grammar_none_warned: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
@@ -1491,6 +1494,9 @@ class ServerArgs:
                 )
         self._beam_checkpoint = (
             None if architectures is None else "BeamForCausalLM" in architectures
+        )
+        self._dsv41_checkpoint = (
+            None if architectures is None else "DeepseekV41ForCausalLM" in architectures
         )
         if self._beam_checkpoint and not self.disable_tf32:
             self.disable_tf32 = True
@@ -2706,6 +2712,41 @@ class ServerArgs:
             # reason).
             self.enforce_eager = True
             logger.info("CUDA graph is disabled under --deepep-mode normal")
+        self.resolve_petit_moe_route()
+
+    def resolve_petit_moe_route(self):
+        """Serve DeepSeek V4.1's attention-DP MoE with Gluon Petit on gfx950.
+
+        Under attention DP the MoE otherwise gathers every rank's rows before
+        the experts and reduce-scatters them after. Petit's MegaMoE sends a
+        token only to the ranks that hold its experts. It is selected when the
+        MoE and all-to-all backends keep their defaults on one node at EP4 or
+        EP8, with attention, dense and MoE TP1, BF16 and trivial expert
+        placement.
+        """
+        mapping = self.mapping
+        if not (
+            self._dsv41_checkpoint
+            and current_platform().is_cdna4
+            and self.moe_backend == "auto"
+            and self.draft_moe_backend in (None, "auto")
+            and self.all2all_backend == "none"
+            and self.dtype == "bfloat16"
+            and mapping.nnodes == 1
+            and mapping.has_attn_dp
+            and mapping.attn.tp_size == 1
+            and mapping.dense.tp_size == 1
+            and mapping.moe.tp_size == 1
+            and mapping.moe.ep_size in (4, 8)
+            and not expert_placement_requested(self)
+        ):
+            return
+        self.moe_backend = "gluon_petit"
+        self.all2all_backend = "gluon_petit"
+        logger.info(
+            "DeepSeek V4.1 attention DP: the MoE runs on Gluon Petit "
+            f"(EP{mapping.moe.ep_size})"
+        )
 
     def resolve_numerics(self):
         """Fold the ``--numerics`` envelope into the individual switches.

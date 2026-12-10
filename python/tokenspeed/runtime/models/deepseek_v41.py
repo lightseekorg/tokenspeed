@@ -110,6 +110,7 @@ from tokenspeed_kernel.ops.moe import (
     moe_topk,
 )
 from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
 from tokenspeed_kernel.ops.quantization import (
     plan_rmsnorm_quantize_fp8_group32,
     quantize_fp8,
@@ -209,6 +210,7 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     EngramGroup,
     EngramHashState,
     EngramHostAlloc,
+    EngramIrisShards,
     EngramPrefetch,
     EngramStorage,
     PeerEngramGroup,
@@ -1716,6 +1718,10 @@ class DeepseekV41Attention(nn.Module):
         # Kernels chosen once the loaded weights are final, so the per-call
         # dispatch skips the registry; None selects at the call.
         self._q_norm_quant_plan: KernelPlan | None = None
+        # gfx950 quantizes Q's latent rows with the Gluon kernel, others with Triton.
+        self._q_norm_quant_solution = (
+            "gluon" if current_platform().is_cdna4 else "triton"
+        )
         self._wo_a_grouped_plan: KernelPlan | None = None
         self._wo_a_grouped_fp8_plan: KernelPlan | None = None
         self._wo_b_fp8_plan: KernelPlan | None = None
@@ -1808,9 +1814,8 @@ class DeepseekV41Attention(nn.Module):
                 or current_platform().is_cdna5
             )
         ):
-            # The attention quantizes Q's BF16 latent rows through Triton.
             self._q_norm_quant_plan = plan_rmsnorm_quantize_fp8_group32(
-                torch.bfloat16, solution="triton"
+                torch.bfloat16, solution=self._q_norm_quant_solution
             )
         if not self.wo_a_fp8:
             return
@@ -2293,7 +2298,7 @@ class DeepseekV41Attention(nn.Module):
             scale_layout=self._q_scale_layout(None, True),
             return_normalized=need_normalized,
             override=None,
-            solution="triton",
+            solution=self._q_norm_quant_solution,
             plan=self._q_norm_quant_plan,
         )
         out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
@@ -2452,7 +2457,7 @@ class DeepseekV41Attention(nn.Module):
             scale_layout=self._q_scale_layout(None, False),
             return_normalized=indexer is not None and not index_fp8,
             override=None,
-            solution="triton",
+            solution=self._q_norm_quant_solution,
             plan=self._q_norm_quant_plan,
         )
         out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
@@ -2779,7 +2784,7 @@ class DeepseekV41Attention(nn.Module):
                 scale_layout=scale_layout,
                 return_normalized=need_normalized,
                 override=None,
-                solution="triton",
+                solution=self._q_norm_quant_solution,
                 plan=self._q_norm_quant_plan,
             )
         else:
@@ -4433,6 +4438,8 @@ class DeepseekV41Model(nn.Module):
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:
             engram_storage = resolve_engram_host_alloc(mapping.attn.tp_size)
+        elif config.engram_layer_ids and EngramIrisShards.serves(mapping):
+            engram_storage = EngramIrisShards(config, device)
         self.engram_host_layout: str | None = (
             engram_storage.layout
             if isinstance(engram_storage, EngramHostAlloc)
@@ -5051,27 +5058,29 @@ class DeepseekV41Model(nn.Module):
         return int(ctx.attn_backend.decoder_view().metadata.positions.numel())
 
     def dp_prefill_graph_live_counts(self) -> torch.Tensor | None:
-        """Borrow MegaMoE's live-row counts for full-world EP with local attention.
+        """Borrow the MegaMoE live-row counts for full-world EP with local attention.
 
         For this layout the model constructor already requires dense TP1,
         full-world EP implies MoE TP1, and attention TP1 implies replicated KV.
+        DeepGEMM's and Gluon Petit's MegaMoE both read such a pair.
         """
         if (
             self.mapping.attn.tp_size != 1
             or self.mapping.attn.head_tp_size != 1
             or self.mapping.moe.ep_size != self.mapping.world_size
+            or not all(layer.ffn.owns_ep_communication for layer in self.layers)
         ):
             return None
-        if any(
-            not layer.ffn.owns_ep_communication
-            or layer.ffn.experts.plan["apply_kernel_name"]
-            != "deep_gemm_mxfp4_mega_moe_apply"
-            for layer in self.layers
-        ):
-            return None
+        kernels = {layer.ffn.experts.plan["apply_kernel_name"] for layer in self.layers}
+        device = self.embed_tokens.weight.device
         # Each stage writes its live token rows into the selected provider's
-        # persistent count pair, also used by ForwardStepRunner for decode.
-        return deep_gemm.mega_moe_live_requests(self.embed_tokens.weight.device)
+        # persistent count pair (for DeepGEMM, also used by ForwardStepRunner
+        # for decode).
+        if kernels == {"deep_gemm_mxfp4_mega_moe_apply"}:
+            return deep_gemm.mega_moe_live_requests(device)
+        if kernels == {"gluon_petit_mxfp4_megamoe_apply"}:
+            return gluon_petit_live_requests(device)
+        return None
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.
@@ -5931,6 +5940,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             torch.distributed.barrier()
 
     def post_load_weights(self) -> None:
+        iris_shards = None
         for module in self.modules():
             if isinstance(module, MoELayer):
                 module.process_weights_after_loading(module)
@@ -5947,6 +5957,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 module.prepare_decode_mhc_weights()
             elif isinstance(module, DeepseekV41Engram):
                 module.prepare_mxfp8_rows(sync=False)
+                iris_shards = module.embed.iris or iris_shards
         # Linear postprocessing above chooses the native projection layout.
         for module in self.modules():
             if isinstance(module, DeepseekV41Attention):
@@ -5962,6 +5973,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             # One barrier after all Engram layers instead of per-layer barriers
             # so ranks owning different Engram subsets cannot deadlock.
             torch.distributed.barrier()
+        if iris_shards is not None:
+            # Peers read this rank's canonicalized rows from now on.
+            iris_shards.publish_loaded()
 
     def post_quant_warmup(self) -> None:
         # Every loader calls this once the loaded state is final. The sharded

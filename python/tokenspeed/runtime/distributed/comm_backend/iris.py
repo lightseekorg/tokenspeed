@@ -126,6 +126,21 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris broadcast")
         self._broadcasts[group] = state
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
+        """Serve the group's rank-zero broadcasts of int32 words, keeping a
+        broadcast a model installed already. The mailbox holds ``cap_bytes``;
+        larger tensors stream through it. The heap must exist
+        (``prepare_all_reduce_runtime`` creates it)."""
+        if group not in self._broadcasts:
+            from tokenspeed_kernel.ops.communication._iris.broadcast import (
+                IrisBroadcast,
+            )
+
+            peers = self._get_or_create(group, torch.bfloat16).peers
+            self._broadcasts[group] = IrisBroadcast(peers, -(-cap_bytes // 4))
+            peers.finish_prepare()
+        return True
+
     def install_ordinary_all_reduce(
         self, group: Group, reduction: "ProducerAllReduce"
     ) -> None:

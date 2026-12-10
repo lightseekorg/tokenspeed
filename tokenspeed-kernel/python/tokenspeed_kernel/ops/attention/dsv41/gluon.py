@@ -45,6 +45,9 @@ if current_platform().is_amd:
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_rope_inplace_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_selected_attention_gfx950 as _dsv41_selected_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
@@ -298,4 +301,77 @@ if current_platform().is_amd:
             select_rows=select_rows_gfx1250,
             select_blocks=index_block_select,
             legacy_tiles=True,
+        )
+
+    _GFX950 = CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    )
+    _ROPE_SIGNATURES = frozenset(
+        format_signature(values=dense_tensor_format(t))
+        for t in (torch.bfloat16, torch.float16)
+    )
+
+    @register_kernel(
+        "attention",
+        "dsv41_rope_inplace",
+        name="gluon_dsv41_rope_inplace_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_ROPE_SIGNATURES,
+        traits={},
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_rope_inplace_gfx950(values, positions, cache):
+        """Rotate the RoPE tail of each row in place (interleaved pairs).
+
+        Args:
+            values: BF16/FP16 ``[T, D]`` or ``[T, H, D]`` rows; the last ``R``
+                columns, pairs interleaved, are rotated in place, where ``R``
+                is the cache width.
+            positions: ``[T]`` token positions; negative (padding) positions
+                use position 0.
+            cache: FP32 ``[P, R]`` table for positions below ``P``: cosine
+                then sine halves.
+
+        Returns:
+            ``values`` itself, with its RoPE tail rotated in place.
+        """
+        return launch_gluon_dsv41_rope_inplace_gfx950(
+            values, positions, cache, None, 1.0
+        )
+
+    @register_kernel(
+        "attention",
+        "dsv41_rope_weights_inplace",
+        name="gluon_dsv41_rope_weights_inplace_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_ROPE_SIGNATURES,
+        traits={},
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_rope_weights_inplace_gfx950(
+        values, positions, cache, weights, weight_scale
+    ):
+        """Rotate the RoPE tail of each row and scale its head weights, in place.
+
+        Args:
+            values: BF16/FP16 ``[T, D]`` or ``[T, H, D]`` rows; the last ``R``
+                columns, pairs interleaved, are rotated in place, where ``R``
+                is the cache width.
+            positions: ``[T]`` token positions; negative (padding) positions
+                use position 0.
+            cache: FP32 ``[P, R]`` table for positions below ``P``: cosine
+                then sine halves.
+            weights: ``[T, H]`` per-head weights (``H`` is 1 for 2-D
+                ``values``), multiplied in place by ``weight_scale``.
+            weight_scale: Scalar factor applied to every weight.
+
+        Returns:
+            ``values`` itself, with its RoPE tail rotated in place.
+        """
+        return launch_gluon_dsv41_rope_inplace_gfx950(
+            values, positions, cache, weights, weight_scale
         )

@@ -50,6 +50,7 @@ implementation; CUDA graphs captured during startup keep what they recorded.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import logging
@@ -57,7 +58,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -507,6 +508,27 @@ def uninstall_compile_monitor() -> None:
     triton.knobs.runtime.jit_cache_hook = _hooks.previous_cache_hook
     triton.knobs.runtime.jit_post_compile_hook = _hooks.previous_post_compile_hook
     _hooks = None
+
+
+@contextlib.contextmanager
+def triton_compile_hooks_paused() -> Iterator[None]:
+    """Compile without Triton's JIT hooks inside; restore them after.
+
+    Before it calls the hooks, Triton serializes every constexpr of the
+    kernel to JSON. A constexpr object it cannot encode, such as Gluon
+    Petit's device templates, fails the compilation. Compilations inside are
+    not recorded.
+    """
+    runtime = triton.knobs.runtime
+    cache_hook = runtime.jit_cache_hook
+    post_compile_hook = runtime.jit_post_compile_hook
+    runtime.jit_cache_hook = None
+    runtime.jit_post_compile_hook = None
+    try:
+        yield
+    finally:
+        runtime.jit_cache_hook = cache_hook
+        runtime.jit_post_compile_hook = post_compile_hook
 
 
 def mark_serving() -> None:

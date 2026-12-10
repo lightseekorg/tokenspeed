@@ -29,6 +29,7 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_fp8_groups,
     unpack_ue8m0_words,
 )
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     ScaleFormat,
@@ -567,7 +568,17 @@ def torch_grouped_bf16_projection(
         out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
     # Token-major rows flatten as a view; out= rejects inputs that need grad.
     with torch.no_grad():
-        torch.bmm(x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1))
+        if current_platform().is_amd:
+            # PyTorch 2.14.0+rocm7.2 bmm writes wrong rows into this
+            # group-strided out at 2-8 rows of 8 groups (V4.1 wo_a under
+            # attention DP); a contiguous result is correct.
+            out.copy_(
+                torch.bmm(x.transpose(0, 1), weight.transpose(1, 2)).transpose(0, 1)
+            )
+        else:
+            torch.bmm(
+                x.transpose(0, 1), weight.transpose(1, 2), out=out.transpose(0, 1)
+            )
     return out
 
 

@@ -39,6 +39,8 @@ Integration contract:
   GPU-resident tables are row-sharded across attention TP and all-reduced.
   With an Engram group, every process maps all packed row shards and reads its
   own query rows directly. Only the local shard is loaded from the checkpoint.
+  On AMD under attention DP the tables are row-sharded over the node's ranks
+  in an Iris heap (EngramIrisShards) and lookups read the owner's rows.
   Host tables keep one packed [codes | scales] row per entry in host memory
   and gather through UVA. ``shared`` tables live in host-NUMA cuMem memory,
   which GPUs map with 2 MiB pages rather than a tmpfs file's 4-64 KiB base
@@ -124,6 +126,13 @@ from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.engram_group_store import join_engram_group
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+if not current_platform().is_npu:
+    from tokenspeed_kernel.ops.communication.iris import (
+        create_iris_row_shards,
+        iris_maps_world,
+        iris_mxfp8_row_gather,
+    )
 
 logger = get_colorful_logger(__name__)
 
@@ -857,6 +866,57 @@ def _dequant_fp8_e8m0(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     )
 
 
+class EngramIrisShards:
+    """Row shards of every Engram table over the node's ranks in one Iris heap.
+
+    Attention DP replicates the tables on every rank; these shards keep one
+    copy a node instead. World rank r owns rows [r * rows_per_rank,
+    (r + 1) * rows_per_rank) of each table, and a lookup reads its rows from
+    the owner's heap. Collective: every world rank builds it with the same
+    config.
+
+    Args:
+        config: The V4.1 text config.
+        device: This rank's CUDA device.
+    """
+
+    def __init__(self, config, device: torch.device):
+        layout = EngramLayout.from_config(config)
+        self.rank = torch.distributed.get_rank()
+        self.world_size = torch.distributed.get_world_size()
+        width = layout.head_dim + layout.head_dim // 32
+        self.rows_per_rank = {
+            layer_id: -(-rows // self.world_size)
+            for layer_id, rows in zip(layout.layer_ids, layout.num_embeddings)
+        }
+        self.context, shards, self.bases, offsets = create_iris_row_shards(
+            [(self.rows_per_rank[layer_id], width) for layer_id in layout.layer_ids],
+            device,
+        )
+        self.shards = dict(zip(layout.layer_ids, zip(shards, offsets)))
+        logger.info(
+            f"Engram tables row-sharded over {self.world_size} ranks in an Iris "
+            f"heap: {sum(t.numel() for t in shards) / 2**30:.2f} GiB on rank {self.rank}"
+        )
+
+    @staticmethod
+    def serves(mapping: Mapping) -> bool:
+        """Whether the tables shard this way: on AMD under attention DP, where
+        every DP rank would otherwise hold whole tables, when one Iris heap
+        maps the world."""
+        return (
+            current_platform().is_amd
+            and mapping.attn.has_dp
+            and torch.distributed.is_initialized()
+            and bool(iris_maps_world())
+        )
+
+    def publish_loaded(self) -> None:
+        """Make every rank's loaded and canonicalized rows visible to peers."""
+        torch.cuda.synchronize()
+        torch.distributed.barrier()
+
+
 class PeerEngramGroup:
     """Publish checkpoint row shards to one device process group after loading."""
 
@@ -896,7 +956,9 @@ class PeerEngramGroup:
 
 
 # None selects ordinary GPU storage sharded across attention TP.
-EngramStorage: TypeAlias = EngramGroup | PeerEngramGroup | EngramHostAlloc | None
+EngramStorage: TypeAlias = (
+    EngramGroup | PeerEngramGroup | EngramHostAlloc | EngramIrisShards | None
+)
 
 
 class RowShardedEngramEmbedding(nn.Module):
@@ -920,10 +982,15 @@ class RowShardedEngramEmbedding(nn.Module):
             raise ValueError(
                 "Engram embedding requires rows per TP rank and 32-wide scale blocks"
             )
+        self.iris: EngramIrisShards | None = None
         self.peer_group = storage if isinstance(storage, PeerEngramGroup) else None
         self.peer_fetch: PublishedEngramShard | None = None
         if isinstance(storage, EngramGroup):
             self.group: EngramGroup | None = storage
+            host_alloc = None
+        elif isinstance(storage, EngramIrisShards):
+            self.group = None
+            self.iris = storage
             host_alloc = None
         else:
             self.group = None
@@ -936,6 +1003,7 @@ class RowShardedEngramEmbedding(nn.Module):
             len(self.tp_group) > 1
             and self.group is None
             and self.peer_group is None
+            and self.iris is None
             and not shared_host
         )
         self.layer_id = layer_id
@@ -951,6 +1019,16 @@ class RowShardedEngramEmbedding(nn.Module):
                 )
             )
             self.part_num_embeddings = self.row_end - self.row_start
+        elif self.iris is not None:
+            # The whole shard is this rank's rows; the last rank's may end early.
+            self.packed, self.iris_offset = self.iris.shards[layer_id]
+            self.part_num_embeddings = self.iris.rows_per_rank[layer_id]
+            self.row_start = min(
+                self.iris.rank * self.part_num_embeddings, num_embeddings
+            )
+            self.row_end = min(
+                self.row_start + self.part_num_embeddings, num_embeddings
+            )
         elif self.peer_group is not None:
             self.row_start, self.row_end, self.part_num_embeddings = (
                 self.peer_group.bind(self, num_embeddings)
@@ -1008,11 +1086,12 @@ class RowShardedEngramEmbedding(nn.Module):
                     packed_shape, packed_bytes, device, shared_file, layer_id
                 )
         if self.packed is not None:
-            local_packed = (
-                self.packed[self.row_start : self.row_end]
-                if self.group is not None
-                else self.packed
-            )
+            if self.group is not None:
+                local_packed = self.packed[self.row_start : self.row_end]
+            elif self.iris is not None:
+                local_packed = self.packed[: self.row_end - self.row_start]
+            else:
+                local_packed = self.packed
             self.weight = nn.Parameter(
                 local_packed[:, :embedding_dim].view(torch.float8_e4m3fn),
                 requires_grad=False,
@@ -1045,6 +1124,9 @@ class RowShardedEngramEmbedding(nn.Module):
         self.host_backed = (
             self.group.host if self.group is not None else host_alloc is not None
         )
+        if self.iris is not None:
+            # Device memory: the in-place canonicalization runs on the GPU.
+            self._host_gpu_registered = True
         if self.group is not None and not self.host_backed:
             # Both views share one VMM allocation, including its alignment padding.
             self.weight.engram_vmm_bytes = local_bytes
@@ -1055,7 +1137,11 @@ class RowShardedEngramEmbedding(nn.Module):
             param.engram_row_start = self.row_start
             param.engram_row_end = self.row_end
         local_rows = self.row_end - self.row_start
-        if self.group is None and torch.device(device).type != "meta":
+        if (
+            self.group is None
+            and self.iris is None
+            and torch.device(device).type != "meta"
+        ):
             self.weight.data[local_rows:].zero_()
             self.scale.data[local_rows:].fill_(127)
             if host_alloc is not None:
@@ -1288,6 +1374,19 @@ class RowShardedEngramEmbedding(nn.Module):
             )
         if self.group is not None and not self.group.ready:
             raise RuntimeError("Engram group weights are not ready")
+        if self.iris is not None:
+            if not self._mxfp8_canonical:
+                raise RuntimeError(
+                    "Iris Engram shards were read before their in-place canonicalization"
+                )
+            return iris_mxfp8_row_gather(
+                self.iris.bases,
+                self.iris_offset,
+                self.part_num_embeddings,
+                self.num_embeddings,
+                self.embedding_dim,
+                indices,
+            )
         if self._mxfp8_canonical:
             return host_gather.canonical_mxfp8_row_gather(
                 self.packed, indices, None, None, scale_layout=scale_layout
@@ -1313,6 +1412,12 @@ class RowShardedEngramEmbedding(nn.Module):
         TP-sharded tables reduce local contributions across ranks. With a query
         shard they first gather IDs and then reduce-scatter the result.
         """
+        if self.iris is not None:
+            codes, scales = self.mxfp8_rows(indices.reshape(-1, indices.shape[-1]))
+            return _dequant_fp8_e8m0(
+                codes.view(*indices.shape, self.embedding_dim),
+                scales.view(*indices.shape, self.embedding_dim // 32),
+            )
         if self._mxfp8_canonical:
             raise RuntimeError(
                 f"Engram layer {self.layer_id}: host table was canonicalized "
@@ -1498,21 +1603,33 @@ class DeepseekV41Engram(nn.Module):
                 )
 
     def prepare_mxfp8_rows(self, *, sync: bool) -> bool:
-        """Canonicalize a GPU-registered host table in place for MXFP8 gathers.
+        """Canonicalize the Engram rows in place for MXFP8 gathers.
 
-        Skips canonicalization when CUDA is unavailable rather than falling
-        back to a slow host-CPU pass over full Engram tables (only the 2D CUDA
-        ``mxfp8_rows`` path consumes the canonicalized representation).
+        Two storages qualify: this rank's device-resident Iris shard, which
+        is always canonicalized because Iris gathers read it only that way,
+        and a GPU-registered host table. A host table is skipped when CUDA is
+        unavailable rather than falling back to a slow host-CPU pass over full
+        Engram tables (only the 2D CUDA ``mxfp8_rows`` path consumes the
+        canonicalized representation), and when the wkv projection does not
+        take FP8 input.
 
         Args:
             sync: Whether to run a distributed barrier after the shared-host
-                writer completes. Callers preparing multiple layers should pass
-                ``sync=False`` and synchronize once afterward.
+                writer completes. Iris shards and per-rank host tables never
+                synchronize here: peers read an Iris shard only after the
+                model publishes all shards once loading ends. Callers preparing
+                multiple layers should pass ``sync=False`` and synchronize once
+                afterward.
 
         Returns:
             True if the table is now considered canonical on this rank, False
             if skipped.
         """
+        if self.embed.iris is not None:
+            # Iris shards are always read canonical (mxfp8_rows).
+            return self.embed.prepare_mxfp8_rows(
+                device=self.wkv.weight.device, sync=sync
+            )
         if (
             self.embed.group is None
             and self.embed.has_full_packed_table
