@@ -1158,11 +1158,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Lifecycle snapshots change before work that may wait on the device.
     /// Only completed restoration starts a new generation with empty evidence.
-    fn update_health_lifecycle(&self) {
+    fn update_health_lifecycle(&self, memory_resident: bool) {
         let Some(health) = &self.forward_health else {
             return;
         };
-        let available = !self.startup_origin
+        let available = memory_resident
+            && !self.startup_origin
             && !self.stopping
             && !self.controls.admit_blocked()
             && !self.controls.releasing_or_released()
@@ -1668,7 +1669,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.data_plane.finish_memory_resume()?;
             self.collective_resume_pending = false;
         }
-        self.update_health_lifecycle();
+        self.update_health_lifecycle(memory_resident);
         let health_cancelled = self.apply_health_command(health_command, &mut released)?;
         let forward_allowed = memory_resident
             && !self.controls.forward_blocked()

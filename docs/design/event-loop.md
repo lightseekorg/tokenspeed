@@ -2010,7 +2010,9 @@ probe. Heartbeats alone cannot remove that requirement.
 
 A maintenance round trip does not clear an observed fault. Rejected and
 no-op management requests preserve the serving generation and busy
-deadline. Queued memory or weight requests enter maintenance only after
+deadline. Attention-DP peers remain in maintenance until every rank's
+memory is resident, even when the local memory resume has completed.
+Queued memory or weight requests enter maintenance only after
 validation admits a real transition; an ongoing cache clear keeps that
 state while it yields. The native synchronization helper calls results.sync
 once and captures a process-local monotonic completion time immediately on

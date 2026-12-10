@@ -11883,6 +11883,9 @@ fn dp_memory_release_waits_for_an_idle_peer_to_pause() {
 #[test]
 fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
     for (nccl, wake_peer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let health: Vec<_> = (0..2)
+            .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
+            .collect();
         let mut scripts = vec![vec![Vec::new(); 90]; 2];
         for (rank, script) in scripts.iter_mut().enumerate() {
             script[0].push(memory_transition(true, None));
@@ -11908,11 +11911,23 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             Tiers::DeviceOnly,
             Setup {
                 nccl_suspendable: nccl,
+                health: health.clone(),
                 ..Setup::default()
             },
             scripts,
             no_reaction,
         );
+        for member in &health {
+            let snapshot = member.snapshot();
+            assert_eq!(snapshot.lifecycle, HealthLifecycle::Maintenance);
+            // Initial serving and release use two epochs; a full restore
+            // and scripted shutdown use two more. Blocked rounds add none.
+            assert_eq!(
+                snapshot.epoch,
+                if wake_peer { 4 } else { 2 },
+                "nccl={nccl}, wake_peer={wake_peer}: peer memory must keep health in maintenance"
+            );
+        }
         for rank in &ranks {
             assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
             assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
