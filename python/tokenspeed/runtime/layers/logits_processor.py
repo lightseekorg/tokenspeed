@@ -1578,14 +1578,21 @@ class LogitsProcessor(nn.Module):
                 and self.tp_size > 1
                 and logits.shape[0] > 0
             )
-            logits = all_to_all_transpose(
-                logits,
-                self.tp_group,
-                input_split_sizes=lm_head_tp_row_counts,
-                return_untransposed=keep_3d,
-            )
-            if logits.ndim == 3:
-                return logits
+            if keep_3d:
+                logits = all_to_all_transpose(
+                    logits,
+                    self.tp_group,
+                    input_split_sizes=lm_head_tp_row_counts,
+                    return_untransposed=True,
+                )
+                if logits.ndim == 3:
+                    return logits
+            else:
+                logits = all_to_all_transpose(
+                    logits,
+                    self.tp_group,
+                    input_split_sizes=lm_head_tp_row_counts,
+                )
         elif dp_sampling and not self.skip_all_gather:
             if self._logits_layout_executor is None:
                 raise RuntimeError(
