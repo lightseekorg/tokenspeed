@@ -256,6 +256,8 @@ struct MemberJob {
     sealed: Arc<AtomicBool>,
     cancelling: Arc<AtomicBool>,
     done: mpsc::Sender<ReadRetirement>,
+    #[cfg(test)]
+    clock: Option<Arc<Mutex<Instant>>>,
 }
 
 fn run_member_reads(
@@ -263,9 +265,10 @@ fn run_member_reads(
     submit_until: Instant,
     sealed: &AtomicBool,
     reader: &dyn PageReader,
+    now: &dyn Fn() -> Instant,
 ) -> ReadRetirement {
     for (session, spans, observation) in batches {
-        if sealed.load(Ordering::SeqCst) || Instant::now() >= submit_until {
+        if sealed.load(Ordering::SeqCst) || now() >= submit_until {
             return ReadRetirement::Aborted;
         }
         if !spans.is_empty() {
@@ -273,7 +276,7 @@ fn run_member_reads(
             let mut result = Ok(());
             let mut aborted = false;
             for offset in (0..spans.lengths.len()).step_by(MAX_WINDOW_ROWS) {
-                if sealed.load(Ordering::SeqCst) || Instant::now() >= submit_until {
+                if sealed.load(Ordering::SeqCst) || now() >= submit_until {
                     aborted = true;
                     break;
                 }
@@ -429,10 +432,16 @@ impl MemberJob {
             sealed,
             cancelling,
             done,
+            #[cfg(test)]
+            clock,
         } = self;
+        #[cfg(test)]
+        let now = || clock.as_ref().map_or_else(Instant::now, |c| *c.lock());
+        #[cfg(not(test))]
+        let now = Instant::now;
         if pushes.is_empty() {
             let result = if !batches.is_empty() {
-                run_member_reads(batches, submit_until, &sealed, reader)
+                run_member_reads(batches, submit_until, &sealed, reader, &now)
             } else if sealed.load(Ordering::SeqCst) {
                 ReadRetirement::Aborted
             } else {
@@ -479,7 +488,7 @@ impl MemberJob {
             }),
         );
         if has_reads {
-            let read_ret = run_member_reads(batches, submit_until, &sealed, reader);
+            let read_ret = run_member_reads(batches, submit_until, &sealed, reader, &now);
             let finished = {
                 let mut state = combine.lock();
                 state.read = Some(read_ret);
@@ -499,6 +508,8 @@ pub struct Reads {
     workers: Vec<thread::JoinHandle<()>>,
     /// Owners whose address may already be cached by the current native engine.
     session_owners: Mutex<HashMap<String, Generation>>,
+    #[cfg(test)]
+    clock: Option<Arc<Mutex<Instant>>>,
 }
 
 impl Reads {
@@ -524,6 +535,8 @@ impl Reads {
             jobs: Some(jobs),
             workers: Vec::with_capacity(concurrency.get()),
             session_owners: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            clock: None,
         };
         for index in 0..concurrency.get() {
             let (reader, pusher, incoming) = (reader.clone(), pusher.clone(), incoming.clone());
@@ -638,6 +651,8 @@ impl Reads {
                 sealed: sealed.clone(),
                 cancelling: cancelling.clone(),
                 done,
+                #[cfg(test)]
+                clock: self.clock.clone(),
             })
             .ok()?;
         Some(MemberRead {
@@ -1615,8 +1630,14 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
-        let negotiated_until = Instant::now() + Duration::from_secs(30);
-        // Tiny push_budget must NOT truncate the negotiated submit_until window.
+        let base = Instant::now();
+        let clock = Arc::new(Mutex::new(base));
+        reads.clock = Some(clock.clone());
+        let negotiated_until = base + Duration::from_secs(30);
+        let expired_until = base + Duration::from_secs(10);
+        // Tiny push_budget must NOT truncate the negotiated submit_until window
+        // (even past the old transfer_timeout floor of 2s + ceil(bytes / 256MiB)
+        // and the default 10s push_timeout_s).
         let tiny_push_budget = Duration::from_millis(20);
         let first = reads
             .submit_member_observed(
@@ -1636,12 +1657,23 @@ mod tests {
                 None,
             )
             .unwrap();
+        let expired = reads
+            .submit_member_observed(
+                vec![("expired_past_negotiated".into(), spans(32))],
+                Vec::new(),
+                tiny_push_budget,
+                expired_until,
+                None,
+            )
+            .unwrap();
         assert_eq!(
             started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             "blocker"
         );
-        // Hold the worker longer than tiny_push_budget, well inside negotiated_until.
-        thread::sleep(Duration::from_millis(60));
+        // Advance the test clock by 15s while queued: well past both
+        // tiny_push_budget and the 3s transfer_timeout floor, still inside
+        // negotiated_until (30s), and past expired_until (10s).
+        *clock.lock() = base + Duration::from_secs(15);
         release_tx.send(()).unwrap();
         assert_eq!(
             first.result.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1652,9 +1684,14 @@ mod tests {
             ReadRetirement::Complete
         );
         assert_eq!(
+            expired.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Aborted
+        );
+        assert_eq!(
             started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             "queued_after_push_budget"
         );
+        assert!(started_rx.try_recv().is_err());
         assert!(reads.shutdown(Instant::now() + Duration::from_secs(2)));
     }
 
