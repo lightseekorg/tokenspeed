@@ -79,7 +79,8 @@ class SelectionSlots:
     [tokens] (query causality and table row), the owner's integer
     [requests, pages] LCM block table, raw tokens per global row (ratio) and
     the field's page bound. out ends up equal to global_slots of the selected
-    row IDs. Slicing selects query rows. This record owns no cached state.
+    row IDs. A full-row slice preserves this record; a subrange shares its
+    output storage. This record owns no cached state.
     """
 
     out: torch.Tensor
@@ -96,6 +97,9 @@ class SelectionSlots:
             raise TypeError(
                 "SelectionSlots supports only slice indexing, so out stays a view"
             )
+        size = self.out.shape[0]
+        if rows.indices(size) == (0, size, 1):
+            return self
         return SelectionSlots(
             self.out[rows],
             self.positions[rows],
@@ -115,3 +119,10 @@ class PreparedIndexQuery:
 
     def __getitem__(self, rows) -> PreparedIndexQuery:
         return PreparedIndexQuery(self.data[rows], self.scales[rows])
+
+
+@dataclass(frozen=True)
+class PreparedRoPEPositions:
+    """Contiguous int32 positions in query order, with padding mapped to row zero."""
+
+    values: torch.Tensor

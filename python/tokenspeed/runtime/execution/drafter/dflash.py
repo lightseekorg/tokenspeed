@@ -1909,10 +1909,7 @@ class DFlash(BaseDrafter):
                 require_full_vocab=True,
             )
             block_logits = logits.view(num_steps, bs, logits.shape[-1])
-        for step in range(num_steps):
-            next_tokens[:, step + 1].copy_(
-                sampler.propose(block_logits[step], step=step)
-            )
+        sampler.propose(block_logits, step=0, out=next_tokens[:, 1:])
 
     # ------------------------------------------------------------------
     # Prefill-round block graphs

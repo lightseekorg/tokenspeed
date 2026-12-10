@@ -223,7 +223,6 @@ def configure_draft_target(
         with weights_region(
             draft_model_runner.memory_saver_adapter,
             server_args,
-            device=draft_model_runner.device,
             is_draft_worker=True,
         ):
             draft_model.quantize_lm_head(

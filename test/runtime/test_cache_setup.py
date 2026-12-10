@@ -2085,7 +2085,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     )
     monkeypatch.setattr(attention_utils, "pg_manager", groups)
     target = SimpleNamespace(
-        model=object(),
+        model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda tokens: None,
     )

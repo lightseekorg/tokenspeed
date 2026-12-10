@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,19 @@ template <typename T, typename Key, typename KeyOf, typename Hash>
 class FlatPointerIndex {
 public:
     explicit FlatPointerIndex(T empty) : empty_{empty} {}
+    FlatPointerIndex(const FlatPointerIndex&) = default;
+    FlatPointerIndex& operator=(const FlatPointerIndex&) = default;
+    FlatPointerIndex(FlatPointerIndex&& other) noexcept
+        : empty_{other.empty_}, slots_{std::move(other.slots_)}, size_{std::exchange(other.size_, 0)} {}
+    FlatPointerIndex& operator=(FlatPointerIndex&& other) noexcept {
+        if (this != &other) {
+            empty_ = other.empty_;
+            slots_ = std::move(other.slots_);
+            other.slots_.clear();
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
+    }
 
     // The object's handle, or the empty handle.
     T Find(const Key& key) const {
@@ -107,6 +121,25 @@ public:
     bool empty() const noexcept { return size_ == 0; }
     bool contains(const Key& key) const { return Find(key) != empty_; }
 
+    // Ensures the table can hold `expected_size` entries without rehashing.
+    void Reserve(std::size_t expected_size) {
+        if (expected_size == 0) return;
+        const std::size_t max_capacity = slots_.max_size();
+        std::size_t capacity = slots_.empty() ? 16 : slots_.size();
+        if (capacity > max_capacity) {
+            throw std::length_error("FlatPointerIndex::Reserve exceeds maximum capacity");
+        }
+        while (expected_size > (capacity / 4) * 3) {
+            if (capacity > max_capacity / 2) {
+                throw std::length_error("FlatPointerIndex::Reserve exceeds maximum capacity");
+            }
+            capacity *= 2;
+        }
+        if (capacity > slots_.size()) {
+            rehash(capacity);
+        }
+    }
+
 private:
     struct Slot {
         std::size_t hash;
@@ -151,13 +184,14 @@ private:
         while (slots[position].value != empty) position = (position + 1) & mask;
         return position;
     }
-    void grow() {
+    void rehash(std::size_t next_capacity) {
         const T empty = empty_;
-        std::vector<Slot> next(slots_.empty() ? 16 : 2 * slots_.size(), Slot{0, empty});
+        std::vector<Slot> next(next_capacity, Slot{0, empty});
         for (const auto& slot : slots_)
             if (slot.value != empty) next[emptySlot(next, slot.hash)] = slot;
         slots_.swap(next);
     }
+    void grow() { rehash(slots_.empty() ? 16 : 2 * slots_.size()); }
 
     T empty_;
     std::vector<Slot> slots_;
