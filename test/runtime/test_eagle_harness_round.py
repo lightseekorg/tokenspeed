@@ -38,7 +38,6 @@ import random
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
@@ -104,6 +103,9 @@ from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     LogitsProcessor,
     LogitsProcessorOutput,
+)
+from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
+    ParallelLMHead,
 )
 from tokenspeed.runtime.models.llama_eagle4 import (  # noqa: E402
     Eagle4CandidateLogitsProcessor,
@@ -879,13 +881,25 @@ def _target_logits_processor(
     processor = LogitsProcessor(
         LlamaConfig(vocab_size=VOCAB, hidden_size=HIDDEN),
         tp_rank=0,
-        tp_size=1,
-        tp_group=(0,),
+        tp_size=2,
+        tp_group=(0, 1),
         attn_tp_size=1,
         dp_lm_head_tp=False,
     )
     if vocab_sharded:
-        processor._sampled_shard_start = 0
+        head = ParallelLMHead(
+            VOCAB,
+            HIDDEN,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            tp_rank=0,
+            tp_size=2,
+            tp_group=(0, 1),
+        )
+        # A sampler that takes shards of any geometry.
+        assert processor.keep_sampled_logits_vocab_sharded(
+            head, lambda dtype, columns, tp_size: True
+        )
     processor.dp_sampling_enabled = dp_sampling
     return processor
 
@@ -918,13 +932,11 @@ def test_one_request_verifies_the_full_window_where_widths_cannot_narrow(
     drafter.draft_model_runner.mapping = Mapping(
         rank=0, world_size=attn_dp_size, attn_dp_size=attn_dp_size
     )
-    drafter.wire_target(
-        SimpleNamespace(
-            logits_processor=_target_logits_processor(
-                vocab_sharded=vocab_sharded, dp_sampling=dp_sampling
-            )
-        )
+    target = torch.nn.Module()
+    target.logits_processor = _target_logits_processor(
+        vocab_sharded=vocab_sharded, dp_sampling=dp_sampling
     )
+    drafter.wire_target(target)
     assert drafter.decode_graph_query_capacities(1) == capacities
     assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
 
