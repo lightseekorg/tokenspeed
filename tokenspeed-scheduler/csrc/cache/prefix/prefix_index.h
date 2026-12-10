@@ -854,6 +854,24 @@ public:
         return EvictionCandidate{.location = location, .metadata = evictionMetadataOf(*entry_it)};
     }
 
+    // Suspends a pinned entry from available_order (mirroring
+    // NextEvictionEpoch). Call only when no EvictionCursor over `pool` is live,
+    // since suspending extracts the entry's node from available_order.
+    void SuspendPinnedAt(const BlockPool& pool, CacheBlockLocation location) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return;
+        }
+        const CacheEntryIterator entry_it = cache_index->by_location.Find(location);
+        if (entry_it == cache_index->entries.end() || entry_it->block_ref.unique()) {
+            return;
+        }
+        if (!entry_it->available_order.Suspended()) {
+            entry_it->available_order.Suspend();
+            entry_it->unique_observer.Observe(entry_it->block_ref, restoreAvailable, &*entry_it);
+        }
+    }
+
     std::optional<CacheKey> Evict(const BlockPool& pool, CacheBlockLocation location) {
         EvictableEntry evictable = FindEvictable(pool, location);
         if (!evictable) {

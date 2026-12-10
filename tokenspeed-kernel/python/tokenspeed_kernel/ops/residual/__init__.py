@@ -698,6 +698,29 @@ def gated_residual_combine(
 # ===-----------------------------------------------------------------------===#
 
 
+def mhc_embedding(table, ids, hc_mult, vocab):
+    """Clamp integer IDs to [0,vocab), gather table rows, and initialize independent mHC streams.
+
+    Returns a contiguous [tokens,streams,width] residual and the FP32 first-stream mix.
+    """
+    if (
+        table.ndim != 2
+        or not 0 < vocab <= table.shape[0]
+        or table.shape[1] == 0
+        or ids.ndim != 1
+        or ids.dtype not in (_torch.int32, _torch.int64)
+        or ids.device != table.device
+        or hc_mult < 1
+    ):
+        raise ValueError("invalid replicated embedding table or mHC input IDs")
+    kernel = select_kernel(
+        "residual",
+        "mhc_embedding",
+        format_signature(hidden=dense_tensor_format(table.dtype)),
+    )
+    return kernel(table, ids, hc_mult, vocab)
+
+
 def mhc_init(
     hidden: _torch.Tensor, hc_mult: int
 ) -> tuple[_torch.Tensor, _torch.Tensor]:

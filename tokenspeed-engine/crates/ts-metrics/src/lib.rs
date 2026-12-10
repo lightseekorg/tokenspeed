@@ -2468,6 +2468,8 @@ pub struct DiskExecutorStats {
     pub write_bytes: f64,
     /// Jobs that failed, cumulative.
     pub failed_jobs: f64,
+    /// Bytes copied through bounce buffers, cumulative.
+    pub actual_bounce_io_bytes_total: f64,
 }
 
 /// Each Disk executor job's time on this rank, with the L3 metrics' labels.
@@ -2516,6 +2518,7 @@ pub struct DiskMetrics {
     io_bytes: Metric,
     queued_bytes: Metric,
     failed_jobs: Metric,
+    bounce_bytes: Metric,
     /// Counter totals already exported, by counter and extra labels.
     exported: HashMap<(&'static str, Vec<String>), f64>,
 }
@@ -2586,6 +2589,12 @@ impl DiskMetrics {
                 "Executor jobs that failed on this rank.",
                 &L3_LABELS,
             ),
+            bounce_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:disk_actual_bounce_io_bytes",
+                "Bytes this rank copied between caller memory and bounce buffers.",
+                &L3_LABELS,
+            ),
             exported: HashMap::new(),
         }
     }
@@ -2605,13 +2614,16 @@ impl DiskMetrics {
 
     /// Export a cumulative counter's growth since its last export.
     fn increment(&mut self, counter: &'static str, value: f64, extra: &[&str]) {
+        let first_export =
+            counter == "bounce_bytes" && !self.exported.contains_key(&(counter, Vec::new()));
         let delta = counter_growth(&mut self.exported, counter, value, extra);
-        if delta > 0.0 {
+        if delta > 0.0 || first_export {
             let metric = match counter {
                 "blocks" => &self.blocks,
                 "expirations" => &self.expirations,
                 "io_bytes" => &self.io_bytes,
                 "failed_jobs" => &self.failed_jobs,
+                "bounce_bytes" => &self.bounce_bytes,
                 _ => unreachable!("a Disk counter"),
             };
             metric.inc(&self.label_values(extra), delta);
@@ -2645,6 +2657,7 @@ impl DiskMetrics {
         self.increment("io_bytes", io.read_bytes, &["read"]);
         self.increment("io_bytes", io.write_bytes, &["write"]);
         self.increment("failed_jobs", io.failed_jobs, &[]);
+        self.increment("bounce_bytes", io.actual_bounce_io_bytes_total, &[]);
         for (state, value) in [
             ("queued_read", io.queued_read_bytes),
             ("queued_write", io.queued_write_bytes),

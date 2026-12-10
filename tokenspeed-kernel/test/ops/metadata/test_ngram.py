@@ -92,7 +92,7 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
         lengths.cumsum(0),
         tail,
         needs_seed,
-        ids,
+        ids[:total] if uniform else ids,
         previous,
         mask,
     ]
@@ -128,7 +128,10 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
             expected_mask[start + local] = 0 <= ids[start + local] < vocab
         start += int(lengths[row])
     uniform_length = max_length if uniform else 0
-    prepare_ngram_inputs(*gpu, prefix, hashes, total, vocab, uniform_length, params)
+    bounded = torch.empty_like(gpu[8][:total])
+    prepare_ngram_inputs(
+        *gpu, prefix, hashes, total, vocab, uniform_length, params, bounded_ids=bounded
+    )
     if graph:
         # Capture different token IDs so replay must read the refreshed inputs.
         gpu[8].fill_(-1)
@@ -136,14 +139,24 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
         capture = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
         with backend.graph(capture):
             prepare_ngram_inputs(
-                *gpu, prefix, hashes, total, vocab, uniform_length, params
+                *gpu,
+                prefix,
+                hashes,
+                total,
+                vocab,
+                uniform_length,
+                params,
+                bounded_ids=bounded,
             )
         for target, source in zip(gpu, inputs):
             target.copy_(source)
         hashes.fill_(-1)
         prefix.fill_(-2)
+        bounded.fill_(-3)
         capture.replay()
     for actual, expected in [
+        (bounded, ids[:total].clamp(0, vocab - 1)),
+        (gpu[8], inputs[8]),
         (gpu[6], tail),
         (gpu[7], needs_seed),
         (prefix, expected_prefix),
