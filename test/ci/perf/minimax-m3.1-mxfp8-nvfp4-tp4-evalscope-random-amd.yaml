@@ -50,14 +50,15 @@ perf:
   # 8K input = 5,734 shared-prefix + 2,458 random tokens; force 1K output.
   # Warm the shared prefix once, outside the collector's input_8k directory.
   command: >-
-    set -euo pipefail;
+    set -eu;
     OUTPUTS_DIR=$PWD/.ci-artifacts/published/minimax-random-perf;
     rm -rf "$OUTPUTS_DIR";
     mkdir -p "$OUTPUTS_DIR";
     export TOKENIZER_PATH=$OUTPUTS_DIR/tokenizer &&
     python3 -c 'import os; from transformers import AutoTokenizer; AutoTokenizer.from_pretrained("MiniMaxAI/MiniMax-M3.1-Flash", revision="ce7f4df87d2e05262f5775f373dac4772f134041", trust_remote_code=True).save_pretrained(os.environ["TOKENIZER_PATH"])';
     for POINT in 'warmup 1 1 0 1 0' 'input_8k/c8 8 64 2458 1024 80000' 'input_8k/c64 64 256 2458 1024 640000'; do
-    read -r NAME CONC NUMBER SUFFIX OUTPUT_LEN OFFSET <<< "$POINT";
+    set -- $POINT;
+    NAME=$1; CONC=$2; NUMBER=$3; SUFFIX=$4; OUTPUT_LEN=$5; OFFSET=$6;
     /tmp/evalscope-perf/bin/evalscope perf
     --model MiniMaxAI/MiniMax-M3.1-Flash
     --url http://127.0.0.1:8000/v1/completions
