@@ -432,6 +432,7 @@ class Envs:
     # "uniform" routes each token to a fixed random set of experts, so dummy
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
+    TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.

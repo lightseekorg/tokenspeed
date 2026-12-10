@@ -78,7 +78,10 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
-    from tokenspeed.runtime.layers.logits_processor import prepare_logits_communication
+    from tokenspeed.runtime.layers.logits_processor import (
+        prepare_logits_communication,
+        prepare_logits_exchanges,
+    )
 
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -97,7 +100,15 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         width = _HEADS_LOCAL * _DIM
         channels = degree * width
         model = _head_model(group, channels, device)
+        prepare_logits_exchanges(model, max_tokens=_MAX_ROWS)
+        processor = model.logits_processor
+        assert (
+            processor._dist_argmax_state is processor._LOGITS_DIST_ARGMAX_UNINITIALIZED
+        )
+        # Startup prepares before KV sizing and again after sampling is wired.
+        allocated = torch.cuda.memory_allocated(device)
         prepare_logits_communication(model, max_tokens=_MAX_ROWS)
+        assert torch.cuda.memory_allocated(device) == allocated
         # A second layer of the same width shares the prepared exchange.
         assert prepare_shard_exchange(group, channels, _MAX_ROWS, torch.bfloat16)
         nccl = backend.nccl
@@ -235,6 +246,24 @@ def _memory_worker(rank, rendezvous):
     )
     group = (0, 1)
     process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    barrier_group = dist.new_group(backend="gloo")
+    # NCCL keeps a barrier scalar outside the managed communication storage.
+    dist.barrier()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+    def ordinary_bytes():
+        segments = [
+            segment
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == rank and tuple(segment["segment_pool_id"]) == (0, 0)
+        ]
+        return tuple(
+            sum(segment[key] for segment in segments)
+            for key in ("total_size", "allocated_size")
+        )
+
+    baseline = ordinary_bytes()
     backend = AutoBackend()
     set_global_backend(backend)
     saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
@@ -263,16 +292,12 @@ def _memory_worker(rank, rendezvous):
     ]
     for cycle in range(3):
         snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
-        dist.barrier()
+        # NCCL's barrier retains a device scalar in the ordinary allocator.
+        dist.barrier(group=barrier_group)
         torch.cuda.synchronize()
         saver.pause(tag="weights")
         torch.cuda.empty_cache()
-        ordinary = sum(
-            segment["total_size"]
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == rank and tuple(segment["segment_pool_id"]) == (0, 0)
-        )
-        assert ordinary == 0, ordinary
+        assert ordinary_bytes() == baseline
         saver.resume(tag="weights")
         for tensor, address, contents in snapshots:
             assert tensor.data_ptr() == address

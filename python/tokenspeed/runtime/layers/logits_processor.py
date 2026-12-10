@@ -165,17 +165,16 @@ def _dist_argmax_vetoed() -> bool:
     )
 
 
-def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
-    """Prepare head communication for up to ``max_tokens`` local logits rows.
+def prepare_logits_exchanges(model: nn.Module, *, max_tokens: int) -> None:
+    """Budget gate-independent head exchanges before KV-cache sizing.
 
-    Traverse the loaded model after shared heads and sampling configuration
-    are wired. Nested language models and draft models use the same boundary;
-    models without a logits processor have no communication to prepare.
+    Args:
+        model: Loaded target or draft, including nested language models.
+        max_tokens: Maximum local logits rows exchanged in a decode step.
     """
     for owner in model.modules():
         processor = owner._modules.get("logits_processor")
         if isinstance(processor, LogitsProcessor):
-            processor.prepare_communication(owner.lm_head)
             if processor.dp_lm_head_tp and processor._row_replicas == 1:
                 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
                     initialize_communication,
@@ -190,6 +189,23 @@ def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
                         torch.bfloat16,
                     )
                 )
+
+
+def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
+    """Prepare exchanges and argmax after the sampling configuration is wired.
+
+    Args:
+        model: Loaded target or draft, including nested language models.
+        max_tokens: Maximum local logits rows exchanged in a decode step.
+
+    Exchanges prepared before KV sizing reuse their storage. Argmax state
+    is resolved only after sampling determines whether it will be used.
+    """
+    prepare_logits_exchanges(model, max_tokens=max_tokens)
+    for owner in model.modules():
+        processor = owner._modules.get("logits_processor")
+        if isinstance(processor, LogitsProcessor):
+            processor.prepare_communication(owner.lm_head)
 
 
 class VocabParallelArgmax:
