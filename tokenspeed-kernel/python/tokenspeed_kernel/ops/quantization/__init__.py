@@ -104,7 +104,7 @@ def rmsnorm_quantize_fp8_group32(
     weight: torch.Tensor,
     eps: float,
     *,
-    scale_layout: Literal["canonical", "swizzled", "packed"],
+    scale_layout: Literal["canonical", "swizzled", "packed", "packed_int16"],
     return_normalized: bool,
     override: str | None,
     solution: str | None,
@@ -124,7 +124,8 @@ def rmsnorm_quantize_fp8_group32(
             only one a caller can select rows of. ``"swizzled"`` is
             FlashInfer's F8_128x4 layout, which ``mm(prepacked_scales=True)``
             reads without repacking. ``"packed"`` is the MN-major int32 layout
-            ``fp8_projection`` reads, and needs K divisible by 128.
+            ``fp8_projection`` reads, and needs K divisible by 128. Ascend packed_int16
+            uses two UE8M0 bytes per word, [M, K/64] with strides (1, M).
         return_normalized: When ``False``, omit allocating and writing the BF16
             normalized tensor and return ``None`` in its slot.
         override: Optional exact registered kernel name.
@@ -156,7 +157,18 @@ def rmsnorm_quantize_fp8_group32(
             "quantization",
             "rmsnorm_fp8_group32_ue8m0",
             signature,
-            traits={},
+            traits=(
+                {
+                    "ascend_tile_norm_geometry": (
+                        x.ndim == 2
+                        and 0 < x.shape[-1] <= 32768
+                        and x.shape[-1] % 128 == 0
+                        and scale_layout in ("canonical", "packed_int16")
+                    )
+                }
+                if x.device.type == "npu"
+                else {}
+            ),
             override=override,
             solution=solution,
         )
@@ -969,6 +981,7 @@ def rmsnorm_nvfp4_quant(
 
 
 # Backend registration (side-effect imports).
+import tokenspeed_kernel.ops.quantization.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.quantization.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.quantization.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.quantization.gluon  # noqa: E402,F401
