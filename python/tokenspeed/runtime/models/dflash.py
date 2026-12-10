@@ -728,13 +728,17 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         )
         return hidden_states
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         """Prepare the fusions of the draft's layer boundaries, before cache
         sizing and graph capture: the draft's own reduce + norm, then the
         fused all-reduce + norm's workspace over the draft's groups.
 
         Args:
             max_num_tokens: Most rows a forward carries.
+            wait_timeout_ns: Bound on the prepared kernels' in-kernel waits,
+                before the process groups' timeout; unused.
 
         Returns:
             Whether the draft prepared anything.

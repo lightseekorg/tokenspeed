@@ -494,7 +494,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
     target = SimpleNamespace(
         model=SimpleNamespace(),
         prepare_multimodal_runtime=lambda: None,
-        prepare_communication_runtime=lambda _tokens: None,
+        prepare_communication_runtime=lambda _tokens, wait_timeout_ns: None,
     )
     built = SimpleNamespace(
         attn_backend=None,
@@ -555,6 +555,8 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         # Read by communication.prepare: no quantized prefill all-reduce here.
         allreduce_quantization="none",
         chunked_prefill_size=8192,
+        # Read by communication.prepare: the default process group timeout.
+        distributed_timeout_seconds=None,
         attention_backend=None,
         drafter_attention_backend=None,
         disable_cudagraph_memory_reserve=False,

@@ -2108,7 +2108,7 @@ def test_communication_fallback_frees_the_column_split_down_copy() -> None:
     )
 
     prepared = MuseSparkForConditionalGeneration.prepare_communication_runtime(
-        owner, 8192
+        owner, 8192, wait_timeout_ns=1770 * 10**9
     )
 
     assert prepared is False
@@ -2129,7 +2129,9 @@ def test_decode_monokernels_without_iris_fail_startup_with_the_cause() -> None:
     )
 
     with pytest.raises(RuntimeError, match="Iris collectives are not prepared"):
-        MuseSparkForConditionalGeneration.prepare_communication_runtime(owner, 8192)
+        MuseSparkForConditionalGeneration.prepare_communication_runtime(
+            owner, 8192, wait_timeout_ns=1770 * 10**9
+        )
 
 
 @pytest.mark.parametrize(
@@ -2175,7 +2177,9 @@ def test_heads_all_to_all_without_iris_fails_startup_with_the_cause() -> None:
         ),
     )
     with pytest.raises(RuntimeError, match="needs Muse Spark's Iris owned-row prefill"):
-        MuseSparkForConditionalGeneration.prepare_communication_runtime(owner, 8192)
+        MuseSparkForConditionalGeneration.prepare_communication_runtime(
+            owner, 8192, wait_timeout_ns=1770 * 10**9
+        )
 
 
 def test_int8_payload_without_iris_fails_startup_with_the_cause(
@@ -2196,7 +2200,9 @@ def test_int8_payload_without_iris_fails_startup_with_the_cause(
         ),
     )
     with pytest.raises(RuntimeError, match="needs Muse Spark's Iris owned-row prefill"):
-        MuseSparkForConditionalGeneration.prepare_communication_runtime(owner, 8192)
+        MuseSparkForConditionalGeneration.prepare_communication_runtime(
+            owner, 8192, wait_timeout_ns=1770 * 10**9
+        )
 
 
 @requires_gpu

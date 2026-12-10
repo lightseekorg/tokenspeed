@@ -344,7 +344,9 @@ class KimiK3NextNForCausalLM(nn.Module):
             dp_lm_head_tp=False,
         )
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         routed_hidden_size = (
             self.config.routed_expert_hidden_size
             if self.config.routed_expert_hidden_size is not None
@@ -544,8 +546,12 @@ class KimiK3ForConditionalGenerationNextN(nn.Module):
         self.logits_processor = self.language_model.logits_processor
         self.lm_head = self.language_model.lm_head
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
-        return self.language_model.prepare_communication_runtime(max_num_tokens)
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
+        return self.language_model.prepare_communication_runtime(
+            max_num_tokens, wait_timeout_ns=wait_timeout_ns
+        )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.language_model.get_input_embeddings()

@@ -29,8 +29,9 @@ Before a block-write layer each rank's sums land in its rows of the snapshot
 slot, as the all-reduce and the snapshot copy leave them. A launch that takes
 the partial's row windows as every rank signals them must match one launch on
 the complete partial, and must wait for its own round's windows when signals
-of a round whose launch never ran are still in place; when no rank signals,
-its bounded wait stops the process. The row gather must
+of a round whose launch never ran are still in place, and when rounds pass
+2**32 or wrap; when no rank signals, or a peer never launches, its bounded
+waits stop the process. The row gather must
 return every rank's rows. Under load (many rows per CTA at
 capacity, 12 sources), every rank's copy of the mix must stay the mix of the
 residual rows the ranks kept, launch after launch, without the column blocks
@@ -348,7 +349,7 @@ def test_row_junction_keeps_the_bits_of_the_all_reduce_and_attn_res(
             *weights,
             EPS,
             scatter_columns=scatter,
-            window_rows=None,
+            window_round=None,
         )
         torch.cuda.synchronize()
         dist.barrier()
@@ -409,7 +410,7 @@ def test_row_junction_writes_the_block_snapshot(group, junction, rows, sources):
         *weights,
         EPS,
         scatter_columns=False,
-        window_rows=None,
+        window_round=None,
     )
     torch.cuda.synchronize()
     dist.barrier()
@@ -420,6 +421,22 @@ def test_row_junction_writes_the_block_snapshot(group, junction, rows, sources):
     expected[valid, first : first + count] = reduced[first : first + count]
     _agree(_same_bits(written, expected), f"snapshots at {what}")
     _agree(_same_bits(hidden, mixed), f"mix at {what}")
+
+
+def _store_windows(junction, staged, partial, window_rows, late=False):
+    """Open a round and store ``partial`` into ``staged`` window by window, signalling each; ``late`` first sleeps."""
+    rows = partial.shape[0]
+    share = -(-rows // AttnResRowJunction.RANKS)
+    window_round = junction.window_open(window_rows)
+    if late:
+        torch.cuda._sleep(40_000_000)
+    for window in range(-(-share // window_rows)):
+        for owner in range(AttnResRowJunction.RANKS):
+            begin = min(owner * share + window * window_rows, rows)
+            end = min(owner * share + min((window + 1) * window_rows, share), rows)
+            staged[begin:end] = partial[begin:end]
+        junction.window_ready(window_round, window)
+    return window_round
 
 
 @pytest.mark.parametrize("rows", [8113, CAPACITY])
@@ -450,30 +467,19 @@ def test_windows_landing_beside_the_launch_keep_its_bits(
     staged = multimem_stage(torch.zeros_like(partial), group.group_name)
     torch.cuda.synchronize()
     dist.barrier()
-    main = torch.cuda.current_stream()
-    junction.window_open()
-    for window in range(-(-share // window_rows)):
-        for owner in range(AttnResRowJunction.RANKS):
-            begin = min(owner * share + window * window_rows, rows)
-            end = min(owner * share + min((window + 1) * window_rows, share), rows)
-            staged[begin:end] = partial[begin:end]
-        junction.window_ready(window)
-    # Enqueued last, as the windows' kernels must load before it spins.
-    with torch.cuda.stream(junction.stream):
-        junction.stream.wait_event(junction.started)
-        hidden = junction(
-            staged,
-            multimem_multicast_address(staged, group.group_name),
-            layer,
-            has_delta,
-            blocks,
-            sources - 1,
-            *weights,
-            EPS,
-            scatter_columns=True,
-            window_rows=window_rows,
-        )
-    main.wait_stream(junction.stream)
+    window_round = _store_windows(junction, staged, partial, window_rows)
+    hidden = junction(
+        staged,
+        multimem_multicast_address(staged, group.group_name),
+        layer,
+        has_delta,
+        blocks,
+        sources - 1,
+        *weights,
+        EPS,
+        scatter_columns=True,
+        window_round=window_round,
+    )
     torch.cuda.synchronize()
     dist.barrier()
     what = (
@@ -498,8 +504,6 @@ def test_signals_of_a_round_without_its_launch_satisfy_no_later_launch(
     """A launch waits for its own round's windows, though a round whose launch never ran signalled them all."""
     rows, sources = 8113, 2
     window_rows = junction.window_rows(rows)
-    share = -(-rows // AttnResRowJunction.RANKS)
-    windows = -(-share // window_rows)
     blocks, prefix, weights, partial = _inputs(rows, sources, 77, 24)
     residual, mixed = _reference(
         group.group_name, partial, prefix, blocks, weights, True
@@ -507,25 +511,59 @@ def test_signals_of_a_round_without_its_launch_satisfy_no_later_launch(
     first, count = AttnResRowJunction.owned_rows(rows, dist.get_rank())
     staged = multimem_stage(partial, group.group_name)
     # A round whose launch never runs: its first windows signalled over a complete partial.
-    junction.window_open()
+    stale = junction.window_open(window_rows)
     for window in range(signalled):
-        junction.window_ready(window)
+        junction.window_ready(stale, window)
     torch.cuda.synchronize()
     dist.barrier()
     # The next round's rows land late, after its launch started: NaN until then.
     staged.fill_(float("nan"))
     layer = prefix[first : first + count].clone()
-    main = torch.cuda.current_stream()
-    junction.window_open()
-    torch.cuda._sleep(40_000_000)
-    for window in range(windows):
-        for owner in range(AttnResRowJunction.RANKS):
-            begin = min(owner * share + window * window_rows, rows)
-            end = min(owner * share + min((window + 1) * window_rows, share), rows)
-            staged[begin:end] = partial[begin:end]
-        junction.window_ready(window)
-    with torch.cuda.stream(junction.stream):
-        junction.stream.wait_event(junction.started)
+    window_round = _store_windows(junction, staged, partial, window_rows, late=True)
+    hidden = junction(
+        staged,
+        multimem_multicast_address(staged, group.group_name),
+        layer,
+        True,
+        blocks,
+        sources - 1,
+        *weights,
+        EPS,
+        scatter_columns=False,
+        window_round=window_round,
+    )
+    torch.cuda.synchronize()
+    dist.barrier()
+    what = f"after a round of {signalled} signalled windows without its launch"
+    _agree(_same_bits(layer, residual[first : first + count]), f"residual {what}")
+    _agree(_same_bits(hidden, mixed), f"mix {what}")
+
+
+@pytest.mark.parametrize(
+    "seed, rounds",
+    [(2**32 - 2, (2**32 - 1, 2**32, 2**32 + 1)), (-2, (-1, 1, 2))],
+)
+def test_rounds_past_32_bits_and_past_a_wrap_wait_for_their_own_windows(
+    group, junction, seed, rounds
+):
+    """Every rank's round seeded below 2**32, or below the 64-bit wrap that skips 0: each launch still waits for its windows."""
+    rows, sources = 8113, 2
+    window_rows = junction.window_rows(rows)
+    blocks, prefix, weights, partial = _inputs(rows, sources, 91, 24)
+    residual, mixed = _reference(
+        group.group_name, partial, prefix, blocks, weights, True
+    )
+    first, count = AttnResRowJunction.owned_rows(rows, dist.get_rank())
+    staged = multimem_stage(partial, group.group_name)
+    junction.ready[-1:].fill_(seed)
+    # A round truncated to 32 bits, or a wrap onto 0, would find these slots already signalled.
+    for launch, decoy in enumerate((0, 0, 1)):
+        junction.ready[:-1].fill_(decoy)
+        torch.cuda.synchronize()
+        dist.barrier()
+        staged.fill_(float("nan"))
+        layer = prefix[first : first + count].clone()
+        window_round = _store_windows(junction, staged, partial, window_rows, late=True)
         hidden = junction(
             staged,
             multimem_multicast_address(staged, group.group_name),
@@ -536,18 +574,20 @@ def test_signals_of_a_round_without_its_launch_satisfy_no_later_launch(
             *weights,
             EPS,
             scatter_columns=False,
-            window_rows=window_rows,
+            window_round=window_round,
         )
-    main.wait_stream(junction.stream)
-    torch.cuda.synchronize()
-    dist.barrier()
-    what = f"after a round of {signalled} signalled windows without its launch"
-    _agree(_same_bits(layer, residual[first : first + count]), f"residual {what}")
-    _agree(_same_bits(hidden, mixed), f"mix {what}")
+        torch.cuda.synchronize()
+        dist.barrier()
+        what = f"launch {launch} after round {seed}"
+        _agree(int(junction.ready[-1].item()) == rounds[launch], f"round of {what}")
+        _agree(
+            _same_bits(layer, residual[first : first + count]), f"residual of {what}"
+        )
+        _agree(_same_bits(hidden, mixed), f"mix of {what}")
 
 
-def _wait_for_windows_never_signalled() -> None:
-    """One rank of eight: a launch waits for a round no rank signals; its bounded wait must trap."""
+def _wait_for_what_never_comes(missing: str) -> None:
+    """One rank of eight: a launch waits for windows no rank signals, or for rank 7, which signals all but never launches."""
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=5))
@@ -557,7 +597,18 @@ def _wait_for_windows_never_signalled() -> None:
     blocks, prefix, weights, partial = _inputs(rows, 2, 5, 0)
     first, count = AttnResRowJunction.owned_rows(rows, dist.get_rank())
     staged = multimem_stage(partial, world.group_name)
-    junction.window_open()
+    torch.cuda.synchronize()
+    dist.barrier()
+    window_rows = junction.window_rows(rows)
+    if missing == "windows":
+        window_round = junction.window_open(window_rows)
+    else:
+        window_round = _store_windows(junction, staged, partial, window_rows)
+        if dist.get_rank() == 7:
+            torch.cuda.synchronize()
+            # Outlives its peers' bound, then leaves without tearing anything down.
+            time.sleep(20)
+            os._exit(0)
     junction(
         staged,
         multimem_multicast_address(staged, world.group_name),
@@ -568,24 +619,25 @@ def _wait_for_windows_never_signalled() -> None:
         *weights,
         EPS,
         scatter_columns=False,
-        window_rows=junction.window_rows(rows),
+        window_round=window_round,
     )
     torch.cuda.synchronize()
 
 
-def test_a_launch_whose_windows_never_land_stops_the_process(group):
-    """A missing producer gives a GPU error within the wait's bound, not a hang."""
+@pytest.mark.parametrize("missing", ["windows", "launch"])
+def test_a_launch_waiting_for_what_never_comes_stops_the_process(group, missing):
+    """A missing producer or a peer that never launches gives a GPU error within the bound, not a hang."""
     code = (
         "import importlib.util; "
         f"spec = importlib.util.spec_from_file_location('rows', {__file__!r}); "
         "module = importlib.util.module_from_spec(spec); "
         "spec.loader.exec_module(module); "
-        "module._wait_for_windows_never_signalled()"
+        f"module._wait_for_what_never_comes({missing!r})"
     )
     # The child forms its own eight-rank group beside this module's, its rank 0 hosting the store.
     env = dict(
         os.environ,
-        MASTER_PORT=str(int(os.environ["MASTER_PORT"]) + 2),
+        MASTER_PORT=str(int(os.environ["MASTER_PORT"]) + 2 + (missing == "launch")),
         TORCHELASTIC_USE_AGENT_STORE="False",
     )
     child = subprocess.run(
@@ -595,12 +647,14 @@ def test_a_launch_whose_windows_never_land_stops_the_process(group):
         text=True,
         timeout=300,
     )
+    trapped = child.returncode != 0 and any(
+        error in child.stderr
+        for error in ("unspecified launch failure", "illegal instruction")
+    )
+    # The rank that never launches leaves cleanly; every rank that waits traps.
+    absent = missing == "launch" and dist.get_rank() == 7
     _agree(
-        child.returncode != 0
-        and any(
-            error in child.stderr
-            for error in ("unspecified launch failure", "illegal instruction")
-        ),
+        child.returncode == 0 if absent else trapped,
         f"a trap of the wait (exit {child.returncode}: {child.stderr[-300:]})",
     )
 
@@ -663,7 +717,7 @@ def test_every_rank_keeps_every_mixed_row_under_load(
             *weights,
             EPS,
             scatter_columns=variant == "columns",
-            window_rows=None,
+            window_round=None,
         )
         torch.cuda.synchronize()
         dist.barrier()

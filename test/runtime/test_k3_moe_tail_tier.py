@@ -168,14 +168,16 @@ def test_model_prepares_routed_workspace_at_serving_limit(monkeypatch):
     )
     monkeypatch.setattr(kimi_k3, "prepare_k3_all_reduce_buffers", lambda **kw: False)
     monkeypatch.setitem(kimi_k3.global_server_args_dict, "max_num_seqs", 64)
-    assert kimi_k3.KimiLinearForCausalLM.prepare_communication_runtime(owner, 32768)
+    assert kimi_k3.KimiLinearForCausalLM.prepare_communication_runtime(
+        owner, 32768, wait_timeout_ns=1770 * 10**9
+    )
     layers[0].block_sparse_moe.comm.prepare.assert_called_once_with(32768)
     layers[1].block_sparse_moe.comm.prepare.assert_not_called()
     # Layers share the o-projection staging; the first prepares it.
     layers[0].k3_comm.prepare_staged_projection.assert_called_once_with(32768)
     layers[1].k3_comm.prepare_staged_projection.assert_not_called()
     # The row junctions reduce what that staging holds.
-    layers[0].k3_comm.prepare_row_junction.assert_called_once_with()
+    layers[0].k3_comm.prepare_row_junction.assert_called_once_with(1770 * 10**9)
     layers[1].k3_comm.prepare_row_junction.assert_not_called()
     # The AttnRes junction mailboxes hold the decode rows only.
     decode_rows = (
@@ -370,45 +372,6 @@ def test_row_sharded_residual_injects_the_row_junction_columns(monkeypatch):
     assert not comm.row_columns_ready
 
 
-def test_up_proj_inject_ar_stores_the_latent_up_in_the_junction_windows(monkeypatch):
-    """The latent up's GEMM stores the windows the next mix's row junction takes as they land."""
-    comm = _shared_output_comm()
-    comm.up_proj = SimpleNamespace(
-        shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
-    )
-    monkeypatch.setattr(mod.K3MoeTailComm, "_multimem_group_name", "moe_tp8")
-    m = 2047
-    latent = torch.ones(m, 3, dtype=torch.bfloat16)
-    shared = torch.ones(m, 16, dtype=torch.bfloat16)
-    blocks = torch.zeros(4, m, 16)
-    weights = tuple(torch.full((16,), float(i)) for i in range(3))
-    next_mix = SimpleNamespace(
-        block_residual=blocks,
-        num_valid_blocks=3,
-        res_weight=weights[0],
-        rms_weight=weights[1],
-        out_norm_weight=weights[2],
-        eps=1e-5,
-        out_norm_eps=1e-5,
-        block_write_idx=-1,
-    )
-    windows = SimpleNamespace(project=Mock())
-    row_windows = Mock(return_value=windows)
-    mix_rows = Mock(return_value=(torch.zeros(256, 16), torch.zeros(m, 16)))
-    monkeypatch.setattr(mod.K3AttnComm, "row_windows", row_windows)
-    monkeypatch.setattr(mod.K3AttnComm, "mix_rows", mix_rows)
-    comm.up_proj_inject_ar(latent, shared, None, attention_mix=None, next_mix=next_mix)
-    assert row_windows.call_args.args[0].data_ptr() == shared.data_ptr()
-    assert row_windows.call_args.args[1:] == (4,)
-    assert row_windows.call_args.kwargs == dict(eps=1e-5, out_norm_eps=1e-5)
-    # The windows store the product into this rank's column block; nothing else adds it.
-    args, kwargs = windows.project.call_args
-    assert args[0] is latent and args[1] is comm.up_proj.weight
-    assert args[2].data_ptr() == shared[:, 4:6].data_ptr() and args[2].shape == (m, 2)
-    assert kwargs == dict(accumulate=True) and torch.all(shared == 1)
-    assert mix_rows.call_args.kwargs["windows"] is windows
-
-
 @pytest.mark.parametrize("served", [False, True])
 @pytest.mark.parametrize("block_write_idx", [-1, 3])
 def test_up_proj_inject_ar_applies_the_next_mix_as_a_row_junction(
@@ -451,7 +414,7 @@ def test_up_proj_inject_ar_applies_the_next_mix_as_a_row_junction(
         block_write_idx=block_write_idx,
         residual_is_sharded=False,
         scatter_columns=False,
-        windows=None,
+        window_round=None,
     )
     if served:
         assert output == (rows, hidden, None)

@@ -503,7 +503,10 @@ def test_the_draft_arms_the_fused_all_reduce_norm_once_per_group(
             dflash_module, "prepare_all_reduce_fusion", return_value=prepared
         ) as prepare,
     ):
-        assert model.prepare_communication_runtime(512) is armed
+        assert (
+            model.prepare_communication_runtime(512, wait_timeout_ns=1770 * 10**9)
+            is armed
+        )
 
     assert prepare.call_args_list == (
         [mock.call(group, 7168, 2048)] if ranks > 1 and layers > 0 else []

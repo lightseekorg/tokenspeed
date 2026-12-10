@@ -958,7 +958,7 @@ def test_k31_layers_take_the_attention_iris_state(
     monkeypatch.setattr(
         kimi_k3.KimiK3ForConditionalGeneration,
         "prepare_communication_runtime",
-        lambda self, max_num_tokens: True,
+        lambda self, max_num_tokens, wait_timeout_ns: True,
     )
     attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
     other = SimpleNamespace()
@@ -978,7 +978,9 @@ def test_k31_layers_take_the_attention_iris_state(
             ]
         )
     )
-    assert model.prepare_communication_runtime(8192) is True
+    assert (
+        model.prepare_communication_runtime(8192, wait_timeout_ns=1770 * 10**9) is True
+    )
     assert attention.topk_iris_state is state
     assert not hasattr(other, "topk_iris_state")
 

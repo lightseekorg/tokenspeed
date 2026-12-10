@@ -151,16 +151,16 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
     draft.config = config
     draft.model = SimpleNamespace(decoder=SimpleNamespace(block_sparse_moe=moe()))
 
-    assert target.prepare_communication_runtime(128)
+    assert target.prepare_communication_runtime(128, wait_timeout_ns=1770 * 10**9)
     state = K3AttnComm.iris_states[mapping.moe.tp_ep_group]
     for layer in layers:
         assert layer.k3_comm.iris_state is state
         assert layer.block_sparse_moe.iris_state is state
     prepare_tail.assert_called_once_with(128)
-    assert draft.prepare_communication_runtime(8)
+    assert draft.prepare_communication_runtime(8, wait_timeout_ns=1770 * 10**9)
     assert draft.model.decoder.block_sparse_moe.iris_state is state
-    assert target.prepare_communication_runtime(128)
-    assert draft.prepare_communication_runtime(4)
+    assert target.prepare_communication_runtime(128, wait_timeout_ns=1770 * 10**9)
+    assert draft.prepare_communication_runtime(4, wait_timeout_ns=1770 * 10**9)
     assert draft.model.decoder.block_sparse_moe.iris_state is state
     assert prepare.call_count == 1
     assert prepare_tail.call_args_list == [call(128), call(128)]
@@ -659,8 +659,7 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
     monkeypatch.setattr(
         module, "current_platform", lambda: SimpleNamespace(is_cdna4=is_cdna4)
     )
-    # Off gfx950 a publication record is the projection's row windows, here none.
-    published = object() if is_cdna4 else None
+    published = object()
     result = comm.mix_for_moe(
         partial,
         None,
@@ -673,6 +672,7 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
         num_valid_blocks=4,
         residual_is_sharded=False,
         published=published,
+        window_round=None,
         defer_gather=True,
     )
     if eligible:
@@ -1004,8 +1004,8 @@ def _recording_row_junction(rank):
             self.hidden_size, self.max_rows, self.rank = 7168, 8192, rank
             self.calls = []
 
-        def __call__(self, *args, scatter_columns, window_rows):
-            self.calls.append((args, scatter_columns, window_rows))
+        def __call__(self, *args, scatter_columns, window_round):
+            self.calls.append((args, scatter_columns, window_round))
             return "hidden"
 
     return RecordingRowJunction()
@@ -1046,13 +1046,13 @@ def test_the_row_junction_keeps_this_rank_rows(monkeypatch, case):
         block_write_idx=4 if case == "block_write" else -1,
         residual_is_sharded=case == "sharded",
         scatter_columns=case == "full",
-        windows=None,
+        window_round=None,
     )
     if case == "eps":
         assert mixed is None and not junction.calls
         return
-    args, scatter, window_rows = junction.calls[0]
-    assert window_rows is None
+    args, scatter, window_round = junction.calls[0]
+    assert window_round is None
     residual = args[2]
     assert mixed == (residual, "hidden")
     assert residual.shape == (255, 7168)
@@ -1086,18 +1086,18 @@ def test_the_row_junction_mixes_at_most_its_sources(monkeypatch):
         block_write_idx=-1,
         residual_is_sharded=False,
         scatter_columns=False,
-        windows=None,
+        window_round=None,
     )
     assert mixed is None and not K3AttnComm.row_junction.calls
 
 
 def test_the_row_junction_takes_every_windowed_partial(monkeypatch):
     """Windows were signalled to every rank, so a junction that would decline them fails instead."""
-    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm, RowWindows
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm, RowWindowRound
 
     monkeypatch.setattr(K3AttnComm, "row_junction", _recording_row_junction(0))
     partial = torch.empty((8192, 7168), dtype=torch.bfloat16)
-    windows = RowWindows(partial, 318, 4, Mock())
+    window_round = RowWindowRound(318, torch.cuda.Event())
     with pytest.raises(ValueError, match="must take the windows"):
         K3AttnComm.mix_rows(
             partial,
@@ -1110,7 +1110,7 @@ def test_the_row_junction_takes_every_windowed_partial(monkeypatch):
             block_write_idx=-1,
             residual_is_sharded=False,
             scatter_columns=False,
-            windows=windows,
+            window_round=window_round,
         )
     assert not K3AttnComm.row_junction.calls
 
@@ -1147,17 +1147,17 @@ def test_prepare_row_junction(monkeypatch, staged, attn_tp, moe_tp, moe_ep, prep
             self.max_rows = max_rows
 
     monkeypatch.setattr(module, "AttnResRowJunction", BuiltJunction)
-    assert comm.prepare_row_junction() == prepared
+    assert comm.prepare_row_junction(1770 * 10**9) == prepared
     if not prepared:
         assert not built and module.K3AttnComm.row_junction is None
         return
-    # Window waits end 30 s before the default process group timeout.
+    # The junction's waits take the bound the caller passes.
     assert built == [("tp", 8192, 7168, 1770 * 10**9)]
     # Later layers share the buffers; a wider staging buffer cannot grow them.
-    assert comm.prepare_row_junction() and len(built) == 1
+    assert comm.prepare_row_junction(1770 * 10**9) and len(built) == 1
     monkeypatch.setattr(module.K3AttnComm, "staged_projection", ("tp", 16384))
     with pytest.raises(RuntimeError, match="Cannot grow"):
-        comm.prepare_row_junction()
+        comm.prepare_row_junction(1770 * 10**9)
 
 
 if __name__ == "__main__":

@@ -83,11 +83,11 @@ struct RowsJunctionArgs {
   int block_stride_m;
   int block_stride_r;
   float rms_eps;
-  const unsigned* ready;         // this rank's window signals [windows, ranks], or null for rows ready at launch
-  const unsigned* round;         // the round of windows the producer stream opened before this launch
+  const unsigned long long* ready;  // this rank's window signals [windows, ranks], or null for rows ready at launch
+  const unsigned long long* round;  // the round of windows the producer stream opened before this launch
   int window_rows;               // rows of each window of a rank's share
   int windows;                   // windows of a rank's share
-  unsigned long long timeout_ns;  // bound of each window wait, past which the kernel traps
+  unsigned long long timeout_ns;  // with ``ready``, bound of the launch's barriers and window waits together, past which it traps
 };
 
 // Launches on the current device ``dev`` without PDL, so peers store into this rank's buffers only after its earlier kernels.
@@ -95,10 +95,10 @@ cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool
                                        int dev, cudaStream_t stream);
 
 // Opens a new round of windows on this rank.
-cudaError_t run_rows_windows_open(unsigned* round, cudaStream_t stream);
+cudaError_t run_rows_windows_open(unsigned long long* round, cudaStream_t stream);
 
 // Signals ``window`` of this rank's staged partial ready to every rank's junction, stamped with this rank's round.
-cudaError_t run_rows_window_ready(const long long* ready_peers, const unsigned* round, int rank,
+cudaError_t run_rows_window_ready(const long long* ready_peers, const unsigned long long* round, int rank,
                                   int window, cudaStream_t stream);
 
 // Loads every row-junction kernel now, so that no launch beside a waiting junction loads a module lazily.

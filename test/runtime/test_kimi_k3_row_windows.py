@@ -20,14 +20,19 @@
 
 """K3 row windows: a staged GEMM stored window by window, mixed by the row junction as the windows land.
 
-On one GPU, ``RowWindows.project`` must store and accumulate every row of a
-partial bit for bit as the one GEMM it replaces, ragged row counts included. On
-eight ranks (``torchrun --nproc-per-node=8`` or one srun task per GPU with
-WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and MASTER_PORT), the o-projection
-and latent-up junctions mixed window by window must keep the residual rows,
-every rank's mixed rows and the scattered column blocks of the junction on the
-complete partial, eagerly, across replays of a captured graph, after windows
-whose junction never ran, and across memory release and resume.
+Without a GPU, the window rule must give each CTA of half the SMs three rows
+from three windows on and grow the window past sixteen of them, at the SM
+counts of supported GPUs. On one GPU, ``RowWindows.project`` must store and
+accumulate every row of a partial bit for bit as the unwindowed projection it
+replaces, at the GPU's own window, with a window across the shorter last share
+and with the most windows. On eight ranks (``torchrun --nproc-per-node=8`` or
+one srun task per GPU with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and
+MASTER_PORT), the o-projection and latent-up junctions mixed window by window
+must keep the residual rows, every rank's mixed rows and the scattered column
+blocks of the junction on the complete partial, eagerly, across replays of a
+captured graph, after windows whose junction never ran, and across memory
+release and resume; the launch must read the windows beside the producer
+stream, which has moved on, and take only the round last opened, once.
 """
 
 import os
@@ -35,15 +40,19 @@ import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.thirdparty.cuda.attn_res import (
+    AttnResRowJunction,
+    RowWindowRound,
+)
 
 from tokenspeed.runtime.models.kimi_k3_comm import (
     K3AttnComm,
+    ProjectedWindows,
     RowWindows,
     project_attention_partial,
 )
@@ -61,39 +70,85 @@ eight_ranks = pytest.mark.skipif(
 )
 
 
-def _windows(partial, window_rows, signalled):
-    share = -(-partial.shape[0] // 8)
-    # A junction stand-in that records the round opened and the windows signalled.
-    junction = SimpleNamespace(
-        window_open=lambda: signalled.append("open"), window_ready=signalled.append
+# (sms, rows, window rows): below three windows none; three rows per CTA of half the SMs up to sixteen windows; then larger.
+_WINDOW_RULE = [
+    (sms, rows, window)
+    for sms, base in ((132, 198), (148, 222), (152, 228), (160, 240), (212, 318))
+    for rows, window in (
+        (16 * base, None),
+        (16 * base + 1, base),
+        (128 * base, base),
+        (128 * base + 1, base + 1),
+        (131072, 1024),
     )
-    return RowWindows(partial, window_rows, -(-share // window_rows), junction)
+]
+
+
+@pytest.mark.parametrize("sms, rows, window", _WINDOW_RULE)
+def test_window_rule_at_its_edges(sms, rows, window):
+    window_ctas = AttnResRowJunction.window_ctas_for(sms)
+    # Deadlock freedom: CTA pairs on at most half the SMs.
+    assert window_ctas % 2 == 0 and 2 <= window_ctas <= sms // 2
+    got = AttnResRowJunction.window_rows_for(rows, window_ctas)
+    assert got == window
+    if got is not None:
+        share = -(-rows // AttnResRowJunction.RANKS)
+        assert 3 <= -(-share // got) <= AttnResRowJunction.MAX_WINDOWS
+
+
+class _SignalSlots:
+    """The junction's round and signal calls without its process group, which one GPU lacks."""
+
+    def window_open(self, window_rows):
+        return RowWindowRound(window_rows, torch.cuda.Event())
+
+    def window_ready(self, window_round, window):
+        pass
+
+
+def _case_rows(window_rows, case):
+    """Rows whose shares hold whole windows, end inside a window, or hold the most windows."""
+    if case == "whole":
+        return 8 * 4 * window_rows
+    if case == "crossing":
+        # The last share ends 7 rows inside the last window, which then spans an 8-share and a 7-share view.
+        return 8 * (3 * window_rows + window_rows // 2) - 7
+    return 8 * AttnResRowJunction.MAX_WINDOWS * (window_rows + 7) + 5
 
 
 @nvidia
-@pytest.mark.parametrize("rows", [1025, 6144, 8113, 16384])
-@pytest.mark.parametrize("window_rows", [64, 318])
-def test_windows_store_the_bits_of_one_gemm(rows, window_rows):
+@pytest.mark.parametrize("case", ["whole", "crossing", "most"])
+def test_windows_store_the_bits_of_the_unwindowed_projection(case):
     device = torch.device("cuda", torch.cuda.current_device())
-    gen = torch.Generator(device=device).manual_seed(rows + window_rows)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    window_ctas = AttnResRowJunction.window_ctas_for(sms)
+    rows = _case_rows(3 * window_ctas, case)
+    window_rows = AttnResRowJunction.window_rows_for(rows, window_ctas)
+    share = -(-rows // 8)
+    windows = -(-share // window_rows)
+    if case == "crossing":
+        last = rows - 7 * share
+        assert (windows - 1) * window_rows < last < share
+    gen = torch.Generator(device=device).manual_seed(rows)
     activation = torch.randn((rows, K_O), generator=gen, device=device).bfloat16()
     weight = (torch.randn((H, K_O), generator=gen, device=device) * 0.02).bfloat16()
     latent = torch.randn((rows, K_L), generator=gen, device=device).bfloat16()
     up = (torch.randn((H // 8, K_L), generator=gen, device=device) * 0.02).bfloat16()
     shared = torch.randn((rows, H), generator=gen, device=device).bfloat16()
-    expected = torch.mm(activation, weight.t())
+    expected = torch.full((rows, H), float("nan"), dtype=torch.bfloat16, device=device)
+    project_attention_partial(activation, weight, expected)
     stored = torch.full_like(expected, float("nan"))
-    signalled = []
-    windows = _windows(stored, window_rows, signalled)
-    assert project_attention_partial(activation, weight, windows) is stored
+    plan = RowWindows(stored, window_rows, windows, _SignalSlots())
+    projected = project_attention_partial(activation, weight, plan)
+    assert isinstance(projected, ProjectedWindows) and projected.partial is stored
+    assert projected.window_round.window_rows == window_rows
+    torch.cuda.synchronize()
     assert torch.equal(stored, expected)
-    # A round opens, then each window is signalled once, in order, after its GEMM.
-    assert signalled == ["open", *range(windows.windows)]
-    # The latent up adds into one column block of the shared partial.
+    # The latent up adds into one column block of the shared partial, as addmm_ does unwindowed.
     expected = shared.clone()
     expected[:, 896:1792].addmm_(latent, up.t())
     accumulated = shared.clone()
-    _windows(accumulated, window_rows, []).project(
+    RowWindows(accumulated, window_rows, windows, _SignalSlots()).project(
         latent, up, accumulated[:, 896:1792], accumulate=True
     )
     torch.cuda.synchronize()
@@ -106,7 +161,6 @@ def group():
         multimem_available,
         multimem_prealloc,
     )
-    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
 
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
@@ -182,10 +236,11 @@ class _Junction:
         self.staged = multimem_view(rows, H, group.group_name)
         self.residual = torch.empty_like(self.prefix)
 
-    def run(self, windowed, mixed=True):
+    def run(self, windowed, mixed=True, before_mix=None):
         """The junction's residual rows and mix, with the GEMM stored window by window or whole.
 
-        Without ``mixed`` only the GEMM runs, as if the junction launch never came.
+        Without ``mixed`` only the GEMM runs, as if the junction launch never came;
+        ``before_mix`` runs on the producer stream between the GEMM and the launch.
         """
         attention = self.kind == "attention"
         windows = (
@@ -194,22 +249,31 @@ class _Junction:
             else None
         )
         assert (windows is not None) == windowed
+        # A row read before its window lands reads NaN.
+        self.staged.fill_(float("nan"))
+        window_round = None
         if attention:
             self.residual.copy_(self.prefix)
-            project_attention_partial(
+            projected = project_attention_partial(
                 self.activation,
                 self.weight,
                 self.staged if windows is None else windows,
             )
+            if windows is not None:
+                window_round = projected.window_round
         else:
             self.staged.copy_(self.shared)
             block = self.staged[:, dist.get_rank() * (H // 8) :][:, : H // 8]
             if windows is None:
                 block.addmm_(self.activation, self.weight.t())
             else:
-                windows.project(self.activation, self.weight, block, accumulate=True)
+                window_round = windows.project(
+                    self.activation, self.weight, block, accumulate=True
+                )
         if not mixed:
             return None
+        if before_mix is not None:
+            before_mix()
         residual, hidden = K3AttnComm.mix_rows(
             self.staged,
             self.residual if attention else None,
@@ -221,7 +285,7 @@ class _Junction:
             block_write_idx=-1,
             residual_is_sharded=False,
             scatter_columns=attention,
-            windows=windows,
+            window_round=window_round,
         )
         columns = K3AttnComm.row_junction.columns[: self.rows]
         return residual, hidden, columns if attention else None
@@ -292,9 +356,88 @@ def test_windows_whose_junction_never_ran_do_not_satisfy_the_next(group, kind):
 
 @nvidia
 @eight_ranks
+@pytest.mark.parametrize("kind", ["attention", "moe"])
+def test_the_launch_takes_the_windows_beside_the_producer_stream(group, kind):
+    """The producer stream sleeps after its windows, then spoils the partial: only a launch beside it reads them first."""
+    junction = _Junction(group, kind, 8113, 9)
+    expected = junction.snapshot(junction.run(windowed=False))
+
+    def spoil():
+        torch.cuda._sleep(400_000_000)
+        junction.staged.fill_(float("nan"))
+
+    got = junction.snapshot(junction.run(windowed=True, before_mix=spoil))
+    torch.cuda.synchronize()
+    dist.barrier()
+    _agree(bool(torch.isnan(junction.staged).all()), f"the spoiled {kind} partial")
+    for name, a, b in zip(("residual", "mix", "columns"), got, expected):
+        _agree(a is None or _same_bits(a, b), f"{name} of {kind} beside the producer")
+
+
+@nvidia
+@eight_ranks
+@pytest.mark.parametrize("seed, next_round", [(2**32 - 1, 2**32), (-1, 1)])
+def test_rounds_past_32_bits_and_past_a_wrap_wait_for_their_windows(
+    group, seed, next_round
+):
+    """Over slots never signalled, a round truncated to 32 bits or wrapped onto 0 would not wait."""
+    case = _Junction(group, "attention", 8113, 9)
+    expected = case.snapshot(case.run(windowed=False))
+    junction = K3AttnComm.row_junction
+    junction.ready.zero_()
+    junction.ready[-1:].fill_(seed)
+    torch.cuda.synchronize()
+    dist.barrier()
+    got = case.snapshot(case.run(windowed=True))
+    torch.cuda.synchronize()
+    dist.barrier()
+    _agree(int(junction.ready[-1].item()) == next_round, f"the round after {seed}")
+    for name, a, b in zip(("residual", "mix", "columns"), got, expected):
+        _agree(a is None or _same_bits(a, b), f"{name} after round {seed}")
+
+
+@nvidia
+@eight_ranks
+def test_a_launch_takes_only_the_round_last_opened_once(group):
+    case = _Junction(group, "attention", 8113, 9)
+    junction = K3AttnComm.row_junction
+    case.residual.copy_(case.prefix)
+    replaced = junction.window_open(junction.window_rows(case.rows))
+    windows = K3AttnComm.row_windows(
+        case.staged, case.sources, eps=EPS, out_norm_eps=EPS
+    )
+    projected = project_attention_partial(case.activation, case.weight, windows)
+
+    def mix(window_round):
+        return K3AttnComm.mix_rows(
+            case.staged,
+            case.residual,
+            case.blocks,
+            case.sources - 1,
+            case.weights,
+            eps=EPS,
+            out_norm_eps=EPS,
+            block_write_idx=-1,
+            residual_is_sharded=False,
+            scatter_columns=True,
+            window_round=window_round,
+        )
+
+    with pytest.raises(ValueError, match="last opened"):
+        junction.window_ready(replaced, 0)
+    with pytest.raises(ValueError, match="last opened"):
+        mix(replaced)
+    mix(projected.window_round)
+    with pytest.raises(ValueError, match="last opened"):
+        mix(projected.window_round)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
+@nvidia
+@eight_ranks
 def test_windows_need_three_windows_and_a_junction_that_mixes_them(group):
     from tokenspeed_kernel.ops.communication.multimem import multimem_view
-    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
 
     junction = K3AttnComm.row_junction
     window = junction.window_rows(CAPACITY)
@@ -351,7 +494,7 @@ def _check_row_junction_survives_release() -> None:
         rank=dist.get_rank(), world_size=8, attn_tp_size=8, moe_tp_size=8
     )
     comm.hidden_size = H
-    assert comm.prepare_row_junction()
+    assert comm.prepare_row_junction(60_000_000_000)
     junction = K3AttnComm.row_junction
     with saver.named_region("executor_inputs"):
         cases = [_Junction(world, kind, 8113, 9) for kind in ("attention", "moe")]

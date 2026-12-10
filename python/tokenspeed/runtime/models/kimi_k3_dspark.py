@@ -572,7 +572,9 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
         )
         return hidden_states
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         """Arm the fused all-reduce + norm of the draft's layer boundaries.
 
         Collective, before cache sizing and graph capture. A group without
@@ -581,11 +583,13 @@ class K3DSparkModel(nn.Module, TargetCaptureConfigurator):
 
         Args:
             max_num_tokens: Most rows a forward carries; unused.
+            wait_timeout_ns: Bound on the prepared kernels' in-kernel waits,
+                before the process groups' timeout; unused.
 
         Returns:
             Whether the draft armed the fusion.
         """
-        del max_num_tokens
+        del max_num_tokens, wait_timeout_ns
         if not self.layers:
             # A PP stage without draft layers has no boundary norms to fuse.
             return False

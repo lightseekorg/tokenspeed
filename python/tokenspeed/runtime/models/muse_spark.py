@@ -3876,7 +3876,9 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             and state.stores_taps(rows, ctx)
         )
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         """Prepare and bind Muse's TP4/TP8 state before cache sizing and capture."""
         mapping = self.mapping
         backend = get_global_backend()

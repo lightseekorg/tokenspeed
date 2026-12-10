@@ -212,6 +212,7 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     K3_SHARED_RS_MAX_TOKENS,
     K3AttnComm,
     K3MoeTailComm,
+    ProjectedWindows,
     RowWindows,
     moe_takes_owned_rows,
     project_attention_partial,
@@ -803,7 +804,7 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         attnres_partial_args: tuple | None = None,
         *,
         projection_out: torch.Tensor | RowWindows | None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | ProjectedWindows:
         has_tokens = hidden_states.shape[0] > 0
         # Empty owners need QKV only when peers share its projection weights.
         if has_tokens or self.qkv_parallel is not None:
@@ -866,12 +867,13 @@ class KimiLinearMLAAttention(DeepseekV3AttentionMLA):
         ctx: "ForwardContext",
         *,
         projection_out: torch.Tensor | RowWindows | None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | ProjectedWindows:
         """``o_proj(attn_output * sigmoid(gate))``, the gate skipped when None
         (absent, or already applied by the value projection).
 
         Returns:
-            The ``o_proj`` partial (written into ``projection_out`` when given).
+            The ``o_proj`` partial (written into ``projection_out`` when given),
+            with its round when ``projection_out`` is ``RowWindows``.
         """
         if gate is not None:
             if self.o_proj.supports_fp8_group128_input:
@@ -2017,9 +2019,10 @@ class KimiLinearKDA(nn.Module):
         projection_out: torch.Tensor | RowWindows | None,
         precomputed_projection: torch.Tensor | None = None,
         output_reduce: _GatedProjectionReduce | None = None,
-    ) -> torch.Tensor:
-        """This rank's o-projection partial [T, hidden], or with
-        ``output_reduce`` taking it, the reduced hidden rows."""
+    ) -> torch.Tensor | ProjectedWindows:
+        """This rank's o-projection partial [T, hidden], with its round when
+        ``projection_out`` is ``RowWindows``, or with ``output_reduce`` taking
+        it, the reduced hidden rows."""
         if (
             hidden_states.shape[0] == 0
             and self.qkv_parallel is None
@@ -4820,9 +4823,12 @@ class KimiLinearDecoderLayer(nn.Module):
             projection_out=projection_out if windows is None else windows,
             **attn_kwargs,
         )
+        window_round = None
+        if windows is not None:
+            attn_partial, window_round = attn_partial.partial, attn_partial.window_round
         published = (
-            windows
-            if windows is not None or projection_out is None
+            None
+            if projection_out is None
             else self.k3_comm.take_published(attn_partial)
         )
         mixed = None
@@ -4842,6 +4848,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 + int(self.is_block_write_layer),
                 residual_is_sharded=residual_is_sharded,
                 published=published,
+                window_round=window_round,
                 defer_gather=defer_gather,
             )
         prefix_is_sharded = mixed is not None
@@ -6054,7 +6061,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
     def peer_weights_controller(self) -> MoEPeerWeights | None:
         return self.model.peer_weights
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         shared_mlps = [
             layer.block_sparse_moe.shared_experts
             for layer in self.model.layers
@@ -6125,7 +6134,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
             prepared = moe_comm.prepare(max_num_tokens) or prepared
         if attn_comm is not None:
             prepared = attn_comm.prepare_staged_projection(max_num_tokens) or prepared
-            prepared = attn_comm.prepare_row_junction() or prepared
+            prepared = attn_comm.prepare_row_junction(wait_timeout_ns) or prepared
             decode_rows = (
                 global_server_args_dict["max_num_seqs"]
                 // self.mapping.attn.dp_size
@@ -6959,10 +6968,14 @@ class KimiK3ForConditionalGeneration(nn.Module):
             raise ValueError("Dense peer weights require a language model")
         return self.language_model.dense_weight_layers()
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         if self.language_model is None:
             return False
-        return self.language_model.prepare_communication_runtime(max_num_tokens)
+        return self.language_model.prepare_communication_runtime(
+            max_num_tokens, wait_timeout_ns=wait_timeout_ns
+        )
 
     def get_embed_and_head(self):
         return self.language_model.get_embed_and_head()

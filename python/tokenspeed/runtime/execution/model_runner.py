@@ -295,7 +295,9 @@ class ModelRunner:
             device=warmup_device,
         )
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         """Allocate model communication buffers before cache planning.
 
         The expert load counters' live-row mask is reserved here too: it is
@@ -303,6 +305,8 @@ class ModelRunner:
         group's all-gather of ``max_num_tokens`` rows per rank), must exist
         before the first forward (captured graphs hold its address) and is
         accounted for by the cache profile like the communication buffers.
+        ``wait_timeout_ns`` bounds the in-kernel waits of what the model
+        prepares, before the process groups' timeout.
         """
         placement = self.expert_placement
         if placement is not None and placement.load_rows is not None:
@@ -314,7 +318,9 @@ class ModelRunner:
         prepare = getattr(self.model, "prepare_communication_runtime", None)
         if prepare is None:
             return prepared
-        return bool(prepare(max_num_tokens)) or prepared
+        return (
+            bool(prepare(max_num_tokens, wait_timeout_ns=wait_timeout_ns)) or prepared
+        )
 
     def prepare_dp_linear_communication(self, max_num_tokens: int) -> bool:
         """Prepare only the DP Linear workspaces, at their serving capacity."""

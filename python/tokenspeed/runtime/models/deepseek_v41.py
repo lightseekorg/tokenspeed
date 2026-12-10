@@ -5355,7 +5355,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         if self.model is not None:
             self.model.initialize_engram(tokenizer)
 
-    def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
+    def prepare_communication_runtime(
+        self, max_num_tokens: int, *, wait_timeout_ns: int
+    ) -> bool:
         """Prepare the model's communication before cache sizing and capture.
 
         The all-reduce buffers and the decode monokernel reserve their shares
