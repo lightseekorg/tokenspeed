@@ -51,6 +51,10 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
+    CompressorWrite,
+    IndexSelection,
+)
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -2482,6 +2486,165 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_selections[key] = (positions, requests, result)
         return result
 
+    def fused_index_selection(
+        self,
+        layer_id: int,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ) -> IndexSelection:
+        """Build an index source's decode selection for an outside kernel.
+
+        An index source's decode selection for a kernel outside this
+        backend (a decode monokernel's attention front) to run: the scoring
+        geometry and the outputs select_global's replicated-cache decode
+        fills, which the forward's later readers (forward_v41,
+        decode_core_inputs, its Reuse and Reindex layers) take as this
+        layer's selection. The caller's kernel must fill the outputs before
+        any of them runs.
+        """
+
+        owner, source = self.spec.kv_owners[layer_id], self.spec.index_sources[layer_id]
+        if (
+            not forward_mode.is_decode()
+            or self.kvp_size > 1
+            or source != layer_id
+            or owner < 0
+        ):
+            raise ValueError("V4.1 fused selection needs a decode index source")
+        share = self.sparse_topk
+        record = share.decode
+        reindex = source != owner
+        candidates = (
+            record.candidates if record is not None and record.owner == owner else None
+        )
+        if reindex and candidates is None:
+            raise RuntimeError("V4.1 Reindex is missing candidate-source selections")
+        metadata = self.query_metadata(forward_mode)
+        source_table = metadata.block_tables[self._owner_group(owner)]
+        index_cache = self.cache_pool.index_k(owner)
+        table = source_table[:, : max(0, index_cache.shape[0] - 1)]
+        ratio = self.spec.compress_ratios[owner]
+        n = positions.numel()
+        geometry = self._selection_geometry(
+            positions,
+            request_indices,
+            source_table,
+            table,
+            ratio,
+            0,
+            n,
+            None,
+            forward_mode,
+        )
+        produce = layer_id == self.spec.candidate_source
+        capacity = min(self.spec.candidate_topk, table.shape[1] * 8)
+        i32 = {"dtype": torch.int32, "device": self.device}
+        rows = torch.empty((n, self.spec.index_topk), **i32)
+        lens = torch.empty(n, **i32)
+        slots = torch.empty((n, self.spec.index_topk), **i32)
+        blocks = torch.empty((n, capacity if produce else 0), **i32)
+        block_lens = torch.empty(n, **i32)
+        slot_table, slot_ratio, pages = self._global_slot_table(owner, forward_mode)
+        if produce:
+            candidates = V41Candidates(positions, request_indices, blocks, block_lens)
+        share.decode = V41Selection(
+            owner,
+            source,
+            positions,
+            request_indices,
+            rows,
+            lens,
+            candidates,
+            slots,
+        )
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        self._prepared_selections[key] = (positions, request_indices, (slots, lens))
+        if reindex:
+            kind = "reindex"
+        elif produce:
+            kind = "produce"
+        else:
+            kind = "full"
+        return IndexSelection(
+            kind=kind,
+            cache=index_cache,
+            table=geometry.table,
+            visible=geometry.lengths,
+            candidates=(
+                self._candidate_blocks(candidates, positions, request_indices)
+                if reindex
+                else None
+            ),
+            slot_table=slot_table,
+            ratio=slot_ratio,
+            slot_pages=int(pages),
+            positions=positions,
+            requests=request_indices,
+            rows_out=rows,
+            lens_out=lens,
+            slots_out=slots,
+            blocks_out=blocks,
+            block_lens=block_lens,
+            group=self.spec_num_tokens,
+        )
+
+    def fused_compressor_write(
+        self,
+        owner: int,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ) -> CompressorWrite:
+        """Build a KV source's decode compressor write for an outside kernel.
+
+        A KV source's decode compressor write for a kernel outside this
+        backend (a decode monokernel's attention front) to run, as compress
+        and write_global run it: the step's pair plan, the compressor tail
+        and the owner's caches and block table.
+        """
+        if (
+            not forward_mode.is_decode()
+            or self.kvp_size > 1
+            or self.spec.kv_owners[owner] != owner
+        ):
+            raise ValueError("V4.1 fused compressor needs a decode KV source")
+        gid = self._owner_group(owner)
+        ratio = self.spec.compress_ratios[owner]
+        metadata = self.query_metadata(forward_mode)
+        if metadata.global_write_floor is not None:
+            raise ValueError("V4.1 fused compressor has no write floor")
+        # New global rows make any history held by the prefill workspace stale.
+        self._prefill_kv_batch = None
+        plan = metadata.compressor
+        return CompressorWrite(
+            active=plan.active,
+            pair_positions=plan.pair_positions,
+            pair_requests=plan.pair_requests,
+            previous=plan.previous,
+            read_slots=plan.read_slots,
+            write_slots=plan.write_slots,
+            tail=self.cache_pool.compressor_tail(owner) if ratio == 2 else None,
+            positions=positions,
+            requests=request_indices,
+            table=metadata.block_tables[gid],
+            pages=int(self.cache_pool.arena.cache_group_page_counts[gid]),
+            glb=self.cache_pool.global_kv(owner),
+            idx=self.cache_pool.index_k(owner),
+        )
+
+    def _candidate_blocks(self, candidates, positions, requests):
+        """The candidate blocks of the query rows, as select_global reads them."""
+        n = positions.numel()
+        if positions is candidates.positions and requests is candidates.request_indices:
+            return candidates.block_ids[:n]
+        index = self._selection_rows(candidates, positions, requests)
+        return (
+            candidates.block_ids[index.clamp_min(0)]
+            .masked_fill(index[:, None] < 0, -1)
+            .contiguous()
+        )
+
     def prepare_decode_index_geometry(
         self, forward_mode: ForwardMode, *, index_heads: int
     ) -> None:
@@ -2688,6 +2851,76 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         )
         self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
         return padded
+
+    def decode_swa_slots(
+        self,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ) -> torch.Tensor | None:
+        """Return the decode window's SWA write slots.
+
+        The decode window's int64 SWA write slots, or None when the rows
+        are not that window (the layer then writes them through forward_v41).
+        """
+        if not forward_mode.is_decode():
+            return None
+        window = self._window(positions, request_indices, forward_mode)
+        return None if window is None else window[0].swa_write_slots
+
+    def decode_core_inputs(
+        self,
+        layer_id: int,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ) -> tuple:
+        """Return a decode layer's attention core operands.
+
+        The operands of a decode step's attention outside this backend (a
+        decode monokernel's attention core) for layer ``layer_id``, whose SWA
+        rows a kernel outside it wrote at :meth:`decode_swa_slots`: the
+        window's int32 read slots and lengths, the global cache and the
+        layer's int32 global selection (its source's, or for an index source
+        the one :meth:`prepare_global_selection` prepared) and lengths, as
+        forward_v41's decode reads them. A window-only layer has no global
+        cache: the last three are None.
+        """
+        if self.kvp_size > 1:
+            raise ValueError("V4.1 decode core inputs need a local KV cache")
+        metadata = self.query_metadata(forward_mode)
+        owner = self.spec.kv_owners[layer_id]
+        if owner < 0:
+            return metadata.swa_read_slots, metadata.swa_read_lens, None, None, None
+        prepared = self._prepared_selections.pop(
+            (layer_id, forward_mode, id(positions), id(request_indices)), None
+        )
+        if prepared is None:
+            if self.spec.index_sources[layer_id] == layer_id:
+                raise ValueError(
+                    "V4.1 decode core inputs of an index source need its "
+                    "prepared selection"
+                )
+            global_slots, global_lens = self.select_global(
+                layer_id,
+                None,
+                None,
+                positions,
+                request_indices,
+                forward_mode,
+                None,
+                projected_partition=None,
+                query_shard=None,
+            )
+        else:
+            global_slots, global_lens = prepared[2]
+        return (
+            metadata.swa_read_slots,
+            metadata.swa_read_lens,
+            self.cache_pool.global_kv(owner),
+            global_slots.to(torch.int32),
+            global_lens.to(torch.int32),
+        )
 
     def _scatter_decode_swa(
         self,

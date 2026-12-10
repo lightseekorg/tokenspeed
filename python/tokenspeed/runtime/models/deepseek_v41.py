@@ -2267,6 +2267,17 @@ class DeepseekV41Attention(nn.Module):
             return "packed"
         return "swizzled" if "swizzled" in layouts else "canonical"
 
+    @property
+    def indexer_reads_fp8(self) -> bool:
+        """Whether the indexer projects its query from the q latent's codes.
+
+        Whether the indexer, if any, projects its query from the q
+        latent's group-32 E4M3 codes.
+        """
+        return self.indexer is None or isinstance(
+            self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+        )
+
     def _uses_fused_attention(self, ctx: ForwardContext) -> bool:
         mode = ctx.forward_mode
         return (
@@ -3646,6 +3657,10 @@ class V41HCJoined:
     pre: torch.Tensor
     post: torch.Tensor
     comb: torch.Tensor
+    # The streams' mean, the layer's DSpark input tap; None after an Engram
+    # write (the launch's tap is pre-Engram): the consumer takes the mean of
+    # the completed residual.
+    tap: torch.Tensor | None
 
     def finish(self, residual: torch.Tensor) -> torch.Tensor:
         return residual
@@ -3679,7 +3694,7 @@ def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) 
 def _v41_hc_post_pre(
     residual,
     pre_mix,
-    pending: V41HCPost | None,
+    pending: V41HCPost | V41HCJoined | None,
     *,
     hc_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     packed_weight: torch.Tensor | None,
@@ -3913,7 +3928,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         image_mask,
         ctx,
         *,
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         allow_ffn_reduce_fusion: bool,
         capture_input: bool,
         engram_prefetch: EngramPrefetch | None,
@@ -4165,29 +4180,215 @@ class DeepseekV41DecoderLayer(nn.Module):
         """The attention sublayer, then the FFN half as one monokernel launch
         from the attention's unreduced output. With ``join_next`` and a
         launch packed with the next layer's boundary, the launch also
-        computes that boundary (``V41HCJoined``)."""
-        residual, partial, (attn_pre, post, comb), _, captured = (
-            self._attention_sublayer(
-                hidden_states,
-                pre_mix,
-                positions,
-                ctx,
-                rows,
-                pending_post=pending_post,
-                capture_input=capture_input,
-                decoder_view=None,
-                partial_output=True,
+        computes that boundary (``V41HCJoined``). A layer packed with the
+        attention front runs as two launches: the front (projections, norms,
+        RoPE and this step's SWA rows), then the FFN launch from the rotated
+        query (the attention core, the output projections and the FFN half).
+        Its input is the previous launch's joined boundary, or else the
+        regular attention entry computes it; between the launches an index
+        or KV source runs its compressor and indexer with the regular code."""
+        core = None
+        streams = None
+        if self.monokernel.fronts(self.layer_id) and rows.keep_rows is None:
+            if isinstance(pending_post, V41HCJoined):
+                joined = pending_post
+
+                def entry():
+                    return (
+                        hidden_states,
+                        joined.x,
+                        joined.codes,
+                        joined.scales,
+                        (joined.pre, joined.post, joined.comb),
+                        (
+                            (
+                                joined.tap
+                                if joined.tap is not None
+                                else hidden_states.mean(dim=1)
+                            )
+                            if capture_input
+                            else None
+                        ),
+                    )
+
+            elif pending_post is None and self.monokernel.enters(self.layer_id):
+                # The front starts from the residual streams (its own entry).
+                streams = hidden_states, pre_mix
+
+                def entry():
+                    return (
+                        hidden_states,
+                        None,
+                        None,
+                        None,
+                        None,
+                        hidden_states.mean(dim=1) if capture_input else None,
+                    )
+
+            else:
+
+                def entry():
+                    return self._front_entry(
+                        hidden_states, pre_mix, pending_post, capture_input
+                    )
+
+            core = self._front(
+                ctx, rows, entry, streams, isinstance(pending_post, V41HCJoined)
             )
-        )
+        if core is not None:
+            core, (residual, (attn_pre, post, comb), captured) = core
+            partial = core[0]
+        else:
+            residual, partial, (attn_pre, post, comb), _, captured = (
+                self._attention_sublayer(
+                    hidden_states,
+                    pre_mix,
+                    positions,
+                    ctx,
+                    rows,
+                    pending_post=pending_post,
+                    capture_input=capture_input,
+                    decoder_view=None,
+                    partial_output=True,
+                )
+            )
         join = join_next and self.monokernel.joins(self.layer_id)
         residual, ffn_pre, ffn_post, ffn_comb, out, *joined = self.monokernel.run(
-            self.layer_id, residual, partial, post, comb, attn_pre, join
+            self.layer_id,
+            residual,
+            partial,
+            post,
+            comb,
+            attn_pre,
+            join,
+            proj=core is not None,
+            core=core,
         )
         if join:
-            residual2, pre2, post2, comb2, x2, codes, scales = joined
-            joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2)
+            residual2, pre2, post2, comb2, x2, codes, scales, tap = joined
+            if self.monokernel.engram_joins(self.layer_id):
+                # The launch's join stores the tap before its Engram write.
+                tap = None
+            joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2, tap)
             return residual2, ffn_pre, joined, captured
         return residual, ffn_pre, V41HCPost(out, ffn_post, ffn_comb, None), captured
+
+    def _front_entry(self, hidden_states, pre_mix, pending_post, capture_input):
+        """Compute a fronted layer's attention entry.
+
+        The attention entry of a fronted layer the previous launch left no
+        boundary for (the first layer, an Engram write or a stage end before
+        it), as _attention_sublayer computes it: the completed residual, the
+        attention input, its group-32 E4M3 codes and scales, the sublayer's
+        (pre, post, comb) mixes and the input tap.
+        """
+        residual, x, mixes, _ = _v41_hc_post_pre(
+            hidden_states,
+            pre_mix,
+            pending_post,
+            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            packed_weight=(
+                self.hc_attn_packed_weight
+                if hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+                else None
+            ),
+            norm=self.attn_norm,
+            hc_norm_eps=self.norm_eps,
+            hc_eps=self.hc_eps,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            prefer_overlap=False,
+            quantize_fp8=False,
+            fp8_staging=None,
+        )
+        captured = residual.mean(dim=1) if capture_input else None
+        if mixes is None:
+            mixes = v41_hc_mixes(
+                residual,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+            )
+        if x is None:
+            x, codes, scales = _v41_hc_input_fp8(residual, pre_mix, self.attn_norm)
+        else:
+            codes, scales = v41_quantize_fp8(x)
+        return residual, x, codes, scales, mixes, captured
+
+    def _front(self, ctx, rows: V41RowPlan, entry, streams, joined: bool):
+        """Run the first launch of a decode step's layer.
+
+        The first launch of a decode step's layer: the monokernel's
+        attention front from ``entry()``'s boundary, or with ``streams``
+        (the residual streams and incoming pre mix) from them, the front's
+        entry computing the boundary; after a ``joined`` launch it computes
+        the boundary's mixes (a KV source's front also writes its
+        compressed rows, an index source's selects its top-k rows). Returns
+        the attention core's
+        operands for the FFN launch (the rotated query first) and the
+        boundary's (residual, mixes, tap), or None when the rows are not the
+        decode window (nothing ran).
+        """
+        attn = self.attn
+        backend, mode = ctx.attn_backend, ctx.forward_mode
+        positions, requests = rows.source.positions, rows.source.request_indices
+        slots = backend.decode_swa_slots(positions, requests, mode)
+        if slots is None:
+            return None
+        residual, x, codes, scales, mixes, captured = entry()
+        swa = backend.cache_pool.swa(self.layer_id)
+        select = compress = None
+        if attn.compressor is not None:
+            # The front writes this step's compressed rows, then scores them.
+            compress = backend.fused_compressor_write(
+                self.layer_id, positions, requests, mode
+            )
+        if attn.indexer is not None:
+            # The index geometry builds on the auxiliary stream.
+            stream = torch.cuda.current_stream()
+            for event in self.monokernel.geometry_events:
+                if event is not None:
+                    stream.wait_event(event)
+            select = backend.fused_index_selection(
+                self.layer_id, positions, requests, mode
+            )
+        q, entered = self.monokernel.run_front(
+            self.layer_id,
+            codes,
+            scales,
+            positions,
+            slots,
+            swa,
+            x,
+            select,
+            compress,
+            streams,
+            # The previous launch's join left the mixes to this front.
+            mixes if joined and self.monokernel.front_mixes(self.layer_id) else None,
+        )
+        if entered is not None:
+            mixes = entered[:3]
+        swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
+            self.layer_id, positions, requests, mode
+        )
+        if glb is None:
+            glb, glb_slots, glb_lens = self.monokernel.no_global(q.shape[0])
+        core = (
+            q,
+            swa,
+            swa_slots,
+            swa_lens,
+            glb,
+            glb_slots,
+            glb_lens,
+            attn._kernel_attn_sink(),
+            positions,
+            attn.rotary_emb.inverse_cos_sin_cache,
+            attn.head_dim**-0.5,
+        )
+        return core, (residual, mixes, captured)
 
     def _attention_sublayer(
         self,
@@ -4197,7 +4398,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         ctx,
         rows: V41RowPlan,
         *,
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         capture_input: bool,
         decoder_view: V41DecoderView | None,
         partial_output: bool,
@@ -4473,8 +4674,13 @@ class V41RowState:
     tensor per tap layer. The prefill graph allocates a zero state of a fixed
     row count as the decoder graph's input (``allocate_decoder_state``) and
     lands each forward's narrowed state into it (``land_into``).
-    Every stage completes its last HC post before handing this state off;
-    pending posts and communication never enter fixed graph input buffers.
+    Every stage completes its last HC post before handing this state off,
+    but in a decode monokernel step: there the last launch of a stage
+    computes the next stage's first attention boundary, and ``pending``
+    carries it (a V41HCJoined) unfinished to the next stage of the same
+    forward. Such a step narrows no rows and never lands into a fixed-row
+    state (``land_into`` rejects it), so pending posts, joined boundaries
+    and communication never enter fixed graph input buffers.
     """
 
     hidden: torch.Tensor
@@ -4484,6 +4690,9 @@ class V41RowState:
     hashes: torch.Tensor | None
     engram_token_mask: torch.Tensor | None
     captured: list[torch.Tensor]
+    # A decode monokernel step's next attention boundary, which the last
+    # launch of a stage computed (the stages then hand it on unfinished).
+    pending: V41HCJoined | None = None
 
     @property
     def rows(self) -> int:
@@ -4544,6 +4753,8 @@ class V41RowState:
             raise ValueError(
                 f"V4.1 row state of {rows} rows exceeds the {dst.rows}-row target"
             )
+        if self.pending is not None:
+            raise ValueError("V4.1 joined boundaries do not land in a fixed state")
         if len(self.captured) != len(dst.captured):
             raise ValueError("V4.1 row states disagree on tap layout")
         pairs = tuple(zip(self._tensors(), dst._tensors(), strict=True))
@@ -4794,6 +5005,11 @@ class DeepseekV41Model(nn.Module):
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
         geometry_builds = [] if ctx.forward_mode.is_decode() else None
+        if self.monokernel is not None:
+            # A fronted index source waits for the builds before its selection.
+            self.monokernel.geometry_events = (
+                geometry_builds if geometry_builds is not None else []
+            )
         if geometry_builds is not None:
             geometry_builds.append(
                 self._index_geometry_branch(
@@ -4895,7 +5111,7 @@ class DeepseekV41Model(nn.Module):
         state: V41RowState,
         ctx: ForwardContext,
         captured: list[torch.Tensor],
-        pending_post: V41HCPost | None,
+        pending_post: V41HCPost | V41HCJoined | None,
         engram_rows: tuple[torch.Tensor, torch.Tensor] | None,
         *,
         stage_end: int,
@@ -4904,7 +5120,7 @@ class DeepseekV41Model(nn.Module):
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
-        V41HCPost | None,
+        V41HCPost | V41HCJoined | None,
         tuple[torch.Tensor, torch.Tensor] | None,
     ]:
         """Finish an incoming post before Engram; capture the input after it.
@@ -4912,9 +5128,10 @@ class DeepseekV41Model(nn.Module):
         ``engram_rows`` are this layer's Engram MXFP8 rows when the previous
         layer gathered them beside its FFN. Returns the next layer's rows when
         this layer gathered them: only a stage's own next layer, whose hashes
-        describe the same rows.
+        describe the same rows. A decode monokernel launch before an Engram
+        layer writes the Engram itself and hands the layer its boundary.
         """
-        if layer.engram is not None:
+        if layer.engram is not None and not isinstance(pending_post, V41HCJoined):
             if pending_post is not None:
                 hidden = pending_post.finish(hidden)
                 pending_post = None
@@ -4931,11 +5148,24 @@ class DeepseekV41Model(nn.Module):
             )
             if initial_stream is not None:
                 initial_stream = hidden[:, 0, :]
-        next_engram = (
-            self.layers[layer.layer_id + 1].engram
-            if layer.layer_id + 1 < stage_end
+        following = (
+            self.layers[layer.layer_id + 1]
+            if layer.layer_id + 1 < len(self.layers)
             else None
         )
+        engram_join = (
+            following is not None
+            and following.engram is not None
+            and state.hashes is not None
+            and self.monokernel is not None
+            and self.monokernel.engram_joins(layer.layer_id)
+            and self.monokernel.serves(ctx, hidden.shape[0], state.image_mask)
+        )
+        if engram_join:
+            self.monokernel.engram_inputs = (
+                state.hashes[:, following.engram.layer_hash_index],
+                state.engram_token_mask,
+            )
         engram_prefetch = self._engram_prefetch(
             layer.layer_id + 1, state, stage_end=stage_end
         )
@@ -4951,8 +5181,17 @@ class DeepseekV41Model(nn.Module):
             ),
             # Stage handoffs and Engram require a complete HC stream. Admit
             # deferred reduction only when the next input can consume it fused.
-            allow_ffn_reduce_fusion=layer.layer_id + 1 < stage_end
-            and next_engram is None,
+            allow_ffn_reduce_fusion=(
+                layer.layer_id + 1 < stage_end
+                and (following.engram is None or engram_join)
+            )
+            # The last decode launch can end with the final norm.
+            or (
+                following is None
+                and stage_end == len(self.layers)
+                and self.monokernel is not None
+                and self.monokernel.serves(ctx, hidden.shape[0], state.image_mask)
+            ),
             capture_input=layer.layer_id in self.dspark_capture_layers,
             engram_prefetch=engram_prefetch,
             **(
@@ -4978,6 +5217,16 @@ class DeepseekV41Model(nn.Module):
             and self.layers[0].attn.fused_q_weight is not None
         ):
             backend.prepare_prefill_stage(ctx, rows, decoder=decoder)
+
+    def _joins_stages(self, ctx: ForwardContext, rows: int, image_mask) -> bool:
+        """Whether a stage's last launch computes the next stage's boundary.
+
+        Whether a launch at a stage's end computes the next stage's first
+        attention boundary: a decode monokernel step, which narrows no rows.
+        """
+        return self.monokernel is not None and self.monokernel.serves(
+            ctx, rows, image_mask
+        )
 
     def _decoder_starts_at_source(self, ctx: ForwardContext) -> bool:
         """Encoder and decoder must agree on this entry regardless of bucket size."""
@@ -5085,6 +5334,7 @@ class DeepseekV41Model(nn.Module):
         )
         self._prepare_prefill_stage(ctx, state.rows, decoder=False)
         pending_post = None
+        join = self._joins_stages(ctx, input_ids.numel(), image_mask)
         engram_rows = None
         random_route_rows = self._random_route_rows(ctx, positions)
         for layer in self.layers[: self.ced_decoder_start]:
@@ -5097,7 +5347,7 @@ class DeepseekV41Model(nn.Module):
                 state.captured,
                 pending_post,
                 engram_rows,
-                stage_end=self.ced_decoder_start,
+                stage_end=len(self.layers) if join else self.ced_decoder_start,
                 initial_stream=(
                     h[:, 0, :]
                     if layer.layer_id == 0
@@ -5107,7 +5357,9 @@ class DeepseekV41Model(nn.Module):
                 ),
                 random_route_rows=random_route_rows,
             )
-        if pending_post is not None:
+        if isinstance(pending_post, V41HCJoined):
+            state.pending = pending_post
+        elif pending_post is not None:
             h = pending_post.finish(h)
         if self._decoder_starts_at_source(ctx):
             source = self.layers[self.ced_decoder_start]
@@ -5160,6 +5412,8 @@ class DeepseekV41Model(nn.Module):
         if state.rows < rows:
             raise ValueError("V4.1 encoder rows fall short of the forward's tokens")
         if state.rows > rows:
+            if state.pending is not None:
+                raise ValueError("V4.1 joined stages must not narrow")
             state = state.leading(rows)
         view = backend.decoder_view()
         if self._decoder_starts_at_source(ctx):
@@ -5180,12 +5434,19 @@ class DeepseekV41Model(nn.Module):
                 state,
                 ctx,
                 captured,
+                state.pending,
                 None,
-                None,
-                stage_end=start + 1,
+                stage_end=(
+                    len(self.layers)
+                    if self._joins_stages(ctx, state.rows, state.image_mask)
+                    else start + 1
+                ),
                 random_route_rows=self._random_route_rows(ctx, state.positions),
             )
-            if pending_post is not None:
+            carry = None
+            if isinstance(pending_post, V41HCJoined):
+                carry = pending_post
+            elif pending_post is not None:
                 hidden = pending_post.finish(hidden)
         hashes, mask = (
             (state.hashes, state.engram_token_mask)
@@ -5199,6 +5460,8 @@ class DeepseekV41Model(nn.Module):
 
         # Taps before this layer captured every row; the drafter reads all
         # taps in the layout ctx.captured_rows reports.
+        if carry is not None and keep is not None:
+            raise ValueError("V4.1 joined stages must not narrow")
         return V41RowState(
             hidden,
             pre_mix,
@@ -5207,6 +5470,7 @@ class DeepseekV41Model(nn.Module):
             kept(hashes),
             kept(mask),
             [kept(tap) for tap in captured],
+            carry,
         )
 
     def decoder_forward(
@@ -5237,7 +5501,7 @@ class DeepseekV41Model(nn.Module):
             return hidden, captured
         ctx.attn_backend.begin_indexer_stage()
         random_route_rows = self._random_route_rows(ctx, state.positions)
-        pending_post = None
+        pending_post = state.pending
         engram_rows = None
         if self._decoder_starts_at_source(ctx):
             # The encoder already wrote global KV and captured the source input tap.
@@ -5281,6 +5545,9 @@ class DeepseekV41Model(nn.Module):
                         stage_end=len(self.layers),
                         random_route_rows=random_route_rows,
                     )
+                if isinstance(pending_post, V41HCJoined):
+                    # The last launch ended with the final norm.
+                    return pending_post.x, captured
                 if pending_post is not None:
                     h = pending_post.finish(h)
         if h.shape[0] == 0:
