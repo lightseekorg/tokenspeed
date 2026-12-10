@@ -1325,8 +1325,9 @@ __device__ __forceinline__ unsigned long long deadline_after(unsigned long long 
   return now + timeout_ns;
 }
 
-// Traps once %globaltimer passes ``deadline``.
-__device__ __forceinline__ void trap_past(unsigned long long deadline) {
+// Traps once %globaltimer passes ``deadline``, reading it every 256th failed poll: a read per poll slowed the barrier.
+__device__ __forceinline__ void trap_past(unsigned long long deadline, unsigned& polls) {
+  if ((++polls & 255) != 0) return;
   unsigned long long now;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
   if (now > deadline) asm volatile("trap;");
@@ -1344,6 +1345,7 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
     const long long send = flag_peers[threadIdx.x] + (first + rank) * 4;
     const long long wait = flag_peers[rank] + (first + threadIdx.x) * 4;
     uint32_t old = 1;
+    unsigned polls = 0;
     while (old != 0) {
       if constexpr (RELEASE) {
         asm volatile("atom.release.sys.global.cas.b32 %0, [%1], 0, 1;"
@@ -1356,7 +1358,7 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
                      : "l"(send)
                      : "memory");
       }
-      if (old != 0) trap_past(deadline);
+      if (old != 0) trap_past(deadline, polls);
     }
     while (old != 1) {
       if constexpr (RELEASE) {
@@ -1370,7 +1372,7 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
                      : "l"(wait)
                      : "memory");
       }
-      if (old != 1) trap_past(deadline);
+      if (old != 1) trap_past(deadline, polls);
     }
   }
 }
@@ -1390,9 +1392,10 @@ __device__ __forceinline__ void wait_window(const unsigned long long* __restrict
     const long long slot =
         reinterpret_cast<long long>(ready) + (static_cast<long long>(window) * JUNCTION_RANKS + threadIdx.x) * 8;
     unsigned long long seen = 0;
+    unsigned polls = 0;
     asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(seen) : "l"(slot) : "memory");
     while (seen != round) {
-      trap_past(deadline);
+      trap_past(deadline, polls);
       __nanosleep(64);
       asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(seen) : "l"(slot) : "memory");
     }
