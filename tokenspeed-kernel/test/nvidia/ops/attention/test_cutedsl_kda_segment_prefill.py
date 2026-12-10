@@ -214,12 +214,8 @@ def test_segment_scan_capacity_replay(native_cuda, capacity, partitions):
         torch.testing.assert_close(
             captured.final_state, expected.final_state, rtol=0, atol=0
         )
-        torch.testing.assert_close(
-            captured.out[:, :live].float(), serial.out.float(), rtol=0.05, atol=2e-3
-        )
-        torch.testing.assert_close(
-            captured.final_state, serial.final_state, rtol=0.05, atol=5e-3
-        )
+        assert _relative_error(captured.out[:, :live], serial.out) < 1e-2
+        assert _relative_error(captured.final_state, serial.final_state) < 1e-2
 
 
 @pytest.mark.parametrize("lengths", [[2048] * 4, [1024] * 5, [3000] * 3])
@@ -227,6 +223,7 @@ def test_unsplittable_batch_runs_the_serial_chain(native_cuda, lengths):
     """A batch whose longest sequence no split shortens scans exactly as the serial chain."""
     inputs, state, bounds, cpu = _inputs(lengths, sum(lengths))
     plan = build_kda_prefill_plan(bounds, heads=HEADS, layers=1)
+    assert _selected() == SEGMENT_SCAN
     assert _identity_scans(plan, len(lengths)) == 0
     actual = _scan(inputs, state, bounds, cpu, capacity=None, plan=plan, override=None)
     serial = _scan(
@@ -245,8 +242,10 @@ def test_segment_finish_is_order_free_under_contention(native_cuda):
     """
     capacity = 8192
     partitions = [[8192], [6001], [2049], [4096]]
+    assert _selected() == SEGMENT_SCAN
     inputs, state, bounds, cpu = _inputs(partitions[0], capacity)
     plan = build_kda_prefill_plan(bounds, heads=HEADS, layers=1)
+    assert _identity_scans(plan, 1) > 0
 
     def run():
         return _scan(
@@ -276,7 +275,8 @@ def test_segment_finish_is_order_free_under_contention(native_cuda):
         live = sum(lengths)
         expected.append((captured.out[:, :live].clone(), captured.final_state.clone()))
     busy = torch.cuda.Stream()
-    left = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
+    with torch.cuda.stream(busy):
+        left = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
     for replay in range(200):
         lengths = partitions[replay % len(partitions)]
         if replay % 3 == 0:
