@@ -55,7 +55,14 @@ def action_steps(name: str) -> list:
 
 
 def action_step_script(step: dict, values: dict) -> tuple[str, dict]:
-    """Return a step's script and env with ``${{ <expression> }}`` filled in."""
+    """Return a step's script and env with ``${{ <expression> }}`` filled in.
+
+    Args:
+        step: An action step with a ``run`` script and an optional ``env``.
+        values: Maps expression names, such as ``inputs.name``, to their
+            replacement strings. An ``env`` entry whose expression is not in
+            ``values`` becomes an empty string.
+    """
     script = step["run"]
     env = {}
     for key, expression in (step.get("env") or {}).items():

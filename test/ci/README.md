@@ -464,9 +464,9 @@ own jobs: a `plan` job that runs
 the workflow's unit tests. Each stage job runs one task per matrix entry with
 an action from `.github/actions/`: `run-arc` on ARC runner pods, `run-npu` on
 Ascend NPU runners, or `run-slurm` on the GB200 and GB300 Slurm clusters.
-`.github/workflows/` holds only workflows that events or people start, except
-`nvidia-b200-tests-pack.yml`, which NVIDIA B200 Tests calls for each pack of
-unit tests. `Ascend NPU Tests` selects its operator tests with the NPU
+Among the CI test workflows, only `nvidia-b200-tests-pack.yml` is called by
+another workflow instead of an event or a person: NVIDIA B200 Tests calls it
+for each pack of unit tests. `Ascend NPU Tests` selects its operator tests with the NPU
 manifest and its model tests with the NPU model paths in `plan.py` instead of the
 rules below. The first matching rule decides (`ci_path_filter.py` holds the
 full lists):

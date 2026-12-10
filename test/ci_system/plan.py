@@ -377,7 +377,6 @@ def main() -> None:
             full_tests, extra = pull_request_scope(event, repository)
             paths += extra
     else:
-        changed = npu.changes.changed_paths(repository, event_name, event)
         watch_paths = {
             "unit-test": npu.changes.load_manifest(
                 repo_root / "test/ci/npu/manifest.json"
@@ -396,6 +395,13 @@ def main() -> None:
                 ]
             },
         }
+        unsupported = [stage for stage in args.stages if stage not in watch_paths]
+        if unsupported:
+            parser.error(
+                f"--selector npu plans only unit-test and model-test, not "
+                f"{' '.join(unsupported)}"
+            )
+        changed = npu.changes.changed_paths(repository, event_name, event)
         run_tests = {}
         for stage in args.stages:
             selection = npu.changes.select_suite(
