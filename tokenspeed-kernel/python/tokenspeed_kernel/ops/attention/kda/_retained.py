@@ -32,6 +32,9 @@ from tokenspeed_kernel.platform import current_platform
 _COMMIT_BLOCK = 256
 # At most this many end programs per layer share an ended request's heads.
 _END_SPLITS = 16
+# The fewest requests whose retained prepare copies its moved bases by TDM on
+# gfx1250 (K3's twelve heads per rank); fewer pay more for the second launch.
+_TDM_COPY_MIN_REQUESTS = 3
 
 
 def _kernels():
@@ -506,6 +509,42 @@ def batched_prepare(
     if platform.is_cdna5 and num_heads == 12:
         splits = max(splits, 8)
     splits = min(num_heads, splits)
+    # There, from three requests, a moved base that folds nothing goes by TDM,
+    # a head per program, before this kernel (K3.1 decode steps, FP32 pages,
+    # us: 8 requests 82 -> 51 + 14, 48 requests 462 -> 288 + 57; 1 request
+    # 14 -> 11 + 6, 2 requests 25 -> 17 + 8).
+    tdm_copy = (
+        platform.is_cdna5
+        and num_heads == 12
+        and head_dim == 128
+        and batch >= _TDM_COPY_MIN_REQUESTS
+    )
+    if tdm_copy:
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.retained_prepare import (
+            gluon_kda_retained_prepare_copy_gfx1250,
+        )
+
+        gluon_kda_retained_prepare_copy_gfx1250[(layers, batch, num_heads)](
+            descriptors,
+            group_indices,
+            source_indices,
+            live_indices,
+            query_start_loc,
+            record_slots,
+            retained_slot_state,
+            source_indices.shape[0],
+            *source_indices.stride(),
+            *live_indices.stride(),
+            query_start_loc.stride(0),
+            record_slots.stride(0),
+            record_slot_count,
+            retained_slot_state.stride(0),
+            CAPACITY=history_capacity,
+            WINDOW=draft_token_num,
+            DIM=head_dim,
+            STATE=states[recurrent_state_dtype],
+            num_warps=4,
+        )
     retained.retained_batched_prepare_kernel[(layers, batch, splits)](
         descriptors,
         group_indices,
@@ -534,6 +573,7 @@ def batched_prepare(
         KEYS=keys,
         ROWS=min(triton.next_power_of_2(head_dim), max(1, 2048 // keys)),
         SEED_BLOCK=512,
+        COPY=not tdm_copy,
         num_warps=4,
     )
 

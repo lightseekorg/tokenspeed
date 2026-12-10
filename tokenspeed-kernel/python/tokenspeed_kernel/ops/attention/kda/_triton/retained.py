@@ -824,8 +824,13 @@ def retained_batched_prepare_kernel(
     KEYS: tl.constexpr,
     ROWS: tl.constexpr,
     SEED_BLOCK: tl.constexpr,
+    COPY: tl.constexpr = True,
 ):
-    """Prepare retained verify: snapshot ``(eff, head)``, seed unseeded rings, copy moved bases, and fold overflows."""
+    """Prepare retained verify: snapshot ``(eff, head)``, seed unseeded rings, copy moved bases, and fold overflows.
+
+    With ``COPY`` False a moved base that folds nothing on a unit key stride
+    is left to another launch (gfx1250's TDM copy).
+    """
     layer, row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
     pages = tl.load(base + _PAGES).to(tl.int64)
@@ -902,6 +907,9 @@ def retained_batched_prepare_kernel(
     head_stride = tl.load(base + _STATE_HEAD_STRIDE).to(tl.int64)
     value_stride = tl.load(base + _STATE_VALUE_STRIDE).to(tl.int64)
     key_stride = tl.load(base + _STATE_KEY_STRIDE).to(tl.int64)
+    if not COPY:
+        if (count == 0) & (key_stride == 1):
+            return
     source_page = state + source * page_stride
     live_page = state + live * page_stride
     u = correction + slot * correction_strides[0] + layer * correction_strides[1]
