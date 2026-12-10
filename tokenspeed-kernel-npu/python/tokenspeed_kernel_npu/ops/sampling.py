@@ -147,7 +147,24 @@ def gather_and_expand_scalars(
     n: int = 1,
     enable_pdl: bool | None = None,
 ):
-    """Gather per-request sampling scalars by ``index`` and repeat ``n`` times."""
+    """Native AscendC gather-and-broadcast for per-request sampling scalars.
+
+    Args:
+        index: 1D request-slot index tensor of shape ``[bs]``.
+        temperature: Per-slot sampling temperature table.
+        top_k: Per-slot top-k table.
+        top_p: Per-slot top-p table.
+        min_p: Optional per-slot min-p table.
+        seed: Optional per-slot RNG seed table.
+        offsets: Optional per-slot RNG offset table (returned as ``int64``).
+        n: Repeat factor per request (``1`` for decode, verify width for spec verify).
+        enable_pdl: Accepted only for CUDA-signature compatibility and ignored on Ascend.
+
+    Returns:
+        A 6-tuple ``(temperature, top_k, top_p, min_p, seed, offsets)`` gathered
+        by ``index`` and repeated ``n`` times per request; optional entries remain
+        ``None`` when their input table is ``None``.
+    """
     del enable_pdl
     native_op = getattr(torch.ops.custom, "npu_gather_and_expand_scalars", None)
     if native_op is not None and index.device.type == "npu":
@@ -454,7 +471,36 @@ def prepare_sampling_scores_audited(
     writeback_logits: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply NaN audit/sanitization, pooled penalties, logit bias, and temperature scaling."""
+    """Apply NaN audit/sanitization, pooled penalties, logit bias, and temperature scaling.
+
+    Args:
+        logits: 2D float tensor ``[bs * width, vocab]`` of raw model logits.
+        pool_indices: 1D request-slot index tensor of shape ``[bs]``.
+        counts: Token-frequency history table ``[req_pool_size, vocab]``.
+        logit_bias: Per-slot additive logit bias table ``[req_pool_size, vocab]``.
+        repetition_penalty: Per-slot repetition penalty vector.
+        frequency_penalty: Per-slot frequency penalty vector.
+        presence_penalty: Per-slot presence penalty vector.
+        temperature: Per-slot temperature vector.
+        candidates: Optional ``[bs, width]`` draft candidate ids (``width > 1``
+            applies incremental prefix counts per verify position).
+        nan_flags: Optional per-request ``int32`` flag buffer; required when
+            ``audit_nan=True``.
+        sanitize_nan_inf: Replace ``NaN``/``-inf`` with ``-1e30`` and ``+inf``
+            with ``+1e30`` before applying penalties and temperature.
+        audit_nan: When ``True``, ORs a non-zero bit into ``nan_flags[:bs]``
+            (where ``bs = logits.shape[0] // width``) for every request that had
+            any ``NaN`` logit row.
+        writeback_logits: When ``True`` and ``sanitize_nan_inf=True``, mutates
+            ``logits`` in place with the sanitized values; when ``False``,
+            sanitizes only the fp32 score output and leaves ``logits`` untouched.
+        out: Optional caller-owned ``float32`` output buffer of shape
+            ``logits.shape`` written in place and returned.
+
+    Returns:
+        The ``float32`` prepared score tensor of shape ``logits.shape`` (``out``
+        when provided).
+    """
     if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
         raise ValueError(
             f"prepare_sampling_scores_audited requires 2D float logits, "

@@ -1078,6 +1078,77 @@ def test_token_all_gather_rows_leaves_aligned_bf16_rows_alone():
     assert backend.payloads[0].data_ptr() == rows.data_ptr()
 
 
+def test_all_to_all_transpose_return_untransposed_contracts(monkeypatch):
+    """Pin both return contracts of ``all_to_all_transpose(..., return_untransposed=True)``:
+
+    1. When ``backend.try_shard_exchange`` serves the collective (chosen from
+       group-wide facts only), its 2-D tensor is returned directly without
+       bypassing the collective.
+    2. When ``try_shard_exchange`` returns ``None``, ``all_to_all_single`` runs
+       and the returned ``[T_own, W, F_local]`` view aliases the receive buffer.
+    """
+    from tokenspeed.runtime.distributed import comm_ops
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    group = (0, 1)
+    x = torch.arange(24, dtype=torch.float32).view(6, 4)
+
+    # Contract 1: backend.try_shard_exchange returns a 2-D sentinel tensor.
+    sentinel_2d = torch.full((3, 8), 42.0, dtype=torch.float32)
+
+    class _ExchangeBackend:
+        def __init__(self):
+            self.called_exchange = False
+
+        def try_shard_exchange(self, tensor, grp, *, inverse):
+            self.called_exchange = True
+            assert grp == group and inverse is True
+            return sentinel_2d
+
+        def all_to_all_single(self, *args, **kwargs):
+            raise AssertionError("all_to_all_single must not run when exchanged")
+
+    ex_backend = _ExchangeBackend()
+    out_ex = comm_ops.all_to_all_transpose(
+        x,
+        group,
+        input_split_sizes=[3, 3],
+        backend=ex_backend,
+        return_untransposed=True,
+    )
+    assert ex_backend.called_exchange
+    assert out_ex is sentinel_2d
+    assert out_ex.ndim == 2
+
+    # Contract 2: try_shard_exchange returns None -> zero-copy 3-D view over received.
+    captured: dict[str, torch.Tensor] = {}
+
+    class _A2ABackend:
+        def try_shard_exchange(self, tensor, grp, *, inverse):
+            return None
+
+    def _fake_a2a(
+        received, send, grp, *, backend, output_split_sizes, input_split_sizes
+    ):
+        assert grp == group
+        assert output_split_sizes == [3, 3] and input_split_sizes == [3, 3]
+        received.copy_(send)
+        captured["received"] = received
+
+    monkeypatch.setattr(comm_ops, "all_to_all_single", _fake_a2a)
+    out_3d = comm_ops.all_to_all_transpose(
+        x,
+        group,
+        input_split_sizes=[3, 3],
+        backend=_A2ABackend(),
+        return_untransposed=True,
+    )
+    assert out_3d.shape == (3, 2, 4)
+    assert out_3d.data_ptr() == captured["received"].data_ptr()
+    expected = captured["received"].view(2, 3, 4).transpose(0, 1)
+    assert torch.equal(out_3d, expected)
+
+
 class TestFusionParams:
     def test_default_params(self):
         from tokenspeed.runtime.distributed.comm_ops import FusionOp, FusionParams
