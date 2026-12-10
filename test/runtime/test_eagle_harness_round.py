@@ -80,6 +80,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (  # noqa: E402
     DevicePolicy,
+    parse_verify_cap,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa: E402
     EagleHarness,
@@ -987,6 +988,50 @@ def test_the_last_round_slot_still_narrows(tmp_path) -> None:
     rounds = _drafted_two_slots(tmp_path)
     rounds.drafter.on_slots_reset([0])
     assert _verify_width(rounds, 1) < NODES
+
+
+def test_verify_cap_parses_per_batch_size() -> None:
+    """``BS:WIDTH`` entries cap each live batch size from ``BS`` on (the
+    largest ``BS`` not above it), never above the full window; no entry, no
+    cap; malformed entries are refused."""
+    assert parse_verify_cap("", 4, 32) == [32] * 5
+    assert parse_verify_cap("2:8, 4:4", 5, 32) == [32, 32, 8, 8, 4, 4]
+    assert parse_verify_cap("1:64", 2, 32) == [32, 32, 32]
+    for bad in ("4", "0:4", "4:0", "a:4", "4:-1"):
+        with pytest.raises(ValueError, match="verify cap"):
+            parse_verify_cap(bad, 4, 32)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` a batch of two verifies at
+    most its cap's nodes per request on the cap's width bucket, while one
+    request keeps EAGLE-4's width; the capped trees hold no node past it."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+        drafter = rounds.drafter
+        rng = random.Random(5)
+        uncapped = set()
+        for bs in (1, 2, 1, 2, 2, 1, 2, 2):
+            slots = rounds.draft(bs, rng)
+            rounds.finish_round(bs)
+            drafter.complete_round()
+            rows = drafter.prepare_decode_graph_token_layout(
+                rounds.decode_ctx(bs), actual_bs=bs, padded_bs=bs
+            )
+            verify_num = int(drafter.policy.verify_num.item())
+            if bs == 1:
+                uncapped.add(verify_num)
+                continue
+            assert verify_num <= 4
+            assert rows == 2 * 4
+            parents = rounds.verify_tree(slots)[:bs, NODES:]
+            assert (parents[:, 4:] == -1).all()
+        assert max(uncapped) > 4
 
 
 @torch.inference_mode()

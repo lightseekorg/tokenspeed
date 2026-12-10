@@ -61,6 +61,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
 )
+from tokenspeed.runtime.utils.env import envs
 
 register_cuda_ci(
     est_time=30,
@@ -579,6 +580,47 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
             load(bs, i + 1)
             device.step()
     assert [c.call_count for c in compiles] == [0, 0, 0]
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
+)
+def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
+    """A batch size's verify cap bounds its rounds' verify floor, so a
+    capped round sizes its work deltas for the width it verifies; an
+    uncapped batch size keeps its floor. The CUDA build keeps its floor
+    (its verify widths stay the full window)."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
+        policy = _policy(
+            load_cost_data(str(tmp_path / "cost")),
+            topk=s.topk,
+            depth=s.depth,
+            verify=s.verify,
+        )
+    device = _DeviceDrafter(policy, 8)
+    rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int) -> _Outcome:
+        cache_len, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        return outcome
+
+    # Batch size 1 is uncapped: the full-width history.
+    assert step(1).past_verify_num == s.verify
+    for bs in (2, 4, 3):
+        outcome = step(bs)
+        assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
+        assert max(outcome.work_sizes) <= 4
+    assert step(1).past_verify_num == s.verify
 
 
 @pytest.mark.parametrize("sampled", [False, True])
