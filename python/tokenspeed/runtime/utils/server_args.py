@@ -635,6 +635,9 @@ class ServerArgs:
     # Bind host for the /metrics endpoint. None binds the engine's --host.
     metrics_host: str | None = None
     app_key: str | None = None
+    # Optional positive integer upper bounds for bucketing prefill execution
+    # time by uncached prompt tokens (prompt_tokens - cached_tokens).
+    prefill_execution_time_new_tokens_buckets: list[int] | None = None
 
     # Cache events
     kv_events_config: str | None = None
@@ -5085,6 +5088,18 @@ class ServerArgs:
             type=str,
             default=ServerArgs.metrics_host,
             help="Bind host for the /metrics endpoint. Defaults to --host.",
+        )
+        parser.add_argument(
+            "--prefill-execution-time-new-tokens-buckets",
+            type=str,
+            default=ServerArgs.prefill_execution_time_new_tokens_buckets,
+            help=(
+                "Comma-separated positive integer upper bounds for bucketing "
+                "prefill execution time by uncached prompt tokens "
+                "(prompt_tokens - cached_tokens), e.g. "
+                "'1024,4096,16384,65536,131072'. Requests above the largest "
+                "bound are recorded under gt_<max>."
+            ),
         )
 
         parser.add_argument(
