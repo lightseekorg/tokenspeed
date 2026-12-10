@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -729,11 +728,11 @@ class MambaAttnBackend(AttentionBackend):
         return tables
 
     def _verify_workspace_region(self):
-        # Copy tables and seed rows follow the pool whose state they address.
-        # Shape-only grids use the executor workspace and can exist before binding.
+        # Follow the bound pool even without a process-wide workspace factory;
+        # before binding, shape-only grids use the executor's workspace region.
         pool = self.cache_pool
         if pool is None:
-            return nullcontext()
+            return persistent_workspace_region()
         return pool.arena.memory_saver_adapter.named_region("attention_state")
 
     def _verify_seed_dst_rows(self, bs: int, draft_token_num: int) -> torch.Tensor:
@@ -819,7 +818,7 @@ class MambaAttnBackend(AttentionBackend):
         grid = cache.get((bs, draft_token_num))
         if grid is not None:
             return grid
-        with persistent_workspace_region():
+        with self._verify_workspace_region():
             base = self._verify_scratch_base_rows(bs, draft_token_num).unsqueeze(1)
             steps = torch.arange(
                 1, draft_token_num + 1, dtype=torch.int32, device=self.device
@@ -834,7 +833,7 @@ class MambaAttnBackend(AttentionBackend):
         key = (bs, draft_token_num)
         rows = cache.get(key)
         if rows is None:
-            with persistent_workspace_region():
+            with self._verify_workspace_region():
                 rows = torch.arange(bs, dtype=torch.int32, device=self.device) * (
                     draft_token_num + 1
                 )

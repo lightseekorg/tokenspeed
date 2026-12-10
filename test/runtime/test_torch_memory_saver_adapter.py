@@ -925,6 +925,13 @@ def _check_retained_gdn_on_cuda():
 
         records = retained.backend._pending_state.retained_records[:, 1, :4]
         address, contents = records.data_ptr(), records.cpu()
+        grids = [
+            (tensor, tensor.data_ptr(), tensor.cpu())
+            for tensor in (
+                *retained.backend._verify_base_cache.values(),
+                *retained.backend._verify_grid_cache.values(),
+            )
+        ]
         torch.cuda.synchronize()
         saver.pause(tag="weights")
         torch.cuda.empty_cache()
@@ -932,6 +939,9 @@ def _check_retained_gdn_on_cuda():
         saver.resume(tag="weights")
         assert records.data_ptr() == address
         torch.testing.assert_close(records.cpu(), contents, atol=0, rtol=0)
+        for tensor, grid_address, grid_contents in grids:
+            assert tensor.data_ptr() == grid_address
+            torch.testing.assert_close(tensor.cpu(), grid_contents, atol=0, rtol=0)
 
     # The subprocess owns these pools. Some Torch builds abort during
     # interpreter shutdown when they destroy preload-backed MemPools.

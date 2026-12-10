@@ -3219,8 +3219,9 @@ The softmax leaf's lazily cached workspace uses the registered persistent
 workspace region as well, so its first eager call cannot retain an ordinary
 allocator segment across a release.
 The same region owns the draft model's reusable zero residual and lazy DSA
-length rows and state-verify row grids. Their eager growth can happen after
-startup or at a batch size outside the capture ladder; it must preserve the
+length rows. State-verify row grids use their bound pool's `attention_state`
+region, or the registered workspace region before pool binding. Their eager
+growth can happen after startup or at a batch size outside the capture ladder; it must preserve the
 same release/resume contract as buffers allocated during initialization.
 Retraction images continue to carry q, the request parameters and the committed
 frontier through their existing owners. Batch-local round offsets are rebuilt
