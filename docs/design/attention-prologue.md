@@ -19,6 +19,9 @@ MLA prologue entry completes its activation-dtype tail and writes latent KV
 directly in one row-parallel launch, without an intermediate key tensor.
 DSA decode can complete the same tail and KV write in its fused index-K
 write/query-packing launch, leaving the prepared FP8 prefix untouched.
+When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
+keeps the MLA prologue on the main stream to overlap with the forked top-k
+rather than folding it into the index-K write.
 
 ## One entry per attention shape
 
