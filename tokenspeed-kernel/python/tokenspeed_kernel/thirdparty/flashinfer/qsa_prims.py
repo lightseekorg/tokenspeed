@@ -462,11 +462,11 @@ class _PrimTSQSARunner:
             if group_size == 1:
                 # Clear the frozen plan's tensor defaults in place. The outer
                 # plan checks the tuple to route the live single-query inputs.
-                attention = plan.wrapper._prepared_plan._attention_plan
+                attention = plan.wrapper.prepared_plan.attention_plan
                 object.__setattr__(
                     attention,
-                    "_direct_q1_inputs",
-                    (None,) * len(attention._direct_q1_inputs),
+                    "direct_q1_inputs",
+                    (None,) * len(attention.direct_q1_inputs),
                 )
             # Bound eager geometries per layer. Captures own their plans
             # outside this LRU.
