@@ -2572,6 +2572,10 @@ on the largest required working set, not the smallest memory-derived limit;
 zero-budget geometry probes keep their existing demand-sized behavior. Final
 rebind repeats resident sizing under the graph-adjusted budget.
 
+The startup allocator uses the resolved target verify width to reserve
+verification workspace. Ordinary decode has width one even when the launch
+arguments include a draft width.
+
 Backends report recipe-reserved workspace through `fixed_workspace_bytes()`.
 Stateless leaves report zero. Composites sum their children and any owned allocations.
 

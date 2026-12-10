@@ -163,7 +163,7 @@ def test_verify_preparation_calls_root_with_existing_budget_gate(
     draft_backend = Mock(spec=AttentionBackend)
     draft_backend.preallocate_prefill_workspace.return_value = 0
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=3),
+        verify_width=3,
         config=SimpleNamespace(max_bs=4, qcp_size=1, kvp_size=1),
         backend=backend,
         draft_backend=draft_backend,
@@ -694,7 +694,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
             attn_config, AttentionBackend(attn_config, target_spec), backend, None
         )
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=width,
             config=attn_config,
             backend=root,
             draft_backend=None,

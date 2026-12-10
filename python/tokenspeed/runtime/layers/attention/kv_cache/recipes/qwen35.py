@@ -506,7 +506,9 @@ class QwenGDNRecipe(CacheRecipe):
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
         if (
-            not self.server_args.decode_monokernel
+            self.server_args.enable_deferred_gdn_state
+            and verify_width == 4
+            and not self.server_args.decode_monokernel
             and self.server_args.pipeline_parallel_size == 1
             and not self.draft_tree
         ):
@@ -529,12 +531,8 @@ class QwenGDNRecipe(CacheRecipe):
                 capacity=self.attn_config.max_bs,
                 request_slot_count=request_slot_count,
             )
-            if (
-                self.server_args.enable_deferred_gdn_state
-                and verify_width == 4
-                and gdn_pending_replay_supported(
-                    self.attn_config.dtype, geometry=geometry, state_dtype=dtype
-                )
+            if gdn_pending_replay_supported(
+                self.attn_config.dtype, geometry=geometry, state_dtype=dtype
             ):
                 return 2 * payload + parameters + metadata
         return payload + parameters

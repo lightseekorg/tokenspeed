@@ -274,6 +274,66 @@ def test_ordinary_decode_without_history_uses_no_verify_workspace():
     assert plain.backend.preallocate_verify_workspace(2, 4) == 0
 
 
+def test_startup_sizes_ordinary_history_with_the_effective_width(tmp_path):
+    from transformers import Qwen3_5Config, Qwen3_5TextConfig
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.layers.attention.registry import create_attn_components
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config=Qwen3_5TextConfig(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            layer_types=["linear_attention", "full_attention"],
+            full_attention_interval=2,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+        ),
+    ).save_pretrained(tmp_path)
+    args = ServerArgs(
+        model=str(tmp_path),
+        device="cuda",
+        dtype="bfloat16",
+        attention_backend="triton",
+        world_size=1,
+        max_model_len=256,
+        max_num_seqs=2,
+        mamba_ssm_dtype="bfloat16",
+        speculative_algorithm=None,
+        speculative_num_draft_tokens=4,
+    )
+    args.mapping.rank = 0
+    model = ModelConfig(
+        model_path=args.model,
+        context_length=args.max_model_len,
+        model_override_args="{}",
+        dtype=args.dtype,
+        server_args=args,
+    )
+    build = create_attn_components(
+        args,
+        model,
+        gpu_id=0,
+        rank=0,
+        gpu_memory=0,
+        graph_reserve_bytes=0,
+        post_profile_bytes=0,
+        probe_batch_rows=None,
+        profiled_cache_bytes=64 << 20,
+        reuse_target_backend=None,
+        reuse_draft_backend=None,
+    )
+    assert build.attn_backend.spec_num_tokens == 1
+    assert build.attn_backend.preallocate_verify_workspace(2, 1) > 0
+
+
 def test_ordinary_decode_retains_history_until_the_slot_is_folded():
     regular, retained = case(False, tokens=1), case(False, 4, tokens=1)
     reqs = torch.tensor([1, 2], device="cuda", dtype=torch.int32)

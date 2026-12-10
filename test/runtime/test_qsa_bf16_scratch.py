@@ -577,7 +577,7 @@ def test_startup_checks_the_planned_bytes_against_the_allocation(kernels):
     root, _ = _root(_config())
     plan = _plan(reads_fp8_cache=False)
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=1),
+        verify_width=1,
         config=SimpleNamespace(
             max_bs=4, max_resident_requests=4, qcp_size=1, kvp_size=1
         ),
