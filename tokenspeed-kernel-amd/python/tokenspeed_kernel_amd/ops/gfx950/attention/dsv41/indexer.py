@@ -27,6 +27,8 @@ selection.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, tl, triton
 
@@ -888,6 +890,7 @@ _GROUP_TILE = gl.constexpr(64)
 _GROUP_HEADS = gl.constexpr(32)
 _GROUP_MAX_TILES = gl.constexpr(256)
 _GROUP_STAGES = gl.constexpr(2)
+_GROUP_SLOTS = {}
 
 
 @gluon.constexpr_function
@@ -902,12 +905,6 @@ def _group_layouts():
     a_half = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [_GROUP_HEADS, _SCALE_DIM // 2])
     b_half = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [_GROUP_TILE, _SCALE_DIM // 2])
     return mfma, dot_a, dot_b, a_scale, b_scale, a_half, b_half
-
-
-@gluon.jit
-def _group_weight(weights, row, mfma: gl.constexpr):
-    heads = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, mfma))
-    return gl.amd.cdna4.buffer_load(ptr=weights, offsets=row * _GROUP_HEADS + heads)
 
 
 @gluon.jit
@@ -1020,24 +1017,365 @@ def _group_leaves(heads):
 
 
 @gluon.jit
+def _dpp_mul(w, x, Q: gl.constexpr):
+    # w broadcast from lane Q of each 16-lane row, times x.
+    r = x
+    if Q == 0:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:0",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 1:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:1",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 2:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:2",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 3:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:3",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 4:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:4",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 5:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:5",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 6:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:6",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 7:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:7",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 8:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:8",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 9:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:9",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 10:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:10",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 11:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:11",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 12:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:12",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 13:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:13",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 14:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:14",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 15:
+        r = gl.inline_asm_elementwise(
+            "v_mul_f32_dpp $0, $1, $2 row_newbcast:15",
+            "=v,v,v",
+            [w, x],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    return r
+
+
+@gluon.jit
+def _dpp_fmac(w, x, s, Q: gl.constexpr):
+    # s + w broadcast from lane Q of each 16-lane row, times x.
+    r = s
+    if Q == 0:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:0",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 1:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:1",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 2:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:2",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 3:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:3",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 4:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:4",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 5:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:5",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 6:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:6",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 7:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:7",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 8:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:8",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 9:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:9",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 10:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:10",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 11:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:11",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 12:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:12",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 13:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:13",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 14:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:14",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    elif Q == 15:
+        r = gl.inline_asm_elementwise(
+            "v_fmac_f32_dpp $0, $1, $2 row_newbcast:15",
+            "=v,v,v,0",
+            [w, x, s],
+            dtype=gl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    return r
+
+
+@gluon.jit
+def _dpp_leaf(w, x, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    if FIRST:
+        r = _dpp_mul(w, x, Q)
+    else:
+        r = _dpp_fmac(w, x, s, Q)
+    return r
+
+
+@gluon.jit
+def _dpp_1(x, w, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    a, b = gl.split(x)
+    return _dpp_leaf(w, b, _dpp_leaf(w, a, s, Q, FIRST), Q + 8, False)
+
+
+@gluon.jit
+def _dpp_2(x, w, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    a, b = gl.split(x)
+    return _dpp_1(b, w, _dpp_1(a, w, s, Q, FIRST), Q + 4, False)
+
+
+@gluon.jit
+def _dpp_3(x, w, s, Q: gl.constexpr, FIRST: gl.constexpr):
+    a, b = gl.split(x)
+    return _dpp_2(b, w, _dpp_2(a, w, s, Q, FIRST), Q + 2, False)
+
+
+@gluon.jit
+def _group_weight(weights, row, mfma: gl.constexpr):
+    # One register a row: the lane of key k in lane group g holds the weight of
+    # output register Q = k % 16 (head 8 (Q // 4) + 4 g + Q % 4), and
+    # row_newbcast:Q hands it to all 16 lanes of the row.
+    h = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, mfma))[:, None]
+    q = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, mfma))[None, :] % 16
+    head = 8 * (q // 4) + 4 * ((h // 4) % 2) + q % 4
+    x = _group_leaves(
+        gl.amd.cdna4.buffer_load(ptr=weights, offsets=row * _GROUP_HEADS + head)
+    )
+    x, _ = gl.split(x)
+    x, _ = gl.split(x)
+    x, _ = gl.split(x)
+    x, _ = gl.split(x)
+    return x
+
+
+@gluon.jit
 def _group_first_half(heads, weight):
     # The leaves with head bit 0 clear: half the chain.
     low, _ = gl.split(_group_leaves(heads))
     low = gl.maximum(low, 0.0, propagate_nan=tl.PropagateNan.ALL)
-    w_low, _ = gl.split(
-        gl.permute(gl.reshape(weight, [2, 2, 2, 2, 2]), [2, 0, 1, 3, 4])
-    )
-    return _wsum_3(low, w_low, 0.0, True)
+    return _dpp_3(low, weight, 0.0, 0, True)
 
 
 @gluon.jit
 def _group_second_half(heads, weight, partial, ok, logits, row, live, vis, positions, logits_stride, width, MASKED: gl.constexpr):  # fmt: skip
     _, high = gl.split(_group_leaves(heads))
     high = gl.maximum(high, 0.0, propagate_nan=tl.PropagateNan.ALL)
-    _, w_high = gl.split(
-        gl.permute(gl.reshape(weight, [2, 2, 2, 2, 2]), [2, 0, 1, 3, 4])
-    )
-    scores = gl.sum(_wsum_3(high, w_high, partial, False), axis=0)
+    scores = gl.sum(_dpp_3(high, weight, partial, 1, False), axis=0)
     scores = gl.convert_layout(scores, gl.SliceLayout(0, heads.type.layout))
     if MASKED:
         bound = gl.minimum((vis + 7) // 8 * 8, width)
@@ -1227,7 +1565,10 @@ def _group_issue(cache, page, num_pages, page_stride_bytes, values, scales, valu
     base = cache + gl.where(ok, page, 0).to(gl.int64) * page_stride_bytes
     rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, value_layout))[:, None]
     dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, value_layout))[None, :]
-    cdna4_async_copy.global_load_to_shared(values, base + (rows * _PACKED_DIM + dims))
+    # Nontemporal: a decode CTA reads its request's keys once.
+    cdna4_async_copy.global_load_to_shared(
+        values, base + (rows * _PACKED_DIM + dims), cache_modifier=".cg"
+    )
     scale_rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, scale_layout))[
         :, None
     ]
@@ -1542,13 +1883,30 @@ def gluon_dsv41_index_grouped_gfx950(
             cdna4_async_copy.wait_group(0)
 
 
+def _group_slots(device):
+    # Waves the grouped scorer keeps resident: occupancy x SIMDs, from its register
+    # count (512 VGPRs a lane a SIMD). A grid of exactly that many CTAs spreads them
+    # evenly; one that fills only part of the occupancy leaves some SIMDs with more
+    # waves than others.
+    return _GROUP_SLOTS.get(device, 2 * 4 * _cu_count(device))
+
+
+@functools.cache
+def _cu_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
 def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, logits):
     rows, width = logits.shape
     groups = triton.cdiv(rows, _GROUP_ROWS)
     tiles = triton.cdiv(width, 64)
-    splits = max(1, min(tiles, triton.cdiv(1024, groups)), triton.cdiv(tiles, 256))
+    splits = max(
+        1,
+        min(tiles, triton.cdiv(_group_slots(logits.device), groups)),
+        triton.cdiv(tiles, 256),
+    )
     per = triton.cdiv(tiles, splits)
-    gluon_dsv41_index_grouped_gfx950[(groups, triton.cdiv(tiles, per))](
+    kernel = gluon_dsv41_index_grouped_gfx950[(groups, triton.cdiv(tiles, per))](
         values,
         scales.view(torch.uint8),
         w,
@@ -1569,6 +1927,9 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
     )
+    if logits.device not in _GROUP_SLOTS:
+        waves = 512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8)
+        _GROUP_SLOTS[logits.device] = waves * 4 * _cu_count(logits.device)
 
 
 @gluon.jit
