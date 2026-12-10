@@ -2067,6 +2067,8 @@ def execute_task(
     def _run_task_stages() -> None:
         nonlocal rocm_runtime_dir, server_process, server_log_path
         nonlocal eval_score_check, eval_accept_rate, stages_run, command_results
+        # Every retry installs with the original environment, before runtime aliases.
+        stage_env = dict(runner_env)
         runtime_prepared = False
         for stage_name, stage_payload in stages:
             stages_run.append(stage_name)
@@ -2080,17 +2082,28 @@ def execute_task(
                 # afterwards, and pass the path to all test/server subprocesses.
                 if rocm_runtime_dir is None:
                     rocm_runtime_dir = tempfile.TemporaryDirectory(prefix="ts-rocm-")
-                runtime_result = shell_run(
-                    "python3 test/ci_system/verify_rocm_stack.py runtime "
-                    f"{shlex.quote(rocm_runtime_dir.name)}",
-                    env=runner_env,
-                    cwd=repo_root,
-                    dry_run=dry_run,
-                )
-                library_path = runtime_result["output"].strip()
+                command = [
+                    "python3",
+                    "test/ci_system/verify_rocm_stack.py",
+                    "runtime",
+                    rocm_runtime_dir.name,
+                ]
+                library_path = ""
+                if dry_run:
+                    print(f"[Dry run] {shlex.join(command)}", flush=True)
+                else:
+                    # stderr stays visible but must never become a library path.
+                    library_path = subprocess.run(
+                        command,
+                        env=stage_env,
+                        cwd=repo_root,
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        text=True,
+                    ).stdout.strip()
                 if library_path:
-                    inherited = runner_env.get("LD_LIBRARY_PATH", "")
-                    runner_env["LD_LIBRARY_PATH"] = (
+                    inherited = stage_env.get("LD_LIBRARY_PATH", "")
+                    stage_env["LD_LIBRARY_PATH"] = (
                         f"{library_path}:{inherited}" if inherited else library_path
                     )
                 runtime_prepared = True
@@ -2109,13 +2122,13 @@ def execute_task(
                         command_result = pgm.run(
                             server_command,
                             cwd=repo_root,
-                            env=runner_env,
+                            env=stage_env,
                             dry_run=dry_run,
                         )
                     else:
                         command_result = shell_run(
                             server_command,
-                            env=runner_env,
+                            env=stage_env,
                             cwd=repo_root,
                             dry_run=dry_run,
                         )
@@ -2126,9 +2139,7 @@ def execute_task(
                     poll_readiness(ready, dry_run)
                     continue
                 if enable_perf_diagnostics:
-                    run_perf_diagnostics(
-                        "before server", runner_env, repo_root, dry_run
-                    )
+                    run_perf_diagnostics("before server", stage_env, repo_root, dry_run)
                 server_log_path = repo_root / ".ci-artifacts" / "server.log"
                 server_log_path.parent.mkdir(parents=True, exist_ok=True)
                 if not dry_run:
@@ -2136,7 +2147,7 @@ def execute_task(
                 if setup_mode == "slurm":
                     ensure_ready_port_available(ready, dry_run)
                 else:
-                    kill_ready_port_listener(ready, runner_env, repo_root, dry_run)
+                    kill_ready_port_listener(ready, stage_env, repo_root, dry_run)
                 if pgm is not None:
                     server_process = pgm.start(
                         wrap_command_with_log(
@@ -2145,13 +2156,13 @@ def execute_task(
                             login_shell=False,
                         ),
                         cwd=repo_root,
-                        env=runner_env,
+                        env=stage_env,
                         dry_run=dry_run,
                     )
                 else:
                     server_process = start_server(
                         wrap_command_with_log(server_command, server_log_path),
-                        runner_env,
+                        stage_env,
                         repo_root,
                         dry_run,
                     )
@@ -2163,15 +2174,15 @@ def execute_task(
                 )
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
-                        "after server ready", runner_env, repo_root, dry_run
+                        "after server ready", stage_env, repo_root, dry_run
                     )
                 continue
             for command in stage_payload:
                 if enable_perf_diagnostics and stage_name == "perf":
                     run_perf_diagnostics(
-                        "before perf command", runner_env, repo_root, dry_run
+                        "before perf command", stage_env, repo_root, dry_run
                     )
-                command_env = get_stage_command_env(stage_name, runner_env)
+                command_env = get_stage_command_env(stage_name, stage_env)
                 if pgm is not None:
                     command_result = pgm.run(
                         command,
@@ -2192,7 +2203,7 @@ def execute_task(
                 command_results.append(command_result)
                 if enable_perf_diagnostics and stage_name == "perf":
                     run_perf_diagnostics(
-                        "after perf command", runner_env, repo_root, dry_run
+                        "after perf command", stage_env, repo_root, dry_run
                     )
 
         eval_accept_rate = summarize_eval_accept_rate(

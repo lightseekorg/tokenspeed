@@ -91,9 +91,9 @@ pip3 install --force-reinstall --no-deps \
 
 cd "${WORKSPACE}"
 
-# PyPI's memory-saver wheels target CUDA; build its HIP implementation here.
-TMS_PLATFORM=hip \
-PIP_NO_BINARY="${PIP_NO_BINARY:+${PIP_NO_BINARY},}torch_memory_saver" \
+# Rebuild only the pinned allocator; an already-installed CUDA wheel is not valid.
+pip_install_with_retry python3 "${SCRIPT_DIR}/verify_rocm_stack.py" memory-saver \
+    "${WORKSPACE}/tokenspeed-kernel/python/requirements/rocm-thirdparty.txt"
 TOKENSPEED_KERNEL_BACKEND=rocm \
 pip_install_with_retry pip3 install tokenspeed-kernel/python/ \
     --no-build-isolation -v

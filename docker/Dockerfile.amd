@@ -35,8 +35,9 @@ RUN MAX_JOBS=${MAX_JOBS} \
     python3 -m pip install --force-reinstall --no-deps \
         ./tokenspeed-kernel-amd --no-build-isolation && \
     MAX_JOBS=${MAX_JOBS} \
-    TMS_PLATFORM=hip \
-    PIP_NO_BINARY=torch_memory_saver \
+    python3 test/ci_system/verify_rocm_stack.py memory-saver \
+        tokenspeed-kernel/python/requirements/rocm-thirdparty.txt && \
+    MAX_JOBS=${MAX_JOBS} \
     TOKENSPEED_KERNEL_BACKEND=rocm \
     python3 -m pip install tokenspeed-kernel/python/ --no-build-isolation && \
     WORKSPACE=/workspace bash test/ci_system/install_tokenspeed_engine.sh && \
@@ -46,6 +47,6 @@ RUN MAX_JOBS=${MAX_JOBS} \
 
 # Memory-saver preload and Torch must load the same HIP/HSA runtime objects.
 RUN python3 test/ci_system/verify_rocm_stack.py runtime /opt/tokenspeed-rocm-runtime
-ENV LD_LIBRARY_PATH=/opt/tokenspeed-rocm-runtime:/opt/tokenspeed-rocm-runtime/torch:${LD_LIBRARY_PATH}
+ENV LD_LIBRARY_PATH=/opt/tokenspeed-rocm-runtime:/opt/tokenspeed-rocm-runtime/torch${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 
 CMD ["/bin/bash"]
