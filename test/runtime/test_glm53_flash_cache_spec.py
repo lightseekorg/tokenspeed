@@ -79,7 +79,7 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
-        kda_history_capacity=kda_history_capacity,
+        history_capacity=kda_history_capacity,
     )
     attn_config = AttnConfig(
         device="cpu",
