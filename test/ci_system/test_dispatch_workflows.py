@@ -75,9 +75,14 @@ def action_step_script(step: dict, values: dict) -> tuple[str, dict]:
 def plan_arguments(name: str) -> dict:
     """Parse the plan.py command of a workflow's plan step.
 
-    Returns each option without its leading dashes and with ``_`` in place of
-    ``-``: ``stages`` as a list, and every other option's values joined into
-    one string.
+    Args:
+        name: The workflow file name under ``.github/workflows``, with its
+            suffix, such as ``amd-mi350-tests.yml``.
+
+    Returns:
+        A dict keyed by option name without its leading dashes and with ``_``
+        in place of ``-``. ``stages`` maps to a list of stages; every other
+        option maps to its values joined into one string.
     """
     workflow = load_yaml(REPO_ROOT / ".github/workflows" / name)
     step = next(
@@ -534,6 +539,38 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
     for label, parts in partitions.items():
         size = parts[0][1]
         assert sorted(parts) == [(i, size) for i in range(size)], label
+
+
+def test_plan_rejects_stages_the_npu_selector_cannot_select(
+    tmp_path, monkeypatch, capsys
+):
+    event = tmp_path / "event.json"
+    event.write_text("{}")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "lightseekorg/tokenspeed")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(REPO_ROOT))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plan.py",
+            "--runner-group",
+            "npu",
+            "--stages",
+            "unit-test",
+            "import-check",
+            "--selector",
+            "npu",
+            "--model-multi-node",
+            "exclude",
+        ],
+    )
+    with pytest.raises(SystemExit):
+        plan.main()
+    assert "not import-check" in capsys.readouterr().err
+    assert not (tmp_path / "output").exists()
 
 
 @pytest.mark.parametrize(
