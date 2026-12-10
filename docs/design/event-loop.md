@@ -1650,6 +1650,14 @@ before unmapping it. Historical request timeouts cannot veto that release.
 Destination cache identity changes on ordinary sleep/resume continue to
 invalidate old sender handles.
 
+At rank shutdown, the host drains and joins the forward thread and drops the
+peer. The Python outbox holds a weak reference to the forward transport.
+Transfer workers finish admitted native calls, and layerwise workers can leave
+waits for producer steps or metadata that will no longer arrive. The host waits
+outside the GIL until the last transport owner has released the native engines
+and sockets. Only then does it close the Python caches and communication groups
+and enter process exit.
+
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint
 cannot hold another endpoint's registration, manifest or cancellation. An

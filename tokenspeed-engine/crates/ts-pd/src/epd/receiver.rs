@@ -536,7 +536,7 @@ impl Receiver {
             }),
         });
         let stop = Arc::new(AtomicBool::new(false));
-        {
+        let status_thread = {
             let shared = shared.clone();
             let stop = stop.clone();
             thread::Builder::new()
@@ -555,12 +555,12 @@ impl Receiver {
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                     shared.retry_cancellations();
-                })?;
-        }
+                })?
+        };
         let (connect, messages) = mpsc::channel::<Connect>();
         {
             let shared = shared.clone();
-            thread::Builder::new()
+            let started = thread::Builder::new()
                 .name("ts-epd-connect".to_owned())
                 .spawn(move || {
                     while let Ok(message) = messages.recv() {
@@ -596,7 +596,12 @@ impl Receiver {
                             Connect::Evict(key) => shared.state().evict(&key),
                         }
                     }
-                })?;
+                });
+            if let Err(error) = started {
+                stop.store(true, Ordering::Relaxed);
+                let _ = status_thread.join();
+                return Err(error.into());
+            }
         }
         let pool = config
             .pool
@@ -623,6 +628,11 @@ impl Receiver {
     /// The status socket's port.
     pub fn port(&self) -> u16 {
         self.shared.sockets.port()
+    }
+
+    /// Completes after the receiver's shared native transport is destroyed.
+    pub fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        self.shared.transport.shutdown_completion()
     }
 
     #[cfg(test)]

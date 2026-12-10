@@ -1270,8 +1270,10 @@ impl DecodePeer {
         }
         let layout = Contract::from_wire(&config.layout)?;
         let cache_id = crate::new_instance_id().map_err(StartError::CacheIdentity)?;
+        let starting;
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
         let transport = Transport::start(&config.peer, incoming)?;
+        starting = crate::StartingPeer::new(&transport);
         let shared = Arc::new(Shared {
             transport,
             state: Mutex::new(State {
@@ -1289,13 +1291,13 @@ impl DecodePeer {
             registration_replied: Condvar::new(),
             next_registration_id: AtomicU64::new(0),
         });
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = starting.stop.clone();
         {
             let shared = shared.clone();
             let stop = stop.clone();
             thread::Builder::new()
                 .name("ts-pd-status".to_owned())
-                .spawn(move || loop {
+                .spawn(move || while !stop.load(Ordering::Relaxed) {
                     match messages.recv_timeout(SOCKET_POLL) {
                         Ok(frames) if wire::is_registration_ack(&frames) => {
                             match wire::registration_ack(&frames) {
@@ -1324,11 +1326,7 @@ impl DecodePeer {
                                 tracing::error!(%error, "rejecting a malformed Prefill status message");
                             }
                         },
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if stop.load(Ordering::Relaxed) {
-                                return;
-                            }
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 })?;
@@ -1346,6 +1344,7 @@ impl DecodePeer {
             shared: shared.clone(),
             staged: Staged::default(),
         };
+        starting.started();
         Ok((
             Self {
                 shared,
@@ -1362,6 +1361,13 @@ impl DecodePeer {
             },
             outbox,
         ))
+    }
+
+    /// Disconnects once the last user of the transport, including its native
+    /// engine destructors and socket runtime, has finished. Drop all peer and
+    /// outbox owners before waiting.
+    pub fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        self.shared.transport.shutdown_completion()
     }
 
     /// The status socket's port.
@@ -1411,6 +1417,13 @@ impl DecodePeer {
 impl Drop for DecodePeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tracked
+            .clear();
+        self.shared.registration_replied.notify_all();
     }
 }
 

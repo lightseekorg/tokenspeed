@@ -921,6 +921,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return result;
     }
 
+    let mut pd_shutdown = pd::Shutdown::default();
     let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
@@ -950,6 +951,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                     bootstrap.getattr("transfer_peer")?,
                     bootstrap.getattr("epd_receive")?,
                     outbox.get(),
+                    &mut pd_shutdown,
                     transfer_metrics,
                 )?;
                 let role = peers.role;
@@ -1259,6 +1261,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
+            pd_shutdown.wait();
             if let Err(close_error) = call("close") {
                 tracing::error!(%close_error, "rank cleanup also failed");
             }
@@ -1268,6 +1271,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
+        pd_shutdown.wait();
         call("close")
     })
 }

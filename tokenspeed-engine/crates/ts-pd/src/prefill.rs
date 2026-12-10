@@ -269,6 +269,8 @@ fn ready_step(address: usize) -> u64 {
 #[derive(Default)]
 struct State {
     rooms: RoomTable,
+    /// The forward producer has stopped and will supply no more steps or metadata.
+    shutting_down: bool,
     /// The rooms of the requests the scheduling loop tracks: a sleep may
     /// not release the cache while one may still send.
     tracked: HashSet<u64>,
@@ -1227,11 +1229,13 @@ impl Shared {
     /// Wait until the producer step lands or its room is closed.
     fn wait_for_step(&self, address: usize, target: u64, room: u64) -> Result<(), String> {
         loop {
-            if self.state().ended(room) {
+            let state = self.state();
+            if state.ended(room) || state.shutting_down {
                 return Err(format!(
                     "Cache-transfer layerwise wait aborted for room {room}"
                 ));
             }
+            drop(state);
             if step_ready(ready_step(address), target) {
                 return Ok(());
             }
@@ -1307,6 +1311,9 @@ impl Shared {
             }
             if let Some(metadata) = state.prefill_metadata.remove(&room) {
                 break metadata;
+            }
+            if state.shutting_down {
+                return Ok(());
             }
             let (_state, _) = self
                 .metadata_ready
@@ -1738,8 +1745,10 @@ impl PrefillPeer {
     /// Start the transfer engine, register the cache, open the control
     /// socket, start the threads and register with the bootstrap server.
     pub fn start(config: PrefillConfig) -> Result<(Self, PrefillOutbox), StartError> {
+        let starting;
         let (incoming, messages) = mpsc::channel();
         let transport = Transport::start(&config.peer, incoming)?;
+        starting = crate::StartingPeer::new(&transport);
         let port = transport.sockets.port();
         let interval_fields = config
             .layerwise
@@ -1757,7 +1766,7 @@ impl PrefillPeer {
             interval_fields,
             metadata_ready: Condvar::new(),
         });
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = starting.stop.clone();
         {
             let shared = shared.clone();
             let stop = stop.clone();
@@ -1766,14 +1775,10 @@ impl PrefillPeer {
                 .name("ts-pd-bootstrap".to_owned())
                 .spawn(move || {
                     let mut swept = Instant::now();
-                    loop {
+                    while !stop.load(Ordering::Relaxed) {
                         match messages.recv_timeout(SOCKET_POLL) {
                             Ok(frames) => shared.handle(&frames),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                if stop.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         }
                         if swept.elapsed() >= SOCKET_POLL {
@@ -1831,6 +1836,7 @@ impl PrefillPeer {
             queues: queues.clone(),
             armed_steps: Arc::new(Mutex::new(0)),
         };
+        starting.started();
         Ok((
             Self {
                 shared,
@@ -1846,6 +1852,13 @@ impl PrefillPeer {
             },
             outbox,
         ))
+    }
+
+    /// Disconnects once the last user of the transport, including its native
+    /// engine destructors and socket runtime, has finished. Drop all peer and
+    /// outbox owners before waiting.
+    pub fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        self.shared.transport.shutdown_completion()
     }
 
     /// The control socket's port.
@@ -1924,6 +1937,12 @@ impl PrefillPeer {
 impl Drop for PrefillPeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .shutting_down = true;
+        self.shared.metadata_ready.notify_all();
     }
 }
 

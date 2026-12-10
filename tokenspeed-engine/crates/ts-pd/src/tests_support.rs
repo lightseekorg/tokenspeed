@@ -59,12 +59,14 @@ impl NativeLibrary {
         let source = directory.join("native.c");
         let path = directory.join("libnative.so");
         let native = format!(
-            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n{NATIVE}",
+            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n#define DESTROY_BLOCK_PATH {}\n#define DESTROY_ENTERED_PATH {}\n{NATIVE}",
             c_path(&directory.join("write-blocked")),
             c_path(&directory.join("write-entered")),
             c_path(&directory.join("owner-alive")),
             c_path(&directory.join("unregister-fails")),
             c_path(&directory.join("write-fail-session")),
+            c_path(&directory.join("destroy-blocked")),
+            c_path(&directory.join("destroy-entered")),
         );
         std::fs::write(&source, native).expect("write native test library");
         let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
@@ -109,6 +111,14 @@ impl NativeLibrary {
             .collect()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn transferred_bytes(&self) -> f64 {
+        let metrics = prometheus_test::values(&self.directory.join("metrics"));
+        metrics["tokenspeed:kv_transfer_size_bytes_total"]
+            .as_f64()
+            .unwrap_or_default()
+    }
+
     /// Hold native writes before they inspect or copy registered memory.
     /// Dropping this library fails held writes without copying after a panic.
     #[allow(dead_code)] // Shared by lifecycle tests that do not all hold native writes.
@@ -127,7 +137,11 @@ impl NativeLibrary {
     /// Wait until `count` writes entered the native library's barrier.
     #[allow(dead_code)]
     pub(crate) fn wait_writes_entered(&self, count: usize, timeout: Duration) -> bool {
-        let entered = self.directory.join("write-entered");
+        self.wait_for_entries("write-entered", count, timeout)
+    }
+
+    fn wait_for_entries(&self, marker: &str, count: usize, timeout: Duration) -> bool {
+        let entered = self.directory.join(marker);
         let deadline = Instant::now() + timeout;
         loop {
             if std::fs::read_to_string(&entered)
@@ -140,6 +154,22 @@ impl NativeLibrary {
             }
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Hold the native destructor after releasing its resources, before returning to Rust.
+    #[allow(dead_code)]
+    pub(crate) fn block_destroy(&self) {
+        std::fs::write(self.directory.join("destroy-blocked"), b"").unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn wait_destroy_entered(&self, timeout: Duration) -> bool {
+        self.wait_for_entries("destroy-entered", 1, timeout)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn release_destroy(&self) {
+        std::fs::remove_file(self.directory.join("destroy-blocked")).unwrap();
     }
 
     /// Make every later deregistration fail, keeping the range registered.
@@ -173,6 +203,7 @@ impl Drop for NativeLibrary {
         // unblocking it so cleanup never copies into their freed memory.
         let _ = std::fs::remove_file(self.directory.join("owner-alive"));
         let _ = std::fs::remove_file(self.directory.join("write-blocked"));
+        let _ = std::fs::remove_file(self.directory.join("destroy-blocked"));
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -259,6 +290,11 @@ void ts_mooncake_destroy(void *raw) {
     engines[engine->slot] = NULL;
     free(engine);
     pthread_mutex_unlock(&mutex);
+    if (access(DESTROY_BLOCK_PATH, F_OK) == 0) {
+        FILE *entered = fopen(DESTROY_ENTERED_PATH, "a");
+        if (entered) { fputs("entered\n", entered); fclose(entered); }
+        while (access(DESTROY_BLOCK_PATH, F_OK) == 0) usleep(1000);
+    }
 }
 
 int ts_mooncake_rpc_port(void *raw) {

@@ -59,7 +59,7 @@ mod tests_support;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{mpsc, Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -187,12 +187,44 @@ struct Transport {
     /// advertised to EPD senders that still use the public engine.
     cache_sender: Mutex<CacheSender>,
     sockets: net::Sockets,
+    // Fields drop in declaration order. Wake shutdown waiters only after
+    // both engine owners and the socket runtime have finished destruction.
+    shutdown: Mutex<Vec<mpsc::Sender<()>>>,
 }
 
 struct CacheSender {
     engine: Arc<Engine>,
     /// The cache incarnation last addressed through each transport endpoint.
     sessions: HashMap<String, String>,
+}
+
+/// Stop partially started workers before a failed constructor returns.
+/// Declare this before the transport so its local owners drop before waiting.
+struct StartingPeer {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    completion: Option<mpsc::Receiver<()>>,
+}
+
+impl StartingPeer {
+    fn new(transport: &Transport) -> Self {
+        Self {
+            stop: Arc::default(),
+            completion: Some(transport.shutdown_completion()),
+        }
+    }
+
+    fn started(mut self) {
+        self.completion.take();
+    }
+}
+
+impl Drop for StartingPeer {
+    fn drop(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = completion.recv();
+        }
+    }
 }
 
 impl Transport {
@@ -232,7 +264,17 @@ impl Transport {
                 sessions: HashMap::new(),
             }),
             sockets,
+            shutdown: Mutex::default(),
         }))
+    }
+
+    fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        let (done, completion) = mpsc::channel();
+        self.shutdown
+            .lock()
+            .expect("PD shutdown lock poisoned")
+            .push(done);
+        completion
     }
 
     /// The engine transfers run on.
