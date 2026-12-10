@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,16 @@
 #include "cache/core/cache_types.h"
 
 namespace tokenspeed {
+
+// Saturating `now_us + lifetime_us` without signed-overflow UB, including when
+// `now_us` is negative.
+inline std::int64_t PeerDeadline(std::int64_t now_us, std::int64_t lifetime_us) noexcept {
+    std::int64_t deadline_us{};
+    if (__builtin_add_overflow(now_us, lifetime_us, &deadline_us)) {
+        return lifetime_us > 0 ? std::numeric_limits<std::int64_t>::max() : std::numeric_limits<std::int64_t>::min();
+    }
+    return deadline_us;
+}
 
 // Canonicalize DP0's non-canonical "<host>:<port>/0", "/00", "/+0", etc.
 // aliases to "<host>:<port>", matching Rust `u32::parse() == Ok(0)`.
@@ -115,6 +126,7 @@ struct PeerPage {
     std::int32_t slot{0};
     CacheTier tier{CacheTier::kDevice};
     std::int32_t block_id{0};
+    std::uint64_t slot_gen{0};  // Disk allocation identity.
 
     bool operator==(const PeerPage&) const = default;
 };

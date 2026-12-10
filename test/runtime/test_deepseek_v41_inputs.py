@@ -1339,6 +1339,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         revision="revision",
         weight_memory_policy=None,
         model_update_draft_weights=None,
+        enable_memory_saver=False,
     )
     config = SimpleNamespace(
         dtype=torch.bfloat16,

@@ -1427,6 +1427,7 @@ def moe_topk(
     num_token_non_padded: torch.Tensor | None = None,
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
+    random_routing: tuple[torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
@@ -1465,6 +1466,9 @@ def moe_topk(
             topk_indices_dtype. Weights use the supplied buffer's precision;
             FP32 storage is also accepted for BF16 sigmoid requests. Omission
             allocates the outputs in the selected kernel.
+        random_routing: Optional (valid rows, EP rank) for fused random routing.
+            Active rows receive distinct random expert IDs and raw random weights.
+            Other rows receive no experts. The rank selects the random stream.
         prepared_routing: The experts' routing buffers (``moe_plan``'s
             ``prepare_routing``) for a fused router kernel to fill in the
             same launch. Only forwarded when given; kernels that cannot fill
@@ -1481,6 +1485,23 @@ def moe_topk(
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
     """
+    if random_routing is not None:
+        valid_rows, ep_rank = random_routing
+        if (
+            router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or valid_rows.shape != hidden_states.shape[:1]
+            or valid_rows.dtype != torch.bool
+            or valid_rows.device != hidden_states.device
+            or not valid_rows.is_contiguous()
+            or ep_rank < 0
+        ):
+            raise ValueError(
+                "Random routing requires a fused router, a contiguous boolean per row and a nonnegative EP rank"
+            )
     if selection_method not in {"topk", "hash"}:
         raise ValueError(f"unsupported MoE selection method: {selection_method!r}")
     if selection_method == "hash":
@@ -1505,13 +1526,17 @@ def moe_topk(
     ):
         raise ValueError("image_bias requires fused sqrt_softplus routing")
     if out is not None:
-        if score_function not in ("sigmoid", "sqrt_softplus") or (
-            score_function == "sqrt_softplus" and router_logits is not None
-        ):
+        fused_sqrt = (
+            score_function == "sqrt_softplus"
+            and selection_method == "topk"
+            and router_logits is None
+        )
+        if score_function != "sigmoid" and not fused_sqrt:
             raise ValueError(
-                "Routing output buffers support biased sigmoid top-k and fused "
-                "sqrt-softplus top-k"
+                "Routing output buffers require biased sigmoid or fused sqrt-softplus top-k"
             )
+        if fused_sqrt and out[0].dtype != topk_weights_dtype:
+            raise ValueError("Routing weight output must match topk_weights_dtype")
         if out[1].dtype != topk_indices_dtype:
             raise ValueError("Routing expert-ID output must match topk_indices_dtype")
 
@@ -1573,6 +1598,7 @@ def moe_topk(
                 override,
                 solution,
                 prepared_routing,
+                None,
                 None,
                 None,
                 None,
@@ -1667,6 +1693,7 @@ def moe_topk(
             image_bias,
             image_token_mask,
             out,
+            random_routing,
         )
     traits = {
         "tokens": int(tokens),
@@ -1765,6 +1792,7 @@ def _fused_router_topk(
     image_bias: torch.Tensor | None,
     image_token_mask: torch.Tensor | None,
     out: tuple[torch.Tensor, torch.Tensor] | None,
+    random_routing: tuple[torch.Tensor, int] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
@@ -1779,6 +1807,7 @@ def _fused_router_topk(
         has_image_bias=image_bias is not None,
         override=override,
         solution=solution,
+        random_routing=random_routing is not None,
     )
     ShapeCapture.get().record(
         "moe", "router_topk", kernel.name, hidden_states.dtype, fused_traits
@@ -1812,6 +1841,9 @@ def _fused_router_topk(
             input_ids,
             scaling_factor,
             **prepared_kwargs,
+            **(
+                {"random_routing": random_routing} if random_routing is not None else {}
+            ),
         )
         if out is not None:
             # The kernel wrote the caller's buffers, in their precision.
@@ -1831,6 +1863,7 @@ def _router_topk_kernel(
     has_image_bias: bool,
     override: str | None,
     solution: str | None,
+    random_routing: bool,
 ):
     traits = {
         "tokens": int(hidden_states.shape[0]),
@@ -1859,6 +1892,7 @@ def _router_topk_kernel(
             gate_weight=dense_tensor_format(gate_weight.dtype),
         ),
         traits=traits,
+        features=frozenset({"random_routing"}) if random_routing else frozenset(),
         override=override,
         solution=solution,
     )
@@ -2633,6 +2667,7 @@ def moe_plan(
         "input_dtype": input_dtype,
         "features": features,
         "supports_valid_token_mask": "valid_token_mask" in apply_spec.features,
+        "routed_fp8_input_buffers": "routed_fp8_input_buffers" in apply_spec.features,
         "weight_preprocessor": apply_spec.weight_preprocessor,
         "prepare_input_buffers": getattr(
             kernel.impl, "_tokenspeed_prepare_input_buffers", None
@@ -3008,7 +3043,9 @@ def moe_apply(
     quantized_kwargs = {"x_quantized": x_quantized} if x_quantized is not None else {}
     if routing_prepared is not None:
         quantized_kwargs["routing_prepared"] = routing_prepared
-    if plan.get("prepare_mega_moe_staging_buffers") is not None:
+    if plan.get("prepare_mega_moe_staging_buffers") is not None or plan.get(
+        "routed_fp8_input_buffers", False
+    ):
         quantized_kwargs["routing_staged"] = routing_staged
     elif routing_staged:
         raise ValueError("selected MoE plan cannot consume staged routing")

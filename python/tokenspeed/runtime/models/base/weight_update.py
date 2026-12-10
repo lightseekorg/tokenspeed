@@ -122,6 +122,23 @@ def _require_owned_updates(model: nn.Module, controller: MoEPeerWeights) -> None
         )
 
 
+def complete_weight_update_names(model: nn.Module) -> set[str]:
+    """Return this model's canonical sources or refuse a complete load."""
+    if not isinstance(model, BaseCausalLM):
+        raise TypeError(
+            f"{type(model).__name__} cannot validate a complete weight update"
+        )
+    names = model.required_weight_update_names()
+    if not isinstance(names, set) or any(
+        not isinstance(name, str) or not name for name in names
+    ):
+        raise TypeError(
+            f"{type(model).__name__}: required checkpoint names must "
+            "be a set of nonempty strings"
+        )
+    return names
+
+
 @contextmanager
 def weight_update_session(
     models: Sequence[nn.Module],
@@ -158,12 +175,8 @@ def weight_update_session(
         if require_complete and not models:
             raise ValueError("A complete weight update requires at least one model")
         for model in models:
+            names = complete_weight_update_names(model) if require_complete else None
             if not isinstance(model, BaseCausalLM):
-                if require_complete:
-                    raise TypeError(
-                        f"{type(model).__name__} cannot validate "
-                        "a complete weight update"
-                    )
                 controller = peer_weights_controller_for(model)
                 if controller is not None:
                     _require_owned_updates(model, controller)
@@ -185,15 +198,7 @@ def weight_update_session(
             _open_session(model, opened)
             if controller is not None:
                 peer_controllers.append(controller)
-            if require_complete:
-                names = model.required_weight_update_names()
-                if not isinstance(names, set) or any(
-                    not isinstance(name, str) or not name for name in names
-                ):
-                    raise TypeError(
-                        f"{type(model).__name__}: required checkpoint names must "
-                        "be a set of nonempty strings"
-                    )
+            if names is not None:
                 model._weight_update_required_names = set(names)
                 model._weight_update_source_names = set()
                 model.allow_redundant_checkpoint_names(

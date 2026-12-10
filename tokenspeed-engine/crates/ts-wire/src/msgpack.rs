@@ -58,6 +58,15 @@ impl Encoder {
         Self::with_inline_threshold(INLINE_THRESHOLD)
     }
 
+    /// An encoder with a preallocated msgpack buffer capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            frames: Vec::new(),
+            inline_threshold: INLINE_THRESHOLD,
+        }
+    }
+
     /// An encoder that frames out buffers of at least `inline_threshold` bytes.
     pub fn with_inline_threshold(inline_threshold: usize) -> Self {
         Self {
@@ -65,6 +74,18 @@ impl Encoder {
             frames: Vec::new(),
             inline_threshold,
         }
+    }
+
+    /// Reserve additional space in the msgpack buffer.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+
+    /// Append pre-encoded msgpack bytes directly to the buffer.
+    #[inline]
+    pub fn raw_bytes(&mut self, encoded: &[u8]) {
+        self.buf.extend_from_slice(encoded);
     }
 
     /// Finish the message: the msgpack buffer, then the out-of-band frames.
@@ -139,6 +160,112 @@ impl Encoder {
         } else {
             self.buf.push(0xcf);
             self.buf.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    /// Write a slice of `u64` values as msgpack unsigned integers (without an
+    /// array header), optimized for 64-bit hashes where values usually exceed
+    /// `u32::MAX`.
+    #[inline]
+    pub fn write_u64_elements(&mut self, values: &[u64]) {
+        let chunks = values.chunks_exact(8);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            if chunk.iter().all(|&h| h > u64::from(u32::MAX)) {
+                let mut out = [0u8; 72];
+                for (i, &h) in chunk.iter().enumerate() {
+                    let b = h.to_be_bytes();
+                    let base = i * 9;
+                    out[base] = 0xcf;
+                    out[base + 1] = b[0];
+                    out[base + 2] = b[1];
+                    out[base + 3] = b[2];
+                    out[base + 4] = b[3];
+                    out[base + 5] = b[4];
+                    out[base + 6] = b[5];
+                    out[base + 7] = b[6];
+                    out[base + 8] = b[7];
+                }
+                self.buf.extend_from_slice(&out);
+            } else {
+                for &h in chunk {
+                    self.write_hash_u64(h);
+                }
+            }
+        }
+        for &h in rem {
+            self.write_hash_u64(h);
+        }
+    }
+
+    #[inline]
+    fn write_hash_u64(&mut self, value: u64) {
+        if value > u64::from(u32::MAX) {
+            let b = value.to_be_bytes();
+            self.buf
+                .extend_from_slice(&[0xcf, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        } else {
+            self.uint(value);
+        }
+    }
+
+    /// Write a slice of `i32` values as msgpack integers (without an array
+    /// header), optimized for LLM token IDs (`256..=65535` and
+    /// `65536..=i32::MAX`) with branch-free 16-element fast paths.
+    #[inline]
+    pub fn write_i32_elements(&mut self, values: &[i32]) {
+        let chunks = values.chunks_exact(16);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            let mut min_u = u32::MAX;
+            let mut max_u = 0u32;
+            for &t in chunk {
+                let u = t as u32;
+                if u < min_u {
+                    min_u = u;
+                }
+                if u > max_u {
+                    max_u = u;
+                }
+            }
+            if min_u >= 256 && max_u <= u32::from(u16::MAX) {
+                let mut out = [0u8; 48];
+                for (i, &t) in chunk.iter().enumerate() {
+                    let u = t as u16;
+                    let base = i * 3;
+                    out[base] = 0xcd;
+                    out[base + 1] = (u >> 8) as u8;
+                    out[base + 2] = u as u8;
+                }
+                self.buf.extend_from_slice(&out);
+            } else if min_u > u32::from(u16::MAX) && max_u <= i32::MAX as u32 {
+                let mut out = [0u8; 80];
+                for (i, &t) in chunk.iter().enumerate() {
+                    let b = (t as u32).to_be_bytes();
+                    let base = i * 5;
+                    out[base] = 0xce;
+                    out[base + 1] = b[0];
+                    out[base + 2] = b[1];
+                    out[base + 3] = b[2];
+                    out[base + 4] = b[3];
+                }
+                self.buf.extend_from_slice(&out);
+            } else {
+                let mut out = [0u8; 80];
+                let mut pos = 0usize;
+                for &t in chunk {
+                    pos = encode_i32_into(t, &mut out, pos);
+                }
+                self.buf.extend_from_slice(&out[..pos]);
+            }
+        }
+        if !rem.is_empty() {
+            let mut out = [0u8; 75];
+            let mut pos = 0usize;
+            for &t in rem {
+                pos = encode_i32_into(t, &mut out, pos);
+            }
+            self.buf.extend_from_slice(&out[..pos]);
         }
     }
 
@@ -233,6 +360,57 @@ impl Encoder {
             self.buf.push(markers[1]);
             self.buf.extend_from_slice(&len.to_be_bytes());
         }
+    }
+}
+
+#[inline]
+fn encode_i32_into(value: i32, out: &mut [u8], pos: usize) -> usize {
+    if value >= 0 {
+        let u = value as u32;
+        if u <= u32::from(u16::MAX) {
+            if u >= 256 {
+                out[pos] = 0xcd;
+                out[pos + 1] = (u >> 8) as u8;
+                out[pos + 2] = u as u8;
+                pos + 3
+            } else if u < 0x80 {
+                out[pos] = u as u8;
+                pos + 1
+            } else {
+                out[pos] = 0xcc;
+                out[pos + 1] = u as u8;
+                pos + 2
+            }
+        } else {
+            let b = u.to_be_bytes();
+            out[pos] = 0xce;
+            out[pos + 1] = b[0];
+            out[pos + 2] = b[1];
+            out[pos + 3] = b[2];
+            out[pos + 4] = b[3];
+            pos + 5
+        }
+    } else if value >= -32 {
+        out[pos] = value as u8;
+        pos + 1
+    } else if value >= i32::from(i8::MIN) {
+        out[pos] = 0xd0;
+        out[pos + 1] = value as i8 as u8;
+        pos + 2
+    } else if value >= i32::from(i16::MIN) {
+        let b = (value as i16).to_be_bytes();
+        out[pos] = 0xd1;
+        out[pos + 1] = b[0];
+        out[pos + 2] = b[1];
+        pos + 3
+    } else {
+        let b = value.to_be_bytes();
+        out[pos] = 0xd2;
+        out[pos + 1] = b[0];
+        out[pos + 2] = b[1];
+        out[pos + 3] = b[2];
+        out[pos + 4] = b[3];
+        pos + 5
     }
 }
 
@@ -782,5 +960,89 @@ mod tests {
         decoder.skip().unwrap();
         assert_eq!(decoder.integer().unwrap(), Integer::Unsigned(7));
         decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn bulk_i32_and_u64_encoders_match_scalar_bytes() {
+        let mut i32_cases: Vec<Vec<i32>> = vec![
+            vec![],
+            vec![0, 127, 128, 255, 256, 65_535, 65_536, i32::MAX],
+            vec![-1, -32, -33, -128, -129, -32_768, -32_769, i32::MIN],
+            // Exact 16-element all-u16 chunk + remainder.
+            (256..285).collect(),
+            // Exact 16-element all-u32 chunk + remainder.
+            (65_536..65_565).collect(),
+            // Mixed 16-element chunk with boundary crossings and negatives.
+            vec![
+                i32::MIN,
+                -32_769,
+                -32_768,
+                -129,
+                -128,
+                -33,
+                -32,
+                -1,
+                0,
+                127,
+                128,
+                255,
+                256,
+                65_535,
+                65_536,
+                i32::MAX,
+                1024,
+            ],
+        ];
+        for len in 1..20 {
+            i32_cases.push((0..len).map(|i| 500 + i).collect());
+        }
+        for values in &i32_cases {
+            let mut scalar = Encoder::new();
+            for &v in values {
+                scalar.int(i64::from(v));
+            }
+            let mut bulk = Encoder::with_capacity(values.len() * 5);
+            bulk.write_i32_elements(values);
+            assert_eq!(
+                bulk.into_single_frame(),
+                scalar.into_single_frame(),
+                "mismatch for i32 slice of len {}",
+                values.len()
+            );
+        }
+
+        let u64_cases: Vec<Vec<u64>> = vec![
+            vec![],
+            vec![
+                0,
+                127,
+                128,
+                255,
+                256,
+                65_535,
+                65_536,
+                u64::from(u32::MAX),
+                u64::from(u32::MAX) + 1,
+                u64::MAX,
+            ],
+            // 16 high-bit 64-bit hashes + remainder.
+            (1..=19u64)
+                .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
+                .collect(),
+        ];
+        for values in &u64_cases {
+            let mut scalar = Encoder::new();
+            for &v in values {
+                scalar.uint(v);
+            }
+            let mut bulk = Encoder::with_capacity(values.len() * 9);
+            bulk.write_u64_elements(values);
+            assert_eq!(
+                bulk.into_single_frame(),
+                scalar.into_single_frame(),
+                "mismatch for u64 slice of len {}",
+                values.len()
+            );
+        }
     }
 }

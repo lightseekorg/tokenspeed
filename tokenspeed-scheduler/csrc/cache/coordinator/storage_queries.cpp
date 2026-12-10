@@ -383,12 +383,13 @@ PrefixProber::PrefixListing StorageQueries::ListWithDisk(const PromptPrefix& pro
         };
         for (const auto& [pool, tier] : tiers) {
             if (pool == nullptr || (device_part && tier != CacheTier::kDevice)) continue;
-            if (const auto location = group.Index().LocationOf(*pool, key)) {
+            if (const auto* block = group.Index().PeekBlock(*pool, key)) {
                 out.pages.push_back(PrefixProber::ListedPage{
                     .key = key,
                     .slot = state ? kPeerStateSlot : logical_block,
                     .tier = tier,
-                    .block_id = pool->ResolveCacheBlockId(group.Id(), *location),
+                    .block_id = pool->ResolveCacheBlockId(group.Id(), block->Location()),
+                    .slot_gen = tier == CacheTier::kDisk ? block->Generation() : 0,
                 });
                 return;
             }
