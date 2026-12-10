@@ -1995,6 +1995,17 @@ leaves ignore it; it carries no table or page vocabulary.
 
 ## Write locations have one owner
 
+DFLASH's batch-invariant GQA context writer can project all layers' K/V
+columns together. The model prepares the stacked weights and GEMM plan
+before cache budgeting, in the persistent workspace region. Weight loading
+refreshes the stack in place so captured addresses survive an update.
+Each layer keeps its original K norm. For a native cache with the same dtype,
+the attention prologue rotates the normalized K and writes K/V together.
+A cache conversion keeps the separate RoPE result before conversion, preserving
+both rounding steps. The decode/mixed-round behavior is unchanged.
+Quantized or otherwise unsupported projection layouts keep their existing
+per-layer projection.
+
 `write_locations(layer, forward_mode)` on the top-level backend addresses
 authoritative history — models, drafters, and the runner neither compute nor
 thread location vectors. `forward_write_locations(layer, forward_mode)`
