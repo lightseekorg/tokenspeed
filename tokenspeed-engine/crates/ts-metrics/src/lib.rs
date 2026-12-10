@@ -655,6 +655,9 @@ pub struct EngineMetrics {
     cache_hit_tokens: Metric,
     /// Per-request latency, with the role's own boundaries.
     time_to_first_token: Metric,
+    prefill_execution_time: Metric,
+    prefill_execution_time_by_new_tokens: Metric,
+    prefill_new_tokens_buckets: Vec<u64>,
     classified_request: [Metric; 3],
     request_time: Metric,
     decode_time: Metric,
@@ -1063,6 +1066,22 @@ impl EngineMetrics {
                 names,
                 TTFT_BUCKETS,
             ),
+            prefill_execution_time: Metric::histogram(
+                exporter,
+                "tokenspeed:prefill_execution_time_seconds",
+                "First prefill forward dispatch to final prompt chunk commit, once per request.",
+                names,
+                TTFT_BUCKETS,
+            ),
+            prefill_execution_time_by_new_tokens: Metric::histogram(
+                exporter,
+                "tokenspeed:prefill_execution_time_by_new_tokens_seconds",
+                "First prefill forward dispatch to final prompt chunk commit, bucketed by \
+                 uncached prompt tokens (prompt_tokens - cached_tokens).",
+                &["model_name", "app_key", "dp_rank", "new_tokens_bucket"],
+                TTFT_BUCKETS,
+            ),
+            prefill_new_tokens_buckets: Vec::new(),
             request_time: Metric::histogram(
                 exporter,
                 "tokenspeed:request_time_seconds",
@@ -1464,10 +1483,50 @@ impl EngineMetrics {
         }
     }
 
+    /// Configure positive `new_tokens` upper bounds (`<= bound`, plus `> max`)
+    /// for `tokenspeed:prefill_execution_time_by_new_tokens_seconds`.
+    pub fn with_prefill_execution_time_new_tokens_buckets(mut self, mut buckets: Vec<u64>) -> Self {
+        assert!(
+            buckets.iter().all(|&bound| bound > 0),
+            "prefill execution time new_tokens bucket bounds must be positive"
+        );
+        buckets.sort_unstable();
+        buckets.dedup();
+        self.prefill_new_tokens_buckets = buckets;
+        self
+    }
+
     /// One request's time to its first token on this role.
     pub fn observe_time_to_first_token(&self, seconds: f64) {
         if seconds >= 0.0 && seconds.is_finite() {
             self.time_to_first_token.observe(&self.labels(), seconds);
+        }
+    }
+
+    /// One request's pure prefill execution time (first dispatch to final
+    /// prompt chunk commit), plus its configured `new_tokens` bucket when set.
+    pub fn observe_prefill_execution_time(&self, seconds: f64, new_tokens: u64) {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return;
+        }
+        self.prefill_execution_time.observe(&self.labels(), seconds);
+        if let Some(&max_bound) = self.prefill_new_tokens_buckets.last() {
+            let bucket = match self
+                .prefill_new_tokens_buckets
+                .iter()
+                .find(|&&bound| new_tokens <= bound)
+            {
+                Some(&bound) => format!("le_{bound}"),
+                None => format!("gt_{max_bound}"),
+            };
+            let labels = [
+                &self.labels[0][..],
+                &self.labels[1][..],
+                &self.labels[2][..],
+                &bucket,
+            ];
+            self.prefill_execution_time_by_new_tokens
+                .observe(&labels, seconds);
         }
     }
 

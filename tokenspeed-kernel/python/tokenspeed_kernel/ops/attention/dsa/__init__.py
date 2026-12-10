@@ -108,16 +108,28 @@ def _index_query_signature(q: torch.Tensor, weights: torch.Tensor):
 
 def dsa_quantize_index_query_mxfp4(
     q: torch.Tensor,
+    *,
+    query_weights: torch.Tensor | None = None,
+    weights_out: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize BF16 index queries ``[tokens, heads, 128]`` to mxfp4.
 
     Returns uint8 ``[tokens, heads, 64]`` codes and int32 ``[tokens, heads]``
     scale words (``MXFP4_INDEX_QUERY_FORMAT``), encoded per (token, head) by
     the codec of mxfp4 index-K rows, so queries round as the keys they meet.
+    When ``query_weights``, ``weights_out`` and ``softmax_scale`` are
+    given, the same launch folds ``query_weights * softmax_scale`` into
+    ``weights_out``.
     """
     if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16:
         raise ValueError("mxfp4 index queries quantize BF16 [tokens, heads, 128]")
-    return pack_index_queries(q)
+    return pack_index_queries(
+        q,
+        query_weights=query_weights,
+        weights_out=weights_out,
+        softmax_scale=softmax_scale,
+    )
 
 
 def _selects(op: str, signature, traits: dict, solution: str | None) -> bool:
