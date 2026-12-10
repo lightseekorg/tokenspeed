@@ -36,6 +36,7 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 from tokenspeed_kernel.ops.sampling.triton import domino_merge_pool, domino_shard_pool
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
 from tokenspeed.runtime.execution.drafter import dflash2_domino as domino_drafter
@@ -500,6 +501,64 @@ def test_the_fused_rollout_replays_in_a_cuda_graph() -> None:
     inputs["base_scores"].copy_(torch.randn_like(inputs["base_scores"]))
     graph.replay()
     assert torch.equal(out.long(), domino_propose(plan, **inputs))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna5,
+    reason="CDNA5's BF16 GEMM",
+)
+def test_cdna5_takes_the_hidden_terms_from_one_gemm() -> None:
+    hidden_size, emb, num_slots = 256, 64, 7
+    corrector, embed_proj = _random_corrector(
+        13, hidden_size, _FUSED_CORRECTOR, emb, _FUSED_VOCAB
+    )
+    device = torch.device("cuda")
+    corrector = corrector.to(device, torch.bfloat16)
+    embed_proj = embed_proj.to(device, torch.bfloat16)
+    plan = corrector.plan(num_slots, embed_proj)
+    assert plan.hidden_rows is not None
+    torch.manual_seed(14)
+    block = torch.randn(3, num_slots + 1, hidden_size, device=device).bfloat16()
+
+    query, term = plan.hidden_terms(block)
+
+    slots = block[:, 1:].double()
+    expected_term = slots @ plan.head_hidden.double().T
+    expected_query = slots @ corrector.input_hidden.weight.double().T
+    assert term.dtype == torch.float32 and query.dtype == torch.bfloat16
+    # FP32 sums of exact products, the query rounded once to BF16.
+    scale = expected_term.abs().max().item()
+    torch.testing.assert_close(term.double(), expected_term, atol=1e-6 * scale, rtol=0)
+    scale = expected_query.abs().max().item()
+    torch.testing.assert_close(
+        query.double(), expected_query, atol=2**-8 * scale, rtol=0
+    )
+    assert plan.hidden_terms(block[:, :-1]) is None
+    assert plan.hidden_terms(block.float()) is None
+
+    candidate_ids = torch.stack(
+        [torch.randperm(_FUSED_VOCAB, device=device)[:64] for _ in range(3)]
+    )
+    window = _FUSED_CORRECTOR["context_window"]
+    context = plan.project_context(
+        torch.randn(3 * window, hidden_size, device=device).bfloat16()
+    ).view(3, window, corrector.num_layers, -1)
+    inputs = dict(
+        hidden=block[:, 1:],
+        hidden_query=query,
+        anchors=torch.randint(_FUSED_VOCAB, (3,), device=device),
+        token_table=torch.randn(
+            _FUSED_VOCAB, corrector.width, device=device
+        ).bfloat16(),
+        context=context,
+        context_valid=torch.ones(3, window, dtype=torch.bool, device=device),
+        base_scores=0.1 * torch.randn(3, num_slots, 64, device=device),
+        candidate_ids=candidate_ids,
+    )
+    assert torch.equal(
+        domino_propose(plan, head_hidden=term, **inputs),
+        domino_propose(plan, **inputs),
+    )
 
 
 def _ring_drafter(window: int, verify: int, num_slots: int) -> DFlash2Domino:
