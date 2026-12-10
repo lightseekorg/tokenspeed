@@ -25,6 +25,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
+from tokenspeed_kernel.thirdparty.flashinfer.kda_compat import get_kda_module
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     KdaPrefillPlan,
     warm_kda_prefill_plan,
@@ -35,7 +36,8 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
 def _compile_cutedsl_kda(device: int, gate_dtype: torch.dtype, lower_bound: float):
     import cutlass
     import cutlass.cute as cute
-    from flashinfer.kda_kernels import kda_chunked_bt16 as kda
+
+    kda = get_kda_module()
 
     gate_type = {torch.bfloat16: cutlass.BFloat16, torch.float32: cutlass.Float32}[
         gate_dtype

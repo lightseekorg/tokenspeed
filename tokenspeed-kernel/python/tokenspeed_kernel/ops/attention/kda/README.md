@@ -39,6 +39,9 @@ workers, with at most one exact FP32 handoff per request/head chain. Scratch
 belongs to the plan, each invocation or its graph pool; only compiled code is
 cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
 public wrapper's in-place state updates and persistent GPU scratch.
+The FlashInfer 0.7.7 decomposed chain is compiled from a private module with
+TMEM fences around its output reads: the MMA commit must precede the read,
+and the read must finish before another warp reuses the accumulator slot.
 
 ### Segment scan
 

@@ -233,7 +233,8 @@ def test_unsplittable_batch_runs_the_serial_chain(native_cuda, lengths):
     torch.testing.assert_close(actual.final_state, serial.final_state, rtol=0, atol=0)
 
 
-def test_segment_finish_is_order_free_under_contention(native_cuda):
+@pytest.mark.parametrize("override", [None, SERIAL_CHAIN])
+def test_segment_finish_is_order_free_under_contention(native_cuda, override):
     """Graph replays beside a busy stream stay exact and never stall.
 
     Fixup CTAs wait for their segment's combine; work goes by arrival ticket,
@@ -255,7 +256,7 @@ def test_segment_finish_is_order_free_under_contention(native_cuda):
             cpu,
             capacity=KdaPrefillCapacity(capacity, 1),
             plan=plan,
-            override=None,
+            override=override,
         )
 
     stream = torch.cuda.Stream()

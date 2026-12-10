@@ -44,6 +44,7 @@ from functools import lru_cache
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.flashinfer.kda_compat import get_kda_module
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     _SEGMENT_TOKENS,
     MIN_SEGMENT_UNITS,
@@ -232,7 +233,8 @@ def _compile_prep(device: int, gate_dtype: torch.dtype, lower_bound: float):
 def _compile_chain(device: int):
     import cutlass
     import cutlass.cute as cute
-    from flashinfer.kda_kernels import kda_chunked_bt16 as kda
+
+    kda = get_kda_module()
 
     fake = kda.make_fake_compact_tensor
     heads = cute.sym_int64(divisibility=1)
