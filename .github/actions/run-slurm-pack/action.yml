@@ -1,0 +1,78 @@
+name: Run a Slurm unit-test pack
+description: Submit a pack of unit tests from a Slurm dispatcher, wait for it, and upload its report. The job checks out the dispatcher tree first.
+
+inputs:
+  name:
+    description: "Pack name"
+    required: true
+  tasks:
+    description: "JSON list of the pack's tasks"
+    required: true
+  mode:
+    description: "gb200-queue, gb200-idle or gb300-spare"
+    required: true
+  install-tokenspeed-mla-from-source:
+    description: "1 to install the in-tree tokenspeed-mla package"
+    required: true
+
+outputs:
+  availability:
+    description: "executed, or unavailable when the cluster had no capacity"
+    value: ${{ steps.submit.outputs.availability }}
+
+runs:
+  using: composite
+  steps:
+    - name: Submit and wait for packed unit tests
+      id: submit
+      shell: bash
+      env:
+        TASKS: ${{ inputs.tasks }}
+        MODE: ${{ inputs.mode }}
+        PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
+        INSTALL_TOKENSPEED_MLA_FROM_SOURCE: ${{ inputs.install-tokenspeed-mla-from-source }}
+      run: |
+        set -euo pipefail
+        unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
+        printf '%s' "$TASKS" > "$RUNNER_TEMP/ut-pack.json"
+        args=(--task-pack "$RUNNER_TEMP/ut-pack.json" --wait --report-dir "$RUNNER_TEMP/slurm-report")
+        case "$MODE" in
+          gb200-queue) ;;
+          gb200-idle) args+=(--require-idle) ;;
+          gb300-spare)
+            args+=(--pack-cluster gb300)
+            ci_user="${USER:-$(id -un)}"
+            export TS_CI_ARTIFACT_ROOT="${TS_CI_ARTIFACT_ROOT:-/data/home/$ci_user/tokenspeed-slurm}"
+            export TS_CI_CACHE_DIR="${TS_CI_CACHE_DIR:-/data/home/$ci_user/tokenspeed-cache}"
+            ;;
+          *) echo "Unknown pack mode: $MODE" >&2; exit 2 ;;
+        esac
+        [ -z "$PR_NUMBER" ] || args+=(--source-pr "$PR_NUMBER")
+        test/ci/run_slurm.sh "${args[@]}"
+        availability=executed
+        if [ -f "$RUNNER_TEMP/slurm-report/availability.json" ]; then
+          availability=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["availability"])' "$RUNNER_TEMP/slurm-report/availability.json")
+        fi
+        echo "availability=$availability" >> "$GITHUB_OUTPUT"
+
+    - name: Upload packed unit test results
+      id: results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.mode }}-${{ inputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/slurm-report
+        if-no-files-found: warn
+
+    - name: Publish job summary
+      if: always()
+      shell: bash
+      env:
+        ARTIFACT_URL: ${{ steps.results.outputs.artifact-url }}
+      run: |
+        if [ -n "$ARTIFACT_URL" ]; then
+          printf '[Download full task logs and results](%s)\n\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [ -f "$RUNNER_TEMP/slurm-report/summary.md" ]; then
+          cat "$RUNNER_TEMP/slurm-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi

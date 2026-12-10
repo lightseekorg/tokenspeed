@@ -59,6 +59,11 @@ def tree_reduce(values, op):
     return tree[0]
 
 
+def producer_ctas(n: int) -> int:
+    """CTAs of a producer launch over ``n`` output rows: one per 64 rows."""
+    return n // 64
+
+
 class OprojProducer:
     def __init__(
         self, k, *, staged_blocks, rows=1, group_tiles=0, twoshot=False, n=7168
@@ -295,7 +300,7 @@ class OprojProducer:
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, self.n // 64, 512, min_blocks_per_mp=1)
+        launch(self.kernel, args, producer_ctas(self.n), 512, min_blocks_per_mp=1)
 
     @cute.kernel
     def kernel(self, args):

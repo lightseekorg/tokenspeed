@@ -121,19 +121,38 @@ def test_gateway_args_preserve_user_reasoning_parser():
 
 
 def test_gateway_args_default_policy_is_passthrough():
-    gateway_args = _gateway_args_with_default_policy(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_default_policy(
+        ["--model", "/tmp/x"], attn_dp_size=1
+    )
 
     assert gateway_args == ["--model", "/tmp/x", "--policy", "passthrough"]
 
 
 def test_gateway_args_preserve_user_policy():
-    gateway_args = _gateway_args_with_default_policy(["--policy", "round_robin"])
+    gateway_args = _gateway_args_with_default_policy(
+        ["--policy", "round_robin"], attn_dp_size=1
+    )
 
     assert gateway_args == ["--policy", "round_robin"]
 
 
+def test_gateway_args_default_policy_under_attention_dp_is_round_robin():
+    gateway_args = _gateway_args_with_default_policy(
+        ["--model", "/tmp/x"], attn_dp_size=2
+    )
+
+    assert gateway_args == ["--model", "/tmp/x", "--policy", "round_robin"]
+
+
+@pytest.mark.parametrize("policy", [["--policy", "cache_aware"], ["--policy=manual"]])
+def test_gateway_args_preserve_user_policy_under_attention_dp(policy):
+    gateway_args = _gateway_args_with_default_policy(policy, attn_dp_size=2)
+
+    assert gateway_args == policy
+
+
 def test_gateway_args_defaults_include_port_and_reasoning_parser():
-    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], attn_dp_size=1)
 
     # No --prometheus-port here: run_smg allocates it right before
     # spawn_gateway so the port cannot be lost during engine startup (see
@@ -160,7 +179,7 @@ def test_gateway_args_defaults_include_port_and_reasoning_parser():
 def test_gateway_args_defaults_inject_passthrough_policy():
     """``ts serve`` fronts a single backend, so the default routing policy is
     ``passthrough`` (no load balancing / monitoring / KV-event subscription)."""
-    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], attn_dp_size=1)
 
     assert "--policy" in gateway_args
     idx = gateway_args.index("--policy")
@@ -170,7 +189,7 @@ def test_gateway_args_defaults_inject_passthrough_policy():
 def test_gateway_args_defaults_preserve_user_policy():
     """An explicit operator ``--policy`` is never overridden by the default."""
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy", "round_robin"]
+        ["--model", "/tmp/x", "--policy", "round_robin"], attn_dp_size=1
     )
 
     # Exactly one --policy (default not appended on top of the explicit value).
@@ -339,7 +358,7 @@ def test_gateway_defaults_pipeline_for_cache_aware():
     # keeps the other disable defaults, does not duplicate --policy, and does
     # NOT auto-inject --dp-aware (wheel-pin lockstep is the operator's call).
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy", "cache_aware"]
+        ["--model", "/tmp/x", "--policy", "cache_aware"], attn_dp_size=1
     )
 
     assert "--disable-load-monitoring" not in gateway_args
@@ -357,7 +376,7 @@ def test_gateway_defaults_pipeline_for_cache_aware_equals_form():
     # flag spelling, or clap's last-wins silently reverts the operator's
     # policy to passthrough while load monitoring stays on.
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy=cache_aware"]
+        ["--model", "/tmp/x", "--policy=cache_aware"], attn_dp_size=1
     )
 
     # No bare "--policy <value>" pair may be appended; the operator's
@@ -570,7 +589,7 @@ def test_kimi_k3_default_reasoning_parser_survives_gateway_defaults():
         ["--model", model],
         ["--model", model],
     )
-    gateway_args = _gateway_args_with_defaults(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, attn_dp_size=1)
 
     # Exactly one reasoning parser, and it is the Kimi K3 default — the
     # generic passthrough reasoning-parser default must not be layered on top.
@@ -625,7 +644,7 @@ def test_muse_spark_defaults_survive_gateway_defaults():
         ["--model", MUSE_SPARK_MODEL_ID],
         ["--model", MUSE_SPARK_MODEL_ID],
     )
-    gateway_args = _gateway_args_with_defaults(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, attn_dp_size=1)
 
     assert gateway_args.count("--parser") == 1
     assert _get_from_args(gateway_args, "--parser") == MUSE_SPARK_GATEWAY_PARSER
@@ -1561,6 +1580,46 @@ def test_run_smg_from_args_applies_kimi_k3_parser_defaults(monkeypatch):
         "--tool-call-parser",
         KIMI_K3_TOOL_CALL_PARSER,
     ]
+
+
+@pytest.mark.parametrize(
+    "layout, policy",
+    [
+        ([], "passthrough"),
+        (
+            ["--data-parallel-size", "2", "--dist-init-addr", "127.0.0.1:23456"],
+            "round_robin",
+        ),
+    ],
+)
+def test_run_smg_from_args_defaults_the_policy_from_the_attention_dp_size(
+    monkeypatch, llama_dir, layout, policy
+):
+    captured = {}
+
+    async def fake_run_smg(**kwargs):
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("tokenspeed.cli.serve_smg.print_logo", lambda: None)
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._check_serve_extra_installed", lambda: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._prewarm_hf_tokenizer", lambda _: None
+    )
+    monkeypatch.setattr("tokenspeed.cli.serve_smg.run_smg", fake_run_smg)
+
+    from argparse import Namespace
+
+    from tokenspeed.cli.serve_smg import run_smg_from_args
+
+    with pytest.raises(SystemExit) as exc:
+        run_smg_from_args(Namespace(), [llama_dir, *layout])
+
+    assert exc.value.code == 0
+    assert _get_from_args(captured["gateway_args"], "--policy") == policy
+    assert captured["gateway_args"].count("--policy") == 1
 
 
 def test_run_smg_from_args_applies_muse_spark_defaults(monkeypatch):

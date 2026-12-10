@@ -67,6 +67,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     default_weight_loader,
 )
 from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.monokernel import MonokernelState
 from tokenspeed.runtime.models.qwen3_5 import (
     Qwen3_5AttentionDecoderLayer,
@@ -268,6 +269,22 @@ class _Qwen4ExpDecoderMixin:
         return output, residuals
 
 
+def _capture_attention_input(
+    mixed: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None
+) -> None:
+    """Append a capture layer's attention input to ``aux_hidden_states``.
+
+    The tap of a Qwen4 layer is the hidden-width input of its attention
+    mixer: the gated hyper-connection mix of the normalized residual streams
+    (``_prepare_attention``). EAGLE3 and DFLASH drafts are trained on this
+    state (SGLang captures the attention-stage input of layer ``i + 1`` for
+    target layer ``i``). The rows are full: ``mix`` runs after the
+    pre-attention gather. Clone because the attention may reuse the buffer.
+    """
+    if aux_hidden_states is not None:
+        aux_hidden_states.append(mixed.clone())
+
+
 class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLayer):
     """Qwen4-Exp GDN layer with a hyper-connection residual stream."""
 
@@ -328,12 +345,14 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
         residual: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         ctx: ForwardContext,
         input_ids: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None = None,
         **kwargs,
     ):
         del kwargs
         mixed, residuals = self._prepare_attention(
             hidden_states, residual, input_ids, ctx
         )
+        _capture_attention_input(mixed, aux_hidden_states)
         attention_output = (
             mixed if ctx.forward_mode.is_idle() else self.linear_attn(mixed, None, ctx)
         )
@@ -472,12 +491,14 @@ class Qwen4ExpAttentionDecoderLayer(
         residual: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         ctx: ForwardContext,
         input_ids: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None = None,
         **kwargs,
     ):
         del kwargs
         mixed, residuals = self._prepare_attention(
             hidden_states, residual, input_ids, ctx
         )
+        _capture_attention_input(mixed, aux_hidden_states)
         attention_output = (
             mixed
             if ctx.forward_mode.is_idle()
@@ -599,18 +620,29 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if self.layers and self.layers[0].prefetches_ple(rows, ctx):
             self._start_ple_prefetch(self.layers[0].ple, input_ids, ctx)
         residual = None
+        # EAGLE3/DFLASH taps: the attention inputs of ``layers_to_capture``.
+        aux_hidden_states: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers):
             if layer_id + 1 < len(self.layers):
                 next_layer = self.layers[layer_id + 1]
                 if next_layer.prefetches_ple(rows, ctx):
                     self._start_ple_prefetch(next_layer.ple, input_ids, ctx)
+            capture = layer_id in self.layers_to_capture
             hidden_states, residual = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
                 ctx=ctx,
                 input_ids=input_ids,
+                aux_hidden_states=aux_hidden_states if capture else None,
             )
+            if capture and ctx.target_capture_sink is not None:
+                notify_target_capture(
+                    ctx.target_capture_sink,
+                    self._dflash_capture_idx_map,
+                    layer_id,
+                    aux_hidden_states,
+                )
             if (
                 input_deepstack_embeds is not None
                 and input_deepstack_embeds.numel()
@@ -649,6 +681,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         hidden_states, residuals = self.hyper_connection_mixer.mix(
             hidden_states, normalized=normalized
         )
+        if self.layers_to_capture:
+            return hidden_states, aux_hidden_states
+        # Without taps, the MTP draft reads the HC-width state.
         return hidden_states, [residuals[0]]
 
 
@@ -911,7 +946,46 @@ def load_qwen4_exp_weights(
     return loaded
 
 
-class Qwen4ExpForCausalLM(BaseCausalLM):
+class _Qwen4ExpAuxCaptureMixin:
+    """EAGLE3/DFLASH tap capture shared by the Qwen4-Exp entry classes.
+
+    A checkpoint names target layer ``i``; its tap is the attention input of
+    layer ``i + 1`` (``_capture_attention_input``). The last layer has no
+    next attention input, so it cannot be named.
+    """
+
+    supports_aux_capture = True
+
+    def require_aux_capture(self) -> None:
+        super().require_aux_capture()
+        # The decode monokernels run whole layers in one launch and hand over
+        # no attention input.
+        if self.model._decode_monokernel():
+            raise NotImplementedError(
+                "Qwen4-Exp aux hidden-state capture (EAGLE3/DFLASH) does not "
+                "support --decode-monokernel"
+            )
+
+    def _refuse_untappable_ids(self, layer_ids: list[int]) -> None:
+        num_layers = len(self.model.layers)
+        invalid = [val for val in layer_ids if val + 1 >= num_layers]
+        if invalid:
+            raise ValueError(
+                "Qwen4-Exp taps layer i + 1's attention input for target layer "
+                f"i; got ids {invalid} for {num_layers} target layers."
+            )
+
+    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
+        if layer_ids is not None:
+            self._refuse_untappable_ids(layer_ids)
+        super().set_eagle3_layers_to_capture(layer_ids)
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self._refuse_untappable_ids(layer_ids)
+        super().set_dflash_layers_to_capture(layer_ids)
+
+
+class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
     bind_checkpoint_dir = bind_checkpoint_dir
@@ -955,13 +1029,13 @@ class Qwen4ExpForCausalLM(BaseCausalLM):
         )
 
 
-class Qwen4ExpForConditionalGeneration(Qwen3_5ForConditionalGeneration):
+class Qwen4ExpForConditionalGeneration(
+    _Qwen4ExpAuxCaptureMixin, Qwen3_5ForConditionalGeneration
+):
     """Multimodal Qwen4-Exp entry class using the Qwen3.5 vision tower."""
 
     bind_checkpoint_dir = bind_checkpoint_dir
     model_cls = Qwen4ExpModel
-    # Its backbone returns its own HC-width state, not the taps ``layers_to_capture`` names.
-    supports_aux_capture = False
 
     def __init__(
         self,
