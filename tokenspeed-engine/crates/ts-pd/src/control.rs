@@ -26,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ts_collective::{Group, Mesh};
 
+use crate::batch::BatchRows;
+
 /// How long a failed or cancelled transfer may take to stop before its peer
 /// warns that the request's pages are still pinned.
 pub(crate) const DRAIN_STALL: Duration = Duration::from_secs(30);
@@ -229,6 +231,15 @@ pub trait TransferPeer {
     /// Required: a peer that stopped advancing recovery in frozen rounds
     /// would strand deliveries silently, so there is no default.
     fn observe(&mut self);
+
+    /// P role: send completed prompts' KV to their destinations once their
+    /// final chunk's completion fence has landed.
+    fn send_remote_decode(&mut self, rows: BatchRows) -> Result<(), PdError> {
+        let _ = rows;
+        Err(PdError::Peer(
+            "transfer peer cannot send remote decodes".into(),
+        ))
+    }
 
     /// P role: a committed prompt's usage, sent with its completion: the
     /// prompt tokens served from the cache and the first token's scores.

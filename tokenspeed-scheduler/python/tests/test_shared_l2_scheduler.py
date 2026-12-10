@@ -626,9 +626,11 @@ def _with_peer_sharing(cfg):
         hard_pin_us=1000,
         lookup_timeout_us=1000,
         min_fetch_tokens=GRAIN,
-        landing_tier=ts.PeerLandingTier.Device,
-        max_host_landing_blocks=0,
-        host_ready_timeout_us=0,
+        landing_tier=ts.PeerLandingTier.Host,
+        max_host_landing_bytes=cfg.num_host_pages - 1,
+        host_block_bytes=[1] * len(cfg.cache_groups),
+        host_rank_count=1,
+        host_ready_timeout_us=1000,
         versioned_shards=False,
     )
 
@@ -644,7 +646,7 @@ def _with_peer_sharing(cfg):
         (_with_sharded_groups, "requires replicated groups"),
         (_writing_evictions_back, "WriteThrough"),
         (_without_write_room, "positive write limits"),
-        (_with_peer_sharing, "peer prefix sharing"),
+        (_with_peer_sharing, "shared L2 excludes peer prefix sharing"),
     ],
 )
 def test_a_shared_l2_config_refuses_what_its_proxy_cannot_serve(breaks, message):
@@ -724,7 +726,7 @@ def test_writes_left_open_pin_no_more_than_their_bound_and_admissions_go_on():
     assert settled(s, pool)
 
 
-def test_a_finish_offers_its_entries_again_and_the_pool_takes_the_new_ones():
+def test_a_finish_writes_only_the_entries_added_since_prefill():
     pool = owner()
     s, rt = scheduler(), Runtime(pool, 1, complete_writes=False)
     prompt = list(range(9))
@@ -737,15 +739,12 @@ def test_a_finish_offers_its_entries_again_and_the_pool_takes_the_new_ones():
         _advance(s, "a", [1000])
     _finish(s, "a")
     rt.plan(s)
-    # The finish queues every entry of the request, as for a Host tier of the
-    # rank's own, which would skip what it holds. The pool does that: it
-    # grants pages for the entries it lacks alone.
+    # The finish skips prefix pages already streamed at first decode and
+    # writes only what decoding added.
     [last] = rt.open_writes
-    assert set(first.keys[:4]) < set(last.keys)
+    assert not (set(last.keys) & set(first.keys))
     _, pages = rt.write(last)
-    granted = [key for key, page in zip(last.keys, pages) if page >= 1]
-    assert granted and not set(granted) & set(first.keys)
-    assert all(page == -1 for key, page in zip(last.keys, pages) if key in first.keys)
+    assert pages and all(page >= 1 for page in pages)
     rt.open_writes = []
     s.advance(_event_write_done(last.op_id))
     rt.plan(s)
@@ -753,6 +752,446 @@ def test_a_finish_offers_its_entries_again_and_the_pool_takes_the_new_ones():
     # Only a write in flight has a completion.
     with pytest.raises(ValueError, match="unknown shared L2 write"):
         s.advance(_event_write_done(last.op_id))
+
+
+def _prefill_spec(rid, tokens):
+    spec = _spec(rid, tokens)
+    spec.max_new_tokens = 1
+    return spec
+
+
+def _bootstrap_and_ready_prefill(s, *rids):
+    event = ts.ExecutionEvent()
+    for rid in rids:
+        event.add_event(ts.PD.BootstrappedEvent(rid))
+        event.add_event(ts.PD.DestinationReadyEvent(rid))
+    s.advance(event)
+
+
+def _run_prefill_request(s, rt, rid, tokens):
+    s.submit_requests([_prefill_spec(rid, tokens)])
+    _bootstrap_and_ready_prefill(s, rid)
+    rt.plan(s)
+    _advance(s, rid, [99])
+    rt.plan(s)
+    done = ts.ExecutionEvent()
+    done.add_event(ts.PD.SucceededEvent(rid))
+    s.advance(done)
+    rt.plan(s)
+
+
+def _finish_fused(s, rt, rid):
+    _finish(s, rid)
+    for _ in range(6):
+        rt.plan(s)
+        if s.request_token_size(rid) == -1:
+            return
+        _advance(s, rid, [1000])
+    raise AssertionError(f"{rid} did not finish")
+
+
+def _written_keys(writes):
+    keys = set()
+    for op in writes:
+        keys.update(op.keys)
+    return keys
+
+
+def _kv_only_pool(blocks=64):
+    pool_cfg = ts.SchedulerConfig()
+    pool_cfg.prefix_granularity = GRAIN
+    pool_cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="kv",
+            block_granularity=GRAIN,
+            total_pages=blocks,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+            attn_kind=ts.AttnKind.Full,
+        )
+    ]
+    pool_cfg.host_group_packing = [1]
+    pool_cfg.checkpoint_retention_requests = 64
+    return ts.SharedL2Pool(pool_cfg, blocks, 0)
+
+
+def _kv_only_scheduler(
+    *,
+    role=ROLES.Fused,
+    device_pages=32,
+    chunk=64,
+    max_writes_in_flight=2,
+    max_keys_per_write=64,
+):
+    cfg = config(
+        role=role,
+        device_pages=device_pages,
+        chunk=chunk,
+        max_writes_in_flight=max_writes_in_flight,
+        max_keys_per_write=max_keys_per_write,
+    )
+    cfg.host_group_packing = [1]
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="kv",
+            block_granularity=GRAIN,
+            total_pages=device_pages,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+            attn_kind=ts.AttnKind.Full,
+        )
+    ]
+    return ts.Scheduler(cfg)
+
+
+def test_prefill_finish_does_not_block_admission_with_duplicate_shared_l2_stores():
+    pool = _kv_only_pool()
+    writer = _kv_only_scheduler(role=ROLES.Fused, device_pages=32, max_keys_per_write=8)
+    writer_rt = Runtime(pool, 1)
+    shared = list(range(1, 13))
+    publish(writer, writer_rt, "seed", shared + [99])
+    seeded_pages = set(writer_rt.writes[0].keys[:6])
+    assert len(seeded_pages) == 6
+
+    # 10 Device pages (9 usable): the 6 input hit pages would pin 6 extra pages
+    # if finish re-queued them, leaving no room for the 3-token newcomer.
+    reader = _kv_only_scheduler(role=ROLES.P, device_pages=10, max_keys_per_write=8)
+    reader_rt = Runtime(pool, 2, complete_writes=False)
+    reader.submit_requests([_prefill_spec("read-hit", shared + [13, 14, 15])])
+    _bootstrap_and_ready_prefill(reader, "read-hit")
+    reader_rt.plan(reader)
+    assert reader_rt.loads
+    _advance(reader, "read-hit", [99])
+
+    handoff = reader_rt.plan(reader)
+    assert handoff.remote_decode is not None
+    # The owner's lookup pin is released right after LoadBackDone, before PD
+    # transfer finishes.
+    assert len(reader_rt.released) == 1
+    assert pool.stats()["pinned_blocks"] == 0
+
+    done = ts.ExecutionEvent()
+    done.add_event(ts.PD.SucceededEvent("read-hit"))
+    reader.advance(done)
+
+    reader.submit_requests([_prefill_spec("next", [100, 101, 102])])
+    _bootstrap_and_ready_prefill(reader, "next")
+    plan = reader_rt.plan(reader)
+    forwarded = []
+    for batch in plan.forward:
+        forwarded.extend(batch.request_ids)
+    assert forwarded == ["next"]
+    written_keys = _written_keys(reader_rt.writes)
+    assert written_keys and not (written_keys & seeded_pages)
+
+    reader.advance(reader_rt.finish_writes())
+    reader_rt.plan(reader)
+    assert pool.stats()["pinned_blocks"] == 0
+
+
+def test_prefill_page_aligned_finish_writes_only_its_new_state_checkpoint():
+    pool = owner()
+    writer, writer_rt = scheduler(), Runtime(pool, 1)
+    prefix = list(range(4))
+    publish(writer, writer_rt, "seed", prefix)
+
+    reader = scheduler(role=ROLES.P)
+    reader_rt = Runtime(pool, 2, complete_writes=False)
+    prompt = prefix + [10, 11, 12, 13]  # 8 tokens: page-aligned
+    reader.submit_requests([_prefill_spec("aligned", prompt)])
+    _bootstrap_and_ready_prefill(reader, "aligned")
+    reader_rt.plan(reader)
+    assert reader_rt.loads
+    _advance(reader, "aligned", [99])
+
+    handoff = reader_rt.plan(reader)
+    assert handoff.remote_decode is not None
+    # Handoff streams only the 2 newly computed KV pages (not the 2 hit pages).
+    [handoff_write] = reader_rt.open_writes
+    assert [key[1] for key in handoff_write.keys] == [0, 0]
+    reader.advance(reader_rt.finish_writes())
+
+    done = ts.ExecutionEvent()
+    done.add_event(ts.PD.SucceededEvent("aligned"))
+    reader.advance(done)
+    reader_rt.plan(reader)
+    # Finish writes only the newly published page-aligned State checkpoint.
+    [finish_write] = reader_rt.open_writes
+    assert [key[1] for key in finish_write.keys] == [1]
+    assert finish_write.checkpoints
+    reader.advance(reader_rt.finish_writes())
+    reader_rt.plan(reader)
+    assert settled(reader, pool)
+
+    # A third rank resumes from the pool at the full 8-token aligned boundary.
+    third, third_rt = scheduler(), Runtime(pool, 3)
+    batch = prefill(third, third_rt, "third", prompt + [50, 51])
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
+
+
+def test_fused_finish_does_not_rewrite_shared_l2_hit_pages():
+    pool = owner()
+    writer, writer_rt = scheduler(), Runtime(pool, 1)
+    shared = list(range(12))
+    publish(writer, writer_rt, "seed", shared)
+    seeded_keys = _written_keys(writer_rt.writes)
+
+    reader = scheduler(role=ROLES.Fused)
+    reader_rt = Runtime(pool, 2, complete_writes=False)
+    publish(reader, reader_rt, "turn2", shared + [20, 21, 22])
+    assert reader_rt.loads
+    assert len(reader_rt.released) == 1
+    assert pool.stats()["pinned_blocks"] == 0
+    [prompt_write] = reader_rt.open_writes
+    assert not (set(prompt_write.keys) & seeded_keys)
+    reader.advance(reader_rt.finish_writes())
+
+    for _ in range(3):
+        _advance(reader, "turn2", [1000])
+    _finish(reader, "turn2")
+    reader_rt.plan(reader)
+    [finish_write] = reader_rt.open_writes
+    assert not (set(finish_write.keys) & seeded_keys)
+    assert not (set(finish_write.keys) & set(prompt_write.keys))
+    _, pages = reader_rt.write(finish_write)
+    assert pages and all(page >= 1 for page in pages)
+    reader_rt.open_writes = []
+    reader.advance(_event_write_done(finish_write.op_id))
+    reader_rt.plan(reader)
+    assert settled(reader, pool)
+
+
+@pytest.mark.parametrize("role", [ROLES.Fused, ROLES.P])
+def test_device_partial_hit_with_pool_hit_skips_covered_prefix_on_finish(role):
+    pool = owner()
+    s = scheduler(role=role)
+    rt = Runtime(pool, 1)
+    prompt = list(range(12))
+    if role == ROLES.Fused:
+        publish(s, rt, "a", prompt)
+        _finish_fused(s, rt, "a")
+    else:
+        _run_prefill_request(s, rt, "a", prompt)
+    assert s.request_token_size("a") == -1
+    initial_keys = _written_keys(rt.writes)
+    writes_before = len(rt.writes)
+
+    # Suffix forces a pool lookup; pool confirms the prefix is still resident,
+    # so finish skips the prefix pages already covered by the pool.
+    extended = prompt + [100, 101, 102]
+    if role == ROLES.Fused:
+        publish(s, rt, "b", extended)
+        _finish_fused(s, rt, "b")
+    else:
+        _run_prefill_request(s, rt, "b", extended)
+
+    assert s.request_token_size("b") == -1
+    new_keys = _written_keys(rt.writes[writes_before:])
+    assert new_keys and not (new_keys & initial_keys)
+    assert settled(s, pool)
+
+
+@pytest.mark.parametrize("role", [ROLES.Fused, ROLES.P])
+def test_device_hit_after_pool_clear_repairs_prefix_on_finish(role):
+    pool = owner()
+    s = scheduler(role=role)
+    rt = Runtime(pool, 1)
+    prefix = list(range(8))
+    if role == ROLES.Fused:
+        publish(s, rt, "a", prefix)
+        _finish_fused(s, rt, "a")
+    else:
+        _run_prefill_request(s, rt, "a", prefix)
+    assert s.request_token_size("a") == -1
+    assert settled(s, pool)
+
+    # Pool is cleared while Device still holds the prefix.
+    assert pool.clear_cache()
+
+    extended = prefix + [20, 21, 22, 23]
+    if role == ROLES.Fused:
+        publish(s, rt, "b", extended)
+        _finish_fused(s, rt, "b")
+    else:
+        _run_prefill_request(s, rt, "b", extended)
+    assert s.request_token_size("b") == -1
+    assert settled(s, pool)
+
+    # Because pool lookup missed, finish re-wrote the prefix pages too, so a
+    # fresh rank resumes the full extended sequence rather than seeing orphans.
+    third, third_rt = scheduler(), Runtime(pool, 2)
+    batch = prefill(third, third_rt, "c", extended + [99])
+    assert list(batch.extend_prefix_lens) == [len(extended)]
+
+
+def test_fused_device_hit_on_unstreamed_decode_pages_writes_them_on_finish():
+    pool = _kv_only_pool()
+    rank1, rt1 = _kv_only_scheduler(), Runtime(pool, 1)
+    prompt_a = [1, 2, 3, 4]
+    publish(rank1, rt1, "a", prompt_a)
+    # prefill() appends [1000]; decode 4 more steps so [1000, 10, 11, 12]
+    # all complete forward and form 2 full pages published to Device only.
+    decoded = [1000, 10, 11, 12]
+    for tok in [10, 11, 12, 13]:
+        _advance(rank1, "a", [tok])
+        rt1.plan(rank1)
+
+    # Request B hits A's unstreamed decode pages on Device (8 tokens total)
+    # while the pool only holds prompt_a (4 tokens), then extends them.
+    prompt_b = prompt_a + decoded + [20, 21, 22, 23]
+    batch_b = publish(rank1, rt1, "b", prompt_b)
+    assert list(batch_b.extend_prefix_lens) == [len(prompt_a) + len(decoded)]
+    assert not rt1.loads
+    # Request A aborts without finishing, so A never writes its decode pages.
+    abort = ts.ExecutionEvent()
+    abort.add_event(_event("Abort", "a"))
+    rank1.advance(abort)
+    rt1.plan(rank1)
+
+    _finish_fused(rank1, rt1, "b")
+    assert rank1.request_token_size("b") == -1
+    assert settled(rank1, pool)
+
+    # A second rank must hit the full sequence including A's decoded pages.
+    rank2, rt2 = _kv_only_scheduler(), Runtime(pool, 2)
+    batch_c = prefill(rank2, rt2, "c", prompt_b + [99])
+    assert list(batch_c.extend_prefix_lens) == [len(prompt_b)]
+
+
+def test_waiting_shared_l2_tail_hit_displaced_by_tail_cap_still_admits():
+    pool = owner(blocks=256)
+    prefix = [1, 2, 3, 4, 5, 6]
+    # Run 9 independent prefills against the cold pool so none sees a junction
+    # cut and no State checkpoint is ever published at p2 (token 6).
+    writers = [(scheduler(), Runtime(pool, 10 + i)) for i in range(9)]
+    for i, (w, w_rt) in enumerate(writers):
+        prefill(w, w_rt, f"seed-t{i}", prefix + [10 + i])
+
+    # Publish T0 (3 full pages + tail [10]) into the pool first.
+    writers[0][1].plan(writers[0][0])
+
+    cfg = config(role=ROLES.Fused, device_pages=128)
+    cfg.max_batch_size = 1
+    cfg.max_resident_requests = 1
+    reader, reader_rt = ts.Scheduler(cfg), Runtime(pool, 2)
+    # Occupy the single running slot so waiting requests stay in Submitted after
+    # ApplySharedL2Answers.
+    prefill(reader, reader_rt, "blocker", [900, 901])
+
+    # r0 hits T0 (3 full pages + tail [10]), recording shared_l2_hit_prefix_pages = 3.
+    reader.submit_requests([_spec("r0", prefix + [10, 99])])
+    reader_rt.lookup(reader)
+
+    # Publish T1..T8 and mirror each into reader's TailTable while r0 waits,
+    # displacing T0 under TailTable::kMaxTailsPerPrior = 8.
+    for i in range(1, 9):
+        writers[i][1].plan(writers[i][0])
+        reader.submit_requests([_spec(f"w{i}", prefix + [10 + i, 99])])
+        reader_rt.lookup(reader)
+
+    # Releasing the blocker lets r0 enter schedulePrefillFirstChunk after T0
+    # left TailTable; its actual match shrinks to 0 pages without asserting.
+    _finish(reader, "blocker")
+    plan = reader_rt.plan(reader)
+    assert reader.request_token_size("blocker") == -1
+    batch_r0 = next(b for b in plan.forward if "r0" in b.request_ids)
+    assert list(batch_r0.extend_prefix_lens) == [0]
+    # KV reach at token 6 still triggers a junction cut, so chunk 1 ends at 6.
+    _advance(reader, "r0", [])
+    reader_rt.plan(reader)
+    _advance(reader, "r0", [1000])
+    for i in range(1, 9):
+        abort = ts.ExecutionEvent()
+        abort.add_event(_event("Abort", f"w{i}"))
+        reader.advance(abort)
+    _finish_fused(reader, reader_rt, "r0")
+    reader_rt.plan(reader)
+    assert settled(reader, pool)
+
+
+def test_concurrent_unstreamed_decode_page_during_chunked_prefill_is_written_on_finish():
+    pool = _kv_only_pool()
+    # Seed only page p0 = [1, 2] in the pool.
+    seeder, seeder_rt = _kv_only_scheduler(), Runtime(pool, 1)
+    publish(seeder, seeder_rt, "seed", [1, 2])
+    _finish_fused(seeder, seeder_rt, "seed")
+
+    # Chunk budget 4 on Rank 2: request B runs p1,p2 in chunk 1 and publishes
+    # them when chunk 2 admits.
+    rank2, rt2 = _kv_only_scheduler(chunk=4), Runtime(pool, 2)
+    publish(rank2, rt2, "a", [1, 2])
+    # B hits p0 (covered = 1) and runs chunk 1 over [1000, 10, 20, 21].
+    prompt_b = [1, 2, 1000, 10, 20, 21, 22, 23]
+    rank2.submit_requests([_spec("b", prompt_b)])
+    plan1 = rt2.plan(rank2)
+    assert any("b" in b.request_ids for b in plan1.forward)
+
+    # Before B's chunk 2 publishes [p1, p2], A's non-first decode completes
+    # p1 = [1000, 10] and publishes it to Device only (not queued for Shared L2).
+    _advance(rank2, "a", [10])
+    rt2.plan(rank2)
+    _advance(rank2, "a", [11])
+    rt2.plan(rank2)
+
+    # Now B's chunk 1 lands; B's chunk 2 streams [p1, p2] while p1 is already on
+    # Device, so B's covered watermark must stop before p1.
+    _advance(rank2, "b", [])
+    plan2 = rt2.plan(rank2)
+    assert any("b" in b.request_ids for b in plan2.forward)
+    _advance(rank2, "b", [1000])
+    rt2.plan(rank2)
+
+    # A aborts without finishing, so only B's finish can supply p1 to the pool.
+    abort = ts.ExecutionEvent()
+    abort.add_event(_event("Abort", "a"))
+    rank2.advance(abort)
+    rt2.plan(rank2)
+
+    _finish_fused(rank2, rt2, "b")
+    assert rank2.request_token_size("b") == -1
+    assert settled(rank2, pool)
+
+    # A fresh rank must resume the full 8-token prompt_b (p1 was not lost).
+    rank3, rt3 = _kv_only_scheduler(), Runtime(pool, 3)
+    batch_c = prefill(rank3, rt3, "c", prompt_b + [99])
+    assert list(batch_c.extend_prefix_lens) == [len(prompt_b)]
+
+
+def test_overlap_fused_page_aligned_prefill_eos_does_not_rewrite_state_checkpoint():
+    pool = owner()
+    cfg = config(role=ROLES.Fused)
+    cfg.overlap_schedule_depth = 1
+    s, rt = ts.Scheduler(cfg), Runtime(pool, 1, complete_writes=False)
+
+    prompt = list(range(8))  # 4 full pages, page-aligned
+    spec = _spec("aligned-eos", prompt)
+    spec.max_new_tokens = 1
+    s.submit_requests([spec])
+
+    # Round 1: schedule prefill (overlap immediately advances to PrefillDone).
+    plan1 = rt.plan(s)
+    assert any("aligned-eos" in b.request_ids for b in plan1.forward)
+
+    # Round 2 (before prefill lands): overlap schedules first_decode, streaming
+    # all 4 KV pages and the page-aligned State checkpoint (prompt_end_rotated).
+    plan2 = rt.plan(s)
+    assert any("aligned-eos" in b.request_ids for b in plan2.forward)
+    [first_write] = rt.open_writes
+    s.advance(rt.finish_writes())
+
+    # Prefill result returns EOS (reaches max_new_tokens=1) and the overlapped
+    # first_decode lands as a padding row; finish must not re-queue the State
+    # block already streamed in Round 2.
+    _finish(s, "aligned-eos")
+    _advance(s, "aligned-eos", [1000])
+    _advance(s, "aligned-eos", [])
+    rt.plan(s)
+    assert s.request_token_size("aligned-eos") == -1
+    assert not rt.open_writes
+    assert settled(s, pool)
+
+    # A second rank resumes at the full 8-token page-aligned boundary.
+    other, other_rt = scheduler(), Runtime(pool, 2)
+    batch = prefill(other, other_rt, "other", prompt + [50, 51])
+    assert list(batch.extend_prefix_lens) == [len(prompt)]
 
 
 def _event_write_done(op_id):

@@ -32,6 +32,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 static NEXT_LIBRARY: AtomicU64 = AtomicU64::new(0);
 
 /// Releases a destroy barrier even when the test unwinds: an engine blocked
@@ -373,43 +380,24 @@ pub(crate) fn captured(emit: impl FnOnce()) -> String {
 /// Prometheus files the exporter writes.
 #[allow(dead_code)]
 pub(crate) fn transfer_labeled_samples(directory: &Path, name: &str) -> Vec<serde_json::Value> {
-    let output = std::process::Command::new("python3")
-        .env("PROMETHEUS_MULTIPROC_DIR", directory)
-        .arg("-c")
-        .arg("import sys, json; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(json.dumps([{'value': s.value, 'labels': s.labels} for m in r.collect() for s in m.samples if s.name == sys.argv[1]]))")
-        .arg(name)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    prometheus_test::samples(directory)
+        .into_iter()
+        .filter(|row| row["name"] == name)
+        .map(|row| serde_json::json!({"value": row["value"], "labels": row["labels"]}))
+        .collect()
 }
 
 /// The value of one exported metric, summed over every sample whose `outcome`
 /// label matches `outcome` (empty matches all).
 #[allow(dead_code)]
 pub(crate) fn transfer_samples(directory: &Path, name: &str, outcome: &str) -> f64 {
-    let result = std::process::Command::new("python3")
-        .env("PROMETHEUS_MULTIPROC_DIR", directory)
-        .arg("-c")
-        .arg("import sys; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(sum(s.value for m in r.collect() for s in m.samples if s.name == sys.argv[1] and (not sys.argv[2] or s.labels.get('outcome') == sys.argv[2])))")
-        .arg(name)
-        .arg(outcome)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    String::from_utf8(result.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    prometheus_test::samples(directory)
+        .into_iter()
+        .filter(|row| {
+            row["name"] == name && (outcome.is_empty() || row["labels"]["outcome"] == outcome)
+        })
+        .map(|row| row["value"].as_f64().unwrap())
+        .sum()
 }
 
 const NATIVE: &str = r#"

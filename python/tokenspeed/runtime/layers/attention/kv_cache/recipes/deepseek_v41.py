@@ -302,6 +302,8 @@ class DeepseekV41Recipe(CacheRecipe):
         from tokenspeed_kernel.ops.attention.dsv41 import (
             index_logit_rows,
             prefill_indexer_batching_supported,
+            tiled_index_logit_bytes,
+            tiled_index_logits_supported,
         )
 
         max_bs = self.attn_config.max_bs
@@ -314,17 +316,31 @@ class DeepseekV41Recipe(CacheRecipe):
         spec = self.attn_config.component(DeepseekV41Config)
         rows = spec.row_layout()
         batched_indexer = prefill_indexer_batching_supported(rows.index_row_bytes)
-        queries = spec.max_query_tokens
+        qcp_size = self.attn_config.qcp_size
+        total_queries = spec.max_query_tokens
+        # Under model QCP each request is zigzag-sharded independently across
+        # qcp_size ranks, so any rank holds at most ceil(L_i / qcp_size) rows
+        # per request: sum_i ceil(L_i / qcp_size) <= (T + max_bs * (N - 1)) // N,
+        # capped at total_queries. Cache-write metadata, the persistent prefill
+        # KV workspace, gathered BF16 current SWA rows and ratio-2 compressor
+        # pooling still cover the full gathered step rows.
+        local_queries = min(
+            total_queries,
+            (total_queries + max_bs * (qcp_size - 1)) // qcp_size,
+        )
         # Tables/lengths stay request-shaped; positions, request maps, write
         # locations and compact SWA slots/lengths cover every verify query.
         # Budget extend plus persistent decode views.
-        metadata = 2 * (tables + max_bs * 32 + queries * (64 + 128 * 4 + 4) + 4)
-        # Both MIXED windows together are bounded by queries. Include the
+        metadata = 2 * (tables + max_bs * 32 + total_queries * (64 + 128 * 4 + 4) + 4)
+        # Both MIXED windows together are bounded by local_queries. Include the
         # packed current SWA rows and two generations of selection records.
-        selections = queries * ((2048 + 2 * 512 + 128) * 8 + rows.swa_row_bytes)
+        selections = (
+            local_queries * ((2048 + 2 * 512 + 128) * 8)
+            + total_queries * rows.swa_row_bytes
+        )
         local_heads = spec.num_attention_heads // spec.attn_tp_size
         padded_heads = 64 if local_heads <= 64 else 128
-        real_output = queries * local_heads * V41_HEAD_DIM * 2
+        real_output = local_queries * local_heads * V41_HEAD_DIM * 2
         if local_heads == padded_heads:
             # A prefill batch runs as one call; its native output is the layer
             # output, or coexists with it once when a step needs several batches.
@@ -332,24 +348,27 @@ class DeepseekV41Recipe(CacheRecipe):
         else:
             # Padded Q and output coexist for one tile. Previous tiles release
             # the padded result after copying their real heads into the output.
-            query_tile = min(queries, V41_PREFILL_QUERY_TILE)
+            query_tile = min(local_queries, V41_PREFILL_QUERY_TILE)
             native_attention = 2 * query_tile * padded_heads * V41_HEAD_DIM * 2
         # Persistent BF16 workspace of batched prefill attention: each batch's
         # owner histories and SWA keys, sized for a few worst-case requests.
         compact_kv = (
             v41_prefill_kv_workspace_rows(
                 self.attn_config.context_len,
-                queries,
+                total_queries,
                 spec.kv_owners,
                 spec.compress_ratios,
             )
             * V41_HEAD_DIM
             * 2
         )
-        # BF16 current SWA and compact [T,128+512] indices coexist with that KV.
-        compact_metadata = queries * (V41_HEAD_DIM * 2 + (128 + 512) * 4)
+        # Gathered BF16 current SWA covers all step rows; compact [T,128+512]
+        # indices cover only local query rows.
+        compact_metadata = (
+            total_queries * V41_HEAD_DIM * 2 + local_queries * (128 + 512) * 4
+        )
         # Packed index Q (32 global heads, one packed row each).
-        index_queries = queries * 32 * (128 * 2 + rows.index_row_bytes)
+        index_queries = local_queries * 32 * (128 * 2 + rows.index_row_bytes)
         score_columns = (self.attn_config.context_len + 63) // 64 * 64
         decode_columns = (
             v41_table_widths(self.attn_config.context_len, horizon)[
@@ -367,7 +386,7 @@ class DeepseekV41Recipe(CacheRecipe):
         # (TOKENSPEED_PREFILL_INDEX_LOGITS_MB) and selects from the MQA logits in
         # place, so one BF16 matrix peaks.
         dense_scores = (
-            min(queries, index_logit_rows(score_columns)) * score_columns * 2
+            min(local_queries, index_logit_rows(score_columns)) * score_columns * 2
             if prefills and batched_indexer
             else 0
         )
@@ -379,7 +398,7 @@ class DeepseekV41Recipe(CacheRecipe):
             for owner, source in zip(spec.kv_owners, spec.index_sources)
         )
         sparse_scores = (
-            (queries if prefills else decode_rows)
+            (local_queries if prefills else decode_rows)
             * spec.candidate_topk
             * (spec.candidate_block_size * 2 + 2 * 4)
             if has_reindex
@@ -393,29 +412,55 @@ class DeepseekV41Recipe(CacheRecipe):
         # paged rows. `3 *` below covers the logits, the cleaned copy and the
         # selection scratch.
         paged_scores = max(
-            (min(128 << 20, min(queries, 1024) * score_columns * 4) if prefills else 0),
-            min(queries, 256) * score_columns * 2 if prefills else 0,
+            (
+                min(128 << 20, min(local_queries, 1024) * score_columns * 4)
+                if prefills
+                else 0
+            ),
+            min(local_queries, 256) * score_columns * 2 if prefills else 0,
             min(32 << 20, decode_rows * decode_columns * 4) if decodes else 0,
             decode_rows * decode_columns * 2 if decodes else 0,
         )
+        # CDNA4 scores MXFP4 rows on AMD Gluon: one FP32 logits tile
+        # (TOKENSPEED_PREFILL_INDEX_LOGITS_MB) plus its block maxima, over a
+        # prefill call's rows or the whole decode batch.
+        tiled_scores = (
+            max(
+                (
+                    tiled_index_logit_bytes(local_queries, score_columns)
+                    if prefills
+                    else 0
+                ),
+                tiled_index_logit_bytes(decode_rows, decode_columns) if decodes else 0,
+            )
+            if tiled_index_logits_supported(rows.index_row_bytes)
+            and not batched_indexer
+            else 0
+        )
         block_k = max(32, 1 << (min(2048, max(1, score_columns // 8)) - 1).bit_length())
         # Sixteen portable partitions plus bounded TopK merge temporaries.
-        portable_scratch = min(queries, 256) * 24 * (512 + block_k) * 12
+        portable_scratch = min(local_queries, 256) * 24 * (512 + block_k) * 12
         # One scorer runs at a time, so its peak bounds the scratch. Dense
         # prefill also packs one gathered history per request in the call.
         packed_histories = (
-            (min(max_bs, queries) if batched_indexer else 1)
+            (min(max_bs, local_queries) if batched_indexer else 1)
             * score_columns
             * rows.index_row_bytes
             if prefills
             else 0
         )
         index_selection = (
-            max(dense_scores, sparse_scores, 3 * paged_scores, portable_scratch)
+            max(
+                dense_scores,
+                sparse_scores,
+                3 * paged_scores,
+                tiled_scores,
+                portable_scratch,
+            )
             + packed_histories
         )
         # Ratio-2 pooling returns T FP32 rows, including inactive (-1) positions.
-        compressor_output = queries * V41_HEAD_DIM * 4
+        compressor_output = total_queries * V41_HEAD_DIM * 4
         # One request at a time: send/receive/ordered packed history plus
         # owner/order/slot scratch. Keep this outside the persistent cache budget.
         kvp_history = 0

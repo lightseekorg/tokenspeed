@@ -502,8 +502,8 @@ class ModelRunner:
 
             # The update loads to completion so the model stays consistent,
             # then fails on a scale. A BaseCausalLM session screens the stream
-            # itself and raises at its end; this wrap covers the models that
-            # take no session (multimodal wrappers).
+            # itself and raises at its end; this wrap covers the loaders no
+            # session screens (a wrapper's own, around its causal LMs).
             rejected: list[str] = []
             with weight_update_session(
                 [self.model], require_complete=False, cpu_group=None
@@ -743,6 +743,9 @@ class ModelRunner:
                         # Report NPU copy failures in the complete session before
                         # any rank enters post-load hooks.
                         torch.npu.synchronize(self.gpu_id)
+                if has_peer_weights and rejected:
+                    # Every rank must reject the update before peer weights are refreshed.
+                    raise ValueError(non_unit_kv_scale_message(rejected))
             if consumed == 0:
                 return False, (
                     f"no checkpoint tensors found at {model_path!r}; "

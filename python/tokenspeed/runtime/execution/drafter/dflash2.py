@@ -28,6 +28,12 @@ step's candidate from ``q = softmax(scores / T)`` over the ``K`` edges out of
 the previously drawn one, and the walk records ``q`` per step in
 ``RuntimeStates.future_draft_q`` (a sparse q: ``K`` entries per step, not the
 vocabulary) so the next round's verify can run rejection sampling against it.
+Under block verification the verifier reads a dense q instead: each step's
+draw goes through the shared proposal sampler, over a vocabulary row holding
+the edges' scores at their candidates and -inf elsewhere, which records q as
+a whole-vocabulary row, zero off the candidates. Block verification checks it
+against the exact top-k / top-p target law, so requests served by top-p alone
+sample too, where the sparse verify falls back to exact match.
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import takes_head
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -58,7 +65,11 @@ class DFlash2(DFlash):
     candidate_topk: VocabParallelTopK | None = None
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
-    records_sparse_draft_q = True
+
+    @property
+    def records_sparse_draft_q(self) -> bool:
+        """The walk's sparse q, unless block verification reads a dense one."""
+        return global_server_args_dict["speculative_rejection_sample_method"] != "block"
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -69,6 +80,7 @@ class DFlash2(DFlash):
             )
         if self.draft_query_width != self.spec_num_tokens:
             raise ValueError("DFlash2 requires the anchor-plus-mask DFlash layout.")
+        self.model.set_block_size(self.verify_width)
 
         config = self.model.config
         nested = getattr(config, "dflash_config", {}) or {}
@@ -104,6 +116,10 @@ class DFlash2(DFlash):
         self._greedy_q = DraftTreeQ.zeros(
             max_bs, num_steps, top_k, num_steps + 1, device
         )
+        # Each dense draw's logits over the whole vocabulary, -inf off the
+        # step's candidates; allocated by bind_sampling_backend under block
+        # verification.
+        self._pick_logits: torch.Tensor | None = None
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -114,13 +130,33 @@ class DFlash2(DFlash):
         ``RuntimeStates.future_draft_q`` (allocated here). No dense per-vocab
         ``draft_probs``: the selector only reads its top-K head, so the draft
         head keeps its shard-local top-K and needs no full-vocab logits.
+        Under block verification the executor allocated ``draft_probs``
+        instead, and the steps draw through the shared proposal sampler.
 
         Args:
             sampling_backend: The executor's verifier, owner of the
                 pool-indexed sampling scalars.
+
+        Raises:
+            ValueError: The dense q would hold this rank's vocabulary columns
+                instead of whole rows, or rows too narrow for the draft's
+                candidates.
         """
         super().bind_sampling_backend(sampling_backend)
         if not sampling_backend.config.enable_speculative_sampling:
+            return
+        if not self.records_sparse_draft_q:
+            width = self.runtime_states.draft_probs.shape[2]
+            if width != self.runtime_states.vocab_size or width < self.draft_vocab_size:
+                raise ValueError(
+                    "DFlash2 records a dense q over whole vocabulary rows that "
+                    "hold every draft token"
+                )
+            self._pick_logits = torch.empty(
+                (self.input_buffers.max_bs, width),
+                dtype=torch.float32,
+                device=self.device,
+            )
             return
         self._walk_pools = sampling_backend.speculative_sampling_pools()
         self.runtime_states.init_draft_tree_q(
@@ -140,6 +176,11 @@ class DFlash2(DFlash):
         self._shares_dp_head = False
         self._head_max_bs = int(self.input_buffers.max_bs)
         self._replicate_head_over_attention_dp()
+
+    @override
+    def on_target_weights_updated(self) -> None:
+        super().on_target_weights_updated()
+        self.model.copy_target_head_fp8(self.target_model)
 
     @override
     def wire_target(self, target_model) -> None:
@@ -269,8 +310,38 @@ class DFlash2(DFlash):
                 hidden_states,
                 anchor_token_ids,
             )
-        self._walk(candidate_ids, scores, anchor_token_ids, next_tokens)
+        if self.draft_sampler is None:
+            self._walk(candidate_ids, scores, anchor_token_ids, next_tokens)
+        else:
+            self._sample_dense(candidate_ids, scores, anchor_token_ids, next_tokens)
         return next_tokens
+
+    def _sample_dense(
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Walk the lattice into ``out``, drawing each step through the shared
+        proposal sampler, which records q as whole-vocabulary rows.
+
+        Step ``l`` draws from the edges out of the previous step's lane (lane 0
+        for step 0), as the walk does; greedy rows take the best edge.
+        """
+        bs, num_steps, _ = candidate_ids.shape
+        rows = torch.arange(bs, device=candidate_ids.device)
+        lanes = torch.zeros(bs, dtype=torch.int64, device=candidate_ids.device)
+        ids = candidate_ids.to(torch.int64)
+        logits = self._pick_logits[:bs]
+        out[:, 0].copy_(anchor_token_ids)
+        for step in range(num_steps):
+            logits.fill_(float("-inf"))
+            logits.scatter_(1, ids[:, step], scores[rows, step, lanes].float())
+            tokens = self.draft_sampler.propose(logits, step=step)
+            out[:, step + 1].copy_(tokens)
+            # Candidate ids are distinct within a step, so the token's lane is.
+            lanes = (ids[:, step] == tokens.view(-1, 1)).to(torch.int32).argmax(dim=1)
 
     def _walk(
         self,

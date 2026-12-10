@@ -244,6 +244,9 @@ impl Engine {
 struct Pending {
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
+    // Explicit sends and stream drop share this admission's send ownership,
+    // even after its request-map entry has been removed.
+    abort_sent: Arc<tokio::sync::Mutex<bool>>,
     // Counts from the latest output, used when the client ends the stream.
     prompt_tokens: i64,
     completion_tokens: i64,
@@ -437,13 +440,34 @@ impl Shared {
 
     /// Send the abort and return the original sender for matching the request.
     async fn send_abort(&self, rid: &str) -> Result<Option<mpsc::UnboundedSender<StreamItem>>> {
-        let (engine, tx) = match lock(&self.requests).get(rid) {
-            Some(pending) => (pending.engine, pending.tx.clone()),
+        let (engine, tx, abort_sent) = match lock(&self.requests).get(rid) {
+            Some(pending) => (
+                pending.engine,
+                pending.tx.clone(),
+                pending.abort_sent.clone(),
+            ),
             None => return Ok(None),
         };
-        let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
-        self.send(engine, frames).await?;
+        self.send_abort_once(engine, rid, &abort_sent).await?;
         Ok(Some(tx))
+    }
+
+    async fn send_abort_once(
+        &self,
+        engine: usize,
+        rid: &str,
+        abort_sent: &tokio::sync::Mutex<bool>,
+    ) -> Result<()> {
+        // The guard owns the send across socket backpressure. Failure or
+        // cancellation releases it without marking success, allowing stream
+        // drop to retry; success lets the waiting cleanup skip its send.
+        let mut sent = abort_sent.lock().await;
+        if !*sent {
+            let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
+            self.send(engine, frames).await?;
+            *sent = true;
+        }
+        Ok(())
     }
 
     fn dispatch(&self, batch: BatchTokenIDOutSlim) {
@@ -784,6 +808,7 @@ impl EngineClient {
         let pending = Pending {
             engine,
             tx,
+            abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
             prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
             completion_tokens: 0,
             cached_tokens: 0,
@@ -817,7 +842,10 @@ impl EngineClient {
     /// a time; some (a `wait` pause, a weight load) answer only when done,
     /// so callers bound the wait themselves. An engine that takes no control
     /// operations (an EPD encode server) refuses the call before it is sent:
-    /// it would answer none.
+    /// it would answer none. Once dispatched, cancellation stops only the caller
+    /// waiting; the operation retains its turn until all replies arrive or the
+    /// connection closes. A send failure closes the connection because a partial
+    /// broadcast cannot be safely correlated with subsequent operations.
     pub async fn control(&self, request: ControlRequest) -> Result<Vec<ControlOutput>> {
         self.shared.require(REQUEST_CONTROL)?;
         let tag = request.reply_tag();
@@ -825,27 +853,50 @@ impl EngineClient {
             .entry(tag)
             .or_default()
             .clone();
-        let _turn = turn.lock().await;
+        let turn = turn.lock_owned().await;
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
-        let (done, replies) = oneshot::channel();
-        lock(&self.shared.controls).insert(
-            tag,
-            ControlWaiter {
-                replies: Vec::new(),
-                done,
-            },
-        );
-        let frames = EngineRequest::Control(Box::new(request)).to_frames();
-        for engine in 0..self.shared.engines.len() {
-            if let Err(error) = self.shared.send(engine, frames.clone()).await {
-                lock(&self.shared.controls).remove(tag);
-                return Err(error);
+        let shared = self.shared.clone();
+        // Replies have no operation id. The dispatched operation owns the turn
+        // until every reply arrives, even when the caller drops its future.
+        // Keep it on the client's runtime even if a caller uses another one.
+        let operation = self.shared.runtime.spawn(async move {
+            let _turn = turn;
+            let (done, replies) = oneshot::channel();
+            {
+                let mut controls = lock(&shared.controls);
+                // The client can close after the caller yields to this task.
+                // Serialize registration with close() clearing the waiters.
+                if let Some(reason) = shared.closed() {
+                    return Err(Error::Unavailable(reason));
+                }
+                controls.insert(
+                    tag,
+                    ControlWaiter {
+                        replies: Vec::new(),
+                        done,
+                    },
+                );
             }
-        }
-        replies.await.map_err(|_| {
-            Error::Unavailable(self.shared.closed().unwrap_or(StreamError::ClientClosed))
+            let frames = EngineRequest::Control(Box::new(request)).to_frames();
+            for engine in 0..shared.engines.len() {
+                if let Err(error) = shared.send(engine, frames.clone()).await {
+                    // Close on every send failure, including the first engine:
+                    // a timed-out send may still deliver frames, so we cannot
+                    // safely attribute late replies to another operation.
+                    shared.close(StreamError::Transport(error.to_string()));
+                    return Err(error);
+                }
+            }
+            replies.await.map_err(|_| {
+                Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
+            })
+        });
+        operation.await.unwrap_or_else(|error| {
+            let reason = StreamError::Transport(format!("control operation failed: {error}"));
+            self.shared.close(reason.clone());
+            Err(Error::Unavailable(reason))
         })
     }
 
@@ -880,6 +931,26 @@ impl EngineClient {
             let _ = pending.tx.send(Ok(pending.abort_chunk()));
         }
         Ok(true)
+    }
+
+    /// Send the wire abort and keep this client's stream attached to drain
+    /// output already in transit.
+    ///
+    /// Unlike [`abort`](Self::abort), this does not synthesize a local
+    /// `"abort"` chunk or forget the request. The native engine normally retires
+    /// a client abort silently: a terminal frame and final usage may never
+    /// arrive. The caller must enforce a drain deadline and drop the stream
+    /// at that deadline to release this client's in-flight count. A terminal
+    /// frame already in transit or a connection failure can end it earlier.
+    /// Stream drop releases admission immediately; its asynchronous cleanup
+    /// waits for any pending abort send and retries only if that send fails
+    /// or is interrupted.
+    ///
+    /// Returns `true` if the abort was sent and `false` if no request was in
+    /// flight. A failed or interrupted send leaves the stream attached for
+    /// retry. Use a fresh id for each submission.
+    pub async fn abort_engine(&self, rid: &str) -> Result<bool> {
+        Ok(self.shared.send_abort(rid).await?.is_some())
     }
 
     /// Send an ordinary abort and end this client's stream with
@@ -962,10 +1033,12 @@ impl Drop for RequestStream {
             return;
         };
         let shared = self.shared.clone();
-        let frames = EngineRequest::Abort(vec![self.rid.clone()]).to_frames();
         let rid = self.rid.clone();
         self.shared.runtime.spawn(async move {
-            if let Err(error) = shared.send(pending.engine, frames).await {
+            if let Err(error) = shared
+                .send_abort_once(pending.engine, &rid, &pending.abort_sent)
+                .await
+            {
                 warn!(rid, %error, "failed to abort a dropped request");
             }
         });
@@ -1087,6 +1160,7 @@ mod tests {
             Pending {
                 engine: 0,
                 tx,
+                abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
                 prompt_tokens: 3,
                 completion_tokens: 0,
                 cached_tokens: 0,

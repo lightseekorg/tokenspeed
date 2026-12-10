@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import ClassVar
 
+import numpy as np
 import torch
 from tokenspeed_kernel.ops.attention.prologue import (
     FP4BlockScales,
@@ -61,6 +63,26 @@ def _head_rows_are_never_masked(write_mask: torch.Tensor | None) -> None:
 
 
 class MHATokenToKVPool(CachePool):
+    # A reused page keeps its previous owner's bytes past the new owner's
+    # length. Attention masks those keys (P = 0), but 0 x NaN is NaN, so a
+    # page freed by a request that produced NaN would poison its next owner.
+    # Zeroing every newly granted page that is not filled whole keeps those
+    # tails finite.
+    requires_page_zeroing = True
+
+    def zero_new_blocks(self, new_page_ids: Mapping[str, np.ndarray]) -> None:
+        """Zero every arena field of newly granted pages.
+
+        Args:
+            new_page_ids: Cache group id to this rank's local page ids. An
+                empty mapping does nothing.
+
+        The arena is shared by every view over it, so this also clears those
+        pages for a draft view of the same arena.
+        """
+        if new_page_ids:
+            self.arena.zero_blocks(new_page_ids)
+
     def __init__(
         self,
         arena: CacheArena,

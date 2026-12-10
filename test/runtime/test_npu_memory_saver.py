@@ -293,3 +293,89 @@ def test_npu_host_transfer_staging_uses_discardable_kv_pool():
             assert torch.equal(device_buf[payload : 2 * payload].cpu(), pattern)
     finally:
         saver.resume("kv_cache")
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires an exclusively assigned NPU",
+)
+def test_v41_joined_query_weights_release_and_resume():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("torch_npu_memory_saver")
+    from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, fp8_projection
+
+    from tokenspeed.runtime.models.deepseek_v41 import _join_projection_rows
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    torch.npu.set_device(0)
+    saver = TorchMemorySaverAdapter.create(enable=True, device="npu")
+    width = 128
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        weights, scales = [], []
+        for sign in (1, -1):
+            weights.append(
+                torch.nn.Parameter(
+                    (sign * torch.eye(width)).to(torch.float8_e4m3fn).npu(),
+                    requires_grad=False,
+                )
+            )
+            scales.append(
+                torch.nn.Parameter(
+                    torch.full(
+                        (width, width // 32), 127, dtype=torch.uint8, device="npu"
+                    ),
+                    requires_grad=False,
+                )
+            )
+        weight = _join_projection_rows(*weights, None)
+        scale = _join_projection_rows(*scales, None).view(torch.int16)
+        bf16_params = [
+            torch.nn.Parameter(
+                (sign * torch.eye(width)).bfloat16().npu(), requires_grad=False
+            )
+            for sign in (1, -1)
+        ]
+        compressor = _join_projection_rows(*bf16_params, None)
+    bf16_input = torch.arange(width, dtype=torch.bfloat16).repeat(3, 1)
+    bf16_device_input = bf16_input.npu()
+    bf16_expected = torch.cat((bf16_input, -bf16_input), dim=1).float()
+    values = torch.ones((3, width), dtype=torch.float8_e4m3fn, device="cpu").npu()
+    activation_scale = torch.full(
+        (3, width // 64), 0x7F7F, dtype=torch.int16, device="npu"
+    )
+    expected = torch.cat(
+        (torch.ones((3, width)), -torch.ones((3, width))), dim=-1
+    ).bfloat16()
+    ptrs = (weight.data_ptr(), scale.data_ptr(), compressor.data_ptr())
+    for _ in range(3):
+        result = fp8_projection(values, activation_scale, weight, scale, None)
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        actual = dsv4_linear_fp32(bf16_device_input, compressor)
+        torch.testing.assert_close(actual.cpu(), bf16_expected, rtol=0, atol=0)
+        assert bf16_params[1].data_ptr() == compressor[width:].data_ptr()
+        del result, actual
+        torch.npu.synchronize()
+        try:
+            saver.pause("weights")
+            blocks = saver.stats()["blocks"]
+            for ptr in ptrs:
+                (block,) = [
+                    b
+                    for b in blocks
+                    if 0 <= ptr - int(b["ptr"], 16) < b["aligned_bytes"]
+                ]
+                assert block["tag"] == "weights" and block["backup_valid"]
+                assert not block["mapped"] and not block["physical_live"]
+        finally:
+            saver.resume("weights")
+        assert (weight.data_ptr(), scale.data_ptr(), compressor.data_ptr()) == ptrs
+        torch.testing.assert_close(
+            weights[1].view(torch.uint8).cpu(),
+            (-torch.eye(width)).to(torch.float8_e4m3fn).view(torch.uint8),
+            rtol=0,
+            atol=0,
+        )

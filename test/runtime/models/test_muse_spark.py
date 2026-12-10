@@ -25,6 +25,7 @@ import math
 import os
 import socket
 import sys
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -33,6 +34,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.platform import current_platform
+from transformers import PretrainedConfig
 
 from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
 from tokenspeed.runtime.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -42,7 +44,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed_kernel.ops.residual import residual_gate_coefficients
 
@@ -53,7 +55,12 @@ from tokenspeed.runtime.configs.muse_spark_config import (
     MuseSparkConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import OrdinaryRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    DRAFT_SLIDING_ATTENTION,
     hybrid_slab_group_size,
     layer_group_ids,
 )
@@ -302,6 +309,227 @@ def test_muse_spark_config_groups_the_attention_pattern_into_caches() -> None:
     assert config.moe_intermediate_size == 64
     assert config.final_logit_softcapping == 20.0
     assert config.output_multiplier == 0.125
+
+
+@dataclass
+class _ModelMetadata:
+    # No checkpoint: the layer count, and the draft's window labels.
+    num_attention_layers: int
+    hf_config: PretrainedConfig | None = None
+
+
+@dataclass
+class _LaunchMetadata:
+    # The server arguments the recipe reads: no limit, no offload.
+    disaggregation_mode: str
+    enable_prefix_caching: bool
+    max_total_tokens: int | None = None
+    kv_offload_config: None = None
+    chunked_prefill_size: int = 64
+
+
+def _mha_attn_config(
+    *, kv_heads, head_dim, kv_dtype, layer_types, windows, draft
+) -> AttnConfig:
+    return AttnConfig(
+        device="cpu",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=kv_dtype,
+        kv_cache_quant_method="none",
+        kernel_page_size=64,
+        context_len=4096,
+        max_bs=1,
+        max_resident_requests=1,
+        is_draft=draft,
+        draft_block_decode=draft,
+        components=(
+            MHAConfig(
+                backend_name="triton",
+                num_attention_heads=8 * kv_heads,
+                num_kv_heads=kv_heads,
+                head_dim=head_dim,
+                attn_tp_size=1,
+                cache_layer_types=layer_types,
+                sliding_window_tokens=windows,
+            ),
+        ),
+    )
+
+
+def _dflash_draft_attn_config(num_layers: int) -> AttnConfig:
+    """A Muse Spark DFlash block draft's attention: two 128-wide BF16 KV
+    heads per layer, labelled full-history (resolve_cache_layer_types)."""
+    return _mha_attn_config(
+        kv_heads=2,
+        head_dim=128,
+        kv_dtype=torch.bfloat16,
+        layer_types=(FULL_ATTENTION,) * num_layers,
+        windows=None,
+        draft=True,
+    )
+
+
+def _muse_recipe(*, draft_layer_types: list[str]) -> OrdinaryRecipe:
+    """The ordinary MHA recipe over the Muse Spark attention pattern at TP4:
+    four 64-wide FP8 KV heads per rank, and a five-layer DFlash block draft
+    with two 128-wide BF16 KV heads."""
+    config = _config(62)
+    draft_layers = len(draft_layer_types)
+    return OrdinaryRecipe(
+        family="mha",
+        server_args=_LaunchMetadata(
+            disaggregation_mode="null", enable_prefix_caching=True
+        ),
+        model_config=_ModelMetadata(62),
+        attn_config=_mha_attn_config(
+            kv_heads=4,
+            head_dim=64,
+            kv_dtype=torch.float8_e4m3fn,
+            layer_types=tuple(config.cache_layer_types),
+            windows=config.sliding_window,
+            draft=False,
+        ),
+        draft_model_config=_ModelMetadata(
+            draft_layers,
+            PretrainedConfig(layer_types=draft_layer_types, sliding_window=2048),
+        ),
+        draft_attn_config=_dflash_draft_attn_config(draft_layers),
+        cache_budget_bytes=1 << 30,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+
+
+def _agree_on_capacity(limit: int, error: str | None) -> int:
+    """A single rank's capacity agreement: no error, the limit as is."""
+    assert error is None, error
+    return limit
+
+
+def _block_bytes(recipe: OrdinaryRecipe) -> dict[str, int]:
+    """Bytes each cache group's 64-token block holds."""
+    assert recipe.prefix_granularity == 64
+    return {
+        spec.group_id: sum(field.payload_bytes for field in fields)
+        for spec, fields in recipe.groups()
+    }
+
+
+def test_a_sliding_dflash_draft_keeps_its_window_in_a_group_of_its_own() -> None:
+    """A block draft whose every layer slides keeps its K/V pages in a
+    window group of its own, so the target's full-attention block carries
+    only target layers."""
+    recipe = _muse_recipe(draft_layer_types=[SLIDING_ATTENTION] * 5)
+    assert recipe.group_ids[62:] == (DRAFT_SLIDING_ATTENTION,) * 5
+    window = next(
+        spec for spec, _ in recipe.groups() if spec.group_id == DRAFT_SLIDING_ATTENTION
+    )
+    assert window.attn_kind == "sliding_window"
+    # hf sliding_window 2048: the window and the row reading it.
+    assert window.sliding_window_tokens == 2048
+    block_bytes = _block_bytes(recipe)
+    # 16 full layers x K and V x 4 heads x 64 x fp8 per token.
+    assert block_bytes[FULL_ATTENTION] == 524_288
+    # 5 draft layers x K and V x 2 heads x 128 x bf16 per token.
+    assert block_bytes[DRAFT_SLIDING_ATTENTION] == 327_680
+    # The target's sliding groups keep their own ids and window.
+    assert set(block_bytes) == {
+        FULL_ATTENTION,
+        DRAFT_SLIDING_ATTENTION,
+        f"{SLIDING_ATTENTION}_0",
+        f"{SLIDING_ATTENTION}_1",
+        f"{SLIDING_ATTENTION}_2",
+    }
+
+
+def test_a_sliding_dflash_draft_packs_into_planes_of_its_own() -> None:
+    """The draft's 32 KiB pages cannot share a plane with the target's
+    16 KiB pages: each group gets one page stride per plane, and the kernels
+    walk pages by the payload size."""
+    recipe = _muse_recipe(draft_layer_types=[SLIDING_ATTENTION] * 5)
+    setup = recipe.setup_for_layers(
+        resident_cache_window=(0, len(recipe.layer_types)),
+        synchronize_capacity=_agree_on_capacity,
+    )
+    plan = setup.spec.memory_plan
+    draft_planes = {
+        field.plane_id
+        for field in plan.fields
+        if field.group_id == DRAFT_SLIDING_ATTENTION
+    }
+    target_planes = {
+        field.plane_id
+        for field in plan.fields
+        if field.group_id != DRAFT_SLIDING_ATTENTION
+    }
+    assert len(draft_planes) == 10
+    assert not draft_planes & target_planes
+    for field in plan.fields:
+        assert field.page_stride_bytes == (
+            32_768 if field.group_id == DRAFT_SLIDING_ATTENTION else 16_384
+        )
+
+
+def test_kvp_leaves_a_sliding_draft_window_group_unsharded() -> None:
+    """Under KVP an MLA target's groups are page-sharded, but the draft's
+    window group stays whole: PD cannot transfer the draft's K/V head rows
+    out of a page-sharded group."""
+    target = AttnConfig(
+        device="cpu",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        kernel_page_size=64,
+        context_len=4096,
+        max_bs=1,
+        max_resident_requests=1,
+        kvp_size=2,
+        kvp_rank=0,
+        kvp_group=(0, 1),
+        components=(
+            MLAConfig(
+                backend_name="mla",
+                num_attention_heads=1,
+                num_kv_heads=1,
+                head_dim=8,
+                attn_tp_size=1,
+                kv_lora_rank=4,
+                qk_nope_head_dim=2,
+                qk_rope_head_dim=2,
+                v_head_dim=4,
+                scaling=1.0,
+                kv_cache_dim=6,
+            ),
+        ),
+    )
+    recipe = OrdinaryRecipe(
+        family="mla",
+        server_args=_LaunchMetadata(
+            disaggregation_mode="null", enable_prefix_caching=True
+        ),
+        model_config=_ModelMetadata(2),
+        attn_config=target,
+        draft_model_config=_ModelMetadata(
+            5,
+            PretrainedConfig(layer_types=[SLIDING_ATTENTION] * 5, sliding_window=2048),
+        ),
+        draft_attn_config=_dflash_draft_attn_config(5),
+        cache_budget_bytes=1 << 30,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    shard_counts = {spec.group_id: spec.shard_count for spec, _ in recipe.groups()}
+    assert shard_counts == {FULL_ATTENTION: 2, DRAFT_SLIDING_ATTENTION: 1}
+
+
+def test_a_dflash_draft_with_a_full_layer_stays_in_the_full_attention_group() -> None:
+    recipe = _muse_recipe(draft_layer_types=[SLIDING_ATTENTION] * 4 + [FULL_ATTENTION])
+    assert recipe.group_ids[62:] == (FULL_ATTENTION,) * 5
+    block_bytes = _block_bytes(recipe)
+    assert DRAFT_SLIDING_ATTENTION not in block_bytes
+    assert block_bytes[FULL_ATTENTION] == 524_288 + 327_680
 
 
 def test_config_rejects_a_rope_schedule_the_windows_contradict() -> None:
@@ -1167,7 +1395,7 @@ def test_attention_leaves_norm_rope_and_kv_write_to_the_prologue(
     ctx = _forward_context(mode, 3)
     normalized = torch.randn(3, attention.hidden_size)
     rows = attention.qkv_proj(normalized)[0]
-    attention(positions, normalized, None, ctx, None, True)
+    attention(positions, normalized, None, ctx, None, None)
     q, k, v, positions_arg, ctx_arg = attention.attn.call_args.args
     q_end, kv_end = attention.q_size, attention.q_size + attention.kv_size
     assert torch.equal(q, rows[:, :q_end])
@@ -1177,16 +1405,19 @@ def test_attention_leaves_norm_rope_and_kv_write_to_the_prologue(
 
 
 @requires_gpu
-@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("heads_to_owners", [False, True])
 @pytest.mark.parametrize("with_rope", [False, True])
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_owned_attention_stores_prepared_rows_once(
-    monkeypatch: pytest.MonkeyPatch, with_rope: bool, world_size: int, project: bool
+    monkeypatch: pytest.MonkeyPatch,
+    with_rope: bool,
+    world_size: int,
+    heads_to_owners: bool,
 ) -> None:
     """Prepared receiver outputs pass through the real prologue's cache store,
     preserving prefix slots and reaching attention without another head norm.
-    Without ``project`` the gated heads come back for the token owners'
-    output projection."""
+    Heads sent to the token owners skip the gate exchange: the owners gate
+    them with the gate columns they kept."""
     from tokenspeed_kernel.ops.attention.prologue import HeadKVCache
 
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -1241,23 +1472,35 @@ def test_owned_attention_stores_prepared_rows_once(
         tp_group=tuple(range(world_size)),
     )
     attention._project = (
-        (lambda value: (value, None, 1))
-        if project
-        else (lambda value: pytest.fail("heads for the owners were projected"))
+        (lambda value: pytest.fail("heads for the owners were projected"))
+        if heads_to_owners
+        else (lambda value: (value, None, 1))
     )
     attention.owned_projections = None
+    local_gate = torch.randn(local_rows, 8192, dtype=torch.bfloat16, device="cuda")
+    gated = []
 
+    def transpose(*args, payload, gate):
+        assert gate is not heads_to_owners
+        return prepared_q, prepared_k, prepared_v, (gate_rows if gate else None)
+
+    def heads_to_owner_rows(heads, global_rows):
+        # Stands in for the exchange: any owned-row layout of the heads.
+        assert global_rows == rows
+        return torch.cat([heads[:local_rows]] * world_size, dim=1)
+
+    def gate_heads(value, gate, *args, out=None):
+        gated.append((gate, out))
+        return value
+
+    gate_rows = gate
     attention.iris_state = SimpleNamespace(
-        all_to_all_transpose_qkvg_norm_rope=lambda *args, payload: (
-            prepared_q,
-            prepared_k,
-            prepared_v,
-            gate,
-        )
+        all_to_all_transpose_qkvg_norm_rope=transpose,
+        owned_gate_columns=lambda projected, global_rows: local_gate,
+        all_to_all_heads_to_owners=heads_to_owner_rows,
     )
-    monkeypatch.setattr(
-        module, "weightless_rmsnorm_gated_sigmoid", lambda value, *args: value
-    )
+    attention.owned_output_proj = lambda value: (value,)
+    monkeypatch.setattr(module, "weightless_rmsnorm_gated_sigmoid", gate_heads)
     monkeypatch.setattr(module, "pdl_enabled", lambda: False)
     k_cache = torch.full(
         (rows + 3, kv_heads, head_dim), 17, dtype=torch.bfloat16, device="cuda"
@@ -1289,9 +1532,25 @@ def test_owned_attention_stores_prepared_rows_once(
             dtype=torch.bfloat16, kv_write_target=write_target
         ),
     )
-    output, sentinel, ranks = attention(positions, local, None, ctx, rows, project)
+    output, sentinel, ranks = attention(
+        positions, local, None, ctx, rows, rows if heads_to_owners else None
+    )
     assert sentinel is None and ranks == 1
-    assert torch.equal(output, prepared_q)
+    if heads_to_owners:
+        # The owner gates each rank's heads with its own gate columns.
+        assert torch.equal(
+            output, torch.cat([prepared_q[:local_rows]] * world_size, dim=1)
+        )
+        assert len(gated) == 1
+        gate_rows_used, destination = gated[0]
+        assert torch.equal(gate_rows_used, local_gate.view(-1, attention.q_size))
+        # The gated rows overwrite the borrowed gate buffer, not new storage.
+        assert destination.data_ptr() == local_gate.data_ptr()
+        assert destination.shape == gate_rows_used.shape
+    else:
+        assert torch.equal(output, prepared_q)
+        assert len(gated) == 1
+        assert torch.equal(gated[0][0], gate) and gated[0][1] is None
     assert len(write_targets) == 1
     assert torch.equal(k_cache[3:].flatten(1), prepared_k)
     assert torch.equal(v_cache[3:].flatten(1), prepared_v)
@@ -1448,7 +1707,7 @@ def test_attention_takes_the_fp8_qkv_in_decode_forwards_only(
     assert not torch.equal(fp8, bf16)
     expected = fp8 if mode == "DECODE" else bf16
     ctx = _forward_context(mode, rows)
-    attention(torch.arange(rows, device="cuda"), normalized, None, ctx, None, True)
+    attention(torch.arange(rows, device="cuda"), normalized, None, ctx, None, None)
     q, k, v, _, _ = attention.attn.call_args.args
     q_end, kv_end = attention.q_size, attention.q_size + attention.kv_size
     assert torch.equal(q, expected[:, :q_end])
@@ -1752,10 +2011,11 @@ def test_reloaded_gates_refresh_the_cached_coefficients_in_place() -> None:
     assert torch.equal(second[0], expected[0]) and torch.equal(second[1], expected[1])
 
 
+@pytest.mark.parametrize("use_generic_prepare", [False, True])
 def test_experts_combined_prepares_routing_once_per_token_count(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_generic_prepare: bool
 ) -> None:
-    """The experts get the prepared routing when it exists; otherwise one is prepared for next time."""
+    """A selected generic hook replaces the native prepare without changing caching."""
     moe = _stub(MuseSparkMoE)
     moe.expert_quant_kind = "nvfp4"
     moe.iris_state = None
@@ -1768,18 +2028,30 @@ def test_experts_combined_prepares_routing_once_per_token_count(
     moe._reduce_expert_routes = lambda **kwargs: kwargs["routes"]
     seen: list[object] = []
 
-    def experts(**kwargs):
+    def experts_forward(**kwargs):
         seen.append(kwargs["routing_prepared"])
         return torch.zeros(4, 8), None, torch.arange(4, dtype=torch.int32)
 
     prepared_for: list[int] = []
 
     def prepare(experts_module, x_quantized, topk_ids, topk_weights, activation, pdl):
+        assert not use_generic_prepare
         assert experts_module is moe.experts and activation is None
         prepared_for.append(topk_ids.shape[0])
-        return SimpleNamespace(num_tokens=topk_ids.shape[0])
+        return object()
 
-    moe.experts = experts
+    def prepare_generic(plan, experts_module, tokens, top_k):
+        assert use_generic_prepare and experts_module is moe.experts
+        assert top_k == moe.topk
+        prepared_for.append(tokens)
+        return object()
+
+    moe.experts = _stub(module.MoELayer)
+    moe.experts.top_k = moe.topk
+    moe.experts.plan = {
+        "prepare_routing": prepare_generic if use_generic_prepare else None
+    }
+    monkeypatch.setattr(moe.experts, "forward", experts_forward)
     monkeypatch.setattr(module, "prepare_nvfp4_routing", prepare)
     monkeypatch.setattr(module, "pdl_enabled", lambda: False)
 
@@ -2161,6 +2433,85 @@ def test_gathered_projection_reads_a_square_weight_as_out_by_in(
     result = linear._project(x, linear.weight, None)
 
     torch.testing.assert_close(result, x @ linear.weight.t(), atol=2**-8, rtol=2**-7)
+
+
+def _lm_head_tp_under_attention_dp_worker(rank: int, port: int) -> None:
+    """One of two ``mp.spawn`` ranks checking Muse's logits under attention DP.
+
+    Attention DP 2 with ``--lm-head-tp-size 2`` on CPU over gloo: each rank's
+    rows must come back with logits over the whole vocabulary.
+    """
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    # Attention DP 2 with --lm-head-tp-size 2: one vocab-sharded head, distinct rows.
+    mapping = Mapping(
+        rank=rank, world_size=2, attn_tp_size=1, attn_dp_size=2, lm_head_tp_size=2
+    )
+    process_group_manager.init_distributed(
+        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+    )
+    group = mapping.lm_head.tp_group
+    process_group_manager.init_process_group(group, backend="gloo")
+    process_group_manager.register_process_group(
+        "nccl", group, process_group_manager.get_process_group("gloo", group)
+    )
+    global_server_args_dict.update(
+        logprob_order="torch",
+        numerics="auto",
+        mapping=mapping,
+        force_deterministic_rsag=True,
+    )
+    config = _tiny_config()
+    # The softcap is a GPU kernel; this CPU layout check leaves it out.
+    config.final_logit_softcapping = 0.0
+    owner = _stub(MuseSparkForConditionalGeneration)
+    owner.mapping = mapping
+    head = owner.resolve_lm_head(config, None, "")
+    processor = owner.resolve_logits_processor(config)
+    table = torch.randn(
+        config.vocab_size,
+        config.hidden_size,
+        generator=torch.Generator().manual_seed(0),
+    )
+    shard = head.shard_indices
+    start, end = shard.org_vocab_start_index, shard.org_vocab_end_index
+    with torch.no_grad():
+        head.weight.zero_()
+        head.weight[: end - start].copy_(table[start:end])
+    counts = [3, 2]
+    hidden = torch.randn(
+        counts[rank],
+        config.hidden_size,
+        generator=torch.Generator().manual_seed(1 + rank),
+    )
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.DECODE,
+        query_shard=None,
+        all_decode_or_idle=True,
+        global_num_tokens=counts,
+    )
+
+    logits = processor._get_logits(hidden, head, metadata, require_full_vocab=True)
+
+    torch.testing.assert_close(
+        logits[:, : config.vocab_size],
+        hidden @ table.T * config.output_multiplier,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    dist.destroy_process_group()
+
+
+def test_lm_head_tp_under_attention_dp_returns_the_whole_vocabulary() -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    mp.spawn(_lm_head_tp_under_attention_dp_worker, args=(port,), nprocs=2, join=True)
 
 
 def _gathered_mxfp4_workspace_worker(

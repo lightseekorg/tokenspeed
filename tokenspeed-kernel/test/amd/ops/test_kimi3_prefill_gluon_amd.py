@@ -169,6 +169,58 @@ def test_attn_res_public_block_major_dispatch_matches_reference() -> None:
     torch.testing.assert_close(actual, expected, rtol=5e-3, atol=1.6e-2)
 
 
+# A drafter tap reads the bare mixture: decode rows through the two-snapshot
+# rounds, prefill rows through the single-snapshot loop.
+@pytest.mark.parametrize("tokens, valid_blocks", [(8, 3), (192, 11), (1024, 8)])
+def test_attn_res_without_output_norm_matches_reference(
+    tokens: int, valid_blocks: int
+) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(300 + tokens + valid_blocks)
+    layer = torch.randn(
+        tokens, 7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    history = torch.randn(
+        valid_blocks,
+        tokens,
+        7168,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    res_weight = torch.randn(
+        7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    score_weight = torch.randn(
+        7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+
+    kernel, _ = residual_ops.select_attn_res_fwd_kernel(
+        layer,
+        history,
+        res_weight,
+        score_weight,
+        out_norm_weight=None,
+        output_eps=1e-6,
+        eps=1e-6,
+        delta=None,
+        num_valid_blocks=valid_blocks,
+        block_write_idx=-1,
+    )
+    # gfx1250's kernel fuses the output norm unconditionally.
+    assert kernel.name == (
+        "gluon_attn_res_fwd_gfx950" if is_cdna4() else "torch_attn_res_fwd"
+    )
+    actual = attn_res_fwd(layer, history, res_weight, score_weight)
+    expected = torch_attn_res_fwd(
+        layer_residual=layer.clone(),
+        block_residual=history,
+        res_weight=res_weight,
+        rms_weight=score_weight,
+        eps=1e-6,
+    )
+    torch.testing.assert_close(actual, expected, rtol=5e-3, atol=1.6e-2)
+
+
 def test_attn_res_large_prefill_dispatch_boundary(monkeypatch) -> None:
     selected_solutions = []
 
@@ -197,7 +249,7 @@ def test_attn_res_large_prefill_dispatch_boundary(monkeypatch) -> None:
             out_norm_weight=weight if fuse_output_norm else None,
         )
 
-    assert selected_solutions == [None, None, None, "torch", "torch", "torch"]
+    assert selected_solutions == [None, None, None, "torch", None, "torch"]
 
 
 def test_attn_res_amd_entrypoint_accepts_legacy_keywords() -> None:

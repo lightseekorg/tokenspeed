@@ -38,7 +38,7 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     _projected_value_traits,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.mla import (  # noqa: E402
     mla_absorb_prologue_folds,
 )
 from tokenspeed_kernel.selection import (  # noqa: E402
@@ -61,20 +61,25 @@ _VALUE = 256
 _FP8 = torch.float8_e4m3fn
 _SIGNATURE = format_signature(q=dense_tensor_format(_FP8))
 _REQUESTS = range(1, 65)
-# Per head count, the measured fastest (FP8 output) core and
-# power-of-two key splits of the projected decode up to each row count: the
-# 32-key-tile core below 32 rows, the 64-key-tile core from 32.
-_PROJECTED_PLANS = {
-    16: ((8, False, 32), (31, False, 16), (32, True, 16), (64, True, 8)),
-    8: ((12, False, 32), (31, False, 16), (48, True, 16), (96, True, 8)),
-}
+# The measured fastest (FP8 output) core, key splits and KV stages of
+# the projected decode up to each row count, for 16 heads (attention TP4) and
+# 8 (TP8): the 32-key-tile dense core below 8 rows, the 128-key-tile decode
+# core from 8 (one program a CU with two KV stages up to 128 rows, then two
+# programs a CU).
+_PROJECTED_PLANS = (
+    (7, ("dense", 32, 1)),
+    (16, ("decode_fp8", 16, 2)),
+    (32, ("decode_fp8", 8, 2)),
+    (64, ("decode_fp8", 4, 2)),
+    (128, ("decode_fp8", 2, 2)),
+)
 
 
-def _projected_plan(tokens: int, heads: int) -> tuple[bool, int]:
-    for max_tokens, wide, splits in _PROJECTED_PLANS[heads]:
+def _projected_plan(tokens: int) -> tuple[str, int, int]:
+    for max_tokens, plan in _PROJECTED_PLANS:
         if tokens <= max_tokens:
-            return wide, splits
-    return True, 4
+            return plan
+    return ("decode_fp8", 2, 1)
 
 
 def _decode_kernel(q_len: int, slot_order: str) -> str:
@@ -132,15 +137,7 @@ def test_verify_decode_projects_through_a_dense_decode_core(
             "attention", "dsa_decode_projected_value", _SIGNATURE, traits=traits
         )
         assert kernel.name == "gluon_dsa_decode_projected_value_gfx950"
-        wide = gfx950_dsa._uses_wide_key_tiles(
-            tokens=tokens,
-            native_fp8=True,
-            qk_rope_head_dim=_ROPE,
-            is_prefill=False,
-            records=False,
-            returns_lse=False,
-        )
-        splits = gfx950_dsa._projected_value_splits(
+        plan = gfx950_dsa._projected_value_plan(
             tokens=tokens,
             heads=heads,
             topk=_TOPK,
@@ -150,7 +147,7 @@ def test_verify_decode_projects_through_a_dense_decode_core(
             value_head_dim=_VALUE,
             kv_lora_rank=_RANK,
         )
-        assert (wide, splits) == _projected_plan(tokens, heads), (tokens, heads)
+        assert tuple(plan) == _projected_plan(tokens), (tokens, heads)
 
 
 @pytest.mark.parametrize("heads", (16, 8))
@@ -163,4 +160,7 @@ def test_verify_prologue_absorbs_in_the_latent_write(q_len: int, heads: int) -> 
         q = torch.empty(
             (tokens, heads, _NOPE + _ROPE), dtype=torch.bfloat16, device="meta"
         )
-        assert mla_absorb_prologue_folds(q[..., :_NOPE], w_kc), (tokens, heads)
+        # GLM-5.3 is NoPE.
+        assert mla_absorb_prologue_folds(
+            q[..., :_NOPE], w_kc, rotary=False, solution=None, override=None
+        ), (tokens, heads)

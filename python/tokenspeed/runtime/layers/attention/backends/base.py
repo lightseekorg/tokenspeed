@@ -614,6 +614,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Allocate static buffers the breakable prefill graphs bake.
         Default: no-op — attention stays eager at the break points."""
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: no-op."""
+
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate graph-stable target verify buffers and return their bytes.
 
@@ -983,6 +989,22 @@ class AttentionBackend(CachePoolBinding, ABC):
         Wrappers route by layer and preserve the returned tensor.
         """
         return self.write_locations(layer, forward_mode)
+
+    def offloads_sparse_kv(self, layer: PagedAttention) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        del layer
+        return False
+
+    def sparse_kv_read_indices(
+        self, layer: PagedAttention, selection: torch.Tensor
+    ) -> torch.Tensor:
+        """Return prepared hot-buffer read slots for an offloaded layer.
+
+        Non-offloaded layers return ``selection`` unchanged. Offloaded layers
+        require a matching :meth:`prepare_sparse_kv_access` for the current step.
+        """
+        del layer
+        return selection
 
     # ------------------------------------------------------------------
     # PD / speculative side state

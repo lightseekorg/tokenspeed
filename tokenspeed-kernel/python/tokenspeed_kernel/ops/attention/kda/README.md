@@ -9,6 +9,16 @@ logical endpoint is the base followed by
 `--mamba-ssm-dtype` (FP32 or BF16). Accumulation and history remain FP32.
 Materialization casts the result to the dense base dtype.
 
+Each slot also keeps a per-layer pre-convolution ring (`KdaQkvRing`) of
+`R = T + 3` raw QKV rows in `conv_state.dtype` with disjoint row/slot strides,
+paired with an INT32 `[slots, 2]` retained slot state `(count, qkv_ring_state)` where
+`qkv_ring_state == 0` means unseeded and `> 0` stores `head + 1`. Seeding fills
+rows `0..2` from the source page's taps (`head = 3`); verify reads `(head - 3 +
+i) mod R` and writes candidate `t` to `(head + t) mod R` without overlap.
+Ongoing decode rounds never write page `conv_state`; the last 3 ring rows are
+materialized into the live page only on request end, retraction fold, or
+prefill continuation.
+
 ## CuTe prefill (`cutedsl_kda`)
 
 On SM100, SM103 and SM107, the backend selects FlashInfer's ordinary or
@@ -32,13 +42,23 @@ public wrapper's in-place state updates and persistent GPU scratch.
 
 ## Verify and publication
 
-`KdaRetainedRecords` supplies original pre-convolution QKV, the retained history,
-and packed request boundaries. For each batch row,
-`live_state_indices` selects the private physical page and `record_slots` selects
-the record storage and the count (`history.length`). Record slot zero is
+`KdaRetainedRecords` supplies the layer's pre-convolution ring, the retained
+history, and packed request boundaries. For each batch row,
+`live_state_indices` selects the private physical page and `record_slots`
+selects the record storage, the ring rows and the count (`history.length`, the
+count column of `retained_slot_state`). Record slot zero is
 valid. Shared source pages hold dense checkpoints; the slot of a request
 starting from one holds no accepted records. Each live destination may alias
 only its own source.
+
+All verify producers (CuTe fused step/window, Triton split conv, AMD Gluon)
+read 3 taps from `(head - 3 + i) mod R` and store candidate `t` to `(head + t)
+mod R` using the prepare-snapshotted `KdaQkvRing.heads` and compile-time
+`R`. Padding rows (invalid source/live page or non-resident slot) read zero
+history and never write any ring row (the window kernel redirects padding tap
+loads to immutable conv weights and discards them to avoid predication
+overhead). Split verify runs the conv producer with the ring, then calls verify
+with `qkv_ring=None`.
 
 With a verify window T and a history capacity C, a count H is fitting when
 `0 <= H <= C - T`, overflowing when `C - T < H <= C` and invalid when `H < 0`
@@ -49,17 +69,36 @@ compile-time capacity and window. It writes candidate U/K/decay into the
 record slot after `eff` records and never changes the base or the count.
 Rejected candidate suffixes need no clearing.
 
-Commit consumes the refreshed `[groups, batch]` source/live page bank directly,
-clamps acceptance to `[1, min(interval, draft_token_num)]`, updates convolution
-from original QKV, and publishes each carried row's shared INT32 `[slots, 1]`
-count in a second 1D launch (`eff + acceptance`, or `0` after folding records
-for rows whose `request_slots` entry is set in `request_stopped`, with
-out-of-range request slots treated as not ended). `record_slots` selects
-records and counts independently of `request_slots`. Its UINT64 `[layers, 12]`
-descriptors hold QKV/conv pointers, page count, four strides, and the v-major
-recurrent state pointer and strides. Layers skip rows whose group page is
-invalid (`<= 0` or `>= page_count`); rows carried by no launched layer leave
-all pages and counts untouched.
+Commit is a single launch over the refreshed `[groups, batch]` page bank and
+UINT64 `[layers, 13]` descriptors (ring/conv pointers, page count, ring/conv
+strides, v-major recurrent pointer/strides, ring slot stride). Reading `(eff,
+head)` from the shared read-only `prepared_round_state` snapshot (`[requests, 2]`):
+the leading publisher programs (`cdiv(batch, 128)` on the CuTe DSL fast path;
+`cdiv(batch, 256)` on the Triton and Gluon fallbacks) publish each carried slot's
+`(eff + take, next_head + 1)` (or `(0, 0)` when `request_stopped[request_slot]`
+is set), while the remaining end-processing programs run independently with no
+cross-CTA wait, visiting only ended rows to fold records and copy the last 3
+accepted ring rows into the live page's `conv_state`. Continuing requests write
+no cache pages; uncarried rows stay untouched. On SM100, SM103, and SM107 with
+`cutlass` and `quack` installed, `head_dim == 128`, `history_capacity <= 32`,
+launch grids within CUDA limits, and records with unit last-dimension stride
+plus 16-byte aligned base addresses and outer strides (including outer-strided
+views that meet alignment), `resolve_kda_batched_retained_commit` dispatches to
+a single-launch CuTe DSL fast path (`_cute_dsl/retained_fold.py`) using
+`cdiv(batch, 128)` publisher CTAs plus `layers x heads` four-warp end CTAs
+(compiled with `min_blocks_per_mp` launch-bounds hint 6 for
+`history_capacity <= 16` and 4 for `17..32`). Each end CTA scans 128-row chunks
+using a hardware CTA OR reduction (`bar.red.or`) to skip chunks with no ended
+requests without stopping later chunk scans, collects per-warp ballots only for
+non-empty chunks, stages `(u, k, d)` once per valid ended row and head in shared
+memory, and folds ended rows in record order with per-thread 4x4 register
+subtiles and explicit FP32 FMAs, casting to the state dtype only on the final
+store. Other NVIDIA geometries, unaligned or
+non-unit-last-stride records, and unsupported architectures fall back to the
+Triton kernel (`layers x min(heads, 16)` end programs backed by the shared 2D
+tiled helper `retained_fold_state_tile`, also accumulating in FP32 in record
+order before the final cast); AMD uses its Gluon commit kernel with
+`layers x min(heads, 16)` end programs.
 
 ## NVIDIA verification
 
@@ -70,7 +109,7 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
 | `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
 | `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
-| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 and batches up to 16 |
+| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 when the batch has at most 16 requests or the launch uses whole-head value tiles |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
 batch geometry before the caller prepares projections. Split verification uses
@@ -94,24 +133,46 @@ records. Each history warp computes both products for up to four keys. It
 combines the even and odd U contributions in FP32. Empty histories use only
 the checkpoint products.
 Longer histories replay in record order into a private FP32 state tile.
-Convolution and count publication use the common retained commit ABI. A
-request that ended in the forward has its records folded into its live page by
-the commit so the published page is a complete dense checkpoint.
+Count publication and end materialization use the common retained commit ABI. A
+request that ended in the forward has its records folded and its ring window
+written into its live page by the commit so the published page is a complete
+dense checkpoint.
 
 ## Retained preparation
 
-Verify reads convolution history from the source page and recurrent base from
-the live page, writing neither pages nor counts. Once per verify round before
-forward, `resolve_kda_batched_retained_prepare` runs one cross-layer Triton
-launch (shared by both vendors) that reads the shared count H:
+Verify reads convolution history from the slot's pre-convolution ring and
+recurrent base from the live page, writing neither pages nor counts nor ring
+states. Once per verify round before forward,
+`resolve_kda_batched_retained_prepare` runs one cross-layer launch that reads
+the shared count H and ring state:
 - `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
 - `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
-Padding rows keep their pages; heads are split across programs only when SM
-occupancy would otherwise be low.
+A request whose ring state is 0 gets ring rows 0..2 of every layer it takes
+part in seeded from its source page's three convolution taps (its verify starts
+at ring head 3), and the launch writes each row's `prepared_round_state` `(eff, head)`.
+Records overflow and page moves leave the ring alone. Padding rows keep their
+pages and rings. Under the same SM100/103/107, `cutlass`/`quack`, geometry,
+grid-limit, and 16-byte-aligned unit-last-stride record eligibility rules
+(including outer-strided records whose base and outer strides are 16-byte
+aligned), the launch dispatches to the single-launch CuTe DSL fast path on a
+`[batch, splits, layers]` grid (4 warps per CTA, compiled with
+`min_blocks_per_mp` launch-bounds hint 8 for `history_capacity <= 16` and 4 for
+`17..32`, reusing the occupancy-based head `splits` policy). It shares the same per-thread 4x4 register-subtile FP32
+FMA fold core (accumulating in record order and casting on the final store),
+performs raw-bit page moves whenever `fold_count == 0`, and skips descriptor
+page-count and query-boundary reads on seeded, in-place, non-overflowing rows
+(source and live page indices are still read). Other geometries, unaligned or
+non-unit-last-stride records, unsupported NVIDIA architectures, and AMD use the
+shared Triton kernel backed by `retained_fold_state_tile` (likewise
+accumulating in FP32 in record order before casting on store), preserving
+baseline rounding semantics and AMD's launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
-prefix sums, value tiles and clustered producer sharing. Bounded windows with
+prefix sums, value tiles and clustered producer sharing. Tiles that split a
+head project the gate on CUDA cores from `f_b` rows staged in shared memory; a
+whole-head (128-row) tile projects it on BF16 tensor cores from `f_b` fragments
+held in registers, which keeps its footprint at two CTAs per SM. Bounded windows with
 `window * abs(lower_bound) <= 48` form pairwise products through factored rows;
 other windows sum intermediate gates directly so a large early gate cannot
 erase later decay. Runtime counts and arena strides remain runtime values in
@@ -133,6 +194,17 @@ multiplies by the window's decayed keys and queries while the base copy lands,
 and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
 
+On Blackwell (`sm_100` / `sm_103` / `sm_107`), whole-head (128-row) BF16 states with
+`window >= 4` and 16-byte aligned base addresses and page/head strides
+(`stride(0) % 8 == 0`, `stride(1) % 8 == 0`) stream the checkpoint state via
+4D 128B-swizzled TMA (`cp.async.bulk.tensor`) and compute
+`S_0 @ (diag(d_c) M)` with 3-term BF16 residual `tcgen05.mma` (FP32
+accumulation in TMEM, preserving FP32 accuracy without relaxing tolerances)
+while `FusedVerifyWindow` streams `f_b` via 3D 64B-swizzled TMA into
+`tcgen05.mma` interleaved with QKV convolution and passes raw gate outputs in
+registers. Odd-stride 8-byte aligned BF16 states (`stride % 8 == 4`), smaller
+windows (`window < 4`), and FP32 states keep the existing staging path.
+
 ## Output norm and prefill
 
 `kda_fused_paged_verify` accepts explicit `output_norm: KdaOutputNorm | None`.
@@ -145,25 +217,33 @@ Prefill keeps the capacity-aware scan, native state layout, prepared CuTe plans,
 and cuDNN graph paths. Each layer's retained source is gathered and
 reconstructed in FP32 from the rows' counts before its scan
 (`kda_materialize_retained_state` on the gathered rows, either recurrent
-layout). Every layer
-reads the same counts, so `kda_reset_retained_length` clears them once, in a
-launch ordered after the last KDA layer's gather; it skips padding rows (a
-live page at or below 0, or at or past the pool's `page_count`) as the gather
-does. Final/checkpoint dense stores use the selected base dtype. Before a
-retraction stores its image or anything reads the endpoint it published,
+layout), which also writes a seeded ring's last three inputs over the taps the
+gather copied into the live page before the prefill convolution reads them (an
+unseeded slot's page keeps the gathered taps). Every layer reads the same
+counts and ring states, so `kda_reset_retained_length` clears them once in a
+launch ordered after the last KDA layer's gather; it skips padding rows (a live
+page at or below 0, or at or past the pool's `page_count`) as the gather does.
+The next verify reseeds the ring from the page the prefill wrote.
+Final/checkpoint dense stores use the selected base dtype. Before a retraction
+stores its image or anything reads the endpoint it published,
 `resolve_kda_batched_retained_materialize` folds every layer's victim records
-in place in one 2D tiled launch over CSR group slices of pages and execution
-slots, and `kda_reset_retained_length` then clears the slots' counts once.
+and writes any seeded ring's last three inputs into the listed page in place in
+one 2D tiled launch over CSR group slices of pages and execution slots, and
+`kda_reset_retained_length` then clears the slots' counts and ring states once.
 
-Both materialization entry points run asynchronously and skip rows/pages with
-counts outside `(0, capacity]`. Counts carry no generation stamp.
+Both materialization entry points run asynchronously and skip out-of-range
+record counts without modifying recurrent state (while still writing a seeded
+ring's last three inputs when count is 0). Counts carry no generation stamp.
+Records overflow (the prepare's fold) and page moves leave the ring as it is,
+so retraction, prefill continuation and a request's end in the commit are the
+only points that write a page's convolution state from the ring.
 
-Retained numerical tests cover accepted-prefix rounds, boundary materialization,
-the fold at a request's end, batched retraction folds, out-of-range count skips,
-private/shared pages, graph metadata refresh, strided arenas, 64-bit page
-offsets, FP32/BF16 base, norm fusion and scalar compile reuse. AMD uses the
-same retained contract through its registered Gluon kernels and the shared
-prepare.
+Retained tests cover accepted-prefix rounds, single-launch commit (publish +
+ended-row fold/conv write), ring seeding/wrap/materialization, batched
+retraction and prefill gathers, out-of-range skips, graph refresh, 64-bit
+offsets, FP32/BF16 base, norm fusion, and compile reuse (plus backend ring
+lifecycle in `test/runtime/test_kda_preconv_ring.py`). AMD follows the same
+contract via Gluon kernels and the shared prepare.
 
 The `kda_fused_paged_verify` and `kda_retained_commit` benchmarks accept
 `history_capacity` (default 16, at least `draft_token_num`).

@@ -90,3 +90,128 @@ def test_sampling_workspace_rejects_invalid_geometry():
     for rows, vocab in ((0, 4), (1, 0)):
         with pytest.raises(ValueError, match="must be positive"):
             SamplingWorkspace.create(rows, vocab, "meta")
+
+
+def _make_score_inputs(device, dtype, width):
+    vocab = 16
+    pool_rows = 4
+    slots = torch.tensor([2, 1], dtype=torch.int64, device=device)
+    logits = torch.linspace(
+        -2.0, 2.0, steps=slots.numel() * width * vocab, device=device, dtype=dtype
+    ).view(slots.numel() * width, vocab)
+    logits[0, 3] = -torch.inf
+    counts = torch.zeros((pool_rows, vocab), dtype=torch.int32, device=device)
+    counts[2, 1] = 2
+    counts[1, 5] = 1
+    logit_bias = torch.zeros((pool_rows, vocab), dtype=torch.bfloat16, device=device)
+    logit_bias[2, 4] = 0.5
+    logit_bias[2, 3] = 1.0
+    logit_bias[1, 7] = -0.25
+    rep = torch.tensor([1.0, 1.25, 1.5, 1.0], dtype=torch.bfloat16, device=device)
+    freq = torch.tensor([0.0, 0.25, 0.5, 0.0], dtype=torch.bfloat16, device=device)
+    pres = torch.tensor([0.0, 0.125, 0.25, 0.0], dtype=torch.bfloat16, device=device)
+    temp = torch.tensor([1.0, 0.5, 2.0, 1.0], dtype=torch.float32, device=device)
+    candidates = (
+        None
+        if width == 1
+        else torch.tensor(
+            [[9, 1, 4, -1], [0, 5, 5, 2]], dtype=torch.int32, device=device
+        )
+    )
+    return (
+        logits,
+        slots,
+        counts,
+        logit_bias,
+        rep,
+        freq,
+        pres,
+        temp,
+        candidates,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+@pytest.mark.parametrize("width", [1, 4], ids=["sample", "verify"])
+@pytest.mark.parametrize("native_available", [False, True], ids=["fallback", "native"])
+def test_prepare_sampling_scores_dispatch_and_fallback(
+    monkeypatch, dtype, width, native_available
+):
+    import tokenspeed_kernel_npu.ops.sampling as sampling_ops
+
+    dispatched = []
+
+    def stub_native(*args):
+        dispatched.append((args[0].device.type, args[0].dtype))
+        return sampling_ops._torch_prepare_sampling_scores(*args)
+
+    monkeypatch.setattr(
+        sampling_ops,
+        "_native_prepare_sampling_scores",
+        (lambda: stub_native) if native_available else (lambda: None),
+    )
+
+    inputs = _make_score_inputs("npu", dtype, width)
+    logits, slots = inputs[0], inputs[1]
+    out = sampling_ops.prepare_sampling_scores(*inputs)
+    expected = sampling_ops._torch_prepare_sampling_scores(*inputs)
+    assert out.dtype == torch.float32
+    assert out.shape == logits.shape
+    torch.testing.assert_close(out.cpu(), expected.cpu(), atol=0, rtol=0)
+    assert torch.isneginf(out[0, 3].cpu())
+
+    # Request 0 (slot 2): rep=1.5, freq=0.5, pres=0.25, temp=2.0, committed count[1]=2.
+    raw_01 = logits[0, 1].float().cpu().item()
+    penalized_01 = (raw_01 / 1.5 if raw_01 > 0 else raw_01 * 1.5) - 0.5 * 2 - 0.25
+    assert out[0, 1].cpu().item() == pytest.approx(penalized_01 / 2.0, rel=0, abs=1e-6)
+    if width == 4:
+        raw_11 = logits[1, 1].float().cpu().item()
+        penalized_11 = (raw_11 / 1.5 if raw_11 > 0 else raw_11 * 1.5) - 0.5 * 3 - 0.25
+        assert out[1, 1].cpu().item() == pytest.approx(
+            penalized_11 / 2.0, rel=0, abs=1e-6
+        )
+        raw_24 = logits[2, 4].float().cpu().item()
+        penalized_24 = (
+            (raw_24 / 1.5 if raw_24 > 0 else raw_24 * 1.5) - 0.5 * 1 - 0.25 + 0.5
+        )
+        assert out[2, 4].cpu().item() == pytest.approx(
+            penalized_24 / 2.0, rel=0, abs=1e-6
+        )
+
+    expect_native = native_available and dtype in (torch.bfloat16, torch.float32)
+    assert dispatched == ([("npu", dtype)] if expect_native else [])
+
+    empty = sampling_ops.prepare_sampling_scores(
+        logits[:0], slots[:0], *inputs[2:-1], None
+    )
+    assert empty.shape == (0, logits.shape[1])
+    assert empty.dtype == torch.float32
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_prepare_sampling_scores_native_matches_torch_and_replays(dtype):
+    import tokenspeed_kernel_npu.ops.sampling as sampling_ops
+
+    if sampling_ops._native_prepare_sampling_scores() is None:
+        pytest.skip(
+            "installed flash_ops does not provide custom::npu_prepare_sampling_scores"
+        )
+
+    inputs = _make_score_inputs("npu", dtype, width=4)
+    logits = inputs[0]
+    actual = sampling_ops.prepare_sampling_scores(*inputs)
+    expected = sampling_ops._torch_prepare_sampling_scores(*inputs)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=1e-5, rtol=1e-5)
+    assert torch.isneginf(actual[0, 3].cpu())
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = sampling_ops.prepare_sampling_scores(*inputs)
+    logits.neg_()
+    logits[0, 3] = -torch.inf
+    graph.replay()
+    replayed_expected = sampling_ops._torch_prepare_sampling_scores(*inputs)
+    torch.testing.assert_close(
+        captured.cpu(), replayed_expected.cpu(), atol=1e-5, rtol=1e-5
+    )
+    assert torch.isneginf(captured[0, 3].cpu())

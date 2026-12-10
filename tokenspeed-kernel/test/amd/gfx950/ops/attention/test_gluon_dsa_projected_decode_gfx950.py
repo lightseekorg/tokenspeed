@@ -125,8 +125,8 @@ def _inputs(tokens: int, heads: int, seed: int):
     return kwargs, value_weight
 
 
-def _splits(tokens: int, heads: int) -> int:
-    return gfx950_dsa._projected_value_splits(
+def _plan(tokens: int, heads: int):
+    return gfx950_dsa._projected_value_plan(
         tokens=tokens,
         heads=heads,
         topk=_TOPK,
@@ -150,17 +150,19 @@ def test_projected_decode_matches_split_decode_then_projection(
     )
     dsa_decode_projected_value(value_weight=value_weight, gate=None, out=out, **kwargs)
 
-    # The dense core over the same key splits, reduced, then projected in FP32.
+    # The same core over the same key splits, reduced, then projected in
+    # FP32.
     latent = torch.empty(
         (tokens, heads, _KV_LORA_RANK), device="cuda", dtype=torch.bfloat16
     )
+    plan = _plan(tokens, heads)
     gfx950_dsa._launch_dense_kv(
         kwargs["q"],
         kwargs["kv_cache"],
         kwargs["topk_slots"],
         kwargs["topk_lens"],
         latent,
-        num_kv_splits=_splits(tokens, heads),
+        num_kv_splits=plan.splits,
         softmax_scale=kwargs["softmax_scale"],
         kv_lora_rank=_KV_LORA_RANK,
         qk_rope_head_dim=_ROPE,
@@ -168,14 +170,8 @@ def test_projected_decode_matches_split_decode_then_projection(
         lse=None,
         records=False,
         workspace=None,
-        wide_key_tiles=gfx950_dsa._uses_wide_key_tiles(
-            tokens=tokens,
-            native_fp8=True,
-            qk_rope_head_dim=_ROPE,
-            is_prefill=False,
-            records=False,
-            returns_lse=False,
-        ),
+        core=plan.core,
+        kv_stages=plan.kv_stages,
     )
     expected = torch.einsum(
         "thc,hcn->thn", latent.float(), value_weight.float()
@@ -187,13 +183,20 @@ def test_projected_decode_matches_split_decode_then_projection(
     empty = kwargs["topk_lens"] == 0
     assert torch.equal(out[empty], torch.zeros_like(out[empty]))
 
-    # Against the unsplit decode: the FP8 probabilities round against each
-    # split's own running max, so split schedules agree only to that rounding.
-    plain = dsa_decode(sparse_kv_cache=None, **kwargs)
+    # Against FP32 attention over each row's own selection, projected: the
+    # FP8 probabilities bound the error, whichever core and split schedule
+    # serve the rows; one-tile rows (33 keys) carry the most, about 1.3e-2.
+    reference_latent = torch.zeros((tokens, heads, _KV_LORA_RANK), device="cuda")
+    for row, length in enumerate(kwargs["topk_lens"].tolist()):
+        if length == 0:
+            continue
+        keys = kwargs["kv_cache"][kwargs["topk_slots"][row, :length].long()].float()
+        scores = (kwargs["q"][row].float() @ keys.T) * kwargs["softmax_scale"]
+        reference_latent[row] = torch.softmax(scores, dim=-1) @ keys[:, :_KV_LORA_RANK]
     reference = torch.einsum(
-        "thc,hcn->thn", plain.view(tokens, heads, -1).float(), value_weight.float()
+        "thc,hcn->thn", reference_latent, value_weight.float()
     ).reshape(tokens, heads * _VALUE)
-    torch.testing.assert_close(out.float(), reference, rtol=8e-2, atol=8e-3)
+    torch.testing.assert_close(out.float(), reference, rtol=8e-2, atol=1.6e-2)
 
 
 @pytest.mark.parametrize("heads", (8, 16))
@@ -224,7 +227,8 @@ def test_projected_decode_keeps_the_grouped_gemm_shape_on_32_splits() -> None:
 
 def test_projected_decode_reuses_its_binaries_across_token_counts() -> None:
     heads = 8
-    # 20 and 24 rows share a split count and a projected block.
+    # 20 and 24 rows share the decode core's splits and KV stages and a
+    # projected block.
     warm_kwargs, value_weight = _inputs(20, heads, seed=7)
     out = torch.empty((20, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
     dsa_decode_projected_value(
@@ -233,7 +237,7 @@ def test_projected_decode_reuses_its_binaries_across_token_counts() -> None:
     kwargs, value_weight = _inputs(24, heads, seed=8)
     out = torch.empty((24, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
     with assert_no_triton_compile(
-        gfx950_dsa._dsa_dense_mfma_kv_kernel,
+        gfx950_dsa._dsa_sparse_decode_fp8_kernel,
         gfx950_dsa._dsa_dense_mfma_reduce_project_kernel,
     ):
         dsa_decode_projected_value(
@@ -241,10 +245,10 @@ def test_projected_decode_reuses_its_binaries_across_token_counts() -> None:
         )
 
 
-def test_wide_tile_decode_reuses_its_binaries_across_token_counts() -> None:
+def test_decode_core_reuses_its_binaries_across_token_counts() -> None:
     heads = 8
-    # From 32 rows the decode runs the 64-key-tile core; 40 and 48 rows share
-    # its split bucket and the projected block.
+    # 40 and 48 rows share the decode core's splits and KV stages (two
+    # stages, four splits) and the projected block.
     warm_kwargs, value_weight = _inputs(40, heads, seed=9)
     out = torch.empty((40, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
     dsa_decode_projected_value(
@@ -253,7 +257,7 @@ def test_wide_tile_decode_reuses_its_binaries_across_token_counts() -> None:
     kwargs, value_weight = _inputs(48, heads, seed=10)
     out = torch.empty((48, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
     with assert_no_triton_compile(
-        gfx950_dsa._dsa_sparse_prefill_fp8_kernel,
+        gfx950_dsa._dsa_sparse_decode_fp8_kernel,
         gfx950_dsa._dsa_dense_mfma_reduce_project_kernel,
     ):
         dsa_decode_projected_value(
@@ -265,7 +269,9 @@ def test_wide_tile_decode_reuses_its_binaries_across_token_counts() -> None:
 def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
     # --dsa-slot-order sorted: the cores reduce the slots as the top-k leaf
     # emitted them, so an ascending selection gives the same bits under
-    # either order.
+    # either order. The union prefill core serves the selection order only
+    # (it walks adjacent rows' merged selections); pin the row core, which
+    # serves both.
     kwargs, value_weight = _inputs(tokens, 8, seed=200 + tokens)
     kwargs["topk_slots"] = torch.sort(
         torch.where(kwargs["topk_slots"] >= 0, kwargs["topk_slots"], _SLOTS),
@@ -284,7 +290,11 @@ def test_sorted_slot_order_reaches_the_gluon_cores(tokens: int) -> None:
         by_order[slot_order] = (
             dsa_decode(sparse_kv_cache=None, **kwargs),
             out,
-            dsa_prefill(sparse_kv_cache=None, **kwargs),
+            dsa_prefill(
+                sparse_kv_cache=None,
+                override="gluon_dsa_prefill_fp8_dense_gfx950",
+                **kwargs,
+            ),
         )
     for expected, got in zip(by_order["selection"], by_order["sorted"]):
         assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
@@ -384,8 +394,8 @@ def test_projected_fp8_decode_reuses_its_binaries_across_token_counts(
     warm_tokens: int, tokens: int
 ) -> None:
     heads = 8
-    # 20 and 24 rows share a split count and an FP8 block on the 32-key core,
-    # 40 and 48 on the 64-key-tile core.
+    # 20 and 24 rows share the decode core's splits and an FP8 block, and
+    # so do 40 and 48.
     for rows, check in ((warm_tokens, False), (tokens, True)):
         kwargs, value_weight = _inputs(rows, heads, seed=rows)
         out = torch.empty((rows, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
@@ -393,7 +403,7 @@ def test_projected_fp8_decode_reuses_its_binaries_across_token_counts(
         no_compile = (
             assert_no_triton_compile(
                 gfx950_dsa._dsa_dense_mfma_kv_kernel,
-                gfx950_dsa._dsa_sparse_prefill_fp8_kernel,
+                gfx950_dsa._dsa_sparse_decode_fp8_kernel,
                 gfx950_dsa._dsa_dense_mfma_reduce_project_kernel,
             )
             if check
@@ -438,7 +448,7 @@ def test_projected_fp8_decode_warmup_covers_every_token_count() -> None:
     assert_warmup_covers(
         (
             gfx950_dsa._dsa_dense_mfma_kv_kernel,
-            gfx950_dsa._dsa_sparse_prefill_fp8_kernel,
+            gfx950_dsa._dsa_sparse_decode_fp8_kernel,
             gfx950_dsa._dsa_dense_mfma_reduce_project_kernel,
         ),
         warm=lambda: launch(max_tokens, warm=True),

@@ -159,8 +159,16 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     modes."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.types import DpForwardMetadata
+    from tokenspeed.runtime.utils.common import maybe_inference_mode
 
     target_calls: list[ForwardMode] = []
+    with maybe_inference_mode():
+        workspace = torch.zeros(1, requires_grad=True)
+
+    def target_forward(ctx, **kwargs):
+        workspace.add_(1)
+        target_calls.append(ctx.forward_mode)
+
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cpu"
     executor.device_module = torch.get_device_module(executor.device)
@@ -176,9 +184,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     )
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
-    executor.model_runner = SimpleNamespace(
-        forward=lambda ctx, **kwargs: target_calls.append(ctx.forward_mode)
-    )
+    executor.model_runner = SimpleNamespace(forward=target_forward)
     executor._model_input_kwargs = lambda num_tokens, bs, rows: {}
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = drafter
@@ -194,6 +200,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
             need_idle_forward=True,
         )
     )
+    assert workspace.item() == 1
     return target_calls
 
 
@@ -348,7 +355,10 @@ class TestDrafterAcceptIndexing:
         assert (seq_lens_k.tolist()) == ([8, 4])  # last edit = advance
         assert (metadata._dsa_seq_lens_2d) is (rows_before)
         assert (metadata._dsa_seq_lens_2d.view(bs, k).tolist()) == ([[7] * k, [3] * k])
-        assert (plans[0]["seq_lens_2d"]) is (metadata._dsa_seq_lens_2d)
+        torch.testing.assert_close(
+            plans[0]["seq_lens_2d"], rows_before.view(bs, k), rtol=0, atol=0
+        )
+        assert plans[0]["seq_lens_2d"].data_ptr() == rows_before.data_ptr()
         assert (plans[0]["out"]) is (metadata._dsa_plan)
         assert (plans[0]["page_size"]) == (64)
         # The Eagle advance plans [bs, 1] rows and leaves the per-token rows
@@ -441,7 +451,10 @@ class TestDrafterAcceptIndexing:
         assert (metadata.seq_lens_k.tolist()) == ([7, 3])
         assert ([p.get("out") for p in plans]) == ([None, plan, plan])
         for p in plans:
-            assert (p["seq_lens_2d"]) is (rows)
+            torch.testing.assert_close(
+                p["seq_lens_2d"], rows.view(bs, k), rtol=0, atol=0
+            )
+            assert p["seq_lens_2d"].data_ptr() == rows.data_ptr()
             assert (p["page_size"]) == (64)
         # Drafts never read the decode core's published KV rows.
         assert (metadata._dsa_kv_seq_lens) is None
@@ -1107,6 +1120,7 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
             enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
         ),
         speculative_sampling_pools=lambda: pools,
     )

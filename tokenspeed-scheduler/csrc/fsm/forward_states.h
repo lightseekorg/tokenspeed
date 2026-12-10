@@ -43,7 +43,7 @@ namespace tokenspeed::fsm {
 
 // Who fills a first chunk's pages: this engine's forward, the PD peer's
 // prefill (the D role), or another replica's cache (a peer prefix landing).
-enum class PrefillSource { kLocal, kRemote, kPeer };
+enum class PrefillSource { kLocal, kRemote };
 
 // A scheduling attempt advances this in place and StagedCacheProgress
 // (scheduler/operations/progress.h) undoes the advance when the attempt
@@ -118,6 +118,11 @@ struct CacheProgress {
     // block no forward wrote: a finish at the prompt end, whose first decode
     // ran as a padding row, publishes slot 0 (CompletedPages::state_slot).
     bool prompt_end_rotated{false};
+    // Leading contiguous full pages of prefix_hashes confirmed to be in the
+    // shared L2 pool at first admission or freshly queued for it by an earlier
+    // streaming publication. Maintained only with a shared L2 pool; finish
+    // skips them so they are not re-queued and pinned as duplicate stores.
+    std::int32_t shared_l2_covered_prefix_pages{0};
 };
 
 inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer* token_container,
@@ -144,7 +149,6 @@ struct StorageReadyHold {
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
-    unsigned source_mask{0};               // Device=1, Host=2, Disk=4; mixed sources combine bits.
     std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
 
@@ -156,7 +160,8 @@ enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
 struct AdmissionResources {
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
-    // Last admission probe's hit, for load reporting only; never reused by admission.
+    // Last usable hit observed by a lookup or probe, for load reporting only;
+    // admission always probes again.
     std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;
@@ -173,8 +178,9 @@ struct AdmissionResources {
     std::optional<std::size_t> disk_retry_below_held_blocks;
     std::uint8_t disk_read_retries{0};
     std::optional<PeerHit> peer_hit;
-    // Successful later first admissions while this is the oldest waiting prompt.
-    std::int32_t prefill_bypasses{0};
+    // Oldest prompt's bypass count, or eligible prefill rounds spent waiting,
+    // according to the scheduler's short-prefill aging policy.
+    std::int64_t short_prefill_age{0};
     // Fixed prompt identities for admission retries, never residency. Leaving
     // the pre-admission states releases them together with the storage hold.
     PreparedPrefixKeys prefix_keys;
@@ -188,6 +194,7 @@ struct AdmissionResources {
     SharedL2LookupState shared_l2_lookup_state{SharedL2LookupState::kNotAsked};
     std::vector<CacheBlockRef> shared_l2_hit_blocks;
     std::int32_t shared_l2_kv_tokens{0};
+    std::int32_t shared_l2_hit_prefix_pages{0};
 };
 
 // Eligible for ordinary admission. A pending L3 dependency is Prefetching.

@@ -110,7 +110,7 @@ class FakeGitHub:
         self,
         *,
         report_archive: bytes | None = None,
-        artifact_runner_label: str = "amd-mi350-1gpu-bench",
+        artifact_runner_label: str = "amd-mi355-1gpu",
         pull_state: str = "open",
         merged: bool = False,
         head_sha: str = CANDIDATE_SHA,
@@ -587,7 +587,7 @@ def test_publish_does_not_overwrite_a_newer_completed_run_or_rerun(run_id, attem
 
 
 def test_comment_workflow_has_a_minimal_trusted_contract():
-    path = REPO_ROOT / ".github/workflows/kernel-benchmark-comment.yml"
+    path = REPO_ROOT / ".github/workflows/amd-kernel-benchmark-comment.yml"
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     triggers = workflow.get("on") or workflow.get(True)
 

@@ -54,6 +54,14 @@ local stream with a terminal chunk whose `finish_reason` is `"abort"`.
 `(rid, RequestCancelled)` in Python's `next_outputs()`. Both deliver the
 terminal result after queued chunks and preserve a concurrent result that
 closed the stream first. Use fresh request ids for subsequent submissions.
+`abort_engine(rid)` sends the same wire abort while retaining the local stream
+and its in-flight count to drain output already in transit. The native engine
+normally retires a client abort silently, so a terminal frame and final usage
+may never arrive. The caller must enforce a drain deadline and drop the stream
+at that deadline; an arriving terminal or connection failure can end it earlier.
+Stream drop releases admission immediately. Its cleanup waits for an
+in-progress abort and skips an already successful send; failed or interrupted
+sends retain the drop-time abort.
 See the
 [request lifecycle contract](../docs/design/event-loop.md#request-identity-and-submission-failures).
 
@@ -107,6 +115,17 @@ memory-saver rules apply as they do to any weight update. The configured SDK
 updater receives `update_weights(models, version=..., snapshot=...)`. Tensor
 data remains in the SDK's store. Requests without a snapshot use the SDK
 protocol without one.
+
+## Control cancellation
+
+Control replies carry an operation kind but no request identifier. The client
+serializes each kind and retains its turn after caller cancellation until all
+engine replies arrive or the connection closes. Cancelling a caller does not
+cancel a dispatched operation. The operation runs on the client's runtime, so
+shutting down a caller's separate runtime does not release its turn. Any send
+failure closes the connection, including failure at the first engine: a
+timed-out send may still deliver frames, and late replies cannot safely be
+assigned to a subsequent operation.
 
 ## Building
 

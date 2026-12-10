@@ -452,6 +452,19 @@ def select_mla_kv_block_n(num_tokens: int, num_q_heads: int) -> int:
     return max(1, min(_MLA_KV_MAX_BLOCK_N, -(-num_tokens * ctas_per_token // 1100)))
 
 
+def mla_kv_num_warps() -> int:
+    """Warps per program of the fused MLA write.
+
+    A program stores one query head's or latent row's few hundred channels.
+    On gfx950 one 64-lane wavefront covers a 512-channel row in 16-byte
+    vectors; four (256 lanes) split it into 4-byte pieces and leave most lanes
+    of the 64-channel RoPE part idle. One wave measured faster there on the
+    GLM-5.3 TP4 prefill write (8192 tokens, 16 heads) and no slower at any
+    token count down to one. Other targets, unmeasured, keep four warps.
+    """
+    return 1 if current_platform().is_cdna4 else 4
+
+
 class MLARopeSetKVBufferLaunch(NamedTuple):
     """A checked :func:`apply_rope_mla_set_kv_buffer_triton` write: its
     kernel's positional arguments and its constexprs but ``ENABLE_PDL`` and
@@ -624,6 +637,16 @@ def apply_rope_mla_set_kv_buffer_triton(
     )
     if launch is None:
         return
+    launch_mla_rope_set_kv_buffer(launch, enable_pdl=enable_pdl)
+
+
+def launch_mla_rope_set_kv_buffer(
+    launch: MLARopeSetKVBufferLaunch, *, enable_pdl: bool
+) -> None:
+    """Run a checked :func:`mla_rope_set_kv_buffer_args` write as
+    :func:`apply_rope_mla_set_kv_buffer_triton` does, with the same kernel
+    and compile options, so its query and latent bytes are that function's.
+    """
     block_n = select_mla_kv_block_n(launch.num_tokens, launch.num_q_heads)
     grid = (triton.cdiv(launch.num_tokens, block_n), launch.num_q_heads + 1)
     kernel_launcher(_mla_rope_set_kv_buffer_kernel, grid)(
@@ -631,7 +654,7 @@ def apply_rope_mla_set_kv_buffer_triton(
         **launch.constexprs,
         ENABLE_PDL=enable_pdl,
         BLOCK_N=block_n,
-        num_warps=4,
+        num_warps=mla_kv_num_warps(),
         **({"launch_pdl": True} if enable_pdl else {}),
         # On AMD, keep the rotation scalar: LLVM then folds each FMA and its
         # FP16 store conversion into one v_fma_mixlo_f16 with a single

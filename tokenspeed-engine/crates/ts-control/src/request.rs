@@ -371,8 +371,12 @@ pub struct RequestState {
     pub timings: Option<crate::request_stats::RequestTimings>,
     /// Boundaries returned once on the final response; independent of logging.
     pub(crate) request_timing: crate::request_timing::RequestTimingState,
-    /// Sampled PD timings, consumed at the first output or terminal release.
-    pub(crate) ttft: Option<Box<crate::request_stats::TtftTrace>>,
+    /// First PD lifecycle timestamps, retained until request release on every PD rank.
+    pub(crate) pd_timings: Option<Box<crate::request_stats::PdTimings>>,
+    /// One-shot pure prefill execution timing: stamped on first prefill
+    /// dispatch, recorded once on final prompt chunk commit, and never
+    /// re-armed on later decode or retraction-replay batches.
+    pub(crate) prefill_execution: PrefillExecutionTiming,
     /// The matcher of its grammar, once compiled.
     pub grammar: Option<RequestGrammar>,
 
@@ -383,6 +387,15 @@ pub struct RequestState {
     pub send_token_offset: usize,
     /// The final output was sent.
     pub finished_output: bool,
+}
+
+/// One-shot timing state for a request's pure prefill execution latency.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum PrefillExecutionTiming {
+    #[default]
+    Pending,
+    Started(std::time::Instant),
+    Recorded,
 }
 
 /// A request's grammar matcher, shared with the data plane by `handle`.
@@ -458,7 +471,8 @@ impl RequestState {
             stream_output_timing: None,
             timings: None,
             request_timing: crate::request_timing::RequestTimingState::default(),
-            ttft: None,
+            pd_timings: None,
+            prefill_execution: PrefillExecutionTiming::Pending,
             grammar: None,
             admission: 0,
             send_token_offset: 0,

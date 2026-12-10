@@ -199,16 +199,41 @@ class Lane:
         geometry,
         stream,
         prerequisite_stream,
-        backend
+        backend,
     ):
         if self.failure:
             raise RuntimeError("device copy failed")
         for group, device, host in rows:
             stream.enqueue(
-                lambda g=group, d=device, h=host: device_buffers[0]
-                .groups[g][d]
-                .__setitem__(slice(None), host_buffer.groups[g][h])
+                lambda g=group, d=device, h=host: (
+                    device_buffers[0]
+                    .groups[g][d]
+                    .__setitem__(slice(None), host_buffer.groups[g][h])
+                )
             )
+
+    def start_d2h(
+        self,
+        rows,
+        *,
+        device_buffers,
+        host_buffer,
+        geometry,
+        stream,
+        prerequisite_stream,
+        backend,
+    ):
+        if self.failure:
+            raise RuntimeError("device copy failed")
+        for group, device, host in rows:
+            stream.enqueue(
+                lambda g=group, d=device, h=host: host_buffer.groups[g][h].__setitem__(
+                    slice(None), device_buffers[0].groups[g][d]
+                )
+            )
+        event = Event()
+        event.record(stream)
+        return event
 
 
 class SlotState:
@@ -278,7 +303,7 @@ def executor_factory(monkeypatch):
         num_geometry_rows,
         backend,
         grid_cap,
-        layer_ready_flags
+        layer_ready_flags,
     ):
         assert direction == "h2d"
         for group, target, source in workspace.rows:
@@ -287,11 +312,11 @@ def executor_factory(monkeypatch):
             ]:
                 if owner == group:
                     stream.enqueue(
-                        lambda g=group, d=target, h=source, a=offset, n=count: buffers[
-                            0
-                        ]
-                        .groups[g][d]
-                        .__setitem__(slice(a, a + n), host.groups[g][h][a : a + n])
+                        lambda g=group, d=target, h=source, a=offset, n=count: (
+                            buffers[0]
+                            .groups[g][d]
+                            .__setitem__(slice(a, a + n), host.groups[g][h][a : a + n])
+                        )
                     )
 
     monkeypatch.setattr(module, "transfer_cache_blocks", copy_fields)
@@ -304,7 +329,14 @@ def executor_factory(monkeypatch):
             self._ack_lock = threading.Lock()
             self._ready_load_acks = []
             self._load_poisoned = False
+            self._l2_uses_kernel_transfers = False
+            self._snapshot_uses_kernel_transfers = False
+            self._unretired_load_event = None
             self.load_stream = Stream()
+            self.write_stream = Stream()
+            self._pinned_write_lane = Lane(copy_failure)
+            self._ordered_write_lane = Lane(copy_failure)
+            device.streams.append(self.write_stream)
             device.streams.append(self.load_stream)
             self.attn_tp_rank = rank
             groups = (
@@ -399,7 +431,11 @@ def test_restore_observation_follows_owned_copies_and_slot_import(
     acknowledgments = executor.poll_results()
     assert [ack.op_id for ack in acknowledgments] == [9]
     records, dropped = executor.poll_cache_observations()
-    assert dropped == 0 and len(records) == 1
+    assert dropped == 0 and len(records) == 2
+    assert records[1]["kind"] == "host_transfer"
+    assert records[1]["phase"] == "snapshot_restore"
+    assert records[1]["operation_count"] == 1 and records[1]["elapsed_ns"] >= 0
+    assert records[1]["l2_bytes"] == 12 and records[1]["pool_bytes"] == 16
     assert {
         k: records[0][k] for k in ("l2_rows", "l2_bytes", "pool_rows", "pool_bytes")
     } == dict(l2_rows=1, l2_bytes=12, pool_rows=1, pool_bytes=16)
@@ -435,7 +471,10 @@ def test_prefix_local_completion_counts_include_empty_owner(
         )
     assert [ack.op_id for ack in executor.poll_results()] == [4]
     events, dropped = executor.poll_cache_observations()
-    assert dropped == 0 and len(events) == 1
+    assert dropped == 0 and len(events) == 2
+    assert events[1]["kind"] == "host_transfer" and events[1]["phase"] == "prefix_load"
+    assert events[1]["operation_count"] == 1 and events[1]["elapsed_ns"] >= 0
+    assert events[1]["l2_bytes"] == (0 if empty_local else 12)
     assert events[0]["kind"] == "prefix_load" and events[0]["op_generation"] == 2
     assert events[0]["l2_rows"] == (0 if empty_local else 1)
     assert events[0]["l2_bytes"] == (0 if empty_local else 12)
@@ -487,7 +526,7 @@ def test_observation_overflow_or_absence_never_loses_real_ack(executor_factory):
         executor.load_stream.advance()
         assert [ack.op_id for ack in executor.poll_results()] == [op.op_id]
     records, dropped = executor.poll_cache_observations()
-    assert len(records) == 1 and records[0]["admission_id"] == 17 and dropped == 2
+    assert len(records) == 1 and records[0]["admission_id"] == 17 and dropped == 5
 
 
 def test_empty_restore_still_waits_for_state_import(executor_factory):
@@ -621,12 +660,20 @@ def test_multiple_restore_ops_keep_individual_tier_counts(executor_factory):
     executor.load_stream.advance()
     assert [ack.op_id for ack in executor.poll_results()] == [9, 10]
     records, dropped = executor.poll_cache_observations()
-    assert dropped == 0 and len(records) == 2
-    assert [(r["admission_id"], r["l2_rows"], r["pool_rows"]) for r in records] == [
+    assert dropped == 0 and len(records) == 3
+    assert (
+        records[2]["phase"] == "snapshot_restore" and records[2]["operation_count"] == 2
+    )
+    assert records[2]["l2_bytes"] == 12 and records[2]["pool_bytes"] == 32
+    assert records[2]["elapsed_ns"] >= 0
+    assert [(r["admission_id"], r["l2_rows"], r["pool_rows"]) for r in records[:2]] == [
         (17, 1, 1),
         (18, 0, 1),
     ]
-    assert [(r["l2_bytes"], r["pool_bytes"]) for r in records] == [(12, 16), (0, 16)]
+    assert [(r["l2_bytes"], r["pool_bytes"]) for r in records[:2]] == [
+        (12, 16),
+        (0, 16),
+    ]
 
 
 def test_prefix_transfer_failure_never_publishes_partial_copy_as_success(
@@ -707,7 +754,11 @@ def test_host_data_plane_drains_completed_cpu_observations(executor_factory):
         def __init__(self):
             self.device = torch.device("cpu")
 
-    handle = DeviceHandle(ModelBoundary(), host_cache_executor=executor)
+    handle = DeviceHandle(
+        ModelBoundary(),
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     args = ServerArgs(model="fixture")
     args.mapping.rank = 0
     plane = HostDataPlane(
@@ -738,9 +789,10 @@ def test_host_data_plane_drains_completed_cpu_observations(executor_factory):
     assert plane.poll_cache_observations() == ([], 0)
     assert [op_id for _, op_id in plane.poll_cache_events()] == [9]
     events, dropped = plane.poll_cache_observations()
-    assert dropped == 0 and len(events) == 1 and events[0]["admission_id"] == 17
+    assert dropped == 0 and len(events) == 2 and events[0]["admission_id"] == 17
+    assert events[1]["kind"] == "host_transfer"
     assert plane.poll_cache_observations() == ([], 0)
-    empty = DeviceHandle(ModelBoundary())
+    empty = DeviceHandle(ModelBoundary(), fence_l2_transfers_before_forward=False)
     assert empty.poll_cache_observations() == ([], 0)
 
 
@@ -874,3 +926,80 @@ def test_copy_batch_timing_measures_completed_h2d_on_a_real_stream():
     assert timing.status == "measured" and timing.elapsed_ms > 0
     assert timing.bytes == nbytes and timing.rows_by_group == (1,)
     assert torch.equal(destination.cpu(), source)
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_writeback_timing_waits_for_copy_and_excludes_failed_batches(
+    executor_factory, failure
+):
+    factory, device = executor_factory
+    executor = factory(capacity=4, rank=0, copy_failure=failure)
+    before = bytes(executor.host_storage.host_buffer.groups[0][1])
+    if failure:
+        with pytest.raises(RuntimeError, match="device copy failed"):
+            executor._start_writing(
+                [7],
+                [(0, 3, 1)],
+                lane=executor._pinned_write_lane,
+                prerequisite_stream=device.current_stream(),
+            )
+        assert executor.poll_results() == []
+        assert executor.poll_cache_observations() == ([], 0)
+        return
+    executor._start_writing(
+        [7],
+        [(0, 3, 1)],
+        lane=executor._pinned_write_lane,
+        prerequisite_stream=device.current_stream(),
+    )
+    assert executor.poll_results() == [] and executor.poll_cache_observations() == (
+        [],
+        0,
+    )
+    assert bytes(executor.host_storage.host_buffer.groups[0][1]) == before
+    executor.write_stream.advance()
+    assert [ack.op_id for ack in executor.poll_results()] == [7]
+    assert bytes(executor.host_storage.host_buffer.groups[0][1]) == bytes(12)
+    events, dropped = executor.poll_cache_observations()
+    assert dropped == 0 and len(events) == 1
+    assert events[0]["phase"] == "write_back" and events[0]["operation_count"] == 1
+    assert events[0]["l2_bytes"] == 12 and events[0]["pool_bytes"] == 0
+    assert events[0]["elapsed_ns"] >= 0
+    assert executor.poll_results() == [] and executor.poll_cache_observations() == (
+        [],
+        0,
+    )
+
+
+def test_transfer_latency_freezes_at_each_ready_query(executor_factory, monkeypatch):
+    from tokenspeed.runtime.cache.l2 import executor as module
+    from tokenspeed.runtime.cache.transfer.observations import TransferTiming
+
+    factory, _device = executor_factory
+    executor = factory(capacity=4, rank=0)
+    clock = [0]
+    monkeypatch.setattr(module.time, "perf_counter_ns", lambda: clock[0])
+
+    class CopyEvent:
+        def query(self):
+            clock[0] += 100
+            return True
+
+    for op_id in [1, 2]:
+        executor._completions.push(
+            CopyEvent(),
+            module._Ack(
+                kind=module._AckKind.WRITE_BACK,
+                op_ids=[op_id],
+                transfer_timing=TransferTiming(
+                    "write_back", 1, 0, CopyCounts(1, 12), CopyCounts(0, 0)
+                ),
+            ),
+        )
+    assert [ack.op_id for ack in executor.poll_results()] == [1, 2]
+    records, dropped = executor.poll_cache_observations()
+    assert dropped == 0
+    # The first copy must not include time spent polling the second copy.
+    assert [record["elapsed_ns"] for record in records] == [100, 200]
+    assert executor.poll_results() == []
+    assert executor.poll_cache_observations() == ([], 0)

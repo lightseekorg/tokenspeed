@@ -195,7 +195,8 @@ def dsa_padded_prefill_replay(
     server_args: ServerArgs, model_config: ModelConfig, is_draft: bool
 ) -> bool:
     """Whether the DSA target replays breakable prefill graphs (padded to a
-    token bucket) with its DSA attention at eager breaks.
+    token bucket) with its DSA attention at eager breaks, or, for a draft,
+    whether its DSA leaf admits the target's prefill graphs.
 
     The model declares the contract (``dsa_padded_prefill_replay``: every DSA
     operation sits in one eager break that narrows a padded replay to its live
@@ -203,7 +204,12 @@ def dsa_padded_prefill_replay(
     with layerwise KV transfer off (its step counter turns the inline KDA route
     off), and on the aggregated role, where a mixed round's decode rows ride in
     the narrowed break with the extend's. ``--disable-prefill-graph`` turns it
-    off.
+    off, and so does ``--enable-memory-saver``: a breakable prefill graph's
+    private pool is captured segment by segment outside the saver's
+    ``cuda_graph`` region, so releasing GPU memory could not return it. A
+    draft replays no padded prefill graph of its own; under the same launch
+    it admits the target's where the drafter runs its DSA layers only eagerly
+    in extend rounds (``dsa_draft_extend_eager``).
     """
     if server_args.disaggregation_mode == "prefill":
         role_admits = server_args.disaggregation_layerwise_interval <= 0
@@ -211,12 +217,17 @@ def dsa_padded_prefill_replay(
         role_admits = True
     else:
         role_admits = False
+    declared = (
+        model_config.dsa_draft_extend_eager
+        if is_draft
+        else model_config.dsa_padded_prefill_replay
+    )
     return (
-        model_config.dsa_padded_prefill_replay
-        and not is_draft
+        declared
         and role_admits
         and server_args.pipeline_parallel_size == 1
         and not server_args.disable_prefill_graph
+        and not server_args.enable_memory_saver
     )
 
 

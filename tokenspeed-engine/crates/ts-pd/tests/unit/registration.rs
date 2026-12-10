@@ -23,6 +23,13 @@
 use super::*;
 use crate::tests_support::{captured, transfer_sample, NativeLibrary};
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 fn layout(base: Option<u64>) -> String {
     let mut value: serde_json::Value =
         serde_json::from_str(&crate::layout::contract::tests::wire()).unwrap();
@@ -481,9 +488,16 @@ fn deferred_allocation_peer(
     let listener = ts_collective::Listener::bind("127.0.0.1").unwrap();
     let address = format!("127.0.0.1:{}", listener.port().unwrap());
     let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(2)).unwrap();
+    let queues = Arc::new(Vec::new());
+    let outbox = PrefillOutbox {
+        shared: shared.clone(),
+        queues: queues.clone(),
+        armed_steps: Arc::new(Mutex::new(0)),
+    };
     (
         PrefillPeer {
-            shared: shared.clone(),
+            shared,
+            queues,
             stop: Arc::new(AtomicBool::new(false)),
             bootstrap_timeout,
             order: Vec::new(),
@@ -495,12 +509,7 @@ fn deferred_allocation_peer(
             timeout_logged: false,
             observed_at: None,
         },
-        PrefillOutbox {
-            shared,
-            queues: Arc::new(Vec::new()),
-            staged: Staged::default(),
-            armed_steps: Arc::new(Mutex::new(0)),
-        },
+        outbox,
         mesh,
         Group::new(0, vec![0], 0).unwrap(),
     )
@@ -560,9 +569,7 @@ fn announce_until_answered(
 /// length, then per series its key's length, the key padded to 8 bytes, its
 /// value and a timestamp).
 fn timeouts(native: &NativeLibrary) -> Vec<(String, f64)> {
-    let file = native
-        .path()
-        .with_file_name(format!("counter_{}.db", std::process::id()));
+    let file = prometheus_test::unique_process_file(native.path().parent().unwrap(), "counter");
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();
     };

@@ -47,6 +47,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the row-shard sparse prefill runs on NVIDIA only",
+    exclusive_group="process-groups",
 )
 
 _HEADS = 96

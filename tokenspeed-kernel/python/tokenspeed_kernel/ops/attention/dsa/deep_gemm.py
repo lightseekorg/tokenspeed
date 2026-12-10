@@ -32,11 +32,12 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     combine_topk_weights,
+    gather_index_k_workspace,
     local_topk_to_global_slots,
     mark_forced_initial_local_logits,
     quantize_index_query_weights,
 )
-from tokenspeed_kernel.ops.attention.dsv4.deep_gemm import _mxfp4_cache_view
+from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import _mxfp4_cache_view
 from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
 from tokenspeed_kernel.platform import (
@@ -48,6 +49,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 platform = current_platform()
 
@@ -393,19 +395,24 @@ _HAS_DEEP_GEMM = platform.is_hopper_plus and has_optional_package("deep_gemm")
 # Constant sm100 inputs, grown on demand and never freed: graphs captured over
 # an earlier buffer keep replaying from it.
 _unit_query_scales: dict[torch.device, list[torch.Tensor]] = {}
-_request_row_ids: dict[torch.device, list[torch.Tensor]] = {}
+_request_row_ids: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
 
 
 def _grown_constant(
-    cache: dict[torch.device, list[torch.Tensor]],
-    device: torch.device,
+    cache: dict[object, list[torch.Tensor]],
+    key: object,
     numel: int,
     make: Callable[[int], torch.Tensor],
 ) -> torch.Tensor:
-    buffers = cache.setdefault(device, [])
+    buffers = cache.setdefault(key, [])
     if not buffers or buffers[-1].numel() < numel:
         size = max(numel, 2 * buffers[-1].numel() if buffers else 0)
-        buffers.append(make(size))
+        if torch.cuda.is_current_stream_capturing():
+            # Never store a graph-private pool tensor in a process-wide cache:
+            # its memory can be recycled by another graph on replay.
+            return make(numel)
+        with persistent_workspace_region():
+            buffers.append(make(size))
     return buffers[-1][:numel]
 
 
@@ -425,20 +432,24 @@ def _query_scales(q_fp8: torch.Tensor) -> torch.Tensor | None:
     return words.view(q_fp8.shape[:-1])
 
 
-def _request_rows(rows: int, device: torch.device) -> torch.Tensor | None:
-    """The request of every query row for the sm100 paged scheduler.
-
-    sm100 schedules one query row per request entry and takes each row's
-    request through ``indices``; the flattened rows scored here are each
-    their own request. sm90 takes no ``indices``.
-    """
+def _request_rows(
+    rows: int, device: torch.device, query_group_size: int
+) -> torch.Tensor | None:
+    """Contiguous request IDs for sm100's per-token paged scheduler."""
     if not _MX_SCORING:
         return None
+    group = int(query_group_size)
     return _grown_constant(
         _request_row_ids,
-        device,
+        (device, group),
         rows,
-        lambda size: torch.arange(size, dtype=torch.int32, device=device),
+        lambda size: (
+            torch.arange(size, dtype=torch.int32, device=device)
+            if group == 1
+            else torch.arange(size, dtype=torch.int32, device=device).div(
+                group, rounding_mode="floor"
+            )
+        ),
     )
 
 
@@ -460,6 +471,29 @@ def _mxfp4_index_pages(index_k_cache: torch.Tensor, page_size: int) -> torch.Ten
     """A packed ``[slots, 68]`` mxfp4 plane as ``[pages, page_size * 68]``
     page bytes."""
     return index_k_cache.view(-1, page_size * _MXFP4_ROW_BYTES)
+
+
+def _mxfp4_scoring_weights(
+    weights: torch.Tensor,
+    softmax_scale: float,
+    logits_dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reuse pre-folded contiguous head weights in ``logits_dtype`` when
+    ``softmax_scale == 1.0``; otherwise apply ``softmax_scale`` via
+    ``combine_topk_weights``."""
+    if (
+        softmax_scale == 1.0
+        and weights.dtype == logits_dtype
+        and weights.is_contiguous()
+    ):
+        return weights
+    return combine_topk_weights(
+        weights,
+        None,
+        softmax_scale,
+        out=torch.empty(weights.shape, dtype=logits_dtype, device=device),
+    )
 
 
 def _fused_scoring_topk(
@@ -535,10 +569,12 @@ if _HAS_DEEP_GEMM:
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
         refreshed = deep_gemm.get_paged_mqa_logits_metadata(
-            seq_lens_2d,
+            seq_lens_2d.reshape(-1, 1),
             page_size,
             deep_gemm.get_num_sms(),
-            indices=_request_rows(seq_lens_2d.shape[0], seq_lens_2d.device),
+            indices=_request_rows(
+                seq_lens_2d.numel(), seq_lens_2d.device, seq_lens_2d.shape[1]
+            ),
         )
         if out is None:
             with torch.inference_mode(False):
@@ -643,17 +679,8 @@ if _HAS_DEEP_GEMM:
             device=device,
         )
 
-        # This DeepGEMM build's paged MQA logits kernel only supports next_n == 1:
-        # for a grouped q ([num_reqs, next_n>1, ...]) it derives num_kv_multicast
-        # from next_n but the schedule_meta was built for multicast 1, tripping an
-        # internal size assertion. So flatten the verify window into per-token
-        # rows -- each spec token becomes its own request row with next_n == 1 --
-        # exactly the layout DeepSeek-V4's indexer uses. The caller builds the
-        # per-token ``seq_lens_2d`` ([tokens, 1]) and matching ``plan`` (so the
-        # plan buffer stays graph-managed by the backend); here we only expand the
-        # per-request block table to per-token. Row order is unchanged (token t =
-        # req t // q_len_per_req), so the downstream top-k and slot mapping, which
-        # read the per-request block_table + seq_lens + q_len_per_req, are untouched.
+        # DeepGEMM takes per-token rows; repeated request IDs preserve KV reuse
+        # across a request's speculative queries in both the plan and scorer.
         logits_block_table = (
             block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
             if q_len_per_req > 1
@@ -665,11 +692,11 @@ if _HAS_DEEP_GEMM:
             queries,
             index_k_cache,
             weights,
-            seq_lens_2d,
+            seq_lens_2d.reshape(-1, 1),
             logits_block_table,
             plan,
             max_seq_len,
-            indices=_request_rows(tokens, device),
+            indices=_request_rows(tokens, device, q_len_per_req),
         )
         logits_full = _widen_logits_rows(logits)
         use_gvr = not batch_invariant and has_gvr_topk()
@@ -873,12 +900,7 @@ if _HAS_DEEP_GEMM:
                 q.contiguous().view(torch.int8).unsqueeze(1),
                 q_scales.contiguous().unsqueeze(1),
             ),
-            combine_topk_weights(
-                weights,
-                None,
-                softmax_scale,
-                out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
-            ),
+            _mxfp4_scoring_weights(weights, softmax_scale, logits_dtype, q.device),
             _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
             seq_lens,
             block_table,
@@ -961,32 +983,22 @@ if _HAS_DEEP_GEMM:
         )
         if index_k_fp8 is None or index_k_scale is None:
             hd = q.shape[-1]
-            num_groups = hd // 128
-            row_bytes = hd + num_groups * 4
-            flat = index_k_cache.reshape(-1)
-            fp8_view = torch.as_strided(
-                flat.view(q_fp8.dtype),
-                (
-                    index_k_cache.shape[0] // int(page_size),
-                    int(page_size),
-                    hd,
-                ),
-                (int(page_size) * row_bytes, hd, 1),
+            if hd != 128:
+                raise ValueError(
+                    f"deep_gemm_dsa_prefill_topk requires head_dim == 128, got {hd}"
+                )
+            row_bytes = hd + 4
+            pages = index_k_cache.view(-1, int(page_size) * row_bytes)
+            codes, scale_words = gather_index_k_workspace(
+                pages,
+                kv_workspace_slots,
+                page_size=int(page_size),
+                code_bytes=hd,
             )
-            scale_view = torch.as_strided(
-                flat.view(torch.int32 if _MX_SCORING else torch.float32),
-                (
-                    index_k_cache.shape[0] // int(page_size),
-                    int(page_size),
-                    num_groups,
-                ),
-                ((int(page_size) * row_bytes) // 4, num_groups, 1),
-                # as_strided offsets are storage-absolute; planes can start mid-arena.
-                (flat.storage_offset() + int(page_size) * hd) // 4,
+            index_k_fp8 = codes.view(q_fp8.dtype)
+            index_k_scale = (
+                scale_words if _MX_SCORING else scale_words.view(torch.float32)
             )
-            slots = kv_workspace_slots.to(device=q.device, dtype=torch.long)
-            index_k_fp8 = fp8_view[slots // int(page_size), slots % int(page_size)]
-            index_k_scale = scale_view[slots // int(page_size), slots % int(page_size)]
         k_fp8 = (
             index_k_fp8.view(q_fp8.dtype)
             if index_k_fp8.dtype == torch.uint8
@@ -1068,29 +1080,16 @@ if _HAS_DEEP_GEMM:
         ``"mxfp4"`` by selection.
         """
         pages = _mxfp4_index_pages(index_k_cache, page_size)
-        slots = kv_workspace_slots.to(device=q.device, dtype=torch.long)
-        page, row = slots // page_size, slots % page_size
-        codes = torch.as_strided(
+        codes, scales = gather_index_k_workspace(
             pages,
-            (pages.shape[0], page_size, _MXFP4_CODE_BYTES),
-            (pages.stride(0), _MXFP4_CODE_BYTES, 1),
-        )[page, row]
-        scales = torch.as_strided(
-            pages,
-            (pages.shape[0], page_size, _MXFP4_SCALE_BYTES),
-            (pages.stride(0), _MXFP4_SCALE_BYTES, 1),
-            # as_strided offsets are storage-absolute; planes can start mid-arena.
-            pages.storage_offset() + page_size * _MXFP4_CODE_BYTES,
-        )[page, row]
+            kv_workspace_slots,
+            page_size=page_size,
+            code_bytes=_MXFP4_CODE_BYTES,
+        )
         return _deep_gemm_dsa_prefill_topk_impl(
             (q.contiguous().view(torch.int8), q_scales.contiguous()),
-            combine_topk_weights(
-                weights,
-                None,
-                softmax_scale,
-                out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
-            ),
-            (codes.view(torch.int8), scales.view(torch.int32).squeeze(-1)),
+            _mxfp4_scoring_weights(weights, softmax_scale, logits_dtype, q.device),
+            (codes.view(torch.int8), scales),
             row_starts,
             row_ends,
             topk=topk,
@@ -1145,20 +1144,26 @@ if _HAS_DEEP_GEMM:
             topk=topk,
             device=device,
         )
-        out.fill_(-1)
         candidate_lens = (row_ends - row_starts).clamp_min(0)
-        lens_out.copy_(
-            torch.minimum(candidate_lens, torch.full_like(candidate_lens, int(topk)))
-        )
+        torch.clamp(candidate_lens, max=int(topk), out=lens_out)
         if tokens == 0:
             return out, lens_out
 
-        seq_len_sum = max(int(keys[0].shape[0]), 1)
+        max_row_keys = _resolve_prefill_tile_max_seqlen_k(
+            candidate_lens,
+            candidate_lens_cpu,
+            start=0,
+            end=tokens,
+            max_seqlen_k=max_seqlen_k,
+        )
         if max_logits_bytes is None:
             max_query_rows = tokens
         else:
+            # Each logits row holds its own history, not the whole KV workspace.
             max_query_rows = max(
-                1, int(max_logits_bytes) // (seq_len_sum * weights.element_size())
+                1,
+                int(max_logits_bytes)
+                // (max(max_row_keys, 1) * weights.element_size()),
             )
         local_starts_i32 = torch.zeros_like(row_starts)
         fused = _fused_scoring_topk(
@@ -1169,17 +1174,13 @@ if _HAS_DEEP_GEMM:
             row_ends,
             out,
             dense_rows=max_query_rows,
-            max_row_keys=_resolve_prefill_tile_max_seqlen_k(
-                candidate_lens,
-                candidate_lens_cpu,
-                start=0,
-                end=tokens,
-                max_seqlen_k=max_seqlen_k,
-            ),
+            max_row_keys=max_row_keys,
             ranks_every_candidate=(
                 not batch_invariant and initial_tokens == 0 and local_tokens == 0
             ),
         )
+        if not fused and batch_invariant:
+            out.fill_(-1)
         for start in () if fused else range(0, tokens, max_query_rows):
             end = min(start + max_query_rows, tokens)
             tile_max_seqlen_k = _resolve_prefill_tile_max_seqlen_k(
@@ -1284,7 +1285,7 @@ if _HAS_DEEP_GEMM:
         # owns no rows. Read the reserved null page for empty rows, then mask
         # every dummy score using the original (zero) lengths below.
         scoring_lengths = lengths.clamp_min(1)
-        rows = _request_rows(queries[0].shape[0], queries[0].device)
+        rows = _request_rows(queries[0].shape[0], queries[0].device, 1)
         plan = deep_gemm.get_paged_mqa_logits_metadata(
             scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
         )
@@ -1443,12 +1444,7 @@ if _HAS_DEEP_GEMM:
                 q.contiguous().view(torch.int8).unsqueeze(1),
                 q_scales.contiguous().unsqueeze(1),
             ),
-            combine_topk_weights(
-                weights,
-                None,
-                softmax_scale,
-                out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
-            ),
+            _mxfp4_scoring_weights(weights, softmax_scale, logits_dtype, q.device),
             _mxfp4_cache_view(_mxfp4_index_pages(index_k_cache, page_size), page_size),
             local_page_table,
             query_requests,

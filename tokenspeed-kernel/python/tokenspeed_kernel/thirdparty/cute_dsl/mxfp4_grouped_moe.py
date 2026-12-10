@@ -55,17 +55,13 @@ from cutlass._mlir.dialects import cute_nvgpu as nv_ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
-from tokenspeed_kernel.thirdparty.cute_dsl.topk.utils import (
-    griddepcontrol_launch_dependents,
-    griddepcontrol_wait,
-)
 
 
 # Ported from NVIDIA/TensorRT-LLM at 2f2250fb9d72695aeec990aac62b4eda24514309:
 # tensorrt_llm/_torch/moe/kernels/blackwell/blockscaled_contiguous_grouped_gemm.py
 # Retains its persistent scheduler, TMA pipeline and FP32 epilogue. Local changes:
 # mixed MXFP8/MXFP4 MMA, TMA FP4-to-byte unpacking, runtime int64 row counts,
-# static model dimensions, removal of unit alpha and in-repo PDL helpers.
+# static model dimensions, removal of unit alpha and CuTe PDL intrinsics.
 # FC2 supports swapped operands with 64/192-row groups and one/two-CTA MMA. FC1 adds
 # CP-async row/scale gather and fused SiTU/MXFP8
 # output quantization, adapted from the same upstream revision's
@@ -257,6 +253,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         swap_ab: bool,
         mask_padding: bool,
         adaptive_n: bool,
+        offset_output_rows: bool,
+        combined_tiles: bool,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel.
 
@@ -279,9 +277,12 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
 
         if adaptive_n and not swap_ab:
             raise ValueError("Adaptive route widths require swapped operands")
+        self.combined_tiles = combined_tiles
+        self.tile_info_size = 6 if combined_tiles else 5
         self.adaptive_n = adaptive_n
+        self.offset_output_rows = offset_output_rows
         self.native_columns = (
-            tuple(range(64, mma_tiler_mn[1] + 1, 16))
+            tuple(range(16 if combined_tiles else 64, mma_tiler_mn[1] + 1, 16))
             if adaptive_n
             else (mma_tiler_mn[1],)
         )
@@ -340,9 +341,14 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             self.threads_wo_sched += 160 if self.use_2cta_instrs else 128
         self.num_regs_uniform_warps = 64
         self.num_regs_sched_warps = 64
-        self.num_regs_epilogue_warps = (
-            216 if self.fuse_situ else (128 if self.swap_ab else 216)
-        )
+        if self.fuse_situ and self.combined_tiles:
+            # The dynamic SiTU epilogue holds the accumulators and the
+            # transpose's input and output fragments in the same warp group.
+            self.num_regs_epilogue_warps = 232
+        else:
+            self.num_regs_epilogue_warps = (
+                128 if self.swap_ab and not self.fuse_situ else 216
+            )
 
         # Set barrier for cta sync, epilogue sync and tmem ptr sync
         self.cta_sync_barrier = pipeline.NamedBarrier(
@@ -505,6 +511,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             self.fuse_situ,
         )
 
+        if self.combined_tiles:
+            self.num_acc_stage = 2
+
         if not self.fuse_situ:
             # Each store completes before its shared buffer is reused.
             # A single stage also removes the per-subtile ring arithmetic.
@@ -610,6 +619,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         output_scales: cute.Tensor,
         gather_indices: cute.Tensor,
         route_input_rows: cute.Tensor,
+        output_row_offset: cute.Tensor,
         source_rows: cutlass.Int64,
         tile_idx_to_group_idx: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
@@ -863,8 +873,22 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 self.epi_tile,
             )
         # Compute grid size
+        grid_c = c
+        if cutlass.const_expr(self.offset_output_rows):
+            grid_c = cute.make_tensor(
+                c.iterator,
+                cute.make_ordered_layout(
+                    (
+                        cute.size(c.shape[0]),
+                        cutlass.Int64(tile_idx_to_group_idx.shape[0])
+                        * self.cta_tile_shape_mnk[1],
+                        1,
+                    ),
+                    order=(0, 1, 2),
+                ),
+            )
         self.tile_sched_params, grid = self._compute_grid(
-            c,
+            grid_c,
             self.cta_tile_shape_mnk,
             self.cluster_shape_mn,
             max_active_clusters,
@@ -878,7 +902,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         class SharedStorage:
             # (bidx, bidy, bidz, valid)
             sInfo: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Int32, 5 * self.num_tile_stage],
+                cute.struct.MemRange[
+                    cutlass.Int32, self.tile_info_size * self.num_tile_stage
+                ],
                 # 1 byte alignment
                 1,
             ]
@@ -899,6 +925,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             tile_info_mbar_ptr: cute.struct.MemRange[
                 cutlass.Int64, self.num_tile_stage * 2
             ]
+            overlap_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
@@ -946,8 +973,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
 
         self.shared_storage = SharedStorage
 
-        # Launch the kernel synchronously
-        self.kernel(
+        args = (
             tiled_mma,
             tiled_mma_sfb,
             gather_atom,
@@ -969,6 +995,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             output_scales,
             gather_indices,
             route_input_rows,
+            output_row_offset,
             a,
             sfa,
             source_rows,
@@ -983,17 +1010,25 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             self.c_smem_layout_staged,
             self.epi_tile,
             self.tile_sched_params,
-            epilogue_op,
-        ).launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
-            smem=self.shared_storage.size_in_bytes(),
-            stream=stream,
-            min_blocks_per_mp=1,
-            use_pdl=self.enable_pdl,
         )
-        return
+
+        if cutlass.const_expr(self.combined_tiles):
+            return args
+        else:
+            self.kernel(args, epilogue_op).launch(
+                grid=grid,
+                block=(self.threads_per_cta, 1, 1),
+                cluster=(*self.cluster_shape_mn, 1),
+                smem=self.shared_storage.size_in_bytes(),
+                stream=stream,
+                min_blocks_per_mp=1,
+                use_pdl=self.enable_pdl,
+            )
+
+    @cute.kernel
+    def kernel(self, args: tuple, epilogue_op: cutlass.Constexpr):
+        self.device_pass(*args, epilogue_op)
+        cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _load_k_tiles(
@@ -1122,7 +1157,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         native_n,
     ):
         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        unroll = 2 if self.combined_tiles else 1
+        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=unroll):
             # Set tensor memory buffer for current tile
             # (MMA, MMA_M, MMA_N)
 
@@ -1160,27 +1196,18 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 # tCtAcc += tCrA * tCrSFA * tCrB * tCrSFB
                 num_kblocks = cute.size(tCrA, mode=[2])
 
-                for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
-                    kblock_coord = (
-                        None,
-                        None,
-                        kblock_idx,
-                        ab_consumer_state.index,
-                    )
+                if cutlass.const_expr(self.adaptive_n):
+                    # One elected lane issues the entire operand stage.
+                    with cute.arch.elect_one():
+                        for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
+                            kblock_coord = (
+                                None,
+                                None,
+                                kblock_idx,
+                                ab_consumer_state.index,
+                            )
 
-                    # Set SFA/SFB tensor to tiled_mma
-                    sf_kblock_coord = (None, None, kblock_idx)
-                    tiled_mma.set(
-                        tcgen05.Field.SFA,
-                        tCtSFA[sf_kblock_coord].iterator,
-                    )
-                    tiled_mma.set(
-                        tcgen05.Field.SFB,
-                        tCtSFB_mma[sf_kblock_coord].iterator,
-                    )
-
-                    if cutlass.const_expr(self.adaptive_n):
-                        with cute.arch.elect_one():
+                            sf_kblock_coord = (None, None, kblock_idx)
                             _runtime_scaled_mma(
                                 tCtAcc.iterator,
                                 tCrA[kblock_coord].iterator,
@@ -1195,7 +1222,26 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 self.a_major_mode == tcgen05.OperandMajorMode.MN,
                                 self.b_major_mode == tcgen05.OperandMajorMode.MN,
                             )
-                    else:
+                else:
+                    for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
+                        kblock_coord = (
+                            None,
+                            None,
+                            kblock_idx,
+                            ab_consumer_state.index,
+                        )
+
+                        # Set SFA/SFB tensor to tiled_mma
+                        sf_kblock_coord = (None, None, kblock_idx)
+                        tiled_mma.set(
+                            tcgen05.Field.SFA,
+                            tCtSFA[sf_kblock_coord].iterator,
+                        )
+                        tiled_mma.set(
+                            tcgen05.Field.SFB,
+                            tCtSFB_mma[sf_kblock_coord].iterator,
+                        )
+
                         cute.gemm(
                             tiled_mma,
                             tCtAcc,
@@ -1203,8 +1249,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                             tCrB[kblock_coord],
                             tCtAcc,
                         )
-                    # Enable accumulate on tCtAcc after first kblock
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                        # Enable accumulate on tCtAcc after first kblock
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
 
                 # Async arrive AB buffer empty
                 if cutlass.const_expr(self.gather_a):
@@ -1267,8 +1313,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
     # GPU device kernel
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def device_pass(
         self,
         tiled_mma: cute.TiledMma,
         tiled_mma_sfb: cute.TiledMma,
@@ -1291,6 +1337,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         output_scales: cute.Tensor,
         gather_indices: cute.Tensor,
         route_input_rows: cute.Tensor,
+        output_row_offset: cute.Tensor,
         source_a: cute.Tensor,
         source_sfa: cute.Tensor,
         source_rows: cutlass.Int64,
@@ -1350,8 +1397,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         #
         # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
-        smem = utils.SmemAllocator()
-        storage = smem.allocate(self.shared_storage)
+        epi_tile = self.epi_tile
+        storage = self.shared_storage(cute.arch.get_dyn_smem(cutlass.Int8, 1024))
 
         a_pipeline = None
         if cutlass.const_expr(self.gather_a):
@@ -1445,6 +1492,14 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
         )
 
+        overlap = pipeline.PipelineUmmaAsync.create(
+            barrier_storage=storage.overlap_mbar_ptr.data_ptr(),
+            num_stages=1,
+            producer_group=acc_pipeline_producer_group,
+            consumer_group=acc_pipeline_consumer_group,
+            cta_layout_vmnk=cluster_layout_vmnk,
+        )
+
         # Initialize tile info pipeline (barrier) and states
         tile_info_pipeline_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
@@ -1494,7 +1549,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         # (granularity_n, repeat_n), (granularity_k, repeat_k), num_scale_stage)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
         # (bidx, bidy, bidz, valid)
-        info_layout = cute.make_layout((5, self.num_tile_stage), stride=(1, 5))
+        info_layout = cute.make_layout(
+            (self.tile_info_size, self.num_tile_stage), stride=(1, self.tile_info_size)
+        )
         sInfo = storage.sInfo.get_tensor(info_layout)
 
         #
@@ -1543,6 +1600,14 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         )
 
         # (bM, bN, loopM, loopN, loopL)
+        output_base_row = cutlass.Int64(0)
+        if cutlass.const_expr(self.combined_tiles):
+            output_base_row = cutlass.Int64(output_row_offset[0])
+        if cutlass.const_expr(self.offset_output_rows and not self.fuse_situ):
+            tma_output_row = output_base_row
+            if cutlass.const_expr(not self.combined_tiles):
+                tma_output_row = cutlass.Int64(output_row_offset[0])
+            mC_mnl = cute.domain_offset((0, tma_output_row, 0), mC_mnl)
         gC_mnl = cute.local_tile(
             mC_mnl, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
         )
@@ -1636,7 +1701,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         # (MMA, MMA_M, MMA_N)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
 
-        if cutlass.const_expr(self.overlapping_accum):
+        # The combined 256-row variant places stages at columns 0 and 240.
+        # Only their 16-column intersection needs an extra ownership barrier.
+        if cutlass.const_expr(self.combined_tiles or self.overlapping_accum):
             num_acc_stage_overlapped = 2
             tCtAcc_fake = tiled_mma.make_fragment_C(
                 cute.append(acc_shape, num_acc_stage_overlapped)
@@ -1650,7 +1717,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         tCtAcc_fake.stride[0],
                         tCtAcc_fake.stride[1],
                         tCtAcc_fake.stride[2],
-                        (256 - self.num_sf_tmem_cols) * tCtAcc_fake.stride[0][1],
+                        (240 if self.combined_tiles else 256 - self.num_sf_tmem_cols)
+                        * tCtAcc_fake.stride[0][1],
                     ),
                 ),
             )
@@ -1668,7 +1736,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         else:
             self.cta_sync_barrier.arrive_and_wait()
 
-        griddepcontrol_wait()
+        cute.arch.griddepcontrol_wait()
 
         #
         # Specialized Schedule warp
@@ -1701,32 +1769,41 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 if cutlass.const_expr(self.raster_along_m == self.swap_ab):
                     has_live_work = valid
                 if valid:
-                    expert_idx = tile_idx_to_group_idx[route_tile]
-                    native_n = cutlass.Int32(self.cta_tile_shape_mnk[1])
-                    if cutlass.const_expr(self.adaptive_n):
-                        native_n = cutlass.Int32(self.native_columns[0])
-                        if cutlass.const_expr(len(self.native_columns) > 1):
-                            # Probe the padding boundaries in parallel instead
-                            # of issuing dependent scalar loads for each width.
-                            lane = cute.arch.lane_idx()
-                            step = self.native_columns[1] - self.native_columns[0]
-                            base = cutlass.Int64(route_input_rows[route_tile])
-                            token = cutlass.Int32(-1)
-                            probe_row = base + self.native_columns[0] + lane * step
-                            # The final route tile can extend past source storage.
-                            if (
-                                lane < len(self.native_columns) - 1
-                                and probe_row < source_rows
-                            ):
-                                token = gather_indices[probe_row]
-                            candidate = cutlass.Uint32(self.native_columns[0])
-                            if token >= 0:
-                                candidate = cutlass.Uint32(
-                                    self.native_columns[0] + (lane + 1) * step
+                    if cutlass.const_expr(self.combined_tiles):
+                        packed = tile_idx_to_group_idx[route_tile]
+                        expert_idx = packed >> 9
+                        live_rows = packed & 511
+                        native_n = cute.max(
+                            self.native_columns[0], (live_rows + 15) & -16
+                        )
+                    else:
+                        live_rows = cutlass.Int32(0)
+                        expert_idx = tile_idx_to_group_idx[route_tile]
+                        native_n = cutlass.Int32(self.cta_tile_shape_mnk[1])
+                        if cutlass.const_expr(self.adaptive_n):
+                            native_n = cutlass.Int32(self.native_columns[0])
+                            if cutlass.const_expr(len(self.native_columns) > 1):
+                                # Probe the padding boundaries in parallel instead
+                                # of issuing dependent scalar loads for each width.
+                                lane = cute.arch.lane_idx()
+                                step = self.native_columns[1] - self.native_columns[0]
+                                base = cutlass.Int64(route_input_rows[route_tile])
+                                token = cutlass.Int32(-1)
+                                probe_row = base + self.native_columns[0] + lane * step
+                                # The final route tile can extend past source storage.
+                                if (
+                                    lane < len(self.native_columns) - 1
+                                    and probe_row < source_rows
+                                ):
+                                    token = gather_indices[probe_row]
+                                candidate = cutlass.Uint32(self.native_columns[0])
+                                if token >= 0:
+                                    candidate = cutlass.Uint32(
+                                        self.native_columns[0] + (lane + 1) * step
+                                    )
+                                native_n = cutlass.Int32(
+                                    cute.arch.warp_redux_sync(candidate, "umax")
                                 )
-                            native_n = cutlass.Int32(
-                                cute.arch.warp_redux_sync(candidate, "umax")
-                            )
                     tile_info_pipeline.producer_acquire(tile_info_producer_state)
                     with cute.arch.elect_one():
                         sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
@@ -1734,6 +1811,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         sInfo[(2, tile_info_producer_state.index)] = expert_idx
                         sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(1)
                         sInfo[(4, tile_info_producer_state.index)] = native_n
+                        if cutlass.const_expr(self.combined_tiles):
+                            sInfo[(5, tile_info_producer_state.index)] = live_rows
                     cute.arch.fence_proxy("async.shared", space="cta")
                     self.sched_sync_barrier.arrive_and_wait()
                     tile_info_pipeline.producer_commit(tile_info_producer_state)
@@ -1780,9 +1859,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             )
 
             # Get the first tile info
-            tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+            tile_info = cute.make_rmem_tensor((self.tile_info_size,), cutlass.Int32)
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-            for idx in cutlass.range(5, unroll_full=True):
+            for idx in cutlass.range(self.tile_info_size, unroll_full=True):
                 tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
             cute.arch.fence_proxy(
@@ -1818,7 +1897,17 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         slice_n = slice_n // 2
                     tBgSFB_slice = tBgSFB[(None, slice_n, None, b_group)]
                 else:
-                    input_row = cutlass.Int64(route_input_rows[mma_tile_coord_mnl[1]])
+                    if cutlass.const_expr(self.combined_tiles):
+                        # Every region packs equal-size tiles contiguously.
+                        input_row = (
+                            output_base_row
+                            + cutlass.Int64(mma_tile_coord_mnl[1])
+                            * self.cta_tile_shape_mnk[1]
+                        )
+                    else:
+                        input_row = cutlass.Int64(
+                            route_input_rows[mma_tile_coord_mnl[1]]
+                        )
                     real_b = cute.domain_offset((input_row, 0, 0), mB_nkl)
                     local_b = cute.local_tile(
                         real_b,
@@ -1975,7 +2064,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 # Advance to next tile
                 #
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                for idx in cutlass.range(5, unroll_full=True):
+                for idx in cutlass.range(self.tile_info_size, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
                 cute.arch.fence_proxy(
@@ -1998,9 +2087,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 info_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_tile_stage
                 )
-                info = cute.make_rmem_tensor((5,), cutlass.Int32)
+                info = cute.make_rmem_tensor((self.tile_info_size,), cutlass.Int32)
                 tile_info_pipeline.consumer_wait(info_state)
-                for j in cutlass.range_constexpr(5):
+                for j in cutlass.range_constexpr(self.tile_info_size):
                     info[j] = sInfo[(j, info_state.index)]
                 tile_info_pipeline.consumer_release(info_state)
                 info_state.advance()
@@ -2012,7 +2101,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                             a_ready.arrive(state.index, leading)
                         state.advance()
                     tile_info_pipeline.consumer_wait(info_state)
-                    for j in cutlass.range_constexpr(5):
+                    for j in cutlass.range_constexpr(self.tile_info_size):
                         info[j] = sInfo[(j, info_state.index)]
                     tile_info_pipeline.consumer_release(info_state)
                     info_state.advance()
@@ -2036,9 +2125,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 info_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_tile_stage
                 )
-                info = cute.make_rmem_tensor((5,), cutlass.Int32)
+                info = cute.make_rmem_tensor((self.tile_info_size,), cutlass.Int32)
                 tile_info_pipeline.consumer_wait(info_state)
-                for j in cutlass.range_constexpr(5):
+                for j in cutlass.range_constexpr(self.tile_info_size):
                     info[j] = sInfo[(j, info_state.index)]
                 tile_info_pipeline.consumer_release(info_state)
                 info_state.advance()
@@ -2111,7 +2200,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         a_pipeline.producer_commit(producer)
                         producer.advance()
                     tile_info_pipeline.consumer_wait(info_state)
-                    for j in cutlass.range_constexpr(5):
+                    for j in cutlass.range_constexpr(self.tile_info_size):
                         info[j] = sInfo[(j, info_state.index)]
                     tile_info_pipeline.consumer_release(info_state)
                     info_state.advance()
@@ -2196,14 +2285,18 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 pipeline.PipelineUserType.Producer, self.num_acc_stage
             )
 
+            overlap_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, 1
+            )
+
             tile_info_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_tile_stage
             )
 
             # Get the first tile info from pipeline (scheduler has filtered out tiles >= num_non_exiting_tiles)
-            tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+            tile_info = cute.make_rmem_tensor((self.tile_info_size,), cutlass.Int32)
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-            for idx in cutlass.range(5, unroll_full=True):
+            for idx in cutlass.range(self.tile_info_size, unroll_full=True):
                 tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
             cute.arch.fence_proxy(
@@ -2242,13 +2335,23 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 else:
                     acc_stage_index = acc_producer_state.index
 
+                uses_shared_columns = (
+                    self.combined_tiles
+                    and self.cta_tile_shape_mnk[1] == 256
+                    and ((acc_stage_index != 0) | (tile_info[4] > 240))
+                )
+                if is_leader_cta and uses_shared_columns:
+                    overlap.producer_acquire(overlap_producer_state)
+                    overlap_producer_state.advance()
                 tCtAcc = tCtAcc_base[(None, None, None, acc_stage_index)]
 
                 tCtSFB_mma = tCtSFB
                 if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 192):
                     # If this is an ODD tile, shift the TMEM start address for cta_tile_shape_n=192 case by two words
                     # (ignores first 64 columns of SFB)
-                    if cutlass.const_expr(self.swap_ab):
+                    # The combined regions start on full scale atoms, so
+                    # their half-atom selector follows the region-local tile index.
+                    if cutlass.const_expr(self.swap_ab and not self.combined_tiles):
                         odd_scale_atom = (
                             route_input_rows[mma_tile_coord_mnl[1]] % 128 == 64
                         )
@@ -2266,7 +2369,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 elif cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
                     # Input groups and global tile indices can have different
                     # parity: each expert's input starts on a 128-row atom.
-                    if cutlass.const_expr(self.swap_ab):
+                    if cutlass.const_expr(self.swap_ab and not self.combined_tiles):
                         scale_half = (route_input_rows[mma_tile_coord_mnl[1]] // 64) % 2
                     else:
                         scale_half = mma_tile_coord_mnl[1] % 2
@@ -2336,7 +2439,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 # Advance to next tile
                 #
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                for idx in cutlass.range(5, unroll_full=True):
+                for idx in cutlass.range(self.tile_info_size, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
                 cute.arch.fence_proxy(
@@ -2407,6 +2510,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 pipeline.PipelineUserType.Consumer, self.num_acc_stage
             )
 
+            overlap_consumer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, 1
+            )
+
             if cutlass.const_expr(not self.fuse_situ):
                 c_pipeline = None
                 # Threads/warps participating in tma store pipeline
@@ -2424,10 +2531,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             )
 
             # Get the first tile info
-            tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+            tile_info = cute.make_rmem_tensor((self.tile_info_size,), cutlass.Int32)
 
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-            for idx in cutlass.range(5, unroll_full=True):
+            for idx in cutlass.range(self.tile_info_size, unroll_full=True):
                 tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
             cute.arch.fence_proxy(
@@ -2508,6 +2615,13 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 else:
                     acc_stage_index = acc_consumer_state.index
 
+                uses_shared_columns = (
+                    self.combined_tiles
+                    and self.cta_tile_shape_mnk[1] == 256
+                    and ((acc_stage_index != 0) | (tile_info[4] > 240))
+                )
+                if cutlass.const_expr(self.combined_tiles):
+                    reverse_subtile = (acc_stage_index == 0) & uses_shared_columns
                 # Set tensor memory buffer for current tile
                 # (T2R, T2R_M, T2R_N, EPI_M, EPI_M)
                 tTR_tAcc = tTR_tAcc_base[
@@ -2544,7 +2658,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                     column = cutlass.Int64(tile_info[0]) * 64 + (epi_tidx % 2) * 32
                     for group_idx in cutlass.range(subtile_cnt):
                         real_group = group_idx
-                        if cutlass.const_expr(self.overlapping_accum):
+                        if cutlass.const_expr(
+                            self.combined_tiles or self.overlapping_accum
+                        ):
                             if reverse_subtile:
                                 real_group = subtile_cnt - 1 - group_idx
                         live_group = real_group * 64 < tile_info[4]
@@ -2571,11 +2687,23 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 num_bits_per_copy=128,
                             )
                             cute.copy(store_copy, store_source, store_target)
+                        if cutlass.const_expr(self.combined_tiles):
+                            last_group = subtile_cnt - 1
+                            if not reverse_subtile:
+                                last_group = (tile_info[4] - 1) // 64
+                            if group_idx == last_group:
+                                cute.arch.fence_view_async_tmem_load()
+                                acc_pipeline.consumer_release(acc_consumer_state)
                         if cutlass.const_expr(self.overlapping_accum):
                             if group_idx == self.iter_acc_early_release_in_epilogue:
                                 cute.arch.fence_view_async_tmem_load()
                                 acc_pipeline.consumer_release(acc_consumer_state)
                                 acc_consumer_state.advance()
+                        if uses_shared_columns:
+                            if group_idx == 0:
+                                cute.arch.fence_view_async_tmem_load()
+                                overlap.consumer_release(overlap_consumer_state)
+                                overlap_consumer_state.advance()
                         if live_group:
                             self.epilog_sync_barrier.arrive_and_wait()
                             row = (
@@ -2583,7 +2711,25 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 + real_group * 64
                                 + epi_tidx // 2
                             )
-                            if gather_indices[row] >= 0 and column < output_width:
+                            if cutlass.const_expr(self.offset_output_rows):
+                                if cutlass.const_expr(self.combined_tiles):
+                                    row += output_base_row
+                                else:
+                                    row += cutlass.Int64(output_row_offset[0])
+                            if cutlass.const_expr(self.combined_tiles):
+                                valid_row = (
+                                    real_group * 64 + epi_tidx // 2 < tile_info[5]
+                                )
+                            else:
+                                source_row = (
+                                    cutlass.Int64(route_input_rows[tile_info[1]])
+                                    + real_group * 64
+                                    + epi_tidx // 2
+                                )
+                                valid_row = cutlass.Boolean(False)
+                                if source_row < source_rows:
+                                    valid_row = gather_indices[source_row] >= 0
+                            if valid_row and column < output_width:
                                 for j in cutlass.range_constexpr(32):
                                     up_reg[j] = scratch[
                                         ((epi_tidx % 2) * 64 + j) * 68
@@ -2617,7 +2763,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                     )
                     for pair_idx in cutlass.range(subtile_cnt // 2):
                         real_pair = pair_idx
-                        if cutlass.const_expr(self.overlapping_accum):
+                        if cutlass.const_expr(
+                            self.combined_tiles or self.overlapping_accum
+                        ):
                             if reverse_subtile:
                                 real_pair = subtile_cnt // 2 - 1 - pair_idx
                         cute.copy(
@@ -2655,7 +2803,9 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         subtile_cnt, unroll_full=self.swap_ab
                     ):
                         real_subtile_idx = subtile_idx
-                        if cutlass.const_expr(self.overlapping_accum):
+                        if cutlass.const_expr(
+                            self.combined_tiles or self.overlapping_accum
+                        ):
                             if reverse_subtile:
                                 real_subtile_idx = (
                                     self.cta_tile_shape_mnk[1] // self.epi_tile_n
@@ -2681,11 +2831,24 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                             #
                             tTR_tAcc_mn = tTR_tAcc[(None, None, None, real_subtile_idx)]
                             cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+                        if cutlass.const_expr(self.combined_tiles):
+                            last_group = subtile_cnt - 1
+                            if cutlass.const_expr(self.mask_padding):
+                                if not reverse_subtile:
+                                    last_group = (tile_info[4] - 1) // self.epi_tile_n
+                            if subtile_idx == last_group:
+                                cute.arch.fence_view_async_tmem_load()
+                                acc_pipeline.consumer_release(acc_consumer_state)
                         if cutlass.const_expr(self.overlapping_accum):
                             if subtile_idx == self.iter_acc_early_release_in_epilogue:
                                 cute.arch.fence_view_async_tmem_load()
                                 acc_pipeline.consumer_release(acc_consumer_state)
                                 acc_consumer_state.advance()
+                        if uses_shared_columns:
+                            if subtile_idx == 0:
+                                cute.arch.fence_view_async_tmem_load()
+                                overlap.consumer_release(overlap_consumer_state)
+                                overlap_consumer_state.advance()
                         if valid_subtile:
                             #
                             # All MXFP4 weight scaling is carried by E8M0 blocks.
@@ -2729,14 +2892,15 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                    if cutlass.const_expr(not self.combined_tiles):
+                        acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
                 # Advance to next tile
                 #
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                for idx in cutlass.range(5, unroll_full=True):
+                for idx in cutlass.range(self.tile_info_size, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
                 cute.arch.fence_proxy(
@@ -2756,8 +2920,6 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             #
             if cutlass.const_expr(not self.fuse_situ):
                 c_pipeline.producer_tail()
-
-        griddepcontrol_launch_dependents()
 
     @cute.jit
     def _store_situ(
@@ -3219,6 +3381,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         route_input_rows_ptr: cute.Pointer,
         source_rows: cutlass.Int64,
         c_ptr: cute.Pointer,
+        output_row_offset_ptr: cute.Pointer,
+        output_capacity: cutlass.Int64,
         tile_idx_to_group_idx_ptr: cute.Pointer,
         num_non_exiting_tiles_ptr: cute.Pointer,
         m: cutlass.Int64,
@@ -3258,15 +3422,21 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             a_sf = cute.make_tensor(b_sf_ptr, cute.make_layout((1,)))
             b_sf = cute.make_tensor(a_sf_ptr, cute.make_layout((1,)))
             c = cute.make_tensor(
-                c_ptr, cute.make_ordered_layout((n, m, 1), order=(0, 1, 2))
+                c_ptr,
+                cute.make_ordered_layout((n, output_capacity, 1), order=(0, 1, 2)),
             )
         output_scales = cute.make_tensor(c_sf_ptr, cute.make_layout((m * n // 64,)))
         gather_rows = m if cutlass.const_expr(self.fuse_situ) else source_rows
         gather_indices = cute.make_tensor(
             gather_indices_ptr, cute.make_layout((gather_rows,))
         )
-        route_input_rows = cute.make_tensor(
-            route_input_rows_ptr, cute.make_layout((num_tiles,))
+        route_input_rows = None
+        if cutlass.const_expr(not self.combined_tiles):
+            route_input_rows = cute.make_tensor(
+                route_input_rows_ptr, cute.make_layout((num_tiles,))
+            )
+        output_row_offset = cute.make_tensor(
+            output_row_offset_ptr, cute.make_layout((1,))
         )
         tile_idx_to_group_idx = cute.make_tensor(
             tile_idx_to_group_idx_ptr, layout=cute.make_layout((num_tiles,))
@@ -3283,6 +3453,7 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             output_scales,
             gather_indices,
             route_input_rows,
+            output_row_offset,
             source_rows,
             tile_idx_to_group_idx,
             num_non_exiting_tiles,
@@ -3290,3 +3461,111 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             stream=stream,
             epilogue_op=epilogue_op,
         )
+
+
+class DynamicRouteTiles:
+    """Prepare four tile capacities and run them in one persistent cluster launch."""
+
+    def __init__(self, small, medium, narrow, wide):
+        self.geometries = (small, medium, narrow, wide)
+
+    @cute.jit
+    def wrapper(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        a_sf_ptr: cute.Pointer,
+        b_sf_ptr: cute.Pointer,
+        c_sf_ptr: cute.Pointer,
+        gather_indices_ptr: cute.Pointer,
+        source_rows: cutlass.Int64,
+        c_ptr: cute.Pointer,
+        output_row_offset_ptr: cute.Pointer,
+        output_capacity: cutlass.Int64,
+        tile_idx_to_group_idx_ptr: cute.Pointer,
+        num_non_exiting_tiles_ptr: cute.Pointer,
+        m: cutlass.Int64,
+        n: cutlass.Constexpr,
+        k: cutlass.Constexpr,
+        l: cutlass.Int64,  # noqa: E741
+        tile_size: cutlass.Constexpr,
+        scaling_vector_size: cutlass.Constexpr,
+        max_active_clusters: cutlass.Constexpr,
+        wide_ids: cute.Pointer,
+        small_ids: cute.Pointer,
+        mid_ids: cute.Pointer,
+        stream: cuda.CUstream,
+        epilogue_op: cutlass.Constexpr = lambda x: x,
+    ):
+        # Geometry order keeps the two short, bandwidth-limited passes together.
+        tables = (
+            (64, small_ids, 16, 20),
+            (128, mid_ids, 24, 28),
+            (192, tile_idx_to_group_idx_ptr, 0, 8),
+            (256, wide_ids, 4, 12),
+        )
+        phases = ()
+        smem_bytes = 0
+        for i in cutlass.range_constexpr(4):
+            capacity, ids, count_index, base_index = tables[i]
+            geometry = self.geometries[i]
+            phases += (
+                geometry.wrapper(
+                    a_ptr,
+                    b_ptr,
+                    a_sf_ptr,
+                    b_sf_ptr,
+                    c_sf_ptr,
+                    gather_indices_ptr,
+                    None,
+                    source_rows,
+                    c_ptr,
+                    num_non_exiting_tiles_ptr + base_index,
+                    output_capacity,
+                    ids,
+                    num_non_exiting_tiles_ptr + count_index,
+                    output_capacity // capacity * capacity,
+                    n,
+                    k,
+                    l,
+                    capacity,
+                    scaling_vector_size,
+                    max_active_clusters,
+                    stream,
+                    epilogue_op,
+                ),
+            )
+            smem_bytes = max(smem_bytes, geometry.shared_storage.size_in_bytes())
+        geometry = self.geometries[0]
+        count_indices = tuple(table[2] for table in tables)
+        self.kernel(
+            phases, num_non_exiting_tiles_ptr, count_indices, epilogue_op
+        ).launch(
+            grid=(*geometry.cluster_shape_mn, max_active_clusters),
+            block=(geometry.threads_per_cta, 1, 1),
+            cluster=(*geometry.cluster_shape_mn, 1),
+            smem=smem_bytes,
+            stream=stream,
+            min_blocks_per_mp=1,
+            use_pdl=geometry.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        phases: tuple,
+        counts: cute.Pointer,
+        count_indices: cutlass.Constexpr,
+        epilogue_op: cutlass.Constexpr,
+    ):
+        # The route counts belong to the current replay. Read them after the
+        # dependency wait so all CTAs make the same decision for each phase.
+        cute.arch.griddepcontrol_wait()
+        tile_counts = cute.make_tensor(counts, cute.make_layout((32,)))
+        for i in cutlass.range_constexpr(4):
+            if tile_counts[count_indices[i]] > 0:
+                self.geometries[i].device_pass(*phases[i], epilogue_op)
+                if cutlass.const_expr(i < 3):
+                    cute.arch.cluster_arrive()
+                    cute.arch.cluster_wait()
+        cute.arch.griddepcontrol_launch_dependents()

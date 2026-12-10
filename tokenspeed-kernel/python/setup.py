@@ -31,7 +31,8 @@ Dependency handling
 Dependencies are split by purpose:
 
 * requirements/<backend>.txt contains core build and runtime dependencies.
-* requirements/<backend>-thirdparty.txt contains external kernel packages.
+* requirements/<backend>-thirdparty.txt contains external packages built for
+  that backend, such as kernel libraries and Mooncake.
 
 Both files are combined into install_requires and recorded in wheel
 metadata. During a source or editable build, the native build step also
@@ -1160,6 +1161,9 @@ setup(
         "tokenspeed_kernel.ops.gemm._hipblaslt": ["configs/*.csv"],
         "tokenspeed_kernel.thirdparty.cuda": [
             "objs/**/*.so",
+            "csrc/full_vocab_scoring.cu",
+            "csrc/full_vocab_scoring_topk.cuh",
+            "csrc/full_vocab_scoring_LICENSE",
             "csrc/kimi3_router.cu",
             # Vendored FlashInfer/Cake Kimi-K3 front programs, JIT-built like the router.
             "csrc/kimi3_latent_front/*.cu",

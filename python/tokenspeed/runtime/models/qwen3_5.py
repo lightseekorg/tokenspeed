@@ -30,7 +30,9 @@ import torch
 import torch.nn as nn
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
+from tokenspeed_kernel.ops.gemm.cublaslt import warmup_gdn_projection
 from tokenspeed_kernel.ops.quantization import try_output_fp8_quant_pack
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from typing_extensions import override
 
@@ -51,6 +53,7 @@ from tokenspeed.runtime.layers.attention.linear.layernorm_gated import (
     RMSNorm as RMSNormGated,
 )
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 
 # Layers - Others
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
@@ -590,6 +593,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # BA is allocated on aux but consumed on main after the join.
             projected_states_ba.record_stream(main_stream)
             return projected_states_qkvz, projected_states_ba
+        if is_warming_up():
+            method = self.in_proj_qkvzba.quant_method
+            if (
+                isinstance(method, UnquantizedLinearMethod)
+                and not method.batch_invariant
+            ):
+                warmup_gdn_projection(projection_input, self.in_proj_qkvzba.weight)
         projected_all, _ = self.in_proj_qkvzba(projection_input)
         projected_states_qkvz, projected_states_ba = projected_all.split(
             [self._qkvz_dim, self._ba_dim], dim=-1

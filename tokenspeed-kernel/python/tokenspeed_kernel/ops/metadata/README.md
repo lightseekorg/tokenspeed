@@ -75,8 +75,24 @@ run a clamp and a copy or subtraction.
 # Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.
+On Ascend, int32 page tables select a registered `metadata / prepare_decode_tables`
+implementation (`npu_prepare_decode_tables` via `tokenspeed_kernel_npu` when
+`flash_ops` provides `custom::npu_prepare_decode_tables`, falling back to the
+Torch reference otherwise). Other non-CUDA devices call the Torch reference
+directly.
 The Torch implementation gathers each request's pages along its own table row,
 keeping page holes and padded requests zero. Positions and physical-slot
 arithmetic use int64; destinations retain their existing integer dtypes and
 storage addresses. Query width changes the columns gathered for each row and
 does not introduce per-request Python work.
+
+# Engram seed validation
+
+When Engram rebuilds a slot's accepted history, its device cache length must
+equal the snapshot position or be one token ahead. An existing accepted tail
+can be used at any position. The same Triton kernel on CUDA, ROCm and Ascend
+checks that condition while reading the three lookbacks and computes the hash
+IDs. Ascend uses unsigned integer remainder for the hash. GPUs use a
+precomputed reciprocal and a high multiply. Both implement exact integer
+modulo. An uncovered seed raises a device error which may surface at a later
+synchronization and invalidate the device context.

@@ -22,52 +22,19 @@
 """Muse Spark protocol selection, ownership, and changed-input graph replay."""
 
 import re
-import socket
 import traceback
 from functools import partial
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+from iris_dist_utils import get_open_port, skip_if_unsupported, spawn_and_collect
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import polling_cycles, votes_with_subgroup_mask
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_cdna4, reason="Muse Iris fusions require gfx950"
 )
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip(f"CUDA/ROCm is required for {reason_prefix}")
-    if world_size > torch.cuda.device_count():
-        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    if not current_platform().is_amd:
-        pytest.skip(f"{reason_prefix} only targets AMD ROCm")
-    try:
-        import iris  # noqa: F401
-    except ImportError:
-        pytest.skip("iris is not installed")
-
-
-def _spawn_and_collect(worker_fn, args, world_size: int) -> None:
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        worker_fn,
-        args=args + (error_dict,),
-        nprocs=world_size,
-        join=True,
-    )
-
-    if error_dict:
-        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
 def _communication_worker(rank, world_size, port, check, backend, error_dict):
@@ -294,9 +261,9 @@ def _check_all_reduce_routed_rmsnorm_sum(state, rank, world_size, device):
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_iris_column_all_gather(world_size):
     """Concatenate model-shaped TP4/TP8 hidden shards with the Gluon transport."""
-    _skip_if_unsupported(world_size, "Iris inner all-gather tests")
-    port = _get_open_port()
-    _spawn_and_collect(
+    skip_if_unsupported(world_size, "Iris inner all-gather tests")
+    port = get_open_port()
+    spawn_and_collect(
         _communication_worker,
         (world_size, port, _column_all_gather_worker, "gloo"),
         world_size,
@@ -353,9 +320,9 @@ def _lamport_gather_rmsnorm_worker(rank, world_size, device):
 @pytest.mark.parametrize("world_size", [4, 8])
 def test_iris_lamport_gather_rmsnorm_matches_affine_rmsnorm(world_size):
     """The fused gather + RMSNorm is affine_rmsnorm of the gathered rows."""
-    _skip_if_unsupported(world_size, "Iris gather + RMSNorm tests")
-    port = _get_open_port()
-    _spawn_and_collect(
+    skip_if_unsupported(world_size, "Iris gather + RMSNorm tests")
+    port = get_open_port()
+    spawn_and_collect(
         _communication_worker,
         (world_size, port, _lamport_gather_rmsnorm_worker, "gloo"),
         world_size,
@@ -819,10 +786,10 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
 
 
 def test_muse_twoshot_boundary_matches_unfused():
-    _skip_if_unsupported(4, "Muse fused two-shot boundary")
-    _spawn_and_collect(
+    skip_if_unsupported(4, "Muse fused two-shot boundary")
+    spawn_and_collect(
         _communication_worker,
-        (4, _get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
+        (4, get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
         4,
     )
 
@@ -2916,32 +2883,52 @@ def _muse_int8_block16_payload_worker(rank, world_size, device):
             )
         source = state.acquire_owned_qkvg_output(rows)
         x = payload(source.shape[0], 18432)
-        source.copy_(x)
-        got = state.all_to_all_transpose_qkvg(source, rows, payload="int8-block16")
-        source.copy_(_int8_block16_round_trip(x))
-        want = state.all_to_all_transpose_qkvg(source, rows, payload="bf16")
-        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
-            "all-to-all",
-            rows,
-            int((got.view(torch.int16) != want.view(torch.int16)).sum()),
-        )
         positions = torch.arange(rows, device=device)
         cache = torch.randn(rows, 64, device=device, generator=generator)
-        source.copy_(x)
-        got = state.all_to_all_transpose_qkvg_norm_rope(
-            source, rows, positions, cache, 1e-6, 0.125, payload="int8-block16"
-        )
-        source.copy_(_int8_block16_round_trip(x))
-        want = state.all_to_all_transpose_qkvg_norm_rope(
-            source, rows, positions, cache, 1e-6, 0.125, payload="bf16"
-        )
-        for part, actual, expected in zip("qkvg", got, want):
-            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
-                "fused all-to-all",
-                part,
-                rows,
-                int((actual.view(torch.int16) != expected.view(torch.int16)).sum()),
+        # Without the gate the exchanges read only each bundle's Q/K/V.
+        for gate in (True, False):
+            source.copy_(x)
+            got = state.all_to_all_transpose_qkvg(
+                source, rows, payload="int8-block16", gate=gate
             )
+            source.copy_(_int8_block16_round_trip(x))
+            want = state.all_to_all_transpose_qkvg(
+                source, rows, payload="bf16", gate=gate
+            )
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (
+                "all-to-all",
+                rows,
+                gate,
+                int((got.view(torch.int16) != want.view(torch.int16)).sum()),
+            )
+            source.copy_(x)
+            got = state.all_to_all_transpose_qkvg_norm_rope(
+                source,
+                rows,
+                positions,
+                cache,
+                1e-6,
+                0.125,
+                payload="int8-block16",
+                gate=gate,
+            )
+            source.copy_(_int8_block16_round_trip(x))
+            want = state.all_to_all_transpose_qkvg_norm_rope(
+                source, rows, positions, cache, 1e-6, 0.125, payload="bf16", gate=gate
+            )
+            assert (got[3] is None) == (want[3] is None) == (not gate)
+            for part, actual, expected in zip("qkv", got, want):
+                assert torch.equal(
+                    actual.view(torch.int16), expected.view(torch.int16)
+                ), (
+                    "fused all-to-all",
+                    part,
+                    rows,
+                    gate,
+                    int((actual.view(torch.int16) != expected.view(torch.int16)).sum()),
+                )
+            if gate:
+                assert torch.equal(got[3].view(torch.int16), want[3].view(torch.int16))
 
     # Owned rows from the smallest owned-row round, with ragged last owners.
     check(193)
@@ -3834,12 +3821,12 @@ _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"
     ],
 )
 def test_muse_collective_replay(check, backend, world_size):
-    _skip_if_unsupported(world_size, "Muse collective replay")
+    skip_if_unsupported(world_size, "Muse collective replay")
     if not current_platform().is_cdna4:
         pytest.skip("Muse collectives require CDNA4")
-    _spawn_and_collect(
+    spawn_and_collect(
         _communication_worker,
-        (world_size, _get_open_port(), check, backend),
+        (world_size, get_open_port(), check, backend),
         world_size,
     )
 
