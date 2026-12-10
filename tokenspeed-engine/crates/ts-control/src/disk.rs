@@ -343,11 +343,15 @@ impl Agreement {
     }
 }
 
+/// Peer push staging source: executor, disk layout, staging ring, slot size, and reserved pack slots.
+pub type DiskPushSource = (Arc<Executor>, HostLayout, Arc<Memory>, usize, usize);
+
 /// This rank's Disk tier: the executor and the replica's agreement.
 pub struct DiskTier {
     /// Shared with the rank's peer pushes, which read into `ring`.
     executor: Arc<Executor>,
     ring: Option<Arc<Memory>>,
+    push_pack_slots: usize,
     host: HostBuffer,
     host_owner: Option<Arc<dyn Any + Send + Sync>>,
     host_layout: HostLayout,
@@ -408,11 +412,10 @@ impl DiskTier {
             )));
         }
         let file = DiskFile::create(&settings.file, settings.file_bytes)?;
-        let ring = (settings.push_ring_bytes > 0)
-            .then(|| {
-                let slot = push_slot_bytes(&settings.host_layout);
-                Memory::map(settings.push_ring_bytes.div_ceil(slot) * slot)
-            })
+        let slot_bytes = push_slot_bytes(&settings.host_layout);
+        let (ring_bytes, push_pack_slots) = staging_plan(slot_bytes, settings.push_ring_bytes)?;
+        let ring = (ring_bytes > 0)
+            .then(|| Memory::map(ring_bytes))
             .transpose()
             .map_err(|error| DiskError::Settings(format!("the push staging ring: {error}")))?
             .map(Arc::new);
@@ -434,6 +437,7 @@ impl DiskTier {
         Ok(Self {
             executor,
             ring,
+            push_pack_slots,
             host,
             host_owner: Some(settings.host_owner.clone()),
             host_layout: settings.host_layout.clone(),
@@ -672,14 +676,15 @@ impl DiskTier {
     }
 
     /// What this rank's peer pushes read from: the executor, the file's
-    /// layout, the staging ring and its slot size. None without a ring.
-    pub fn push_source(&self) -> Option<(Arc<Executor>, HostLayout, Arc<Memory>, usize)> {
+    /// layout, the staging ring, its slot size and reserved pack slots. None without a ring.
+    pub fn push_source(&self) -> Option<DiskPushSource> {
         self.ring.as_ref().map(|ring| {
             (
                 self.executor.clone(),
                 self.disk_layout.clone(),
                 ring.clone(),
                 push_slot_bytes(&self.host_layout),
+                self.push_pack_slots,
             )
         })
     }
@@ -720,8 +725,41 @@ impl Drop for DiskTier {
     }
 }
 
+fn staging_plan(slot_bytes: usize, requested_bytes: usize) -> Result<(usize, usize), DiskError> {
+    let coalesce = !std::env::var("TOKENSPEED_PEER_PUSH_COALESCE")
+        .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"));
+    staging_plan_with_coalesce(slot_bytes, requested_bytes, coalesce)
+}
+
+fn staging_plan_with_coalesce(
+    slot_bytes: usize,
+    requested_bytes: usize,
+    coalesce: bool,
+) -> Result<(usize, usize), DiskError> {
+    if requested_bytes == 0 {
+        return Ok((0, 0));
+    }
+    let requested_slots = requested_bytes.div_ceil(slot_bytes);
+    let (total_slots, pack_slots) = if !coalesce {
+        (requested_slots, 0)
+    } else if requested_slots == 1 {
+        // Minimum ring when coalescing is enabled: 1 read slot + 1 pack slot.
+        (2, 1)
+    } else {
+        // Carve pack slots out of the configured budget so mapped+registered
+        // staging memory stays within `requested_bytes` (rounded to whole
+        // slots), keeping at least as many read slots as pack slots.
+        let pack_slots = (requested_slots / 2).min(crate::peer::push::MAX_PUSH_WORKERS);
+        (requested_slots, pack_slots)
+    };
+    let ring_bytes = total_slots
+        .checked_mul(slot_bytes)
+        .ok_or_else(|| DiskError::Settings("peer staging ring size overflows".to_owned()))?;
+    Ok((ring_bytes, pack_slots))
+}
+
 /// A push staging slot: the largest block, already a multiple of the
-/// direct-I/O alignment (`DiskTier::start` checks).
+/// direct-I/O alignment (`DiskTier::start` checks), capped at one sub-chunk.
 fn push_slot_bytes(layout: &HostLayout) -> usize {
     layout
         .groups
@@ -729,7 +767,7 @@ fn push_slot_bytes(layout: &HostLayout) -> usize {
         .map(|group| group.block_bytes)
         .max()
         .unwrap_or(ALIGNMENT)
-        .max(ALIGNMENT)
+        .clamp(ALIGNMENT, crate::peer::push::PUSH_SUBCHUNK_BYTES)
 }
 
 /// The scheduler's Disk observations, as metrics.
@@ -1104,7 +1142,7 @@ mod tests {
         use std::sync::mpsc;
 
         let (mut tier, _file, host) = sharded_tier(ALIGNMENT);
-        let (executor, _, ring, _) = tier.push_source().unwrap();
+        let (executor, _, ring, _, _) = tier.push_source().unwrap();
         let host_buffer = Arc::downgrade(&host);
         let staging_buffer = Arc::downgrade(&ring);
         let (entered, running) = mpsc::channel();
@@ -1267,5 +1305,59 @@ mod tests {
                 quarantined: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn staging_plan_respects_budget_and_pack_slot_minimums() {
+        let slot = crate::peer::push::PUSH_SUBCHUNK_BYTES;
+        let max_pack = crate::peer::push::MAX_PUSH_WORKERS;
+
+        assert_eq!(staging_plan_with_coalesce(slot, 0, true).unwrap(), (0, 0));
+        assert_eq!(staging_plan_with_coalesce(slot, 0, false).unwrap(), (0, 0));
+
+        // 1-slot budget keeps the minimum 1 read + 1 pack slot when coalescing.
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 1, true).unwrap(),
+            (2 * slot, 1)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, slot, true).unwrap(),
+            (2 * slot, 1)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, slot, false).unwrap(),
+            (slot, 0)
+        );
+
+        // >= 2 slots carve pack slots from the configured budget without exceeding it.
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 2 * slot, true).unwrap(),
+            (2 * slot, 1)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 3 * slot, true).unwrap(),
+            (3 * slot, 1)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 4 * slot, true).unwrap(),
+            (4 * slot, 2)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 32 * slot, true).unwrap(),
+            (32 * slot, max_pack)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 128 * slot, true).unwrap(),
+            (128 * slot, max_pack)
+        );
+        assert_eq!(
+            staging_plan_with_coalesce(slot, 128 * slot, false).unwrap(),
+            (128 * slot, 0)
+        );
+
+        assert!(matches!(
+            staging_plan_with_coalesce(ALIGNMENT, usize::MAX, true),
+            Err(DiskError::Settings(_))
+        ));
     }
 }

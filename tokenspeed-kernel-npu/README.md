@@ -238,13 +238,15 @@ interleaved rows.
 V4.1 routes text tokens from BF16 hidden states using DeepGEMM-Ascend
 MegaGate. The expert correction bias affects selection. Expert outputs use
 the six selected unbiased scores after normalization and routing scale.
-Uniform routing benchmarks compute gate logits with a BF16 GEMM and then
-apply TokenSpeed's existing simulated routing distribution.
+Prefill benchmarks can also request native random routing from MegaGate.
+The [MoE operator documentation](../tokenspeed-kernel/python/tokenspeed_kernel/ops/moe/README.md#ascend-950-megamoe-inputs)
+describes its mask, output buffers and how to select it.
 
 The native shifted mHC operator combines the previous sublayer output with
 its residual and computes the next layer's mixture coefficients. The attention
 handoff can also return group-32 FP8 activations and packed scales for the
-Q/KV projection. The FFN handoff consumes BF16 activations.
+Q/KV projection. During prefill the FFN handoff can write BF16 for the
+router and group-32 FP8 activations and scales into MegaMoE's input buffers.
 
 On ratio-2 KV source layers, the compressor and index head weights share a
 BF16 GEMM when both consume all the same rows. The two compressor outputs
