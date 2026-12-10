@@ -728,8 +728,12 @@ private:
             FatalCheck(slot < parent.slots && !parent.SlotOccupied(static_cast<std::size_t>(slot)),
                        "independent page must be free");
             using Control = internal_cache_block_ref::CacheBlockControl;
+            if (allocation_generation_ == std::numeric_limits<std::uint64_t>::max()) {
+                throw std::overflow_error("cache allocation generation exhausted");
+            }
             void* storage = control_memory_.allocate(sizeof(Control), alignof(Control));
-            auto* control = new (storage) Control(*this, CacheBlockLocation{pages.location_parent, slot});
+            auto* control =
+                new (storage) Control(*this, CacheBlockLocation{pages.location_parent, slot}, ++allocation_generation_);
             if (recycled) {
                 pages.recycled.pop_back();
             } else {
