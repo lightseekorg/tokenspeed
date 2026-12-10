@@ -491,7 +491,9 @@ def test_row_sharded_moe_tail_skips_iris_import_on_other_platform(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        mod, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        mod,
+        "current_platform",
+        lambda: SimpleNamespace(is_cdna4=False, is_cdna5=False),
     )
     monkeypatch.setitem(
         sys.modules, "tokenspeed_kernel.ops.communication.iris", SimpleNamespace()
