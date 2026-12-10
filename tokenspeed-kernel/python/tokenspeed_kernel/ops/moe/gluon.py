@@ -20,10 +20,11 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -426,6 +427,8 @@ if platform.is_amd:
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
             "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -544,6 +547,8 @@ if platform.is_amd:
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
             "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -675,6 +680,8 @@ if platform.is_amd:
             "top_k": frozenset(range(1, 17)),
             "routing_kind": frozenset({"bias"}),
             "score_function": frozenset({"sigmoid"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -3365,7 +3372,6 @@ if platform.is_amd:
 
 # TokenSpeed adapter for the vendored Gluon Petit MegaMoE kernels.
 
-_MAX_TOKENS_PER_RANK = 1024
 _GPT_OSS_SWIGLU_ALPHA = 1.702
 _GPT_OSS_SWIGLU_LIMIT = 7.0
 _GPT_OSS_SWIGLU_BETA = 1.0
@@ -3483,6 +3489,93 @@ class _GluonPetitState:
     w2_bias: torch.Tensor | None
 
 
+def _megamoe_config(
+    profile: _Profile, world_size: int, max_tokens_per_rank: int
+) -> Any:
+    petit_kernel = _import_petit_kernel()
+    return petit_kernel.MegaMoeConfig(
+        world_size=world_size,
+        num_experts=profile.num_experts,
+        topk=profile.top_k,
+        model_dim=profile.model_dim,
+        activation=petit_kernel.MegaMoeActivation.mxfp4,
+        # Petit's SiTU variant hard-codes Kimi K3's beta=4 and linear_beta=25.
+        activation_function=(
+            petit_kernel.MegaMoeActivationFunction.kimi_situ
+            if profile.name == _KIMI_K3_PROFILE.name
+            else petit_kernel.MegaMoeActivationFunction(profile.activation)
+        ),
+        stages=petit_kernel.MegaMoeStages.two_stage,
+        inter_dim=profile.inter_dim,
+        has_bias=profile.has_bias,
+        max_tokens_per_rank=max_tokens_per_rank,
+    )
+
+
+@functools.cache
+def _largest_max_tokens_per_rank(profile: _Profile, world_size: int) -> int:
+    """Largest per-rank capacity whose workspace fits, or 0 if none does."""
+    petit_kernel = _import_petit_kernel()
+
+    def fits(tokens: int) -> bool:
+        try:
+            _megamoe_config(profile, world_size, tokens)
+        except petit_kernel.ops.MegaMoeWorkspaceTooLarge:
+            return False
+        return True
+
+    block = petit_kernel.MEGA_MOE_SORTED_TOKEN_BLOCK
+    limit = petit_kernel.MEGA_MOE_MAX_TOKENS_PER_RANK
+    # Invariant: low fits (or is 0), and high does not or is past the largest
+    # encodable capacity; both are block multiples.
+    low, high = 0, block
+    while high <= limit and fits(high):
+        low, high = high, high * 2
+    high = min(high, limit + block)
+    while high - low > block:
+        middle = (low + high) // 2 // block * block
+        low, high = (middle, high) if fits(middle) else (low, middle)
+    return low
+
+
+class GluonPetitCapacity(NamedTuple):
+    """The largest workspace Gluon Petit fits for one MoE shape and EP size.
+
+    Attributes:
+        profile: Name of the Petit profile that serves the shape, such as
+            ``"dsv41_flash"``.
+        max_tokens_per_rank: Most tokens one rank may send per call, a
+            multiple of Petit's 32-row sorted-token block.
+    """
+
+    profile: str
+    max_tokens_per_rank: int
+
+
+def gluon_petit_capacity(
+    num_experts: int, top_k: int, hidden_size: int, intermediate_size: int, ep_size: int
+) -> GluonPetitCapacity | None:
+    """Largest per-rank token capacity Petit fits for a MoE layer of this shape.
+
+    Args:
+        num_experts: Routed experts per MoE layer, across all EP ranks.
+        top_k: Routed experts each token is sent to.
+        hidden_size: Width of the routed experts' input and output rows.
+        intermediate_size: Each routed expert's logical intermediate width.
+        ep_size: Expert-parallel world size the workspace spans.
+
+    Returns:
+        The serving profile and its largest per-rank capacity, or None when no
+        Petit profile serves the shape at ``ep_size``.
+    """
+    profile = _profile_for(num_experts, top_k, hidden_size, intermediate_size)
+    if profile is None or ep_size not in profile.world_sizes:
+        return None
+    return GluonPetitCapacity(
+        profile.name, _largest_max_tokens_per_rank(profile, ep_size)
+    )
+
+
 def _release_parameter(module: torch.nn.Module, name: str) -> None:
     if name in module._parameters:
         module.register_parameter(name, None)
@@ -3537,9 +3630,11 @@ def _pad_gate_up_pair(
     ), padded_scale.reshape(experts, 2 * profile.inter_dim, -1)
 
 
-def _validate_layer(w: torch.nn.Module) -> _Profile:
-    geometry = (w.num_experts, w.top_k, w.hidden_size, w.intermediate_size)
-    profile = next(
+def _profile_for(
+    num_experts: int, top_k: int, hidden_size: int, intermediate_size: int
+) -> _Profile | None:
+    geometry = (num_experts, top_k, hidden_size, intermediate_size)
+    return next(
         (
             candidate
             for candidate in _PROFILES
@@ -3553,6 +3648,10 @@ def _validate_layer(w: torch.nn.Module) -> _Profile:
         ),
         None,
     )
+
+
+def _validate_layer(w: torch.nn.Module) -> _Profile:
+    profile = _profile_for(w.num_experts, w.top_k, w.hidden_size, w.intermediate_size)
     if profile is None:
         raise ValueError(
             f"Unsupported Gluon Petit MegaMoE geometry: "
@@ -3643,6 +3742,8 @@ class _Workspace:
     config: Any
     heap: Any
     inputs: Any
+    # Whether every kernel variant this rank can launch has been compiled.
+    variants_compiled: bool = False
 
 
 _workspace_cache: dict[tuple[int, _Profile], _Workspace] = {}
@@ -3653,11 +3754,13 @@ def _workspace_key(device: torch.device, profile: _Profile) -> tuple[int, _Profi
     return index, profile
 
 
-def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
+def _build_workspace(
+    device: torch.device, profile: _Profile, max_tokens_per_rank: int
+) -> None:
+    """Build and cache this rank's workspace for ``profile`` once per process."""
     key = _workspace_key(device, profile)
-    workspace = _workspace_cache.get(key)
-    if workspace is not None:
-        return workspace
+    if key in _workspace_cache:
+        return
     if not dist.is_initialized():
         raise RuntimeError(
             "Gluon Petit MegaMoE requires torch.distributed initialization"
@@ -3669,28 +3772,46 @@ def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
             f"{_join_sizes(profile.world_sizes)} for {profile.name}; got {world_size}"
         )
 
-    petit_kernel = _import_petit_kernel()
-    config = petit_kernel.MegaMoeConfig(
-        world_size=world_size,
-        num_experts=profile.num_experts,
-        topk=profile.top_k,
-        model_dim=profile.model_dim,
-        activation=petit_kernel.MegaMoeActivation.mxfp4,
-        # Petit's SiTU variant hard-codes Kimi K3's beta=4 and linear_beta=25.
-        activation_function=(
-            petit_kernel.MegaMoeActivationFunction.kimi_situ
-            if profile.name == _KIMI_K3_PROFILE.name
-            else petit_kernel.MegaMoeActivationFunction(profile.activation)
-        ),
-        stages=petit_kernel.MegaMoeStages.two_stage,
-        inter_dim=profile.inter_dim,
-        has_bias=profile.has_bias,
+    largest = _largest_max_tokens_per_rank(profile, world_size)
+    if max_tokens_per_rank > largest:
+        raise ValueError(
+            f"Gluon Petit MegaMoE fits at most {largest} tokens per rank for "
+            f"{profile.name} at EP{world_size}; got {max_tokens_per_rank} (set "
+            "the server's --chunked-prefill-size to at most that)"
+        )
+    config = _megamoe_config(profile, world_size, max_tokens_per_rank)
+    heap = _import_petit_kernel().create_vmm_symmetric_heap(world_size)
+    inputs = config.input_views(heap, max_tokens_per_rank)
+    _workspace_cache[key] = _Workspace(config=config, heap=heap, inputs=inputs)
+
+
+def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
+    return _workspace_cache[_workspace_key(device, profile)]
+
+
+def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
+    """Compile every Petit kernel variant one rank can launch, once per workspace.
+
+    A launch compiles a kernel per producer geometry, stage-1 tile and Triton
+    class of the rank's row count. Only the counts startup forwards reach were
+    compiled before, so a later count in a new class (e.g. an 848-row prefill
+    tail at EP4, the m64/w4 tile) compiled for 14-28 s inside a serving step
+    while the peers spun in the collective. Compiling launches nothing, so the
+    ranks need not call it together.
+    """
+    if workspace.variants_compiled:
+        return
+    workspace.config.compile_variants(
+        workspace.heap,
+        state.w13_weight,
+        state.w2_weight,
+        state.w13_scale,
+        state.w2_scale,
+        w13_bias=state.w13_bias,
+        w2_bias=state.w2_bias,
+        inputs=workspace.inputs,
     )
-    heap = petit_kernel.create_vmm_symmetric_heap(world_size)
-    inputs = config.input_views(heap, _MAX_TOKENS_PER_RANK)
-    workspace = _Workspace(config=config, heap=heap, inputs=inputs)
-    _workspace_cache[key] = workspace
-    return workspace
+    workspace.variants_compiled = True
 
 
 def _slice_inputs(inputs: Any, num_tokens: int) -> Any:
@@ -3707,13 +3828,19 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
     """Repack loaded serialized MXFP4 expert weights for Gluon Petit.
 
     Args:
-        plan: Selected TokenSpeed MoE plan. Petit needs no extra plan fields.
+        plan: Selected TokenSpeed MoE plan; ``persistent_max_num_tokens_per_gpu``
+            is the most tokens one rank sends per call and sizes the workspace.
         w: MoE layer whose loaded weights are replaced with Petit layouts.
     """
-    del plan
+    max_num_tokens = plan.get("persistent_max_num_tokens_per_gpu")
+    if max_num_tokens is None or max_num_tokens <= 0:
+        raise ValueError(
+            "Gluon Petit MegaMoE requires persistent_max_num_tokens_per_gpu"
+        )
     profile = _validate_layer(w)
-    _get_workspace(w.w13_weight.device, profile)
     petit_kernel = _import_petit_kernel()
+    block = petit_kernel.MEGA_MOE_SORTED_TOKEN_BLOCK
+    _build_workspace(w.w13_weight.device, profile, -(-max_num_tokens // block) * block)
 
     w13 = w.w13_weight.detach().contiguous()
     s13 = w.w13_weight_scale.detach().contiguous()
@@ -3810,6 +3937,7 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
         "supports_all_to_all_ep": frozenset({True}),
         "a2a_backend": frozenset({"gluon_petit"}),
         "ep_size": GLUON_PETIT_WORLD_SIZES,
+        "persistent_workspace": frozenset({True}),
         "ispp_alignment": frozenset({1}),
         "internal_activation_dtype": frozenset({"mxfp4"}),
         "supports_bias": frozenset({True}),
@@ -3840,7 +3968,8 @@ def gluon_petit_mxfp4_megamoe_apply(
         topk_weights: Precomputed route weights for every local token.
         topk_ids: Precomputed global expert ids for every local token.
         num_tokens_global: Unused global token-count hint.
-        max_num_tokens_per_gpu: Largest local token count in this collective.
+        max_num_tokens_per_gpu: Unused; the workspace is sized for the
+            server's largest per-rank batch.
         do_finalize: Whether to produce the combined output. If ``False``,
             every local token's routes return to this rank unweighted and
             unsummed.
@@ -3855,27 +3984,24 @@ def gluon_petit_mxfp4_megamoe_apply(
         ``[local_tokens, top_k, model_dim]`` in ``topk_ids`` order, so no
         permute map is returned.
     """
-    del plan, router_logits, num_tokens_global, enable_pdl, low_latency
+    del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
+    del enable_pdl, low_latency
     if topk_weights is None or topk_ids is None:
         raise ValueError(
             "Gluon Petit MegaMoE requires precomputed top-k ids and weights"
         )
-    if (
-        max_num_tokens_per_gpu is not None
-        and max_num_tokens_per_gpu > _MAX_TOKENS_PER_RANK
-    ):
-        raise ValueError(
-            "Gluon Petit MegaMoE per-rank token count exceeds its 1024-token capacity"
-        )
     num_tokens = int(x.shape[0])
-    if num_tokens > _MAX_TOKENS_PER_RANK:
-        raise ValueError(
-            "Gluon Petit MegaMoE received more than 1024 tokens on one rank"
-        )
 
     state = w._moe_backend_state
     profile = state.profile
     workspace = _get_workspace(x.device, profile)
+    if num_tokens > workspace.config.max_tokens_per_rank:
+        raise ValueError(
+            f"Gluon Petit MegaMoE received {num_tokens} tokens on one rank; its "
+            f"workspace holds {workspace.config.max_tokens_per_rank}"
+        )
+    if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+        _compile_variants(state, workspace)
     inputs = _slice_inputs(workspace.inputs, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)

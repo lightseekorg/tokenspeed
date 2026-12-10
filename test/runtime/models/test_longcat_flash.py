@@ -485,7 +485,8 @@ def _fake_comm_ops(rank: int, gathers: list | None = None) -> dict:
     def all_reduce(tensor, group, **_):
         return tensor
 
-    def token_all_gather(tensor, group, scattered_num_tokens):
+    def token_all_gather(tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         slot = group.index(rank)
         assert tensor.shape[0] == scattered_num_tokens[slot]
         if gathers is not None:

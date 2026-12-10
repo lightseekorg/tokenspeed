@@ -215,6 +215,7 @@ def _scheduled_batch():
         prefix_cache_evict_policy="lru",
         prefix_cache_gds_prefill_cost=None,
         prefix_cache_gds_disk_block_costs=(),
+        evict_host_tail_checkpoints_first=False,
         num_device_pages=_PAGES,
         max_scheduled_tokens=64,
         max_batch_size=2,
@@ -407,3 +408,57 @@ def test_binding_reports_the_slots_that_change_admission(device):
     assert states.bind_stop_criteria([1, 5], [0, 3], [criteria, criteria]).tolist() == [
         3
     ]
+
+
+@pytest.mark.parametrize(
+    ("target_device", "pin_available", "expected_pin"),
+    [
+        ("cpu", True, False),
+        ("xpu:0", True, True),
+        ("xpu:0", False, False),
+    ],
+)
+def test_bind_stop_criteria_pin_memory_follows_accelerator_availability(
+    monkeypatch, target_device, pin_available, expected_pin
+):
+    from tokenspeed.runtime.execution import runtime_states as rs_module
+    from tokenspeed.runtime.utils import common as common_module
+
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: pin_available)
+    else:
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: pin_available)
+    assert common_module.is_pin_memory_available() is pin_available
+
+    states = RuntimeStates(4, 32, 32, 1, "cpu")
+    states.device = target_device
+    observed_pins: list[bool] = []
+    orig_tensor = torch.tensor
+    orig_full = torch.full
+    orig_empty = torch.empty
+    orig_to = torch.Tensor.to
+
+    def _record(fn):
+        def _wrapped(*args, **kwargs):
+            if "pin_memory" in kwargs:
+                observed_pins.append(bool(kwargs["pin_memory"]))
+                kwargs = {**kwargs, "pin_memory": False}
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    def _fake_to(self, *args, **kwargs):
+        if args and args[0] == target_device:
+            args = ("cpu", *args[1:])
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(rs_module.torch, "tensor", _record(orig_tensor))
+    monkeypatch.setattr(rs_module.torch, "full", _record(orig_full))
+    monkeypatch.setattr(rs_module.torch, "empty", _record(orig_empty))
+    monkeypatch.setattr(torch.Tensor, "to", _fake_to)
+
+    slots = states.bind_stop_criteria([10], [2], [StopCriteria((5, 7), 12)])
+    assert slots.tolist() == [2]
+    assert observed_pins == [expected_pin, expected_pin, expected_pin]
+    assert states.stop_token_ids[2, :2].tolist() == [5, 7]
+    assert states.token_limits[2].item() == 12

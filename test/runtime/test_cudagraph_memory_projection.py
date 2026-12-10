@@ -36,7 +36,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 from runtime.cache_pool_test_utils import make_mha_pool_for_groups  # noqa: E402
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=10, suite="runtime-1gpu", exclusive_gpu="measures device-wide free memory"
+)
 
 from tokenspeed.runtime.execution import cudagraph_memory  # noqa: E402
 from tokenspeed.runtime.execution import memory_delta  # noqa: E402
@@ -46,6 +48,8 @@ from tokenspeed.runtime.execution.cudagraph_memory import (  # noqa: E402
     CapturedLadder,
     _ladders,
     estimate_cudagraph_memory,
+    graph_samples,
+    ladder_from_plan,
     probe_cudagraph_memory,
     reserve_and_rebind,
 )
@@ -57,6 +61,9 @@ from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E
 from tokenspeed.runtime.layers.attention import utils as attn_utils  # noqa: E402
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
     CacheGroupSpec,
+)
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
 )
 
 MIB = 1 << 20
@@ -79,6 +86,7 @@ def test_the_observer_brackets_each_window_on_the_device_it_was_given() -> None:
         synchronize=_on_gpu_2("sync"),
         empty_cache=lambda: order.append("empty"),
         mem_get_info=_on_gpu_2("read", lambda: (next(readings), 2000)),
+        memory_snapshot=lambda: [],
     )
     observer = DriverMemoryDeltaObserver(device, 2)
     with mock.patch.object(memory_delta.gc, "collect", lambda: order.append("gc")):
@@ -87,12 +95,37 @@ def test_the_observer_brackets_each_window_on_the_device_it_was_given() -> None:
                 pass
 
     assert observer.samples["phase"] == [100, 50]
+    assert observer.default_pool_samples["phase"] == [0, 0]
     # Collecting after empty_cache biases every delta down.
     assert order == ["sync", "gc", "empty", "read"] * 4
 
     with NULL_MEMORY_DELTA_OBSERVER.measure("decode"):
         pass
     assert NULL_MEMORY_DELTA_OBSERVER.samples == {}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_the_observer_tells_default_pool_blocks_from_graph_memory() -> None:
+    device = torch.cuda.current_device()
+    torch.empty(1, device="cuda")
+    observer = DriverMemoryDeltaObserver(torch.cuda, device)
+
+    # An eager block a region leaves live holds its default-pool segment.
+    with observer.measure("eager"):
+        kept = torch.empty(64 * MIB, dtype=torch.uint8, device="cuda")
+    with observer.measure("eager"):
+        del kept
+    assert observer.default_pool_samples["eager"] == [64 * MIB, -64 * MIB]
+    assert observer.samples["eager"][0] >= 64 * MIB
+
+    # A capture's own pool is graph memory: the driver sees it, the default pool does not.
+    graph = torch.cuda.CUDAGraph()
+    with observer.measure("graph"):
+        with torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()):
+            torch.empty(64 * MIB, dtype=torch.uint8, device="cuda").fill_(1)
+    assert observer.default_pool_samples["graph"] == [0]
+    assert observer.samples["graph"][0] >= 64 * MIB
+    graph.reset()
 
 
 def _top(count, sampled):
@@ -322,18 +355,124 @@ def test_the_projection_refuses_samples_the_capture_cannot_produce(
         estimate_cudagraph_memory(samples, ladders)
 
 
-def _probe(samples, ladders, *, world_size=1, gpu_id=0, hungriest=None, startup=0):
+# One rank's prefill samples, (driver, default pool) MiB, of two boots on a 212-SM GPU.
+_KIMI_BUCKETS = [*range(16, 257, 16), *range(288, 513, 32), *range(576, 1025, 64)] + [
+    *range(1152, 2049, 128),
+    *range(2304, 4097, 256),
+    *range(4608, 8193, 512),
+]
+_BOOT_A = (
+    (4840, 4816),
+    (-756, -772),
+    (18, 0),
+    (-704, -724),
+    (-706, -724),
+    (-708, -724),
+    (-654, -676),
+    (-660, -676),
+    (-658, -676),
+    (22, 0),
+    (18, 0),
+    (12, 0),
+    (24, 0),
+    (18, 0),
+    (18, 0),
+)
+_BOOT_B = (
+    (4740, 4716),
+    (-1008, -1024),
+    (-1006, -1024),
+    (-940, -960),
+    (-942, -960),
+    (556, 540),
+    (22, 0),
+    (-880, -896),
+    (-878, -896),
+    (22, 0),
+    (18, 0),
+    (12, 0),
+    (24, 0),
+    (18, 0),
+    (18, 0),
+)
+
+
+def _kimi_prefill_ladder() -> CapturedLadder:
+    """An ordinary graph and inline variants per bucket, widest first."""
+    graphs = []
+    for width in sorted(_KIMI_BUCKETS, reverse=True):
+        variants = ("ordinary", "inline@1", "inline@64")[: 3 if width >= 64 else 2]
+        for variant in variants:
+            graphs.append((width, variant))
+    return ladder_from_plan(graphs, PROBE_ENTRIES_PER_LADDER)
+
+
+def _boot_estimate(boot, *, net: bool):
+    driver = {"prefill": [MIB * taken for taken, _ in boot]}
+    pooled = {"prefill": [MIB * pool for _, pool in boot]}
+    samples = graph_samples(driver, pooled) if net else driver
+    return estimate_cudagraph_memory(samples, {"prefill": _kimi_prefill_ladder()})
+
+
+def test_a_pinned_eager_segment_no_longer_prices_the_ladder() -> None:
+    ladder = _kimi_prefill_ladder()
+    assert len(ladder.widths) == 165
+    assert ladder.sampled == [*range(9), 54, 55, 56, 111, 112, 113]
+
+    estimate_a = _boot_estimate(_BOOT_A, net=True)
+    estimate_b = _boot_estimate(_BOOT_B, net=True)
+    # B's sixth capture pinned a 540 MiB eager segment; unpinned it reads its graph memory.
+    unpinned = _BOOT_B[:5] + ((16, 0),) + _BOOT_B[6:]
+    assert _boot_estimate(unpinned, net=True) == estimate_b
+    # Both boots price every skipped entry at the window's net rate.
+    rate = _rate(144, 8)
+    assert (
+        estimate_a.series["prefill"].unsampled
+        == estimate_b.series["prefill"].unsampled
+        == 150 * rate
+    )
+    assert estimate_a.series["prefill"].measured == MIB * (4840 + 256)
+    assert estimate_b.series["prefill"].measured == MIB * (4740 + 256)
+
+    # Raw readings priced B's lump into the window and A's releases out of it.
+    raw_a, raw_b = _boot_estimate(_BOOT_A, net=False), _boot_estimate(
+        _BOOT_B, net=False
+    )
+    assert (
+        raw_b.series["prefill"].unsampled > 1.6 * estimate_b.series["prefill"].unsampled
+    )
+    assert (
+        raw_a.series["prefill"].unsampled < 0.9 * estimate_a.series["prefill"].unsampled
+    )
+
+
+def _probe(
+    samples,
+    ladders,
+    *,
+    world_size=1,
+    gpu_id=0,
+    hungriest=None,
+    startup=0,
+    default_pool=None,
+):
     """Run the probe with a fabricated observer; returns (reserve, seen)."""
     seen = {"gpu_ids": []}
+    default_pool = default_pool or {}
 
     class Observer:
         def __init__(self, _device_module, gpu):
             seen["gpu_ids"].append(gpu)
             self.samples = {name: list(v) for name, v in samples.items()}
+            self.default_pool_samples = {
+                name: list(default_pool.get(name, [0] * len(v)))
+                for name, v in samples.items()
+            }
 
         @contextlib.contextmanager
         def measure(self, series):
             self.samples.setdefault(series, []).append(0)
+            self.default_pool_samples.setdefault(series, []).append(0)
             yield
 
     executor = SimpleNamespace(
@@ -384,6 +523,17 @@ def test_the_probe_samples_its_own_device_and_reserves_every_ladder() -> None:
     assert seen["gpu_ids"] == [3]
     assert seen["entries"] == PROBE_ENTRIES_PER_LADDER
     assert reserve == MIB * (730 + 318) + 4 * _rate(18, 3)
+
+
+def test_the_probe_prices_later_captures_net_of_the_default_pool() -> None:
+    ladders = {"prefill": _top(8, 4)}
+    clean = {"prefill": [MIB * s for s in (700, 10, 10, 10)]}
+    # The second capture left a 540 MiB eager segment pinned; the first keeps its own.
+    pinned = {"prefill": [MIB * s for s in (700, 550, 10, 10)]}
+    default_pool = {"prefill": [MIB * s for s in (64, 540, 0, 0)]}
+
+    reserve, _ = _probe(pinned, ladders, default_pool=default_pool)
+    assert reserve == _probe(clean, ladders)[0] == MIB * 730 + 4 * _rate(30, 3)
 
 
 def test_the_probe_reserves_what_the_reduction_returned() -> None:
@@ -449,6 +599,7 @@ def test_memory_taken_between_captures_is_not_reserved() -> None:
         synchronize=lambda _gpu: None,
         empty_cache=lambda: None,
         mem_get_info=lambda _gpu: (next(script) * MIB, 0),
+        memory_snapshot=lambda: [],
     )
 
     def capture(*, entries, observer):
@@ -563,6 +714,7 @@ def test_the_drafter_extend_graphs_are_declared_captured_and_labelled() -> None:
     executor.config = SimpleNamespace(enable_cudagraph_gc=False)
     executor.drafter = Drafter()
     executor.draft_attn_backend = "draft backend"
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     executor.forward_step = SimpleNamespace(
         disable=True, capture_ladders=lambda entries: {}, stream="stream"
     )

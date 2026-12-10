@@ -47,7 +47,13 @@ from test.runtime.test_gdn_cute_dsl_replay import make_case
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
 
-def case(defer):
+def case(
+    defer,
+    history_capacity=None,
+    *,
+    enable_memory_saver=False,
+    preallocate_workspace=True
+):
     return make_case(
         tokens=4,
         head_dim=128,
@@ -57,6 +63,9 @@ def case(defer):
         replay=True,
         tree=False,
         defer_recurrent_state=defer,
+        history_capacity=history_capacity,
+        enable_memory_saver=enable_memory_saver,
+        preallocate_workspace=preallocate_workspace,
     )
 
 
@@ -89,9 +98,45 @@ def run(case, slots, frontier, stopped, accepted):
     return output
 
 
+def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
+    reference, retained = case(False), case(True, 9)
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    initial_base = retained.state[5:7].clone()
+
+    def step():
+        refresh(reference, [1, 2])
+        refresh(retained, [1, 2])
+        expected = run(reference, slots, frontier, stopped, accepted)
+        actual = run(retained, slots, frontier, stopped, accepted)
+        torch.testing.assert_close(actual, expected, atol=8e-4, rtol=2e-2)
+        frontier.index_add_(0, slots.long(), accepted)
+
+    for _ in range(2):
+        step()
+        torch.testing.assert_close(retained.state[5:7], initial_base, atol=0, rtol=0)
+    after_two = reference.state[5].clone()
+    step()
+    torch.testing.assert_close(retained.state[5], after_two, atol=1e-3, rtol=2e-2)
+    torch.testing.assert_close(retained.state[6], initial_base[1], atol=0, rtol=0)
+
+    retained.backend.materialize_recurrent_state(slots[1:])
+    torch.testing.assert_close(
+        retained.state[6], reference.state[6], atol=1e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(retained.state[5], after_two, atol=1e-3, rtol=2e-2)
+    retained.backend.materialize_recurrent_state(None)
+    torch.testing.assert_close(
+        retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+    )
+
+
 @pytest.mark.parametrize("graph", [False, True])
-def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph):
-    regular, deferred = case(False), case(True)
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph, history_capacity):
+    regular, deferred = case(False), case(True, history_capacity)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     frontiers = [torch.zeros(4, device="cuda", dtype=torch.int32) for _ in range(2)]
     stopped = torch.zeros(4, device="cuda", dtype=torch.bool)
@@ -163,8 +208,11 @@ def test_repeated_steps_reorder_dropout_stop_and_slot_reuse(graph):
     assert deferred.backend._pending_state.records[1, 1].item() == -1
 
 
-def test_first_decode_commits_distinct_source_before_pending_and_masked_materialization():
-    deferred = case(True)
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_first_decode_commits_distinct_source_before_pending_and_masked_materialization(
+    history_capacity,
+):
+    deferred = case(True, history_capacity)
     frontier = torch.zeros(4, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(4, device="cuda", dtype=torch.bool)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
@@ -185,8 +233,34 @@ def test_first_decode_commits_distinct_source_before_pending_and_masked_material
     assert not pending.valid.any().item()
 
 
-def test_padded_verify_commits_the_live_rotated_state():
+def test_deferred_snapshot_matches_each_request_after_a_page_move():
     regular, deferred = case(False), case(True)
+    frontier = torch.zeros(4, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(4, device="cuda", dtype=torch.bool)
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    accepted = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
+    for value in (regular, deferred):
+        refresh(value, [1, 2])
+        run(value, slots, frontier, stopped, accepted)
+    frontier.index_add_(0, slots.long(), accepted)
+
+    slots.copy_(slots.flip(0))
+    for value in (regular, deferred):
+        refresh(value, [2, 1], pages=[4, 5])
+        value.backend.prepare_pending_recurrent_state(slots, frontier, allow_defer=True)
+    expected = regular.forward()
+    actual = deferred.forward()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=8e-4)
+    # Request 2 changed source page. Its old prefix must land on page 6.
+    torch.testing.assert_close(
+        deferred.state[6], regular.state[6], rtol=2e-2, atol=1e-3
+    )
+    torch.testing.assert_close(deferred.state[4], regular.state[4], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_padded_verify_commits_the_live_rotated_state(history_capacity):
+    regular, deferred = case(False), case(True, history_capacity)
     slots = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
     frontier = torch.zeros(4, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(4, device="cuda", dtype=torch.bool)
@@ -202,10 +276,11 @@ def test_padded_verify_commits_the_live_rotated_state():
     torch.testing.assert_close(deferred.state[6], before[1], rtol=0, atol=0)
 
 
-def test_retracted_replay_metadata_round_trips_to_a_new_slot():
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_retracted_replay_metadata_round_trips_to_a_new_slot(history_capacity):
     from tokenspeed.runtime.execution.slot_state import SlotStateLayout
 
-    value = case(True)
+    value = case(True, history_capacity)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
@@ -231,7 +306,8 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
     assert pending.records[3, 2].item() == 4
 
 
-def test_deferred_workspace_budget_matches_owned_storage():
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
     from dataclasses import replace
     from test.runtime.test_gdn_state_paging import _mamba_config_pair
 
@@ -246,12 +322,17 @@ def test_deferred_workspace_budget_matches_owned_storage():
     )
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    deferred = case(True)
+    deferred = case(True, history_capacity)
     pending = deferred.backend._pending_state
     metadata = deferred_gdn_metadata_bytes(
         layers=1, capacity=2, slot_count=pending.records.shape[0]
     )
-    assert pending.nbytes == pending.payload.nbytes + metadata
+    if history_capacity is None:
+        assert pending.nbytes == pending.payload.nbytes + metadata
+        replay_bytes = pending.nbytes
+    else:
+        assert pending.nbytes == pending.retained_records.nbytes + metadata
+        replay_bytes = pending.nbytes + pending.payload.nbytes
     config, spec = _mamba_config_pair(
         torch,
         heads=2,
@@ -262,15 +343,23 @@ def test_deferred_workspace_budget_matches_owned_storage():
         replay_ssm=True,
         draft_tree=False,
     )
-    linear = replace(config.component(LinearAttnConfig), num_v_heads=4)
+    linear = replace(
+        config.component(LinearAttnConfig),
+        num_v_heads=4,
+        history_capacity=history_capacity,
+    )
     spec = replace(spec, cache_layer_types=("linear_attention", "full_attention"))
     config = replace(config, components=(spec, linear), max_resident_requests=8)
     assert pending.records.shape[0] == 10  # eight resident slots plus two reserved
     args = ServerArgs(
         model="unused",
         enable_deferred_gdn_state=True,
+        gdn_history_capacity=history_capacity,
         mamba_ssm_dtype="bfloat16",
+        speculative_algorithm="MTP" if history_capacity is not None else None,
+        speculative_num_steps=3,
         speculative_num_draft_tokens=4,
+        speculative_eagle_topk=1,
     )
     recipe = QwenGDNRecipe(
         server_args=args,
@@ -283,11 +372,14 @@ def test_deferred_workspace_budget_matches_owned_storage():
         decode_input_tokens=4,
         overlap_schedule_depth=1,
     )
-    assert recipe._replay_payload_bytes() == pending.nbytes + pending.parameters.nbytes
+    assert recipe._replay_payload_bytes() == replay_bytes + pending.parameters.nbytes
 
 
-def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill():
-    regular, deferred = case(False), case(True)
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill(
+    history_capacity,
+):
+    regular, deferred = case(False), case(True, history_capacity)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     frontiers = [torch.zeros(10, device="cuda", dtype=torch.int32) for _ in range(2)]
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
@@ -330,7 +422,8 @@ def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill():
     )
 
 
-def test_runtime_release_materializes_replay_on_the_execution_stream():
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_runtime_release_materializes_replay_on_the_execution_stream(history_capacity):
     from dataclasses import dataclass
     from test.runtime.test_rust_host import _data_plane, _resolved
 
@@ -396,7 +489,7 @@ def test_runtime_release_materializes_replay_on_the_execution_stream():
     scheduler.advance(decode_results.add_event(finish).add_event(abort))
     assert scheduler.active_lcm_blocks() == 0
 
-    value, reference = case(True), case(False)
+    value, reference = case(True, history_capacity), case(False)
     request_slots = decode.forward[0].request_pool_indices
     slots = torch.tensor(request_slots, device="cuda", dtype=torch.int32)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
@@ -518,8 +611,11 @@ def test_pending_metadata_and_mode_switch_materialization_do_not_recompile():
         )
 
 
-def test_discarded_replay_cannot_write_to_the_next_owner_of_the_same_slot_and_page():
-    value, reference = case(True), case(False)
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_discarded_replay_cannot_write_to_the_next_owner_of_the_same_slot_and_page(
+    history_capacity,
+):
+    value, reference = case(True, history_capacity), case(False)
     slots = torch.tensor([1, 0], device="cuda", dtype=torch.int64)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)

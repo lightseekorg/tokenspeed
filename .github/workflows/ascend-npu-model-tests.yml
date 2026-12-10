@@ -32,7 +32,8 @@ name: Ascend NPU Model Tests
       - "test/ci/eval/*-npu.yaml"
       - "test/ci_system/**"
       - ".github/workflows/ascend-npu-model-tests.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/workflows/ci-pipeline.yml"
+      - ".github/workflows/ci-run-npu.yml"
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -41,49 +42,45 @@ name: Ascend NPU Model Tests
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: pr-test-npu-model-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  select:
+  pipeline:
+    # The path filter above selects the model tests.
     # Fork pull_request runs do not receive repository configuration variables.
     if: |
       (github.repository == 'lightseekorg/tokenspeed' ||
        (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
         vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.scan.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Select NPU model tasks
-        id: scan
-        run: |
-          python3 -m pip install PyYAML==6.0.3
-          case "$GITHUB_EVENT_NAME" in
-            pull_request) trigger=per-commit ;;
-            push) trigger=post-submit ;;
-            workflow_dispatch) trigger=manual ;;
-            *) exit 1 ;;
-          esac
-          matrix=$(python3 -B test/ci_system/pipeline.py scan \
-            --repo-root "$GITHUB_WORKSPACE" --runner-group npu \
-            --workflow-stage model-test --trigger "$trigger")
-          echo "$matrix" | jq -e '.include | length > 0' >/dev/null
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
-  model:
-    name: Ascend NPU model evaluation
-    needs: select
-    uses: ./.github/workflows/run-ci-task-matrix.yml
+      github.event.deleted != true
+    uses: ./.github/workflows/ci-pipeline.yml
     with:
-      matrix: ${{ needs.select.outputs.matrix }}
-      install_tokenspeed_mla_from_source: 'false'
-      checkout_ref: ${{ github.sha }}
-      timeout_minutes: 60
+      runner_group: npu
+      stages: model-test
+      executor: npu
+      selector: always
+    secrets: inherit
+
+  finish:
+    if: |
+      always() &&
+      (github.repository == 'lightseekorg/tokenspeed' ||
+       (github.repository == vars.TOKENSPEED_NPU_CI_REPOSITORY &&
+        vars.TOKENSPEED_NPU_ARM_CI_ENABLED == 'true')) &&
+      github.event.deleted != true
+    needs: pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - name: Finish
+        env:
+          PIPELINE_RESULT: ${{ needs.pipeline.result }}
+        run: |
+          if [[ "$PIPELINE_RESULT" != "success" && "$PIPELINE_RESULT" != "skipped" ]]; then
+            echo "PR Test did not finish successfully: pipeline result=$PIPELINE_RESULT"
+            exit 1
+          fi
+          echo "PR Test finished."

@@ -37,7 +37,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal
 
 import pytest
 import torch
@@ -82,6 +82,9 @@ from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
 from tokenspeed.runtime.utils import env as env_module  # noqa: E402
 from tokenspeed.runtime.utils import server_args as server_args_module  # noqa: E402
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 
 def _tap(monkeypatch, module, name, record):
@@ -327,6 +330,7 @@ class _AutotuneExecutor:
         # The stub gathers whole sampled rows, so autotune() runs no
         # vocab-shard warmup.
         self._samples_from_vocab_shard = False
+        self.full_vocab_topk = None
 
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
@@ -338,6 +342,10 @@ class _AutotuneExecutor:
     def _autotune_draft_experts(self, num_tokens):
         assert tuning_module.is_warming_up()
         self._events.append(("draft_experts", num_tokens))
+
+    def _warmup_runtime_and_scheduler_kernels(self):
+        assert tuning_module.is_warming_up()
+        self._events.append(("runtime_kernels",))
 
 
 class _DrafterDouble:
@@ -502,6 +510,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
             ),
             *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
             *(["draft"] if speculative and not prefill_only else []),
+            ("runtime_kernels",),
             ("group", None),
             *(["save"] if not disabled else []),
         ]
@@ -578,6 +587,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         ("draft_experts", 16),
         *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
+        ("runtime_kernels",),
     ]
     assert not tuning_module.is_warming_up()
 
@@ -652,6 +662,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
     assert events == [
         ("load", None, group, 0),
         ("group", group),
+        ("runtime_kernels",),
         ("group", None),
         ("save", None, group, 0),
     ]
@@ -764,6 +775,7 @@ def test_decode_only_attention_tunes_on_a_decode_step(
         "scrub",
         *([("draft_experts", 24)] if speculative else []),
         "decode",
+        *([] if failure else [("runtime_kernels",)]),
         ("group", None),
         *(["save"] if not disabled and not failure else []),
     ]
@@ -876,6 +888,9 @@ class _CaptureExecutor:
     def __init__(self, *, forward_step, prefill_graph, drafter, enable_cudagraph_gc):
         self.config = _CaptureConfig(enable_cudagraph_gc=enable_cudagraph_gc)
         self.device = "cpu"
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            False, device=self.device
+        )
         self.forward_step = forward_step
         self.prefill_graph = prefill_graph
         self.drafter = drafter
@@ -1380,6 +1395,7 @@ def test_moe_profiles_on_scratch_and_runs_normal_apply_once(
         shared_weight=None,
         shared_out=None,
         out=out if do_finalize else None,
+        routing_staged=False,
     )
     actual = ("kernel_routing" if ids is None else "precomputed_topk", do_finalize)
     modes = (
@@ -1458,6 +1474,7 @@ def test_moe_profiling_failure_leaves_model_output_untouched(monkeypatch):
             shared_weight=None,
             shared_out=None,
             out=out,
+            routing_staged=False,
         )
     assert len(calls) == 1
     assert torch.all(out == -1)
@@ -1490,6 +1507,7 @@ def test_moe_apply_rejects_output_requests_the_plan_cannot_honor(monkeypatch, ca
             shared_out=None,
             out=out if case == "out_without_finalize" else None,
             defer_topk_reduce=case == "defer_without_support",
+            routing_staged=False,
         )
     assert calls == []
     assert torch.all(out == -1)
@@ -2381,3 +2399,63 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
     else:
         assert log == [("forward", "current")]
     assert device_module.current.name == "current"
+
+
+@pytest.mark.parametrize("prefill_only", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("invalid_vocab", [False, True])
+def test_extend_warmup_scores_full_vocab_before_serving(
+    prefill_only, enabled, invalid_vocab
+):
+    from tokenspeed_kernel.ops.sampling import FullVocabTopK
+
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+
+    class WarmupScorer(FullVocabTopK):
+        def __init__(self):
+            super().__init__(k=2, vocab_block=8, form="direct", solution="torch")
+            self.scores = None
+
+        def prepare(self, logits):
+            self.scores = super().prepare(logits)
+            return self.scores
+
+    logits = torch.arange(7 if invalid_vocab else 8, dtype=torch.float32)[None, :]
+    original = logits.clone()
+    scorer = WarmupScorer()
+    executor = _AutotuneExecutor(
+        config=_AutotuneConfig(prefill_only=prefill_only, disable_autotune=True),
+        forward=lambda **kwargs: LogitsProcessorOutput(next_token_logits=logits),
+        input_buffers=_InputBuffersDouble(
+            input_ids_buf=torch.ones(4, dtype=torch.int64),
+            positions_buf=torch.arange(4),
+            max_bs=1,
+            max_num_tokens=4,
+            on_fill_dummy=lambda **kwargs: None,
+        ),
+        prefill_graph=_PrefillGraphDouble(
+            make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
+        ),
+        forward_step=_ForwardStepDouble(),
+        drafter=None,
+        model_input_kwargs=lambda n, bs, rows: {},
+        events=[],
+    )
+    executor.full_vocab_topk = scorer if enabled else None
+    if enabled and invalid_vocab:
+        with pytest.raises(ValueError, match="divisible by the logprob block width"):
+            ModelExecutor.warm_kernels(executor)
+        return
+    ModelExecutor.warm_kernels(executor)
+    assert torch.equal(logits, original)
+    if enabled:
+        assert scorer.scores is not None
+        assert torch.equal(scorer.scores.ids, torch.tensor([[7, 6]]))
+        torch.testing.assert_close(
+            scorer.scores.logprobs,
+            logits.log_softmax(-1)[:, [7, 6]],
+            atol=1e-7,
+            rtol=1e-6,
+        )
+    else:
+        assert scorer.scores is None

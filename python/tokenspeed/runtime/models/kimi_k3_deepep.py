@@ -191,7 +191,9 @@ class KimiLinearMoEDeepEP(nn.Module):
         ctx: ForwardContext | None,
         *,
         prefix_is_sharded: bool,
+        live_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del live_rows  # The decode window mask below gives the filler rows no expert.
         if prefix_is_sharded:
             raise ValueError("DeepEP requires a replicated residual")
         if ctx is None:
@@ -242,14 +244,16 @@ class KimiLinearMoEDeepEP(nn.Module):
             do_finalize=True,
             low_latency=use_deepep_low_latency(ctx, tp.dp_size),
             overlap_fn=compute_shared,
+            routing_staged=False,
         )
         if shared is None:
             raise RuntimeError("MoE did not execute its shared-expert callback")
         if num_tokens == 0:
             return prefix_sum
         if tp.tp_size > 1:
+            # Consumed immediately by routed_expert_norm and routed_expert_up_proj.
             routed = token_all_gather(
-                routed, group=tp.tp_group, scattered_num_tokens=counts
+                routed, group=tp.tp_group, scattered_num_tokens=counts, safe=False
             )
         if self.routed_expert_norm is not None:
             routed = self.routed_expert_norm(routed)

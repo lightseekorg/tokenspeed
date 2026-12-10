@@ -279,6 +279,7 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
                 topk_ids=ids,
                 topk_weights=weights,
                 do_finalize=True,
+                routing_staged=False,
             )
         return _run_packed(x, module, weights, ids)
 
@@ -462,6 +463,7 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
             topk_ids=ids[:rows],
             topk_weights=weights[:rows],
             do_finalize=True,
+            routing_staged=False,
         )
         _assert_numerics(actual, references[rows], record_property)
         assert plan["apply_kernel_name"] == registration

@@ -270,7 +270,9 @@ def _build_layer(
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
         _latent_input_projections=lambda hs, shared_out=None: None,
         gate=lambda hs: hs[:, :1],
-        topk=lambda hs, logits, output_format=None: torch.sigmoid(logits),
+        topk=lambda hs, logits, output_format=None, num_token_non_padded=None: torch.sigmoid(
+            logits
+        ),
         shared_experts=lambda hs, down_out=None: torch.mm(
             hs[:, :K], shared_down.t(), out=down_out
         ),
