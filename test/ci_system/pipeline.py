@@ -65,6 +65,7 @@ WORKFLOW_STAGE_TYPES = {
     "unit-test": {"ut"},
     "kernel-benchmark": {"perf"},
     "model-test": {"eval", "perf"},
+    "perf-test": {"perf"},
 }
 SUPPORTED_WORKFLOW_STAGES = tuple(WORKFLOW_STAGE_TYPES)
 # Model modules sit directly under this package; `model_sources` lists them.
@@ -2465,7 +2466,8 @@ def path_is_ignored_for_model(
 
     It can ignore Markdown, another model's module, and tests. ``run_tests`` are
     the test files and directories a unit-test task names; it cannot ignore their
-    tests, nor any test helper. ``run_tests`` is None for a model-test task.
+    tests, nor any test helper. ``run_tests`` is None for a model-test or
+    perf-test task.
     """
     if path.endswith(".md"):
         return True
@@ -2501,7 +2503,7 @@ def drop_unaffected_tasks(
         if sources is not None and model_specific is None:
             model_specific = model_specific_modules(root, repo_root)
         run_tests: Optional[List[str]] = None
-        if tasks[config].get("workflow_stage") != "model-test":
+        if tasks[config].get("workflow_stage") not in ("model-test", "perf-test"):
             run_tests = task_test_paths(
                 (repo_root / config).read_text(encoding="utf-8")
             )

@@ -99,7 +99,7 @@ runs:
         fi
         # Keep project dependencies job-local, but reuse EvalScope downloads
         # from the model cache when the runner provides one.
-        if [ "$WORKFLOW_STAGE" = "model-test" ]; then
+        if [ "$WORKFLOW_STAGE" = "model-test" ] || [ "$WORKFLOW_STAGE" = "perf-test" ]; then
           evalscope_uv_cache_dir="${EVALSCOPE_UV_CACHE_DIR:-}"
           if [ -z "$evalscope_uv_cache_dir" ] && [ -n "${HF_HOME:-}" ]; then
             evalscope_uv_cache_dir="${HF_HOME%/}/.uv-cache/evalscope"
