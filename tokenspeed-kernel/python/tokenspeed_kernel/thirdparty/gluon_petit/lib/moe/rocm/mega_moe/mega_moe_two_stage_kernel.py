@@ -20,6 +20,7 @@ from lib.moe.rocm.comm.barrier import (
 from lib.moe.rocm.fused_moe import ClearMat
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2Epilogue,
@@ -560,6 +561,20 @@ class MegaMoECombineKernel(DeviceTemplate):
 
 
 @g.jit
+def _live_rows(num_tokens, live_rows):
+    """Rows to route: num_tokens * live // padded of the int32 pair at live_rows.
+
+    A padded graph replay writes its (live, padded) counts there, so its
+    filler rows reach no expert; (1, 1) routes every row.
+    """
+    pair = MakeBufferResource(live_rows, 8)
+    live = BufferResource.LoadU32(pair, 0, 0, 0).to(l.uint32)
+    padded = BufferResource.LoadU32(pair, 4, 0, 0).to(l.uint32)
+    rows = (l.full((), 0, l.uint32) + num_tokens).to(l.uint32)
+    return (rows * live // padded).to(l.int32)
+
+
+@g.jit
 def _stage1(
     Kernel: l.constexpr,
     w13,
@@ -621,6 +636,7 @@ def MegaMoEStage1(
     input_tokens,
     input_topk_ids,
     input_topk_weights,
+    live_rows,
     Kernel: l.constexpr,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
@@ -631,6 +647,8 @@ def MegaMoEStage1(
     The caller supplies initialized symmetric workspace in base and launches
     Kernel.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
     Results remain in the workspace; stage two must follow on the same stream.
+    Only the first num_tokens * live // padded rows are dispatched, with
+    (live, padded) the int32 pair at live_rows.
     """
     tid = l.arange(
         0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
@@ -645,7 +663,7 @@ def MegaMoEStage1(
         Kernel,
         w13,
         scales_w13,
-        num_tokens,
+        _live_rows(num_tokens, live_rows),
         w13_bias,
         base,
         rank,
@@ -692,8 +710,13 @@ def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
 
 
 @g.jit
-def MegaMoECombine(out, num_tokens, output_row_stride, base, rank, Kernel: l.constexpr):
+def MegaMoECombine(
+    out, num_tokens, output_row_stride, base, rank, live_rows, Kernel: l.constexpr
+):
     """Sum peer contributions in FP32 into num_tokens rank-local BF16 rows.
+
+    Only the rows stage one dispatched (num_tokens * live // padded, with
+    (live, padded) the int32 pair at live_rows) are written.
 
     Launch Kernel.kNumSMs CTAs after stage two on the same stream and workspace.
     All ranks join the completion handshake, including ranks with no tokens.
@@ -706,7 +729,7 @@ def MegaMoECombine(out, num_tokens, output_row_stride, base, rank, Kernel: l.con
     _combine(
         Kernel,
         out,
-        num_tokens,
+        _live_rows(num_tokens, live_rows),
         output_row_stride,
         base,
         rank,

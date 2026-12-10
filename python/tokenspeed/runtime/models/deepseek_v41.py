@@ -110,6 +110,7 @@ from tokenspeed_kernel.ops.moe import (
     moe_topk,
 )
 from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
 from tokenspeed_kernel.ops.quantization import (
     plan_rmsnorm_quantize_fp8_group32,
     quantize_fp8,
@@ -5057,27 +5058,29 @@ class DeepseekV41Model(nn.Module):
         return int(ctx.attn_backend.decoder_view().metadata.positions.numel())
 
     def dp_prefill_graph_live_counts(self) -> torch.Tensor | None:
-        """Borrow MegaMoE's live-row counts for full-world EP with local attention.
+        """Borrow the MegaMoE live-row counts for full-world EP with local attention.
 
         For this layout the model constructor already requires dense TP1,
         full-world EP implies MoE TP1, and attention TP1 implies replicated KV.
+        DeepGEMM's and Gluon Petit's MegaMoE both read such a pair.
         """
         if (
             self.mapping.attn.tp_size != 1
             or self.mapping.attn.head_tp_size != 1
             or self.mapping.moe.ep_size != self.mapping.world_size
+            or not all(layer.ffn.owns_ep_communication for layer in self.layers)
         ):
             return None
-        if any(
-            not layer.ffn.owns_ep_communication
-            or layer.ffn.experts.plan["apply_kernel_name"]
-            != "deep_gemm_mxfp4_mega_moe_apply"
-            for layer in self.layers
-        ):
-            return None
+        kernels = {layer.ffn.experts.plan["apply_kernel_name"] for layer in self.layers}
+        device = self.embed_tokens.weight.device
         # Each stage writes its live token rows into the selected provider's
-        # persistent count pair, also used by ForwardStepRunner for decode.
-        return deep_gemm.mega_moe_live_requests(self.embed_tokens.weight.device)
+        # persistent count pair (for DeepGEMM, also used by ForwardStepRunner
+        # for decode).
+        if kernels == {"deep_gemm_mxfp4_mega_moe_apply"}:
+            return deep_gemm.mega_moe_live_requests(device)
+        if kernels == {"gluon_petit_mxfp4_megamoe_apply"}:
+            return gluon_petit_live_requests(device)
+        return None
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.

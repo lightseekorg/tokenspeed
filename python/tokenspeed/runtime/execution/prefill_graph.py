@@ -619,10 +619,13 @@ class PrefillGraph:
             # forward's multimodal-ness is rank-local: one rank running its mm
             # prefill eager while text-only peers replay desyncs the EP
             # collectives. Until the DP metadata gather carries a multimodal
-            # flag, keep the graph off for multimodal models under DP.
+            # flag, keep the graph off for multimodal models under DP. A
+            # narrowing model's staged DP rounds vote first, and a rank with
+            # multimodal input vetoes the round's replay on every rank.
             or (
                 config.data_parallel_size > 1
                 and model_runner.model_config.is_multimodal_active
+                and self._narrowing is None
             )
         )
         self._dp_stage_live_counts: torch.Tensor | None = None
@@ -1917,7 +1920,9 @@ class PrefillGraph:
             multimodal_context is None or self._multimodal_input_embeds is not None
         )
         if self.dp_size > 1 and self._narrowing is not None:
-            return self._select_dp_stage_buckets(ctx, supports_inputs)
+            return self._select_dp_stage_buckets(
+                ctx, supports_inputs and multimodal_context is None
+            )
         if (
             not supports_inputs
             or ctx.num_extends <= 0

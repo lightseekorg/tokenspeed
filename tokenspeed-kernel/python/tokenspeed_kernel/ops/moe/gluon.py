@@ -3385,6 +3385,28 @@ def _import_petit_kernel() -> Any:
     return load_petit_kernel()
 
 
+def gluon_petit_live_requests(device: torch.device | str) -> torch.Tensor:
+    """Return the int32 (live, padded) device pair every Petit launch reads.
+
+    Created as (1, 1) on first use and shared by every Petit MegaMoE launch on
+    the device, so it keeps its address for captured graphs. A launch of
+    ``num_tokens`` rows dispatches and combines only its first
+    ``num_tokens * live // padded`` rows, so a padded graph replay that writes
+    its live and padded counts before the replay and (1, 1) after it sends no
+    filler row to an expert. As with DeepGEMM MegaMoE's pair
+    (``deep_gemm.mega_moe_live_requests``), the ratio is right only when the
+    padding rows come last.
+
+    Args:
+        device: The device the pair is created on by the first call; later
+            calls return the existing pair.
+
+    Returns:
+        The shared ``[2]`` int32 tensor ``(live, padded)``.
+    """
+    return _import_petit_kernel().ops.mega_moe_live_rows(device)
+
+
 @dataclass(frozen=True)
 class _Profile:
     name: str
