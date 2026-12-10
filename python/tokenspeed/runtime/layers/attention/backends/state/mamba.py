@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -77,6 +76,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     store_state_rows,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     scrub_padding_tail,
@@ -728,9 +728,11 @@ class MambaAttnBackend(AttentionBackend):
         return tables
 
     def _verify_workspace_region(self):
+        # Follow the bound pool even without a process-wide workspace factory;
+        # before binding, shape-only grids use the executor's workspace region.
         pool = self.cache_pool
         if pool is None:
-            return nullcontext()
+            return persistent_workspace_region()
         return pool.arena.memory_saver_adapter.named_region("attention_state")
 
     def _verify_seed_dst_rows(self, bs: int, draft_token_num: int) -> torch.Tensor:

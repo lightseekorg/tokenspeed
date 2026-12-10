@@ -235,8 +235,29 @@ def test_npu_local_cpus_outside_container_is_an_error():
         plan_cpu_affinity(_cores([8]), ((100, 101),), 20)
 
 
-def test_uneven_smt_visibility_reports_container_requirement():
-    with pytest.raises(RuntimeError, match="different SMT widths"):
+def test_mixed_smt_reserves_partial_cores_and_plans_full_cores():
+    plan = _check_plan((CpuCore(0, (0, 1)), CpuCore(0, (2,))), ((),), 0, 1)
+    assert plan.worker_cpus == ((0, 1),)
+    assert plan.reserved_cores == (CpuCore(0, (2,)),)
+
+    full = _cores([40, 40], smt=2)
+    partial = tuple(CpuCore(i // 8, (1000 + i,)) for i in range(16))
+    mixed_cores = full + partial
+    plan_16 = _check_plan(mixed_cores, ((),) * 16, 20, 4)
+    assert [len(cpus) for cpus in plan_16.worker_cpus] == [8] * 16
+    assert len(plan_16.reserved_cores) == 32
+    plan_8 = _check_plan(mixed_cores, ((),) * 8, 20, 8)
+    assert [len(cpus) for cpus in plan_8.worker_cpus] == [16] * 8
+    assert len(plan_8.reserved_cores) == 32
+
+
+def test_mixed_smt_fails_when_full_cores_are_insufficient():
+    cores = (CpuCore(0, (0, 1)), CpuCore(0, (2, 3))) + tuple(
+        CpuCore(0, (10 + i,)) for i in range(16)
+    )
+    with pytest.raises(RuntimeError, match="partial-SMT"):
+        plan_cpu_affinity(cores, ((),) * 4, 20)
+    with pytest.raises(RuntimeError, match="partial-SMT"):
         plan_cpu_affinity((CpuCore(0, (0, 1)), CpuCore(0, (2,))), ((),), 20)
 
 

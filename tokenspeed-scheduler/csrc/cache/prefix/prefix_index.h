@@ -483,6 +483,12 @@ public:
         if (entry == cache_index->entries.end()) return std::nullopt;
         return entry->block_ref->Location();
     }
+    const CacheBlock* PeekBlock(const BlockPool& pool, const CacheKey& key) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) return nullptr;
+        const auto entry = findEntry(*cache_index, key);
+        return entry == cache_index->entries.end() ? nullptr : entry->block_ref.operator->();
+    }
     bool Contains(const BlockPool& pool, CacheBlockLocation location) const {
         const CacheEntries* cache_index = findCacheEntries(pool);
         return cache_index != nullptr && findEntry(*cache_index, location) != cache_index->entries.end();

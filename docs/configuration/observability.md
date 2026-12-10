@@ -353,8 +353,11 @@ GPU, and a Host block once its parent is stored on either medium. A block on
 both media is stored on each. Under `--kvstore-write-policy write_back`, a
 block the GPU evicts is reported `BlockRemoved` on the GPU and, once its copy
 lands, `BlockStored` on the Host. A Host block read from L3 for a prefix this
-engine never published carries no tokens to describe it and publishes
-nothing.
+engine never published carries no tokens to describe it and publishes nothing
+until an admitting prompt supplies the page's tokens, at which point a resident
+full-page boundary recovers its descriptor and emits `BlockStored` on
+`CPU_PINNED` (partial-page Host tails without a local publication remain
+undescribed).
 
 The following example enables ZMQ publication on `tcp://*:5557` with the
 `kv-events` topic. Replace the endpoint and topic with the values for your

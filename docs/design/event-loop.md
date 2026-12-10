@@ -935,7 +935,8 @@ backpressure. A full queue delays its caller; accepted batches are never discard
 to make room. Eliminating that wait would require an explicit loss/resynchronization
 protocol. A disconnected publisher logs the failed send. Its diagnostic progress
 handle counts outstanding snapshots (including a blocked producer and the active
-worker), their logical bytes and high-water marks, and enqueue-call time. These
+worker), their logical bytes and high-water marks, and blocking enqueue wait
+time (fast non-blocking `try_send` enqueues contribute zero). These
 bytes stay charged until the send completes, even after encoding frees a snapshot.
 They exclude allocator slack and encoded replay buffers; process RSS measures
 those separately. The ownership guard releases counts on failed sends and dropped

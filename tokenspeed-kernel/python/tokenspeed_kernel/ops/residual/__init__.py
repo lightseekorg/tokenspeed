@@ -698,6 +698,29 @@ def gated_residual_combine(
 # ===-----------------------------------------------------------------------===#
 
 
+def mhc_embedding(table, ids, hc_mult, vocab):
+    """Clamp integer IDs to [0,vocab), gather table rows, and initialize independent mHC streams.
+
+    Returns a contiguous [tokens,streams,width] residual and the FP32 first-stream mix.
+    """
+    if (
+        table.ndim != 2
+        or not 0 < vocab <= table.shape[0]
+        or table.shape[1] == 0
+        or ids.ndim != 1
+        or ids.dtype not in (_torch.int32, _torch.int64)
+        or ids.device != table.device
+        or hc_mult < 1
+    ):
+        raise ValueError("invalid replicated embedding table or mHC input IDs")
+    kernel = select_kernel(
+        "residual",
+        "mhc_embedding",
+        format_signature(hidden=dense_tensor_format(table.dtype)),
+    )
+    return kernel(table, ids, hc_mult, vocab)
+
+
 def mhc_init(
     hidden: _torch.Tensor, hc_mult: int
 ) -> tuple[_torch.Tensor, _torch.Tensor]:
@@ -882,6 +905,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     y_routed_sf_out: _torch.Tensor | None = None,
     y_shared_sf_out: _torch.Tensor | None = None,
     shared_sf_block_m: int | None = None,
+    routed_out: tuple[_torch.Tensor, _torch.Tensor] | None = None,
 ) -> (
     tuple[
         _torch.Tensor,
@@ -910,6 +934,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ``shared_sf_block_m``. The codes and routed scales are then returned in
     place of the allocated ones; None is returned when the installed DeepGEMM
     cannot write them.
+    Ascend accepts codes and routed scales through its two-view routed_out.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import (
         mega_mhc_direct_staging_eligible,
@@ -920,6 +945,8 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
     ):
         return None
+    if routed_out is not None and y_fp8_out is not None:
+        raise ValueError("Conflicting routed activation destinations")
     targets = (y_fp8_out, y_routed_sf_out, y_shared_sf_out, shared_sf_block_m)
     direct = shared_sf_block_m is not None
     if any(target is None for target in targets) and any(
@@ -959,6 +986,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
+            features={"routed_fp8_output"} if routed_out is not None else frozenset(),
             traits=None,
             override=None,
             solution=None,
@@ -991,6 +1019,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         norm_weight,
         norm_eps,
         **direct_kwargs,
+        **({"routed_out": routed_out} if routed_out is not None else {}),
     )
 
 
@@ -1370,6 +1399,7 @@ import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F40
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
