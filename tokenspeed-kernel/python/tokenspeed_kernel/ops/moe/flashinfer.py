@@ -25,6 +25,7 @@ import functools
 import math
 import os
 import warnings
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
@@ -34,8 +35,8 @@ from tokenspeed_kernel.platform import (
     CapabilityRequirement,
     current_platform,
 )
-from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.registry import KernelRegistry, Priority, register_kernel
+from tokenspeed_kernel.selection import select_kernel, spec_matches_traits
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
     format_signature,
@@ -2000,12 +2001,21 @@ if platform.is_nvidia:
     from tokenspeed_kernel.ops.moe._triton.mxfp8_routing import (
         MAX_ROUTES as MXFP8_ROUTING_MAX_ROUTES,
     )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
+        native_routing_row_capacity,
+    )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
         allocate_routing_slot,
+        trtllm_fp4_block_scale_moe_gemm_configs,
         trtllm_fp4_block_scale_moe_routing_tile_n,
     )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_moe import (
         trtllm_fp4_block_scale_routed_moe as tokenspeed_trtllm_fp4_block_scale_routed_moe,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
+        fc1_workspace_bytes,
+        fc2_input_scale_layout,
+        launch_mxfp4_situ_fc1,
     )
 
     def _get_device_permute_indices(
@@ -2359,6 +2369,19 @@ if platform.is_nvidia:
             topk_ids.to(torch.int32).contiguous(),
             topk_weights.to(torch.bfloat16).contiguous(),
         )
+        if routing_metadata is not None and not do_finalize:
+            down = _mxfp4_situ_down(
+                w,
+                x,
+                hidden_states_scale,
+                topk,
+                routing_metadata.tile_n,
+                activation_type,
+            )
+            if down is not None:
+                return _run_mxfp4_situ_down(
+                    w, x, hidden_states_scale, routing_metadata, enable_pdl, *down
+                )
         result = tokenspeed_trtllm_fp4_block_scale_routed_moe(
             topk_ids=topk,
             routing_bias=None,
@@ -2561,6 +2584,126 @@ if platform.is_nvidia:
                 :num_tokens
             ]
         return gemm2_output, expert_weights, expanded_idx
+
+    def _mxfp4_situ_down(
+        w: torch.nn.Module,
+        x: torch.Tensor,
+        hidden_states_scale: torch.Tensor,
+        topk: tuple[torch.Tensor, torch.Tensor],
+        tile: int,
+        activation_type: int,
+    ) -> tuple[Callable, int] | None:
+        """(FC2 kernel, FC1 config) when a down kernel serves this tuned body.
+
+        The routed MXFP4 SiTU experts then run the tuned trtllm-gen FC1 alone
+        and a registered FC2 on its output (``_run_mxfp4_situ_down``).
+        """
+        if activation_type != ActivationType.Situ:
+            return None
+        signature = format_signature(x=dense_tensor_format(torch.float8_e4m3fn))
+        specs = KernelRegistry.get().get_for_operator(
+            "moe", "mxfp4_down", platform=current_platform(), format_signature=signature
+        )
+        if not specs:
+            return None
+        num_experts, local_experts, _ = _local_expert_range(w)
+        configs = trtllm_fp4_block_scale_moe_gemm_configs(
+            topk,
+            x,
+            hidden_states_scale,
+            w.w13_weight,
+            w.w13_weight_scale.view(torch.float8_e4m3fn),
+            num_experts,
+            getattr(w, "top_k"),
+            getattr(w, "intermediate_size_per_partition"),
+            local_experts,
+            do_finalize=False,
+            activation_type=activation_type,
+            tune_max_num_tokens=get_autotune_max_num_tokens(),
+        )
+        if configs is None or configs[0] != tile:
+            return None
+        _, fc1_config, fc2_config = configs
+        traits = {
+            "route_tile": tile,
+            "input_scale_layout": fc2_input_scale_layout(
+                tile, fc2_config, x.device.index
+            ),
+        }
+        if not any(spec_matches_traits(spec, traits) for spec in specs):
+            return None
+        down = select_kernel("moe", "mxfp4_down", signature, traits=traits)
+        return down, fc1_config
+
+    def _run_mxfp4_situ_down(
+        w: torch.nn.Module,
+        x: torch.Tensor,
+        hidden_states_scale: torch.Tensor,
+        routing: TrtllmMoERoutingMetadataSlot,
+        enable_pdl: bool,
+        down: Callable,
+        fc1_config: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Deferred-finalize routed experts as trtllm-gen FC1 + the selected FC2."""
+        tokens = x.shape[0]
+        top_k = getattr(w, "top_k")
+        _, local_experts, _ = _local_expert_range(w)
+        intermediate = getattr(w, "intermediate_size_per_partition")
+        hidden = w.w2_weight.shape[1]
+        tile = routing.tile_n
+        rows = native_routing_row_capacity(tokens, top_k, local_experts, tile)
+        # TMA boxes of either GEMM may touch the first 128 KiB of an operand.
+        fc1_rows = max(rows, -(-128 * 1024 // intermediate))
+        fc2_rows = max(rows, -(-128 * 1024 // (2 * hidden)))
+        fc1_out = x.new_empty((fc1_rows, intermediate), dtype=torch.float8_e4m3fn)
+        fc1_scales = x.new_empty(
+            (-(-fc1_rows // 128) * 128 * (-(-intermediate // 128) * 4),),
+            dtype=torch.uint8,
+        )
+        fc2_out = x.new_empty((fc2_rows, hidden), dtype=torch.bfloat16)
+        workspace = x.new_empty(
+            (
+                fc1_workspace_bytes(
+                    tile,
+                    x.shape[1],
+                    intermediate,
+                    local_experts,
+                    tokens,
+                    top_k,
+                    fc1_config,
+                    x.device.index,
+                ),
+            ),
+            dtype=torch.uint8,
+        )
+        launch_mxfp4_situ_fc1(
+            x=x,
+            x_scale=hidden_states_scale,
+            weights=w.w13_weight,
+            weight_scales=w.w13_weight_scale.view(torch.uint8),
+            alpha=w.gemm1_alpha,
+            beta=w.gemm1_beta,
+            output=fc1_out,
+            output_scales=fc1_scales,
+            routing=routing,
+            workspace=workspace,
+            top_k=top_k,
+            config=fc1_config,
+            enable_pdl=enable_pdl,
+        )
+        down(
+            fc1_out,
+            fc1_scales,
+            w.w2_weight,
+            w.w2_weight_scale.view(torch.uint8),
+            routing.cta_idx_xy_to_batch_idx,
+            routing.cta_idx_xy_to_mn_limit,
+            routing.num_non_exiting_ctas,
+            fc2_out,
+            tile_n=tile,
+            enable_pdl=enable_pdl,
+        )
+        return fc2_out, routing.expert_weights, routing.expanded_idx_to_permuted_idx
 
     def _call_mxfp4_situ_moe(
         w: torch.nn.Module,

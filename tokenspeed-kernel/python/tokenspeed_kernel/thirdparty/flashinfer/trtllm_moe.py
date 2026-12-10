@@ -383,3 +383,103 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(*args, **kwargs):
     this module's tactic cache.
     """
     return _entrypoints()["trtllm_fp4_block_scale_moe_routing_tile_n"](*args, **kwargs)
+
+
+def trtllm_fp4_block_scale_moe_gemm_configs(
+    topk_ids: tuple,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    local_num_experts: int,
+    *,
+    do_finalize: bool,
+    activation_type: int,
+    tune_max_num_tokens: int,
+) -> tuple[int, int, int] | None:
+    """(tile_n, FC1 config, FC2 config) of the tuned tactic for these arguments.
+
+    It is the lookup :func:`trtllm_fp4_block_scale_moe_routing_tile_n` makes,
+    split into the batched-GEMM config indices of the tactic's two GEMMs.
+    ``None`` when the cache holds no tactic for the shape. Only shapes and
+    dtypes are read, so the activations may be ``meta`` tensors.
+    """
+    import torch
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe import core
+
+    tuner = AutoTuner.get()
+    if tuner.is_tuning_mode:
+        return None
+    namespace = _entrypoints()
+    ids, weights, routing_mode = core._split_precomputed_routing(topk_ids)
+    num_tokens = hidden_states.shape[0]
+    hidden_size = hidden_states.shape[-1] * (
+        2 if hidden_states.dtype == torch.uint8 else 1
+    )
+    output = core._alloc_trtllm_moe_output(
+        num_tokens,
+        core._trtllm_moe_output_width(hidden_size, None),
+        do_finalize,
+        torch.device("meta"),
+    )
+    inputs = core.MoeRunnerInputs(
+        output=output,
+        routing_logits=None,
+        topk_ids=ids,
+        expert_weights=weights,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    )
+    # Mirrors the FP4 runner and tuning config the routed MoE builds for its lookup.
+    runner = namespace["TrtllmMoERunner"](
+        private_fp4_moe_module().moe_op,
+        top_k=top_k,
+        num_local_experts=local_num_experts,
+        dtype_act=core.deduce_trtllm_gen_tensor_dtype(
+            hidden_states, hidden_states_scale
+        ),
+        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
+            gemm1_weights, gemm1_weights_scale
+        ),
+        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
+        hidden_size=hidden_size,
+        hidden_size_output=core._infer_trtllm_moe_output_hidden_size(hidden_size, None),
+        intermediate_size=intermediate_size,
+        activation_type=activation_type,
+        weight_layout=core.WeightLayout.MajorK,
+        use_shuffled_weight=True,
+        use_per_token_scaling=False,
+        num_experts=num_experts,
+        num_fused_shared_experts=0,
+        nvfp4_4over6_code=core._trtllm_fp4_nvfp4_4over6_code(
+            core._UNSET, None, hidden_states
+        ),
+        localized_sm_count=0,
+    )
+    tuning_config = runner._make_tuning_config(
+        inputs,
+        tune_max_num_tokens=tune_max_num_tokens,
+        routing_input_mode=core.RoutingInputMode(routing_mode),
+        hidden_states_scale_layout=None,
+        use_cold_l2_cache=True,
+        use_cuda_graph=True,
+    )
+    _, tactic = tuner.choose_one(
+        "flashinfer::trtllm_fp4_block_scale_moe",
+        [runner],
+        tuning_config,
+        inputs.to_list(),
+    )
+    if tactic == -1:
+        return None
+    identity = (int(tactic[0]), int(tactic[1]))
+    for candidate in runner.get_factorized_tactic_space(inputs.to_list()).all_tactics():
+        if candidate.tactic == identity:
+            return candidate.tile_n, candidate.fc1, candidate.fc2
+    raise RuntimeError(f"tuned MoE tactic {identity} has no GEMM factorization")
