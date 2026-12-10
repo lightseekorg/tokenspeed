@@ -101,6 +101,9 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
 from tokenspeed.runtime.layers.attention.configs.base import resolve_cache_layer_types
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    PACKED_TREE_VERIFY_MIN_NODES,
+)
 from tokenspeed.runtime.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -129,6 +132,14 @@ logger = logging.getLogger(__name__)
 # The narrowest verify width a one-request decode graph captures below the
 # full window (num_draft_tokens, always captured too); the next ones double it.
 _MIN_VERIFY_WIDTH = 8
+# A batch's ladder starts at width 4: a batch's verify cost grows with its
+# rows, and EAGLE-4 normalizes every width's cost by width 1's and tiers the
+# batch size by width 8's ratio to it. Padding widths 1 and 4 to 8 rows reads
+# as a flat cost up to width 8 (the cheapest tier at every batch size) and
+# prices the step to 16 in units of a width-8 verify. Width 1 (the root alone)
+# runs as 4 rows: a one-row verify would take the attention backends' decode
+# path, and a batch's verify is weight-bound up to about 128 rows.
+_BATCH_MIN_VERIFY_WIDTH = PACKED_TREE_VERIFY_MIN_NODES
 
 
 @dataclasses.dataclass
@@ -804,12 +815,13 @@ class EagleHarness(Eagle4):
     @override
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         """Tree rounds verify every request at the narrowest of the widths
-        8, 16, 32, ... below the full window (``_MIN_VERIFY_WIDTH`` doubled)
-        and the full window itself that holds the round's ``verify_num``
-        nodes (``prepare_decode_graph_token_layout``): ``bs`` times that
-        width rows. EAGLE-4 picks one ``verify_num`` per round and each
-        request's tree puts its nodes first, so the rows past them are never
-        accepted and need no forward. Chains and platforms with
+        8, 16, 32, ... below the full window (``_MIN_VERIFY_WIDTH`` doubled; a
+        batch's start at ``_BATCH_MIN_VERIFY_WIDTH``, 4) and the full window
+        itself that holds the round's ``verify_num`` nodes
+        (``prepare_decode_graph_token_layout``): ``bs`` times that width
+        rows. EAGLE-4 picks one ``verify_num`` per round and each request's
+        tree puts its nodes first, so the rows past them are never accepted
+        and need no forward. Chains and platforms with
         device-side graph launch (whose rounds chain on the GPU, so the host
         never waits for ``verify_num``) verify the full window. So do attention
         DP ranks, whose decode graphs are padded globally (the harness has no
@@ -834,7 +846,7 @@ class EagleHarness(Eagle4):
         ):
             return (full,)
         widths = []
-        width = _MIN_VERIFY_WIDTH
+        width = _MIN_VERIFY_WIDTH if bs == 1 else _BATCH_MIN_VERIFY_WIDTH
         while width < window:
             widths.append(bs * width)
             width *= 2

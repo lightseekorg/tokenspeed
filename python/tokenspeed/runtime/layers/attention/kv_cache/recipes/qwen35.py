@@ -15,6 +15,7 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
     LinearAttnConfig,
+    tree_node_state_nodes,
 )
 from tokenspeed.runtime.layers.attention.configs.mha import MHACacheFormat
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
@@ -483,15 +484,13 @@ class QwenGDNRecipe(CacheRecipe):
         """A ReplaySSM tree verify's node states: one layer's worth per draft
         position, shared by every layer (``MambaAttnBackend._tree_node_states``)."""
         linear_attn = self.attn_config.component(LinearAttnConfig)
-        from tokenspeed_kernel.ops.attention.gdn import (
-            gdn_tree_verify_needs_node_states,
+        nodes = tree_node_state_nodes(
+            int(self.server_args.speculative_num_draft_tokens)
         )
-
-        nodes = int(self.server_args.speculative_num_draft_tokens)
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
-            or not gdn_tree_verify_needs_node_states(nodes)
+            or not nodes
         ):
             return 0
         _, _, ssm_shape, ssm_dtype = self._state_shapes
