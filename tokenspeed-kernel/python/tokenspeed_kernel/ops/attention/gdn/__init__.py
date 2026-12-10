@@ -721,11 +721,11 @@ class GdnPendingReplay:
 
 @dataclass(frozen=True)
 class GdnConvolutionPendingReplay(GdnPendingReplay):
-    """Pending replay whose convolution waits for the prior inputs.
+    """Pending replay whose current Q/K/V come from banked convolution.
 
     The checkpoint, accepted payload and snapshot metadata are readable
-    when convolution signals its programmatic successor. The current Q/K/V
-    still require convolution to complete.
+    before convolution. WY waits for convolution to complete before reading
+    current Q/K/V.
     """
 
 

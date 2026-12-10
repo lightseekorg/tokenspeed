@@ -32,7 +32,11 @@ from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_pre
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
-from tokenspeed.runtime.multimodal.inputs import Modality, substitute_mm_pad_
+from tokenspeed.runtime.multimodal.inputs import (
+    Modality,
+    is_mm_pad_value,
+    substitute_mm_pad_,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -593,6 +597,10 @@ class InputBuffers:
             # step's writable pinned storage; no intermediate token copy.
             np.copyto(input_ids_cpu.numpy(), input_ids, casting="no")
             np.copyto(shifted_ids_cpu.numpy(), shifted_ids, casting="no")
+            if self.mm_pad_substitute_ids and is_mm_pad_value(shifted_ids_cpu).any():
+                # Media positions carry content-hash ids (prefix-cache keying);
+                # the draft embedding needs the modality's in-vocab token.
+                substitute_mm_pad_(shifted_ids_cpu, self.mm_pad_substitute_ids)
             self.input_ids_buf[:prefill_token_count].copy_(
                 input_ids_cpu,
                 non_blocking=True,
@@ -601,13 +609,6 @@ class InputBuffers:
                 shifted_ids_cpu,
                 non_blocking=True,
             )
-            if self.mm_pad_substitute_ids:
-                # Media positions carry content-hash ids (prefix-cache keying);
-                # the draft embedding needs the modality's in-vocab token.
-                substitute_mm_pad_(
-                    self.shifted_prefill_ids_buf[:prefill_token_count],
-                    self.mm_pad_substitute_ids,
-                )
 
         if valid_cache_lengths is not None:
             torch.add(
@@ -643,6 +644,50 @@ class InputBuffers:
                 self.seq_lens_buf[batch_size:].fill_(1)
             self.input_lengths_buf[batch_size:].zero_()
         return decode_input_ids
+
+    def warmup_kernels(self, valid_cache_lengths: torch.Tensor) -> None:
+        """Compile input-preparation kernels before serving.
+
+        Launches scratch-only calls for decode prep and both ``has_prefix``
+        specializations of position computation, then runs the padding tape
+        from row 0 when present so dummy-extend inputs are cleared.
+
+        Args:
+            valid_cache_lengths: Pool-indexed valid cache lengths tensor on
+                this buffer's device.
+        """
+        device = torch.device(self.device)
+        if device.type == "cpu":
+            return
+        positions_scratch = torch.zeros((1,), dtype=torch.int64, device=device)
+        seq_lens_scratch = torch.zeros((1,), dtype=torch.int32, device=device)
+        extend_seq_lens = torch.ones((1,), dtype=torch.int32, device=device)
+        # Bypass the tokenspeed-kernel registry: fill_input_buffers invokes
+        # these runtime-local Triton helpers directly (no registry op wraps
+        # them), so warmup compiles decode prep and both has_prefix position
+        # specializations here.
+        fused_decode_input_prep(
+            positions_scratch,
+            seq_lens_scratch,
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            valid_cache_lengths,
+            1,
+        )
+        compute_position_triton(
+            torch.zeros((0,), dtype=torch.int32, device=device),
+            extend_seq_lens,
+            1,
+            out=positions_scratch,
+        )
+        compute_position_triton(
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            extend_seq_lens,
+            1,
+            out=positions_scratch,
+        )
+        if self._pad_tape is not None:
+            # Scrubbing from row 0 also clears the dummy extends' inputs.
+            self._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
 
     @nvtx_range("input_prep_load", color="cyan")
     def load_round_inputs(

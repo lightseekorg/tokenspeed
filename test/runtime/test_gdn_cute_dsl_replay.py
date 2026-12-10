@@ -211,7 +211,7 @@ def make_case(
         config.component(LinearAttnConfig),
         num_v_heads=vheads,
         head_v_dim=value_head_dim,
-        gdn_history_capacity=history_capacity,
+        history_capacity=history_capacity,
     )
     backend = GdnAttnBackend(
         replace(config, components=(spec, linear), max_resident_requests=8),

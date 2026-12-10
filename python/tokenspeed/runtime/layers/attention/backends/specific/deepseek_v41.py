@@ -104,6 +104,13 @@ from tokenspeed.runtime.utils.host_sync import allow_host_sync
 # Initial long-prefill thresholds; tune with query count and visible history.
 _INDEXER_PARTITION_MIN_QUERIES = 4096
 _INDEXER_PARTITION_MIN_HISTORY = 8192
+# Bound per-launch MQA scoring / selection rows so >8K chunks stay below
+# tensor-core power/thermal downclocking thresholds and limit scratch.
+V41_INDEXER_MAX_QUERY_CHUNK = 8192
+
+
+def _indexer_query_chunk_size(rows: int) -> int:
+    return min(V41_INDEXER_MAX_QUERY_CHUNK, max(1, rows))
 
 
 class V41CompressorPlan(NamedTuple):
@@ -408,6 +415,8 @@ class V41PrefillBatch:
     swa_indices: torch.Tensor
     # [queries] first workspace row of each query's owner history.
     history_base: torch.Tensor
+    # (slots, dst_start, dst_stop) per active request with prefix slots.
+    prefix_spans: tuple[tuple[torch.Tensor, int, int], ...]
 
 
 @dataclass
@@ -2272,7 +2281,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self.spec.index_topk,
                 candidate_capacity if produce_candidates else 0,
                 self.spec.candidate_block_size,
-                max(1, stop - start),
+                _indexer_query_chunk_size(stop - start),
                 256,
                 index_process_group,
                 outputs,
@@ -2430,7 +2439,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             ),
             index_heads,
             torch.bfloat16,
-            n,
+            _indexer_query_chunk_size(n),
             geometry.kernel_metadata,
         )
 
@@ -2863,6 +2872,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         prefix_source, prefix_target = [], []
         current_source, current_target = [], []
         history_start, swa_start = 0, history_rows
+        prefix_spans = []
         for request_plan, prefix_offset, current, history in entries:
             histories.append((request_plan, history_start, history))
             prefix_count = request_plan.prefix_slots.numel()
@@ -2871,6 +2881,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             queries = self._row_count(request_plan.rows)
             if queries:
                 # Requests without local queries only join history gathers.
+                if prefix_count:
+                    prefix_spans.append(
+                        (
+                            request_plan.prefix_slots,
+                            swa_start,
+                            swa_start + prefix_count,
+                        )
+                    )
                 prefix_source.append(slice(prefix_offset, prefix_offset + prefix_count))
                 prefix_target.append(slice(swa_start, swa_start + prefix_count))
                 current_source.append(current)
@@ -2922,6 +2940,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._joined_prefill_rows(current_target),
             swa_indices,
             history_base,
+            tuple(prefix_spans),
         )
 
     @staticmethod
@@ -3486,11 +3505,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 raise ValueError("SWA snapshot disagrees with the live prefill prefix")
             prefixes, current = swa_prefix_snapshot, swa_kv
         else:
-            prefixes = (
-                dsv41.cache_gather(cache, plan.prefix_slots, self.swa_format, None)
-                if plan.prefix_slots.numel()
-                else None
-            )
+            # Read old prefixes directly into workspace before swa_rope_scatter
+            # when one batch holds the step and few requests carry prefixes.
+            if plan.prefix_slots.numel() == 0:
+                prefixes = None
+            elif only is not None and len(only.prefix_spans) <= 4:
+                for prefix_slots, dst_start, dst_stop in only.prefix_spans:
+                    dsv41.cache_gather(
+                        cache,
+                        prefix_slots,
+                        self.swa_format,
+                        self._prefill_kv[dst_start:dst_stop],
+                    )
+                prefixes = None
+            else:
+                prefixes = dsv41.cache_gather(
+                    cache, plan.prefix_slots, self.swa_format, None
+                )
             if swa_rope_cache is None:
                 current = dsv41.cache_unpack(
                     dsv41.cache_pack(swa_kv, self.swa_format, None),
@@ -3568,7 +3599,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # Mark the workspace as holding this batch only once its histories
             # are complete.
             self._prefill_kv_batch = None
-            _copy_rows(workspace, batch.prefix_target, prefixes, batch.prefix_source)
+            if prefixes is not None:
+                _copy_rows(
+                    workspace, batch.prefix_target, prefixes, batch.prefix_source
+                )
             if direct is None:
                 _copy_rows(
                     workspace, batch.current_target, current, batch.current_source
@@ -4015,3 +4049,92 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if cacheable:
                 self._index_geometry[key] = geometry
         return geometry
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cache reads and index selections that dummy extends miss.
+
+        Those extends carry no prefix, and top-k covers their whole history,
+        so they never gather old SWA or global rows nor score an index. Each
+        read here addresses invalid slots or zeroed scratch pages shaped like
+        the owner's index field, so the cache and request state stay as they
+        are. Selection runs with the arguments select_global passes.
+        """
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if torch.device(self.device).type != "cuda":
+            return
+        device = self.device
+        invalid_slots = torch.full((1,), -1, dtype=torch.int64, device=device)
+        dsv41.cache_gather(self.cache_pool.swa(0), invalid_slots, self.swa_format, None)
+        owner = next((owner for owner in self.spec.kv_owners if owner >= 0), None)
+        if owner is None:
+            return
+        dsv41.cache_gather(
+            self.cache_pool.global_kv(owner),
+            invalid_slots,
+            self.global_format,
+            torch.empty((1, V41_HEAD_DIM), dtype=torch.bfloat16, device=device),
+        )
+
+        # Scoring reads two zeroed pages with the index field's strides: the
+        # scorer chooses its sparse path from the page stride.
+        index_cache = self.cache_pool.index_k(owner)
+        scratch_cache = torch.zeros(
+            2 * index_cache.stride(0), dtype=torch.uint8, device=device
+        ).as_strided((2, *index_cache.shape[1:]), index_cache.stride())
+        # 65 candidate blocks of 8 rows: 520 visible rows in a 9-page table.
+        table = torch.zeros((1, 9), dtype=torch.int32, device=device)
+        visible_lens = torch.full((1,), 520, dtype=torch.int32, device=device)
+        candidates = torch.arange(65, dtype=torch.int32, device=device).unsqueeze(0)
+        positions = torch.full((1,), 1023, dtype=torch.int64, device=device)
+        index_heads = self.spec.index_n_heads
+        index_q = dsv41.IndexQueryInput(
+            values=torch.zeros(
+                (1, index_heads, 128), dtype=torch.bfloat16, device=device
+            ),
+            positions=positions,
+            cos_sin_cache=torch.zeros((1024, 64), dtype=torch.float32, device=device),
+            weight_scale=1.0,
+        )
+        weights = torch.zeros((1, index_heads), dtype=torch.bfloat16, device=device)
+        slots = dsv41.SelectionSlots(
+            out=torch.empty(
+                (1, self.spec.index_topk), dtype=torch.int32, device=device
+            ),
+            positions=positions,
+            requests=torch.zeros((1,), dtype=torch.int64, device=device),
+            table=table,
+            ratio=self.spec.compress_ratios[owner],
+            pages=2,
+        )
+        # (candidates, candidate capacity, metadata, slots): sparse Reindex,
+        # dense prefill Full sourcing candidates, paged decode Full. Long
+        # histories source the full candidate capacity.
+        for blocks, capacity, metadata, selection_slots in (
+            (candidates, 0, None, slots),
+            (
+                None,
+                self.spec.candidate_topk,
+                dsv41.new_index_metadata(table, visible_lens, None, history_rows=(1,)),
+                None,
+            ),
+            (None, self.spec.candidate_topk, None, slots),
+        ):
+            dsv41.index_topk(
+                index_q,
+                weights,
+                scratch_cache,
+                table,
+                visible_lens,
+                blocks,
+                self.spec.index_topk,
+                capacity,
+                self.spec.candidate_block_size,
+                1,
+                256,
+                None,
+                None,
+                None,
+                index_metadata=metadata,
+                slots=selection_slots,
+            )

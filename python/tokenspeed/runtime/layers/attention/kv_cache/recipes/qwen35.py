@@ -60,6 +60,7 @@ class QwenGDNRecipe(CacheRecipe):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
+        self._retained_replay_bytes: int | None = None
         if self.attn_config.kv_cache_mxfp8:
             raise RuntimeError(
                 "Qwen cache buffer does not yet support the MXFP8 interleaved "
@@ -74,6 +75,12 @@ class QwenGDNRecipe(CacheRecipe):
         # rather than as a side effect of sizing the workspace.
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
+        if linear_attn.history_capacity is not None:
+            if not self.replay_ssm:
+                raise ValueError(
+                    "retained GDN history requires supported ReplaySSM verification"
+                )
+            self._retained_replay_bytes = self._replay_payload_bytes()
 
     # ---- layer vocabulary ----
 
@@ -377,7 +384,10 @@ class QwenGDNRecipe(CacheRecipe):
             if field.field_id.endswith(self._verify_workspace_field_suffixes())
         )
         if self.replay_ssm:
-            return staged + self._replay_payload_bytes() + self._tree_state_bytes()
+            replay_bytes = self._retained_replay_bytes
+            if replay_bytes is None:
+                replay_bytes = self._replay_payload_bytes()
+            return staged + replay_bytes + self._tree_state_bytes()
         return staged
 
     def _verify_workspace_field_suffixes(self) -> tuple[str, ...]:
@@ -418,6 +428,8 @@ class QwenGDNRecipe(CacheRecipe):
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
         verify_width = int(self.server_args.speculative_num_draft_tokens)
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        history_capacity = linear_attn.history_capacity
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
@@ -447,7 +459,6 @@ class QwenGDNRecipe(CacheRecipe):
                 capacity=self.attn_config.max_bs,
                 request_slot_count=request_slot_count,
             )
-            history_capacity = self.server_args.gdn_history_capacity
             if history_capacity is not None:
                 if not gdn_retained_replay_supported(
                     self.attn_config.dtype, state_dtype=dtype, verify_width=verify_width
@@ -473,4 +484,12 @@ class QwenGDNRecipe(CacheRecipe):
                 )
             ):
                 return 2 * payload + parameters + metadata
+        if history_capacity is not None:
+            if not self.server_args.enable_deferred_gdn_state:
+                raise ValueError(
+                    "GDN retained history requires --enable-deferred-gdn-state"
+                )
+            raise ValueError(
+                "GDN history requires a supported deferred replay configuration"
+            )
         return payload + parameters
