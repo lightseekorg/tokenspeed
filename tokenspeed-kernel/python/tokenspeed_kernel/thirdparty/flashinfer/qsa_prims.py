@@ -63,11 +63,11 @@ def _warmup_group_sizes(
 ) -> tuple[int, ...]:
     """Cache native-legal groups for one head geometry and startup row budget."""
     # Keep the private policy dependency inside startup group enumeration.
-    from flashinfer.attention.prims_ts._q_token_kv_block_sparse_policy import (
-        SUPPORTED_GROUP_SIZES,
-    )
     from flashinfer.attention.prims_ts.decode import (
         validate_q_token_kv_block_sparse_group_size,
+    )
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.selection import (
+        SUPPORTED_GROUP_SIZES,
     )
 
     offsets = torch.tensor([0, max_rows], dtype=torch.int32, device="cpu")
@@ -173,7 +173,7 @@ class _PrimTSQSARunner:
             for routes in route_counts
         }
         if fp4_kv and decode_warmup_shape is not None:
-            from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+            from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
                 get_max_active_clusters_for_cluster_size,
             )
 

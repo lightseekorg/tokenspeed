@@ -37,13 +37,11 @@ import logging
 import math
 
 import torch
-from flashinfer.moe_ep.kernel_src.sm100._kimi_k3_megamoe.shim import (
-    runtime as kimi_runtime,
-)
-from flashinfer.moe_ep.kernel_src.sm100._kimi_k3_megamoe.src.helpers import epoch
-from flashinfer.moe_ep.kernel_src.sm100._kimi_k3_megamoe.src.helpers.device_workspace import (
+from flashinfer.moe_ep.kernels.kimi_k3.helpers import epoch
+from flashinfer.moe_ep.kernels.kimi_k3.helpers.device_workspace import (
     DeviceWorkspace,
 )
+from flashinfer.moe_ep.shims.sm100.kimi_k3 import runtime as kimi_runtime
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens
 
 logger = logging.getLogger(__name__)
@@ -227,7 +225,7 @@ def prepare_kimi_mega_moe_weights(
     Returns:
         FlashInfer's ``KimiWeights`` over the same four storages.
     """
-    from flashinfer.moe_ep.kernel_src.sm100 import _kimi_k3_megamoe as kimi
+    from flashinfer.moe_ep.shims.sm100 import kimi_k3 as kimi
 
     experts, hidden_size, packed_intermediate_size = w2.shape
     intermediate_size = packed_intermediate_size * 2

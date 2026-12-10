@@ -40,7 +40,7 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. It has
+The pinned FlashInfer 0.7.7 provides the Prims-TS sparse MLA wrapper. It has
 priority over TRTLLM for supported FP8 prefill and decode, with or without
 KVP. Explicit solution pins and kernel plans are preserved; use
 `solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
