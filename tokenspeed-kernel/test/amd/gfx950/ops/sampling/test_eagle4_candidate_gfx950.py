@@ -92,6 +92,23 @@ def test_shard_topk_matches_reference_over_k(k: int, cols: int, device: str) -> 
     torch.testing.assert_close(ids, expected, rtol=0, atol=0)
 
 
+# A last split of 2 to k - 1 columns, two to many splits.
+@pytest.mark.parametrize(("k", "cols"), [(32, 4098), (32, 4127), (256, 12488)])
+def test_shard_topk_keeps_a_short_last_split_in_column_order(
+    k: int, cols: int, device: str
+) -> None:
+    """A last split with fewer than k columns, all above the row's k-th
+    largest and their minimum first, keeps them by column."""
+    rows = 3
+    scores = _scores(rows, cols, 16, cols + k, device) / 2
+    tail = cols - (cols - 1) // 4096 * 4096
+    scores[:, -tail:] = torch.arange(tail, device=device).to(scores) + 1
+    ids = torch.empty((rows, k), dtype=torch.int64, device=device)
+    eagle4_shard_topk(scores, k, 7, ids)
+    expected = _select_reference(scores.float(), k) + 7
+    torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+
+
 def test_shard_topk_writes_strided_rows_and_compiles_once(device: str) -> None:
     """Ids land in a row-strided view, and the row count never compiles."""
     scores = _scores(64, 62080, 64, 3, device)

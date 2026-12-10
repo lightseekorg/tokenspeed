@@ -3369,8 +3369,9 @@ one workgroup each, and reads its range into registers once. A binary search
 over the key range, one count reduction a step, finds the range's k-th largest
 key; one packed prefix sum ranks the keys above it and its ties, and the
 workgroup writes its k largest to a per-row pool: keys above the k-th largest
-by column, then its first ties by column, padded with -1. The row's k largest
-are among the ranges' k largest, and the row's k-th largest is at least each
+by column, then its first ties by column, padded with -1; a last range of
+fewer than k columns writes them all by column. The row's k largest are among
+the ranges' k largest, and the row's k-th largest is at least each full
 range's, so the pool's keys above the row's k-th largest, and its ties, are
 each already in column order. One workgroup per row then runs the same select
 over the pool in registers and writes the ids. No pass rereads the scores, and

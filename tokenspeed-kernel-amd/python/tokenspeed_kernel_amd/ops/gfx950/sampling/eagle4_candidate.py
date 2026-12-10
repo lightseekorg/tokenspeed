@@ -135,11 +135,18 @@ def gluon_eagle4_shard_topk_local_gfx950(
     split = gl.program_id(1)
     # One read of the split's columns into registers; the search and the
     # placement run on them.
-    cols = split * CHUNK + gl.arange(0, CHUNK, layout=layout)
+    local = gl.arange(0, CHUNK, layout=layout)
+    cols = split * CHUNK + local
     valid, key = _shard_keys(scores, stride_s, row, cols, n_cols)
-    # The last split may hold fewer than K columns: it keeps them all.
-    target = gl.minimum(gl.sum(valid.to(gl.int32), 0), K)
-    take, slot = _select_top(key, target)
+    # The last split may hold fewer than K columns: it keeps them all, by
+    # column, since the row's k-th largest may be below all of them.
+    n_valid = gl.minimum(n_cols - split * CHUNK, CHUNK)
+    target = gl.minimum(n_valid, K)
+    if n_valid < K:
+        take = valid
+        slot = local
+    else:
+        take, slot = _select_top(key, target)
     base = (row.to(gl.int64) * gl.num_programs(1) + split) * K
     gl.store(pool_key + base + slot, key, mask=take)
     gl.store(pool_col + base + slot, cols, mask=take)
@@ -182,9 +189,10 @@ def gluon_eagle4_shard_topk_merge_gfx950(
     key = gl.load(pool_key + row * POOL + i, mask=in_pool, other=-1)
     # The row's K largest keys are among the splits' K largest. Each split's
     # pool lists its keys above its own k-th largest by column, then that key's
-    # ties by column, and the row's k-th largest is at least the split's: so
-    # the pool's keys above the row's k-th largest, and its ties, are each in
-    # column order, and a split keeps every tie the row takes from it.
+    # ties by column, and the row's k-th largest is at least the split's; a
+    # split of fewer than K columns lists them all by column. So the pool's
+    # keys above the row's k-th largest, and its ties, are each in column
+    # order, and a split keeps every tie the row takes from it.
     take, slot = _select_top(key, K)
     col = gl.load(pool_col + row * POOL + i, mask=take, other=0)
     gl.store(
