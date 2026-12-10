@@ -7467,9 +7467,9 @@ _CASES = [
         )
     ],
     # DeepSeek V4.1 MXFP8 projections on gfx950: the weight-streaming decode
-    # kernel through 256 rows (ahead of the skinny kernel's 64-row range),
-    # the large-tile kernel beyond, and from 64 rows on for 2**26-element
-    # weights.
+    # kernel through 256 rows (ahead of the skinny kernel's 64-row range), or
+    # 512 for shapes with a 512-row config, the large-tile kernel beyond, and
+    # from 64 rows on for 2**26-element weights.
     *[
         _case(
             _is_cdna4,
@@ -7486,7 +7486,10 @@ _CASES = [
             (65, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (192, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (256, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
-            (257, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (512, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (513, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (256, 2048, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (257, 2048, 2048, "gluon_mm_mxfp8_gfx950"),
             (65, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
             (256, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
         )
