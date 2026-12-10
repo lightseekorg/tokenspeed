@@ -3394,13 +3394,19 @@ def test_a_decode_chain_round_runs_the_fused_front(
         assert torch.equal(front_w.view(torch.int32), want_w.view(torch.int32))
     assert torch.equal(fused[2], separate[2])
     if prompt < 2048:
-        assert torch.equal(fused[1], separate[1])
+        if index_k_format == "mxfp4":
+            assert torch.equal(
+                fused[1].sort(dim=-1).values, separate[1].sort(dim=-1).values
+            )
+        else:
+            assert torch.equal(fused[1], separate[1])
     for got, want, count in zip(fused[1], separate[1], separate[2].tolist()):
         shared = set(got[:count].tolist()) & set(want[:count].tolist())
         assert len(shared) >= 0.98 * count
     _assert_close_to_reference(fused[0], separate[0].float(), 2e-2)
 
-    # A CUDA graph of the fused round replays the next step bit for bit.
+    # A CUDA graph of the fused round replays the next step (bit for bit on
+    # fp8_scaled; up to GVR top-k's unordered slot reduction on mxfp4).
     recording[0] = False
     attention.decode_front = front
     stream = torch.cuda.Stream()
@@ -3426,7 +3432,13 @@ def test_a_decode_chain_round_runs_the_fused_front(
     refresh(total, for_graph_replay=True)
     graph.replay()
     torch.cuda.synchronize()
-    replayed = (captured.clone(), plane.clone(), latent.clone())
+    replayed = (
+        captured.clone(),
+        plane.clone(),
+        latent.clone(),
+        attention._decode_topk_indices_buffer[:spec_width].clone(),
+        attention._decode_topk_lens_buffer[:spec_width].clone(),
+    )
     plane.copy_(before[0])
     latent.copy_(before[1])
     refresh(total)
@@ -3434,7 +3446,15 @@ def test_a_decode_chain_round_runs_the_fused_front(
         eager = attention.o_proj_input(
             step_positions, step_hidden, ctx, comm, projection=projection
         )
-    assert torch.equal(replayed[0].view(torch.int16), eager.view(torch.int16))
+    if index_k_format == "mxfp4":
+        torch.testing.assert_close(replayed[0], eager, atol=1e-2, rtol=1e-2)
+        assert torch.equal(
+            replayed[3].sort(dim=-1).values,
+            attention._decode_topk_indices_buffer[:spec_width].sort(dim=-1).values,
+        )
+        assert torch.equal(replayed[4], attention._decode_topk_lens_buffer[:spec_width])
+    else:
+        assert torch.equal(replayed[0].view(torch.int16), eager.view(torch.int16))
     assert torch.equal(replayed[1], plane)
     assert torch.equal(replayed[2].view(torch.uint8), latent.view(torch.uint8))
 
