@@ -50,6 +50,13 @@ _FOLDED_OVERFLOW_WAVES_PER_EU_CDNA5 = 4
 # one-tile splits keep two stages, which three would slow.
 _FOLDED_DEEP_MAX_KV_SPLITS_CDNA5 = 32
 _FOLDED_DEEP_NUM_STAGES_CDNA5 = 3
+# Grids of at most this many splits, each program walking several 64-key
+# tiles of the draft's window, take gfx1250's Gluon stage 1, which gathers
+# every tile's keys by TDM ahead of the compute: the same partials, bit for
+# bit (K3.1 drafter on MI455X, in-step stage 1 a call: c48's 6 splits
+# 20.6-21.1 -> 14.8-15.3 us, c32's 16 splits 10.4-11.2 -> 9.3-9.6 us; at 32
+# and 64 splits Triton's single-tile programs were faster).
+_FOLDED_GLUON_MAX_KV_SPLITS_CDNA5 = 16
 
 
 @triton.jit(do_not_specialize=["kv_splits"])
@@ -435,6 +442,7 @@ def decode_attention_fwd_folded(
     )
     extra_kargs = {}
     num_stages = tiles["num_stages"]
+    gluon_stage1 = False
     if current_platform().is_amd:
         waves_per_eu = tiles["waves_per_eu"]
         draft_groups = (
@@ -457,7 +465,43 @@ def decode_attention_fwd_folded(
         ):
             num_stages = _FOLDED_DEEP_NUM_STAGES_CDNA5
             extra_kargs["SINK_FREE"] = True
-    if bs > 0:
+        if draft_groups and splits <= _FOLDED_GLUON_MAX_KV_SPLITS_CDNA5:
+            from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.folded_stage1 import (
+                gluon_mha_folded_stage1_supported_gfx1250,
+            )
+
+            gluon_stage1 = gluon_mha_folded_stage1_supported_gfx1250(
+                q,
+                k_buffer,
+                v_buffer,
+                block_m=block_m,
+                window_left=window_left,
+                window_sink=window_sink,
+                logit_cap=logit_cap,
+            )
+    if bs > 0 and gluon_stage1:
+        from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.folded_stage1 import (
+            launch_gluon_mha_folded_stage1_gfx1250,
+        )
+
+        launch_gluon_mha_folded_stage1_gfx1250(
+            q,
+            k_buffer,
+            v_buffer,
+            page_table,
+            cache_seqlens,
+            att_out,
+            att_lse,
+            splits,
+            sm_scale_log2=sm_scale * 1.4426950408889634,
+            max_seqlen_q=max_seqlen_q,
+            page_size=page_size,
+            window_left=window_left,
+            kv_group_num=kv_group_num,
+            row_blocks=row_blocks,
+            block_m=block_m,
+        )
+    elif bs > 0:
         _fwd_folded_kernel_stage1[(bs, kv_head_num * row_blocks, splits)](
             q,
             k_buffer,
