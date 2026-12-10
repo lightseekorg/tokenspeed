@@ -713,6 +713,8 @@ mod ffi {
         tier: PeerTier,
         /// The scheduler block id on its tier.
         block_id: i32,
+        /// Disk allocation generation, zero for other tiers.
+        slot_gen: u64,
     }
 
     /// Where a peer page is (`tokenspeed::CacheTier`): a holder lists a page

@@ -126,7 +126,7 @@ struct NoPushes;
 impl PagePusher for NoPushes {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,
@@ -1161,6 +1161,7 @@ fn peer_registration_case(registration_fails: bool) {
             id: 7,
             end: PAGE,
             manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
         };
         probe
             .versioned(&rank.endpoint, &Message::Pin(key.clone(), offer.clone()))

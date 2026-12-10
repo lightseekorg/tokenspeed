@@ -42,7 +42,7 @@ struct NoPush;
 impl PagePusher for NoPush {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,
@@ -299,6 +299,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             slot,
             tier: PeerTier::Device,
             block_id: slot + 1,
+            slot_gen: 0,
         })
         .collect::<Vec<_>>();
     let reply = Message::Offered(
@@ -308,6 +309,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
                 id: 1,
                 end: 128,
                 manifest: manifest(&pages),
+                submit_ms: Offer::window_ms(0),
             },
             prefix(&prompt.tokens[..128]),
             pages,
@@ -585,6 +587,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             Arc::new(arena.clone()),
             Arc::new(NoPush),
             std::num::NonZeroUsize::MIN,
+            Duration::from_secs(300),
         )
         .unwrap();
         let mut done = Vec::new();
@@ -778,12 +781,14 @@ fn tiered_offer(
             slot: i as i32,
             block_id: i as i32 + 1,
             tier,
+            slot_gen: u64::from(tier == PeerTier::Disk),
         })
         .collect::<Vec<_>>();
     let offer = Offer {
         id: 1,
         end: 8,
         manifest: manifest(&pages),
+        submit_ms: Offer::window_ms(0),
     };
     let reply = Message::Offered(
         key.clone(),

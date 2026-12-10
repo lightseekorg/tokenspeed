@@ -506,8 +506,23 @@ impl Control {
                 } else {
                     Message::Offered(k.clone(), None)
                 };
-                if matches!(&reply, Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous)
-                {
+                let reply = match reply {
+                    Message::Offered(k, Some((_, _, pages)))
+                        if pages.len() > super::v1::MAX_MANIFEST_ROWS =>
+                    {
+                        tracing::warn!(
+                            rows = pages.len(),
+                            limit = super::v1::MAX_MANIFEST_ROWS,
+                            "peer offer exceeded manifest row limit; answering as miss"
+                        );
+                        Message::Offered(k, None)
+                    }
+                    other => other,
+                };
+                if matches!(
+                    &reply,
+                    Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous
+                ) {
                     self.proposals.push((now, m.clone(), reply.clone()));
                 }
                 self.send(reply);
