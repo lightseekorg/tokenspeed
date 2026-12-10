@@ -137,3 +137,11 @@ gate or norm and quantization operations.
 The shared Triton MXFP4 index-row codec lives in `_triton_mxfp4.py`.
 KV-cache writers and attention implementations use the same arithmetic without
 importing attention backend registration from a cache helper.
+
+
+On Ascend 950, V4.1 prefill can use the optional TileKernels RMSNorm and
+per-token cast for the Q slice of the joint projection. It rounds normalized
+rows to BF16 before group-32 E4M3 quantization. The dense projection can read
+MN-major int16 exponent pairs directly. A row selection requests canonical
+scale bytes instead. Different FP32 reduction orders can round a normalized
+element to adjacent BF16 values.

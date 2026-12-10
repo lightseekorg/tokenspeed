@@ -651,6 +651,7 @@ DECODE_FRONT_MAX_ROWS = 0 if _decode_front is None else _decode_front.MAX_ROWS
 _FRONT_Q_LORA = 1536
 _FRONT_LATENT = 512
 _FRONT_WQ_B_ROWS = _FUSED_HEADS * 128
+_FRONT_MXFP4_ROW_BYTES = 68
 # quantize_index_query_weights' amax floor: 1e-10 rounded to the BF16 query dtype.
 _FRONT_AMAX_FLOOR = float(torch.tensor(1e-10, dtype=torch.bfloat16))
 _FRONT_FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -721,7 +722,7 @@ if _decode_front is not None:
             "index_heads": frozenset({_FUSED_HEADS}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({_FUSED_PAGE}),
-            "index_k_format": frozenset({"fp8_scaled"}),
+            "index_k_format": frozenset({"fp8_scaled", "mxfp4"}),
             "index_k_layout": frozenset({"packed"}),
         },
         priority=Priority.SPECIALIZED,
@@ -745,7 +746,11 @@ if _decode_front is not None:
         slot_owner: tuple[int, int, int, int] | None,
         page_size: int,
         softmax_scale: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        index_k_format: str = "fp8_scaled",
+        weights_dtype: torch.dtype = torch.float32,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor
+    ]:
         """A decode round's attention front, one cluster launch.
 
         It produces, bit for bit unless noted:
@@ -755,10 +760,13 @@ if _decode_front is not None:
         - ``projected = q_norm @ query_weight.T`` in FP32, rounded to BF16
           (the K accumulation order differs from a GEMM library's, so a
           value may differ from it by one BF16 step);
-        - ``quantize_index_query_weights(projected[:, q_b_rows:], head_weights,
-          softmax_scale)`` of those projected rows;
-        - ``index_k_layernorm_fp8_scatter(index_k_cache, index_key,
-          key_norm_weight, key_norm_bias, slots, ...)``'s plane bytes.
+        - for ``fp8_scaled``: ``quantize_index_query_weights(projected[:,
+          q_b_rows:], head_weights, softmax_scale)`` and
+          ``index_k_layernorm_fp8_scatter(...)``'s plane bytes;
+        - for ``mxfp4``: ``dsa_quantize_index_query_mxfp4(projected[:,
+          q_b_rows:], query_weights=head_weights, weights_out=...,
+          softmax_scale=softmax_scale)`` and
+          ``index_k_layernorm_scatter_and_pack_query(...)``'s mxfp4 plane bytes.
 
         Args:
             q_a: ``[rows, 1536]`` BF16 q latent rows (``decode_front_rows_supported``).
@@ -775,8 +783,9 @@ if _decode_front is not None:
             key_norm_weight: ``[128]`` FP32 or BF16 index-key LayerNorm weight.
             key_norm_bias: ``[128]`` index-key LayerNorm bias, same dtype.
             key_norm_eps: The index-key LayerNorm epsilon.
-            index_k_cache: Contiguous packed uint8 ``fp8_scaled`` plane
-                ``[slots, 132]`` of whole pages, 16-byte aligned.
+            index_k_cache: Contiguous packed uint8 plane ``[slots, 132]``
+                (``fp8_scaled``) or ``[slots, 68]`` (``mxfp4``) of whole pages,
+                16-byte aligned.
             slots: Contiguous int64 or int32 ``[rows]`` non-negative plane
                 slots, or virtual slots under ``slot_owner``.
             slot_owner: None, or ``virtual_slots_to_local``'s ``(rows_per_page,
@@ -785,14 +794,35 @@ if _decode_front is not None:
                 local plane slots.
             page_size: Slots per plane page (64).
             softmax_scale: Score scale folded into the head weights.
+            index_k_format: ``"fp8_scaled"`` or ``"mxfp4"``.
+            weights_dtype: Output dtype of the folded head weights (``float32``
+                for ``fp8_scaled``; ``float32`` or ``bfloat16`` for ``mxfp4``).
 
         Returns:
-            ``(q_norm, projected, q_fp8, weights)``: ``[rows, 1536]`` BF16,
-            ``[rows, q_b_rows + 4096]`` BF16 (the q_b rows, then the BF16
-            index query), ``[rows, 32, 128]`` E4M3 index queries and ``[rows,
-            32]`` FP32 head weights carrying each query's scale and
-            ``softmax_scale``, all contiguous.
+            ``(q_norm, projected, q_quant, q_scales, weights)``: ``[rows,
+            1536]`` BF16, ``[rows, q_b_rows + 4096]`` BF16 (the q_b rows, then
+            the BF16 index query), the quantized index queries (``[rows, 32,
+            128]`` E4M3 for ``fp8_scaled`` or ``[rows, 32, 64]`` uint8 E2M1
+            codes for ``mxfp4``), ``None`` (``fp8_scaled``) or ``[rows, 32]``
+            int32 UE8M0 scale words (``mxfp4``), and ``[rows, 32]`` contiguous
+            folded head weights in ``weights_dtype``.
         """
+        if index_k_format not in ("fp8_scaled", "mxfp4"):
+            raise ValueError(
+                "index_k_format must be 'fp8_scaled' or 'mxfp4', got "
+                f"{index_k_format!r}"
+            )
+        mxfp4 = index_k_format == "mxfp4"
+        if mxfp4:
+            if weights_dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError(
+                    f"mxfp4 weights_dtype must be float32 or bfloat16, got {weights_dtype}"
+                )
+        elif weights_dtype != torch.float32:
+            raise ValueError(
+                f"fp8_scaled weights_dtype must be float32, got {weights_dtype}"
+            )
+        expected_row_bytes = _FRONT_MXFP4_ROW_BYTES if mxfp4 else _FUSED_ROW_BYTES
         if not decode_front_rows_supported(q_a, kv_a, index_key, head_weights):
             raise ValueError(
                 "the fused decode front takes 1-"
@@ -843,14 +873,15 @@ if _decode_front is not None:
             int(page_size) != _FUSED_PAGE
             or index_k_cache.dtype != torch.uint8
             or index_k_cache.dim() != 2
-            or index_k_cache.shape[1] != _FUSED_ROW_BYTES
+            or index_k_cache.shape[1] != expected_row_bytes
             or index_k_cache.shape[0] % _FUSED_PAGE
             or not index_k_cache.is_contiguous()
             or index_k_cache.data_ptr() % 16
         ):
             raise ValueError(
                 "the fused decode front writes a contiguous, 16-byte aligned packed "
-                "uint8 index-K plane [slots, 132] of whole 64-slot pages"
+                f"uint8 index-K plane [slots, {expected_row_bytes}] of whole "
+                f"{_FUSED_PAGE}-slot pages"
             )
         if (
             slots.shape != (rows,)
@@ -877,16 +908,32 @@ if _decode_front is not None:
                 )
         q_norm = torch.empty((rows, _FRONT_Q_LORA), dtype=torch.bfloat16, device=device)
         projected = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
-        q_fp8 = torch.empty(
-            (rows, _FUSED_HEADS, 128), dtype=torch.float8_e4m3fn, device=device
-        )
-        weights = torch.empty((rows, _FUSED_HEADS), dtype=torch.float32, device=device)
+        weights = torch.empty((rows, _FUSED_HEADS), dtype=weights_dtype, device=device)
+        if mxfp4:
+            q_quant = torch.empty(
+                (rows, _FUSED_HEADS, 64), dtype=torch.uint8, device=device
+            )
+            q_scales: torch.Tensor | None = torch.empty(
+                (rows, _FUSED_HEADS), dtype=torch.int32, device=device
+            )
+            q_flat = q_quant.view(rows, _FUSED_HEADS * 64)
+            scales_arg = q_scales
+        else:
+            q_quant = torch.empty(
+                (rows, _FUSED_HEADS, 128), dtype=torch.float8_e4m3fn, device=device
+            )
+            q_scales = None
+            q_flat = q_quant.view(torch.uint8).view(rows, _FRONT_WQ_B_ROWS)
+            # Unused in FP8's compiled kernel; pass ``weights`` to satisfy the slot's type.
+            scales_arg = weights
         front = _decode_front.compile_front(
             -(-rows // 16),
             int(q_b_rows),
             slots.dtype == torch.int64,
             norm_dtype == torch.float32,
             pdl_enabled(),
+            mxfp4=mxfp4,
+            weights_bf16=weights_dtype == torch.bfloat16,
         )
         front(
             q_a,
@@ -902,7 +949,8 @@ if _decode_front is not None:
             slots,
             q_norm,
             projected,
-            q_fp8.view(torch.uint8).view(rows, _FRONT_WQ_B_ROWS),
+            q_flat,
+            scales_arg,
             weights,
             _FRONT_Q_LORA,
             _FRONT_LATENT,
@@ -916,7 +964,7 @@ if _decode_front is not None:
             degree,
             rank,
         )
-        return q_norm, projected, q_fp8, weights
+        return q_norm, projected, q_quant, q_scales, weights
 
 
 # Owned selection: a KVP rank's share of the merged top-k in one launch.

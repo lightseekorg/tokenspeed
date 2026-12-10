@@ -87,7 +87,7 @@ def _gemm_keys(path) -> set[tuple[str, str]]:
     "arch_name, file, rows",
     [
         # Every gfx950 GPU, whatever name its driver reports, loads one file.
-        (_GFX950, "gcn_arch=gfx950.csv", 75),
+        (_GFX950, "gcn_arch=gfx950.csv", 1205),
         ("gfx942", None, 0),
     ],
 )
@@ -287,6 +287,53 @@ def test_online_tuning_stops_on_error():
             with tuning.hipblaslt_online_tuning():
                 raise RuntimeError("warmup failed")
     assert not fake.tuning and fake.rotating_mb == 0
+
+
+@pytest.fixture
+def _no_replayed():
+    saved = tuning._replayed
+    tuning._set_replayed(frozenset())
+    yield
+    tuning._set_replayed(saved)
+
+
+def test_default_solution_rows_are_not_replayed(tmp_path, _no_replayed):
+    # TunableOp records "Default" when no candidate beat the default
+    # solution; that GEMM runs the untuned default.
+    path = tmp_path / "tuned.csv"
+    _write_stamped(
+        path,
+        _GFX950,
+        (
+            "GemmTunableOp_BFloat16_TN,tuned,Gemm_Hipblaslt_1,0.01",
+            "GemmTunableOp_BFloat16_TN,default,Default,0.01",
+        ),
+    )
+    ((stamp, _),) = tuning.hipblaslt_file_sections(str(path))
+    fake = _FakeTunable(enabled=False, results=0)
+    with (
+        _patched_tunable(fake),
+        patch.object(torch.version, "hip", "7.2"),
+        patch.object(tuning, "_current_validators", return_value=stamp),
+        patch.object(tuning, "_read_section", return_value=True),
+    ):
+        assert tuning.load_hipblaslt_tuned_solutions(str(path))
+    assert tuning.replays_hipblaslt_tuned_solution("GemmTunableOp_BFloat16_TN", "tuned")
+    assert not tuning.replays_hipblaslt_tuned_solution(
+        "GemmTunableOp_BFloat16_TN", "default"
+    )
+
+
+def test_online_default_solutions_are_not_replayed(_no_replayed):
+    fake = _FakeTunable(enabled=False, results=0)
+    with _patched_tunable(fake):
+        with tuning.hipblaslt_online_tuning():
+            fake.results = [
+                ("op", "tuned", "Gemm_Rocblas_1", 1.0),
+                ("op", "default", "Default", 1.0),
+            ]
+    assert tuning.replays_hipblaslt_tuned_solution("op", "tuned")
+    assert not tuning.replays_hipblaslt_tuned_solution("op", "default")
 
 
 @pytest.mark.parametrize(

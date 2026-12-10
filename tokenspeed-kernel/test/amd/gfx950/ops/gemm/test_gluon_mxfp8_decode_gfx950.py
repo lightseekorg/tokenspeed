@@ -112,12 +112,34 @@ def test_rows_past_256_need_a_512_bucket() -> None:
     assert decode.supports_gluon_mm_mxfp8_decode_gfx950(384, 1152, 5120)
     assert decode.supports_gluon_mm_mxfp8_decode_gfx950(512, 4096, 1280)
     assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, 4096, 1280)
-    # (8192, 1280) has no 512 bucket.
-    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, 8192, 1280)
-    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(257, 8192, 1280)
+    # (1000, 800) has no tuned configs, so no 512 bucket.
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, 1000, 800)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(257, 1000, 800)
     # FP32 block scales keep the decode kernel at 256 rows or fewer.
     assert mm.is_fp32_blockscale_decode_problem(256, 4096, 1280)
     assert not mm.is_fp32_blockscale_decode_problem(257, 4096, 1280)
+
+
+def test_k_tail_ignores_scale_bytes_past_k() -> None:
+    # K = 800 ends inside a 128-value K tile. The scale rows are views into
+    # rows padded with NaN codes (0xFF); the padded groups must not read them.
+    torch.manual_seed(0)
+    m, n, k = 37, 1000, 800
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    padded = []
+    for scales in (a_scales, b_scales):
+        backing = torch.full(
+            (scales.shape[0], scales.shape[1] + 7),
+            0xFF,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        backing[:, : scales.shape[1]] = scales
+        padded.append(backing[:, : scales.shape[1]])
+    actual = _run(a, b, padded[0], padded[1])
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
 
 
 def test_writes_strided_out_deterministically() -> None:

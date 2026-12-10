@@ -30,7 +30,6 @@ server:
     --max-num-seqs 32
     --chunked-prefill-size 8192
     --disable-kvstore
-    --disable-prefill-graph
     --trust-remote-code
     --max-cudagraph-capture-size 32
     --host 127.0.0.1

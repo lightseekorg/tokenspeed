@@ -3457,3 +3457,36 @@ def test_gqa_prologue_serves_a_large_arena_with_the_small_arenas_binary():
         large = write(ARENA_LARGE_SLOTS, ARENA_LARGE_SLOTS - ARENA_SMALL_SLOTS)
     torch.cuda.synchronize()
     assert bytes_equal(small[0], large[0]) and bytes_equal(small[1], large[1])
+
+
+@pytest.mark.parametrize("tokens", [1, 7])
+def test_native_fp16_context_rope_preserves_rounding_ties(tokens):
+    head_dim = 128
+    q = torch.empty(tokens, 0, dtype=torch.float16, device="cuda")
+    k = torch.ones(tokens, head_dim, dtype=torch.float16, device="cuda")
+    v = torch.zeros_like(k)
+    positions = torch.zeros(tokens, dtype=torch.int64, device="cuda")
+    # The exact positive rotation sits just above an FP16 midpoint; an
+    # intervening FP32 rounding drops the small sine term onto that midpoint.
+    table = torch.empty(1, head_dim, dtype=torch.float32, device="cuda")
+    table[:, : head_dim // 2] = 1 + 2**-11
+    table[:, head_dim // 2 :] = -(2**-26)
+    _, expected = apply_rope(
+        positions, q, k.clone(), head_dim, table, is_neox=True, override="triton"
+    )
+    key = torch.empty(tokens, 1, head_dim, dtype=k.dtype, device="cuda")
+    value = torch.empty_like(key)
+    gqa_prologue(
+        q,
+        k,
+        v,
+        norm=None,
+        rotary=Rotary(table, positions, RopeStyle.NEOX, None),
+        cache=HeadKVCache(key, value, None, torch.arange(tokens, device="cuda")),
+        query_dtype=torch.float16,
+        return_kv=False,
+        solution="triton",
+        override=None,
+    )
+    assert bytes_equal(key.flatten(1), expected)
+    assert bytes_equal(value.flatten(1), v)

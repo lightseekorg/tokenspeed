@@ -25,7 +25,13 @@ import itertools
 from collections.abc import Mapping, Sequence
 
 import torch
-from tokenspeed_kernel.ops.metadata import apply_stop_conditions
+from tokenspeed_kernel.ops.metadata import (
+    PrefillAdmission,
+    apply_stop_conditions,
+    bind_stop_rows,
+    reset_request_rows,
+    uses_packed_prefill_metadata,
+)
 
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
 from tokenspeed.runtime.execution.slot_state import (
@@ -462,11 +468,30 @@ class RuntimeStates:
         extend_request_pool_indices: torch.Tensor,
         extend_prefix_lens: torch.Tensor,
     ) -> None:
-        self.valid_cache_lengths[extend_request_pool_indices] = extend_prefix_lens
-        # Scalar indexed assignment stages a CPU tensor and synchronizes CUDA.
-        # Keep the reset ordered on the execution stream without a host wait.
-        self.spec_candidates_ready.index_fill_(0, extend_request_pool_indices, False)
-        self.stopped.index_fill_(0, extend_request_pool_indices, False)
+        fused = uses_packed_prefill_metadata(self.device)
+        if fused:
+            reset_request_rows(
+                extend_request_pool_indices,
+                extend_prefix_lens,
+                self.valid_cache_lengths,
+                self.spec_candidates_ready,
+                self.stopped,
+                self.ngram_accepted_tokens,
+                self.ngram_needs_seed,
+            )
+        else:
+            self.valid_cache_lengths[extend_request_pool_indices] = extend_prefix_lens
+            self.spec_candidates_ready.index_fill_(
+                0, extend_request_pool_indices, False
+            )
+            self.stopped.index_fill_(0, extend_request_pool_indices, False)
+        self.reset_draft_candidates(extend_request_pool_indices)
+        if not fused and self.ngram_accepted_tokens is not None:
+            assert self.ngram_needs_seed is not None
+            self.ngram_accepted_tokens.index_fill_(0, extend_request_pool_indices, -1)
+            self.ngram_needs_seed.index_fill_(0, extend_request_pool_indices, True)
+
+    def reset_draft_candidates(self, extend_request_pool_indices: torch.Tensor) -> None:
         # Runs in the forward's prologue, before this round's drafter records
         # the rows, so a (re)admitted request verifies its first chain against
         # the sentinel and never a previous occupant's distributions.
@@ -478,10 +503,37 @@ class RuntimeStates:
             # rule) instead of a previous occupant's q. A PD landing resets
             # here too, before its shipped candidates arrive without q.
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
-        if self.ngram_accepted_tokens is not None:
-            assert self.ngram_needs_seed is not None
-            self.ngram_accepted_tokens.index_fill_(0, extend_request_pool_indices, -1)
-            self.ngram_needs_seed.index_fill_(0, extend_request_pool_indices, True)
+
+    def changed_stop_rows(self, admission_ids, request_pool_indices, stop_criteria):
+        if len(stop_criteria) != len(admission_ids):
+            raise ValueError(
+                f"{len(stop_criteria)} stop criteria for {len(admission_ids)} requests"
+            )
+        return [
+            i
+            for i, (admission_id, slot) in enumerate(
+                zip(admission_ids, request_pool_indices, strict=True)
+            )
+            if self._stop_criteria_owners[slot] != admission_id
+        ]
+
+    def prefill_admission(self, changed, slots, criteria):
+        return PrefillAdmission(
+            [
+                (slots[i], criteria[i].token_limit, criteria[i].stop_token_ids)
+                for i in changed
+            ],
+            self.spec_candidates_ready,
+            self.stopped,
+            self.ngram_accepted_tokens,
+            self.ngram_needs_seed,
+            self.stop_token_ids,
+            self.token_limits,
+        )
+
+    def record_stop_owners(self, changed, slots, admission_ids):
+        for i in changed:
+            self._stop_criteria_owners[slots[i]] = admission_ids[i]
 
     def bind_stop_criteria(
         self,
@@ -501,19 +553,25 @@ class RuntimeStates:
             The device indices (int64) of the slots whose admission changed,
             or None when every slot keeps its admission.
         """
-        if len(stop_criteria) != len(admission_ids):
-            raise ValueError(
-                f"{len(stop_criteria)} stop criteria for {len(admission_ids)} requests"
-            )
-        changed = [
-            i
-            for i, (admission_id, slot) in enumerate(
-                zip(admission_ids, request_pool_indices, strict=True)
-            )
-            if self._stop_criteria_owners[slot] != admission_id
-        ]
+        changed = self.changed_stop_rows(
+            admission_ids, request_pool_indices, stop_criteria
+        )
         if not changed:
             return None
+        if uses_packed_prefill_metadata(self.device):
+            # The packed transfer supplies both the kernel and the caller's
+            # rebound slot list. Only changed admissions may replace criteria.
+            slots = bind_stop_rows(
+                [request_pool_indices[i] for i in changed],
+                [
+                    (stop_criteria[i].token_limit, stop_criteria[i].stop_token_ids)
+                    for i in changed
+                ],
+                self.stop_token_ids,
+                self.token_limits,
+            )
+            self.record_stop_owners(changed, request_pool_indices, admission_ids)
+            return slots
         pin = torch.device(self.device).type != "cpu" and is_pin_memory_available()
         slots = torch.tensor(
             [request_pool_indices[i] for i in changed],
