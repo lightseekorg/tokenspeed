@@ -90,14 +90,22 @@ class QwenGDNRecipe(CacheRecipe):
 
     def _resolve_history_capacity(self, configured: int | None) -> int | None:
         if not self.supports_retained_history or not self._num_state_layers:
+            if configured is not None:
+                raise ValueError(
+                    f"{self.family} does not support retained GDN verification"
+                )
             return None
         args = self.server_args
         device = torch.device(self.attn_config.device).type
-        if configured is None and (device != "cuda" or not args.enable_replay_ssm):
+        width = self._verify_width
+        if configured is None and (
+            device != "cuda"
+            or not args.enable_replay_ssm
+            or args.enable_deferred_gdn_state
+            or width > DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
+        ):
             return None
         if args.disaggregation_mode == "prefill":
-            return None
-        if configured is None and args.enable_deferred_gdn_state:
             return None
         if (
             args.enable_replay_ssm
@@ -113,7 +121,6 @@ class QwenGDNRecipe(CacheRecipe):
             state_dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[
                 self._state_shapes[3]
             ]
-            width = self._verify_width
             if gdn_retained_replay_supported(
                 self.attn_config.dtype, state_dtype=state_dtype, verify_width=width
             ):

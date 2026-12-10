@@ -141,6 +141,22 @@ def test_retained_history_folds_only_the_pages_listed_by_the_scheduler():
         torch.testing.assert_close(conv(retained)[6], initial_conv[1], atol=0, rtol=0)
 
 
+def test_retained_commit_rejects_acceptance_without_a_prepared_round():
+    value = case(False, 16)
+    history = value.backend._retained_history
+    assert history is not None
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([3, 2], device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="requires a prepared round"):
+        history.commit(accepted, stopped)
+    refresh(value, [1, 2])
+    run(value, slots, frontier, stopped, accepted)
+    with pytest.raises(RuntimeError, match="requires a prepared round"):
+        history.commit(accepted, stopped)
+
+
 def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
     reference, retained = case(False), case(True, 9)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
@@ -573,11 +589,18 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
 
 
 @pytest.mark.parametrize(
-    "single_round, configured_capacity, width",
-    [(True, None, 4), (False, 9, 4), (True, 9, 4), (False, None, 1), (False, 9, 1)],
+    "single_round, configured_capacity, width, enable_replay",
+    [
+        (True, None, 4, True),
+        (False, 9, 4, True),
+        (True, 9, 4, True),
+        (False, None, 1, True),
+        (False, 9, 1, True),
+        (False, None, 1, False),
+    ],
 )
 def test_deferred_workspace_budget_matches_owned_storage(
-    single_round, configured_capacity, width
+    single_round, configured_capacity, width, enable_replay
 ):
     from dataclasses import replace
     from test.runtime.test_gdn_state_paging import _mamba_config_pair
@@ -594,10 +617,14 @@ def test_deferred_workspace_budget_matches_owned_storage(
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     history_capacity = (
-        16 if configured_capacity is None and not single_round else configured_capacity
+        16
+        if configured_capacity is None and not single_round and enable_replay
+        else configured_capacity
     )
     deferred = case(single_round, history_capacity, tokens=width)
-    if history_capacity is None:
+    if history_capacity is None and width == 1:
+        replay_bytes = 0
+    elif history_capacity is None:
         pending = deferred.backend._pending_state
         metadata = deferred_gdn_metadata_bytes(
             layers=1, capacity=2, request_slot_count=10
@@ -628,11 +655,12 @@ def test_deferred_workspace_budget_matches_owned_storage(
     args = ServerArgs(
         model="unused",
         enable_deferred_gdn_state=single_round,
+        enable_replay_ssm=enable_replay,
         linear_attn_history_capacity=configured_capacity,
         mamba_ssm_dtype="bfloat16",
         speculative_algorithm="MTP" if width > 1 else None,
-        speculative_num_steps=3,
-        speculative_num_draft_tokens=4,
+        speculative_num_steps=width - 1,
+        speculative_num_draft_tokens=width,
         speculative_eagle_topk=1,
     )
     recipe = QwenGDNRecipe(
@@ -649,33 +677,51 @@ def test_deferred_workspace_budget_matches_owned_storage(
         overlap_schedule_depth=1,
     )
     assert linear.history_capacity == history_capacity
-    if history_capacity is None:
+    if history_capacity is None and width > 1:
         assert recipe._replay_payload_bytes() == replay_bytes
-    else:
-        assert recipe.workspace_bytes() == replay_bytes
-        assert deferred.backend.preallocate_verify_workspace(2, 4) == replay_bytes
-        if width == 1:
-            from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
-                Qwen4ExpBackend,
-            )
-            from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
-                Qwen4ExpRecipe,
-            )
+        return
 
-            qwen4 = Qwen4ExpRecipe(
-                server_args=args,
-                model_config=None,
-                attn_config=config,
-                draft_model_config=None,
-                draft_attn_config=None,
-                cache_budget_bytes=1 << 28,
-                probe_batch_rows=None,
-                decode_input_tokens=width,
-                overlap_schedule_depth=1,
+    assert recipe.workspace_bytes() == replay_bytes
+    assert deferred.backend.preallocate_verify_workspace(2, width) == replay_bytes
+    if history_capacity is not None:
+        with pytest.raises(ValueError, match="differs from the target width"):
+            deferred.backend.preallocate_verify_workspace(2, width + 1)
+
+    from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
+        Qwen4ExpBackend,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
+        Qwen4ExpRecipe,
+    )
+
+    qwen4 = Qwen4ExpRecipe(
+        server_args=args,
+        model_config=PretrainedConfig(
+            hf_text_config=PretrainedConfig(
+                ple_layer_ids=(1,),
+                short_conv_layer_ids=(1,),
+                ngram_context_len=2,
+                short_conv_state_shape=(4, 3),
             )
-            backend = Qwen4ExpBackend(config, deferred.backend, None, None)
-            assert qwen4.workspace_bytes() == replay_bytes
-            assert backend.preallocate_verify_workspace(2, 4) == replay_bytes
+        ),
+        attn_config=config,
+        draft_model_config=recipe.draft_model_config,
+        draft_attn_config=recipe.draft_attn_config,
+        cache_budget_bytes=1 << 28,
+        probe_batch_rows=None,
+        decode_input_tokens=width,
+        overlap_schedule_depth=1,
+    )
+    if width == 1:
+        backend = Qwen4ExpBackend(config, deferred.backend, None, None)
+        assert qwen4.workspace_bytes() == replay_bytes
+        assert backend.preallocate_verify_workspace(2, width) == replay_bytes
+    else:
+        # PLE stages 16 bytes of context and 24 bytes of conv state per row.
+        # It also reserves an int64 source and destination index per request
+        # and a destination stride for its one convolution layer.
+        ple_bytes = 2 * (width + 1) * 40 + (2 * 2 + 1) * 8
+        assert qwen4.workspace_bytes() == replay_bytes + ple_bytes
 
 
 def test_graph_target_with_eager_acceptance_reenables_deferral_after_prefill():
@@ -905,7 +951,9 @@ def test_pending_metadata_and_mode_switch_materialization_do_not_recompile():
         run(value, slots, frontier, stopped, accepted)
         frontier.index_add_(0, slots.long(), accepted)
         value.backend.materialize_recurrent_state(retiring_slots[:1])
-        value.backend.discard_recurrent_state(retiring_slots)
+        pending = value.backend._pending_state
+        assert pending is not None
+        pending.discard(retiring_slots)
         value.backend.materialize_recurrent_state(retiring_slots[:0])
         refresh(value, [1])
         run(value, slots[:1], frontier, stopped, accepted[:1])
@@ -927,7 +975,9 @@ def test_discarded_replay_cannot_write_to_the_next_owner_of_the_same_slot_and_pa
     run(value, slots, frontier, stopped, accepted)
     state_before_discard = value.state[5].clone()
     if history_capacity is None:
-        value.backend.discard_recurrent_state(slots[:1])
+        pending = value.backend._pending_state
+        assert pending is not None
+        pending.discard(slots[:1])
         value.backend.materialize_recurrent_state(slots[:1])
     else:
         value.backend.reset_execution_workspace(

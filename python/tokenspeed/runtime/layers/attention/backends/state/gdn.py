@@ -338,7 +338,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
         if not self.deferred_state_commit:
             return 0
         if self._history_capacity is not None:
-            self._ensure_verify_scratch(max_bs, self.speculative_num_draft_tokens)
+            if draft_token_num != self.speculative_num_draft_tokens:
+                raise ValueError(
+                    f"retained GDN verify workspace width {draft_token_num} differs "
+                    f"from the target width {self.speculative_num_draft_tokens}"
+                )
+            self._ensure_verify_scratch(max_bs, draft_token_num)
             history = self._retained_history
             assert history is not None
             return history.nbytes
@@ -408,7 +413,6 @@ class GdnAttnBackend(CapacityPrefillBackend):
             -1,
             dtype=torch.int32,
             device="cpu",
-            pin_memory=True,
         )
         for index, group in enumerate(groups):
             pairs = state_folds.get(group)
@@ -572,10 +576,6 @@ class GdnAttnBackend(CapacityPrefillBackend):
     def materialize_recurrent_state(self, slots: torch.Tensor | None) -> None:
         if self._pending_state is not None:
             self._pending_state.materialize(slots)
-
-    def discard_recurrent_state(self, slots: torch.Tensor) -> None:
-        if self._pending_state is not None:
-            self._pending_state.discard(slots)
 
     def _replay_inputs(self, layer_id, seq_len, a, b, *, A_log, dt_bias):
         if self._retained_history is not None:

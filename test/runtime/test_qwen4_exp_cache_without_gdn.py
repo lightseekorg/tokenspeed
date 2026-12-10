@@ -73,6 +73,7 @@ from tokenspeed.runtime.layers.attention.registry import (
     _resolve_attn_side,
     _resolve_cache_family,
 )
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
 def _recipe(
@@ -132,13 +133,13 @@ def _recipe(
         else None
     )
     return Qwen4ExpRecipe(
-        server_args=SimpleNamespace(
+        server_args=ServerArgs(
+            model="unused",
+            device="cpu",
             kv_offload_config=None,
-            block_size=64,
             max_total_tokens=None,
             speculative_num_draft_tokens=width,
             speculative_eagle_topk=1,
-            speculative_draft_tree=False,
             enable_replay_ssm=True,
             mamba_ssm_dtype="float32",
             enable_qsa_prefill_bf16_scratch=False,

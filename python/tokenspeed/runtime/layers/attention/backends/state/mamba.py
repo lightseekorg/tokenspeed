@@ -2029,7 +2029,10 @@ class MambaAttnBackend(AttentionBackend):
         activation: str | None,
         bias: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        """Use an execution-slot convolution ring after preparing live recurrent pages."""
+        """Return mixed QKV from the retained convolution ring.
+
+        Return None to use the ordinary verify scratch.
+        """
         return None
 
     def forward_extend(

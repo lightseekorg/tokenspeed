@@ -48,6 +48,16 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E
     LinearAttnConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.mamba2 import (  # noqa: E402
+    Mamba2Recipe,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen35 import (  # noqa: E402
+    QwenGDNRecipe,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    FULL_ATTENTION,
+    LINEAR_ATTENTION,
+)
 from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
     _create_attn_config,
 )
@@ -233,6 +243,88 @@ def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
         )
         args.mapping.rank = 0
         _create_attn_config(args, model)
+
+
+def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    args = dataclasses.replace(
+        base,
+        device="cuda",
+        mamba_ssm_dtype="bfloat16",
+        linear_attn_history_capacity=capacity,
+        speculative_algorithm="MTP" if width > 1 else None,
+        speculative_num_steps=width - 1,
+        speculative_num_draft_tokens=width,
+    )
+    args.mapping.rank = 0
+    config = _create_attn_config(args, model)
+    config = dataclasses.replace(
+        config,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_mxfp8=False,
+        components=(
+            dataclasses.replace(
+                config.component(MHAConfig), cache_layer_types=layer_types
+            ),
+            config.component(LinearAttnConfig),
+        ),
+    )
+    return recipe_type(
+        server_args=args,
+        model_config=model,
+        attn_config=config,
+        draft_model_config=model if width > 1 else None,
+        draft_attn_config=(
+            _create_attn_config(args, model, is_draft=True) if width > 1 else None
+        ),
+        cache_budget_bytes=1 << 20,
+        probe_batch_rows=None,
+        decode_input_tokens=width,
+        overlap_schedule_depth=1,
+    )
+
+
+@pytest.mark.parametrize("capacity", [None, 24])
+def test_wide_gdn_verify_uses_retained_history_only_with_explicit_capacity(
+    model_and_args, monkeypatch, capacity
+):
+    from tokenspeed_kernel.ops.attention import gdn
+
+    width = 20
+    # Exercise the gfx950 capability on test hosts without that accelerator.
+    if not gdn.gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=width
+    ):
+
+        def supports_wide_bf16(dtype, *, state_dtype, verify_width):
+            return dtype == state_dtype == torch.bfloat16 and verify_width == width
+
+        monkeypatch.setattr(gdn, "gdn_retained_replay_supported", supports_wide_bf16)
+    recipe = _history_recipe(
+        model_and_args,
+        QwenGDNRecipe,
+        width=width,
+        capacity=capacity,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+    )
+    assert recipe.attn_config.component(LinearAttnConfig).history_capacity == capacity
+
+
+@pytest.mark.parametrize(
+    ("recipe_type", "layer_types"),
+    [
+        (Mamba2Recipe, (FULL_ATTENTION, LINEAR_ATTENTION)),
+        (QwenGDNRecipe, (FULL_ATTENTION, FULL_ATTENTION)),
+    ],
+)
+def test_cache_recipe_rejects_explicit_unsupported_history(
+    model_and_args, recipe_type, layer_types
+):
+    with pytest.raises(ValueError, match="does not support retained GDN verification"):
+        _history_recipe(
+            model_and_args, recipe_type, width=1, capacity=8, layer_types=layer_types
+        )
 
 
 @pytest.mark.parametrize(

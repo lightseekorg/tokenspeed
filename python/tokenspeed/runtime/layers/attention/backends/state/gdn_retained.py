@@ -264,7 +264,7 @@ class GdnRetainedHistory:
     def commit(self, accepted: torch.Tensor, stopped: torch.Tensor) -> None:
         """Advance the slot state, writing back only ended requests."""
         if self.live_pages is None or self.request_slots is None:
-            return
+            raise RuntimeError("retained GDN commit requires a prepared round")
         batch = accepted.numel()
         pages = self.live_pages[:, :batch]
         self._round(

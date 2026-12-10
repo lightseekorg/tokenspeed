@@ -525,17 +525,22 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             or self.attn_config.speculative_num_draft_tokens <= 1
         ):
             return (self._retained_replay_bytes or 0) + scratch_bytes
-        num_ple_layers = sum(
-            field.field_id.endswith(".conv") for field in self._ple_fields()
-        )
+        ple_fields = self._ple_fields()
+        num_ple_layers = sum(field.field_id.endswith(".conv") for field in ple_fields)
+        verify_bytes = super().workspace_bytes()
+        if self._retained_replay_bytes is not None:
+            # The parent's retained GDN budget leaves PLE staging to this recipe.
+            verify_rows = self.attn_config.max_bs * (
+                int(self.attn_config.speculative_num_draft_tokens) + 1
+            )
+            verify_bytes += verify_rows * sum(
+                field.payload_bytes for field in ple_fields
+            )
         # Source and destination int64 row ids, shared by every batch size.
         # Each layer also keeps an int64 destination element stride.
         ple_commit_bytes = num_ple_layers * (2 * self.attn_config.max_bs + 1) * 8
         return (
-            super().workspace_bytes()
-            + ple_commit_bytes
-            + self._qsa_staging_bytes()
-            + scratch_bytes
+            verify_bytes + ple_commit_bytes + self._qsa_staging_bytes() + scratch_bytes
         )
 
     def _qsa_staging_bytes(self) -> int:

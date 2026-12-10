@@ -241,11 +241,6 @@ class CachePoolBinding:
         for backend in self.child_backends():
             backend.materialize_recurrent_state(slots)
 
-    def discard_recurrent_state(self, slots: torch.Tensor) -> None:
-        """Retire pending replay for unique device slots without writing state."""
-        for backend in self.child_backends():
-            backend.discard_recurrent_state(slots)
-
     def fixed_workspace_bytes(self) -> int:
         """Return recipe-reserved workspace bytes, excluding the shared arena.
 
