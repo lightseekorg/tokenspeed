@@ -68,7 +68,10 @@ class QSASparseMetadata:
     ``query_start_loc`` is the CPU cumulative
     query length tuple, including both endpoints, so groups never cross requests.
     ``cu_query_lens``, when supplied, is an int32 device tensor containing
-    the same cumulative offsets as ``query_start_loc``.
+    the same cumulative offsets as ``query_start_loc``. A padded inline
+    prefill forward is the one exception. There the last span of
+    ``query_start_loc`` also covers the padding rows, and ``cu_query_lens``
+    keeps the live totals.
     ``seq_lens`` is the live int32 [requests] KV length, shared with the forward
     layout. Each nonempty query span ends at its request's KV length.
     ``page_size`` is the physical cache page size; ``block_size`` is the

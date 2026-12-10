@@ -871,9 +871,11 @@ class Eagle(HiddenStateDrafter):
             # no request completes a target-side speculative verification
             # after this forward, so any speculative tokens would be discarded.
             #
-            # In DP we still run, because peer ranks may have completing
-            # extends or decodes; diverging here would desync the drafter's
-            # dense-TP / MoE-EP collectives (NCCL hang or RSAG mismatch).
+            # Coordinated DP ranks still run, because peer ranks may have
+            # completing extends or decodes. Diverging here would desync the
+            # drafter's dense-TP / MoE-EP collectives (NCCL hang or RSAG
+            # mismatch). Independent DP replicas share no collective, so they
+            # return early like a single rank.
             if self.tree_spec is not None:
                 self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
             return next_tokens
