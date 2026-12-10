@@ -331,15 +331,35 @@ jobs:
           PY
 
   run:
+    name: ${{ matrix.name }} (${{ matrix.runner }})
     needs: scan
     if: needs.scan.outputs.has_tasks == 'true'
-    uses: ./.github/workflows/ci-run-arc.yml
-    with:
-      matrix: ${{ needs.scan.outputs.matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
-      b200_runner_label: b200v2
-      checkout_ref: ${{ needs.scan.outputs.source_sha }}
-      comparison_base_ref: ${{ needs.scan.outputs.comparison_base_ref }}
-      comparison_candidate_ref: ${{ needs.scan.outputs.comparison_candidate_ref }}
-      timeout_minutes: 720
-    secrets: inherit
+    # The MI450 simulator runs on CPU runners.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'amd-mi45x-cpu-test' && 30 || 720 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+          b200-runner-label: b200v2
+          checkout-ref: ${{ needs.scan.outputs.source_sha }}
+          comparison-base-ref: ${{ needs.scan.outputs.comparison_base_ref }}
+          comparison-candidate-ref: ${{ needs.scan.outputs.comparison_candidate_ref }}
