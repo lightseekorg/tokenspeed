@@ -221,8 +221,10 @@ the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
 
-The same startup pass prepares the vocabulary-to-request exchange for shared
-attention-DP heads, sized by the per-rank decode token capacity. Draft and
+Before KV sizing, a gate-independent pass prepares only the vocabulary-to-request
+exchange for shared attention-DP heads, sized by the per-rank decode token capacity.
+The later sampling-wired pass reuses it and resolves argmax state, avoiding
+unused draft argmax allocations before speculative sampling disables that gate. Draft and
 target heads reuse the backend-owned exchange for a shared vocabulary width.
 Prepared even BF16 exchanges write caller-owned full-vocabulary rows directly,
 without a separate receive-layout copy; other layouts keep the generic collective.
@@ -2734,6 +2736,10 @@ The contract a model (in tree or a plugin) implements:
   `gather_sampled_rows` and by any model that narrows to its live rows
   itself. A draft model's FULL capture under a shard is the shard's rows,
   which is what the next depth consumes.
+* Persistent LM-head exchange buffers are prepared before profiling the KV-cache
+  budget. The executor repeats preparation after shared heads and sampling are
+  wired; unchanged exchanges reuse their storage. Disabling graph-memory probing
+  does not exclude these buffers from startup memory accounting.
 * Prompt logprobs (`InputLogprobPlan`, `--input-logprob-chunk-tokens`): the
   plan's rows are full-layout rows. The forward thread stages the whole
   plan's targets and slots on every rank (the shifted ids are the whole span

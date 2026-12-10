@@ -2100,6 +2100,7 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
+    from tokenspeed.runtime.layers.logits_processor import prepare_logits_exchanges
     from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
     from tokenspeed.runtime.sampling.backends.base import (
@@ -2148,6 +2149,12 @@ def build_device_side(
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
+        # Persistent head exchange buffers must reduce the KV allocation budget.
+        for runner in (target, draft):
+            if runner is not None:
+                prepare_logits_exchanges(
+                    runner.model, max_tokens=max_batch_size * decode_input_tokens
+                )
         prepare_prefix_history_transport(
             server_args,
             model_config,
