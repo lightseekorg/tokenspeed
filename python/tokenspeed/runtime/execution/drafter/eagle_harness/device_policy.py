@@ -76,6 +76,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
     eagle_harness_policy_begin_round,
     eagle_harness_policy_decide_chain,
     eagle_harness_policy_decide_tree,
@@ -740,7 +741,12 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
-        # A tree round's verify_num, tagged as go_host (select_verify).
+        # A tree round's verify_num, tagged as go_host (select_verify). Only
+        # where the host launches each depth: device-chained rounds (CUDA)
+        # never read it, so they skip its publish kernel.
+        self.publishes_verify_num = (
+            not self.chain and not eagle_harness_device_chain_available()
+        )
         self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
         self._verify_host_view = self.verify_host.numpy()
 
@@ -900,6 +906,10 @@ class DevicePolicy:
             self.tree_depth,
             self.exec_mode,
         )
+        if self.publishes_verify_num:
+            self._publish_verify_num()
+
+    def _publish_verify_num(self) -> None:
         _publish_verify_num_kernel[(1,)](
             self._state,
             self._device_rounds,
@@ -907,6 +917,16 @@ class DevicePolicy:
             VERIFY_NUM=_VERIFY_NUM,
             VERIFY_TAG_SHIFT=_VERIFY_TAG_SHIFT,
         )
+
+    def warm_up_verify_publish(self) -> None:
+        """Compile and load ``select_verify``'s publish kernel (a Triton JIT
+        kernel) on the current stream outside graph capture, whose first
+        launch it cannot hold; then restore the mirror (no round's tag)."""
+        if not self.publishes_verify_num:
+            return
+        self._publish_verify_num()
+        torch.cuda.current_stream().synchronize()
+        self._verify_host_view[0] = 0
 
     def verify_ready(self) -> int | None:
         """The current tree round's ``verify_num``, from the pinned mirror

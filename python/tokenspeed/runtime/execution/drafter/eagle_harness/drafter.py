@@ -836,6 +836,17 @@ class EagleHarness(Eagle4):
         self._graph_query_tokens = num_tokens
 
     @override
+    def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
+        """A narrower verify forwards one request's first window rows, every
+        one of them live, as the full window's are (the rows past its tree
+        included)."""
+        if bs != 1:
+            raise ValueError(
+                f"EAGLE-Harness verifies {bs} requests at the full window only"
+            )
+        mask.fill_(True)
+
+    @override
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """A narrower verify graph forwards the window's first rows only."""
         rows = self._graph_query_tokens
@@ -989,6 +1000,9 @@ class EagleHarness(Eagle4):
                     )
                 self._depth_graphs[(graph_bs, depth)] = graph
             samples = (False, True) if self.harness.sampled_trees else (False,)
+            if isinstance(self.policy, DevicePolicy):
+                # The finalize below is captured without a warm-up round.
+                self.policy.warm_up_verify_publish()
             for sampled in samples:
                 graph = torch.cuda.CUDAGraph(keep_graph=chain is not None)
                 with torch.cuda.graph(graph, pool=pool, stream=stream):
