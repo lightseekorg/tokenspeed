@@ -130,6 +130,33 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
     return values, scales, folded
 
 
+@triton.jit(do_not_specialize=["logits_stride", "blocks_stride", "out_stride"])
+def _gather_block_logits(
+    logits,
+    blocks,
+    visible,
+    out,
+    logits_stride,
+    blocks_stride,
+    out_stride,
+    width,
+    BLOCKS: tl.constexpr,
+):
+    query = tl.program_id(0).to(tl.int64)
+    slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
+    block = tl.load(blocks + query * blocks_stride + slots).to(tl.int64)
+    vis = tl.minimum(tl.load(visible + query).to(tl.int64), width)
+    columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
+    live = (block[:, None] >= 0) & (columns < vis)
+    values = tl.load(
+        logits + query * logits_stride + columns, mask=live, other=-float("inf")
+    )
+    tl.store(
+        out + query * out_stride + slots[:, None] * 8 + tl.arange(0, 8)[None, :],
+        values,
+    )
+
+
 def _logical_from_scan(columns: torch.Tensor, candidate_blocks: torch.Tensor | None):
     if candidate_blocks is None:
         return columns
@@ -191,6 +218,7 @@ def run_dsv41_csa2_index_topk(
     select_rows,
     select_blocks,
     legacy_tiles,
+    rows_within_blocks=False,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -211,8 +239,19 @@ def run_dsv41_csa2_index_topk(
     SelectionSlots for every query row, or None; its out receives the
     global_slots of the selected rows. ``legacy_tiles`` keeps the fixed 32MiB
     logits tiles and 256-query chunks instead of tiled_index_logit_rows.
+    ``rows_within_blocks`` makes a candidate source select its rows over its
+    selected blocks only: for finite scores every top-k row lies in one of the
+    best ``candidate_topk`` blocks when ``topk`` is smaller, so the selection
+    reads ``candidate_topk * 8`` columns instead of the whole row.
     """
-    del index_metadata
+    request_ids = None
+    if (
+        index_metadata is not None
+        and index_metadata.history_rows is None
+        and index_metadata.source.tensors[0] is page_table
+        and index_metadata.source.tensors[1] is visible_lens
+    ):
+        request_ids = index_metadata.source.tensors[2]
     out = _index_topk_outputs(
         index_q,
         weights,
@@ -323,18 +362,30 @@ def run_dsv41_csa2_index_topk(
                 tile_candidates,
                 logits,
                 score_chunk_size,
+                **(
+                    {}
+                    if request_ids is None
+                    else {"request_ids": request_ids[output_begin:output_end]}
+                ),
             )
-            select_rows(
-                logits,
-                tile_candidates,
-                # Full selection scores only each query's visible rows; the
-                # rest of its page-table-capacity row is unwritten and must
-                # not be read.
-                tile_visible if tile_candidates is None else None,
-                int(topk),
-                row_out[output_begin:output_end],
-                row_lens[output_begin:output_end],
+            within = (
+                rows_within_blocks
+                and make_blocks
+                and int(topk) < int(candidate_topk)
+                and int(candidate_topk) * 8 < width
             )
+            if not within:
+                select_rows(
+                    logits,
+                    tile_candidates,
+                    # Full selection scores only each query's visible rows; the
+                    # rest of its page-table-capacity row is unwritten and must
+                    # not be read.
+                    tile_visible if tile_candidates is None else None,
+                    int(topk),
+                    row_out[output_begin:output_end],
+                    row_lens[output_begin:output_end],
+                )
             if make_blocks:
                 select_blocks(
                     logits,
@@ -343,6 +394,35 @@ def run_dsv41_csa2_index_topk(
                     block_out[output_begin:output_end],
                     block_lens[output_begin:output_end],
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                )
+            if within:
+                blocks = block_out[output_begin:output_end]
+                compact = torch.empty(
+                    (query_end - query_begin, blocks.shape[1] * 8),
+                    dtype=torch.float32,
+                    device=logits.device,
+                )
+                _gather_block_logits[
+                    (compact.shape[0], triton.cdiv(blocks.shape[1], 64))
+                ](
+                    logits,
+                    blocks,
+                    tile_visible,
+                    compact,
+                    logits.stride(0),
+                    blocks.stride(0),
+                    compact.stride(0),
+                    width,
+                    BLOCKS=64,
+                    num_warps=4,
+                )
+                select_rows(
+                    compact,
+                    blocks,
+                    None,
+                    int(topk),
+                    row_out[output_begin:output_end],
+                    row_lens[output_begin:output_end],
                 )
     if slots is not None:
         # One pass over every selected row writes the caller's slots directly.
@@ -359,7 +439,16 @@ def run_dsv41_csa2_index_topk(
 
 
 def launch_gfx950_logits(
-    values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
+    values,
+    scales,
+    w,
+    cache_2d,
+    table,
+    visible,
+    candidates,
+    logits,
+    score_chunk_size,
+    request_ids=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,
@@ -375,11 +464,21 @@ def launch_gfx950_logits(
         candidates,
         logits,
         score_chunk_size,
+        request_ids,
     )
 
 
 def launch_gfx1250_logits(
-    values, scales, w, cache_2d, table, visible, candidates, logits, score_chunk_size
+    values,
+    scales,
+    w,
+    cache_2d,
+    table,
+    visible,
+    candidates,
+    logits,
+    score_chunk_size,
+    request_ids=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         dsv41_index_logits_gfx1250,

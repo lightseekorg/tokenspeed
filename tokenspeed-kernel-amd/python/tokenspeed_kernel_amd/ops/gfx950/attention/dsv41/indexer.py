@@ -883,6 +883,459 @@ def gluon_dsv41_index_qtile_gfx950(
         page_ok = next_page_ok
 
 
+_GROUP_ROWS = gl.constexpr(6)
+_GROUP_TILE = gl.constexpr(64)
+_GROUP_HEADS = gl.constexpr(32)
+
+
+@gluon.constexpr_function
+def _group_layouts():
+    mfma = gl.amd.cdna4.AMDMFMALayout(
+        version=4, instr_shape=[32, 32, 64], transposed=False, warps_per_cta=[1, 1]
+    )
+    dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
+    dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
+    a_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [_GROUP_HEADS, _SCALE_DIM])
+    b_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [_GROUP_TILE, _SCALE_DIM])
+    return mfma, dot_a, dot_b, a_scale, b_scale
+
+
+@gluon.jit
+def _group_row(q, q_scales, weights, row, mfma: gl.constexpr, dot_a: gl.constexpr,a_scale: gl.constexpr):  # fmt: skip
+    heads = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, dot_a))[:, None]
+    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, dot_a))[None, :]
+    values = gl.amd.cdna4.buffer_load(
+        ptr=q, offsets=(row * (_GROUP_HEADS * _PACKED_DIM) + heads * _PACKED_DIM + dims)
+    )
+    scale_heads = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, a_scale))[:, None]
+    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, a_scale))[None, :]
+    scales = gl.amd.cdna4.buffer_load(
+        ptr=q_scales,
+        offsets=row * (_GROUP_HEADS * _SCALE_DIM) + scale_heads * _SCALE_DIM + groups,
+    )
+    weight_heads = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, mfma))
+    head_weights = gl.amd.cdna4.buffer_load(
+        ptr=weights, offsets=row * _GROUP_HEADS + weight_heads
+    )
+    return values, scales, head_weights
+
+
+@gluon.jit
+def _group_page(table_row, tile, end, num_pages):
+    page = gl.load(table_row + gl.minimum(tile, end - 1)).to(gl.int64)
+    ok = (page >= 0) & (page < num_pages) & (tile < end)
+    return gl.where(ok, page, 0), ok
+
+
+@gluon.jit
+def _group_keys(cache, page, page_stride_bytes, dot_b: gl.constexpr,b_scale: gl.constexpr):  # fmt: skip
+    base = cache + page * page_stride_bytes
+    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(1, dot_b))[:, None]
+    keys = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, dot_b))[None, :]
+    key = gl.load(base + (keys * _PACKED_DIM + dims))
+    scale_keys = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, b_scale))[:, None]
+    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, b_scale))[None, :]
+    key_scales = gl.load(
+        base + (_GROUP_TILE * _PACKED_DIM + scale_keys * _SCALE_DIM + groups)
+    )
+    return key, key_scales
+
+
+@gluon.jit
+def _group_score(query, query_scale, weight, key, key_scales, ok, logits, row, live,vis, positions, logits_stride, width, mfma: gl.constexpr):  # fmt: skip
+    gl.amd.hint.sched_barrier()
+    heads = gl.amd.cdna4.mfma_scaled(
+        a=query, a_scale=query_scale, a_format="e2m1",
+        b=key, b_scale=key_scales, b_format="e2m1",
+        acc=gl.zeros([_GROUP_HEADS, _GROUP_TILE], dtype=gl.float32, layout=mfma),
+    )  # fmt: skip
+    heads = gl.maximum(heads, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    scores = gl.sum(heads * weight[:, None], axis=0)
+    bound = gl.minimum((vis + 7) // 8 * 8, width)
+    gl.store(
+        logits + row.to(gl.int64) * logits_stride + positions,
+        gl.where(ok & (positions < vis), scores, -float("inf")),
+        mask=live & (positions < bound),
+    )
+
+
+@gluon.jit
+def _group_slot(row, rows, visible, request_ids, capacity):
+    safe = gl.minimum(row, rows - 1)
+    vis = gl.minimum(gl.maximum(gl.load(visible + safe).to(gl.int64), 0), capacity)
+    vis = vis.to(gl.int32)
+    request = gl.load(request_ids + safe)
+    return request, vis, (row < rows) & (vis > 0)
+
+
+@gluon.jit(do_not_specialize=("rows", "table_stride", "num_pages", "width"))
+def gluon_dsv41_index_grouped_gfx950(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    visible,
+    page_table: tl.const,
+    request_ids,
+    logits,
+    rows,
+    table_stride,
+    table_width,
+    logits_stride,
+    page_stride_bytes,
+    num_pages,
+    width,
+    tiles_per_cta,
+):
+    first_row = gl.program_id(0) * _GROUP_ROWS
+    split = gl.program_id(1)
+    layouts: gl.constexpr = _group_layouts()
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_scale: gl.constexpr = layouts[3]
+    b_scale: gl.constexpr = layouts[4]
+    capacity = gl.minimum(table_width * 64, width)
+    id0, v0, in0 = _group_slot(first_row, rows, visible, request_ids, capacity)
+    id1, v1, in1 = _group_slot(first_row + 1, rows, visible, request_ids, capacity)
+    id2, v2, in2 = _group_slot(first_row + 2, rows, visible, request_ids, capacity)
+    id3, v3, in3 = _group_slot(first_row + 3, rows, visible, request_ids, capacity)
+    id4, v4, in4 = _group_slot(first_row + 4, rows, visible, request_ids, capacity)
+    id5, v5, in5 = _group_slot(first_row + 5, rows, visible, request_ids, capacity)
+    q0, s0, w0 = _group_row(
+        q, q_scales, weights, gl.minimum(first_row, rows - 1), mfma, dot_a, a_scale
+    )
+    q1, s1, w1 = _group_row(
+        q, q_scales, weights, gl.minimum(first_row + 1, rows - 1), mfma, dot_a, a_scale
+    )
+    q2, s2, w2 = _group_row(
+        q, q_scales, weights, gl.minimum(first_row + 2, rows - 1), mfma, dot_a, a_scale
+    )
+    q3, s3, w3 = _group_row(
+        q, q_scales, weights, gl.minimum(first_row + 3, rows - 1), mfma, dot_a, a_scale
+    )
+    q4, s4, w4 = _group_row(
+        q, q_scales, weights, gl.minimum(first_row + 4, rows - 1), mfma, dot_a, a_scale
+    )
+    q5, s5, w5 = _group_row(
+        q, q_scales, weights, gl.minimum(first_row + 5, rows - 1), mfma, dot_a, a_scale
+    )
+    columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, mfma))
+    for head in range(_GROUP_ROWS):
+        head_id = gl.load(request_ids + gl.minimum(first_row + head, rows - 1))
+        prev_id = gl.load(
+            request_ids + gl.minimum(first_row + gl.maximum(head - 1, 0), rows - 1)
+        )
+        head_in = (first_row + head < rows) & ((head == 0) | (head_id != prev_id))
+        l0 = in0 & (id0 == head_id) & (head <= 0)
+        l1 = in1 & (id1 == head_id) & (head <= 1)
+        l2 = in2 & (id2 == head_id) & (head <= 2)
+        l3 = in3 & (id3 == head_id) & (head <= 3)
+        l4 = in4 & (id4 == head_id) & (head <= 4)
+        l5 = in5 & (id5 == head_id) & (head <= 5)
+        reach = gl.maximum(
+            gl.maximum(gl.maximum(gl.where(l0, v0, 0), gl.where(l1, v1, 0)),
+                       gl.maximum(gl.where(l2, v2, 0), gl.where(l3, v3, 0))),
+            gl.maximum(gl.where(l4, v4, 0), gl.where(l5, v5, 0)),
+        )  # fmt: skip
+        tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
+        start = split * tiles_per_cta
+        end = gl.minimum(start + tiles_per_cta, tiles)
+        if head_in & (start < end):
+            table_row = page_table + (first_row + head).to(gl.int64) * table_stride
+            page, ok = _group_page(table_row, start, end, num_pages)
+            key, key_scales = _group_keys(
+                index_k_cache, page, page_stride_bytes, dot_b, b_scale
+            )
+            page_1, ok_1 = _group_page(table_row, start + 1, end, num_pages)
+            for tile in range(start, end):
+                page_2, ok_2 = _group_page(table_row, tile + 2, end, num_pages)
+                next_key, next_scales = _group_keys(
+                    index_k_cache, page_1, page_stride_bytes, dot_b, b_scale
+                )
+                positions = tile * _GROUP_TILE + columns
+                _group_score(
+                    q0,
+                    s0,
+                    w0,
+                    key,
+                    key_scales,
+                    ok,
+                    logits,
+                    first_row,
+                    l0,
+                    v0,
+                    positions,
+                    logits_stride,
+                    width,
+                    mfma,
+                )
+                _group_score(
+                    q1,
+                    s1,
+                    w1,
+                    key,
+                    key_scales,
+                    ok,
+                    logits,
+                    first_row + 1,
+                    l1,
+                    v1,
+                    positions,
+                    logits_stride,
+                    width,
+                    mfma,
+                )
+                _group_score(
+                    q2,
+                    s2,
+                    w2,
+                    key,
+                    key_scales,
+                    ok,
+                    logits,
+                    first_row + 2,
+                    l2,
+                    v2,
+                    positions,
+                    logits_stride,
+                    width,
+                    mfma,
+                )
+                _group_score(
+                    q3,
+                    s3,
+                    w3,
+                    key,
+                    key_scales,
+                    ok,
+                    logits,
+                    first_row + 3,
+                    l3,
+                    v3,
+                    positions,
+                    logits_stride,
+                    width,
+                    mfma,
+                )
+                _group_score(
+                    q4,
+                    s4,
+                    w4,
+                    key,
+                    key_scales,
+                    ok,
+                    logits,
+                    first_row + 4,
+                    l4,
+                    v4,
+                    positions,
+                    logits_stride,
+                    width,
+                    mfma,
+                )
+                _group_score(
+                    q5,
+                    s5,
+                    w5,
+                    key,
+                    key_scales,
+                    ok,
+                    logits,
+                    first_row + 5,
+                    l5,
+                    v5,
+                    positions,
+                    logits_stride,
+                    width,
+                    mfma,
+                )
+                key = next_key
+                key_scales = next_scales
+                ok = ok_1
+                page_1 = page_2
+                ok_1 = ok_2
+
+
+def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, logits):
+    rows, width = logits.shape
+    groups = triton.cdiv(rows, _GROUP_ROWS)
+    tiles = triton.cdiv(width, 64)
+    splits = max(1, min(tiles, triton.cdiv(1024, groups)))
+    per = triton.cdiv(tiles, splits)
+    gluon_dsv41_index_grouped_gfx950[(groups, triton.cdiv(tiles, per))](
+        values,
+        scales.view(torch.uint8),
+        w,
+        cache_2d,
+        visible,
+        table,
+        request_ids,
+        logits,
+        rows,
+        table.stride(0),
+        int(table.shape[1]),
+        logits.stride(0),
+        int(cache_2d.stride(0)),
+        int(cache_2d.shape[0]),
+        width,
+        per,
+        num_warps=1,
+        enable_fp_fusion=False,
+        llvm_cl_opts="vectorize-slp=false",
+    )
+
+
+@gluon.jit
+def _candidate_ids(candidates, tile, end, layout: gl.constexpr):
+    columns = tile * _GROUP_TILE + gl.arange(0, _GROUP_TILE, layout=layout)
+    return gl.load(candidates + columns // 8, mask=tile < end, other=-1)
+
+
+@gluon.jit
+def _candidate_rows(block, table_row, num_pages, vis, table_width, page_stride_bytes,layout: gl.constexpr):  # fmt: skip
+    columns = gl.arange(0, _GROUP_TILE, layout=layout)
+    logical = block.to(gl.int64) * 8 + columns % 8
+    live = (block >= 0) & (logical < vis)
+    page = gl.load(
+        table_row + gl.minimum(gl.maximum(logical // 64, 0), table_width - 1),
+        mask=live,
+        other=-1,
+    ).to(gl.int64)
+    live = live & (page >= 0) & (page < num_pages)
+    base = gl.where(live, page * page_stride_bytes, 0)
+    return base, gl.where(live, logical % 64, 0), live
+
+
+@gluon.jit
+def _candidate_keys(cache, base, row, dot_b: gl.constexpr, b_scale: gl.constexpr):
+    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(1, dot_b))[:, None]
+    key = gl.load(cache + (base + row * _PACKED_DIM)[None, :] + dims)
+    scale_base = gl.convert_layout(base, gl.SliceLayout(1, b_scale))
+    scale_row = gl.convert_layout(row, gl.SliceLayout(1, b_scale))
+    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, b_scale))[None, :]
+    key_scales = gl.load(
+        cache
+        + (scale_base + _GROUP_TILE * _PACKED_DIM + scale_row * _SCALE_DIM)[:, None]
+        + groups
+    )
+    return key, key_scales
+
+
+@gluon.jit(do_not_specialize=("rows", "table_stride", "cand_stride", "num_pages"))
+def gluon_dsv41_index_candidates_gfx950(
+    q,
+    q_scales,
+    weights,
+    index_k_cache,
+    visible,
+    page_table: tl.const,
+    candidates: tl.const,
+    logits,
+    rows,
+    table_stride,
+    table_width,
+    cand_stride,
+    logits_stride,
+    page_stride_bytes,
+    num_pages,
+    tiles,
+    tiles_per_cta,
+):
+    row = gl.program_id(0)
+    start = gl.program_id(1) * tiles_per_cta
+    end = gl.minimum(start + tiles_per_cta, tiles)
+    if start >= end:
+        return
+    layouts: gl.constexpr = _group_layouts()
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_scale: gl.constexpr = layouts[3]
+    b_scale: gl.constexpr = layouts[4]
+    col: gl.constexpr = gl.SliceLayout(0, dot_b)
+    vis = gl.minimum(
+        gl.maximum(gl.load(visible + row).to(gl.int64), 0), table_width * 64
+    )
+    query, query_scale, weight = _group_row(
+        q, q_scales, weights, row, mfma, dot_a, a_scale
+    )
+    table_row = page_table + row.to(gl.int64) * table_stride
+    cand_row = candidates + row.to(gl.int64) * cand_stride
+    out_row = logits + row.to(gl.int64) * logits_stride
+    columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, mfma))
+    block_0 = _candidate_ids(cand_row, start, end, col)
+    base_0, row_0, live_0 = _candidate_rows(
+        block_0, table_row, num_pages, vis, table_width, page_stride_bytes, col
+    )
+    key, key_scales = _candidate_keys(index_k_cache, base_0, row_0, dot_b, b_scale)
+    block_1 = _candidate_ids(cand_row, start + 1, end, col)
+    base_1, row_1, live_1 = _candidate_rows(
+        block_1, table_row, num_pages, vis, table_width, page_stride_bytes, col
+    )
+    block_2 = _candidate_ids(cand_row, start + 2, end, col)
+    for tile in range(start, end):
+        block_3 = _candidate_ids(cand_row, tile + 3, end, col)
+        base_2, row_2, live_2 = _candidate_rows(
+            block_2, table_row, num_pages, vis, table_width, page_stride_bytes, col
+        )
+        next_key, next_scales = _candidate_keys(
+            index_k_cache, base_1, row_1, dot_b, b_scale
+        )
+        heads = gl.amd.cdna4.mfma_scaled(
+            a=query, a_scale=query_scale, a_format="e2m1",
+            b=key, b_scale=key_scales, b_format="e2m1",
+            acc=gl.zeros([_GROUP_HEADS, _GROUP_TILE], dtype=gl.float32, layout=mfma),
+        )  # fmt: skip
+        heads = gl.maximum(heads, 0.0, propagate_nan=tl.PropagateNan.ALL)
+        scores = gl.sum(heads * weight[:, None], axis=0)
+        gl.amd.cdna4.buffer_store(
+            stored_value=gl.where(
+                gl.convert_layout(live_0, gl.SliceLayout(0, mfma)),
+                scores,
+                -float("inf"),
+            ),
+            ptr=out_row,
+            offsets=tile * _GROUP_TILE + columns,
+        )
+        key = next_key
+        key_scales = next_scales
+        live_0 = live_1
+        base_1 = base_2
+        row_1 = row_2
+        live_1 = live_2
+        block_2 = block_3
+
+
+def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, logits):
+    rows, width = logits.shape
+    tiles = triton.cdiv(width, 64)
+    splits = max(1, min(tiles, triton.cdiv(4096, rows)))
+    per = triton.cdiv(tiles, splits)
+    gluon_dsv41_index_candidates_gfx950[(rows, triton.cdiv(tiles, per))](
+        values,
+        scales.view(torch.uint8),
+        w,
+        cache_2d,
+        visible,
+        table,
+        candidates,
+        logits,
+        rows,
+        table.stride(0),
+        int(table.shape[1]),
+        candidates.stride(0),
+        logits.stride(0),
+        int(cache_2d.stride(0)),
+        int(cache_2d.shape[0]),
+        tiles,
+        per,
+        num_warps=1,
+        enable_fp_fusion=False,
+        llvm_cl_opts="vectorize-slp=false",
+    )
+
+
 def dsv41_index_logits_gfx950(
     values,
     scales,
@@ -893,6 +1346,7 @@ def dsv41_index_logits_gfx950(
     candidates,
     logits,
     score_chunk_size,
+    request_ids=None,
 ):
     """Score prepared 32-head MXFP4 queries into caller-owned CSA2 logits.
 
@@ -908,6 +1362,9 @@ def dsv41_index_logits_gfx950(
             a query's visible count (all columns with candidates) is written,
             -inf where no cache row is scored; other columns are untouched.
         score_chunk_size: Positive multiple-of-eight upper bound on rows per CTA.
+        request_ids: Optional contiguous int32 [T]. Consecutive equal IDs mark
+            rows of one request with the same page table; Full scoring then
+            reads each page once for all of them.
 
     Returns:
         None. ``logits`` is mutated in place.
@@ -918,6 +1375,31 @@ def dsv41_index_logits_gfx950(
     score_chunk_size = min(score_chunk_size, _CHUNK_N)
     chunk_n = triton.cdiv(score_chunk_size, _BLOCK_N) * _BLOCK_N
     queries, width = logits.shape
+    if (
+        candidates is None
+        and request_ids is not None
+        and values.is_contiguous()
+        and scales.is_contiguous()
+        and w.is_contiguous()
+        and logits.stride(1) == 1
+    ):
+        _launch_grouped(
+            values, scales, w, cache_2d, table, visible, request_ids, logits
+        )
+        return
+    if (
+        candidates is not None
+        and int(candidates.shape[1]) * 8 == width
+        and width % 64 == 0
+        and values.is_contiguous()
+        and scales.is_contiguous()
+        and w.is_contiguous()
+        and logits.stride(1) == 1
+    ):
+        _launch_candidates(
+            values, scales, w, cache_2d, table, visible, candidates, logits
+        )
+        return
     cand = table if candidates is None else candidates
     scale_dim = 4
     if candidates is None and table.stride(0) == 0:
@@ -1836,6 +2318,7 @@ def _launch_select(
     chunk_width,
 ):
     queries, width = logits.shape
+    warps = 8 if queries * chunks >= 256 else _SELECT_WARPS
     gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
@@ -1859,11 +2342,11 @@ def _launch_select(
         HAS_IDS=ids is not None,
         SPLIT=chunks > 1,
         RADIX_BITS=_SELECT_RADIX_BITS,
-        NUM_WARPS=_SELECT_WARPS,
+        NUM_WARPS=warps,
         REGION=512,
         SEGMENT=256,
         VEC=width % 4 == 0,
-        num_warps=_SELECT_WARPS,
+        num_warps=warps,
     )
 
 

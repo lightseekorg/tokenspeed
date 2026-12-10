@@ -214,6 +214,7 @@ if current_platform().is_amd:
             select_rows=select_rows_gfx950,
             select_blocks=select_blocks_gfx950,
             legacy_tiles=False,
+            rows_within_blocks=True,
         )
 
     @register_kernel(
