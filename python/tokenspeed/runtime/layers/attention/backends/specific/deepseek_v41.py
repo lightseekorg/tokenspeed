@@ -104,6 +104,10 @@ from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
 # Initial long-prefill thresholds; tune with query count and visible history.
 _INDEXER_PARTITION_MIN_QUERIES = 4096
+# On MI355X a TP4 rank's share of the Full scoring outweighs the gathered
+# picks from 256 rows: at a 131k-token prefix, 2048 new rows prefill 4.8 ms
+# (8%) faster than without the split.
+_INDEXER_PARTITION_MIN_QUERIES_CDNA4 = 256
 _INDEXER_PARTITION_MIN_HISTORY = 8192
 # Bound per-launch MQA scoring / selection rows so >8K chunks stay below
 # tensor-core power/thermal downclocking thresholds and limit scratch.
@@ -1816,11 +1820,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         source = self.spec.index_sources[layer_id]
         group = self.spec.indexer_query_group
         total = positions.numel()
-        # On MI355X a TP4 rank's share of the Full scoring outweighs the
-        # gathered picks from 256 rows: at a 131k-token prefix, 2048 new rows
-        # prefill 4.8 ms (8%) faster than without the split.
         min_queries = (
-            256 if current_platform().is_cdna4 else _INDEXER_PARTITION_MIN_QUERIES
+            _INDEXER_PARTITION_MIN_QUERIES_CDNA4
+            if current_platform().is_cdna4
+            else _INDEXER_PARTITION_MIN_QUERIES
         )
         if (
             forward_mode.is_mixed()

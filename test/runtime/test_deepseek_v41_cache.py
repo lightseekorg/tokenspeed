@@ -4894,23 +4894,26 @@ def test_gpu_early_index_geometry_replays_like_in_layer_builds(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "mode,layer,total,history,head_group,expected",
+    "mode,layer,total,history,head_group,cdna4,expected",
     [
-        (ForwardMode.EXTEND, 2, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 8, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 14, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 2, 255, 65536, None, False),
-        (ForwardMode.EXTEND, 2, 8192, 4096, None, False),
-        (ForwardMode.EXTEND, 3, 8192, 65536, None, False),
-        (ForwardMode.EXTEND, 20, 8192, 65536, None, False),
-        (ForwardMode.EXTEND, 24, 8192, 65536, None, False),
-        (ForwardMode.DECODE, 2, 8192, 65536, None, False),
-        (ForwardMode.MIXED, 2, 8192, 65536, None, False),
-        (ForwardMode.EXTEND, 2, 8192, 65536, object(), False),
+        (ForwardMode.EXTEND, 2, 8192, 65536, None, False, True),
+        (ForwardMode.EXTEND, 8, 8192, 65536, None, False, True),
+        (ForwardMode.EXTEND, 14, 8192, 65536, None, False, True),
+        (ForwardMode.EXTEND, 2, 4095, 65536, None, False, False),
+        (ForwardMode.EXTEND, 2, 4096, 65536, None, False, True),
+        (ForwardMode.EXTEND, 2, 255, 65536, None, True, False),
+        (ForwardMode.EXTEND, 2, 256, 65536, None, True, True),
+        (ForwardMode.EXTEND, 2, 8192, 4096, None, False, False),
+        (ForwardMode.EXTEND, 3, 8192, 65536, None, False, False),
+        (ForwardMode.EXTEND, 20, 8192, 65536, None, False, False),
+        (ForwardMode.EXTEND, 24, 8192, 65536, None, False, False),
+        (ForwardMode.DECODE, 2, 8192, 65536, None, False, False),
+        (ForwardMode.MIXED, 2, 8192, 65536, None, False, False),
+        (ForwardMode.EXTEND, 2, 8192, 65536, object(), False, False),
     ],
 )
 def test_indexer_projection_plan_preserves_execution_boundaries(
-    mode, layer, total, history, head_group, expected
+    mode, layer, total, history, head_group, cdna4, expected
 ):
     backend = _backend("cpu", 2)
     backend.spec = replace(
@@ -4919,11 +4922,18 @@ def test_indexer_projection_plan_preserves_execution_boundaries(
     # The planner uses host metadata only; no CUDA runtime is needed here.
     positions = SimpleNamespace(is_cuda=True, numel=lambda: total)
     spans = (SimpleNamespace(prefix=history * 2 - total, count=total),)
-    with patch.object(backend, "_window", return_value=(None, spans)):
+    with (
+        patch.object(backend, "_window", return_value=(None, spans)),
+        patch(
+            "tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41."
+            "current_platform",
+            return_value=SimpleNamespace(is_cdna4=cdna4),
+        ),
+    ):
         plan = backend.plan_indexer_queries(layer, positions, None, mode, head_group)
     assert (plan is not None) == expected
     if expected:
-        assert plan.local_rows == 1024
+        assert plan.local_rows == total // 8
         assert plan.local_slice == slice(3, total, 8)
 
 
