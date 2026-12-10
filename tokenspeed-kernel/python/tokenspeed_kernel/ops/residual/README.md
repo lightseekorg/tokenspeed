@@ -108,8 +108,9 @@ wider rows and other platforms run the two kernels. Every program repeats its
 token's finalize, so programs take more branches as the rows grow (one up to
 255 rows, two up to 2047, four beyond; three compiled variants, warmed at
 startup). On MI350X with Qwen4-35B shapes (H2048, HC4, top-8; cold-cache
-graph replay) the launch is 1.5-1.9 us faster than the two at 8-64 rows,
-0.9 us at 128, even at 256 and 8-25% faster at 1024-4096. Each call does the
-work of one finalize launch and one combine-norm launch. In the Qwen4-35B MTP
+graph replay) the launch is 1.5 us to 1.9 us faster than the two at 8 rows to
+64 rows. It is 0.9 us faster at 128 rows and even at 256 rows. It is 8% to 25%
+faster at 1024 rows to 4096 rows. Each call does the work of one finalize
+launch and one combine-norm launch. In the Qwen4-35B MTP
 decode profile, 39 of the 40 finalize launches per cycle could run through it.
 That count applies once the runtime calls it at each such layer.
