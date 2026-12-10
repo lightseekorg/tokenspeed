@@ -31,6 +31,11 @@ class PrefillSamplingState:
         self._pending: frozenset[int] = frozenset()
         self._incomplete: frozenset[int] = frozenset()
 
+    @property
+    def has_incomplete_rows(self) -> bool:
+        """Return whether any row in the current batch has zero count weight."""
+        return bool(self._incomplete)
+
     def set_chunks(
         self,
         prefix_lengths: Sequence[int],

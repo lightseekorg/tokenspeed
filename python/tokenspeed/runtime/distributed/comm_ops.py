@@ -994,6 +994,8 @@ def all_to_all_transpose(
     group: Group,
     input_split_sizes: list[int],
     backend: CommBackend | None = None,
+    *,
+    return_untransposed: bool = False,
 ) -> torch.Tensor:
     """Exchange token shards for feature shards across ``group``.
 
@@ -1004,9 +1006,10 @@ def all_to_all_transpose(
     in rank order. Pure data movement, so the bytes do not depend on the row
     counts. A rank may own zero rows.
 
-    This is the tail of a column-parallel GEMM on hidden (TP batch
-    invariance), the logits transpose of a vocab-sharded LM head under
-    attention DP, and the heads-to-tokens leg of head-sharded attention.
+    When ``return_untransposed=True`` and ``world_size > 1`` with non-empty
+    input, returns the zero-copy transposed view ``[T_own, W, F_local]``
+    directly over the all-to-all receive buffer, skipping the layout-copy
+    transpose kernel for consumers that read rank-sharded tiles natively.
     """
     if x.dim() != 2:
         raise ValueError(f"all_to_all_transpose takes a 2-D tensor, got {x.dim()}-D")
@@ -1022,7 +1025,7 @@ def all_to_all_transpose(
         return x.new_empty(0, world_size * width)
     if backend is None:
         backend = get_global_backend()
-    if all(count == rows for count in input_split_sizes):
+    if not return_untransposed and all(count == rows for count in input_split_sizes):
         exchanged = backend.try_shard_exchange(x, group, inverse=True)
         if exchanged is not None:
             return exchanged
@@ -1036,11 +1039,10 @@ def all_to_all_transpose(
         input_split_sizes=input_split_sizes,
     )
     # Received chunk i is rank i's feature shard of my rows.
-    return (
-        received.view(world_size, rows, width)
-        .transpose(0, 1)
-        .reshape(rows, world_size * width)
-    )
+    view_3d = received.view(world_size, rows, width).transpose(0, 1)
+    if return_untransposed:
+        return view_3d
+    return view_3d.reshape(rows, world_size * width)
 
 
 def all_to_all_head_scatter(

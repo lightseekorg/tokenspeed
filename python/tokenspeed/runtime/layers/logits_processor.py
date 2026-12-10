@@ -458,6 +458,14 @@ class LogitsProcessor(nn.Module):
         # Global token id of this rank's first vocabulary column when the
         # sampled rows stay vocab-sharded; see keep_sampled_logits_vocab_sharded.
         self._sampled_shard_start: int | None = None
+        # When enabled by a sampler that reads zero-copy 3-D
+        # ``[rows, tp_size, vocab_shard]`` logits directly, decode
+        # ``all_to_all_transpose`` skips the materializing transpose copy.
+        self._allow_untransposed_decode_logits: bool = False
+
+    def allow_untransposed_decode_logits(self, enabled: bool = True) -> None:
+        """Allow decode LM-head all-to-all to return zero-copy 3-D logits."""
+        self._allow_untransposed_decode_logits = bool(enabled)
 
     def require_full_vocab_logits(self) -> None:
         """Turn the fused draft argmax off so every forward returns full-vocab logits.
@@ -1075,6 +1083,11 @@ class LogitsProcessor(nn.Module):
             hidden_states=hidden_states_to_store,
             logits_layout_plan=logits_layout_plan,
             vocab_shard=vocab_shard,
+            untransposed_vocab_size=(
+                self.config.vocab_size
+                if sampled_logits is not None and sampled_logits.ndim == 3
+                else None
+            ),
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],
@@ -1378,6 +1391,7 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=require_full_vocab,
+            is_decode=logits_metadata.forward_mode.is_decode(),
         )
 
     def _compute_logits(
@@ -1499,6 +1513,7 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=False,
+            is_decode=False,
         )
         # A DP fallback has already gathered the full vocabulary. Never apply
         # the prepared distributed argmax to these DP-local, unrelated rows.
@@ -1513,6 +1528,7 @@ class LogitsProcessor(nn.Module):
         *,
         local_dp_rows: slice | None,
         require_full_vocab: bool,
+        is_decode: bool,
     ) -> torch.Tensor:
         """Whole scaled, softcapped rows from this rank's raw head logits.
 
@@ -1541,9 +1557,24 @@ class LogitsProcessor(nn.Module):
         elif lm_head_tp_row_counts is not None:
             # [T_full, V / W] -> [T_own, V]: this rank's rows with every
             # rank's vocab shard, in rank order like the plain all-gather.
-            logits = all_to_all_transpose(
-                logits, self.tp_group, input_split_sizes=lm_head_tp_row_counts
+            keep_3d = (
+                is_decode
+                and self._allow_untransposed_decode_logits
+                and not require_full_vocab
+                and not self.final_logit_softcapping
+                and not self.do_argmax
+                and logits.dtype in (torch.bfloat16, torch.float32)
+                and self.tp_size > 1
+                and logits.shape[0] > 0
             )
+            logits = all_to_all_transpose(
+                logits,
+                self.tp_group,
+                input_split_sizes=lm_head_tp_row_counts,
+                return_untransposed=keep_3d,
+            )
+            if logits.ndim == 3:
+                return logits
         elif dp_sampling and not self.skip_all_gather:
             if self._logits_layout_executor is None:
                 raise RuntimeError(

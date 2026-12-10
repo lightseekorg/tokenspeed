@@ -79,10 +79,25 @@ class NanGuard:
     def __init__(self, max_bs: int, device: torch.device | str) -> None:
         self.flags = torch.zeros((max_bs,), dtype=torch.int32, device=device)
         self._bs = 0
+        self._supports_deferred_logits_audit = False
 
     @classmethod
     def create(cls, enabled: bool, max_bs: int, device) -> NanGuard:
         return cls(max_bs, device) if enabled else _DISABLED
+
+    def enable_deferred_logits_audit(self, enabled: bool = True) -> None:
+        """Allow eligible decode logits audits to defer into the sampling kernel."""
+        self._supports_deferred_logits_audit = bool(enabled)
+
+    @staticmethod
+    def consume_deferred_logits_audit(
+        logits_output: LogitsProcessorOutput,
+    ) -> tuple[NanGuard, ForwardContext] | None:
+        """Claim and clear a deferred logits audit attached to ``logits_output``."""
+        pending = logits_output._deferred_nan_audit
+        if pending is not None:
+            logits_output._deferred_nan_audit = None
+        return pending
 
     def reset(self, bs: int) -> None:
         """Zero the flags and pin this step's batch size; call outside the graph."""
@@ -92,14 +107,66 @@ class NanGuard:
     def audit_logits(
         self, logits_output: LogitsProcessorOutput, ctx: ForwardContext
     ) -> None:
-        """Flag requests with NaN logits, then sanitize the logits in place.
+        """Flag requests with NaN logits, then sanitize the logits.
 
         Must run before sampling and before grammar vocab masks / logit_bias,
         so their legitimate ``-inf`` entries survive sanitize.
+
+        When deferred-audit mode is enabled for an eligible pure-decode batch,
+        auditing and sanitization are handed off to the fused sampling score
+        kernel; when output logprobs are disabled, that kernel sanitizes its
+        internal score buffer without writing back ``next_token_logits`` because
+        no downstream consumer reads raw logits after sampling/verify.
         """
+        logits_output._deferred_nan_audit = None
         logits = logits_output.next_token_logits
-        if logits.shape[0] == 0:
+        if logits is None or logits.shape[0] == 0:
             return
+        if (
+            self._supports_deferred_logits_audit
+            and logits.device.type == "npu"
+            and logits.dtype in (torch.float32, torch.bfloat16)
+            and (
+                (logits.ndim == 2 and logits.shape[1] > 0)
+                or (
+                    logits.ndim == 3
+                    and logits.shape[1] > 0
+                    and logits.shape[2] > 0
+                )
+            )
+            and logits.stride(-1) == 1
+            and ctx.decode_query_indptr is None
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+            and logits_output.input_token_logprobs is None
+            and logits_output.next_token_ids is None
+            and logits_output.vocab_shard is None
+        ):
+            plan = logits_output.logits_layout_plan
+            width = (
+                plan.num_tokens_per_req
+                if plan is not None
+                else ctx.output_layout.decode_width
+            )
+            audit_bs = ctx.bs if plan is None else (logits.shape[0] // width)
+            if width > 0 and logits.shape[0] == audit_bs * width:
+                logits_output._deferred_nan_audit = (self, ctx)
+                return
+        self._audit_logits_eager(logits_output, ctx)
+
+    def _audit_logits_eager(
+        self, logits_output: LogitsProcessorOutput, ctx: ForwardContext
+    ) -> None:
+        logits = logits_output.next_token_logits
+        if logits is None or logits.shape[0] == 0:
+            return
+        if logits.ndim == 3:
+            vocab = logits_output.untransposed_vocab_size
+            logits = logits.reshape(logits.shape[0], -1)
+            if vocab is not None and vocab < logits.shape[1]:
+                logits = logits[:, :vocab].contiguous()
+            logits_output.next_token_logits = logits
+            logits_output.untransposed_vocab_size = None
         if logits_output.logits_layout_plan is None:
             rows = torch.isnan(logits.amax(dim=-1))
             if ctx.decode_query_indptr is None:
@@ -131,6 +198,25 @@ class NanGuard:
         Catches corruption past the logits (sampler/verify kernel output) and
         covers DP-sharded steps. Token ids are already rank-synced here.
         """
+        layout = ctx.output_layout
+        if (
+            output_tokens.device.type == "npu"
+            and ctx.num_extends == 0
+            and ctx.bs > 0
+            and layout.num_decodes == ctx.bs
+            and output_tokens.ndim == 1
+            and output_tokens.numel() >= layout.num_output_tokens
+        ):
+            # Bypass select_kernel: NPU-only packed-decode OOV bitmask merge
+            # re-exported through tokenspeed_kernel.ops.sampling.ascend.
+            # Imported lazily so loading NanGuard or ModelExecutor on an NPU
+            # host without flash_ops does not trigger the sampling op gate.
+            from tokenspeed_kernel.ops.sampling.ascend import nan_merge_oov_decode_npu
+
+            nan_merge_oov_decode_npu(
+                output_tokens, self.flags, ctx.bs, layout.decode_width, vocab_size
+            )
+            return
         self._or_per_request((output_tokens < 0) | (output_tokens >= vocab_size), ctx)
 
     def audit_input_logprob_targets(
@@ -206,6 +292,9 @@ class _DisabledNanGuard(NanGuard):
     """No-op stand-in so call sites need no enabled-checks."""
 
     def __init__(self) -> None:  # no buffer
+        pass
+
+    def enable_deferred_logits_audit(self, enabled: bool = True) -> None:
         pass
 
     def reset(self, bs: int) -> None:
