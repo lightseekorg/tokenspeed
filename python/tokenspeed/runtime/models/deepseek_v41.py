@@ -159,7 +159,7 @@ from tokenspeed.runtime.execution.context import (
     report_collective_sizing,
 )
 from tokenspeed.runtime.layers.activation import SiluAndMul
-from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends import base as attention_base
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
@@ -2410,7 +2410,7 @@ class DeepseekV41Attention(nn.Module):
             and self.split_prefill_supported(ctx.attn_backend)
         )
 
-    def split_prefill_supported(self, backend: AttentionBackend) -> bool:
+    def split_prefill_supported(self, backend: attention_base.AttentionBackend) -> bool:
         """Whether _forward_split_prefill serves this layer on ``backend``."""
         platform = current_platform()
         return (
