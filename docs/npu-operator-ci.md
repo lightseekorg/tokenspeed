@@ -1,6 +1,6 @@
 # Ascend NPU ARM operator CI
 
-Use this runbook to deploy, operate, troubleshoot, and extend Ascend NPU ARM CI. It covers the operator workflow and the separate Qwen3 model evaluation workflow that shares the NPU runner infrastructure.
+Use this runbook to deploy, operate, troubleshoot, and extend Ascend NPU ARM CI. It covers the operator and Qwen3 model evaluation jobs of the same Ascend NPU Tests workflow, which share the NPU runner infrastructure.
 
 ## Prerequisites
 
@@ -58,7 +58,7 @@ The GitHub-hosted `plan` job of `.github/workflows/ascend-npu-tests.yml` checks 
 
 The selector uses the event's PR identity and the complete API file list without depending on the parents of GitHub's temporary test-merge commit. GitHub can supply an older test-merge SHA while refreshing that reference. The hardware job still checks out and verifies the event's exact `GITHUB_SHA`; selection does not substitute the PR head SHA. The selection step receives only the read-permission `GITHUB_TOKEN` through `GH_TOKEN`; no token is passed to operator test processes.
 
-Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the NPU caller and the NPU task workflow. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
+Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the Ascend NPU Tests workflow and the `run-npu` action. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
 
 Any matching path selects every registered operator. Unrelated changes plan no task, and the plan log shows `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
 
@@ -85,7 +85,7 @@ The `tests/` directory contains the registered operator scripts. Each `<operator
 
 ### CI phase order
 
-Before invoking the pipeline, the NPU task workflow validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
+Before invoking the pipeline, the `run-npu` action validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
 
 The task runs exactly two sequential commands:
 
@@ -96,7 +96,7 @@ Accuracy tests for all operators finish before performance tests begin. The exec
 
 Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment, and the scheduler owns the exclusive NPU allocation.
 
-The NPU task workflow checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
+The `run-npu` action checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
 
 ### Test coverage and performance measurements
 
@@ -132,7 +132,7 @@ Test subprocesses run in private process groups. Completion, nonzero exit, timeo
 
 ### Cleanup behavior
 
-The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the NPU task workflow. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
+The scheduler retains the NPU allocation for the lifetime of the ephemeral runner, including both phases and cleanup. Source recording, artifact upload, and work-directory cleanup use the `run-npu` action. Cleanup runs even after a task failure; phase process cleanup remains in the existing executor.
 
 ## Runner deployment contract and evidence locations
 
@@ -150,7 +150,7 @@ The scheduler retains the NPU allocation for the lifetime of the ephemeral runne
 
 ### Evidence locations
 
-The NPU task workflow creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
+The `run-npu` action creates `GITHUB_WORKSPACE/run-<run_id>-<attempt>-<task>-<runner>/`, with `checkout/`, separate `accuracy/` and `performance/` result directories, and caches. The following table lists the evidence available in each location:
 
 | Location | Contents |
 | --- | --- |
