@@ -65,6 +65,7 @@ def _verify_chain_target_sampled_kernel(
     NUM_DRAFT_TOKENS: tl.constexpr,
     WRITE_REJECTED_TARGETS: tl.constexpr,
     FROM_ROW_DECISIONS: tl.constexpr,
+    COUNT_BONUS_TOKEN: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -136,7 +137,10 @@ def _verify_chain_target_sampled_kernel(
         final_id = tl.load(
             target_sampled_ptr + (base + num_accepted) * target_sampled_stride
         )
-        tl.store(accept_token_num_ptr + row * accept_token_num_stride, num_accepted)
+        tl.store(
+            accept_token_num_ptr + row * accept_token_num_stride,
+            num_accepted + COUNT_BONUS_TOKEN,
+        )
         tl.store(predicts_ptr + (base + num_accepted) * predicts_stride, final_id)
 
     if ENABLE_PDL:
@@ -205,6 +209,7 @@ def verify_chain_target_sampled(
     target_sampled: torch.Tensor,
     *,
     write_rejected_targets: bool,
+    count_bonus_token: bool,
     active_mask: torch.Tensor | None = None,
     enable_pdl: bool | None = None,
 ) -> None:
@@ -213,8 +218,8 @@ def verify_chain_target_sampled(
     Args:
         predicts: Writable int32 [>= batch * width] target-token destination.
         accept_index: Writable int32 [batch,width] flattened accepted row ids.
-        accept_token_num: Writable int32 [>= batch] accepted draft counts,
-            excluding the bonus token (callers add one).
+        accept_token_num: Writable int32 [>= batch] accepted draft counts;
+            ``count_bonus_token`` says whether they include the bonus token.
         candidates: Int32 [batch,width] draft chain; column zero is its anchor.
         target_sampled: Int32/int64 target ids with at least batch * width entries.
         write_rejected_targets: True writes every target id as int32, compares
@@ -223,6 +228,9 @@ def verify_chain_target_sampled(
             and index tails, so accept_index must be -1-filled on entry.
         active_mask: Optional bool [batch] mask on the same device. False rows
             leave every output unchanged. None verifies every request.
+        count_bonus_token: True writes each chain's emitted tokens (the
+            accepted drafts plus the bonus token); False the accepted drafts
+            alone, for a caller that adds the bonus token itself.
         enable_pdl: Override the platform PDL setting when supplied.
 
     Returns:
@@ -263,6 +271,7 @@ def verify_chain_target_sampled(
         NUM_DRAFT_TOKENS=num_draft_tokens,
         WRITE_REJECTED_TARGETS=write_rejected_targets,
         FROM_ROW_DECISIONS=False,
+        COUNT_BONUS_TOKEN=int(count_bonus_token),
         ENABLE_PDL=enable_pdl,
         num_warps=1,
         **extra_kwargs,
@@ -283,7 +292,8 @@ def verify_chain_row_decisions(
     Row ``r`` of request ``b`` (flat row ``b * N + r``) accepted draft
     ``candidates[b, r + 1]`` when ``row_accept`` is nonzero, and emits
     ``row_token`` when the chain stops there. Outputs follow
-    ``verify_chain_target_sampled(write_rejected_targets=False)``: each chain
+    ``verify_chain_target_sampled(write_rejected_targets=False,
+    count_bonus_token=False)``: each chain
     emits its accepted draft prefix, then the token of the first rejecting row
     (or of the last row); rejected index and token tails are left as they
     were, so ``accept_index`` must be -1-filled on entry.
@@ -337,6 +347,7 @@ def verify_chain_row_decisions(
         NUM_DRAFT_TOKENS=num_draft_tokens,
         WRITE_REJECTED_TARGETS=False,
         FROM_ROW_DECISIONS=True,
+        COUNT_BONUS_TOKEN=0,
         ENABLE_PDL=enable_pdl,
         num_warps=1,
         **extra_kwargs,

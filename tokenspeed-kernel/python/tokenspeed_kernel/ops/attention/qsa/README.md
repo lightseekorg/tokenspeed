@@ -5,6 +5,39 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
+## Row metadata and graph capture
+
+`qwen4_exp_qsa_prepare_metadata` expands request lengths into per-row
+positions, requests, write slots and complete-block counts in one launch: one
+program per request and a last program that marks the rows past the requests'
+rows as padding (position -1, request 0, write slots 0, no complete block).
+With `out=` it fills caller-owned buffers, so a prefill graph can keep the
+rows of a token bucket at fixed addresses and refresh them before each replay.
+The writers skip padding rows, they select no block and attend to no slot.
+Given `accepted_seq_lens`, `num_extends` and an `accepted_write_mask`
+destination (all three or none), the same launch marks the rows a draft's
+first step writes: rows with a recent-cache slot that belong to one of the
+first `num_extends` requests or lie under their request's accepted length.
+
+`qsa_prefill_capturable` says whether the kernels selected for QSA prefill
+(block scores and selection on both paths, and the sparse attention) size
+their launches from shapes alone and read every row bound on device, so one
+graph captured at a fixed row count and page-table width replays any live
+rows. The gfx950 Gluon kernels do; host-planned kernels (request offsets from
+the host) do not.
+
+## gfx950 selection
+
+On gfx950, `qsa_sparse_attention` selects
+`gluon_qsa_sparse_attention_prefill_gfx950` for prefill calls
+(`max_seqlen_q` None) of at least 512 rows with `sparse_metadata`, and
+`gluon_qsa_sparse_attention_decode_gfx950` for uniform verify calls of 2, 4
+or 8 rows a request from 16 requests on with the same metadata, both for the
+Qwen4 geometry (256-wide heads, 8 query heads per KV head, blocks of 4).
+Other calls keep `gluon_qsa_sparse_attention_gfx950`. Contracts and
+algorithms are in the gfx950 QSA sections of
+`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`.
+
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native
@@ -133,6 +166,12 @@ The corresponding default-auto QSA-chain timing comparison measured about
 30.6% lower cold-L2 latency and 30.8% lower warm-L2 latency (geometric mean of
 24 configurations). It includes index/top-k, slot expansion and FP8 attention,
 and excludes projections, cache writes and other model/serving work.
+
+`qsa_sparse_attention(..., output_gate=gate)` returns the attention output
+times `sigmoid(gate)`, with the bits of `sigmoid_mul` over the ungated output.
+A kernel that declares the `sigmoid_output_gate` feature takes the gate and
+applies it where it stores the output. For any other kernel the op runs
+`sigmoid_mul` after it. The gate never changes which kernel is selected.
 
 ## FP8 direct-slot prefill
 

@@ -133,6 +133,7 @@ def _verify_chain_greedy(
             candidates=candidates,
             target_sampled=target_predict,
             write_rejected_targets=True,
+            count_bonus_token=False,
             active_mask=active_mask,
         )
         return
@@ -169,6 +170,7 @@ def _verify_chain_greedy(
             candidates=candidates,
             target_sampled=target_predict,
             write_rejected_targets=True,
+            count_bonus_token=False,
         )
         return
 

@@ -33,6 +33,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import tokenspeed_kernel.ops.attention.qsa  # noqa: E402,F401
+from tokenspeed_kernel.ops.activation import triton as activation_triton  # noqa: E402
 from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
     gluon_qsa_sparse_attention_gfx950,
@@ -380,3 +381,67 @@ def test_gluon_qsa_sparse_attention_does_not_recompile_per_batch(
     ):
         for rows in (2, 5, 17, 33, 64, 99, 129, 191, 257, 511, 1025, 3000):
             run(rows)
+
+
+def _packed_gate(rows, num_heads, seed):
+    """Gate logits as a strided view of a wider projection, with saturating
+    and zero logits."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    packed = (
+        torch.randn((rows, num_heads, 2, 256), generator=generator, device="cuda") * 3
+    ).bfloat16()
+    packed[0, 0, 1, :6] = torch.tensor(
+        [float("inf"), float("-inf"), 90.0, -90.0, 0.0, 1e-30], device="cuda"
+    ).bfloat16()
+    return packed.unbind(dim=2)[1]
+
+
+def _op_kwargs(cache_dtype, max_seqlen_q):
+    fp8 = cache_dtype == torch.float8_e4m3fn
+    return dict(
+        scale=256**-0.5,
+        max_seqlen_q=max_seqlen_q,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+        override=None,
+        solution=None,
+        sparse_metadata=None,
+    )
+
+
+# The op's output gate: bit for bit sigmoid_mul of the ungated output.
+@pytest.mark.parametrize(
+    ("cache_dtype", "rows", "num_heads", "max_seqlen_q"),
+    [
+        pytest.param(torch.bfloat16, 3, 16, 1, id="decode-3-bf16"),
+        pytest.param(torch.float8_e4m3fn, 192, 16, 4, id="verify-192-fp8"),
+        pytest.param(torch.bfloat16, 40, 24, None, id="prefill-40-bf16"),
+    ],
+)
+def test_qsa_sparse_attention_output_gate_matches_sigmoid_mul(
+    cache_dtype, rows, num_heads, max_seqlen_q
+) -> None:
+    q, k_cache, v_cache, selected = _inputs(rows, num_heads, 2, cache_dtype)
+    gate = _packed_gate(rows, num_heads, 3)
+    kwargs = _op_kwargs(cache_dtype, max_seqlen_q)
+    plain = qsa_sparse_attention(q, k_cache, v_cache, selected, **kwargs)
+    expected = activation_triton.sigmoid_mul(
+        plain.reshape(rows, -1).clone(), gate
+    ).view_as(plain)
+    assert torch.count_nonzero(expected) > expected.numel() // 2
+    gated = qsa_sparse_attention(
+        q, k_cache, v_cache, selected, output_gate=gate, **kwargs
+    )
+    assert torch.equal(gated.view(torch.int16), expected.view(torch.int16))
+
+
+def test_qsa_sparse_attention_rejects_a_misshapen_output_gate() -> None:
+    q, k_cache, v_cache, selected = _inputs(3, 16, 2, torch.bfloat16)
+    kwargs = _op_kwargs(torch.bfloat16, 1)
+    gate = _packed_gate(3, 16, 4)
+    for bad in (gate[:2], gate.float(), gate.transpose(1, 2)):
+        with pytest.raises(ValueError, match="output gate"):
+            qsa_sparse_attention(
+                q, k_cache, v_cache, selected, output_gate=bad, **kwargs
+            )
