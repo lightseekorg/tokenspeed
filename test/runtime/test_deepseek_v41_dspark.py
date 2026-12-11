@@ -575,19 +575,24 @@ def test_window_attention_kernel_matches_reference():
     )
     if not backend.pads_decode_query_heads:
         # CDNA4 skips rope_pad_query: the real heads arrive unpadded with the
-        # same -inf padded sink, and must match the padded launch bit for bit,
-        # with and without the output RoPE.
+        # same -inf padded sink. The padded launch takes the compact sparse
+        # kernel and the unpadded one the dense kernel, so they agree to BF16
+        # rounding, with and without the output RoPE.
         unpadded = q[:, :real_heads].contiguous()
         narrow = backend.forward_v41(unpadded, swa, **kwargs)
         assert narrow.shape == (batch * block, real_heads, dim)
-        assert torch.equal(narrow, actual[:, :real_heads])
+        torch.testing.assert_close(
+            narrow, actual[:, :real_heads], rtol=0.02, atol=0.004
+        )
         torch.testing.assert_close(
             narrow, expected[:, :real_heads], rtol=0.02, atol=0.004
         )
         out_rope = dict(kwargs, out_rope_cache=rotary.cos_sin_cache)
-        assert torch.equal(
+        torch.testing.assert_close(
             backend.forward_v41(unpadded, swa, **out_rope),
             backend.forward_v41(q, swa, **out_rope)[:, :real_heads],
+            rtol=0.02,
+            atol=0.004,
         )
     selected = select_kernel(
         "attention",

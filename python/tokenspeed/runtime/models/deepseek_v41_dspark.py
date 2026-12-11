@@ -141,8 +141,10 @@ class _WindowAttention:
 
     @property
     def pads_decode_query_heads(self) -> bool:
-        # gfx950's Gluon dsv41_dense_prefill masks query heads in 16-head groups, so
-        # the draft's local heads (16 at TP4) need no 64-head padding there.
+        # Padding stays the default, as before. Only gfx950's Gluon
+        # dsv41_dense_prefill masks query heads in 16-head groups, so there the
+        # draft's local heads (16 at TP4) skip padding to 64 heads of which 3/4
+        # are zeros, as the target's gfx950 decode does (heads_out).
         return not current_platform().is_cdna4
 
     @property

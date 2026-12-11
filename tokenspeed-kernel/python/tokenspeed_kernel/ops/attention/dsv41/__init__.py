@@ -3001,9 +3001,8 @@ def prepare_index_query(
         with supported sparse page geometry gets BF16 weights and Full scoring
         uses the dtype selected by TOKENSPEED_DSV41_MQA_REDUCE_DTYPE (FP32 by
         default); other scorers (AMD Gluon) take 32-head queries with FP32
-        weights. The fallback
-        rotates query.values in place and returns (rotated_query, scaled_weights)
-        with BF16 weights.
+        weights. The fallback rotates query.values in place and returns
+        (rotated_query, scaled_weights) with BF16 weights.
     """
     args = (
         query.values,

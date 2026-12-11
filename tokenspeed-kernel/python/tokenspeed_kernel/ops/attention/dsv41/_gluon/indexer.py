@@ -285,7 +285,11 @@ def run_dsv41_csa2_index_topk(
         # The caller packed every query, with FP32 scaled head weights.
         if weights.dtype != torch.float32:
             raise ValueError("Prepared index queries need FP32 head weights")
-        values, scales, folded = index_q.data, index_q.scales, weights
+        # Row-sliced queries (an interleaved query partition) are strided; the
+        # scorer reads dense planes, so copy them (a no-op when dense).
+        values = index_q.data.contiguous()
+        scales = index_q.scales.contiguous()
+        folded = weights.contiguous()
         if not make_blocks:
             block_lens.zero_()
     elif isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] == 32:
