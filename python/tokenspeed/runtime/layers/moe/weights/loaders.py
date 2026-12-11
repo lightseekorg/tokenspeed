@@ -93,6 +93,25 @@ def _narrow_block_scale(
     return scale.narrow(shard_dim, block_start, num_blocks)
 
 
+def _restore_block_scale_padding(
+    scale: torch.Tensor | None,
+    block_shape: tuple[int, int] | None,
+    shard_dim: int,
+    block_start: int,
+    loaded_size: int,
+    shard_size: int,
+) -> None:
+    """Restore unit scales in whole blocks left unwritten by online quantization."""
+    if scale is None or block_shape is None or shard_dim not in (0, 1):
+        return
+    block = block_shape[shard_dim]
+    loaded_blocks = round_up(loaded_size, block) // block
+    total_blocks = round_up(shard_size, block) // block
+    scale.narrow(
+        shard_dim, block_start + loaded_blocks, total_blocks - loaded_blocks
+    ).fill_(1.0)
+
+
 def load_w13(
     expert_data: torch.Tensor,
     loaded_weight: torch.Tensor,
@@ -107,6 +126,7 @@ def load_w13(
     expert_scale: torch.Tensor | None = None,
     block_shape: tuple[int, int] | None = None,
     weight_copy: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    padding_value: float | None = None,
 ) -> None:
     if shard_id not in {"w1", "w3", "w13"}:
         raise ValueError(f"Unexpected w13 shard_id: {shard_id}")
@@ -132,17 +152,31 @@ def load_w13(
         load_size = min(shard_size, loaded_weight.shape[shard_dim] - load_start)
         loaded_weight = loaded_weight.narrow(shard_dim, load_start, load_size)
 
-    if loaded_weight.shape[shard_dim] == 0:
+    expert_data = expert_data.narrow(shard_dim, start, shard_size)
+    loaded_size = loaded_weight.shape[shard_dim]
+    block_start = 0
+    if start and block_shape is not None and shard_dim in (0, 1):
+        block = block_shape[shard_dim]
+        block_start = round_up(shard_size, block) // block
+    if padding_value is not None and loaded_size < shard_size:
+        expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
+            padding_value
+        )
+        if not is_bias:
+            _restore_block_scale_padding(
+                expert_scale,
+                block_shape,
+                shard_dim,
+                block_start,
+                loaded_size,
+                shard_size,
+            )
+    if loaded_size == 0:
         return
 
-    expert_data = expert_data.narrow(shard_dim, start, shard_size)
     dst = expert_data.narrow(shard_dim, 0, loaded_weight.shape[shard_dim])
     scale_dst = None
     if not is_bias:
-        block_start = 0
-        if start and block_shape is not None and shard_dim in (0, 1):
-            block = block_shape[shard_dim]
-            block_start = round_up(shard_size, block) // block
         scale_dst = _narrow_block_scale(
             expert_scale,
             block_shape,
@@ -166,6 +200,7 @@ def load_w2(
     expert_scale: torch.Tensor | None = None,
     block_shape: tuple[int, int] | None = None,
     weight_copy: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    padding_value: float | None = None,
 ) -> None:
     if not isinstance(expert_data, torch.Tensor) or not isinstance(
         loaded_weight, torch.Tensor
@@ -191,7 +226,16 @@ def load_w2(
             load_size = min(shard_size, loaded_weight.shape[shard_dim] - load_start)
             loaded_weight = loaded_weight.narrow(shard_dim, load_start, load_size)
 
-    if loaded_weight.shape[shard_dim] == 0:
+    loaded_size = loaded_weight.shape[shard_dim]
+    if padding_value is not None and loaded_size < shard_size:
+        expert_data.narrow(shard_dim, loaded_size, shard_size - loaded_size).fill_(
+            padding_value
+        )
+        if not is_bias:
+            _restore_block_scale_padding(
+                expert_scale, block_shape, shard_dim, 0, loaded_size, shard_size
+            )
+    if loaded_size == 0:
         return
 
     dst = expert_data.narrow(shard_dim, 0, loaded_weight.shape[shard_dim])
@@ -229,6 +273,7 @@ def load_model_weight(
     do_transpose: bool,
     tp_size: int = 1,
     weight_copy: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    padding_value: float | None = None,
 ) -> None:
     expert_data = param.data[local_expert_id]
     shard_dim = get_shard_dim(param, shard_id, do_transpose)
@@ -249,6 +294,7 @@ def load_model_weight(
             expert_scale=expert_scale,
             block_shape=block_shape,
             weight_copy=weight_copy,
+            padding_value=padding_value,
         )
     elif shard_id in {"w1", "w3", "w13"}:
         load_w13(
@@ -264,6 +310,7 @@ def load_model_weight(
             expert_scale=expert_scale,
             block_shape=block_shape,
             weight_copy=weight_copy,
+            padding_value=padding_value,
         )
     else:
         raise ValueError(f"Unknown shard_id: {shard_id}")
@@ -420,7 +467,14 @@ def make_weight_loader(
     is_bias: bool = False,
     do_transpose: bool = False,
     use_presharded_weights: bool = False,
+    padding_value: float | None = None,
 ) -> Callable:
+    """Build a checkpoint loader, optionally restoring unwritten shard padding.
+
+    ``padding_value=None`` preserves the allocation's existing padding. A
+    canonical layout initialized with dummy values must restore its neutral
+    padding on every publication, including an entirely empty TP shard.
+    """
     return partial(
         load_model_weight,
         tp_rank=spec.tp_rank,
@@ -428,6 +482,7 @@ def make_weight_loader(
         use_presharded_weights=use_presharded_weights,
         do_transpose=do_transpose,
         tp_size=spec.tp_size,
+        padding_value=padding_value,
     )
 
 

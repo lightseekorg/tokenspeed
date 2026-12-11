@@ -34,6 +34,7 @@ def create_fp8_block_scale_inverses(
     *,
     intermediate_size_per_partition: int,
     block_shape: tuple[int, int],
+    padding_value: float | None = None,
 ) -> None:
     block_n, block_k = block_shape
     scale_dtype = layer.quant_config.weight_scale_dtype
@@ -76,7 +77,7 @@ def create_fp8_block_scale_inverses(
                     },
                 )
 
-    weight_loader = make_weight_loader(spec)
+    weight_loader = make_weight_loader(spec, padding_value=padding_value)
     set_weight_attrs(w13_weight_scale, {"weight_loader": weight_loader})
     set_weight_attrs(w2_weight_scale, {"weight_loader": weight_loader})
 

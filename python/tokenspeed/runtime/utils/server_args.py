@@ -649,6 +649,9 @@ class ServerArgs:
     # Bind host for the /metrics endpoint. None binds the engine's --host.
     metrics_host: str | None = None
     app_key: str | None = None
+    # Optional positive integer upper bounds for bucketing prefill execution
+    # time by uncached prompt tokens (prompt_tokens - cached_tokens).
+    prefill_execution_time_new_tokens_buckets: list[int] | None = None
 
     # Cache events
     kv_events_config: str | None = None
@@ -3176,28 +3179,31 @@ class ServerArgs:
             missing = [
                 requirement
                 for supported, requirement in (
-                    (self.device == "npu", "Ascend"),
                     (
-                        self.disaggregation_mode in ("prefill", "decode"),
-                        "a Prefill or Decode worker",
+                        self.disaggregation_mode in ("null", "prefill", "decode"),
+                        "a unified, Prefill or Decode worker",
                     ),
                     (
                         self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
                         "one member per replica (attention TP1/KVP1)",
                     ),
                     (
-                        self.weight_memory_policy == "discard",
-                        "--weight-memory-policy discard",
+                        self.speculative_algorithm in (None, "DFLASH"),
+                        "target-only or DFlash cache layout",
                     ),
-                    (self.model_update_config is not None, "--model-update-config"),
-                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
                     (
-                        self.model_update_draft_weights == "retain",
-                        "--model-update-draft-weights retain",
+                        self.speculative_algorithm is None
+                        or self.model_update_draft_weights != "refresh",
+                        "retained draft weights",
                     ),
                     (
                         weight_version not in ("", "default"),
                         "an explicit --weight-version",
+                    ),
+                    (
+                        self.model_update_config is not None
+                        or self.load_format != "dummy",
+                        "checkpoint-backed target weights",
                     ),
                     (
                         self.disk_tier_paths is None and self.shared_l2_config is None,
@@ -3503,7 +3509,10 @@ class ServerArgs:
                     raise ValueError(
                         "Weight discard requires memory saver and Model Updater configuration"
                     )
-                if self.model_update_draft_weights not in ("retain", "refresh"):
+                if (
+                    self.peer_prefix_port is None
+                    or self.speculative_algorithm is not None
+                ) and self.model_update_draft_weights not in ("retain", "refresh"):
                     raise ValueError(
                         "Weight discard requires an explicit draft update policy"
                     )
@@ -3541,9 +3550,10 @@ class ServerArgs:
         """Require the Model Updater SDK flags together, or none of them.
 
         The config alone cannot select the SDK module, the engine type, or
-        the draft policy, so those three are mandatory with it and
-        meaningless without it.
+        the policy for an installed draft. Target-only peers do
+        not load or restore a draft.
         """
+        peer_saver = self.enable_memory_saver and self.peer_prefix_port is not None
         companions = {
             "--model-update-sdk-module": self.model_update_sdk_module,
             "--model-update-engine-type": self.model_update_engine_type,
@@ -3551,9 +3561,11 @@ class ServerArgs:
         }
         if self.model_update_config is None:
             if (
-                self.device == "npu"
-                and self.enable_memory_saver
-                and self.weight_memory_policy == "discard"
+                self.enable_memory_saver
+                and (
+                    self.peer_prefix_port is not None
+                    or self.weight_memory_policy == "discard"
+                )
                 and self.model_update_draft_weights == "retain"
             ):
                 companions.pop("--model-update-draft-weights")
@@ -3561,6 +3573,12 @@ class ServerArgs:
             if given:
                 raise ValueError(f"{', '.join(given)} require --model-update-config")
             return
+        if (
+            peer_saver
+            and self.speculative_algorithm is None
+            and self.model_update_draft_weights is None
+        ):
+            companions.pop("--model-update-draft-weights")
         missing = [flag for flag, value in companions.items() if value is None]
         if missing:
             raise ValueError(f"--model-update-config requires {', '.join(missing)}")
@@ -3570,7 +3588,7 @@ class ServerArgs:
             raise ValueError("--model-update-config must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("--model-update-config must be a JSON object")
-        if self.model_update_draft_weights not in ("retain", "refresh"):
+        if self.model_update_draft_weights not in (None, "retain", "refresh"):
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
@@ -5121,6 +5139,18 @@ class ServerArgs:
             type=str,
             default=ServerArgs.metrics_host,
             help="Bind host for the /metrics endpoint. Defaults to --host.",
+        )
+        parser.add_argument(
+            "--prefill-execution-time-new-tokens-buckets",
+            type=str,
+            default=ServerArgs.prefill_execution_time_new_tokens_buckets,
+            help=(
+                "Comma-separated positive integer upper bounds for bucketing "
+                "prefill execution time by uncached prompt tokens "
+                "(prompt_tokens - cached_tokens), e.g. "
+                "'1024,4096,16384,65536,131072'. Requests above the largest "
+                "bound are recorded under gt_<max>."
+            ),
         )
 
         parser.add_argument(

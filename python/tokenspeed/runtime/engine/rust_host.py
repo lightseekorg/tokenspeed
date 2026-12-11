@@ -799,6 +799,7 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2010,6 +2011,9 @@ class HostBootstrap:
                 transfer_metrics=server_args.enable_metrics,
                 metrics_model_name=server_args.served_model_name,
                 metrics_app_key=server_args.app_key or "",
+                prefill_execution_time_new_tokens_buckets=tuple(
+                    server_args.prefill_execution_time_new_tokens_buckets or ()
+                ),
                 dp_rank=dp_rank,
                 batch_log=attn_tp_rank == 0
                 and (not mapping.has_pp or mapping.pp_rank == 0),
@@ -2244,9 +2248,12 @@ def prepare_bootstrap(
     requires_v3 = (
         server_args.enable_memory_saver
         and server_args.disaggregation_mode != "encode"
-        and TorchMemorySaverAdapter.adapter_class(
-            enable=True, device=server_args.device
-        ).supports_replica_memory_transitions
+        and (
+            server_args.peer_prefix_port is not None
+            or TorchMemorySaverAdapter.adapter_class(
+                enable=True, device=server_args.device
+            ).requires_replica_memory_transitions
+        )
     )
     minimum_protocol = (
         memory_protocol.WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
@@ -2280,12 +2287,6 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
-    if (
-        server_args.peer_prefix_port is not None
-        and server_args.enable_memory_saver
-        and not replica_memory_transitions
-    ):
-        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

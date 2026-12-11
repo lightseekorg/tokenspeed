@@ -34,7 +34,7 @@ use ts_wire::output::FinishDetails;
 
 use crate::{
     codec::{Reader, Writer},
-    request::{AbortCode, FinishReason, InputLogprobs, RequestState},
+    request::{AbortCode, FinishReason, InputLogprobs, PrefillExecutionTiming, RequestState},
     request_stats::{self, wall_seconds, PdMilestone, RequestTimings},
     request_timing::EventStamp,
 };
@@ -543,6 +543,8 @@ pub struct RequestMetrics {
     pub peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     /// Time from request creation to its first output token.
     pub ttft_seconds: Vec<f64>,
+    /// Pure prefill execution time (seconds) and uncached prompt tokens per request.
+    pub prefill_execution_samples: Vec<(f64, u64)>,
     /// Classified observations: kind, value, and normalized request media type.
     pub classified_samples: Vec<ClassifiedRequestSample>,
     /// Time from request creation to its end (role-specific end boundary).
@@ -598,6 +600,7 @@ pub struct OutputProcessor {
     prompt_tokens: u64,
     cache_hit_tokens: u64,
     ttft_seconds: Vec<f64>,
+    prefill_execution_samples: Vec<(f64, u64)>,
     classified_samples: Vec<ClassifiedRequestSample>,
     request_seconds: Vec<f64>,
     decode_seconds: Vec<f64>,
@@ -649,6 +652,7 @@ impl OutputProcessor {
             prompt_tokens: 0,
             cache_hit_tokens: 0,
             ttft_seconds: Vec::new(),
+            prefill_execution_samples: Vec::new(),
             classified_samples: Vec::new(),
             request_seconds: Vec::new(),
             decode_seconds: Vec::new(),
@@ -674,6 +678,7 @@ impl OutputProcessor {
             peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
             peer_usage: std::mem::take(&mut self.peer_samples),
             ttft_seconds: std::mem::take(&mut self.ttft_seconds),
+            prefill_execution_samples: std::mem::take(&mut self.prefill_execution_samples),
             classified_samples: std::mem::take(&mut self.classified_samples),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
@@ -708,25 +713,33 @@ impl OutputProcessor {
         }
     }
 
-    /// Stamp the first dispatch of `rids` for request stats and PD phases.
+    /// Stamp the first dispatch of `rids` for request stats, prefill timing, and PD phases.
     pub fn mark_scheduled(&mut self, rids: &[String]) {
         let stats = self.finish_log.request_stats || self.trace.is_some();
-        if !stats && self.role == Role::Plain {
+        let track_prefill = self.metrics_enabled && self.role != Role::Decode;
+        if !stats && !track_prefill && self.role == Role::Plain {
             return;
         }
         let now = stats.then(wall_seconds);
         // One clock read per batch, and none once every row is stamped.
-        let mut pd_now = None;
+        let mut mono_now = None;
         for rid in rids {
             if let Some(state) = self.states.get_mut(rid) {
                 if let (Some(timings), Some(now)) = (state.timings.as_mut(), now) {
                     timings.mark_scheduled(now);
                 }
+                if track_prefill
+                    && !state.prefill_finished()
+                    && matches!(state.prefill_execution, PrefillExecutionTiming::Pending)
+                {
+                    state.prefill_execution =
+                        PrefillExecutionTiming::Started(*mono_now.get_or_insert_with(Instant::now));
+                }
                 if let Some(timings) = state.pd_timings.as_mut() {
                     self.pd_phase_seconds.extend(
                         timings
                             .mark_with(PdMilestone::Scheduled, || {
-                                *pd_now.get_or_insert_with(Instant::now)
+                                *mono_now.get_or_insert_with(Instant::now)
                             })
                             .filter(|_| self.metrics_enabled),
                     );
@@ -1822,6 +1835,16 @@ impl OutputProcessor {
                             .mark(PdMilestone::PromptDone, Instant::now())
                             .filter(|_| self.metrics_enabled),
                     );
+                }
+                if self.metrics_enabled {
+                    if let PrefillExecutionTiming::Started(started_at) = std::mem::replace(
+                        &mut state.prefill_execution,
+                        PrefillExecutionTiming::Recorded,
+                    ) {
+                        let seconds = started_at.elapsed().as_secs_f64();
+                        let new_tokens = (state.prompt_len - state.cached_tokens).max(0) as u64;
+                        self.prefill_execution_samples.push((seconds, new_tokens));
+                    }
                 }
             }
             if let Some(timings) = state.timings.as_mut() {
@@ -5384,5 +5407,95 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn prefill_execution_samples_record_uncached_tokens_once_on_final_chunk() {
+        for role in [Role::Plain, Role::Prefill] {
+            let mut p = OutputProcessor::new(None, 1, None, role, false, NO_FINISH_LOG, true, None);
+            register(&mut p, "r", 10, 4, &[]);
+            p.mark_scheduled(&["r".to_owned()]);
+            // Chunk 1: prefix hit 4, compute 3 (mid-chunk, 7 < 10).
+            p.commit(&batch(&[("r", 3, 4, 10)], 1), None, &result(&[99], &[1]))
+                .unwrap();
+            assert!(p
+                .take_request_metrics()
+                .prefill_execution_samples
+                .is_empty());
+
+            // Chunk 2: final chunk computes remaining 3 (7 + 3 == 10).
+            p.mark_scheduled(&["r".to_owned()]);
+            p.commit(&batch(&[("r", 3, 7, 10)], 1), None, &result(&[5], &[1]))
+                .unwrap();
+            let samples = p.take_request_metrics().prefill_execution_samples;
+            assert_eq!(samples.len(), 1);
+            assert!(samples[0].0 >= 0.0);
+            assert_eq!(samples[0].1, 6);
+
+            // Subsequent decode dispatches and a later retraction replay do not
+            // re-arm prefill timing or emit a second sample.
+            if role == Role::Plain {
+                p.mark_scheduled(&["r".to_owned()]);
+                p.commit(&batch(&[("r", 1, 0, 10)], 0), None, &result(&[6], &[1]))
+                    .unwrap();
+                assert!(p
+                    .take_request_metrics()
+                    .prefill_execution_samples
+                    .is_empty());
+
+                // Retraction replays the prompt through mark_scheduled + extend commit.
+                p.mark_scheduled(&["r".to_owned()]);
+                p.commit(&batch(&[("r", 10, 0, 10)], 1), None, &result(&[7], &[1]))
+                    .unwrap();
+                assert!(p
+                    .take_request_metrics()
+                    .prefill_execution_samples
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn decode_role_and_aborted_mid_chunk_emit_no_prefill_execution_sample() {
+        let mut decode = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Decode,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut decode, "d", 10, 4, &[]);
+        decode.mark_scheduled(&["d".to_owned()]);
+        decode
+            .commit(&batch(&[("d", 1, 0, 10)], 0), None, &result(&[5], &[1]))
+            .unwrap();
+        assert!(decode
+            .take_request_metrics()
+            .prefill_execution_samples
+            .is_empty());
+
+        let mut prefill = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_FINISH_LOG,
+            true,
+            None,
+        );
+        register(&mut prefill, "a", 10, 4, &[]);
+        prefill.mark_scheduled(&["a".to_owned()]);
+        prefill
+            .commit(&batch(&[("a", 3, 4, 10)], 1), None, &result(&[99], &[1]))
+            .unwrap();
+        prefill.mark_abort("a", false);
+        assert!(prefill
+            .take_request_metrics()
+            .prefill_execution_samples
+            .is_empty());
     }
 }

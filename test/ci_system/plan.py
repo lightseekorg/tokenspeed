@@ -38,7 +38,7 @@ import pr_test_scope
 import ut_gpu_routing
 
 PIPELINE = Path(__file__).resolve().with_name("pipeline.py")
-STAGES = ("import-check", "unit-test", "model-test", "kernel-benchmark")
+STAGES = ("import-check", "unit-test", "model-test", "perf-test", "kernel-benchmark")
 RUNNER_GROUPS = (*ci_path_filter.RUNNER_GROUPS, "npu")
 # Slurm per-commit tasks come from the NVIDIA ARM task list, one cluster each.
 SLURM_RUNNER_PREFIXES = {
@@ -200,7 +200,7 @@ def plan(
     full_tests: bool,
     repo_root: Path,
     unit_test_routing: UnitTestRouting | None,
-    run_tests: bool | None,
+    run_tests: dict[str, bool] | None,
     model_multi_node: str,
 ) -> dict[str, str]:
     """Plan the tasks of each stage for one runner group.
@@ -212,9 +212,8 @@ def plan(
     Prints a summary to stderr.
 
     The Slurm runner groups (``nvidia-gb200-slurm``, ``nvidia-gb300-slurm``)
-    take their cluster's tasks from the ``nvidia-arm`` task list and plan
-    every stage into one ``slurm`` matrix, because their tasks do not wait
-    for each other. They plan no task for a fork pull request.
+    take their cluster's tasks from the ``nvidia-arm`` task list. They plan
+    no task for a fork pull request.
 
     Args:
         runner_group: The runner group of the calling workflow.
@@ -226,10 +225,10 @@ def plan(
         repo_root: The checkout to classify and scan.
         unit_test_routing: When not None, moves unit tests that run on packed GB200
             jobs out of ``unit_test_matrix`` into ``gb200_unit_test_matrix``.
-        run_tests: When set, decides whether the stages run instead of the
-            changed-path classification, for groups that select their tasks
-            another way. ``import-check`` then never runs. None classifies the
-            changed paths.
+        run_tests: When set, maps each stage to whether it runs instead of
+            the changed-path classification, for groups that select their
+            tasks another way. A stage it does not list does not run. None
+            classifies the changed paths.
         model_multi_node: ``exclude`` or ``only`` multi-node Slurm tasks for
             ``model-test``; the other stages always exclude them.
 
@@ -237,8 +236,7 @@ def plan(
         The GITHUB_OUTPUT values, all strings: ``<stage>_matrix`` (JSON) and
         ``<stage>_has_tasks`` (``true`` or ``false``) for each stage, with
         ``_`` in place of ``-``, the same two keys for ``gb200_unit_test``
-        when ``unit_test_routing`` is set, only ``slurm_matrix`` and
-        ``slurm_has_tasks`` for a Slurm runner group, and
+        when ``unit_test_routing`` is set, and
         ``install_tokenspeed_mla_from_source`` (``0`` or ``1``).
 
     Raises:
@@ -246,17 +244,16 @@ def plan(
             a draft pull request.
     """
     changed = set(paths)
-    run_import_check = False
     selected_elsewhere = run_tests is not None
     if run_tests is None:
-        run_tests = full_tests or ci_path_filter.should_run(
+        tests = full_tests or ci_path_filter.should_run(
             changed, runner_group, event_name, repo_root
         )
-        run_import_check = ci_path_filter.should_run_import_check(
+        run_tests = {stage: tests for stage in stages}
+        run_tests["import-check"] = ci_path_filter.should_run_import_check(
             changed, runner_group, event_name, repo_root
         )
     slurm_prefix = SLURM_RUNNER_PREFIXES.get(runner_group)
-    slurm = {"include": []}
     draft = event_name == "pull_request" and event["pull_request"].get("draft", False)
     pull_request = event.get("pull_request") or {}
     head_repository = (pull_request.get("head") or {}).get("repo") or {}
@@ -266,10 +263,10 @@ def plan(
     ) != base_repository.get("full_name")
     if slurm_prefix and fork:
         print("Slurm runs no task for a fork pull request.", file=sys.stderr)
-        run_tests = False
+        run_tests = {}
     print(
-        f"{runner_group}: tests={run_tests} import_check={run_import_check} "
-        f"draft={draft} full_tests={full_tests} changed_paths={len(changed)}",
+        f"{runner_group}: run={run_tests} draft={draft} "
+        f"full_tests={full_tests} changed_paths={len(changed)}",
         file=sys.stderr,
     )
     outputs = {
@@ -281,7 +278,7 @@ def plan(
         )
     }
     for stage in stages:
-        enabled = run_import_check if stage == "import-check" else run_tests
+        enabled = run_tests.get(stage, False)
         matrix = {"include": []}
         if enabled and not draft:
             matrix = scan(
@@ -296,12 +293,11 @@ def plan(
         if selected_elsewhere and enabled and not draft and not matrix["include"]:
             raise ValueError(f"Selected stage has no task: {runner_group=}, {stage=}")
         if slurm_prefix:
-            slurm["include"] += [
+            matrix["include"] = [
                 entry
                 for entry in matrix["include"]
                 if entry["runner"].startswith(slurm_prefix)
             ]
-            continue
         matrices = {stage.replace("-", "_"): matrix}
         if stage == "unit-test" and unit_test_routing is not None:
             local, packed = ut_gpu_routing.route_unit_tests(
@@ -321,10 +317,6 @@ def plan(
             outputs[f"{key}_matrix"] = json.dumps(matrix, separators=(",", ":"))
             outputs[f"{key}_has_tasks"] = str(bool(matrix["include"])).lower()
             print(f"  {key}: {len(matrix['include'])} tasks", file=sys.stderr)
-    if slurm_prefix:
-        outputs["slurm_matrix"] = json.dumps(slurm, separators=(",", ":"))
-        outputs["slurm_has_tasks"] = str(bool(slurm["include"])).lower()
-        print(f"  slurm: {len(slurm['include'])} tasks", file=sys.stderr)
     return outputs
 
 
@@ -338,10 +330,10 @@ def main() -> None:
     Appends the planned outputs to the ``GITHUB_OUTPUT`` file.
 
     ``--selector`` decides whether the stages run: ``path-filter`` classifies
-    the changed paths with ``ci_path_filter.py``, ``npu-manifest`` matches
-    them against ``test/ci/npu/manifest.json`` with ``npu/changes.py``, and
-    ``always`` runs the stages (the workflow's own path filter decided). The
-    last two scan every task, unnarrowed by the changed paths.
+    the changed paths with ``ci_path_filter.py``. ``npu`` runs ``unit-test``
+    when the changed paths match ``test/ci/npu/manifest.json`` and
+    ``model-test`` when they match the NPU model paths, both through
+    ``npu/changes.py``, and scans every task, unnarrowed by the changed paths.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--runner-group", choices=RUNNER_GROUPS, required=True)
@@ -353,7 +345,7 @@ def main() -> None:
     parser.add_argument("--b200-fallback", choices=("true", "false"), default="false")
     parser.add_argument(
         "--selector",
-        choices=("path-filter", "npu-manifest", "always"),
+        choices=("path-filter", "npu"),
         required=True,
     )
     parser.add_argument(
@@ -384,17 +376,39 @@ def main() -> None:
         if event_name == "pull_request":
             full_tests, extra = pull_request_scope(event, repository)
             paths += extra
-    elif args.selector == "npu-manifest":
-        manifest = npu.changes.load_manifest(repo_root / "test/ci/npu/manifest.json")
-        selection = npu.changes.select_suite(
-            manifest,
-            event_name,
-            npu.changes.changed_paths(repository, event_name, event),
-        )
-        print(json.dumps(selection, indent=2), file=sys.stderr)
-        run_tests = selection["should_run"]
     else:
-        run_tests = True
+        watch_paths = {
+            "unit-test": npu.changes.load_manifest(
+                repo_root / "test/ci/npu/manifest.json"
+            ),
+            "model-test": {
+                "watch_paths": [
+                    "python/**",
+                    "tokenspeed-engine/**",
+                    "tokenspeed-scheduler/**",
+                    "tokenspeed-kernel/python/**",
+                    "tokenspeed-kernel-npu/**",
+                    "test/ci/eval/*-npu.yaml",
+                    "test/ci_system/**",
+                    ".github/workflows/ascend-npu-tests.yml",
+                    ".github/actions/run-npu/**",
+                ]
+            },
+        }
+        unsupported = [stage for stage in args.stages if stage not in watch_paths]
+        if unsupported:
+            parser.error(
+                f"--selector npu plans only unit-test and model-test, not "
+                f"{' '.join(unsupported)}"
+            )
+        changed = npu.changes.changed_paths(repository, event_name, event)
+        run_tests = {}
+        for stage in args.stages:
+            selection = npu.changes.select_suite(
+                watch_paths[stage], event_name, changed
+            )
+            print(f"{stage}: {json.dumps(selection, indent=2)}", file=sys.stderr)
+            run_tests[stage] = selection["should_run"]
 
     outputs = plan(
         args.runner_group,
