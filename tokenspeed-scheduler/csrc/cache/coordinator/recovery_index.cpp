@@ -110,12 +110,12 @@ struct RecoveryIndex::Impl {
     };
 
     const CacheStore& store;
-    // Declared before records: registration roots are destroyed while both
+    // Declared before records: registration roots are destroyed while all
     // node registries still exist. Parents are non-owning; children own ranges.
     std::unordered_map<RangeKey, std::weak_ptr<Node>, RangeHash> ranges;
     std::list<Node*> leaves;
-    std::unordered_map<ContentHash, std::unique_ptr<Record>> records;
     std::unordered_map<Node*, bool> dirty_leaves;
+    std::unordered_map<ContentHash, std::unique_ptr<Record>> records;
     std::uint64_t epoch{0};
     std::uint64_t route_updates{0};
     std::uint64_t range_visits{0};

@@ -1225,6 +1225,43 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
         }
     }
 
+    // Pass 2c: Bottom-up O(nb) count of live Device-bearing checkpoint nodes in each subtree.
+    // A checkpoint is a "Device leaf" iff no strict descendant still holds any live Device block
+    // needed by any checkpoint — even when descendants already live on Host/Disk from earlier plans!
+    std::vector<std::uint8_t> is_live_dev_node(nb, 0);
+    std::vector<std::int32_t> live_dev_nodes_in_subtree(nb, 0);
+    {
+        std::vector<std::int32_t> remaining_children(nb, 0);
+        for (std::uint32_t id = 1; id < nb; ++id) {
+            const BNode& n = m.bnodes[id];
+            if (!n.alive) continue;
+            if (n.ckpts_in_subtree > 0 && (n.dev_kv_blocks + n.dev_state_blocks) > 0) {
+                is_live_dev_node[id] = 1;
+                live_dev_nodes_in_subtree[id] = 1;
+            }
+            if (n.parent_id != kInvalidId && m.bnodes[n.parent_id].alive) {
+                ++remaining_children[n.parent_id];
+            }
+        }
+        std::vector<std::uint32_t> q;
+        q.reserve(nb);
+        for (std::uint32_t id = 1; id < nb; ++id) {
+            if (m.bnodes[id].alive && remaining_children[id] == 0) {
+                q.push_back(id);
+            }
+        }
+        for (std::size_t head = 0; head < q.size(); ++head) {
+            const std::uint32_t id = q[head];
+            const std::uint32_t p = m.bnodes[id].parent_id;
+            if (p != kInvalidId && m.bnodes[p].alive) {
+                live_dev_nodes_in_subtree[p] += live_dev_nodes_in_subtree[id];
+                if (--remaining_children[p] == 0) {
+                    q.push_back(p);
+                }
+            }
+        }
+    }
+
     const double dev_scale = static_cast<double>(cfg.device_scale);
     const double host_scale = static_cast<double>(cfg.host_scale);
     const double k_host = cfg.host_cost_divisor;
@@ -1302,30 +1339,34 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                                         });
 
         // --- Device-tier exclusive segment & unified replica-aware scoring ---
-        std::int64_t total_dev_units = bn.dev_state_units;
-        std::int32_t total_dev_blocks = bn.dev_state_blocks;
-        std::int32_t total_dev_demoted = bn.dev_state_demoted;
-
         std::int64_t hb_kv_units = 0;
         std::int32_t hb_kv_blocks = 0;
         std::int32_t hb_kv_demoted = 0;
         std::int64_t db_kv_units = 0;
         std::int32_t db_kv_blocks = 0;
         std::int32_t db_kv_demoted = 0;
+        std::int64_t unbacked_elig_units = (!state_host_backed && !state_disk_backed) ? bn.dev_state_units : 0;
+        std::int32_t unbacked_elig_blocks = (!state_host_backed && !state_disk_backed) ? bn.dev_state_blocks : 0;
+        std::int32_t unbacked_elig_demoted = (!state_host_backed && !state_disk_backed) ? bn.dev_state_demoted : 0;
 
-        if (bn.ckpts_in_subtree == 1) {
+        const bool is_dev_leaf = (live_dev_nodes_in_subtree[c.bnode_id] - is_live_dev_node[c.bnode_id]) == 0;
+        if (is_dev_leaf) {
             bool hb_suffix_open = cfg.has_host_tier && (bn.dev_state_blocks == 0 || state_host_backed);
             bool db_suffix_open =
                 cfg.has_disk_tier && (bn.dev_state_blocks == 0 || state_host_backed || state_disk_backed);
             std::uint32_t cur = c.bnode_id;
+            std::uint32_t prev = kInvalidId;
             std::size_t guard = 0;
             while (cur != kInvalidId && guard++ < nb) {
                 const BNode& pn = m.bnodes[cur];
-                if (pn.ckpts_in_subtree != 1) break;
-                total_dev_units += pn.dev_kv_units;
-                total_dev_blocks += pn.dev_kv_blocks;
-                total_dev_demoted += pn.dev_kv_demoted;
+                if (cur != c.bnode_id) {
+                    if (pn.ckpt_id != kInvalidId) break;
+                    const std::int32_t other_dev =
+                        live_dev_nodes_in_subtree[cur] - is_live_dev_node[cur] - live_dev_nodes_in_subtree[prev];
+                    if (other_dev > 0) break;
+                }
 
+                bool page_backed = false;
                 if (hb_suffix_open) {
                     if (pn.dev_kv_blocks == 0) {
                         // Already off Device; suffix stays contiguous.
@@ -1333,6 +1374,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                         hb_kv_units += pn.dev_kv_units;
                         hb_kv_blocks += pn.dev_kv_blocks;
                         hb_kv_demoted += pn.dev_kv_demoted;
+                        page_backed = true;
                     } else {
                         hb_suffix_open = false;
                     }
@@ -1344,10 +1386,17 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                         db_kv_units += pn.dev_kv_units;
                         db_kv_blocks += pn.dev_kv_blocks;
                         db_kv_demoted += pn.dev_kv_demoted;
+                        page_backed = true;
                     } else {
                         db_suffix_open = false;
                     }
                 }
+                if (!page_backed && pn.dev_kv_blocks > 0 && (cfg.write_back_evictions || pn.ckpts_in_subtree == 1)) {
+                    unbacked_elig_units += pn.dev_kv_units;
+                    unbacked_elig_blocks += pn.dev_kv_blocks;
+                    unbacked_elig_demoted += pn.dev_kv_demoted;
+                }
+                prev = cur;
                 cur = pn.parent_id;
             }
         }
@@ -1416,11 +1465,9 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
             });
         }
 
-        const std::int64_t backed_units = std::max(hb_units, db_total_units);
-        const std::int64_t unbacked_units = total_dev_units - backed_units;
-        if (unbacked_units > 0) {
-            const double size_blocks = static_cast<double>(unbacked_units) / dev_scale;
-            const bool ordinary = (total_dev_blocks == 0) || (total_dev_demoted < total_dev_blocks);
+        if (unbacked_elig_units > 0) {
+            const double size_blocks = static_cast<double>(unbacked_elig_units) / dev_scale;
+            const bool ordinary = (unbacked_elig_blocks == 0) || (unbacked_elig_demoted < unbacked_elig_blocks);
             const double score = ckpt_available[cid] ? (c.stamp + benefit / size_blocks) : 0.0;
             snap->device_ranked.push_back(GdsRankedUnit{
                 .kind = GdsActionKind::kUnbacked,
