@@ -444,7 +444,11 @@ def _packed_large_product(
     value = value.permute(3, 2, 0, 1).reshape(64, 128)
     value = gl.convert_layout(value, mfma, assert_trivial=True)
     store_layout: gl.constexpr = _output_layout(STAGE1)
-    value = gl.convert_layout(value, store_layout).to(gl.bfloat16)
+    if not STAGE1 and not USE_NT:
+        # Route-weighted values go to BF16 atomics. Exchange the BF16 tile.
+        value = gl.convert_layout(value.to(gl.bfloat16), store_layout)
+    else:
+        value = gl.convert_layout(value, store_layout).to(gl.bfloat16)
     rows = pid_m * 64 + gl.arange(0, 64, gl.SliceLayout(1, store_layout))
     cols = pid_n * 128 + gl.arange(0, 128, gl.SliceLayout(0, store_layout))
     ids = gl.load(sorted_ids_ptr + rows, rows < em, other=num_tokens)

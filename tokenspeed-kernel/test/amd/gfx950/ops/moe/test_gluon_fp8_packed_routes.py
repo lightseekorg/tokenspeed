@@ -109,6 +109,57 @@ def test_packed_fp8_empty_input_returns_empty_output() -> None:
     assert output.device == x.device
 
 
+def test_packed_large_temporal_rounds_after_route_weight() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+
+    # Each expert receives one full 64-row tile and one padded tile. With
+    # 67 routes per expert, the production launcher selects temporal weights.
+    rows, hidden, intermediate, experts = 67, 512, 512, 8
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device="cuda")
+    x[:, 0] = 1
+    gate_up = torch.zeros((experts, 2 * intermediate, hidden), device="cuda")
+    gate_up[0, 0::128, 0] = 1
+    down = torch.zeros((experts, hidden, intermediate), device="cuda")
+    column_value = (torch.arange(hidden, device="cuda") % 7 - 3).float()
+    down[0, :, 0] = column_value
+    down[0, :, 128] = column_value
+    down_scales = torch.ones(
+        (experts, hidden // 128, intermediate // 128), device="cuda"
+    )
+    down_scales[..., 1] = 1 / 256
+    module = _PackedModule(
+        pack_fp8_weight_n16k32(gate_up.to(torch.float8_e4m3fn)),
+        pack_fp8_weight_n16k32(down.to(torch.float8_e4m3fn)),
+        torch.ones((experts, 2 * intermediate // 128, hidden // 128), device="cuda"),
+        down_scales,
+        rank=0,
+        num_experts_total=experts,
+    )
+    ids = (
+        torch.arange(experts, dtype=torch.int32, device="cuda")
+        .expand(rows, -1)
+        .contiguous()
+    )
+    weights = torch.zeros((rows, experts), device="cuda")
+    weights[:, 0] = 0.75 + (torch.arange(rows, device="cuda") % 17).float() / 256
+    output = _run_packed(x, module, weights, ids)
+
+    # Both K128 tiles project the same rounded SwiGLU value, with distinct
+    # scales. Weighting this sum crosses BF16 rounding boundaries.
+    intermediate_value = torch.nn.functional.silu(torch.ones((), device="cuda"))
+    intermediate_value = intermediate_value.to(torch.bfloat16).float()
+    projection = intermediate_value * column_value * (1 + 1 / 256)
+    contributing_weights = weights[:, :1]
+    expected = (projection * contributing_weights).to(torch.bfloat16)
+    early_round = (projection.to(torch.bfloat16).float() * contributing_weights).to(
+        torch.bfloat16
+    )
+    assert not torch.equal(expected, early_round)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
 def _whole_call_kernels() -> tuple[object, ...]:
     from tokenspeed_kernel.ops.quantization.triton import (
         _fp8_token_group_quantize_kernel,
