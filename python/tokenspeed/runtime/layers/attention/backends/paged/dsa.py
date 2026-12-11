@@ -751,11 +751,13 @@ class DSABackend(PagedAttentionBackend):
         forward picks ``flashinfer_trtllm_<mode>`` without a plan, on an FP8
         cache. Boot configuration only, so every rank of the group agrees.
         """
-        plan = (
-            self.prefill_kernel_plan
-            if mode == "dsa_prefill"
-            else self.decode_kernel_plan
-        )
+        plans = {
+            "dsa_prefill": self.prefill_kernel_plan,
+            "dsa_decode": self.decode_kernel_plan,
+        }
+        if mode not in plans:
+            raise ValueError(f"no padded query probe for sparse mode {mode!r}")
+        plan = plans[mode]
         if (
             len(self.kvp_group) <= 1
             or plan is not None

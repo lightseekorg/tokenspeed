@@ -2385,10 +2385,12 @@ def _k31_attention_stack(
     q_lora_rank: int = 128,
     alt_stream: torch.cuda.Stream | None = None,
     dsa_index_k_format: str = "fp8_scaled",
+    dsa_kernel_solution: str | None = None,
 ):
     """A real K3.1 sparse MLA layer (id 3) over the K3.1 pool and the DSA
     router, at TP8's 12 local heads and K3's latent geometry (a narrow q
-    latent unless ``q_lora_rank`` asks for the checkpoint's 1536).
+    latent unless ``q_lora_rank`` asks for the checkpoint's 1536), its DSA
+    leaf pinned to ``dsa_kernel_solution`` before its startup probes.
 
     With ``kvp_size > 1`` the layer is one rank of a KVP group that is also
     its attention-TP group: the pool holds the rank's share of the
@@ -2399,6 +2401,7 @@ def _k31_attention_stack(
 
     from tokenspeed.runtime.distributed import Mapping
     from tokenspeed.runtime.distributed.comm_manager import CommManager
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.dsa import (
         DSAConfig,
@@ -2542,6 +2545,10 @@ def _k31_attention_stack(
     )
     router = create_paged_router(config, AttentionArch.DSA, backend_name="dsa")
     router.set_cache_pool(pool)
+    if dsa_kernel_solution is not None:
+        for leaf in router.leaves.values():
+            if isinstance(leaf, DSABackend):
+                leaf.kernel_solution = dsa_kernel_solution
     router.configure_runtime()
     if dsa_kvp_history_prefill(config):
         router.preallocate_history_gather_workspace(context_len)

@@ -20,7 +20,9 @@
 
 """DCP candidate and attention-partial exchange with real two-GPU collectives."""
 
+import json
 import sys
+import tempfile
 from contextlib import nullcontext
 from datetime import timedelta
 from functools import partial
@@ -983,17 +985,32 @@ def _decode_records_case(rank):
     dist.barrier(group=coordination)
 
 
+def _decode_cores(capture) -> list[tuple[str, int]]:
+    """Each ``dsa_decode`` call ``capture`` recorded: its kernel and query heads."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "shapes.json"
+        capture.dump(path)
+        records = json.loads(path.read_text())
+    return [
+        (record["kernel_name"], record["shape_params"]["num_heads"])
+        for record in records
+        if record["mode"] == "dsa_decode"
+    ]
+
+
 def _decode_rider_case(rank, heads, padded_query):
     """Check, on every rank, that the token-major decode takes the query rider.
 
     Decoding from the rider that an owned top-k's score gather lands matches
     decoding from the decode's own query gather, bit for bit, and a query that
-    holds every head offers no rider. With ``padded_query`` (as
-    ``configure_runtime``'s probe sets it where trtllm-gen decodes) both land
-    the ``heads`` per rank in the core's 128-head query, still bit for bit the
-    unpadded decode.
+    holds every head offers no rider. With ``padded_query`` the trtllm-gen
+    core (pinned: another core may outrank it) receives both as the 128-head
+    query the gathered heads land in, and both match its unpadded decode bit for
+    bit.
     """
     from types import SimpleNamespace
+
+    from tokenspeed_kernel.profiling import ShapeCapture
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
@@ -1032,6 +1049,8 @@ def _decode_rider_case(rank, heads, padded_query):
     leaf.num_attention_heads = heads * degree
     leaf.num_local_heads = heads
     leaf._dcp_padded_decode_query = padded_query
+    if padded_query:
+        leaf.kernel_solution = "flashinfer_trtllm"
     rider = leaf.dcp_decode_query_rider(layer, q)
     assert rider is not None
     # Every rank's rider lands after its scores, as the score gather has it.
@@ -1044,6 +1063,9 @@ def _decode_rider_case(rank, heads, padded_query):
     owned_slots, owned_lens = compact_owned_cache_slots(
         slots, lengths, leaf.cache_placement(layer)
     )
+    capture = ShapeCapture.get()
+    capture.clear()
+    capture.enabled = padded_query
     # The token-major decode gathers its query, or reads it where an owned
     # top-k's score gather landed its rider: bit for bit the same output.
     gathering = leaf.forward_sparse_decode(
@@ -1075,7 +1097,15 @@ def _decode_rider_case(rank, heads, padded_query):
             topk_indices=slots,
             topk_lens=lengths,
         )
+        capture.enabled = False
         assert torch.equal(unpadded.view(torch.int16), riding.view(torch.int16))
+        # Gathering and riding fed the core 128 heads, the unpadded decode its own.
+        core = "flashinfer_trtllm_dsa_decode"
+        assert _decode_cores(capture) == [
+            (core, 128),
+            (core, 128),
+            (core, heads * degree),
+        ]
     # A query holding every head gathers nothing, so nothing rides.
     every_head = SimpleNamespace(**{**vars(layer), "tp_q_head_num": heads * degree})
     assert leaf.dcp_decode_query_rider(every_head, q.repeat(1, degree, 1)) is None

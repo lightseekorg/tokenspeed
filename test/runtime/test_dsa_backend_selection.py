@@ -821,6 +821,8 @@ def test_dcp_padded_decode_query_follows_every_decode_selection(monkeypatch, cas
     )
     assert backend._dcp_padded_decode_query is (case == "trtllm")
     assert not backend._dcp_padded_query
+    with pytest.raises(ValueError, match="sparse mode"):
+        backend._probe_dcp_padded_query("dsa_verify")
 
 
 @pytest.mark.parametrize("kvp", [1, 8])
