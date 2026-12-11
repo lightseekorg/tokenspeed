@@ -306,7 +306,7 @@ def _softmax_pv(
         A tuple (next_max, partial_sum, acc0, acc1, acc2, acc3) of the running
         row max in the scaled base-2 domain, the updated per-lane partial sum,
         and the four output accumulators, one per 128-dim chunk i of the V tile (the
-        head dims of _rope_chunk), each rescaled by the change of the running
+        head dims of _chunk_rope), each rescaled by the change of the running
         max and then updated with this tile's P.V.
     """
     p_dot_layout: gl.constexpr = gl.DotOperandLayout(
@@ -334,21 +334,32 @@ def _softmax_pv(
 
 
 @gluon.jit
-def _rope_chunk(values, CHUNK: gl.constexpr, rope_row, ROPE_DIM: gl.constexpr):
-    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32).
+def _chunk_rope(
+    rope_row, CHUNK: gl.constexpr, ROPE_DIM: gl.constexpr, LAYOUT: gl.constexpr
+):
+    """Inverse cos/sin [64] of the column pairs of chunk CHUNK's [BLOCK_H, 128] tile.
 
-    Column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and a pair's
-    columns share a lane.
+    In LAYOUT, column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and
+    pair p is columns 2p, 2p + 1. Pairs below the RoPE tail get (1, 0); no
+    load is masked.
     """
-    rows: gl.constexpr = values.shape[0]
-    even, odd = values.reshape([rows, 64, 2]).split()
+    even, odd = (
+        gl.zeros([16, 128], gl.float32, layout=LAYOUT).reshape([16, 64, 2]).split()
+    )
     pairs = gl.arange(0, 64, layout=gl.SliceLayout(0, even.type.layout))
     dims = 128 * (pairs // 16) + 32 * CHUNK + 2 * (pairs % 16)
-    start: gl.constexpr = 512 - ROPE_DIM
-    rope = dims >= start
-    pair = gl.where(rope, (dims - start) // 2, 0)
-    cosine = gl.load(rope_row + pair, mask=rope, other=1.0)[None, :]
-    sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)[None, :]
+    cosine, sine = _rope_tables(rope_row, dims, ROPE_DIM)
+    rope = dims >= 512 - ROPE_DIM
+    return gl.where(rope, cosine, 1.0), gl.where(rope, sine, 0.0)
+
+
+@gluon.jit
+def _rope_chunk(values, cosine, sine):
+    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32) by its _chunk_rope tables."""
+    rows: gl.constexpr = values.shape[0]
+    even, odd = values.reshape([rows, 64, 2]).split()
+    cosine = cosine[None, :]
+    sine = sine[None, :]
     rotated = gl.join(even * cosine - odd * sine, odd * cosine + even * sine)
     return rotated.reshape([rows, 128])
 
@@ -360,21 +371,23 @@ def _store_chunk(
     CHUNK: gl.constexpr,
     base,
     mask,
-    rope_row,
+    cosine,
+    sine,
     ROPE_DIM: gl.constexpr,
     LAYOUT: gl.constexpr,
 ):
     """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] at base + head dim as BF16.
 
     base is [BLOCK_H, 1] row pointers (output or split partials) and mask
-    [BLOCK_H] the stored heads; RoPE rotates the chunk if it holds rope dims.
+    [BLOCK_H] the stored heads; RoPE rotates the chunk by its _chunk_rope
+    tables (cosine, sine) if it holds rope dims.
     """
     cols = gl.arange(0, 128, layout=gl.SliceLayout(0, LAYOUT))
     dims = 128 * (cols // 32) + 32 * CHUNK + cols % 32
     values = (values * scale[:, None]).to(gl.bfloat16)
     if ROPE_DIM > 0:
         if 3 * 128 + 32 * CHUNK + 31 >= 512 - ROPE_DIM:
-            values = _rope_chunk(values.to(gl.float32), CHUNK, rope_row, ROPE_DIM)
+            values = _rope_chunk(values.to(gl.float32), cosine, sine)
             values = gl.convert_layout(values.to(gl.bfloat16), LAYOUT)
     gl.store(base + dims[None, :], values, mask=mask[:, None])
 
@@ -786,8 +799,17 @@ def gluon_dsv41_selected_attention_gfx950(
                 g_score, g_next_score = g_next_score, g_after_score
                 g_next = g_after
 
-        denominator = gl.sum(partial_sum, axis=1)
         if single:
+            # The RoPE tail is at most 64 dims, in chunks 2 and 3. Their tables
+            # load first, so the chunk 0 and 1 stores cover the latency.
+            rope_cos2 = sink
+            rope_sin2 = sink
+            rope_cos3 = sink
+            rope_sin3 = sink
+            if ROPE_DIM > 0:
+                rope_cos2, rope_sin2 = _chunk_rope(rope_row, 2, ROPE_DIM, mfma)
+                rope_cos3, rope_sin3 = _chunk_rope(rope_row, 3, ROPE_DIM, mfma)
+            denominator = gl.sum(partial_sum, axis=1)
             denominator += gl.exp2(sink * log2e - max_value)
             scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
             rows = (
@@ -795,21 +817,26 @@ def gluon_dsv41_selected_attention_gfx950(
                 + token_idx.to(tl.int64) * stride_o_t
                 + score_heads[:, None].to(tl.int64) * stride_o_h
             )
-            _store_chunk(acc0, scale, 0, rows, valid_heads, rope_row, ROPE_DIM, mfma)
-            _store_chunk(acc1, scale, 1, rows, valid_heads, rope_row, ROPE_DIM, mfma)
-            _store_chunk(acc2, scale, 2, rows, valid_heads, rope_row, ROPE_DIM, mfma)
-            _store_chunk(acc3, scale, 3, rows, valid_heads, rope_row, ROPE_DIM, mfma)
+            _store_chunk(acc0, scale, 0, rows, valid_heads, None, None, ROPE_DIM, mfma)
+            _store_chunk(acc1, scale, 1, rows, valid_heads, None, None, ROPE_DIM, mfma)
+            _store_chunk(
+                acc2, scale, 2, rows, valid_heads, rope_cos2, rope_sin2, ROPE_DIM, mfma
+            )
+            _store_chunk(
+                acc3, scale, 3, rows, valid_heads, rope_cos3, rope_sin3, ROPE_DIM, mfma
+            )
         else:
+            denominator = gl.sum(partial_sum, axis=1)
             # Partial maxima are stored in base-2 units.
             stats = part_stats + (part_row * num_heads + score_heads) * 2
             gl.store(stats, max_value, mask=valid_heads)
             gl.store(stats + 1, denominator, mask=valid_heads)
             one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
             rows = part_acc + (part_row * num_heads + score_heads[:, None]) * HEAD_DIM
-            _store_chunk(acc0, one, 0, rows, valid_heads, rope_row, 0, mfma)
-            _store_chunk(acc1, one, 1, rows, valid_heads, rope_row, 0, mfma)
-            _store_chunk(acc2, one, 2, rows, valid_heads, rope_row, 0, mfma)
-            _store_chunk(acc3, one, 3, rows, valid_heads, rope_row, 0, mfma)
+            _store_chunk(acc0, one, 0, rows, valid_heads, None, None, 0, mfma)
+            _store_chunk(acc1, one, 1, rows, valid_heads, None, None, 0, mfma)
+            _store_chunk(acc2, one, 2, rows, valid_heads, None, None, 0, mfma)
+            _store_chunk(acc3, one, 3, rows, valid_heads, None, None, 0, mfma)
 
 
 @gluon.jit
