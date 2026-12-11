@@ -1066,6 +1066,127 @@ def mhc_apply_pre(
     return kernel(residual, pre, norm_weight=norm_weight, norm_eps=norm_eps)
 
 
+def prepare_mhc_join_weight(weight: _torch.Tensor) -> _torch.Tensor | None:
+    """Prepare an mHC mixer for ``try_mhc_join``.
+
+    Args:
+        weight: Contiguous FP32 mixing projection ``[24, 4 * H]``.
+
+    Returns:
+        The weight in the registered join kernel's layout, or None when no
+        join kernel serves the device.
+    """
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_join_weight",
+            format_signature(weight=dense_tensor_format(weight.dtype)),
+            traits=None,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(weight)
+
+
+def try_mhc_join(
+    x: _torch.Tensor,
+    residual: _torch.Tensor,
+    pre: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    join_weight: _torch.Tensor,
+    scale: _torch.Tensor,
+    base: _torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: _torch.Tensor,
+    norm_eps: float,
+    quantize: bool,
+) -> tuple[_torch.Tensor, ...] | None:
+    """Fuse HC post, shifted input RMSNorm, and the next HC coefficients.
+
+    The contract of ``try_mhc_shifted_post_pre_norm`` for the weight from
+    ``prepare_mhc_join_weight``; the kernel picks the batches it serves.
+
+    Args:
+        x: BF16 sublayer output ``[T, H]``, already reduced across ranks.
+        residual: BF16 residual before that sublayer ``[T, 4, H]``.
+        pre: FP32 previous pre-mix ``[T, 4]``, used to collapse the new residual.
+        post: FP32 sublayer output mix ``[T, 4]``.
+        comb: FP32 residual mix ``[T, 4, 4]``, with input then output HC axes.
+        join_weight: Next mixing projection from ``prepare_mhc_join_weight``.
+        scale: FP32 next pre/post/combine scales ``[3]``.
+        base: FP32 next mixing biases ``[24]``.
+        rms_eps: Epsilon for the next coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: BF16 input RMSNorm weight ``[H]``.
+        norm_eps: Input RMSNorm epsilon.
+        quantize: Also return the input's group-32 E4M3 codes ``[T, H]`` and
+            uint8 UE8M0 scales ``[T, H / 32]``, as ``mhc_apply_pre_quantize_fp8``.
+
+    Returns:
+        New BF16 residual ``[T, 4, H]``, BF16 normalized input ``[T, H]``, FP32
+        next pre/post/comb ``[T, 4]``, ``[T, 4]``, ``[T, 4, 4]``, and the codes
+        and scales when ``quantize`` is set; or None when no kernel serves the
+        inputs. Inputs are never mutated.
+    """
+    hidden = x.shape[-1]
+    tensors = (
+        (x, (x.shape[0], hidden), _torch.bfloat16),
+        (residual, (x.shape[0], 4, hidden), _torch.bfloat16),
+        (pre, (x.shape[0], 4), _torch.float32),
+        (post, (x.shape[0], 4), _torch.float32),
+        (comb, (x.shape[0], 4, 4), _torch.float32),
+        (norm_weight, (hidden,), _torch.bfloat16),
+    )
+    if (
+        x.ndim != 2
+        or sinkhorn_iters < 1
+        or any(
+            t.shape != shape
+            or t.dtype != dtype
+            or t.device != x.device
+            or not t.is_contiguous()
+            for t, shape, dtype in tensors
+        )
+    ):
+        return None
+    try:
+        kernel = select_kernel(
+            "residual",
+            "mhc_join",
+            format_signature(residual=dense_tensor_format(residual.dtype)),
+            traits={
+                "buffer_offsets_fit_int32": residual.numel() < 2**31,
+                "hc_mult": 4,
+            },
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        join_weight,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+        quantize,
+    )
+
+
 def mhc_apply_pre_quantize_fp8(
     residual: _torch.Tensor,
     pre: _torch.Tensor,
@@ -1437,10 +1558,12 @@ __all__ = [
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
     "prepare_mhc_decode_weight",
+    "prepare_mhc_join_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
+    "try_mhc_join",
     "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",

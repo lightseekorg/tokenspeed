@@ -120,7 +120,9 @@ from tokenspeed_kernel.ops.quantization import (
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
     prepare_mhc_decode_weight,
+    prepare_mhc_join_weight,
     try_mhc_decode_boundary,
+    try_mhc_join,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -3705,6 +3707,8 @@ def _v41_hc_post_pre(
     quantize_fp8: bool,
     fp8_staging: MegaMoEStagingBuffers | None,
     routed_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    join_weight: torch.Tensor | None = None,
+    join_quantize: bool = False,
 ):
     """Prepare a consumer with its own weights at either sublayer boundary.
 
@@ -3715,7 +3719,8 @@ def _v41_hc_post_pre(
         Tuple ``(residual, x, mixes, quantized)`` containing the completed
         residual, optional normalized input, optional consumer coefficients,
         and optional quantized outputs. When ``quantize_fp8`` is set and
-        MegaMHC serves the join, ``quantized`` is ``(codes, scales)``; with
+        MegaMHC serves the join, or ``join_quantize`` is set and the
+        ``join_weight`` kernel serves it, ``quantized`` is ``(codes, scales)``; with
         ``fp8_staging`` (the FFN's MegaMoE staging buffers), MegaMHC writes
         the codes and scales into those buffers and ``quantized`` is their
         3-tuple ``x_quantized`` views. Otherwise ``quantized`` is ``None``.
@@ -3757,6 +3762,27 @@ def _v41_hc_post_pre(
             residual, x, pre, post, comb = shifted
             return residual, x, (pre, post, comb), None
     if not prefer_overlap:
+        if join_weight is not None:
+            _, scale, base = hc_weights
+            joined = try_mhc_join(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                join_weight,
+                scale,
+                base,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+                join_quantize,
+            )
+            if joined is not None:
+                residual, x, pre, post, comb, *quantized = joined
+                return residual, x, (pre, post, comb), tuple(quantized) or None
         if fp8_staging is not None:
             # MegaMoE then skips staging the activations it would quantize.
             shifted = try_mhc_shifted_post_pre_norm_quantize_fp8(
@@ -3895,8 +3921,30 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.register_parameter(f"hc_{name}_{suffix}", param)
         self.register_buffer("hc_attn_packed_weight", None, persistent=False)
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+        self.register_buffer("hc_attn_join_weight", None, persistent=False)
+        self.register_buffer("hc_ffn_join_weight", None, persistent=False)
         # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
+
+    def prepare_join_mhc_weights(self) -> None:
+        """Prepare the mixers for the fused prefill boundary, when served.
+
+        Refreshes prepared buffers in place, so captured graphs keep reading
+        one address. Skipped where the fused boundary's rounding is not allowed.
+        """
+        if (
+            self.ffn_norm.weight.dtype != torch.bfloat16
+            or global_server_args_dict["disaggregation_mode"] == "decode"
+            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            return
+        for name in ("attn", "ffn"):
+            prepared = prepare_mhc_join_weight(getattr(self, f"hc_{name}_fn"))
+            current = getattr(self, f"hc_{name}_join_weight")
+            if current is not None and prepared is not None:
+                current.copy_(prepared)
+            else:
+                setattr(self, f"hc_{name}_join_weight", prepared)
 
     def prepare_decode_mhc_weights(self) -> None:
         # The packed join reads BF16 and changes the mixer's reduction order.
@@ -4087,6 +4135,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             quantize_fp8=routed_out is not None,
             fp8_staging=ffn_staging,
             routed_out=routed_out,
+            join_weight=self.hc_ffn_join_weight,
         )
         if x is None:
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
@@ -4442,6 +4491,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             and attn_method.projection_weight_scales.dtype
             in (torch.int16, torch.int32),
             fp8_staging=None,
+            join_weight=self.hc_attn_join_weight,
+            # As _v41_hc_input_fp8 below, for the reference FP8 projection.
+            join_quantize=isinstance(attn_method, _ReferenceFp8LinearMethod),
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
@@ -6534,6 +6586,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 module.prepare_fused_decode()
             elif isinstance(module, DeepseekV41DecoderLayer):
                 module.prepare_decode_mhc_weights()
+                module.prepare_join_mhc_weights()
             elif isinstance(module, DeepseekV41Engram):
                 module.prepare_mxfp8_rows(sync=False)
         # Linear postprocessing above chooses the native projection layout.

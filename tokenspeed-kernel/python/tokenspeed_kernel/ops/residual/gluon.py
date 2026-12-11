@@ -363,9 +363,12 @@ if current_platform().is_amd:
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
+        JOIN_MIN_TOKENS,
         launch_gluon_mhc_apply_pre_gfx950,
+        launch_gluon_mhc_join_gfx950,
         launch_gluon_mhc_mixes_gfx950,
         launch_gluon_mhc_post_gfx950,
+        prepare_gluon_mhc_join_weight_gfx950,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -487,6 +490,76 @@ if current_platform().is_amd:
         return launch_gluon_mhc_apply_pre_gfx950(
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
         )
+
+    @register_kernel(
+        "residual",
+        "mhc_join",
+        name="gluon_mhc_join_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            {format_signature(residual=dense_tensor_format(torch.bfloat16))}
+        ),
+        traits={
+            "buffer_offsets_fit_int32": frozenset({True}),
+            "hc_mult": frozenset({4}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_join_gfx950(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        weight_terms,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+        quantize,
+    ):
+        """Fuse the hc=4 post, shifted input RMSNorm and next mixes.
+
+        Returns None below JOIN_MIN_TOKENS rows, where the unfused path is
+        faster.
+        """
+        if x.shape[0] < JOIN_MIN_TOKENS:
+            return None
+        return launch_gluon_mhc_join_gfx950(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            quantize,
+        )
+
+    @register_kernel(
+        "residual",
+        "mhc_join_weight",
+        name="gluon_mhc_join_weight_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset(
+            {format_signature(weight=dense_tensor_format(torch.float32))}
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_join_weight_gfx950(weight):
+        """Split an FP32 mixer into the GFX950 join's BF16 weight terms."""
+        return prepare_gluon_mhc_join_weight_gfx950(weight)
 
     @register_kernel(
         "residual",

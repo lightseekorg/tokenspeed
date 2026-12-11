@@ -43,12 +43,15 @@ _PREFILL_NUM_WARPS_GL = gl.constexpr(_PREFILL_NUM_WARPS)
 _PREFILL_OUTPUTS_GL = gl.constexpr(_PREFILL_OUTPUTS)
 
 __all__ = [
+    "JOIN_MIN_TOKENS",
     "launch_gluon_mhc_apply_pre_gfx950",
+    "launch_gluon_mhc_join_gfx950",
     "launch_gluon_mhc_mixes_gfx950",
     "launch_gluon_mhc_post_gfx950",
     "launch_gluon_mhc_pre_decode_gfx950",
     "launch_gluon_mhc_prefill_gfx950",
     "launch_gluon_mhc_prefill_project_gfx950",
+    "prepare_gluon_mhc_join_weight_gfx950",
 ]
 
 
@@ -1323,6 +1326,750 @@ def launch_gluon_mhc_mixes_gfx950(
         num_warps=_MIXES_REDUCE_WARPS,
     )
     return pre, post, comb
+
+
+# ===-----------------------------------------------------------------------===#
+# DeepSeek V4.1 hc=4 sublayer boundary for prefill-sized batches, in one pass
+# over the residual: the post-mapping, the collapse with the previous pre-mix,
+# the next mixes' projection and squared sums; then a per-token finish (gates,
+# Sinkhorn, the collapse RMSNorm and optional group-32 codes). The unfused path
+# reads the new residual three times.
+# ===-----------------------------------------------------------------------===#
+
+_JOIN_BLOCK_K = 64
+_JOIN_NUM_WARPS = 4
+_JOIN_WARPS_M = 2
+_JOIN_TERMS = 2
+_JOIN_MIN_CTAS = 1024
+# Above this many tokens, x and the residual streams use streaming accesses,
+# which leave the collapse in cache for the finish.
+_JOIN_STREAM_TOKENS = 2048
+_JOIN_FINISH_WARPS = 4
+_JOIN_FINISH_BLOCK = 1024
+# Fewer rows are latency-bound; the unfused path overlaps its mixes with the
+# sublayer there.
+JOIN_MIN_TOKENS = 4096
+
+
+def _mhc_join_metadata(grid, kernel, args):
+    tokens = args["num_tokens"]
+    hidden = args["HIDDEN_SIZE"]
+    return {
+        "name": kernel.name,
+        # Read the layer output and four streams; write four streams and the
+        # collapse.
+        "bytes": tokens * hidden * 2 * (1 + 4 + 4 + 1),
+        "flops16": args["TERMS"] * 2 * tokens * 32 * 4 * hidden,
+    }
+
+
+@gluon.jit
+def _mhc_join_stream(x, r0, r1, r2, r3, p, c0, c1, c2, c3):
+    # Post-mapping of one output stream, rounded like gluon_mhc_post_gfx950:
+    # post * x, then FMA over input streams 0..3.
+    out = p[:, None] * x.to(gl.float32)
+    out = gl.fma(c0[:, None], r0.to(gl.float32), out)
+    out = gl.fma(c1[:, None], r1.to(gl.float32), out)
+    out = gl.fma(c2[:, None], r2.to(gl.float32), out)
+    out = gl.fma(c3[:, None], r3.to(gl.float32), out)
+    return out.to(gl.bfloat16)
+
+
+@gluon.jit
+def _mhc_join_tile(
+    x_raw,
+    r0_raw,
+    r1_raw,
+    r2_raw,
+    r3_raw,
+    weights,
+    residual_out,
+    collapse,
+    base,
+    x_base,
+    a_mask,
+    p0,
+    p1,
+    p2,
+    p3,
+    q0,
+    q1,
+    q2,
+    q3,
+    c00,
+    c01,
+    c02,
+    c03,
+    c10,
+    c11,
+    c12,
+    c13,
+    c20,
+    c21,
+    c22,
+    c23,
+    c30,
+    c31,
+    c32,
+    c33,
+    acc,
+    squares,
+    collapse_squares,
+    HIDDEN_SIZE: gl.constexpr,
+    TERMS: gl.constexpr,
+    a_layout: gl.constexpr,
+    b_layout: gl.constexpr,
+    STORE_CACHE: gl.constexpr,
+):
+    # One K tile: post-mapping, BF16 stores, collapse, squared sums, and the
+    # projection of each new stream right after it is formed. ``weights``
+    # holds this tile's [4 * TERMS, BLOCK_K, 32] terms.
+    # BF16 inputs convert inside each stream's FMA chain (a shift each), so
+    # no FP32 copy of the five tiles stays live across the four streams.
+    x = x_raw
+    r0 = r0_raw
+    r1 = r1_raw
+    r2 = r2_raw
+    r3 = r3_raw
+    n0 = _mhc_join_stream(x, r0, r1, r2, r3, p0, c00, c10, c20, c30)
+    cdna4.buffer_store(n0, residual_out, base, mask=a_mask, cache=STORE_CACHE)
+    f = n0.to(gl.float32)
+    squares += f * f
+    y = q0 * f
+    m = gl.convert_layout(n0, a_layout)
+    for term in gl.static_range(TERMS):
+        acc = cdna4.mfma(m, weights.index(term).load(b_layout), acc)
+    n1 = _mhc_join_stream(x, r0, r1, r2, r3, p1, c01, c11, c21, c31)
+    cdna4.buffer_store(
+        n1, residual_out, base + HIDDEN_SIZE, mask=a_mask, cache=STORE_CACHE
+    )
+    f = n1.to(gl.float32)
+    squares += f * f
+    y = gl.fma(q1, f, y)
+    m = gl.convert_layout(n1, a_layout)
+    for term in gl.static_range(TERMS):
+        acc = cdna4.mfma(m, weights.index(TERMS + term).load(b_layout), acc)
+    n2 = _mhc_join_stream(x, r0, r1, r2, r3, p2, c02, c12, c22, c32)
+    cdna4.buffer_store(
+        n2, residual_out, base + 2 * HIDDEN_SIZE, mask=a_mask, cache=STORE_CACHE
+    )
+    f = n2.to(gl.float32)
+    squares += f * f
+    y = gl.fma(q2, f, y)
+    m = gl.convert_layout(n2, a_layout)
+    for term in gl.static_range(TERMS):
+        acc = cdna4.mfma(m, weights.index(2 * TERMS + term).load(b_layout), acc)
+    n3 = _mhc_join_stream(x, r0, r1, r2, r3, p3, c03, c13, c23, c33)
+    cdna4.buffer_store(
+        n3, residual_out, base + 3 * HIDDEN_SIZE, mask=a_mask, cache=STORE_CACHE
+    )
+    f = n3.to(gl.float32)
+    squares += f * f
+    y = gl.fma(q3, f, y)
+    m = gl.convert_layout(n3, a_layout)
+    for term in gl.static_range(TERMS):
+        acc = cdna4.mfma(m, weights.index(3 * TERMS + term).load(b_layout), acc)
+    yb = y.to(gl.bfloat16)
+    cdna4.buffer_store(yb, collapse, x_base, mask=a_mask)
+    yf = yb.to(gl.float32)
+    collapse_squares += yf * yf
+    return acc, squares, collapse_squares
+
+
+@gluon.jit
+def _mhc_join_copy_weights(
+    buffer, fn, w_offsets, w_mask, HIDDEN_SIZE: gl.constexpr, TERMS: gl.constexpr
+):
+    # Async copies of one K tile's BF16 weight terms for the four streams.
+    K: gl.constexpr = 4 * HIDDEN_SIZE
+    for stream in gl.static_range(4):
+        for term in gl.static_range(TERMS):
+            async_copy.buffer_load_to_shared(
+                buffer.index(stream * TERMS + term),
+                fn,
+                w_offsets + term * 24 * K + stream * HIDDEN_SIZE,
+                mask=w_mask,
+                other=0.0,
+            )
+    async_copy.commit_group()
+
+
+@gluon.jit(
+    launch_metadata=_mhc_join_metadata,
+    do_not_specialize=("num_tokens", "tiles_per_split"),
+)
+def gluon_mhc_join_gfx950(
+    hidden_states,
+    residual,
+    pre_mix,
+    post_mix,
+    comb_mix,
+    fn,
+    residual_out,
+    collapse,
+    out_mul,
+    out_sqrsum,
+    out_collapse_sqrsum,
+    num_tokens,
+    tiles_per_split,
+    HIDDEN_SIZE: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    TERMS: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    LOAD_CACHE: gl.constexpr,
+    STORE_CACHE: gl.constexpr,
+):
+    # A CTA owns BLOCK_M rows and one split of the hidden columns of all four
+    # streams. Each K tile loads x and the four old streams once (blocked
+    # layout, 128-byte row segments, next tile prefetched), writes the four
+    # new streams and the BF16 collapse, keeps the squared sums per lane, and
+    # feeds each new stream to the 24-output projection right after forming
+    # it. The weight's BF16 terms ([TERMS, 24, 4H], from
+    # prepare_gluon_mhc_join_weight_gfx950) are copied asynchronously into a
+    # double LDS buffer and never occupy registers; the loop runs tile pairs so
+    # the buffer indices stay static (tiles_per_split must be even). MFMA warps
+    # are WARPS_M x (NUM_WARPS / WARPS_M): 16 * WARPS_M rows, one row a lane in
+    # the blocked layout when 16 * WARPS_M == 8 * NUM_WARPS.
+    K: gl.constexpr = 4 * HIDDEN_SIZE
+    split = gl.program_id(0)
+    row_block = gl.program_id(1)
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        # WARPS_M warps along the rows and the rest along the 32 outputs:
+        # BLOCK_M = 16 * WARPS_M rows, one blocked-layout row a lane when
+        # BLOCK_M = 8 * NUM_WARPS.
+        warps_per_cta=[WARPS_M, NUM_WARPS // WARPS_M],
+    )
+    a_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_layout, k_width=8
+    )
+    b_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_layout, k_width=8
+    )
+    ew_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 8], [64 * 8 // BLOCK_K, BLOCK_K // 8], [NUM_WARPS, 1], [1, 0]
+    )
+    W_PER_LANE: gl.constexpr = 8
+    w_layout: gl.constexpr = gl.BlockedLayout(
+        [W_PER_LANE, 1],
+        [BLOCK_K // W_PER_LANE, 64 * W_PER_LANE // BLOCK_K],
+        [1, NUM_WARPS],
+        [0, 1],
+    )
+    w_shared_layout: gl.constexpr = gl.SwizzledSharedLayout(8, 1, 8, order=[0, 1])
+    w_even = gl.allocate_shared_memory(
+        gl.bfloat16, [4 * TERMS, BLOCK_K, 32], w_shared_layout
+    )
+    w_odd = gl.allocate_shared_memory(
+        gl.bfloat16, [4 * TERMS, BLOCK_K, 32], w_shared_layout
+    )
+    row_layout: gl.constexpr = gl.SliceLayout(1, ew_layout)
+
+    rows = row_block * BLOCK_M + gl.arange(0, BLOCK_M, layout=row_layout)
+    live = rows < num_tokens
+    a_k = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, ew_layout))
+    w_k = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(1, w_layout))
+    w_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, w_layout))
+    a_mask = live[:, None]
+    w_mask = (w_cols[None, :] < 24) & (w_k[:, None] < BLOCK_K)
+
+    p0 = gl.load(post_mix + rows * 4, mask=live, other=0.0)
+    p1 = gl.load(post_mix + rows * 4 + 1, mask=live, other=0.0)
+    p2 = gl.load(post_mix + rows * 4 + 2, mask=live, other=0.0)
+    p3 = gl.load(post_mix + rows * 4 + 3, mask=live, other=0.0)
+    q0 = gl.load(pre_mix + rows * 4, mask=live, other=0.0)[:, None]
+    q1 = gl.load(pre_mix + rows * 4 + 1, mask=live, other=0.0)[:, None]
+    q2 = gl.load(pre_mix + rows * 4 + 2, mask=live, other=0.0)[:, None]
+    q3 = gl.load(pre_mix + rows * 4 + 3, mask=live, other=0.0)[:, None]
+    c00 = gl.load(comb_mix + rows * 16, mask=live, other=0.0)
+    c01 = gl.load(comb_mix + rows * 16 + 1, mask=live, other=0.0)
+    c02 = gl.load(comb_mix + rows * 16 + 2, mask=live, other=0.0)
+    c03 = gl.load(comb_mix + rows * 16 + 3, mask=live, other=0.0)
+    c10 = gl.load(comb_mix + rows * 16 + 4, mask=live, other=0.0)
+    c11 = gl.load(comb_mix + rows * 16 + 5, mask=live, other=0.0)
+    c12 = gl.load(comb_mix + rows * 16 + 6, mask=live, other=0.0)
+    c13 = gl.load(comb_mix + rows * 16 + 7, mask=live, other=0.0)
+    c20 = gl.load(comb_mix + rows * 16 + 8, mask=live, other=0.0)
+    c21 = gl.load(comb_mix + rows * 16 + 9, mask=live, other=0.0)
+    c22 = gl.load(comb_mix + rows * 16 + 10, mask=live, other=0.0)
+    c23 = gl.load(comb_mix + rows * 16 + 11, mask=live, other=0.0)
+    c30 = gl.load(comb_mix + rows * 16 + 12, mask=live, other=0.0)
+    c31 = gl.load(comb_mix + rows * 16 + 13, mask=live, other=0.0)
+    c32 = gl.load(comb_mix + rows * 16 + 14, mask=live, other=0.0)
+    c33 = gl.load(comb_mix + rows * 16 + 15, mask=live, other=0.0)
+
+    h_start = split * tiles_per_split * BLOCK_K
+    x_offsets = rows[:, None] * HIDDEN_SIZE + h_start + a_k[None, :]
+    r_offsets = rows[:, None] * K + h_start + a_k[None, :]
+    w_offsets = w_cols[None, :] * K + h_start + w_k[:, None]
+
+    acc = gl.zeros([BLOCK_M, 32], gl.float32, mfma_layout)
+    squares = gl.zeros([BLOCK_M, BLOCK_K], gl.float32, ew_layout)
+    collapse_squares = gl.zeros([BLOCK_M, BLOCK_K], gl.float32, ew_layout)
+
+    _mhc_join_copy_weights(w_even, fn, w_offsets, w_mask, HIDDEN_SIZE, TERMS)
+    x_raw = cdna4.buffer_load(hidden_states, x_offsets, mask=a_mask, cache=LOAD_CACHE)
+    r0_raw = cdna4.buffer_load(residual, r_offsets, mask=a_mask, cache=LOAD_CACHE)
+    r1_raw = cdna4.buffer_load(
+        residual, r_offsets + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+    )
+    r2_raw = cdna4.buffer_load(
+        residual, r_offsets + 2 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+    )
+    r3_raw = cdna4.buffer_load(
+        residual, r_offsets + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+    )
+    for pair in range(tiles_per_split // 2):
+        # Even tile: its weights are in w_even; refill w_odd and prefetch the
+        # odd tile's x and streams.
+        offset = pair * 2 * BLOCK_K
+        _mhc_join_copy_weights(
+            w_odd, fn, w_offsets + offset + BLOCK_K, w_mask, HIDDEN_SIZE, TERMS
+        )
+        nxt = r_offsets + offset + BLOCK_K
+        x_next = cdna4.buffer_load(
+            hidden_states, x_offsets + offset + BLOCK_K, mask=a_mask, cache=LOAD_CACHE
+        )
+        r0_next = cdna4.buffer_load(residual, nxt, mask=a_mask, cache=LOAD_CACHE)
+        r1_next = cdna4.buffer_load(
+            residual, nxt + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+        )
+        r2_next = cdna4.buffer_load(
+            residual, nxt + 2 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+        )
+        r3_next = cdna4.buffer_load(
+            residual, nxt + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+        )
+        async_copy.wait_group(1)
+        acc, squares, collapse_squares = _mhc_join_tile(
+            x_raw, r0_raw, r1_raw, r2_raw, r3_raw, w_even, residual_out, collapse,
+            r_offsets + offset, x_offsets + offset, a_mask,
+            p0, p1, p2, p3, q0, q1, q2, q3,
+            c00, c01, c02, c03, c10, c11, c12, c13,
+            c20, c21, c22, c23, c30, c31, c32, c33,
+            acc, squares, collapse_squares,
+            HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
+        )  # fmt: skip
+        # Odd tile: refill w_even with the next pair's even tile (masked off
+        # past the end) and prefetch its x and streams.
+        more = pair + 1 < tiles_per_split // 2
+        _mhc_join_copy_weights(
+            w_even,
+            fn,
+            w_offsets + offset + 2 * BLOCK_K,
+            w_mask & more,
+            HIDDEN_SIZE,
+            TERMS,
+        )
+        nxt2 = r_offsets + offset + 2 * BLOCK_K
+        a_more = a_mask & more
+        x_raw = cdna4.buffer_load(
+            hidden_states,
+            x_offsets + offset + 2 * BLOCK_K,
+            mask=a_more,
+            cache=LOAD_CACHE,
+        )
+        r0_raw = cdna4.buffer_load(residual, nxt2, mask=a_more, cache=LOAD_CACHE)
+        r1_raw = cdna4.buffer_load(
+            residual, nxt2 + HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+        )
+        r2_raw = cdna4.buffer_load(
+            residual, nxt2 + 2 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+        )
+        r3_raw = cdna4.buffer_load(
+            residual, nxt2 + 3 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+        )
+        async_copy.wait_group(1)
+        acc, squares, collapse_squares = _mhc_join_tile(
+            x_next, r0_next, r1_next, r2_next, r3_next, w_odd, residual_out,
+            collapse, nxt, x_offsets + offset + BLOCK_K, a_mask,
+            p0, p1, p2, p3, q0, q1, q2, q3,
+            c00, c01, c02, c03, c10, c11, c12, c13,
+            c20, c21, c22, c23, c30, c31, c32, c33,
+            acc, squares, collapse_squares,
+            HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
+        )  # fmt: skip
+    async_copy.wait_group(0)
+
+    square_sum = gl.sum(squares, axis=1)
+    collapse_square_sum = gl.sum(collapse_squares, axis=1)
+    out_rows = row_block * BLOCK_M + gl.arange(
+        0, BLOCK_M, layout=gl.SliceLayout(1, mfma_layout)
+    )
+    out_cols = gl.arange(0, 32, layout=gl.SliceLayout(0, mfma_layout))
+    cdna4.buffer_store(
+        acc,
+        out_mul,
+        (split * num_tokens + out_rows[:, None]) * 24 + out_cols[None, :],
+        mask=(out_rows[:, None] < num_tokens) & (out_cols[None, :] < 24),
+    )
+    cdna4.buffer_store(square_sum, out_sqrsum, split * num_tokens + rows, mask=live)
+    cdna4.buffer_store(
+        collapse_square_sum,
+        out_collapse_sqrsum,
+        split * num_tokens + rows,
+        mask=live,
+    )
+
+
+@gluon.jit(
+    do_not_specialize=("num_tokens", "n_splits"),
+)
+def gluon_mhc_join_finish_gfx950(
+    projection,
+    square_sum,
+    hc_scale,
+    hc_base,
+    pre_mix,
+    post_mix,
+    comb_mix,
+    collapse,
+    collapse_square_sum,
+    norm_weight,
+    codes,
+    scales,
+    num_tokens,
+    n_splits,
+    HIDDEN_SIZE: gl.constexpr,
+    RMS_EPS: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
+    SPLIT_REGS: gl.constexpr,
+    SPLIT_LANES: gl.constexpr,
+    SPLIT_WARPS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    NORM_EPS: gl.constexpr,
+    NORM_BLOCK: gl.constexpr,
+    QUANT: gl.constexpr,
+):
+    # gluon_mhc_mixes_reduce_gfx950's gates and Sinkhorn for this CTA's
+    # tokens, then their collapse RMSNorm (and optional group-32 codes).
+    # Sixteen lanes own one 4x4 element each of a token's coefficients; split
+    # partials spread over registers, lane groups and waves. After the split
+    # sum, the Sinkhorn row and column sums are two-step lane reductions.
+    # Prefill keeps splits in registers (no redundant Sinkhorn work); decode
+    # has many splits per token and spreads them over lanes and waves.
+    TOKEN_LANES: gl.constexpr = 4 // SPLIT_LANES
+    TOKEN_WARPS: gl.constexpr = NUM_WARPS // SPLIT_WARPS
+    TOKENS: gl.constexpr = TOKEN_LANES * TOKEN_WARPS
+    SPLIT_BLOCK: gl.constexpr = SPLIT_REGS * SPLIT_LANES * SPLIT_WARPS
+    layout: gl.constexpr = gl.BlockedLayout(
+        [SPLIT_REGS, 1, 1, 1],
+        [SPLIT_LANES, TOKEN_LANES, 4, 4],
+        [SPLIT_WARPS, TOKEN_WARPS, 1, 1],
+        [3, 2, 1, 0],
+    )
+    matrix_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    splits = gl.arange(
+        0,
+        SPLIT_BLOCK,
+        layout=gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, layout))),
+    )
+    tokens = gl.program_id(0) * TOKENS + gl.arange(
+        0,
+        TOKENS,
+        layout=gl.SliceLayout(0, gl.SliceLayout(2, gl.SliceLayout(3, layout))),
+    )
+    rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, layout)))
+    )
+    cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
+    )
+    matrix = rows[None, None, :, None] * 4 + cols[None, None, None, :]
+    token_live = (tokens < num_tokens)[None, :, None, None]
+
+    # ``head`` covers projection columns 0..15 (pre, post and two comb rows,
+    # only the first two rows are used); ``comb`` covers columns 8..23.
+    head = gl.zeros([SPLIT_BLOCK, TOKENS, 4, 4], gl.float32, layout)
+    comb = gl.zeros([SPLIT_BLOCK, TOKENS, 4, 4], gl.float32, layout)
+    squares = gl.zeros([SPLIT_BLOCK, TOKENS, 4, 4], gl.float32, layout)
+    for split_start in range(0, n_splits, SPLIT_BLOCK):
+        split = (split_start + splits)[:, None, None, None]
+        live = (split < n_splits) & token_live
+        row = split * num_tokens + tokens[None, :, None, None]
+        head += gl.load(projection + row * 24 + matrix, mask=live, other=0.0)
+        comb += gl.load(projection + row * 24 + 8 + matrix, mask=live, other=0.0)
+        squares += gl.load(square_sum + row + matrix * 0, mask=live, other=0.0)
+    head = gl.sum(head, axis=0)
+    comb = gl.sum(comb, axis=0)
+    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
+
+    out_rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, matrix_layout))
+    )[None, :, None]
+    out_cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, matrix_layout))
+    )[None, None, :]
+    out_tokens = (
+        gl.program_id(0) * TOKENS
+        + gl.arange(
+            0, TOKENS, layout=gl.SliceLayout(1, gl.SliceLayout(2, matrix_layout))
+        )[:, None, None]
+    )
+    out_matrix = out_rows * 4 + out_cols
+    out_live = out_tokens < num_tokens
+    head_scale = gl.where(out_rows == 0, gl.load(hc_scale), gl.load(hc_scale + 1))
+    head_base = gl.load(hc_base + out_matrix, mask=out_rows < 2, other=0.0)
+    head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
+    gl.store(
+        pre_mix + out_tokens * 4 + out_matrix,
+        head + HC_EPS,
+        mask=out_live & (out_rows == 0),
+    )
+    gl.store(
+        post_mix + out_tokens * 4 + out_matrix - 4,
+        head * 2.0,
+        mask=out_live & (out_rows == 1),
+    )
+
+    comb = comb * inverse_rms * gl.load(hc_scale + 2) + gl.load(
+        hc_base + 8 + out_matrix
+    )
+    # The Sinkhorn chain is latency-bound on one element per lane; dividing
+    # through the hardware reciprocal (~1 ulp) instead of the IEEE division
+    # sequence shortens each of its 40 steps and stays far inside the mixes'
+    # tolerance.
+    row_max = gl.max(comb, axis=2)
+    comb = gl.exp(comb - row_max[:, :, None])
+    row_sum = gl.sum(comb, axis=2)
+    comb = comb * _reciprocal(row_sum)[:, :, None] + HC_EPS
+    col_sum = gl.sum(comb, axis=1)
+    comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    for _ in gl.static_range(1, SINKHORN_ITERS):
+        row_sum = gl.sum(comb, axis=2)
+        comb = comb * _reciprocal(row_sum + HC_EPS)[:, :, None]
+        col_sum = gl.sum(comb, axis=1)
+        comb = comb * _reciprocal(col_sum + HC_EPS)[:, None, :]
+    gl.store(comb_mix + out_tokens * 16 + out_matrix, comb, mask=out_live)
+
+    # The CTA's tokens' collapse RMSNorm (rounded like
+    # gluon_mhc_apply_pre_gfx950), a [TOKENS, NORM_BLOCK] tile a pass over the
+    # hidden columns.
+    norm_layout: gl.constexpr = gl.BlockedLayout(
+        [1, NORM_BLOCK // 64],
+        [1, 64],
+        [NUM_WARPS, 1],
+        [1, 0],
+    )
+    norm_tokens = gl.program_id(0) * TOKENS + gl.arange(
+        0, TOKENS, layout=gl.SliceLayout(1, norm_layout)
+    )
+    norm_live = norm_tokens < num_tokens
+    collapse_squares = gl.zeros([TOKENS], gl.float32, gl.SliceLayout(1, norm_layout))
+    for split in range(n_splits):
+        collapse_squares += gl.load(
+            collapse_square_sum + split * num_tokens + norm_tokens,
+            mask=norm_live,
+            other=0.0,
+        )
+    norm_scale = gl.rsqrt(collapse_squares / HIDDEN_SIZE + NORM_EPS)[:, None]
+    columns = gl.arange(0, NORM_BLOCK, layout=gl.SliceLayout(0, norm_layout))
+    norm_offsets = norm_tokens[:, None] * HIDDEN_SIZE + columns[None, :]
+    for start in gl.static_range(0, HIDDEN_SIZE, NORM_BLOCK):
+        values = cdna4.buffer_load(
+            collapse, norm_offsets + start, mask=norm_live[:, None]
+        ).to(gl.float32)
+        weight = cdna4.buffer_load(norm_weight, columns + start).to(gl.float32)
+        normed = (values * norm_scale * weight[None, :]).to(gl.bfloat16)
+        cdna4.buffer_store(
+            normed, collapse, norm_offsets + start, mask=norm_live[:, None]
+        )
+        if QUANT:
+            # Group-32 E4M3 codes with UE8M0 scales of the BF16 output, rounded
+            # like gluon_mhc_apply_pre_gfx950's QUANT path.
+            groups = gl.reshape(normed.to(gl.float32), [TOKENS, NORM_BLOCK // 32, 32])
+            amax = gl.maximum(gl.max(gl.abs(groups), 2), 1.0e-4)
+            bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+            inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+            quantized = gl.convert_layout(
+                gl.reshape(
+                    (groups * inverse[:, :, None]).to(gl.float8e4nv),
+                    [TOKENS, NORM_BLOCK],
+                ),
+                norm_layout,
+            )
+            cdna4.buffer_store(
+                quantized, codes, norm_offsets + start, mask=norm_live[:, None]
+            )
+            scale_tokens = gl.program_id(0) * TOKENS + gl.arange(
+                0, TOKENS, layout=gl.SliceLayout(1, exponent.type.layout)
+            )
+            scale_groups = gl.arange(
+                0, NORM_BLOCK // 32, layout=gl.SliceLayout(0, exponent.type.layout)
+            )
+            cdna4.buffer_store(
+                exponent.to(gl.uint8),
+                scales,
+                scale_tokens[:, None] * (HIDDEN_SIZE // 32)
+                + start // 32
+                + scale_groups[None, :],
+                mask=(scale_tokens < num_tokens)[:, None],
+            )
+
+
+def prepare_gluon_mhc_join_weight_gfx950(weight: torch.Tensor) -> torch.Tensor:
+    """Split an FP32 mixer into the join's BF16 weight terms.
+
+    Args:
+        weight: Contiguous FP32 mixing projection ``[24, 4 * H]``.
+
+    Returns:
+        BF16 ``[2, 24, 4 * H]``: the rounded weight and the rounded remainder.
+        Their sum keeps 16 significant bits of each FP32 weight.
+    """
+    if weight.dim() != 2 or weight.shape[0] != 24 or weight.dtype != torch.float32:
+        raise ValueError("GFX950 mHC join needs an FP32 [24, 4 * H] mixer")
+    hi = weight.to(torch.bfloat16)
+    lo = (weight - hi.float()).to(torch.bfloat16)
+    return torch.stack((hi, lo)).contiguous()
+
+
+def _mhc_join_splits(num_tokens: int, k_tiles: int, block_m: int) -> int:
+    """Smallest split count with an even tile count a split and enough CTAs."""
+    row_blocks = triton.cdiv(num_tokens, block_m)
+    divisors = [
+        d for d in range(1, k_tiles + 1) if k_tiles % d == 0 and k_tiles // d % 2 == 0
+    ]
+    return next((d for d in divisors if row_blocks * d >= _JOIN_MIN_CTAS), divisors[-1])
+
+
+def launch_gluon_mhc_join_gfx950(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    weight_terms: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    quantize: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Fuse the hc=4 post-mapping, shifted input RMSNorm and next mixes.
+
+    Args:
+        hidden_states: BF16 sublayer output ``[T, H]``.
+        residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
+        pre: FP32 previous pre-mix ``[T, 4]`` that collapses the new streams.
+        post: FP32 sublayer output mix ``[T, 4]``.
+        comb: FP32 residual mix ``[T, 4, 4]`` indexed [input, output].
+        weight_terms: BF16 next mixing projection terms ``[2, 24, 4 * H]``
+            from ``prepare_gluon_mhc_join_weight_gfx950``.
+        scale: FP32 next pre/post/combination scales ``[3]``.
+        base: FP32 next mixing biases ``[24]``.
+        rms_eps: Epsilon of the next mixes' residual RMS normalization.
+        hc_eps: Epsilon of the pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: BF16 input RMSNorm weight ``[H]``.
+        norm_eps: Input RMSNorm epsilon.
+        quantize: Also return group-32 E4M3 codes ``[T, H]`` and uint8 UE8M0
+            scales ``[T, H // 32]`` of the normalized input.
+
+    Returns:
+        New BF16 residual ``[T, 4, H]``, BF16 normalized input ``[T, H]``,
+        FP32 next pre ``[T, 4]``, post ``[T, 4]`` and combination
+        ``[T, 4, 4]``, then the codes and scales when ``quantize`` is set.
+    """
+    tokens, hc_mult, hidden_size = residual.shape
+    if hc_mult != 4 or hidden_size % (2 * _JOIN_BLOCK_K):
+        raise ValueError("GFX950 mHC join requires [T, 4, H] with H % 128 == 0")
+    if weight_terms.shape != (_JOIN_TERMS, 24, 4 * hidden_size):
+        raise ValueError("GFX950 mHC join needs the prepared BF16 weight terms")
+    tensors = (hidden_states, residual, pre, post, comb, weight_terms, norm_weight)
+    if not all(tensor.is_contiguous() for tensor in tensors):
+        raise ValueError("GFX950 mHC join tensors must be contiguous")
+    if residual.numel() >= 2**31:
+        raise ValueError("GFX950 mHC join exceeds 32-bit buffer offsets")
+    device = residual.device
+    residual_out = torch.empty_like(residual)
+    x = torch.empty_like(hidden_states)
+    next_pre = torch.empty((tokens, 4), device=device, dtype=torch.float32)
+    next_post = torch.empty_like(next_pre)
+    next_comb = torch.empty((tokens, 4, 4), device=device, dtype=torch.float32)
+    codes = scales = x
+    if quantize:
+        codes = torch.empty(
+            (tokens, hidden_size), dtype=torch.float8_e4m3fn, device=device
+        )
+        scales = torch.empty(
+            (tokens, hidden_size // 32), dtype=torch.uint8, device=device
+        )
+    outputs = (residual_out, x, next_pre, next_post, next_comb)
+    if quantize:
+        outputs += (codes, scales)
+    if tokens == 0:
+        return outputs
+    k_tiles = hidden_size // _JOIN_BLOCK_K
+    block_m = 16 * _JOIN_WARPS_M
+    splits = _mhc_join_splits(tokens, k_tiles, block_m)
+    projection = torch.empty((splits, tokens, 24), device=device, dtype=torch.float32)
+    square_sum = torch.empty((splits, tokens), device=device, dtype=torch.float32)
+    collapse_square_sum = torch.empty_like(square_sum)
+    cache = ".cs" if tokens > _JOIN_STREAM_TOKENS else ""
+    gluon_mhc_join_gfx950[(splits, triton.cdiv(tokens, block_m))](
+        hidden_states,
+        residual,
+        pre,
+        post,
+        comb,
+        weight_terms,
+        residual_out,
+        x,
+        projection,
+        square_sum,
+        collapse_square_sum,
+        tokens,
+        k_tiles // splits,
+        HIDDEN_SIZE=hidden_size,
+        BLOCK_M=block_m,
+        BLOCK_K=_JOIN_BLOCK_K,
+        NUM_WARPS=_JOIN_NUM_WARPS,
+        TERMS=_JOIN_TERMS,
+        WARPS_M=_JOIN_WARPS_M,
+        LOAD_CACHE=cache,
+        STORE_CACHE=cache,
+        num_warps=_JOIN_NUM_WARPS,
+    )
+    # Split partials spread over four lanes: four tokens a CTA.
+    gluon_mhc_join_finish_gfx950[(triton.cdiv(tokens, 4),)](
+        projection,
+        square_sum,
+        scale,
+        base,
+        next_pre,
+        next_post,
+        next_comb,
+        x,
+        collapse_square_sum,
+        norm_weight,
+        codes,
+        scales,
+        tokens,
+        splits,
+        HIDDEN_SIZE=hidden_size,
+        RMS_EPS=rms_eps,
+        HC_EPS=hc_eps,
+        SINKHORN_ITERS=sinkhorn_iters,
+        SPLIT_REGS=8,
+        SPLIT_LANES=4,
+        SPLIT_WARPS=1,
+        NUM_WARPS=_JOIN_FINISH_WARPS,
+        NORM_EPS=norm_eps,
+        NORM_BLOCK=_JOIN_FINISH_BLOCK,
+        QUANT=quantize,
+        num_warps=_JOIN_FINISH_WARPS,
+    )
+    return outputs
 
 
 # ===-----------------------------------------------------------------------===#
