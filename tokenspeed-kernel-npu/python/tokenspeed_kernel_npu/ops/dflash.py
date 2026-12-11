@@ -18,18 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Ascend NPU wrappers for DFlash KV scatter, SwiGLU, and SHMEM TP8 helpers."""
+"""Ascend NPU wrappers for DFlash KV scatter."""
 
 from __future__ import annotations
 
 import functools
-import logging
 
 import torch
-import torch.nn.functional as F
-
-logger = logging.getLogger(__name__)
-_SHMEM_TP_UNAVAILABLE_LOGGED = False
 
 
 @functools.cache
@@ -119,76 +114,8 @@ def dflash_kv_scatter_npu(
     )
 
 
-def dflash_swiglu_npu(
-    gate_up: torch.Tensor, out: torch.Tensor | None = None
-) -> torch.Tensor:
-    """Compute fused SwiGLU on Ascend NPU via ``custom::npu_dflash_swiglu``."""
-    rows, two_width = gate_up.shape
-    width = two_width // 2
-    if out is None:
-        out = torch.empty((rows, width), dtype=gate_up.dtype, device=gate_up.device)
-    if rows == 0 or width == 0:
-        return out
-    if gate_up.device.type == "npu":
-        return _require_custom_op("npu_dflash_swiglu")(gate_up, out)
-    g, u = gate_up.chunk(2, dim=-1)
-    out.copy_(F.silu(g) * u)
-    return out
-
-
-def try_create_dflash_shmem_tp_owner(
-    *,
-    tp_rank: int,
-    tp_size: int,
-    group,
-    max_tokens: int,
-    hidden_size: int,
-):
-    """Attach active SHMEM region 'dflash_shmem_tp' or initialize ACL IPC peer arena."""
-    global _SHMEM_TP_UNAVAILABLE_LOGGED
-    if _resolve_custom_op("npu_dflash_shmem_all_gather") is None:
-        return None
-    try:
-        from flash_ops import shmem
-        from flash_ops.dflash.shmem_tp import DflashShmemTp
-    except ImportError as exc:
-        if not _SHMEM_TP_UNAVAILABLE_LOGGED:
-            _SHMEM_TP_UNAVAILABLE_LOGGED = True
-            logger.warning(
-                f"DFlash SHMEM TP8 unavailable (missing flash_ops.dflash.shmem_tp): {exc}"
-            )
-        return None
-
-    if shmem.is_initialized():
-        try:
-            return DflashShmemTp.from_active_shmem(
-                max_tokens=max_tokens, hidden_size=hidden_size
-            )
-        except (RuntimeError, OSError) as exc:
-            logger.debug(
-                f"Active SHMEM attachment for DFlash TP8 failed; falling back to ACL IPC: {exc}"
-            )
-    try:
-        return DflashShmemTp.from_ipc_group(
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-            group=group,
-            max_tokens=max_tokens,
-            hidden_size=hidden_size,
-        )
-    except (RuntimeError, OSError) as exc:
-        if not _SHMEM_TP_UNAVAILABLE_LOGGED:
-            _SHMEM_TP_UNAVAILABLE_LOGGED = True
-            logger.warning(
-                f"DFlash SHMEM TP8 ACL IPC initialization failed; falling back to HCCL: {exc}"
-            )
-        return None
-
-
 __all__ = [
     "dflash_kv_scatter_npu",
-    "dflash_swiglu_npu",
     "is_dflash_op_available_npu",
     "supports_dflash_kv_scatter_npu",
-    "try_create_dflash_shmem_tp_owner",
 ]

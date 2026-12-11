@@ -18,13 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Contract and parity tests for Ascend DFlash KV scatter, SwiGLU, and SHMEM helpers."""
+"""Contract and parity tests for Ascend DFlash KV scatter."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
@@ -122,20 +121,6 @@ def test_npu_dflash_kv_scatter_parity() -> None:
     assert total_1ulp <= 4
 
 
-def test_dflash_swiglu_npu_parity() -> None:
-    ops = _dflash_ops()
-    use_npu = _HAS_NPU and ops.is_dflash_op_available_npu("npu_dflash_swiglu")
-    device = "npu" if use_npu else "cpu"
-    torch.manual_seed(7)
-    gate_up = torch.randn(16, 256, dtype=torch.bfloat16, device=device)
-    out = torch.empty(16, 128, dtype=torch.bfloat16, device=device)
-    got = ops.dflash_swiglu_npu(gate_up, out=out)
-    assert got.data_ptr() == out.data_ptr()
-    g, u = gate_up.cpu().float().chunk(2, dim=-1)
-    expected = (F.silu(g) * u).to(torch.bfloat16)
-    torch.testing.assert_close(got.cpu(), expected, atol=2e-2, rtol=2e-2)
-
-
 def test_supports_dflash_kv_scatter_npu_contract(monkeypatch) -> None:
     ops = _dflash_ops()
     assert ops.supports_dflash_kv_scatter_npu(
@@ -193,21 +178,4 @@ def test_supports_dflash_kv_scatter_npu_contract(monkeypatch) -> None:
         cache_dtype=torch.bfloat16,
         head_dim=128,
         rotary_dim=63,
-    )
-
-
-def test_try_create_dflash_shmem_tp_owner_returns_none_when_unavailable(
-    monkeypatch,
-) -> None:
-    ops = _dflash_ops()
-    monkeypatch.setattr(ops, "_resolve_custom_op", lambda _name: None)
-    assert (
-        ops.try_create_dflash_shmem_tp_owner(
-            tp_rank=0,
-            tp_size=8,
-            group=None,
-            max_tokens=128,
-            hidden_size=4096,
-        )
-        is None
     )
