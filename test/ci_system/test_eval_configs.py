@@ -332,18 +332,12 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert task["runner"]["labels"] == [label]
         assert flag_value(server_tokens, "--model") == model
         assert flag_value(server_tokens, "--tensor-parallel-size") == "4"
-        assert flag_value(server_tokens, "--dtype") == "bfloat16"
-        assert flag_value(server_tokens, "--max-model-len") == "1048576"
-        assert flag_value(server_tokens, "--max-total-tokens") == "1048576"
         assert flag_value(server_tokens, "--max-num-seqs") == "32"
-        assert flag_value(server_tokens, "--chunked-prefill-size") == "8192"
-        assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
         assert "--disable-kvstore" in server_tokens
         assert "--trust-remote-code" in server_tokens
         # Both gates exercise the split prefill graph (encoder and decoder
         # graphs around the eager narrowing layer).
         assert "--disable-prefill-graph" not in server_tokens
-        assert flag_value(eval_tokens, "--model") == model
         assert flag_value(eval_tokens, "--datasets") == "gsm8k"
         assert flag_value(eval_tokens, "--eval-batch-size") == "32"
         assert task["score_threshold"] == 0.90
@@ -353,9 +347,34 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         if label == "b200-4gpu":
             assert "--enable-expert-parallel" in server_tokens
             assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
+            assert flag_value(server_tokens, "--dtype") == "bfloat16"
+            assert flag_value(server_tokens, "--max-model-len") == "1048576"
+            assert flag_value(server_tokens, "--max-total-tokens") == "1048576"
+            assert flag_value(server_tokens, "--chunked-prefill-size") == "8192"
+            assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
+            assert flag_value(eval_tokens, "--model") == model
         else:
+            # The MI355X gate serves the TP4 command tuned on the AgentX
+            # benchmark with its 32-request settings.
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
+            assert "--decode-monokernel" in server_tokens
+            assert flag_value(server_tokens, "--gpu-memory-utilization") == "0.85"
+            assert flag_value(server_tokens, "--chunked-prefill-size") == "16384"
+            assert flag_value(server_tokens, "--chunk-prefill-kv-size") == "1310720"
+            assert flag_value(server_tokens, "--prefill-decode-interval") == "16"
+            assert flag_value(server_tokens, "--speculative-num-draft-tokens") == "6"
+            assert (
+                flag_value(server_tokens, "--deepseek-v41-indexer-query-parallel-size")
+                == "4"
+            )
+            index = server_tokens.index("--cudagraph-capture-sizes")
+            assert server_tokens[index + 1 : index + 33] == [
+                str(size) for size in range(1, 33)
+            ]
+            assert flag_value(eval_tokens, "--model") == flag_value(
+                server_tokens, "--served-model-name"
+            )
 
 
 KIMI_K31_AMD_RECIPE_CONFIGS = (
