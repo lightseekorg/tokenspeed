@@ -1998,6 +1998,16 @@ the backend receives that slot's readiness hook before its first decode.
 
 ## Startup process ownership
 
+The launcher owns each spawned rank while sending its launch arguments. The
+bootstrap socket send checks shutdown cancellation and a configurable
+`--bootstrap-send-timeout-seconds` budget (300 seconds by default). This bounds
+pipe backpressure, not model loading or readiness. Failure kills and reaps the
+partial rank before propagating to the owner of the earlier ranks.
+
+Bootstrap socket writes use the platform selector, including descriptors above
+the `select()` descriptor limit, while retaining cancellation and one total
+send deadline.
+
 The launcher starts every local rank before waiting for readiness, and
 watches their ready channels and process exits together. A rank that fails
 startup tells the launcher and exits; it does not finalize its interpreter,
@@ -2018,7 +2028,10 @@ can raise before the callback records a failure or requests shutdown.
 The headless readiness wait also stops once the launcher records a shutdown
 request. The launcher then supervises ranks using the grace period measured
 from the first request, including ranks blocked in startup with their ready
-pipe open.
+pipe open. Serving supervision watches all process sentinels together, so a
+failed rank does not wait behind a join for each healthy rank. Cleanup joins
+share a total budget across the owned ranks and do not restart an expired
+termination grace period.
 
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The

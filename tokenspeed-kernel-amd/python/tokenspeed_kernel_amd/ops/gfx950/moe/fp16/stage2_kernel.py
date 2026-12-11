@@ -56,7 +56,7 @@ Layout contract:
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 
 @gluon.jit
@@ -182,7 +182,7 @@ def gluon_bf16_moe_stage2_kernel(
                 gl.load(b_base + b_off + k * B_K_STEP).to(gl.bfloat16)
             )
         else:
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_a.index(0),
                 a_base,
                 a_offsets + k * A_K_STEP,
@@ -210,11 +210,11 @@ def gluon_bf16_moe_stage2_kernel(
             )
             smem_b.index(0).store((b_fp8.to(gl.float32) * scale).to(gl.bfloat16))
         else:
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_b.index(0), b_base, b_off + k * B_K_STEP
             )
-        cdna4_async_copy.commit_group()
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(0)
         a = smem_a.index(0).load(dot_a_layout)
         b = smem_b.index(0).load(dot_b_layout)
         acc = gl.amd.cdna3.mfma(a, b, acc)

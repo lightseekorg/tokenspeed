@@ -626,6 +626,7 @@ class ServerArgs:
     seed: int | None = None
     cpu_collective_timeout_seconds: float | None = None
     distributed_timeout_seconds: int | None = None
+    bootstrap_send_timeout_seconds: float = 300.0
     download_dir: str | None = None
     # Used for customizing extensible models
     ext_yaml: str | None = None
@@ -5078,6 +5079,13 @@ class ServerArgs:
             type=int,
             default=ServerArgs.seed,
             help="The random seed.",
+        )
+        parser.add_argument(
+            "--bootstrap-send-timeout-seconds",
+            type=float,
+            default=ServerArgs.bootstrap_send_timeout_seconds,
+            help="Maximum time to send launch arguments to one native rank; "
+            "does not limit model loading or readiness.",
         )
         parser.add_argument(
             "--distributed-timeout-seconds",
