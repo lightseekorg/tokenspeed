@@ -40,8 +40,8 @@ use ts_control::{
     control::ControlConfig,
     eplb::SlotMoves,
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, Subsystems,
+        CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+        LoopConfig, LoopError, Ranks, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
@@ -179,6 +179,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
     LoopConfig {
         in_flight_depth,
         limits: IngressLimits {
+            probe_prefill_tokens: 1,
             vocab_size: 100_000,
             eos_token_ids: Vec::new(),
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
@@ -437,8 +438,11 @@ impl DataPlane for HookedDevice {
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
     }
-    fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(p)
+    fn complete(&mut self, p: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: p,
+            completed_at: Instant::now(),
+        })
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
         Ok(std::mem::take(&mut self.acks))

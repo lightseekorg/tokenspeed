@@ -190,6 +190,7 @@ from tokenspeed.runtime.distributed.nccl_suspend import (
 from tokenspeed.runtime.engine.scheduler_utils import is_device_cache_op
 from tokenspeed.runtime.epd.recv_pool import recv_pool_bytes
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
     ModelExecutionResult,
@@ -340,6 +341,9 @@ class DeviceSpecs:
             rows (the PD decode role, whose prefill node returns them) or its
             LM head scores every prompt row on this rank (no row narrowing,
             no pipeline split). The ingress refuses such requests otherwise.
+        probe_prefill_tokens: Computed rows one local prefill probe needs in
+            a single forward to give every model query-shard rank work.
+            Cached history does not contribute to this minimum.
         cache_state_group_ids: Group ids of the state cache groups,
             for the per-group page-usage debug line. Empty for pools with no
             recurrent/conv state.
@@ -375,6 +379,7 @@ class DeviceSpecs:
     requires_forward_coordination: bool
     supports_pd_layerwise_finalization: bool
     supports_prompt_logprobs: bool
+    probe_prefill_tokens: int
     cache_state_group_ids: tuple[str, ...]
     num_host_pages: int
     num_snapshot_pages: int
@@ -571,18 +576,23 @@ class DeviceHandle:
         return event
 
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
-        """Materialize old slots after settling drafting, ahead of their reuse."""
-        event = None
+        """Fence settled device work, materializing old slots before their reuse.
+
+        An explicit retirement also proves completion when no recurrent slot
+        needs materialization, so every retirement records an execution event.
+        """
+        executor = self._executor
         staged_slots = None
         if slots:
-            executor = self._executor
             # Keep the pinned upload alive until the execution stream uses it.
             staged_slots = torch.tensor(slots, dtype=torch.int64, pin_memory=True)
-            with executor.device_module.stream(executor.execution_stream):
+        with executor.device_module.stream(executor.execution_stream):
+            if staged_slots is not None:
                 device_slots = staged_slots.to(executor.device, non_blocking=True)
                 executor.attn_backend.materialize_recurrent_state(device_slots)
-                event = executor.device_module.Event()
-                event.record(executor.execution_stream)
+            event = executor.device_module.Event()
+            event.record(executor.execution_stream)
+        if slots:
             executor.default_stream.wait_event(event)
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
@@ -702,14 +712,16 @@ class DeviceHandle:
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
         remote_prefill = execution_plan.remote_prefill
+        local_decode_initializations = execution_plan.local_decode_initializations
         if (
             cache_ops
             or copies
             or pages
             or folds
             or fence is not None
-            or retirement_slots
+            or retirement_id is not None
             or remote_prefill is not None
+            or local_decode_initializations
         ):
             # The round's tasks besides its forward run behind a pending
             # draft round.
@@ -794,6 +806,9 @@ class DeviceHandle:
             # pages this plan admitted (and may be zeroing). The slots are
             # prepared here; the pull follows the round's forward below.
             self._prepare_remote_prefill_slots(remote_prefill)
+
+        if local_decode_initializations:
+            executor.initialize_local_decode_slots(local_decode_initializations)
 
         if planned is not None:
             self._fence_l2_before_forward()
@@ -915,7 +930,7 @@ class DeviceHandle:
         """Return the latest completed host fence without waiting for CUDA."""
         while self._replay_retirements:
             event, retirement_id, _staged_slots = self._replay_retirements[0]
-            if event is not None and not event.query():
+            if not event.query():
                 break
             self._replay_retirements.popleft()
             self._completed_replay_retirement = retirement_id
@@ -2784,6 +2799,9 @@ def build_device_side(
         supports_prompt_logprobs=(
             server_args.disaggregation_mode == "decode"
             or executor.supports_prompt_logprobs
+        ),
+        probe_prefill_tokens=QueryShardPlan.minimum_tokens_for_all_ranks(
+            executor.config.query_shard_size
         ),
         cache_state_group_ids=tuple(
             str(spec.group_id)

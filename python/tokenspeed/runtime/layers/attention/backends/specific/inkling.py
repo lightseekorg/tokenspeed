@@ -74,6 +74,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.slot_state import stream_scope
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     reject_bounded_replay,
@@ -504,6 +505,15 @@ class InklingAttnBackend(AttentionBackend):
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear stale hydration state before publishing RDMA destinations."""
         self.conv_pool.remote_restore_pending[slot_indices] = False
+
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        super().initialize_local_decode_slots(request_slots, stream=stream)
+        with stream_scope(stream):
+            # Position zero masks the old ring. A local seed must not hydrate
+            # the previous owner's remote checkpoint before that masked read.
+            self.conv_pool.remote_restore_pending.index_fill_(0, request_slots, False)
 
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm endpoint hydration after the complete remote transfer succeeds."""

@@ -75,6 +75,29 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   victim retracted before its first resumed forward emits no fold, preventing
   stale records from a prior owner overwriting its restored live block.
 
+## Local forward probes on PD workers
+
+Client RequestSpec carries no internal origin. SubmitLocalProbe accepts an
+explicit local preparation plan on the matching P or D role; the resulting
+request shares ordinary scheduling, forward batches and resource ownership.
+
+A P probe prefills through the existing chunk path without bootstrap or a
+remote decode destination. Its final result waits in PrefillAwaitingResult;
+the local output processor returns ExtendResult followed by Finish. It never
+enters remote_decode or holds a PD transfer pin. Cancellation drains in-flight
+forwards before ordinary retirement releases its pages and request row.
+
+A D probe submits one seed token with no computed history. Its first admission
+asks the ordinary cache coordinator for DenseGrowth equal to the configured
+decode input width and a rotating State slot, acquires an ordinary request row
+and decode permit, and enters Decoding. The seed overrides the first ordinary
+decode/verify input. The plan's CPU-only local_decode_initializations lists
+the fresh request rows once, so the runtime initializes empty-history request
+state after page copies and zeroing and before forward. The decode permit
+still selects the separate execution slot. No extra decode is scheduled while
+the first result is in flight; retirement and cancellation keep the usual
+in-flight guards. Probes use ordinary cache publication and release.
+
 <a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk
 

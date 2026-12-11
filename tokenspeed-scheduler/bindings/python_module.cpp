@@ -348,6 +348,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("max_single_request_tokens", &tokenspeed::CapacityModel::MaxSingleRequestTokens,
              nb::arg("usable_lcm_blocks"));
 
+    nb::enum_<tokenspeed::LocalProbePlan>(m, "LocalProbePlan")
+        .value("Prefill", tokenspeed::LocalProbePlan::kPrefill)
+        .value("Decode", tokenspeed::LocalProbePlan::kDecode);
+
     nb::class_<tokenspeed::RequestSpec>(m, "RequestSpec")
         .def(nb::init<>())
         .def_rw("request_id", &tokenspeed::RequestSpec::request_id)
@@ -985,6 +989,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         // runtime reports that through its peer outbox).
         .def_prop_ro("has_peer_fetches",
                      [](const tokenspeed::ExecutionPlan& plan) { return !plan.peer_fetches.empty(); })
+        .def_ro("local_decode_initializations", &tokenspeed::ExecutionPlan::local_decode_initializations)
         .def_ro("pages_to_zero", &tokenspeed::ExecutionPlan::pages_to_zero)
         .def_ro("state_commit_fence", &tokenspeed::ExecutionPlan::state_commit_fence)
         .def("pages_to_zero_arrays",
@@ -1049,6 +1054,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("submit_requests",
              nb::overload_cast<const std::vector<tokenspeed::RequestSpec>&>(&tokenspeed::Scheduler::SubmitRequests),
              nb::arg("request_specs"))
+        .def("submit_local_probe", &tokenspeed::Scheduler::SubmitLocalProbe, nb::arg("spec"), nb::arg("plan"))
         .def(
             "next_execution_plan",
             [](tokenspeed::Scheduler& s) {

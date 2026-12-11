@@ -326,7 +326,7 @@ class BlockingForwardPlane(Base):
         Python::attach(|py| held.getattr(py, "unblock")?.call_method0(py, "set")).unwrap();
         timed_out
     });
-    let token = data_plane.complete(first).unwrap().output_tokens[0];
+    let token = data_plane.complete(first).unwrap().result.output_tokens[0];
     scheduler
         .advance(&[ForwardEvent {
             kind: ForwardEventKind::ExtendResult,

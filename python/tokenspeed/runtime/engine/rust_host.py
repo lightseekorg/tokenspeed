@@ -66,6 +66,7 @@ from multiprocessing.connection import Connection
 import msgspec
 import torch
 import torch.distributed as dist
+from tokenspeed_engine._host import synchronize_forward_result
 from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
@@ -628,6 +629,8 @@ class HostConfig:
             when the backend normalizes every positive finite top_k.
         max_model_len: The longest request, prompt and output.
         max_req_input_len: The longest prompt.
+        probe_prefill_tokens: Computed rows a local prefill probe must run in
+            one forward to cover every model query-shard rank.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
         lm_head_tp_under_dp: LM-head TP under attention DP, which cannot
@@ -740,6 +743,7 @@ class HostConfig:
     top_k_exclusive_max: int | None
     max_model_len: int
     max_req_input_len: int
+    probe_prefill_tokens: int
     logprob_servability: LogprobServability
     lm_head_tp_under_dp: bool
     stream_interval: int
@@ -1157,19 +1161,24 @@ class HostDataPlane:
         grammar; and, when the forward computed any, its planned prompt
         rows' logprobs, their top-k alternatives and the prefill rows'
         sampled-token alternatives (values and ids each), None for those it
-        did not. Numeric logprob buffers retain CPU storage while Rust copies
-        them into owned vectors; no per-element Python list is built."""
+        did not. The native completion stamp precedes this result payload
+        so post-sync processing cannot renew its compute time. Numeric logprob
+        buffers retain CPU storage while Rust copies them into owned vectors;
+        no per-element Python list is built."""
         results = dispatched.results
-        results.sync()
+        stamp = synchronize_forward_result(results)
         compiles = compile_stats() if self._report_compiles else None
-        return completed_result(
-            results,
-            serving_compiles=(
-                (compiles.serving_compiles, compiles.serving_seconds)
-                if compiles is not None
-                else None
+        return (
+            stamp,
+            completed_result(
+                results,
+                serving_compiles=(
+                    (compiles.serving_compiles, compiles.serving_seconds)
+                    if compiles is not None
+                    else None
+                ),
+                grammar_terminated_at=resolve_grammar_completion(results),
             ),
-            grammar_terminated_at=resolve_grammar_completion(results),
         )
 
     def note_committed(self, dispatched: _Dispatched) -> None:
@@ -1209,7 +1218,8 @@ class HostDataPlane:
     def release(self, rids: list[str], retirement_id: int | None = None) -> None:
         """Forget requests that ended. Their grammar matchers and
         shared-memory features go behind every forward launched before this,
-        the ones that may read them."""
+        the ones that may read them. An explicit retirement fence also proves
+        completion of pending drafting when there are no recurrent slots."""
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
         retirement_slots = []
         if retirement_id is not None:
@@ -1218,7 +1228,7 @@ class HostDataPlane:
                 for _, request in requests
                 if request.replay_slot is not None
             ]
-        if retirement_slots or any(
+        if retirement_id is not None or any(
             request.grammar is not None
             or (
                 request.multimodal_inputs is not None
@@ -1945,6 +1955,7 @@ class HostBootstrap:
                 ).top_k_exclusive_max,
                 max_model_len=max_model_len,
                 max_req_input_len=max_req_input_len,
+                probe_prefill_tokens=specs.probe_prefill_tokens,
                 logprob_servability=LogprobServability.of(
                     server_args,
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,

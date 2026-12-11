@@ -98,6 +98,35 @@ def run(case, slots, frontier, stopped, accepted):
     return output
 
 
+@pytest.mark.parametrize("history_capacity", [None, 9])
+def test_local_decode_admission_discards_only_its_slots_pending_replay(
+    history_capacity,
+):
+    value = case(True, history_capacity)
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int64)
+    frontier = torch.zeros(4, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(4, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([4, 4], device="cuda", dtype=torch.int32)
+    refresh(value, [1, 2])
+    run(value, slots, frontier, stopped, accepted)
+    pending = value.backend._pending_state
+    assert pending is not None
+    assert pending.valid.any()
+    business_record = pending.records[2].clone()
+    business_valid = pending.valid[:, 1].clone()
+    previous_state = value.state.clone()
+
+    value.backend.initialize_local_decode_slots(
+        slots[:1], stream=torch.cuda.current_stream()
+    )
+
+    assert pending.records[1, 1].item() == -1
+    assert not pending.valid[:, 0].any()
+    torch.testing.assert_close(pending.records[2], business_record)
+    torch.testing.assert_close(pending.valid[:, 1], business_valid)
+    torch.testing.assert_close(value.state, previous_state, rtol=0, atol=0)
+
+
 def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
     reference, retained = case(False), case(True, 9)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)

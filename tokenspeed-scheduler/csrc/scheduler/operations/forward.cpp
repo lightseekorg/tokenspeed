@@ -1195,6 +1195,39 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
     return fsm::SchedulePrefillEvent{prefill_tokens, decode_reserve, config_.role == Role::kP};
 }
 
+std::optional<DecodeOperation> Scheduler::scheduleLocalDecodeProbe(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                                   Request& request) {
+    if (req_pool_allocator_.AvailableSlots() == 0 || decode_slots_.AvailableSlots() == 0) return std::nullopt;
+    std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator_.NumGroups()));
+    const auto demands =
+        MakeGroupDemands(tables, config_.cache_groups, GroupDemand{.extent = DenseGrowth{config_.decode_input_tokens}},
+                         StateStep{StateStep::Kind::kRotate});
+    auto admission = coordinator_.Admit(
+        coordinator_.Prober().ProbePrefix(std::span<const std::string>{}), demands, RequestProgress{},
+        /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
+        request.SessionId(), request.CacheGroupId());
+    if (!admission) {
+        feedback.admission_failed = true;
+        return std::nullopt;
+    }
+    recordAdmittedPages(plan, *admission);
+    request.HoldSessionAccess(std::move(admission->session_access));
+    request.Apply(
+        fsm::ScheduleLocalDecodeEvent{fsm::ForwardResources{
+                                          .req_pool_index = req_pool_allocator_.Allocate(),
+                                          .decode_slot = decode_slots_.Allocate(),
+                                          .block_tables = std::move(tables),
+                                          .copy_in_blocks = std::move(admission->copy_in_blocks),
+                                          .cache_progress = fsm::CacheProgress{.access_epoch = admission->access_epoch},
+                                      },
+                                      config_.decode_input_tokens});
+    plan.local_decode_initializations.push_back(request.RequestPoolIndex());
+    auto operation = applyDecodeEvent(request, fsm::ScheduleDecodeEvent{config_.decode_input_tokens, DecodeSlotIndex{}},
+                                      config_.role, config_.decode_input_tokens, coordinator_, cache_group_ids_);
+    operation.decode_input_id = request.LastToken();
+    return operation;
+}
+
 std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                                   Request* request) {
     DecodeSlotIndex decode_slot;
@@ -2338,6 +2371,9 @@ void Scheduler::scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& buil
         if ((!request->Is<fsm::PrefillDone>() && !request->Is<fsm::Decoding>()) || build.Scheduled(*request)) {
             continue;
         }
+        // Local probes retire after their first decode result. Overlap must
+        // not queue another forward while that result is still in flight.
+        if (request->IsLocalDecodeProbe() && request->ResultsInFlight() > 0) continue;
         feedback.admission_failed = false;
         if (auto event = scheduleDecode(build.plan, feedback, request)) {
             pushOperation(build, *request, applyEventAndBuildOperation(request, std::move(*event)));
@@ -2375,7 +2411,7 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
     // against its own forwards, and the peer's decode writes none of them;
     // its fence is the PD ACK.
     for (Request* request : candidates) {
-        if (request->Is<fsm::PrefillDone>()) {
+        if (request->Is<fsm::PrefillDone>() && !request->IsLocalPrefillProbe()) {
             if (auto event = scheduleDecode(build.plan, feedback, request)) {
                 build.scheduled.insert(request);
                 DecodeOperation operation = applyEventAndBuildOperation(request, std::move(*event));
@@ -2434,6 +2470,16 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                 continue;
             }
             feedback.admission_failed = false;
+            if (request->IsLocalDecodeProbe()) {
+                if (!build.Full(config_.max_batch_size)) {
+                    if (auto op = scheduleLocalDecodeProbe(build.plan, feedback, *request)) {
+                        pushOperation(build, *request, std::move(*op));
+                        request->TrackScheduledForward();
+                    }
+                }
+                if (feedback.admission_failed) feedback.NoteCapacityBlocked(request);
+                continue;
+            }
             if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, request->PrefillSize(),
                                                          config_.decode_input_tokens, build.load_backs,
                                                          build.kv_page_budget, /*yield_tokens=*/0,

@@ -117,6 +117,37 @@ pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundPayload, RelayError> {
     Ok((stop, messages, decisions))
 }
 
+/// Engine-private probe commands accompany the ordinary frontend/EPD relay.
+pub(crate) fn encode_internal_round(
+    stop: bool,
+    messages: &[EngineRequest],
+    decisions: &[ts_pd::readiness::Decision],
+    internal: &[u8],
+) -> Vec<u8> {
+    join(
+        &encode_round(stop, messages, decisions),
+        &[internal.to_vec()],
+    )
+}
+
+type InternalRoundPayload<'a> = (
+    bool,
+    Vec<EngineRequest>,
+    Vec<ts_pd::readiness::Decision>,
+    &'a [u8],
+);
+
+pub(crate) fn decode_internal_round(
+    payload: &[u8],
+) -> Result<InternalRoundPayload<'_>, RelayError> {
+    let (payload, parts) = split(payload)?;
+    let [internal] = parts.as_slice() else {
+        return Err(RelayError::Truncated);
+    };
+    let (stop, messages, decisions) = decode_round(payload)?;
+    Ok((stop, messages, decisions, internal))
+}
+
 /// One member's part of a round's exchange: the relay payload (the first
 /// member's; the others send none) and its reports, in an order every member
 /// shares.

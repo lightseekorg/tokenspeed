@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import pack_gdn_projection
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+from tokenspeed.runtime.execution.slot_state import stream_scope
 from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
     CapacityPrefillBackend,
 )
@@ -353,6 +354,12 @@ class GdnAttnBackend(CapacityPrefillBackend):
     def discard_recurrent_state(self, slots: torch.Tensor) -> None:
         if self._pending_state is not None:
             self._pending_state.discard(slots)
+
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        with stream_scope(stream):
+            self.discard_recurrent_state(request_slots)
 
     def _replay_inputs(self, layer_id, seq_len, a, b, *, A_log, dt_bias):
         payload, av, bv = super()._replay_inputs(

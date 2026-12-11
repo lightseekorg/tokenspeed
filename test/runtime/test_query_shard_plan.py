@@ -34,6 +34,44 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 8, 16])
+def test_probe_minimum_gives_every_query_rank_real_rows(size):
+    minimum = QueryShardPlan.minimum_tokens_for_all_ranks(size)
+    for new_tokens in [minimum - 1, minimum, minimum + 1, 2 * minimum + 1]:
+        local_rows = [
+            QueryShardPlan.from_forward(
+                total_tokens=new_tokens,
+                input_lengths=[new_tokens] if new_tokens else [],
+                size=size,
+                rank=rank,
+                device="cpu",
+            ).local_rows
+            for rank in range(size)
+        ]
+        assert all(rows > 0 for rows in local_rows) == (new_tokens >= minimum)
+
+
+@pytest.mark.parametrize("size", [2, 3, 4, 8])
+@pytest.mark.parametrize("cached_prefix", [0, 1, 17, 128])
+def test_probe_coverage_depends_on_computed_suffix_and_chunk_budget(
+    size, cached_prefix
+):
+    minimum = QueryShardPlan.minimum_tokens_for_all_ranks(size)
+    # A cached prefix contributes history, never query rows. A full probe
+    # must compute the minimum itself, in one admitted chunk.
+    prompt_tokens = cached_prefix + minimum
+    for budget in [minimum - 1, minimum, minimum + 7]:
+        computed_tokens = min(prompt_tokens - cached_prefix, budget)
+        plan = QueryShardPlan.from_forward(
+            total_tokens=computed_tokens,
+            input_lengths=[computed_tokens],
+            size=size,
+            rank=size - 1,
+            device="cpu",
+        )
+        assert (plan.local_rows > 0) == (budget >= minimum)
+
+
 @pytest.mark.parametrize("size", [1, 2, 3, 4, 8])
 @pytest.mark.parametrize("lengths", [[], [1], [2, 1, 3], [17, 9, 31], [32, 48]])
 def test_row_payloads_survive_sharding_and_selected_row_gathers(size, lengths):

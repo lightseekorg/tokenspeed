@@ -33,8 +33,8 @@ use ts_collective::{Group, Listener, Mesh};
 use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
 use ts_control::event_loop::{
-    DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-    Subsystems,
+    CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+    LoopConfig, Ranks, Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
 use ts_control::output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput};
@@ -262,8 +262,11 @@ impl DataPlane for InstantDevice {
         }))
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(pending)
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: pending,
+            completed_at: Instant::now(),
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -429,6 +432,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
         limits: IngressLimits {
+            probe_prefill_tokens: 1,
             vocab_size: 1 << 17,
             eos_token_ids: vec![2],
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),

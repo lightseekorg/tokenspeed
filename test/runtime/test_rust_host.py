@@ -337,6 +337,7 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         multimodal_encoder_dtype=None,
         cache_storage={},
         supports_prompt_logprobs=False,
+        probe_prefill_tokens=1,
         expert_rebalance=None,
         draft_expert_rebalance=None,
         requires_forward_coordination=False,
@@ -1167,6 +1168,25 @@ class _CpuExecutor:
         pass
 
 
+class _GpuFenceExecutor:
+    """Real queued device work without model weights or recurrent slots."""
+
+    def __init__(self, output: torch.Tensor) -> None:
+        self.device = "cuda"
+        self.device_module = torch.cuda
+        self.execution_stream = torch.cuda.Stream()
+        self.default_stream = torch.cuda.current_stream()
+        self.output = output
+        self.pending_draft = True
+
+    def complete_pending_drafting(self) -> None:
+        if self.pending_draft:
+            with torch.cuda.stream(self.execution_stream):
+                torch.cuda._sleep(200_000_000)
+                self.output.add_(1)
+            self.pending_draft = False
+
+
 def _scheduler(*, max_batch_size: int) -> Scheduler:
     config = SchedulerConfig()
     config.prefix_granularity = 16
@@ -1252,7 +1272,7 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     )
 
     assert pending is not None
-    completed = plane.complete(pending)
+    _, completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
     assert completed[:2] + completed[3:] == (
@@ -1378,7 +1398,8 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
+    _, completed = plane.complete(pending)
+    *_, logprobs, returned_cumulative_probs, request_ends = completed
     assert request_ends is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
@@ -1419,7 +1440,8 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
         None,
     )
 
-    assert plane.complete(pending)[0] == [100]
+    _, completed = plane.complete(pending)
+    assert completed[0] == [100]
     (metadata,) = executor.dp_metadata
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
@@ -1522,6 +1544,49 @@ def test_a_released_request_is_forgotten(executor):
         plane.release(["r1"])
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA stream work and the NVIDIA delay kernel",
+)
+@pytest.mark.parametrize("release", [True, False], ids=["release", "plan"])
+def test_empty_slot_retirement_waits_for_forward_and_pending_draft(release):
+    """An explicit fence proves device completion even without recurrent state."""
+    from test.runtime.test_device_handle import _plan
+
+    output = torch.zeros(1, device="cuda", dtype=torch.int32)
+    # First-use CUDA module loading must finish before the nonblocking trial.
+    output.add_(0)
+    torch.cuda._sleep(1)
+    torch.cuda.synchronize()
+    executor = _GpuFenceExecutor(output)
+    executor.execution_stream.wait_stream(torch.cuda.current_stream())
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    plane = _data_plane(handle)
+    plane.admit(
+        [("probe", 1, msgspec.msgpack.encode(_resolved("probe")), [], 10, None)]
+    )
+    # Admission settles earlier drafting. Arm the draft this fence must cover
+    # after that admission, before queuing the delayed forward's write.
+    executor.pending_draft = True
+    with torch.cuda.stream(executor.execution_stream):
+        torch.cuda._sleep(200_000_000)
+        output.fill_(7)
+    previous_debug = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        if release:
+            plane.release(["probe"], retirement_id=1)
+        else:
+            handle.execute(_plan(), None, cache_ops=(), retirement_id=1)
+        # A query must return while the delayed forward and draft are unfinished.
+        assert plane.poll_replay_retirement() == 0
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_debug)
+    executor.execution_stream.synchronize()
+    assert plane.poll_replay_retirement() == 1
+    assert output.item() == 8, "the fence must include the pending draft's write"
+
+
 def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
     """The commit waits on the copy event exactly once; the profiler counts
     the forward only when the forward thread runs its committed note."""
@@ -1533,7 +1598,8 @@ def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
         _plan_with_one_request("r1"), None, None, None, (None, 0), None
     )
 
-    assert profiled.complete(launched)[0] == [100]
+    _, completed = profiled.complete(launched)
+    assert completed[0] == [100]
     assert launched.results.copy_event.waits == 1
     with pytest.raises(RuntimeError, match="exactly once"):
         profiled.complete(launched)
@@ -1546,6 +1612,23 @@ def test_a_result_without_a_copy_event_cannot_land():
     results = ModelExecutionResult(output_tokens=torch.tensor([7], dtype=torch.int32))
     with pytest.raises(RuntimeError, match="copy_event is required"):
         results.sync()
+
+
+def test_a_failed_output_copy_cannot_return_completed_results(executor):
+    class FailedCopy:
+        def synchronize(self):
+            raise RuntimeError("the output copy failed")
+
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    pending = plane.execute(
+        _plan_with_one_request("r1"), None, None, None, (None, 0), None
+    )
+    pending.results.copy_event = FailedCopy()
+
+    with pytest.raises(RuntimeError, match="the output copy failed"):
+        plane.complete(pending)
+    assert not pending.results._synced
 
 
 def test_the_forward_thread_is_named_for_its_role(executor):

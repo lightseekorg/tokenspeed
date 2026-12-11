@@ -37,6 +37,10 @@ from tokenspeed.runtime.engine.result_buffers import completed_result
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 torch.set_num_threads(1)
 
+class LandedResult:
+    def sync(self):
+        pass
+
 class CpuResultPlane:
     def __init__(self, batch, prompt, mode, top_k):
         rows = batch * (prompt - 1) if mode == 'prompt' else 0
@@ -52,14 +56,16 @@ class CpuResultPlane:
         )
         self.last_cpu_ns = 0
         self.last_wall_ns = 0
+        self.landed = LandedResult()
 
     def complete(self, launched):
         cpu = time.thread_time_ns()
         wall = time.perf_counter_ns()
+        stamp = synchronize_forward_result(self.landed)
         result = completed_result(self.results, serving_compiles=None, grammar_terminated_at=None)
         self.last_wall_ns = time.perf_counter_ns() - wall
         self.last_cpu_ns = time.thread_time_ns() - cpu
-        return result
+        return (stamp, result)
 "#;
 
 fn cpu_ms() -> f64 {
@@ -84,6 +90,12 @@ fn plane<'py>(
         )
         .unwrap();
     let globals = PyDict::new(py);
+    globals
+        .set_item(
+            "synchronize_forward_result",
+            wrap_pyfunction!(crate::data_plane::synchronize_forward_result, py).unwrap(),
+        )
+        .unwrap();
     py.run(&CString::new(PLANE).unwrap(), Some(&globals), None)
         .unwrap();
     globals
@@ -119,7 +131,7 @@ fn measured(
         for i in 0..warmups + repeats {
             let cpu = cpu_ms();
             let wall = Instant::now();
-            let result = complete(&plane, &launched).unwrap();
+            let result = complete(&plane, &launched).unwrap().result;
             let wall_ms = wall.elapsed().as_secs_f64() * 1000.0;
             let cpu_ms = cpu_ms() - cpu;
             let python_cpu_ms = plane

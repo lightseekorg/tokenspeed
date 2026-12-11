@@ -356,6 +356,16 @@ class BaseDrafter:
     ) -> None:
         """Prepare slot-owned draft state for this round's request admissions."""
 
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Prepare selected zero-history admissions before their first decode.
+
+        Most drafters establish their inputs in the normal forward. A
+        drafter that reads cross-round rows before writing them resets those
+        rows here; admission-keyed state keeps its ordinary preparation.
+        """
+
     def profile_startup(self, executor: ModelExecutor) -> None:
         """Calibrate final decode graphs before live requests are admitted."""
 

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -408,6 +409,90 @@ def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
 def test_mtp_stash_round_trip():
     states = _runtime_states(draft_probs=False, trees=False, history=False)
     _round_trip(_mtp(states), src_slot=1, dst_slot=5)
+
+
+@pytest.mark.parametrize("shared_backend", [False, True])
+@pytest.mark.parametrize("draft_prob_shard", [None, (7, 11)])
+def test_local_decode_initialization_discards_only_the_new_slots_past(
+    monkeypatch, shared_backend, draft_prob_shard
+):
+    """A D-local first decode must match fresh state without touching its neighbor."""
+    states = _runtime_states(draft_probs=True, trees=True, history=True)
+    fresh = _runtime_states(draft_probs=True, trees=True, history=True)
+    # Sampled verification may retain only this attention-TP rank's columns.
+    for state in (states, fresh):
+        state.init_draft_probs(
+            spec_num_tokens=SPEC_TOKENS,
+            reject_threshold=2.0,
+            shard=draft_prob_shard,
+        )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.runtime_states = states
+    executor.attn_backend = _inkling()
+    executor.draft_attn_backend = (
+        executor.attn_backend if shared_backend else _inkling()
+    )
+    executor.drafter = _mtp(states)
+    executor.device = "cpu"
+    executor.device_module = torch.cuda
+
+    class _Stream:
+        def wait_stream(self, other):
+            pass
+
+    executor.default_stream = _Stream()
+    executor.execution_stream = _Stream()
+    # CUDA streams and pinned allocations are unavailable in this CPU test.
+    tensor = torch.tensor
+
+    def unpinned_tensor(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return tensor(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", unpinned_tensor)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    states.valid_cache_lengths.fill_(17)
+    states.spec_candidates_ready.fill_(True)
+    states.stopped.fill_(True)
+    states.draft_probs[:, :-1].fill_(0.25)
+    states.future_draft_q.slot.fill_(1)
+    states.ngram_accepted_tokens.fill_(11)
+    states.ngram_needs_seed.fill_(False)
+    backends = (executor.attn_backend, executor.draft_attn_backend)
+    for backend in backends:
+        backend.conv_pool.remote_restore_pending.fill_(True)
+        backend.conv_pool.conv_state.fill_(2)
+    executor.drafter._stash_tokens_buf.fill_(13)
+    executor.drafter._stash_hidden_buf.fill_(7)
+
+    executor.initialize_local_decode_slots([2, 4])
+
+    for actual, expected in (
+        (states.valid_cache_lengths, fresh.valid_cache_lengths),
+        (states.spec_candidates_ready, fresh.spec_candidates_ready),
+        (states.stopped, fresh.stopped),
+        (states.draft_probs, fresh.draft_probs),
+        (states.ngram_accepted_tokens, fresh.ngram_accepted_tokens),
+        (states.ngram_needs_seed, fresh.ngram_needs_seed),
+    ):
+        torch.testing.assert_close(actual[[2, 4]], expected[[2, 4]])
+    assert states.future_draft_q.slot[[2, 4]].eq(-1).all()
+    assert states.valid_cache_lengths[3].item() == 17
+    assert states.spec_candidates_ready[3].item()
+    assert states.stopped[3].item()
+    assert states.draft_probs[3, :-1].eq(0.25).all()
+    assert states.future_draft_q.slot[3].eq(1).all()
+    assert states.ngram_accepted_tokens[3].eq(11).all()
+    assert not states.ngram_needs_seed[3].item()
+    for backend in backends:
+        assert not backend.conv_pool.remote_restore_pending[[2, 4]].any()
+        assert backend.conv_pool.remote_restore_pending[3].item()
+        # A zero-length history masks the old ring; no global clearing is needed.
+        assert backend.conv_pool.conv_state.eq(2).all()
+    assert executor.drafter._stash_tokens_buf[[2, 4]].eq(0).all()
+    assert executor.drafter._stash_hidden_buf[[2, 4]].eq(0).all()
+    assert executor.drafter._stash_tokens_buf[3].eq(13).all()
+    assert executor.drafter._stash_hidden_buf[3].eq(7).all()
 
 
 def test_eagle_history_frontier_round_trip():

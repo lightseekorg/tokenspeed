@@ -33,6 +33,7 @@
 namespace ts_scheduler {
 
 struct RequestSpec;
+enum class LocalProbePlan : std::uint8_t;
 struct CacheEventObserver;
 struct ForwardEvent;
 struct CacheEvent;
@@ -79,6 +80,7 @@ std::uint32_t cache_event_protocol_version();
 void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<CacheEventObserver> observer);
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
+void submit_local_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec, LocalProbePlan plan);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);
@@ -160,6 +162,7 @@ rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& sch
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler, rust::Slice<const SharedL2AnswerView> answers);
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan);
+rust::Vec<std::int32_t> plan_local_decode_initializations(const tokenspeed::ExecutionPlan& plan);
 rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& plan);
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan);
 bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan);

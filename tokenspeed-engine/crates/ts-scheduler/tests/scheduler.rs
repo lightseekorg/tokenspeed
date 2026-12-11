@@ -27,10 +27,10 @@ use std::{ffi::CString, sync::Once};
 use pyo3::{prelude::*, types::PyDict};
 use ts_scheduler::{
     profile, BlockTableView, CacheEvent, CacheEventKind, CacheOpKind, ForwardEvent,
-    ForwardEventKind, RequestSpec, Scheduler, SharedL2AnswerView, SharedL2CheckpointView,
-    SharedL2LookupView, SharedL2OpKind, SharedL2Pool, SharedL2PoolStatsView,
-    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageRound,
-    StorageTickView, TransferBatchView,
+    ForwardEventKind, LocalProbePlan, RequestSpec, Scheduler, SharedL2AnswerView,
+    SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2Pool,
+    SharedL2PoolStatsView, StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind,
+    StorageRound, StorageTickView, TransferBatchView,
 };
 
 /// Start the interpreter once per test process, with the scheduler module
@@ -2439,4 +2439,143 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         .commit(1, reservation.ticket, &[pool_prompt_checkpoint()])
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
+}
+
+#[test]
+fn local_probe_bridge_keeps_pd_preparation_out_of_client_requests() {
+    interpreter();
+    for (role, plan) in [
+        ("P", LocalProbePlan::Prefill),
+        ("D", LocalProbePlan::Decode),
+    ] {
+        let code = NEW_SCHEDULER.replace(
+            "result = ts.Scheduler(cfg)",
+            &format!(
+                "cfg.role = ts.SchedulerConfig.Role.{role}\n\
+                 cfg.disable_prefix_cache = True\n\
+                 cfg.decode_input_tokens = 4\n\
+                 groups = cfg.cache_groups\n\
+                 groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix\n\
+                 cfg.cache_groups = groups\n\
+                 result = ts.Scheduler(cfg)"
+            ),
+        );
+        let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        let mut request = spec("local", vec![7]);
+        request.max_new_tokens = 1;
+        scheduler.submit_local_probe(&request, plan).unwrap();
+        assert_eq!(scheduler.sizes().bootstrapping, 0);
+        let execution = scheduler.next_execution_plan(true, false);
+        let batches = execution.forward_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].request_ids, ["local"]);
+        assert_eq!(batches[0].num_extends, usize::from(role == "P"));
+        assert!(execution.remote_decode().is_none());
+        assert!(execution.remote_prefill().is_none());
+        let initializations = execution.local_decode_initializations();
+        if role == "D" {
+            assert_eq!(initializations, batches[0].request_pool_indices);
+            assert!(scheduler
+                .next_execution_plan(true, false)
+                .forward_batches()
+                .iter()
+                .all(|batch| batch.request_ids.is_empty()));
+        } else {
+            assert!(initializations.is_empty());
+        }
+        Python::attach(|py| {
+            let object = execution.into_python(py).unwrap();
+            let bound = object.bind(py);
+            assert_eq!(
+                bound
+                    .getattr("local_decode_initializations")
+                    .unwrap()
+                    .extract::<Vec<i32>>()
+                    .unwrap(),
+                initializations,
+            );
+        });
+        scheduler
+            .advance(&[
+                event(ForwardEventKind::ExtendResult, "local", vec![8]),
+                event(ForwardEventKind::Finish, "local", vec![]),
+            ])
+            .unwrap();
+        assert_eq!(scheduler.sizes().running, 0);
+        assert_eq!(scheduler.sizes().active_decode_slots, 0);
+        scheduler
+            .submit_requests(&[spec("client", vec![9])])
+            .unwrap();
+        assert_eq!(scheduler.sizes().bootstrapping, 1);
+    }
+}
+
+#[test]
+fn local_decode_probe_uses_a_decode_permit_separate_from_its_request_row() {
+    interpreter();
+    let code = pd_scheduler("D")
+        .replace("max_batch_size = 8", "max_batch_size = 1")
+        .replace("max_resident_requests = 8", "max_resident_requests = 2");
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    scheduler
+        .submit_requests(&[spec("receiving", vec![1, 2])])
+        .unwrap();
+    scheduler
+        .advance(&[event(ForwardEventKind::PdBootstrapped, "receiving", vec![])])
+        .unwrap();
+    let landing = scheduler.next_execution_plan(true, false);
+    assert_eq!(landing.remote_prefill().unwrap().request_pool_indices, [1]);
+    assert_eq!(scheduler.sizes().active_decode_slots, 0);
+
+    let mut request = spec("local", vec![7]);
+    request.max_new_tokens = 1;
+    scheduler
+        .submit_local_probe(&request, LocalProbePlan::Decode)
+        .unwrap();
+    let execution = scheduler.next_execution_plan(true, false);
+    assert_eq!(execution.local_decode_initializations(), [2]);
+    Python::attach(|py| {
+        let object = execution.into_python(py).unwrap();
+        let forward = object
+            .bind(py)
+            .getattr("forward")
+            .unwrap()
+            .get_item(0)
+            .unwrap();
+        assert_eq!(
+            forward
+                .getattr("request_pool_indices")
+                .unwrap()
+                .extract::<Vec<i32>>()
+                .unwrap(),
+            [2]
+        );
+        assert_eq!(
+            forward
+                .getattr("execution_slots")
+                .unwrap()
+                .extract::<Vec<i32>>()
+                .unwrap(),
+            [1]
+        );
+        assert_eq!(
+            forward
+                .getattr("execution_slot_fresh")
+                .unwrap()
+                .extract::<Vec<bool>>()
+                .unwrap(),
+            [true]
+        );
+    });
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "local", vec![8]),
+            event(ForwardEventKind::Finish, "local", vec![]),
+            event(ForwardEventKind::Abort, "receiving", vec![]),
+            event(ForwardEventKind::PdTransferStopped, "receiving", vec![]),
+        ])
+        .unwrap();
+    assert_eq!(scheduler.sizes().active_decode_slots, 0);
+    assert_eq!(scheduler.sizes().remote_prefilling, 0);
+    assert_eq!(scheduler.sizes().running, 0);
 }

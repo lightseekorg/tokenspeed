@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use ts_wire::{
     control::{
-        DestroyWeightsUpdateGroupReqOutput, InitWeightsUpdateGroupReqOutput,
+        CheckHealthReqOutput, DestroyWeightsUpdateGroupReqOutput, InitWeightsUpdateGroupReqOutput,
         IsSchedulerPausedReqOutput, IsSleepingReqOutput, PauseSchedulerReqOutput,
         RebalanceExpertsReqOutput, ReleaseMemoryOccupationReqOutput, ReloadForwardReqInput,
         ReloadForwardReqOutput, ResumeMemoryOccupationReqOutput, ResumeSchedulerReqOutput,
@@ -752,6 +752,14 @@ impl Controls {
     /// release cannot drain (buffered PD requests), if it cannot.
     pub fn handle(&mut self, request: ControlRequest, release_refusal: Option<String>) -> Effect {
         match request {
+            ControlRequest::CheckHealth(request) => {
+                // A direct request bypassed the native transport's health handler.
+                self.reply(ControlOutput::CheckHealth(CheckHealthReqOutput {
+                    rid: request.rid,
+                    http_worker_ipc: request.http_worker_ipc,
+                    success: false,
+                }));
+            }
             ControlRequest::DemoteSessions(request) => {
                 return Effect::DemoteSessions(request.session_ids, request.ended);
             }
@@ -1071,8 +1079,8 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use ts_wire::control::{
-        PauseSchedulerReqInput, ReleaseMemoryOccupationReqInput, ReloadForwardReqInput,
-        ResumeSchedulerReqInput,
+        CheckHealthReqInput, PauseSchedulerReqInput, ReleaseMemoryOccupationReqInput,
+        ReloadForwardReqInput, ResumeSchedulerReqInput,
     };
 
     use super::*;
@@ -1194,6 +1202,26 @@ mod tests {
     }
 
     include!("../tests/unit/test_control_memory.rs");
+
+    #[test]
+    fn a_direct_health_request_without_a_snapshot_preserves_its_ids_and_reports_false() {
+        let mut controls = controls(false);
+        let rid = Some(ts_wire::StrOrList::One("health-query".to_owned()));
+        let http_worker_ipc = Some("origin".to_owned());
+        let request = ControlRequest::CheckHealth(CheckHealthReqInput {
+            rid: rid.clone(),
+            http_worker_ipc: http_worker_ipc.clone(),
+        });
+
+        assert_eq!(controls.handle(request, None), Effect::None);
+        let replies = controls.take_replies();
+        let [ControlOutput::CheckHealth(reply)] = replies.as_slice() else {
+            panic!("expected one health reply, got {replies:?}");
+        };
+        assert!(!reply.success);
+        assert_eq!(reply.rid, rid);
+        assert_eq!(reply.http_worker_ipc, http_worker_ipc);
+    }
 
     #[test]
     fn a_wait_pause_answers_after_its_drain_and_a_resume_cancels_it() {
