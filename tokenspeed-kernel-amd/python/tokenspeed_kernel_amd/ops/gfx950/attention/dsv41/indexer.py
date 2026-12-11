@@ -1402,9 +1402,14 @@ def gluon_dsv41_index_grouped_gfx950(
         live = _group_live(group, head, head_id)
         reach = _group_reach(group, live)
         tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
-        start = split * tiles_per_cta
-        end = gl.minimum(start + tiles_per_cta, tiles)
-        if head_in & (start < end):
+        # Runs of tiles_per_cta tiles go to the programs in turn, so that a row
+        # shorter than the page table's capacity still spreads over them.
+        for start in range(
+            split * tiles_per_cta,
+            gl.where(head_in, tiles, 0),
+            gl.num_programs(1) * tiles_per_cta,
+        ):
+            end = gl.minimum(start + tiles_per_cta, tiles)
             table_row = page_table + (first_row + head).to(gl.int64) * table_stride
             # Page ids as scalars, read two tiles before their copy is issued: by
             # then the in-order vmcnt has passed them.
@@ -1508,8 +1513,10 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
     groups = triton.cdiv(rows, _GROUP_ROWS)
     tiles = triton.cdiv(width, 64)
     splits = max(1, min(tiles, triton.cdiv(_group_slots(logits.device), groups)))
-    per = triton.cdiv(tiles, splits)
-    kernel = gluon_dsv41_index_grouped_gfx950[(groups, triton.cdiv(tiles, per))](
+    # Runs of at most 32 tiles: a program takes further runs (every splits-th)
+    # when the row is longer, and a row shorter than the capacity still spreads.
+    per = min(triton.cdiv(tiles, splits), 32)
+    kernel = gluon_dsv41_index_grouped_gfx950[(groups, splits)](
         values,
         scales.view(torch.uint8),
         w,
