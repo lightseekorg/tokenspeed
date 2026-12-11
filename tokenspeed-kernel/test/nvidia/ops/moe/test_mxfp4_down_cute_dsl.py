@@ -82,9 +82,7 @@ class _MoEWeights(torch.nn.Module):
         self.gemm1_clamp_limit: torch.Tensor | None = None
 
 
-def _weights(
-    ispp: int = ISPP, local_experts: int = NUM_EXPERTS, ep_rank: int = 0
-) -> torch.nn.Module:
+def _weights(*, ispp: int, local_experts: int, ep_rank: int) -> torch.nn.Module:
     from tokenspeed_kernel.ops.moe.flashinfer import (
         flashinfer_trtllm_mxfp4_situ_moe_weights,
     )
@@ -98,7 +96,7 @@ def _weights(
     return w
 
 
-def _routes(num_tokens: int, seed: int, num_experts: int = NUM_EXPERTS):
+def _routes(num_tokens: int, seed: int, *, num_experts: int):
     generator = torch.Generator().manual_seed(seed)
     x = (torch.randn(num_tokens, HIDDEN, generator=generator) * 4.0).bfloat16()
     ids = torch.rand(num_tokens, num_experts, generator=generator).topk(TOP_K).indices
@@ -133,7 +131,7 @@ def _launched(fn) -> set[str]:
     return {event.name for event in prof.events() if event.device_type.name == "CUDA"}
 
 
-def _tune(w, monkeypatch, num_experts: int = NUM_EXPERTS) -> None:
+def _tune(w, monkeypatch, *, num_experts: int) -> None:
     from tokenspeed_kernel.ops import tuning
 
     monkeypatch.setattr(tuning, "_autotune_max_num_tokens", 64)
@@ -141,7 +139,7 @@ def _tune(w, monkeypatch, num_experts: int = NUM_EXPERTS) -> None:
         torch.no_grad(),
         tuning.autotune(tune_mode=True, tuning_buckets=None, round_up=None),
     ):
-        _apply(w, *_routes(64, 1, num_experts))
+        _apply(w, *_routes(64, 1, num_experts=num_experts))
 
 
 @pytest.fixture
@@ -161,10 +159,10 @@ def registry():
 def test_down_matches_trtllm_fc2_bitwise(
     registry, monkeypatch, ispp: int, local_experts: int, ep_rank: int
 ) -> None:
-    w = _weights(ispp, local_experts, ep_rank)
+    w = _weights(ispp=ispp, local_experts=local_experts, ep_rank=ep_rank)
     num_experts = local_experts * (ep_rank + 1)
-    _tune(w, monkeypatch, num_experts)
-    routes = [_routes(n, n, num_experts) for n in (9, 16, 40, 64)]
+    _tune(w, monkeypatch, num_experts=num_experts)
+    routes = [_routes(n, n, num_experts=num_experts) for n in (9, 16, 40, 64)]
     with torch.no_grad():
         for route in routes:
             names = _launched(lambda route=route: _apply(w, *route))
@@ -184,7 +182,7 @@ def test_down_matches_trtllm_fc2_bitwise(
         assert split[0][rows].abs().amax() > 0
 
 
-def _route_tables(tile: int, num_tiles: int, num_experts: int, seed: int):
+def _route_tables(*, tile: int, num_tiles: int, num_experts: int, seed: int):
     """Route tiles on random experts, every third one partly filled."""
     generator = torch.Generator().manual_seed(seed)
     experts = torch.randint(0, num_experts, (num_tiles,), generator=generator)
@@ -204,7 +202,7 @@ def test_down_matches_each_unsplit_fc2_config(tile: int) -> None:
         situ_workspace_bytes,
     )
 
-    w = _weights()
+    w = _weights(ispp=ISPP, local_experts=NUM_EXPERTS, ep_rank=0)
     device = torch.cuda.current_device()
     module = load_mxfp4_situ_fc1_module(torch.device("cuda", device))
     num_tiles = 24
@@ -225,7 +223,9 @@ def test_down_matches_each_unsplit_fc2_config(tile: int) -> None:
     x = x.cuda()
     scales = torch.randint(118, 123, (rows * ISPP // 32,), dtype=torch.uint8)
     scales = scales.cuda()
-    experts, limits = _route_tables(tile, num_tiles, NUM_EXPERTS, tile)
+    experts, limits = _route_tables(
+        tile=tile, num_tiles=num_tiles, num_experts=NUM_EXPERTS, seed=tile
+    )
     num_tiles_t = torch.tensor([num_tiles], dtype=torch.int32, device="cuda")
     num_padded = torch.tensor([rows], dtype=torch.int32, device="cuda")
     out_rows = max(rows, -(-128 * 1024 // (2 * HIDDEN)))
@@ -300,7 +300,7 @@ def test_gate_keeps_fused_call_for_split_k_unaligned_k_and_extras() -> None:
     if not unsplit or not split:
         pytest.skip("needs split-K and unsplit R8c4 FC2 configs of tile 8")
     fc1 = int(module.mxfp4_tile_configs(1, tile_n)[0])
-    w = _weights()
+    w = _weights(ispp=ISPP, local_experts=NUM_EXPERTS, ep_rank=0)
     situ = moe_flashinfer.ActivationType.Situ
 
     def plan(fc2: int):
@@ -339,13 +339,13 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
         fc2_tile_configs,
     )
 
-    w = _weights()
+    w = _weights(ispp=ISPP, local_experts=NUM_EXPERTS, ep_rank=0)
     device = torch.cuda.current_device()
     situ = moe_flashinfer.ActivationType.Situ
     # Start from no compiled variant, as a fresh server does.
     mxfp4_down._compiled.cache_clear()
     with kernel_warmup(enabled=True), torch.no_grad():
-        _apply(w, *_routes(16, 3))
+        _apply(w, *_routes(16, 3, num_experts=NUM_EXPERTS))
     variants = {}
     for tile_n in (8, 16, 32, 64):
         candidates = moe_flashinfer._mxfp4_down_candidates(w, HIDDEN, tile_n, situ)
@@ -364,7 +364,9 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
             scales = torch.full(
                 (rows * ISPP // 32,), 127, dtype=torch.uint8, device="cuda"
             )
-            experts, limits = _route_tables(tile_n, num_tiles, NUM_EXPERTS, tile_n)
+            experts, limits = _route_tables(
+                tile=tile_n, num_tiles=num_tiles, num_experts=NUM_EXPERTS, seed=tile_n
+            )
             out = torch.empty(
                 max(rows, -(-128 * 1024 // (2 * HIDDEN))),
                 HIDDEN,
@@ -392,7 +394,7 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
 def test_down_row_counts_reuse_one_compile(mma_k: int) -> None:
     if mma_k == 64 and torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("K64 block-scaled MXF8F6F4 MMAs are SM107 instructions")
-    w = _weights()
+    w = _weights(ispp=ISPP, local_experts=NUM_EXPERTS, ep_rank=0)
     tile, k = 16, ISPP
 
     def run(num_tiles: int) -> None:
@@ -442,12 +444,12 @@ def test_gemm_configs_follow_flashinfer_tactic(registry, monkeypatch) -> None:
         gemm_config_name,
     )
 
-    w = _weights()
-    _tune(w, monkeypatch)
+    w = _weights(ispp=ISPP, local_experts=NUM_EXPERTS, ep_rank=0)
+    _tune(w, monkeypatch, num_experts=NUM_EXPERTS)
     registry.unregister("cute_dsl_mxfp4_down")
     device = torch.cuda.current_device()
     for num_tokens in (9, 40, 64):
-        x, ids, weights = _routes(num_tokens, num_tokens)
+        x, ids, weights = _routes(num_tokens, num_tokens, num_experts=NUM_EXPERTS)
         lookup = (
             (ids, weights),
             torch.empty(num_tokens, HIDDEN, dtype=torch.float8_e4m3fn, device="cuda"),

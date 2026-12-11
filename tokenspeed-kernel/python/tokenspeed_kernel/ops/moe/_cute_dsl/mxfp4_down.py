@@ -195,6 +195,25 @@ class Mxfp4DownKernel:
         )
 
     def _s2t(self, sSF: cute.Tensor, tSF: cute.Tensor) -> tuple:
+        """Build the shared-memory-to-TMEM copy of one operand's block scales.
+
+        The copy is ``tcgen05.cp`` with the 4x32x128b atom: each instruction
+        moves a 32-row by 128-bit slab of E8M0 scales from a shared-memory
+        descriptor into TMEM. Zero-stride modes of both layouts are dropped first
+        (``filter_zeros``), and the source layout gains a stride-0 mode of 4 in
+        front of its row mode, so the atom reads each 32-row slab once and
+        replicates it across the four 32-lane TMEM sub-partitions the block-scaled
+        MMA reads its scales from.
+
+        Args:
+            sSF: The operand's staged scale atoms in shared memory.
+            tSF: Their TMEM view in the MMA's scale layout.
+
+        Returns:
+            ``(tiled_copy, src, dst)``: the tiled S2T copy, the shared-memory
+            descriptor tensor it reads (one entry per stage), and the TMEM
+            destination partition it writes.
+        """
         tCsSF_compact = cute.filter_zeros(sSF)
         tCtSF_compact = cute.filter_zeros(tSF)
         atom = cute.make_copy_atom(
