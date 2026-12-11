@@ -127,9 +127,9 @@ __all__ = [
 DIM = 128
 GATE_RANK = 128
 MAX_WINDOW = 16
-# Past 16 requests the split producers' GEMM outruns the per-head
-# CUDA-core projection (GB300 W=8: 0.86x at 16, 1.05x at 32).
-CLUSTER_TILE_MAX_BATCH = 16
+# Past window 8 the 32-row fused kernel loses to split producers once
+# batch_size * num_heads exceeds 192 (GB300 cold-L2 CUDA Graph sweep).
+WIDE_WINDOW_MAX_PAIRS = 192
 # The head's value channels in groups of one warp; the norm adds their sums in order.
 NORM_GROUPS = DIM // 32
 # TMEM columns a tensor-core product allocates (the hardware minimum; it uses at most 32).
@@ -2518,13 +2518,12 @@ def _window_value_tile_rows(
     ``_smem_floor`` spreads over all SMs (4 requests: 7.9 us, 8.5 us on 64-row
     tiles; 8 requests: 8.7 us, 9.5 us).
 
-    Also on SM107, whole-head tiles replace 64-row tiles where they fit one
-    CTA per SM and 64-row tiles do not: those put two CTAs on some SMs and
-    split the head's token work and gate projection between them (212 SMs,
-    W = 8, 9 to 16 requests: 1.5 to 2.3 us faster; 16 requests: 12.0 us,
-    14.3 us on 64-row tiles). On SM100 and SM103 the 64-row tiles stay faster
-    in that regime (152 SMs, 8 requests: 8.5 us, 9.7 us on whole-head tiles),
-    so they keep the table.
+    Also on SM107, whole-head tiles replace the table's 64-row tiles (windows
+    of 2 or 3 tokens) where they fit one CTA per SM and 64-row tiles do not:
+    those put two CTAs on some SMs and split the head's token work and gate
+    projection between them (212 SMs, W = 8 when its table still had 64-row
+    tiles, 9 to 16 requests: 1.5 to 2.3 us faster; 16 requests: 12.0 us,
+    14.3 us on 64-row tiles).
     """
     rows = _value_tile_rows(batch, heads, window, DIM)
     if window > 8 or current_platform().arch_version != ArchVersion(10, 7):
@@ -2569,9 +2568,9 @@ def fused_verify_window_serves(
 ) -> bool:
     """Whether the fused window, rather than the split producers, serves a batch.
 
-    Tiles that split a head over a cluster project the gate on CUDA cores and
-    serve up to ``CLUSTER_TILE_MAX_BATCH`` requests. Whole-head tiles project
-    it on tensor cores and serve every batch.
+    Windows of 2 to 8 tokens fuse every batch size. Wider windows (9 to 16)
+    use 32-row split tiles and fuse while ``batch_size * num_heads`` stays
+    within ``WIDE_WINDOW_MAX_PAIRS``; larger grids use split producers.
 
     Args:
         batch_size: Requests in the batch (padding included).
@@ -2579,12 +2578,9 @@ def fused_verify_window_serves(
         spec_query_len: Tokens per request window.
 
     Returns:
-        True when the batch is small enough for cluster tiles or gets
-        whole-head tiles on the current device.
+        True when the fused window beats split producers for this geometry.
     """
-    device = torch.device("cuda", torch.cuda.current_device())
-    tile_rows = _window_value_tile_rows(batch_size, num_heads, spec_query_len, device)
-    return batch_size <= CLUSTER_TILE_MAX_BATCH or tile_rows == DIM
+    return spec_query_len <= 8 or batch_size * num_heads <= WIDE_WINDOW_MAX_PAIRS
 
 
 def fused_verify_window_ctas(

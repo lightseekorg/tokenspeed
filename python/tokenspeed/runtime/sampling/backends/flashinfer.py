@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
+    softmax_batch_invariant,
     top_k_renorm_prob,
     top_k_top_p_sampling_from_probs,
     top_p_renorm_prob,
@@ -523,6 +524,16 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         return predict, accept_length
 
+    def _verify_softmax(
+        self, logits: torch.Tensor, *, temperature: torch.Tensor
+    ) -> torch.Tensor:
+        normalize = (
+            softmax_batch_invariant
+            if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+            else softmax
+        )
+        return normalize(logits, temperature=temperature)
+
     def _sample_per_request(
         self,
         logits: torch.Tensor,
@@ -930,7 +941,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
-            target_probs = softmax(
+            target_probs = self._verify_softmax(
                 logits,
                 temperature=temperatures,
             )

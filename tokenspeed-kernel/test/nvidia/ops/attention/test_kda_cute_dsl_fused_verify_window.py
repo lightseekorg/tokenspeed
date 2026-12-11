@@ -358,29 +358,29 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
     [
         (2, 1, HEADS, True),
         (8, 16, HEADS, True),
-        (16, 4, HEADS, True),
-        (16, 16, HEADS, True),
-        (17, 1, HEADS, False),
         (8, 17, HEADS, True),
         (8, 40, HEADS, True),
         (8, 64, HEADS, True),
+        (8, 24, 6, True),
+        (16, 4, HEADS, True),
+        (16, 16, HEADS, True),
         (16, 17, HEADS, False),
         (16, 40, HEADS, False),
-        # 144 batch-head pairs fit one whole-head CTA per SM, 64-row tiles do not.
-        (8, 24, 6, True),
-        # 48 batch-head pairs get split-head tiles, so the split producers serve.
-        (8, 24, 2, False),
+        (16, 32, 6, True),
+        (16, 48, 6, False),
+        (16, 2, 96, True),
+        (16, 4, 96, False),
+        (17, 1, HEADS, False),
     ],
 )
-def test_fused_window_serves_small_batches_and_whole_head_tiles(
-    window, batch, heads, fused, monkeypatch
+def test_fused_window_serves_narrow_windows_and_small_wide_grids(
+    window, batch, heads, fused
 ):
-    """Fused-window selection by batch, window and head count on a 212-SM device.
+    """Fused-window selection by batch, window and head count.
 
-    Windows of 2 to 16 tokens fuse up to 16 requests; past that only those
-    whose batch gets whole-head tiles do.
+    Windows of 2 to 8 tokens fuse every batch size; windows of 9 to 16 fuse
+    while batch_size * num_heads stays within 192.
     """
-    _on_device(monkeypatch, 212, ArchVersion(10, 7))
     assert (
         kda_fused_paged_verify_fuses_producers(
             torch.bfloat16,
@@ -417,27 +417,31 @@ def _on_device(monkeypatch, sms, version):
 
 
 @pytest.mark.parametrize(
-    ("sms", "version", "tiles"),
+    ("sms", "version", "window", "tiles"),
     [
         # 32-row tiles up to two CTAs per SM, then whole heads.
-        (212, ArchVersion(10, 7), {32: range(1, 9), DIM: range(9, 65)}),
+        (212, ArchVersion(10, 7), 8, {32: range(1, 9), DIM: range(9, 65)}),
+        (212, ArchVersion(10, 7), 3, {32: range(1, 9), DIM: range(9, 65)}),
         # Other architectures keep the batch-head table.
+        (152, ArchVersion(10, 3), 8, {32: range(1, 9), DIM: range(9, 65)}),
         (
             152,
             ArchVersion(10, 3),
+            3,
             {32: range(1, 4), 64: range(4, 17), DIM: range(17, 65)},
         ),
     ],
 )
 def test_whole_head_tiles_take_grids_of_one_cta_per_sm_that_64_row_tiles_exceed(
-    sms, version, tiles, monkeypatch
+    sms, version, window, tiles, monkeypatch
 ):
     _on_device(monkeypatch, sms, version)
     device = torch.device("cuda", torch.cuda.current_device())
     for rows, batches in tiles.items():
         for batch in batches:
             assert (
-                window_kernel._window_value_tile_rows(batch, HEADS, 8, device) == rows
+                window_kernel._window_value_tile_rows(batch, HEADS, window, device)
+                == rows
             )
     # Windows past 8 tokens keep 32-row tiles.
     assert window_kernel._window_value_tile_rows(12, HEADS, 16, device) == 32
@@ -454,7 +458,7 @@ def _compile_buckets(window, *, packed):
     """
     device = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    capacity = 20 if packed else window
+    capacity = 15 if packed else window
     buckets = {}
     for batch in range(1, 65):
         rows = window_kernel._window_value_tile_rows(batch, HEADS, window, device)
@@ -483,17 +487,18 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
         "_compile",
         lambda *args: copy_records.append(args[-2]) or compile_kernel(*args),
     )
-    buckets = _compile_buckets(8, packed=packed)
+    # Window 3 exercises all three tile sizes (32, 64, 128) including 64-row record copies.
+    buckets = _compile_buckets(3, packed=packed)
     # SM107 keeps 64-row tiles only past one CTA per SM, so no batch copies records there.
     sm107 = torch.cuda.get_device_capability() == (10, 7)
     assert any(copies for *_, copies in buckets) == (packed and not sm107)
 
     def fused(batch, seed, copies):
-        x = _inputs(batch, 8, seed=seed)
+        x = _inputs(batch, 3, seed=seed)
         if packed:  # room for 12 records beside the window
-            _fused_packed(x, 20, 0)
+            _fused_packed(x, 15, 0)
         else:
-            run_fused(x, 8)
+            run_fused(x, 3)
         assert copy_records.pop() is copies
 
     for (*_, copies), batches in buckets.items():

@@ -2,7 +2,7 @@ api_version: ci.tokenspeed.io/v1
 # Kimi-K3.1 Pro + Kimi-K3.1 DSpark multi-turn agentic performance gate.
 name: perf-kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-agentic-mi35x
 type: perf
-workflow_stage: model-test
+workflow_stage: perf-test
 triggers:
   - per-commit
   - manual
