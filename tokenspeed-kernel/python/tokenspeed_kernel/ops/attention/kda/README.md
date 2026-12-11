@@ -249,6 +249,7 @@ math and rounding order follow `rmsnorm_gated_sigmoid`.
 
 The gfx950 whole-head retained verify kernel assigns adjacent value rows to
 the same lanes. Eight lanes still share each row's key reduction.
+The verifier loads four taps together from contiguous convolution banks.
 
 GLM-5.3-Flash's KDA layer supplies its output gate, RMSNorm weight and epsilon
 through this descriptor. Its output projection consumes the backend's

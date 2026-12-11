@@ -1017,11 +1017,31 @@ def gluon_kda_retained_verify_head_gfx950(
     history2 = gl.load(
         qkv_ring_rows + history_row2 * QKV_RING_ROW_STRIDE + conv_channels
     ).to(gl.float32)
-    weight_base = conv_weights + conv_channels * CONV_WEIGHT_ROW_STRIDE
-    weight0 = gl.load(weight_base)
-    weight1 = gl.load(weight_base + CONV_WEIGHT_COL_STRIDE)
-    weight2 = gl.load(weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
-    weight3 = gl.load(weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
+    # Each lane loads all four taps for its two convolution channels.
+    if CONV_WEIGHT_ROW_STRIDE == 4 and CONV_WEIGHT_COL_STRIDE == 1:
+        tap_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 2, 4], [1, 64, 1], [4, 2, 1], [2, 1, 0]
+        )
+        weight_channels = gl.convert_layout(
+            conv_channels, gl.SliceLayout(2, tap_layout)
+        )
+        tap_layout_1d: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(0, tap_layout))
+        taps = gl.arange(0, 4, layout=tap_layout_1d)
+        taps = gl.expand_dims(gl.expand_dims(taps, 0), 0)
+        weights = gl.load(conv_weights + weight_channels[:, :, None] * 4 + taps)
+        even, odd = gl.split(weights.reshape([4, D, 2, 2]))
+        weight0, weight2 = gl.split(even)
+        weight1, weight3 = gl.split(odd)
+        weight0 = gl.convert_layout(weight0, token_layout)
+        weight1 = gl.convert_layout(weight1, token_layout)
+        weight2 = gl.convert_layout(weight2, token_layout)
+        weight3 = gl.convert_layout(weight3, token_layout)
+    else:
+        weight_base = conv_weights + conv_channels * CONV_WEIGHT_ROW_STRIDE
+        weight0 = gl.load(weight_base)
+        weight1 = gl.load(weight_base + CONV_WEIGHT_COL_STRIDE)
+        weight2 = gl.load(weight_base + 2 * CONV_WEIGHT_COL_STRIDE)
+        weight3 = gl.load(weight_base + 3 * CONV_WEIGHT_COL_STRIDE)
 
     gate_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, WARPS]

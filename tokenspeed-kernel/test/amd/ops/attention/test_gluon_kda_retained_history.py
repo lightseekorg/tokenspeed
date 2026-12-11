@@ -141,6 +141,7 @@ def _case(
     both_gates=False,
     state_dtype=torch.float32,
     output_norm=False,
+    conv_weight_step=1,
 ):
     torch.manual_seed(611)
     heads, dim = 1, 128
@@ -191,6 +192,8 @@ def _case(
     ]
     expected_conv = [conv[int(s)].clone() for s in source]
     weights = torch.randint(-3, 4, (3 * heads * dim, 4), device="cuda").float() * 0.125
+    if conv_weight_step > 1:
+        weights = _arena(weights, conv_weight_step)
     a = torch.randn(heads, device="cuda") * 0.1 - 2
     bias = torch.randn(heads, dim, device="cuda") * 0.1
     starts_list = [0]
@@ -985,7 +988,8 @@ def test_retained_gfx950_head_verify(case, monkeypatch):
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
-def test_retained_gfx950_head_verify_mtp3_ragged_graph():
+@pytest.mark.parametrize("conv_weight_step", [1, 2])
+def test_retained_gfx950_head_verify_mtp3_ragged_graph(conv_weight_step):
     _case(
         16,
         4,
@@ -998,6 +1002,7 @@ def test_retained_gfx950_head_verify_mtp3_ragged_graph():
         lengths=[4, 3, 0, 1],
         graph=True,
         output_norm=True,
+        conv_weight_step=conv_weight_step,
     )
 
 
