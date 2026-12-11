@@ -1529,6 +1529,7 @@ void DiskTransferManager::StartCleaning() {
                 std::size_t raw_steps = 0;
                 std::size_t repair_candidates = 0;
                 std::optional<std::uint64_t> last_seen_epoch;
+                std::optional<std::uint64_t> last_completed_epoch;
                 bool hit_scan_budget = false;
                 while (keep_scanning) {
                     if (raw_steps >= kMaxRepairFallbackRawSteps || repair_candidates >= kMaxRepairFallbackCandidates) {
@@ -1539,6 +1540,9 @@ void DiskTransferManager::StartCleaning() {
                         candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
                     if (!candidate) break;
                     ++raw_steps;
+                    if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
+                        last_completed_epoch = *last_seen_epoch;
+                    }
                     last_seen_epoch = candidate->last_access_epoch;
                     const auto& index = store.Groups()[candidate->group_id].Index();
                     const BoundaryTree::Node* node = index.BoundaryOf(host_pool, candidate->location);
@@ -1563,8 +1567,12 @@ void DiskTransferManager::StartCleaning() {
                     }
                 }
                 if (!placed) {
-                    if (hit_scan_budget && last_seen_epoch) {
-                        repair_scan_resume_epoch_ = *last_seen_epoch;
+                    if (hit_scan_budget && (last_completed_epoch || last_seen_epoch)) {
+                        // Resume strictly after the last fully scanned epoch so
+                        // remaining entries in a straddling epoch are never
+                        // skipped; fall back to `last_seen_epoch` only when one
+                        // epoch alone consumed the entire budget.
+                        repair_scan_resume_epoch_ = last_completed_epoch ? *last_completed_epoch : *last_seen_epoch;
                     } else {
                         repair_scan_resume_epoch_.reset();
                     }
@@ -1715,6 +1723,7 @@ void DiskTransferManager::StartCleaning() {
                 std::size_t raw_steps = 0;
                 std::size_t repair_candidates = 0;
                 std::optional<std::uint64_t> last_seen_epoch;
+                std::optional<std::uint64_t> last_completed_epoch;
                 bool hit_scan_budget = false;
                 while (keep_scanning) {
                     if (raw_steps >= kMaxRepairFallbackRawSteps || repair_candidates >= kMaxRepairFallbackCandidates) {
@@ -1725,6 +1734,9 @@ void DiskTransferManager::StartCleaning() {
                         candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
                     if (!candidate) break;
                     ++raw_steps;
+                    if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
+                        last_completed_epoch = *last_seen_epoch;
+                    }
                     last_seen_epoch = candidate->last_access_epoch;
                     const auto& index = store.Groups()[candidate->group_id].Index();
                     const BoundaryTree::Node* node = index.BoundaryOf(host_pool, candidate->location);
@@ -1737,10 +1749,10 @@ void DiskTransferManager::StartCleaning() {
                     if (node->OnDisk() && disk_pool != nullptr && index.Contains(*disk_pool, *key)) continue;
                     if (!mayClean(*key)) continue;
                     if (!checked_nodes.insert(make_dedup_key(node, *key)).second) continue;
-                    ++repair_candidates;
 
                     bool handled_as_host_tip = false;
                     if (node_is_host_tip(*node)) {
+                        ++repair_candidates;
                         if (visited_tips.insert(node).second) {
                             auto branch = resolve_branch(*node, /*include_state=*/false);
                             if (branch) {
@@ -1751,7 +1763,8 @@ void DiskTransferManager::StartCleaning() {
                             handled_as_host_tip = true;
                         }
                     }
-                    if (!handled_as_host_tip && keep_scanning) {
+                    if (!handled_as_host_tip && keep_scanning && subtree_has_repair_tip(node)) {
+                        ++repair_candidates;
                         // Repair lost Disk ancestors under a qualifying
                         // Disk-only or Host-clean descendant.
                         while (keep_scanning) {
@@ -1763,8 +1776,8 @@ void DiskTransferManager::StartCleaning() {
                     }
                 }
                 if (!placed) {
-                    if (hit_scan_budget && last_seen_epoch) {
-                        repair_scan_resume_epoch_ = *last_seen_epoch;
+                    if (hit_scan_budget && (last_completed_epoch || last_seen_epoch)) {
+                        repair_scan_resume_epoch_ = last_completed_epoch ? *last_completed_epoch : *last_seen_epoch;
                     } else {
                         repair_scan_resume_epoch_.reset();
                     }

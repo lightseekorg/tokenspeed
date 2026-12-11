@@ -5332,6 +5332,87 @@ TEST(DiskTierTest, LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries) {
         EXPECT_TRUE(repaired) << "repairable dirty ancestor behind " << (older_prompts * 20)
                               << " older Host entries must not starve";
     }
+
+    // Mid-epoch budget cutoff regression: place 16,380 older blocks across
+    // completed epochs, followed by a single straddling epoch of 10 pages
+    // sharing one access epoch where pages 1..9 are already on Disk (plus
+    // Disk-only State) and page 0 (sorted LAST within the epoch by
+    // CacheEvictionCandidates) is dirty on Host at raw position 16,390 >
+    // kMaxRepairFallbackRawSteps (16,384). Resuming from `last_completed_epoch`
+    // must re-enter the straddling epoch and repair page 0 instead of skipping it.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 256;
+        limits.max_write_host_blocks = 256;
+        limits.max_blocks_per_operation = 64;
+        constexpr int kOlderPrompts = 819;  // 819 * 20 = 16,380 KV blocks
+        const std::int32_t kv_parents_needed = (kOlderPrompts * 20 + 31) / 32;
+        const std::int32_t host_parents = kv_parents_needed + kOlderPrompts + 16;
+        DiskTierCache cache(specs, /*disk_parents=*/64, limits, host_parents);
+
+        for (int i = 0; i < kOlderPrompts; ++i) {
+            cache.OnHostOnly(Prompt(20, 20000 + i));
+        }
+
+        // Publish a 10-page chain where all 10 KV pages share one access epoch
+        // `straddle_epoch` on Host (logical_block_index = 0..9, so
+        // CacheEvictionCandidates yields higher-index clean pages 9..6 first at
+        // raw steps 16,381..16,384 and cuts off mid-epoch before dirty page 0).
+        const Prompt straddle_prompt(10, 950000);
+        auto tables = cache.OnDevice(straddle_prompt);
+        cache.coordinator.Free(tables);
+        const auto keys = cache.DeviceKeys(straddle_prompt);  // 10 KV + 1 State
+        ASSERT_EQ(keys.size(), 11u);
+        const std::uint64_t straddle_epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
+        for (std::size_t i = 0; i < 10; ++i) {
+            CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(keys[i].group_id, 0);
+            ASSERT_TRUE(blk);
+            PrefixCacheIndex::CachedBlockMetadata meta{};
+            meta.eviction.last_access_epoch = straddle_epoch;
+            meta.eviction.logical_block_index = static_cast<std::int32_t>(i);
+            meta.eviction.boundary_kind = CacheBoundaryKind::kChunk;
+            meta.max_access_epoch = straddle_epoch;
+            cache.coordinator.Host().CacheHostBlock(blk, keys[i], meta);
+        }
+        {
+            CacheBlockRef sblk = cache.coordinator.Host().AcquireHostBlock(keys[10].group_id, 0);
+            ASSERT_TRUE(sblk);
+            cache.coordinator.Host().CacheHostBlock(sblk, keys[10], std::nullopt);
+        }
+        ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+        // Copy pages 1..9 and State to Disk; evict State from Host (Disk-only
+        // checkpoint) while leaving pages 0..9 on Host (only page 0 is dirty).
+        CopyToDisk(cache, std::span{keys}.subspan(1));
+        cache.EvictFromHost(std::span{keys}.last(1));
+
+        std::int32_t filler_seed = 960000;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, filler_seed++));
+        }
+        ASSERT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        // Tick 1 hits kMaxRepairFallbackRawSteps mid-straddle_epoch before
+        // reaching page 0.
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty())
+            << "tick 1 should hit raw step budget mid-epoch before reaching page 0";
+
+        // Subsequent probes must resume from last_completed_epoch (re-entering
+        // straddle_epoch) and repair page 0 without skipping it.
+        bool repaired = false;
+        for (int tick = 0; tick < 20 && !repaired; ++tick) {
+            cache.disks.StartCleaning();
+            const auto writes = cache.disks.TakeCommands();
+            if (!writes.empty()) {
+                ASSERT_EQ(writes.size(), 1u);
+                cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+                repaired = cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]);
+            }
+        }
+        EXPECT_TRUE(repaired) << "dirty ancestor in tail of straddling epoch must not be skipped on resume";
+    }
 }
 
 }  // namespace
