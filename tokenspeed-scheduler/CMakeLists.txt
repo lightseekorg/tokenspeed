@@ -67,6 +67,8 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/session_registry.cpp
     csrc/cache/coordinator/cache_store.cpp
     csrc/cache/coordinator/gds_planner.cpp
+    csrc/cache/coordinator/gds_profile.cpp
+    csrc/cache/coordinator/gds_rank_worker.cpp
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_tiered.cpp
     csrc/cache/coordinator/recovery_index.cpp
@@ -238,6 +240,10 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)
     target_compile_definitions(tokenspeed_scheduler_gds_benchmark PRIVATE TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK)
+
+    add_executable(tokenspeed_scheduler_gds_intervals_benchmark tests/cpp/benchmark_gds_intervals.cpp)
+    target_link_libraries(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE csrc tests/cpp)
 
     add_executable(tokenspeed_scheduler_hybrid_policy_benchmark tests/cpp/benchmark_hybrid_policy.cpp)
     target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
