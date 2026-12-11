@@ -1342,6 +1342,18 @@ def gluon_dsv41_index_grouped_gfx950(
     width,
     tiles_per_cta,
 ):
+    """Score up to 6 consecutive query rows against the paged FP4 index cache.
+
+    Program (g, s) scores rows 6g..6g+5 over tiles s * tiles_per_cta onward,
+    each of 64 keys. q, q_scales and weights are the packed queries and head
+    weights; visible gives each row's visible key count; page_table maps a
+    row's logical pages to cache pages. Consecutive rows with one request id
+    in the group share the first such row's page table, so each key tile is
+    read once for all of them. Rows past rows, with no visible key, or at a
+    different request id are not scored with another row's table. The kernel
+    stores logits[row, key] for every key below the row's visible count and
+    writes nothing else.
+    """
     first_row = gl.program_id(0) * _GROUP_ROWS
     split = gl.program_id(1)
     layouts: gl.constexpr = _group_layouts()
@@ -1609,6 +1621,16 @@ def gluon_dsv41_index_candidates_gfx950(
     tiles,
     tiles_per_cta,
 ):
+    """Score each query row's candidate blocks against the paged FP4 index cache.
+
+    Program (r, s) scores row r over candidate tiles s * tiles_per_cta onward.
+    A tile is 8 consecutive entries of the row's candidates (blocks of 8
+    keys), so logits[r, 64 * t + 8 * j + k] is key k of block candidates[r,
+    8 * t + j]. A block that is negative, outside the page table, or at or past
+    the row's visible count scores -inf. q, q_scales and weights are the packed
+    queries and head weights; the kernel writes the logits of every tile of
+    the row and nothing else.
+    """
     # One query row a CTA over a run of its candidate tiles (8 blocks of 8 keys).
     # Keys are copied to LDS two tiles ahead; a tile's page ids are read two
     # tiles before its copy and its block ids two tiles before that, so the
@@ -1822,7 +1844,8 @@ def dsv41_index_logits_gfx950(
         score_chunk_size: Positive multiple-of-eight upper bound on rows per CTA.
         request_ids: Optional contiguous int32 [T]. Consecutive equal IDs mark
             rows of one request with the same page table; Full scoring then
-            reads each page once for all of them.
+            reads each page once for the rows of a six-row group that share
+            an ID.
 
     Returns:
         None. ``logits`` is mutated in place.
