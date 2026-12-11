@@ -34,6 +34,7 @@ Adapted from sglang's `fused_kv_materialize.py`. Provides two variants:
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.dflash.ascend import dflash_kv_scatter_npu
 
 from tokenspeed.runtime.utils.triton import tl, triton
 
@@ -240,10 +241,30 @@ def _fused_norm_rope_stacked_scatter(
 
     kv_size = num_kv_heads * head_dim
     half_rotary_dim = rotary_dim // 2
-    BLOCK_HD = triton.next_power_of_2(head_dim)
     k_ptrs, v_ptrs, geometry = _get_kv_buffer_ptrs(k_buffers, v_buffers)
 
     is_fp8 = k_buffers[0].dtype == torch.float8_e4m3fn
+    if kv.device.type == "npu":
+        # Bypass select_kernel: DFlash stacked-context multi-layer KV scatter
+        # dispatches to an AscendC op re-exported by tokenspeed_kernel.ops.dflash.ascend.
+        dflash_kv_scatter_npu(
+            kv,
+            k_norm_weight,
+            eps,
+            cos_sin_cache,
+            positions,
+            loc,
+            k_ptrs,
+            v_ptrs,
+            geometry,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            k_buffers[0].dtype,
+        )
+        return
+
+    BLOCK_HD = triton.next_power_of_2(head_dim)
 
     _fused_norm_rope_scatter_kernel[(total_ctx, num_kv_heads, n_layers)](
         kv,

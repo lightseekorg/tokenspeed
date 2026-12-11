@@ -99,9 +99,13 @@ def test_public_argument_defaults():
         assert fn.__doc__, name
         for parameter in inspect.signature(fn).parameters.values():
             if (name, parameter.name) in {
+                ("decode_rows", "cache_addresses"),
+                ("decode_window", "rope_positions"),
+                ("index_logit_rows", "budget_bytes"),
                 ("index_topk", "index_metadata"),
                 ("index_topk", "slots"),
                 ("index_query_rope_quant", "num_live_rows"),
+                ("new_index_metadata", "immutable_index_k"),
                 ("selected_attention_fp8", "out"),
                 ("prefill_workspace_rows", "rope_io"),
                 ("swa_rope_scatter", "prefill_counts"),

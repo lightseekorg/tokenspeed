@@ -48,6 +48,22 @@ if current_platform().is_ascend_950 and has_optional_package("deep_gemm"):
     )(ImportRef(_module, "ascend_deepgemm_bf16_linear_fp32"))
     _operands = format_signatures(("x", "weight"), "dense", {torch.float8_e4m3fn})
 
+    register_kernel(
+        "gemm",
+        "grouped_fp8_output_projection",
+        name="deepgemm_ascend_grouped_fp8_output_projection",
+        solution="deepgemm",
+        capability=_ascend,
+        signatures=_operands,
+        traits={
+            "groups": frozenset({8}),
+            "rank": frozenset({1024}),
+            "width": frozenset({4096}),
+            "hidden": frozenset({5120}),
+        },
+        priority=Priority.SPECIALIZED,
+    )(ImportRef(_module, "deepgemm_ascend_grouped_fp8_output_projection"))
+
     for mode, preprocessor in (
         ("grouped_fp8_projection", "grouped_weight_scales"),
         ("grouped_fp8_projection_fp8", "grouped_weight_scales"),

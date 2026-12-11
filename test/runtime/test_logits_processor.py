@@ -2077,6 +2077,7 @@ def test_finish_logits_preserves_dp_rows(monkeypatch, local_dp_rows):
         None,
         local_dp_rows=local_dp_rows,
         require_full_vocab=True,
+        is_decode=False,
     )
     expected = torch.cat((logits, logits + 100), dim=1)
     if local_dp_rows is not None:

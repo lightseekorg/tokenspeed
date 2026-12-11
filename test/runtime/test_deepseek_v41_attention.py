@@ -893,6 +893,88 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
 
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("release", [False, True], ids=["reload", "release_resume"])
+def test_dense_projection_scale_reload_replays_gemm(release, monkeypatch):
+    from tokenspeed_kernel.ops.gemm import (
+        fp8_projection,
+        quantize_grouped_fp8_projection_input,
+    )
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if release:
+        if os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1":
+            pytest.skip("requires an exclusively assigned Ascend memory saver")
+        pytest.importorskip("torch_npu_memory_saver")
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", release)
+    config = _config()
+    # The joint Q/KV projection requires N % 64 == 0 on Ascend.
+    config.q_lora_rank = 64
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            0,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.0.attn",
+            aux_stream=None,
+        )
+    layer = attn.wq_a_wkv
+    method = layer.quant_method
+    saver = TorchMemorySaverAdapter.create(release, device="npu")
+    with torch.no_grad():
+        layer.weight.fill_(1)
+        layer.weight_scale_inv.fill_(127)
+        # Mirror WeightLoader's outer region during the initial post-load hook.
+        # A second nested allocation scope fails on NPU memory saver.
+        with saver.region(tag="weights", enable_cpu_backup=True):
+            method.prepare_weight_scales(layer)
+        cached = method.projection_weight_scales
+        rows, width = layer.weight.shape
+        assert cached.stride() == (1, rows)
+        address = cached.data_ptr()
+        x = torch.ones((3, 1, width), dtype=torch.bfloat16, device="npu")
+        codes, sf = quantize_grouped_fp8_projection_input(x)
+        codes, sf = codes.squeeze(1), sf.squeeze(1)
+
+        def project():
+            return fp8_projection(
+                codes, sf, layer.weight, cached, None, plan=method.fp8_projection_plan
+            )
+
+        project()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            result = project()
+        try:
+            for exponent in (126, 128):
+                layer.weight_scale_inv.data = torch.full_like(
+                    layer.weight_scale_inv, exponent
+                )
+                method.prepare_weight_scales(layer)
+                assert method.projection_weight_scales.data_ptr() == address
+                if release:
+                    torch.npu.synchronize()
+                    saver.pause("weights")
+                    (region,) = (
+                        block
+                        for block in saver.stats()["blocks"]
+                        if 0 <= address - int(block["ptr"], 16) < block["aligned_bytes"]
+                    )
+                    assert region["backup_valid"] and not region["physical_live"]
+                    saver.resume("weights")
+                graph.replay()
+                expected = torch.full(
+                    (3, rows), width * 2.0 ** (exponent - 127), dtype=torch.bfloat16
+                )
+                torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+        finally:
+            if release:
+                saver.resume()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
 @pytest.mark.parametrize("layer_id", [0, 24])
 def test_standalone_query_refreshes_scales_without_a_joint_projection(layer_id):
     config = _config()

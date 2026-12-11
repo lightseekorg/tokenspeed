@@ -947,6 +947,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return result;
     }
 
+    let mut pd_shutdown = pd::Shutdown::default();
     let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
@@ -971,7 +972,13 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                                 &metrics.labels.app_key,
                             ))
                         });
-                let peers = pd::start(py, &bootstrap, outbox.get(), transfer_metrics)?;
+                let peers = pd::start(
+                    py,
+                    &bootstrap,
+                    outbox.get(),
+                    &mut pd_shutdown,
+                    transfer_metrics,
+                )?;
                 let role = peers.role;
                 let mut config = HostConfig::from_python(
                     &python_config,
@@ -1290,6 +1297,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
+            pd_shutdown.wait();
             if ts_mooncake::teardown_failed() {
                 tracing::warn!(
                     "Mooncake native unregister failed during teardown; affected registrations were quarantined"
@@ -1304,6 +1312,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
+        pd_shutdown.wait();
         if ts_mooncake::teardown_failed() {
             tracing::warn!(
                 "Mooncake native unregister failed during teardown; affected registrations were quarantined"
