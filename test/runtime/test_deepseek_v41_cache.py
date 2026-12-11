@@ -7373,3 +7373,49 @@ def test_native_reindex_releases_forward_scratch_and_replays_after_resume():
             torch.testing.assert_close(host(result), expected, rtol=0, atol=0)
     finally:
         saver.resume()
+
+
+@pytest.mark.parametrize("rank", [0, 1, 7])
+def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=rank, device="cpu"
+    )
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    first = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert (
+        backend._swa_query_plan(
+            meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+        )
+        is first
+    )
+    torch.testing.assert_close(first.positions, meta.positions[shard.local_row_ids])
+    # Empty owners retain request histories so all ranks join KVP collectives.
+    assert len(first.requests) == 1
+    assert first.requests[0].current_rows == slice(0, 4)
+    other_shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=(rank + 1) % 8, device="cpu"
+    )
+    other = backend._swa_query_plan(
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=other_shard,
+    )
+    assert other is not first
+    torch.testing.assert_close(
+        other.positions, meta.positions[other_shard.local_row_ids]
+    )
+    old_slots = first.requests[0].prefix_slots.clone()
+    tables[SWA][0, :2] = torch.tensor([3, 4])
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    refreshed = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert refreshed is not first
+    assert not torch.equal(old_slots, refreshed.requests[0].prefix_slots)
