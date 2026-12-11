@@ -18,15 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""JIT module of the stand-alone trtllm-gen MXFP4 SiTU FC1.
+"""JIT module of the fused MoE's stand-alone trtllm-gen MXFP4 SiTU FC1 and FC2.
 
 It reuses the stock TRT-LLM MoE JIT spec (flags, includes, the batched-GEMM
 runner and its support sources) with ``trtllm_mxfp4_situ_fc1.cu`` as its
-launcher, so a caller can run the fused MoE's FC1 cubin by its config index
-and feed another FC2.
+launcher, so a caller can run the fused MoE's FC1 cubin by its config index,
+feed another FC2, and query or launch the FC2 config that FC2 must match.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 
@@ -43,8 +43,31 @@ _RUNNER_SOURCES = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class Fc2Config:
+    """What a replacement for one trtllm-gen FC2 config must reproduce.
+
+    Attributes:
+        input_scale_layout: Layout ("8x4", "128x4", ...) of the MXFP8 input's scales.
+        mma_k: K of each block-scaled MMA instruction.
+        k_slices: CTAs that split K (split-K slices or a K-split cluster); 1 when one
+            CTA accumulates all of K in order.
+    """
+
+    input_scale_layout: str
+    mma_k: int
+    k_slices: int
+
+
 def load_mxfp4_situ_fc1_module(device: torch.device):
-    """Compile and load on first use, before CUDA graph capture."""
+    """Compile (first use only, before CUDA graph capture) and load the module.
+
+    Args:
+        device: CUDA device whose capability selects the cubin family.
+
+    Returns:
+        The TVM-FFI module.
+    """
     return _load(torch.cuda.get_device_capability(device))
 
 
@@ -59,7 +82,7 @@ def _load(capability):
         raise RuntimeError("Unsupported FlashInfer TRT-LLM JIT source list")
     spec = replace(
         spec,
-        name=f"tokenspeed_trtllm_mxfp4_situ_fc1_sm{capability[0]}{capability[1]}_v2",
+        name=f"tokenspeed_trtllm_mxfp4_situ_fc1_sm{capability[0]}{capability[1]}_v3",
         sources=[*sources, Path(__file__).resolve().with_suffix(".cu")],
     )
     module = spec.build_and_load()
@@ -69,24 +92,44 @@ def _load(capability):
 
 
 @cache
-def fc2_input_scale_layout(tile: int, fc2_config: int, device_index: int) -> str:
-    """Scale layout ("8x4", "128x4", ...) the trtllm-gen FC2 config reads its MXFP8 input in."""
-    return str(
-        load_mxfp4_situ_fc1_module(
-            torch.device("cuda", device_index)
-        ).mxfp4_fc2_input_sf_layout(tile, fc2_config)
+def fc2_config(tile: int, config: int, device_index: int) -> Fc2Config:
+    """Describe a trtllm-gen MXFP4 FC2 config.
+
+    Args:
+        tile: Route tile rows of the config.
+        config: Batched-GEMM config index.
+        device_index: CUDA device the config runs on.
+
+    Returns:
+        Its input scale layout, MMA K and K slices.
+    """
+    module = load_mxfp4_situ_fc1_module(torch.device("cuda", device_index))
+    mma_k, split_k, cluster_z = (int(v) for v in module.mxfp4_gemm_config_k(config))
+    return Fc2Config(
+        input_scale_layout=str(module.mxfp4_fc2_input_sf_layout(tile, config)),
+        mma_k=mma_k,
+        k_slices=max(split_k, cluster_z),
     )
 
 
 @cache
-def fc2_mma_k(fc2_config: int, device_index: int) -> int:
-    """K of each block-scaled MMA instruction the trtllm-gen FC2 config issues."""
+def gemm_config_name(config: int, device_index: int) -> str:
+    """Name the kernel function of a batched-GEMM config.
+
+    Args:
+        config: Batched-GEMM config index.
+        device_index: CUDA device the config runs on.
+
+    Returns:
+        The cubin function name the config launches.
+    """
     module = load_mxfp4_situ_fc1_module(torch.device("cuda", device_index))
-    return int(module.mxfp4_fc2_mma_k(fc2_config))
+    return str(module.mxfp4_gemm_config_name(config))
 
 
 @cache
-def fc1_workspace_bytes(
+def situ_workspace_bytes(
+    gemm: int,
     tile: int,
     hidden: int,
     intermediate: int,
@@ -96,11 +139,26 @@ def fc1_workspace_bytes(
     config: int,
     device_index: int,
 ) -> int:
-    """Scratch bytes of one FC1 launch geometry."""
+    """Size the scratch of one FC1 (``gemm`` 1) or FC2 (``gemm`` 2) launch.
+
+    Args:
+        gemm: 1 for the SiTU FC1, 2 for the FC2.
+        tile: Route tile rows.
+        hidden: Model hidden size.
+        intermediate: Expert intermediate size per partition.
+        experts: Local experts.
+        tokens: Tokens of the call.
+        top_k: Experts per token.
+        config: Batched-GEMM config index.
+        device_index: CUDA device of the launch.
+
+    Returns:
+        Workspace bytes (0 when the config needs none).
+    """
     module = load_mxfp4_situ_fc1_module(torch.device("cuda", device_index))
     return int(
-        module.mxfp4_situ_fc1_workspace(
-            tile, hidden, intermediate, experts, tokens, top_k, config
+        module.mxfp4_situ_workspace(
+            gemm, tile, hidden, intermediate, experts, tokens, top_k, config
         )
     )
 
@@ -123,10 +181,20 @@ def launch_mxfp4_situ_fc1(
 ) -> None:
     """Write permuted MXFP8 FC1 rows and their scales for populated routing metadata.
 
-    ``x``/``x_scale`` are the MoE's MXFP8 input and its scales, ``weights`` the
-    shuffled [E, 2I, H/2] E2M1 W13 with its block scales, ``alpha``/``beta``
-    the per-expert SiTU parameters, and ``routing`` a filled trtllm-gen routing
-    slot whose tile matches ``config``.
+    Args:
+        x: [tokens, hidden] MXFP8 MoE input.
+        x_scale: Its block scales.
+        weights: Shuffled [experts, 2I, hidden / 2] E2M1 W13.
+        weight_scales: Their block scales.
+        alpha: Per-expert SiTU alpha.
+        beta: Per-expert SiTU beta.
+        output: [rows, I] MXFP8 FC1 output in permuted route order.
+        output_scales: Its R8c4 or R128c4 scales, as ``config`` writes them.
+        routing: Filled trtllm-gen routing slot whose tile matches ``config``.
+        workspace: Scratch of ``situ_workspace_bytes(1, ...)`` bytes.
+        top_k: Experts per token.
+        config: Batched-GEMM config index of the FC1.
+        enable_pdl: Launch as a programmatic dependent.
     """
     load_mxfp4_situ_fc1_module(x.device).mxfp4_situ_fc1(
         x,
@@ -147,4 +215,58 @@ def launch_mxfp4_situ_fc1(
         top_k,
         config,
         enable_pdl,
+    )
+
+
+def launch_mxfp4_fc2(
+    *,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    weights: torch.Tensor,
+    weight_scales: torch.Tensor,
+    output: torch.Tensor,
+    tile_expert: torch.Tensor,
+    tile_limit: torch.Tensor,
+    num_tiles: torch.Tensor,
+    num_padded: torch.Tensor,
+    workspace: torch.Tensor,
+    tile: int,
+    tokens: int,
+    top_k: int,
+    config: int,
+) -> None:
+    """Run the trtllm-gen FC2 config alone on permuted FC1 rows.
+
+    Args:
+        x: [rows, I] MXFP8 FC1 output in permuted route order.
+        x_scale: Its scales in the config's input scale layout.
+        weights: Shuffled [experts, hidden, I / 2] E2M1 W2.
+        weight_scales: Their block scales.
+        output: [rows, hidden] BF16 output.
+        tile_expert: int32 local expert of each ``tile``-row route tile.
+        tile_limit: int32 exclusive row limit of each route tile.
+        num_tiles: int32 [1] count of route tiles.
+        num_padded: int32 [1] padded routed rows.
+        workspace: Scratch of ``situ_workspace_bytes(2, ...)`` bytes.
+        tile: Route tile rows of ``config``.
+        tokens: Tokens of the routed call.
+        top_k: Experts per token.
+        config: Batched-GEMM config index of the FC2.
+    """
+    load_mxfp4_situ_fc1_module(x.device).mxfp4_fc2(
+        x,
+        x_scale,
+        weights,
+        weight_scales,
+        output,
+        num_tiles,
+        num_padded,
+        tile_expert,
+        tile_limit,
+        workspace,
+        tokens,
+        tile,
+        top_k,
+        config,
+        False,
     )

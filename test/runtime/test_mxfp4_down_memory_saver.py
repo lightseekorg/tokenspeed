@@ -44,11 +44,12 @@ NUM_EXPERTS, TOP_K, HIDDEN, ISPP, TOKENS = 32, 8, 512, 384, 40
 def _check_mxfp4_down_release() -> None:
     """Verify the split FC1 + FC2 routed experts across repeated release cycles.
 
-    Tunes the trtllm-gen tactic, runs the deferred-finalize experts eagerly
-    (which takes the registered down kernel) and captures them in a CUDA graph,
-    then runs two memory-saver pause/resume cycles. Each cycle asserts zero
-    ordinary CUDA allocator occupancy after release, preserved weight pointers
-    and bytes after resume, and bitwise-equal eager and graph-replay outputs.
+    Tunes the trtllm-gen tactic, runs the deferred-finalize experts eagerly and
+    captures them in a CUDA graph, asserting the registered down kernel runs in
+    both, then runs two memory-saver pause/resume cycles. Each cycle asserts
+    zero ordinary CUDA allocator occupancy after release, preserved weight
+    pointers and bytes after resume, and bitwise-equal eager and graph-replay
+    outputs.
     """
     from tokenspeed_kernel.ops import tuning
     from tokenspeed_kernel.ops.moe.flashinfer import (
@@ -108,11 +109,15 @@ def _check_mxfp4_down_release() -> None:
 
     with tuning.autotune(tune_mode=True, tuning_buckets=None, round_up=None):
         run()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        expected = run()
-        torch.cuda.synchronize()
-    names = {event.name for event in prof.events() if event.device_type.name == "CUDA"}
-    assert any("Mxfp4DownKernel" in name for name in names), names
+
+    def launched(fn) -> set[str]:
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            fn()
+            torch.cuda.synchronize()
+        return {e.name for e in prof.events() if e.device_type.name == "CUDA"}
+
+    expected = run()
+    assert any("Mxfp4DownKernel" in name for name in launched(run))
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -139,6 +144,7 @@ def _check_mxfp4_down_release() -> None:
         return captured[0][captured[2].flatten().long()].cpu()
 
     assert torch.equal(replayed().view(torch.int16), expected.view(torch.int16))
+    assert any("Mxfp4DownKernel" in name for name in launched(replayed))
     tensors = [p for p in w.parameters()] + [x, ids, weights]
     for cycle in range(2):
         torch.cuda.synchronize()

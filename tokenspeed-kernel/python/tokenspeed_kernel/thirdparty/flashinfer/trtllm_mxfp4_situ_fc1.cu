@@ -18,8 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Stand-alone trtllm-gen MXFP4 SiTU FC1 of the fused MoE: the same runner options
-// and cubins as FlashInfer's PermuteGemm1, launched with a caller-chosen config.
+// The fused MoE's trtllm-gen MXFP4 SiTU FC1 and FC2 runners (FlashInfer's options and cubins) by config index.
 
 #include <map>
 #include <memory>
@@ -80,15 +79,45 @@ tvm::ffi::String mxfp4_fc2_input_sf_layout(int64_t tile, int64_t config) {
   return tvm::ffi::String(btg::sfLayoutToString(runner(2, tile).getSfLayoutB(static_cast<int32_t>(config))));
 }
 
-int64_t mxfp4_fc2_mma_k(int64_t config) {
-  return batchedGemm::batchedGemm::BatchedGemmInterface().getBatchedGemmConfigs()[config].mOptions.mMmaK;
+static auto const& gemm_config(int64_t config) {
+  batchedGemm::batchedGemm::BatchedGemmInterface bmm;
+  TVM_FFI_ICHECK(config >= 0 && config < static_cast<int64_t>(bmm.getNumBatchedGemmConfigs()));
+  return bmm.getBatchedGemmConfigs()[config];
 }
 
-int64_t mxfp4_situ_fc1_workspace(int64_t tile, int64_t hidden, int64_t intermediate, int64_t experts,
-                                 int64_t tokens, int64_t top_k, int64_t config) {
-  return static_cast<int64_t>(runner(1, tile).getWorkspaceSizeInBytes(
-      tokens, 2 * intermediate, hidden, {}, tokens, experts, max_ctas(tokens, top_k, experts, tile),
-      static_cast<int32_t>(config)));
+tvm::ffi::String mxfp4_gemm_config_name(int64_t config) {
+  return tvm::ffi::String(gemm_config(config).mFunctionName);
+}
+
+// MMA K, split-K slices and cluster Z (K-split CTAs) of a batched-GEMM config.
+tvm::ffi::Array<int64_t> mxfp4_gemm_config_k(int64_t config) {
+  auto const& options = gemm_config(config).mOptions;
+  return {options.mMmaK, options.mNumSlicesForSplitK, options.mClusterDimZ};
+}
+
+tvm::ffi::Array<int64_t> mxfp4_fc2_tile_configs(int64_t tile) {
+  auto const passing = runner(2, tile).getPassingConfigIndices();
+  return tvm::ffi::Array<int64_t>(passing.begin(), passing.end());
+}
+
+// The tile's FC2 configs valid for a call shape; empty when none is.
+tvm::ffi::Array<int64_t> mxfp4_fc2_valid_configs(int64_t tile, int64_t hidden, int64_t intermediate,
+                                                 int64_t experts, int64_t tokens, int64_t top_k) {
+  try {
+    auto const valid = runner(2, tile).getValidConfigIndices(tokens, hidden, intermediate, {}, tokens, experts,
+                                                             max_ctas(tokens, top_k, experts, tile));
+    return tvm::ffi::Array<int64_t>(valid.begin(), valid.end());
+  } catch (tensorrt_llm::kernels::NoValidConfigError const&) {
+    return {};
+  }
+}
+
+// Gemm 1: [tokens, hidden] x [2I, hidden] -> I; gemm 2: [rows, I] x [hidden, I] -> hidden.
+int64_t mxfp4_situ_workspace(int64_t gemm, int64_t tile, int64_t hidden, int64_t intermediate,
+                             int64_t experts, int64_t tokens, int64_t top_k, int64_t config) {
+  int64_t const n = gemm == 1 ? 2 * intermediate : hidden, k = gemm == 1 ? hidden : intermediate;
+  return static_cast<int64_t>(runner(gemm, tile).getWorkspaceSizeInBytes(
+      tokens, n, k, {}, tokens, experts, max_ctas(tokens, top_k, experts, tile), static_cast<int32_t>(config)));
 }
 
 void mxfp4_situ_fc1(TensorView x, TensorView x_scale, TensorView w, TensorView w_scale, TensorView alpha,
@@ -112,6 +141,26 @@ void mxfp4_situ_fc1(TensorView x, TensorView x_scale, TensorView w, TensorView w
       x.device().device_id, static_cast<int32_t>(config), enable_pdl);
 }
 
+// The trtllm-gen FC2 alone on FC1 rows: the reference a registered down projection must match bit for bit.
+void mxfp4_fc2(TensorView x, TensorView x_scale, TensorView w, TensorView w_scale, TensorView out,
+               TensorView num_ctas, TensorView num_padded, TensorView cta_expert, TensorView cta_limit,
+               TensorView workspace, int64_t tokens, int64_t tile, int64_t top_k, int64_t config, bool enable_pdl) {
+  int64_t const experts = w.size(0), hidden = w.size(1), intermediate = 2 * w.size(2);
+  TVM_FFI_ICHECK_EQ(x.size(1), intermediate);
+  TVM_FFI_ICHECK_EQ(out.size(1), hidden);
+  ffi::CUDADeviceGuard guard(x.device().device_id);
+  runner(2, tile).run(
+      tokens, hidden, intermediate, {}, tokens, experts, max_ctas(tokens, top_k, experts, tile), x.data_ptr(),
+      x_scale.data_ptr(), w.data_ptr(), w_scale.data_ptr(), /* perTokensSfA */ nullptr,
+      /* perTokensSfB */ nullptr, /* scaleC */ nullptr, /* scaleGateC */ nullptr, /* bias */ nullptr,
+      /* alpha */ nullptr, /* beta */ nullptr, /* clampLimit */ nullptr, out.data_ptr(), /* outSfC */ nullptr,
+      /* routeMap */ nullptr, static_cast<int32_t const*>(num_padded.data_ptr()),
+      static_cast<int32_t const*>(cta_expert.data_ptr()), static_cast<int32_t const*>(cta_limit.data_ptr()),
+      static_cast<int32_t const*>(num_ctas.data_ptr()), /* permutedIdxToBiasRowIdx */ nullptr,
+      workspace.data_ptr(), get_stream(x.device()), x.device().device_id, static_cast<int32_t>(config),
+      enable_pdl);
+}
+
 namespace flashinfer {
 namespace trtllm_cubin_loader {
 #include <flashinfer/cubin_loader.h>
@@ -119,6 +168,10 @@ namespace trtllm_cubin_loader {
 }  // namespace flashinfer
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_input_sf_layout, mxfp4_fc2_input_sf_layout);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_mma_k, mxfp4_fc2_mma_k);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_situ_fc1_workspace, mxfp4_situ_fc1_workspace);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_gemm_config_name, mxfp4_gemm_config_name);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_gemm_config_k, mxfp4_gemm_config_k);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_tile_configs, mxfp4_fc2_tile_configs);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2_valid_configs, mxfp4_fc2_valid_configs);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_situ_workspace, mxfp4_situ_workspace);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_fc2, mxfp4_fc2);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mxfp4_situ_fc1, mxfp4_situ_fc1);

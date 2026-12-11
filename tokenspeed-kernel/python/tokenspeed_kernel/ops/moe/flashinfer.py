@@ -2013,10 +2013,9 @@ if platform.is_nvidia:
         trtllm_fp4_block_scale_routed_moe as tokenspeed_trtllm_fp4_block_scale_routed_moe,
     )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
-        fc1_workspace_bytes,
-        fc2_input_scale_layout,
-        fc2_mma_k,
+        fc2_config,
         launch_mxfp4_situ_fc1,
+        situ_workspace_bytes,
     )
 
     def _get_device_permute_indices(
@@ -2602,17 +2601,40 @@ if platform.is_nvidia:
         tile: int,
         activation_type: int,
     ) -> _Mxfp4DownPlan | None:
-        """The FC2 plan when a registered down kernel serves this tuned body.
+        """Plan the split FC1 + registered FC2 for this tuned body, if one serves it.
 
         The routed MXFP4 SiTU experts then run the tuned trtllm-gen FC1 alone
         and a registered FC2 on its output (``_run_mxfp4_situ_down``).
+
+        Args:
+            w: The MoE layer with MXFP4 SiTU weights.
+            x: MXFP8 MoE input.
+            hidden_states_scale: Its block scales.
+            topk: Precomputed (ids, weights) routing.
+            tile: Route tile rows of the routing slot.
+            activation_type: FlashInfer activation type of the layer.
+
+        Returns:
+            The kernel and the configs it follows, or ``None`` to keep the fused call.
         """
-        if activation_type != ActivationType.Situ:
+        extras = ("w13_weight_bias", "w2_weight_bias", "gemm1_clamp_limit")
+        if activation_type != ActivationType.Situ or any(
+            getattr(w, name, None) is not None for name in extras
+        ):
             return None
+        intermediate = getattr(w, "intermediate_size_per_partition")
+        traits = {"route_tile": tile, "ispp": intermediate, "hidden": x.shape[1]}
         signature = format_signature(x=dense_tensor_format(torch.float8_e4m3fn))
-        specs = KernelRegistry.get().get_for_operator(
-            "moe", "mxfp4_down", platform=current_platform(), format_signature=signature
-        )
+        specs = [
+            spec
+            for spec in KernelRegistry.get().get_for_operator(
+                "moe",
+                "mxfp4_down",
+                platform=current_platform(),
+                format_signature=signature,
+            )
+            if spec_matches_traits(spec, traits)
+        ]
         if not specs:
             return None
         num_experts, local_experts, _ = _local_expert_range(w)
@@ -2624,27 +2646,26 @@ if platform.is_nvidia:
             w.w13_weight_scale.view(torch.float8_e4m3fn),
             num_experts,
             getattr(w, "top_k"),
-            getattr(w, "intermediate_size_per_partition"),
+            intermediate,
             local_experts,
             do_finalize=False,
             activation_type=activation_type,
             tune_max_num_tokens=get_autotune_max_num_tokens(),
         )
-        if configs is None or configs[0] != tile:
+        if configs is None or configs.tile_n != tile:
             return None
-        _, fc1_config, fc2_config = configs
-        traits = {
-            "route_tile": tile,
-            "input_scale_layout": fc2_input_scale_layout(
-                tile, fc2_config, x.device.index
-            ),
+        fc2 = fc2_config(tile, configs.fc2_config, x.device.index)
+        traits |= {
+            "block_scale_layout": fc2.input_scale_layout,
+            "mma_k": fc2.mma_k,
+            "k_slices": fc2.k_slices,
         }
         if not any(spec_matches_traits(spec, traits) for spec in specs):
             return None
         return _Mxfp4DownPlan(
             down=select_kernel("moe", "mxfp4_down", signature, traits=traits),
-            fc1_config=fc1_config,
-            mma_k=fc2_mma_k(fc2_config, x.device.index),
+            fc1_config=configs.fc1_config,
+            mma_k=fc2.mma_k,
         )
 
     def _run_mxfp4_situ_down(
@@ -2674,7 +2695,8 @@ if platform.is_nvidia:
         fc2_out = x.new_empty((fc2_rows, hidden), dtype=torch.bfloat16)
         workspace = x.new_empty(
             (
-                fc1_workspace_bytes(
+                situ_workspace_bytes(
+                    1,
                     tile,
                     x.shape[1],
                     intermediate,

@@ -191,9 +191,15 @@ trtllm_nvfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignor
     ),
     signatures=format_signatures("x", "dense", {torch.float8_e4m3fn}),
     traits={
-        # The trtllm-gen decode route tiles; larger ones are prefill tiles.
+        # The trtllm-gen route tiles of up to 64 rows, whose FC1 writes R8c4 scales.
         "route_tile": frozenset({8, 16, 32, 64}),
-        "input_scale_layout": frozenset({"8x4"}),
+        "block_scale_layout": frozenset({"8x4"}),
+        # One CTA accumulates all of K in order, as the native FC2 must for bit identity.
+        "mma_k": frozenset({32, 64}),
+        "k_slices": frozenset({1}),
+        # 128-row hidden tiles and 128-wide K stages.
+        "hidden_alignment": frozenset({128}),
+        "ispp_alignment": frozenset({128}),
     },
     priority=Priority.SPECIALIZED,
 )
