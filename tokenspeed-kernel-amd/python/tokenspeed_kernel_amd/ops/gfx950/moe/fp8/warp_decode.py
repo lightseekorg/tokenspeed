@@ -210,7 +210,16 @@ def _packed_stage2(
     else:
         row_mask = rows < D
     scale_d = (block_d * BLOCK_D) // 128
-    acc = gl.zeros([BLOCK_D], gl.float32, d_layout)
+    if USE_FIXED_PACKED:
+        # Exchange the eight wave partials once, then keep each dot in the
+        # lanes that reduce it. The lane XOR4/XOR2/XOR1 and route order stay fixed.
+        reduction: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [8, 8], [1, NUM_WARPS], [0, 1]
+        )
+        reduced_rows: gl.constexpr = gl.SliceLayout(0, reduction)
+    else:
+        reduced_rows: gl.constexpr = d_layout
+    acc = gl.zeros([BLOCK_D], gl.float32, reduced_rows)
     for slot in range(0, top_k):
         expert = (
             gl.load(ids_ptr + token * stride_tit + slot * stride_tis) - expert_start
@@ -247,8 +256,13 @@ def _packed_stage2(
                 weight * scale[:, None, None] * activation[:, None, :], axis=2
             )
         # Reduce before weighting each route, retaining the original route order.
+        if USE_FIXED_PACKED:
+            partial = gl.convert_layout(partial, reduction)
         dot = gl.sum(partial, axis=0)
         acc += probability * dot
+    if USE_FIXED_PACKED:
+        rows = gl.convert_layout(rows, reduced_rows)
+        row_mask = gl.convert_layout(row_mask, reduced_rows)
     gl.store(
         out_ptr + token * stride_om + rows * stride_od,
         acc.to(out_ptr.dtype.element_ty),
