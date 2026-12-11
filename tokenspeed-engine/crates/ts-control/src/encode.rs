@@ -1149,7 +1149,9 @@ mod tests {
         // A regression must fail this test rather than hang its test process.
         interrupt.shutdown();
         worker.join().unwrap();
-        let error = result.expect("encode exchange exceeded its budget").unwrap_err();
+        let error = result
+            .expect("encode exchange exceeded its budget")
+            .unwrap_err();
         assert!(matches!(
             error,
             EncodeError::Collective(ts_collective::Error::OperationTimeout(_))
