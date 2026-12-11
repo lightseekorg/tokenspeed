@@ -30,7 +30,7 @@ from __future__ import annotations
 import functools
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, tl, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 __all__ = [
     "dsv41_index_logits_gfx950",
@@ -1267,17 +1267,17 @@ def _group_issue(cache, page, num_pages, page_stride_bytes, values, scales, valu
     rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, value_layout))[:, None]
     dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, value_layout))[None, :]
     # Nontemporal: a decode CTA reads its request's keys once.
-    cdna4_async_copy.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         values, base, rows * _PACKED_DIM + dims, cache_modifier=".cg"
     )
     scale_rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, scale_layout))[
         :, None
     ]
     groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, scale_layout))[None, :]
-    cdna4_async_copy.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         scales, base, _GROUP_TILE * _PACKED_DIM + scale_rows * _SCALE_DIM + groups
     )
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -1432,7 +1432,7 @@ def gluon_dsv41_index_grouped_gfx950(
                                 group, keys, live, ok, logits, first_row, positions,
                                 logits_stride, width, mfma, True,
                             )  # fmt: skip
-            cdna4_async_copy.wait_group(0)
+            gl.amd.cdna4.async_copy.wait_group(0)
 
 
 def _group_slots(device):
@@ -1525,14 +1525,18 @@ def _cand_issue(cache, value_page, value_within, scale_page, scale_within, num_p
     value_base, _ = _cand_base(
         value_page, value_within, num_pages, page_stride_bytes, _PACKED_DIM, 0
     )
-    cdna4_async_copy.global_load_to_shared(values, cache + value_base[:, None] + dims)
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        values, cache + value_base[:, None] + dims
+    )
     groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, scale_layout))[None, :]
     scale_base, ok = _cand_base(
         scale_page, scale_within, num_pages, page_stride_bytes, _SCALE_DIM,
         _GROUP_TILE * _PACKED_DIM,
     )  # fmt: skip
-    cdna4_async_copy.global_load_to_shared(scales, cache + scale_base[:, None] + groups)
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        scales, cache + scale_base[:, None] + groups
+    )
+    gl.amd.cdna4.async_copy.commit_group()
     return ok
 
 
@@ -1711,7 +1715,7 @@ def gluon_dsv41_index_candidates_gfx950(
                     pv3, rv3, ps3, rs3, bv6, bs6 = pv, rv, ps, rs, bv, bs
                 else:
                     pv4, rv4, ps4, rs4, bv7, bs7 = pv, rv, ps, rs, bv, bs
-                cdna4_async_copy.wait_group(_CAND_STAGES - 1)
+                gl.amd.cdna4.async_copy.wait_group(_CAND_STAGES - 1)
                 scores = _cand_score(
                     _pick3(stage, values_0, values_1, values_2),
                     _pick3(stage, scales_0, scales_1, scales_2),
@@ -1729,7 +1733,7 @@ def gluon_dsv41_index_candidates_gfx950(
                 )
                 live0 = live1
                 live1 = live2
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
 
 
 def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, logits):
