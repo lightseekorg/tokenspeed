@@ -54,7 +54,10 @@ def _mark_forced_initial_local_logits_kernel(
     initial_tokens: tl.constexpr,
     local_tokens: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     block = tl.program_id(1)
     cols = block * BLOCK + tl.arange(0, BLOCK)
@@ -101,6 +104,7 @@ def mark_forced_initial_local_logits(
         return
     causal_lens = causal_lens.to(device=logits.device, dtype=torch.int32).contiguous()
     block = 256
+    enable_pdl = pdl_enabled()
     _mark_forced_initial_local_logits_kernel[
         (logits.shape[0], triton.cdiv(logits.shape[1], block))
     ](
@@ -111,8 +115,10 @@ def mark_forced_initial_local_logits(
         initial_tokens=int(initial_tokens),
         local_tokens=int(local_tokens),
         BLOCK=block,
+        ENABLE_PDL=enable_pdl,
         num_warps=4,
         num_stages=1,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
 
 
@@ -137,7 +143,10 @@ def _local_topk_to_global_slots_kernel(
     return_logical_offsets: tl.constexpr,
     q_len_per_req: tl.constexpr,
     block: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     token_idx = tl.program_id(0)
     req_idx = token_idx // q_len_per_req
     count = tl.zeros((), dtype=tl.int32)
@@ -293,6 +302,7 @@ def local_topk_to_global_slots(
         if block_table_base_offsets is None
         else block_table_base_offsets
     )
+    enable_pdl = pdl_enabled()
     _local_topk_to_global_slots_kernel[(num_tokens,)](
         global_slots,
         global_slots.stride(0),
@@ -311,6 +321,8 @@ def local_topk_to_global_slots(
         return_logical_offsets=topk_layout == "logical_offsets",
         q_len_per_req=q_len_per_req,
         block=1024,
+        ENABLE_PDL=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     return global_slots, lens
 
@@ -325,7 +337,10 @@ def _workspace_topk_to_global_slots_kernel(
     total,
     BLOCK: tl.constexpr,
     U16_INDICES: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0)
     offsets = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
@@ -353,7 +368,10 @@ def _workspace_topk_to_paged_slots_kernel(
     PAGE_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
     U16_INDICES: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # BLOCK divides TOPK: a program's indices share a row.
     pid = tl.program_id(0)
     row = pid // (TOPK // BLOCK)
@@ -444,6 +462,7 @@ def workspace_topk_to_global_slots(
     out_view = out.contiguous() if not out.is_contiguous() else out
     rows, topk = workspace_indices.shape
     paged_block = math.gcd(topk, 1024)
+    enable_pdl = pdl_enabled()
     if page_table is not None and paged_block >= 64:
         if page_table.dim() != 2 or page_table.stride(1) != 1:
             raise ValueError("page_table must be 2-D with contiguous rows")
@@ -469,8 +488,10 @@ def workspace_topk_to_global_slots(
             PAGE_SIZE=page_size,
             BLOCK=paged_block,
             U16_INDICES=workspace_indices.dtype == torch.int16,
+            ENABLE_PDL=enable_pdl,
             num_warps=4,
             num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     else:
         kv_workspace_slots = kv_workspace_slots.to(
@@ -486,8 +507,10 @@ def workspace_topk_to_global_slots(
             total=total,
             BLOCK=block,
             U16_INDICES=workspace_indices.dtype == torch.int16,
+            ENABLE_PDL=enable_pdl,
             num_warps=4,
             num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     if out_view.data_ptr() != out.data_ptr():
         out.copy_(out_view)
@@ -509,8 +532,11 @@ def _gather_index_k_workspace_kernel(
     PAGE_SIZE: tl.constexpr,
     CODE_BYTES: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     """Gather packed page-planar index-K codes and 4-byte scale words by slot."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = row < num_slots
     slot = tl.load(slots_ptr + row, mask=mask, other=0).to(tl.int64)
@@ -576,6 +602,7 @@ def gather_index_k_workspace(
         if not slots_flat.is_contiguous() or slots_flat.device != pages.device:
             slots_flat = slots_flat.to(device=pages.device).contiguous()
         block = 32 if code_bytes <= 64 else 16
+        enable_pdl = pdl_enabled()
         _gather_index_k_workspace_kernel[(triton.cdiv(num_slots, block),)](
             pages,
             slots_flat,
@@ -588,8 +615,10 @@ def gather_index_k_workspace(
             PAGE_SIZE=int(page_size),
             CODE_BYTES=int(code_bytes),
             BLOCK=block,
+            ENABLE_PDL=enable_pdl,
             num_warps=4,
             num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return codes, scales_bytes.view(torch.int32).squeeze(-1)
 
@@ -651,7 +680,10 @@ def _quantize_index_query_weights_kernel(
     heads,
     DIM: tl.constexpr,
     HEADS_PER_PROGRAM: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     _quantize_index_query_heads(
         q_ptr,
         weights_ptr,
@@ -740,12 +772,15 @@ def quantize_index_query_weights(
     if tokens:
         # One head per program while the grid is small, eight once rows fill the GPU.
         per_program = 1 if tokens * heads <= 4096 else 8
+        enable_pdl = pdl_enabled()
         _quantize_index_query_weights_kernel[(tokens, triton.cdiv(heads, per_program))](
             *args,
             DIM=q.shape[2],
             HEADS_PER_PROGRAM=per_program,
+            ENABLE_PDL=enable_pdl,
             num_warps=1 if per_program == 1 else 4,
             num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return q_fp8, folded
 
@@ -928,7 +963,10 @@ def _combine_topk_weights_kernel(
     heads,
     numel,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     t = offs // heads
@@ -989,6 +1027,7 @@ def combine_topk_weights(
     if numel == 0:
         return out
     block = 1024
+    enable_pdl = pdl_enabled()
     _combine_topk_weights_kernel[(triton.cdiv(numel, block),)](
         weights,
         q_scale,
@@ -998,8 +1037,10 @@ def combine_topk_weights(
         heads,
         numel,
         BLOCK=block,
+        ENABLE_PDL=enable_pdl,
         num_warps=4,
         num_stages=1,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     return out
 
@@ -1031,7 +1072,10 @@ def _dsa_decode_logits_fp8_kernel(
     q_len_per_req: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0)
     block_id = tl.program_id(1)
     offsets = block_id * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1147,7 +1191,10 @@ def _dsa_prefill_logits_fp8_kernel(
     softmax_scale: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0)
     block_id = tl.program_id(1)
     offsets = block_id * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1842,6 +1889,7 @@ def dsa_decode_topk_fp8(
     )
     block_n = 64
     grid = (q.shape[0], triton.cdiv(max_seq_len, block_n))
+    enable_pdl = pdl_enabled()
     _dsa_decode_logits_fp8_kernel[grid](
         q,
         index_k_cache.view(torch.float8_e4m3fn),
@@ -1868,11 +1916,13 @@ def dsa_decode_topk_fp8(
         q_len_per_req=q_len_per_req,
         BLOCK_N=block_n,
         BLOCK_D=64,
+        ENABLE_PDL=enable_pdl,
         num_warps=4,
         num_stages=1,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
     local_topk_offsets = _topk_with_padding(
-        logits, int(topk), seq_lens=None, enable_pdl=False
+        logits, int(topk), seq_lens=None, enable_pdl=enable_pdl
     )
     return local_topk_to_global_slots(
         local_topk_offsets=local_topk_offsets,
@@ -1948,6 +1998,7 @@ def dsa_prefill_topk_fp8(
     else:
         max_query_rows = max(1, int(max_logits_bytes) // (max(seq_len_sum, 1) * 4))
     block_n = 64
+    enable_pdl = pdl_enabled()
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
         logits = torch.empty(
@@ -1975,11 +2026,13 @@ def dsa_prefill_topk_fp8(
             softmax_scale=float(softmax_scale),
             BLOCK_N=block_n,
             BLOCK_D=64,
+            ENABLE_PDL=enable_pdl,
             num_warps=4,
             num_stages=1,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
         workspace_indices = _topk_with_padding(
-            logits, int(topk), seq_lens=None, enable_pdl=False
+            logits, int(topk), seq_lens=None, enable_pdl=enable_pdl
         )
         valid = (workspace_indices >= row_starts[start:end, None]) & (
             workspace_indices < row_ends[start:end, None]

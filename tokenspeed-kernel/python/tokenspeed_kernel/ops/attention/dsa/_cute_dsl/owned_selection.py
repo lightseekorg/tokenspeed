@@ -39,6 +39,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Uint32
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     float_bits,
 )
@@ -83,10 +84,11 @@ class OwnedSelect:
     writes rank ``rank``'s local slots ``[rows, width]`` and counts ``[rows]``.
     """
 
-    def __init__(self, degree: int, width: int, page: int):
+    def __init__(self, degree: int, width: int, page: int, enable_pdl: bool):
         self.degree, self.width, self.page = degree, width, page
         self.keys = degree * width // THREADS
         self.own = max(1, width // THREADS)
+        self.enable_pdl = enable_pdl
 
     @cute.jit
     def __call__(
@@ -101,7 +103,10 @@ class OwnedSelect:
         stream,
     ):
         self.kernel(scores, positions, table, requests, out, lens, rank).launch(
-            grid=(out.shape[0], 1, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(out.shape[0], 1, 1),
+            block=(THREADS, 1, 1),
+            stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.jit
@@ -190,6 +195,9 @@ class OwnedSelect:
         scan = smem.allocate_tensor(Uint32, cute.make_layout(SELECT_WARPS), 16)
         info = smem.allocate_tensor(Int32, cute.make_layout(8), 16)
 
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+
         # Column c = tid + THREADS * i of the row: rank c // W, candidate c % W.
         raw = []
         for i in cutlass.range_constexpr(self.keys):
@@ -274,7 +282,7 @@ def _fake(dtype, shape, stride, align):
 
 
 @functools.cache
-def compile_owned_select(degree: int, width: int, page: int):
+def compile_owned_select(degree: int, width: int, page: int, enable_pdl: bool):
     """Compile the owned selection for a rank count, width, and page size.
 
     Selects among ``degree`` ranks' ``width`` candidates per row over
@@ -292,7 +300,7 @@ def compile_owned_select(degree: int, width: int, page: int):
     lens = _fake(Int32, (sym(),), (1,), 4)
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
-        OwnedSelect(degree, width, page),
+        OwnedSelect(degree, width, page, enable_pdl=enable_pdl),
         scores,
         positions,
         table,
@@ -348,7 +356,7 @@ def cute_dsl_select_owned_from_gathered(
     """
     degree, rows, width = scores.shape
     if rows:
-        compile_owned_select(degree, width, page_size)(
+        compile_owned_select(degree, width, page_size, pdl_enabled())(
             scores,
             positions,
             local_page_table,
