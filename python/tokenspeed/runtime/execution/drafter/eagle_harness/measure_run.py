@@ -454,6 +454,13 @@ def main(argv: list[str] | None = None) -> None:
         help="the engine's share of each GPU; the rest leaves room for the "
         "attention microbenchmark on rank 0's GPU",
     )
+    parser.add_argument(
+        "--max-cudagraph-capture-size",
+        type=int,
+        default=None,
+        help="largest batch run in a CUDA graph, as serving runs it (the "
+        "server default otherwise; larger batches measure eager rounds)",
+    )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
@@ -503,7 +510,11 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-        ],
+        ] + (
+            []
+            if args.max_cudagraph_capture_size is None
+            else ["--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size)]
+        ),
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
