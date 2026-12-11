@@ -524,7 +524,12 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             not self.num_draft_layers
             or self.attn_config.speculative_num_draft_tokens <= 1
         ):
-            return (self._retained_replay_bytes or 0) + scratch_bytes
+            retained_bytes = (
+                self._retained_replay_bytes
+                if self._retained_replay_bytes is not None
+                else 0
+            )
+            return retained_bytes + scratch_bytes
         ple_fields = self._ple_fields()
         num_ple_layers = sum(field.field_id.endswith(".conv") for field in ple_fields)
         verify_bytes = super().workspace_bytes()
