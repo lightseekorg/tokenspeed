@@ -77,17 +77,16 @@ eight_ranks = pytest.mark.skipif(
 
 
 # (sms, rows, window rows): below three windows none; three rows per CTA of half the SMs up to sixteen windows; then larger.
-_WINDOW_RULE = [
-    (sms, rows, window)
-    for sms, base in ((132, 198), (148, 222), (152, 228), (160, 240), (212, 318))
-    for rows, window in (
-        (16 * base, None),
-        (16 * base + 1, base),
-        (128 * base, base),
-        (128 * base + 1, base + 1),
+_WINDOW_RULE = []
+for _sms, _base in ((132, 198), (148, 222), (152, 228), (160, 240), (212, 318)):
+    for _rows, _window in (
+        (16 * _base, None),
+        (16 * _base + 1, _base),
+        (128 * _base, _base),
+        (128 * _base + 1, _base + 1),
         (131072, 1024),
-    )
-]
+    ):
+        _WINDOW_RULE.append((_sms, _rows, _window))
 
 
 @pytest.mark.parametrize("sms, rows, window", _WINDOW_RULE)
@@ -522,13 +521,13 @@ def _check_row_junction_survives_release() -> None:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         ordinary = _ordinary_bytes()
-        live = [
-            block["size"]
-            for segment in torch.cuda.memory_snapshot()
-            if tuple(segment["segment_pool_id"]) == (0, 0)
-            for block in segment["blocks"]
-            if block["state"] == "active_allocated"
-        ]
+        live = []
+        for segment in torch.cuda.memory_snapshot():
+            if tuple(segment["segment_pool_id"]) != (0, 0):
+                continue
+            for block in segment["blocks"]:
+                if block["state"] == "active_allocated":
+                    live.append(block["size"])
         assert ordinary == 0, f"{ordinary} ordinary bytes after release {cycle}: {live}"
         saver.resume()
         assert [table.data_ptr() for table in tables] == pointers
