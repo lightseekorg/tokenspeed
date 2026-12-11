@@ -112,6 +112,9 @@ class ErgoRotaryEmbedding(RotaryEmbedding):
 class ErgoAttention(nn.Module):
     """Apply grouped-query attention with head-wise Q/K normalization.
 
+    Normalized heads round to BF16 before rotation. This fixes the reduction
+    order for each head even when the prologue changes its tile size.
+
     Attributes:
         wqkv: Tensor-parallel fused query, key and value projection.
         q_size, kv_size: Widths of the local query and each local KV projection.
@@ -181,6 +184,7 @@ class ErgoAttention(nn.Module):
                 0.0,
                 config.rms_norm_eps,
                 round_before_rope=True,
+                batch_invariant=False,
             ),
         )
 

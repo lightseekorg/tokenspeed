@@ -394,6 +394,8 @@ def _run():
         ]
 
     with torch.inference_mode():
+        # Check the reference on both sides of the Q/K norm tile change at 64 rows.
+        forward(0, 65, ForwardMode.EXTEND)
         first = chunks()
         for _ in range(2):
             gc.collect()
