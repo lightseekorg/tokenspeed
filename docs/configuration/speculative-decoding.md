@@ -146,7 +146,9 @@ children and verifies narrowly. Harness rounds, chains included,
 run on the draft-tree path and share its requirements, with these limits:
 
 - Trees: `--speculative-eagle-topk` 2, 4 or 8 with `high_intensity` or
-  `low_intensity`, at most 32 requests per rank.
+  `low_intensity`, at most 256 requests per rank on AMD (32 on NVIDIA). The
+  cost data should cover the served batch sizes (`measure_run --max-bs`):
+  a larger batch uses the largest measured one's costs.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
