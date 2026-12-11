@@ -250,6 +250,8 @@ math and rounding order follow `rmsnorm_gated_sigmoid`.
 The gfx950 whole-head retained verify kernel assigns adjacent value rows to
 the same lanes. Eight lanes still share each row's key reduction.
 The verifier loads four taps together from contiguous convolution banks.
+For sixteen heads with a four-token window and capacity sixteen, a zero
+accepted count skips both the shared-memory writes and their replay.
 
 For four-token gfx950 retained verify with eight V splits and inline gate
 projection, each program reads its own V16 panel from shared memory and

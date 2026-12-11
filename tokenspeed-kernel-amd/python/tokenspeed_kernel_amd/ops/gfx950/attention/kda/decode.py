@@ -958,6 +958,9 @@ def gluon_kda_retained_verify_head_gfx950(
     gl.static_assert(D == 128, "head verify holds one 128 x 128 state")
     gl.static_assert(WARPS == 8, "head verify lays the state over eight waves")
     gl.static_assert(TOKEN_WIDTH == 8, "head verify stages eight token rows")
+    SKIP_EMPTY_HISTORY: gl.constexpr = (
+        H == 16 and TOKENS_PER_SEQUENCE == 4 and CAPACITY == 16
+    )
     head_idx = gl.program_id(0)
     sequence_idx = gl.program_id(1).to(gl.int64)
 
@@ -1222,15 +1225,23 @@ def gluon_kda_retained_verify_head_gfx950(
         retained_u = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
         retained_k = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
         retained_d = gl.allocate_shared_memory(gl.float32, [STAGED_RECORDS, D], flat1)
-        retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_u)
-        retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_k)
-        retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(staged_d)
+        # The CTA-wide zero count bypasses replay, so there are no LDS readers.
+        if not SKIP_EMPTY_HISTORY or start > 0:
+            retained_u.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(
+                staged_u
+            )
+            retained_k.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(
+                staged_k
+            )
+            retained_d.reinterpret(gl.float32, [STAGED_RECORDS, D], flat2).store(
+                staged_d
+            )
     # Each token's correction and output, stored once every token has run.
     deltas = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
     outputs = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
     gl.barrier()
 
-    if STAGED_RECORDS > 0:
+    if STAGED_RECORDS > 0 and (not SKIP_EMPTY_HISTORY or start > 0):
         for position in gl.static_range(STAGED_RECORDS):
             if position < start:
                 u = retained_u.index(position).load(value_layout)

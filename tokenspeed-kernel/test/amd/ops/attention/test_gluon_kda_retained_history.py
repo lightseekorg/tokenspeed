@@ -142,9 +142,10 @@ def _case(
     state_dtype=torch.float32,
     output_norm=False,
     conv_weight_step=1,
+    heads=1,
 ):
     torch.manual_seed(611)
-    heads, dim = 1, 128
+    dim = 128
     lengths = [width] if lengths is None else lengths
     batch = len(lengths)
     pages = batch + 2
@@ -1035,6 +1036,25 @@ def test_retained_gfx950_head_verify_mtp3_ragged_graph(conv_weight_step):
         graph=True,
         output_norm=True,
         conv_weight_step=conv_weight_step,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
+@pytest.mark.parametrize("graph", [False, True])
+def test_retained_gfx950_head_verify_empty_history_wraps(graph):
+    _case(
+        16,
+        4,
+        0,
+        (3, 1),
+        cross_page=False,
+        strided=False,
+        projected=True,
+        lower_bound=-5.0,
+        lengths=[4, 4, 3, 2],
+        graph=graph,
+        output_norm=True,
+        heads=16,
     )
 
 
