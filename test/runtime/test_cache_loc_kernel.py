@@ -88,6 +88,26 @@ def test_overflow_routes_to_dummy_slot() -> None:
     assert int(locs[0, 0]) == 0
 
 
+@pytest.mark.parametrize("device", [pytest.param("cuda", marks=requires_cuda), "npu"])
+def test_uniform_locations_use_view_strides_and_int64_page_products(device):
+    if device == "npu" and not pytest.importorskip("torch_npu").npu.is_available():
+        pytest.skip("requires Ascend NPU")
+    pages = [2**27 + 1, 2**28 + 1, 2**29 + 1]
+    table = torch.tensor(
+        [[pages[0], 0, pages[1], 0, 0], [0, 0, pages[2], 0, 0]],
+        dtype=torch.int32,
+        device=device,
+    )[:, :4:2]
+    starts = torch.tensor([15, 0, 16, 0], dtype=torch.int32, device=device)[::2]
+    backing = torch.full((10,), -1, dtype=torch.int64, device=device)
+    compute_out_cache_loc_uniform(backing[::2], 2, starts, table, _P)
+    expected = [pages[0] * _P + 15, pages[1] * _P, pages[2] * _P, pages[2] * _P + 1]
+    assert backing[::2].tolist() == expected + [-1]
+    assert backing[1::2].tolist() == [-1] * 5
+    with pytest.raises(RuntimeError, match="need 4"):
+        compute_out_cache_loc_uniform(backing[:3], 2, starts, table, _P)
+
+
 @requires_cuda
 def test_capture_replay_address_stability() -> None:
     """The staged table's address is recorded at capture; replays must see
