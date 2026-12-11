@@ -191,7 +191,7 @@ class SamplingBackendConfig:
             enable_speculative_sampling=(
                 server_args.enable_speculative_sampling
                 and not server_args.speculative_draft_tree
-                and not prefill_only
+                and (not prefill_only or server_args.samples_prefill_draft_handoff)
             ),
             sampled_draft_trees=(
                 server_args.enable_speculative_sampling

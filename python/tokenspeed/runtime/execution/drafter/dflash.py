@@ -65,6 +65,9 @@ from tokenspeed.runtime.execution.drafter.base import (
     BaseDrafter,
     DrafterExtendCapture,
 )
+from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+    prefill_proposal_rng,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -92,6 +95,7 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.draft_bootstrap import RemoteDraftHidden
     from tokenspeed.runtime.execution.drafter.speculative_sampling import (
         DraftProposalSampler,
     )
@@ -239,6 +243,9 @@ class DFlash(BaseDrafter):
         if not server_args.speculative_draft_model_path:
             raise ValueError("DFLASH requires --speculative-draft-model-path.")
 
+        self._pd_bootstrap_seed_pool: torch.Tensor | None = None
+        self._capture_pd_bootstrap = False
+        self._pd_bootstrap_hidden: tuple[torch.Tensor, torch.Tensor] | None = None
         self.device = torch.device(draft_model_runner.device)
         self.model = draft_model_runner.model
         # Bound by wire_target.
@@ -1852,6 +1859,24 @@ class DFlash(BaseDrafter):
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
         next_tokens[:, 0] = block_ids[:, 0]
+        if self._pd_bootstrap_seed_pool is not None:
+            if block_logits is not None or draft_hidden.dtype != torch.bfloat16:
+                raise RuntimeError(
+                    "DFlash hidden handoff requires a local BF16 proposal head"
+                )
+            if self._capture_pd_bootstrap:
+                bs = draft_hidden.shape[0]
+                self._pd_bootstrap_hidden = (
+                    draft_hidden[:, 1:],
+                    prefill_proposal_rng(
+                        self._pd_bootstrap_seed_pool,
+                        self.input_buffers.req_pool_indices_buf[:bs],
+                        self.input_buffers.seq_lens_buf[:bs],
+                        self.spec_num_tokens,
+                    ),
+                )
+            next_tokens[:, 1:].copy_(next_tokens[:, :1])
+            return next_tokens
         if self.draft_sampler is None:
             projected = (
                 None
@@ -1869,6 +1894,81 @@ class DFlash(BaseDrafter):
             )
         next_tokens.clamp_(min=0)
         return next_tokens
+
+    def bind_pd_bootstrap_seed_pool(self, seeds: torch.Tensor) -> None:
+        """Send the proposal rows before the head using the target sampler's seeds."""
+        self._pd_bootstrap_seed_pool = seeds
+
+    def capture_pd_bootstrap_hidden(self) -> None:
+        self._capture_pd_bootstrap = True
+
+    def take_pd_bootstrap_hidden(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        self._capture_pd_bootstrap = False
+        hidden = self._pd_bootstrap_hidden
+        self._pd_bootstrap_hidden = None
+        return hidden
+
+    def sample_pd_bootstrap(
+        self, pending: tuple[tuple[int, RemoteDraftHidden], ...]
+    ) -> None:
+        """Materialize the remote proposals before the target reads its inputs."""
+        steps = self.spec_num_tokens - 1
+        row_bytes = steps * self.hidden_size * 2
+        sampler = self.draft_sampler
+        if (
+            sampler is None
+            or not self.draft_model_runner.server_args.supports_dflash_pd_hidden
+            or self._shares_dp_head
+            or self.logits_processor.tp_size != 1
+        ):
+            raise RuntimeError(
+                "DFlash hidden handoff requires a rank-local sampled LM head"
+            )
+
+        batch_size = len(pending)
+        hidden = torch.empty(
+            (batch_size, steps, self.hidden_size),
+            dtype=torch.bfloat16,
+            device="cpu",
+            pin_memory=True,
+        )
+        raw = memoryview(hidden.view(torch.uint8).numpy()).cast("B")
+        for row, (_, bootstrap) in enumerate(pending):
+            if bootstrap.steps != steps or len(bootstrap.rows) != row_bytes:
+                raise ValueError(
+                    "remote DFlash hidden rows do not match the local drafter"
+                )
+            raw[row * row_bytes : (row + 1) * row_bytes] = bootstrap.rows
+
+        slots = torch.tensor(
+            [slot for slot, _ in pending],
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=True,
+        ).to(self.device, non_blocking=True)
+        rng = torch.tensor(
+            [(bootstrap.seed, bootstrap.offset) for _, bootstrap in pending],
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=True,
+        ).to(self.device, non_blocking=True)
+        rows = (
+            hidden.to(self.device, non_blocking=True)
+            .transpose(0, 1)
+            .reshape(steps * batch_size, self.hidden_size)
+        )
+        logits = self.logits_processor._get_logits(
+            rows,
+            self.lm_head,
+            LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None),
+            require_full_vocab=True,
+        ).view(steps, batch_size, -1)
+        tail = torch.empty((batch_size, steps), dtype=torch.int32, device=self.device)
+        sampler.propose_remote(
+            logits, slots, rng[:, 0].contiguous(), rng[:, 1].contiguous(), tail
+        )
+        self.runtime_states.future_input_map[:, 1:].index_copy_(0, slots, tail)
+        self.runtime_states.mark_spec_candidates_drafted(slots)
 
     def _sample_block_from_q(
         self,
@@ -1925,7 +2025,11 @@ class DFlash(BaseDrafter):
         per rank, and pipeline stages are not validated.
         """
         mapping = self.draft_model_runner.mapping
-        return mapping.attn.dp_size == 1 and mapping.pp_size == 1
+        return (
+            self._pd_bootstrap_seed_pool is None
+            and mapping.attn.dp_size == 1
+            and mapping.pp_size == 1
+        )
 
     @override
     def extend_graph_plan(

@@ -25,6 +25,11 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from tokenspeed.runtime.execution.draft_bootstrap import (
+    HIDDEN,
+    HIDDEN_HEADER,
+    PROBABILITIES,
+)
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 
 
@@ -90,6 +95,26 @@ def completed_result(
                 else None
             ),
         )
+    draft_bootstrap = None
+    if results.bootstrap_draft_hidden is not None:
+        indices, hidden, rng = results.bootstrap_draft_hidden
+        words = result_buffer(hidden.view(torch.int16)).astype("<i2", copy=False)
+        draft_bootstrap = {
+            index: HIDDEN
+            + HIDDEN_HEADER.pack(int(seed), int(offset), row.shape[0])
+            + row.tobytes()
+            for index, row, (seed, offset) in zip(
+                indices, words, result_buffer(rng), strict=True
+            )
+        }
+    elif results.bootstrap_draft_probs is not None:
+        indices, probs = results.bootstrap_draft_probs
+        draft_bootstrap = {
+            index: PROBABILITIES + row.tobytes()
+            for index, row in zip(
+                indices, result_buffer(probs).astype("<f4", copy=False), strict=True
+            )
+        }
     return (
         results.output_tokens.tolist(),
         results.output_lengths.tolist(),
@@ -113,4 +138,5 @@ def completed_result(
             if results.output_request_ends is not None
             else None
         ),
+        draft_bootstrap,
     )

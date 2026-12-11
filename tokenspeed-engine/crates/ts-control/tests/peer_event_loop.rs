@@ -41,7 +41,7 @@ use ts_control::{
     eplb::SlotMoves,
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, Subsystems,
+        LoopError, Ranks, SpeculativeLanding, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput},
@@ -455,7 +455,11 @@ impl DataPlane for HookedDevice {
         }
         Ok(())
     }
-    fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
+    fn land(
+        &mut self,
+        _: Option<SpeculativeLanding>,
+        _: Option<i32>,
+    ) -> Result<(), DataPlaneError> {
         Ok(())
     }
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {

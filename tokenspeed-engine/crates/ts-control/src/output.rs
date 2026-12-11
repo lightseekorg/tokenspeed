@@ -23,10 +23,11 @@
 
 use std::sync::Arc;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant, SystemTime},
 };
 
+use bytes::Bytes;
 use ts_metrics::PdPhase;
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
@@ -102,6 +103,8 @@ pub struct ForwardResult {
     /// bootstrap payload a completed prompt's remote decode carries; `None`
     /// on the other roles.
     pub next_input_ids: Option<Vec<Vec<i32>>>,
+    /// P role: final prefill row index to the encoded DFlash bootstrap state.
+    pub draft_bootstrap_rows: BTreeMap<usize, Bytes>,
     /// The data plane's serving-time kernel compilations and their seconds
     /// so far, when the engine exports metrics; this rank's own, so not
     /// shared across a pipeline.
@@ -171,6 +174,11 @@ impl ForwardResult {
         out.option(self.grammar_terminated_at.as_deref(), Writer::i32s);
         out.option(self.input_token_logprobs.as_deref(), Writer::f64s);
         out.option(self.request_ends.as_deref(), Writer::i32s);
+        out.count(self.draft_bootstrap_rows.len());
+        for (&row, state) in &self.draft_bootstrap_rows {
+            out.count(row);
+            out.bytes(state);
+        }
         out.finish()
     }
 
@@ -189,6 +197,9 @@ impl ForwardResult {
         let grammar_terminated_at = reader.option(Reader::i32s)?;
         let input_token_logprobs = reader.option(Reader::f64s)?;
         let request_ends = reader.option(Reader::i32s)?;
+        let draft_bootstrap_rows = (0..reader.count()?)
+            .map(|_| Some((reader.count()?, Bytes::copy_from_slice(reader.bytes()?))))
+            .collect::<Option<_>>()?;
         reader.finish(Self {
             output_tokens,
             output_lengths,
@@ -198,6 +209,7 @@ impl ForwardResult {
             nan_flags,
             request_ends,
             next_input_ids,
+            draft_bootstrap_rows,
             serving_compiles: None,
             grammar_terminated_at,
             input_token_logprobs,
@@ -2526,6 +2538,7 @@ mod tests {
             // The device ends no request unless a test says so.
             request_ends: Some(vec![0; lengths.len()]),
             next_input_ids: None,
+            draft_bootstrap_rows: BTreeMap::new(),
             serving_compiles: None,
             grammar_terminated_at: None,
             input_token_logprobs: None,
@@ -4538,6 +4551,7 @@ mod tests {
             nan_flags: Some(vec![0, 1]),
             request_ends: Some(vec![REQUEST_ENDED, 0]),
             next_input_ids: Some(vec![vec![5, 6], vec![]]),
+            draft_bootstrap_rows: BTreeMap::from([(0, Bytes::from_static(&[0, 0, 0, 0, 63]))]),
             serving_compiles: None,
             grammar_terminated_at: Some(vec![-1, 0]),
             input_token_logprobs: Some(vec![-0.5, -2.0]),

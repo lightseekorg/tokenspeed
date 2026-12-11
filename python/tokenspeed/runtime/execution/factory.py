@@ -22,7 +22,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
+
+import torch
 
 import tokenspeed.runtime.layers.attention.backends  # noqa: F401  # trigger register_backend() calls
 from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -38,7 +41,8 @@ from tokenspeed.runtime.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
-from tokenspeed.runtime.sampling.registry import create_sampling_backend
+from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
 from tokenspeed.runtime.utils.nvtx import set_nvtx_enabled
 from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS, ServerArgs
 from tokenspeed.runtime.utils.startup_timing import startup_phase
@@ -324,18 +328,37 @@ def create_model_executor(
         config.spec_num_tokens if config.spec_algo is not None else 1
     )
 
-    with token_to_kv_pool.arena.memory_saver_adapter.named_region("runtime_states"):
-        sampling_backend = create_sampling_backend(
-            server_args,
-            hf_config=model_runner.model_config.hf_text_config,
-            max_bs=max_bs,
-            max_draft_tokens_per_req=max_draft_tokens_per_req,
-            device=config.device,
-            max_req_pool_size=config.max_req_pool_size,
-            vocab_size=config.vocab_size,
-            # Same TP group as LogitsProcessor.
-            tp_group=model_runner.mapping.attn.tp_group,
+    prefill_dflash_hidden_handoff = False
+    if (
+        config.prefill_only
+        and server_args.supports_dflash_pd_hidden
+        and draft_model_runner is not None
+        and draft_model_runner.model_config.dtype == torch.bfloat16
+        and model_runner.model_config.dtype == torch.bfloat16
+    ):
+        from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+        prefill_dflash_hidden_handoff = (
+            get_drafter_impl("DFLASH", draft_model_runner.model) is DFlash
         )
+    sampling_config = SamplingBackendConfig.from_server_args(
+        server_args,
+        hf_config=model_runner.model_config.hf_text_config,
+        max_bs=max_bs,
+        max_draft_tokens_per_req=max_draft_tokens_per_req,
+        device=config.device,
+        max_req_pool_size=config.max_req_pool_size,
+        vocab_size=config.vocab_size,
+        # Same TP group as LogitsProcessor.
+        tp_group=model_runner.mapping.attn.tp_group,
+    )
+    if prefill_dflash_hidden_handoff:
+        config = replace(config, enable_speculative_sampling=False)
+        sampling_config = replace(sampling_config, enable_speculative_sampling=False)
+
+    backend_cls = get_sampling_backend_class(server_args)
+    with token_to_kv_pool.arena.memory_saver_adapter.named_region("runtime_states"):
+        sampling_backend = backend_cls(sampling_config)
 
     return ModelExecutor(
         config=config,
@@ -343,6 +366,7 @@ def create_model_executor(
         attn_backend=attn_backend,
         token_to_kv_pool=token_to_kv_pool,
         sampling_backend=sampling_backend,
+        prefill_dflash_hidden_handoff=prefill_dflash_hidden_handoff,
         draft_model_runner=draft_model_runner,
         draft_attn_backend=draft_attn_backend,
         draft_token_to_kv_pool=draft_token_to_kv_pool,

@@ -29,6 +29,7 @@ import torch
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution._draft_overlap import RoundFence
+    from tokenspeed.runtime.execution.draft_bootstrap import RemoteDraftHidden
     from tokenspeed.runtime.grammar.capturable_grammar import (
         GrammarStepCompletion,
     )
@@ -268,6 +269,7 @@ class PlannedForward:
     input_logprob_plan: InputLogprobPlan | None
     sampled_top_k: int
     stop_criteria: tuple[StopCriteria, ...]
+    remote_draft_hidden: tuple[tuple[int, RemoteDraftHidden], ...] = ()
 
 
 @dataclass
@@ -372,6 +374,10 @@ class ModelExecutionResult:
     # P role, final chunk only: the sampled rows the commit path folds into
     # the ExtendResult as the bootstrap payload the peer's decode needs.
     next_input_ids: torch.Tensor | None = None
+    # Final prefill row indices and their FP32 q, without the bonus column.
+    bootstrap_draft_probs: tuple[list[int], torch.Tensor] | None = None
+    # Final prefill rows, their BF16 hidden rows, and (seed, offset) pairs.
+    bootstrap_draft_hidden: tuple[list[int], torch.Tensor, torch.Tensor] | None = None
     # Per-request NaN-guard flags (int32, [bs]); None when the guard is disabled.
     output_nan_flags: torch.Tensor | None = None
     # Per-request device verdicts (int32, [bs]): 0 while the request runs,

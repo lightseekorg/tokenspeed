@@ -195,12 +195,23 @@ resuming accepts drafts exactly as the uninterrupted run would. The
 sentinel is written as
 `threshold + 1.0` in fp32, hence the range: below `1.0` a real probability
 would read as the sentinel, and the cap keeps the `+ 1.0` representable.
-Under PD disaggregation the prefill node's candidates land the same way, so
-the decode node's first verify of a landed request accepts nothing.
-TokenSpeed refuses the flag on the prefill role (`--disaggregation-mode
-prefill`): that role never verifies a chain and its candidates ship without
-`q`, so it would only allocate the distribution buffer. Pass it to the decode
-role only.
+Under PD disaggregation, enable speculative sampling on both roles for a
+dense DFlash draft to use its proposals on the first Decode verify. For base
+DFlash on CUDA with BF16 hidden rows, `rl-bitwise`, per-request RNG, and
+attention TP, LM-head TP, and pipeline size all 1, Prefill automatically
+sends the rows before the LM head with the proposal seed and offset when
+`--disable-prefill-graph` is set. Decode projects and samples those rows to
+rebuild the candidates and FP32 `q`. Pair Prefill and Decode workers that both
+meet the dtype, numerics, and layout requirements and use the same checkpoint,
+LM head, and sampling settings. Upgrade Decode before Prefill.
+
+The hidden payload costs about `(verify_width - 1) × hidden_size × 2` bytes per
+request. Prefill does not allocate a `q` table in this mode. Dense DFlash
+configurations outside this scope keep the candidate IDs and exact FP32
+`q` handoff, with a payload of `(verify_width - 1) × vocab_size × 4` bytes for
+`q` and a Prefill table of `(req_pool_size + 1) × verify_width × vocab_size × 4`
+bytes. Drafters without a proposal distribution handoff still start with the
+sentinel on Decode.
 
 Requirements: `--speculative-algorithm EAGLE3`, `MTP`, `DSPARK` (each
 DSpark Markov step samples its token), or `DFLASH` (described in the following

@@ -49,6 +49,7 @@ register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 from test.l3_test_utils import storage_scheduler  # noqa: E402
 
+from tokenspeed_engine import scheduler as ts  # noqa: E402
 from tokenspeed_engine.scheduler import (  # noqa: E402
     AttnKind,
     Cache,
@@ -82,6 +83,10 @@ from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
     should_use_overlap_schedule,
 )
 from tokenspeed.runtime.execution.device import DeviceHandle  # noqa: E402
+from tokenspeed.runtime.execution.draft_bootstrap import (  # noqa: E402
+    HIDDEN,
+    HIDDEN_HEADER,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.execution.types import (  # noqa: E402
@@ -1094,6 +1099,7 @@ class _CpuExecutor:
         self.idle_forwards: list = []
         self.logprob_plans: list = []
         self.history_seeds: list = []
+        self.remote_draft_hidden: list = []
 
     def execute_forward_op(self, forward_op, sampling_params_list, **kwargs):
         rows = len(forward_op.request_ids)
@@ -1111,6 +1117,7 @@ class _CpuExecutor:
             )
         )
         self.history_seeds.append(kwargs["request_history_seeds"])
+        self.remote_draft_hidden.append(kwargs["remote_draft_hidden"])
         plan = kwargs["input_logprob_plan"]
         sampled_top_k = kwargs["sampled_top_k"]
         self.logprob_plans.append((plan, sampled_top_k))
@@ -1167,22 +1174,25 @@ class _CpuExecutor:
         pass
 
 
-def _scheduler(*, max_batch_size: int) -> Scheduler:
+def _scheduler(*, max_batch_size: int, role=None) -> Scheduler:
     config = SchedulerConfig()
+    if role is not None:
+        config.role = role
     config.prefix_granularity = 16
     config.max_scheduled_tokens = 64
     config.max_batch_size = max_batch_size
     config.max_resident_requests = max_batch_size
     config.num_device_pages = 64
     config.num_snapshot_pages = 1
-    config.cache_groups = [
-        CacheGroupConfig(
-            group_id="full_attention",
-            block_granularity=16,
-            total_pages=64,
-            attn_kind=AttnKind.Full,
-        )
-    ]
+    full_attention = CacheGroupConfig(
+        group_id="full_attention",
+        block_granularity=16,
+        total_pages=64,
+        attn_kind=AttnKind.Full,
+    )
+    if role is not None:
+        full_attention.transfer_policy = CacheTransferPolicy.FullSuffix
+    config.cache_groups = [full_attention]
     return Scheduler(config)
 
 
@@ -1255,17 +1265,7 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
-    assert completed[:2] + completed[3:] == (
-        [100],
-        [1],
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    assert completed[:2] + completed[3:] == ([100], [1]) + (None,) * 8
     ((rids, sampling_params, stop_criteria),) = executor.forwards
     assert rids == ["r1"]
     assert sampling_params == [params]
@@ -1378,8 +1378,10 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
-    assert request_ends is None
+    *_, logprobs, returned_cumulative_probs, request_ends, draft_bootstrap = (
+        plane.complete(pending)
+    )
+    assert request_ends is None and draft_bootstrap is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
     else:
@@ -1404,6 +1406,40 @@ def _plan_with_one_request(rid: str):
     spec.max_new_tokens = 8
     scheduler.submit_requests([spec])
     return scheduler.next_execution_plan()
+
+
+def test_hidden_landing_is_consumed_at_the_current_decode_slot(executor):
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    scheduler = _scheduler(max_batch_size=4, role=SchedulerConfig.Role.D)
+    spec = RequestSpec()
+    spec.request_id = "r1"
+    spec.tokens = [2, 3, 5]
+    spec.max_new_tokens = 8
+    scheduler.submit_requests([spec])
+    scheduler.advance(ExecutionEvent().add_event(ts.PD.BootstrappedEvent("r1")))
+    assert scheduler.next_execution_plan().remote_prefill is not None
+    scheduler.advance(
+        ExecutionEvent().add_event(ts.PD.RemotePrefillDoneEvent("r1", 13))
+    )
+    plan = scheduler.next_execution_plan()
+    (slot,) = plan.forward[0].request_pool_indices
+    # The plan represents first decode after a restore into another slot.
+    landing_slot = slot % 4 + 1
+    assert landing_slot != slot
+    rows = bytes.fromhex("803f")
+    plane.land(
+        ("r1", landing_slot, [13], HIDDEN + HIDDEN_HEADER.pack(42, 123, 1) + rows), None
+    )
+    pending = plane.execute(plan, None, None, None, (None, 0), None)
+    assert plane.complete(pending)[0] == [100]
+    (((replay_slot, hidden),),) = executor.remote_draft_hidden
+    assert (replay_slot, hidden.seed, hidden.offset, bytes(hidden.rows)) == (
+        slot,
+        42,
+        123,
+        rows,
+    )
 
 
 def test_a_data_parallel_forward_carries_every_ranks_batch(executor):

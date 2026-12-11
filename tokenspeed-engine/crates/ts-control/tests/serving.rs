@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -550,7 +550,7 @@ fn lowest_allowed_but_not(handle: u64, avoid: i32) -> i32 {
 }
 
 /// A D-role landing: the drafter candidates and the slot made ready.
-type Landing = (Option<(i32, Vec<i32>)>, Option<i32>);
+type Landing = (Option<SpeculativeLanding>, Option<i32>);
 
 /// What two PD engines' stand-in transfer peers share, by room.
 #[derive(Default)]
@@ -755,6 +755,7 @@ impl TransferPeer for FakePeer {
                                 cached_tokens: 0,
                                 bootstrap_logprob: None,
                                 spec_candidate_ids: None,
+                                draft_bootstrap: None,
                                 request_pool_index: room
                                     .preallocated
                                     .expect("admitted before the KV moved"),
@@ -1211,7 +1212,7 @@ impl DataPlane for FakeDevice {
 
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         self.landed

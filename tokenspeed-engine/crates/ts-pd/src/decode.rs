@@ -131,6 +131,7 @@ struct Target {
 struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
+    draft_bootstrap: Option<bytes::Bytes>,
     bootstrap_logprob: Option<f64>,
     bootstrap_topk_row: Option<Vec<u8>>,
 }
@@ -281,7 +282,12 @@ impl State {
                     pending.bootstrap_token.get_or_insert(token);
                 }
                 if let Some(ids) = message.spec_candidate_ids {
-                    pending.spec_candidate_ids.get_or_insert(ids);
+                    if pending.spec_candidate_ids.is_none()
+                        || (pending.draft_bootstrap.is_none() && message.draft_bootstrap.is_some())
+                    {
+                        pending.spec_candidate_ids = Some(ids);
+                        pending.draft_bootstrap = message.draft_bootstrap;
+                    }
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
@@ -1876,6 +1882,7 @@ impl TransferPeer for DecodePeer {
                     bootstrap_logprob: landed.bootstrap_logprob,
                     bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
+                    draft_bootstrap: landed.draft_bootstrap,
                     request_pool_index,
                     kv_ready_at,
                 }));
@@ -1946,6 +1953,7 @@ mod tests {
             cached_tokens: 0,
             bootstrap_logprob: None,
             bootstrap_topk_row: None,
+            draft_bootstrap: None,
         }
     }
 

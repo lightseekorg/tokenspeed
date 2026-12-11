@@ -305,6 +305,7 @@ struct State {
     cached_tokens: HashMap<u64, i64>,
     bootstrap_logprobs: HashMap<u64, f64>,
     bootstrap_topk_rows: HashMap<u64, Vec<u8>>,
+    draft_bootstrap_rows: HashMap<u64, Bytes>,
     /// Rooms whose KV streams layerwise.
     layerwise_rooms: HashSet<u64>,
     /// Layerwise rooms' bootstrap payloads, from their remote decode.
@@ -466,6 +467,7 @@ impl State {
         self.cached_tokens.remove(&room);
         self.bootstrap_logprobs.remove(&room);
         self.bootstrap_topk_rows.remove(&room);
+        self.draft_bootstrap_rows.remove(&room);
         self.layerwise_rooms.remove(&room);
         self.prefill_metadata.remove(&room);
         self.announced.remove(&room);
@@ -1263,8 +1265,8 @@ impl Shared {
         bootstrap_token: i64,
         spec_candidate_ids: &Option<Vec<i32>>,
     ) {
-        let (cached_tokens, bootstrap_logprob, bootstrap_topk_row) = {
-            let state = self.state();
+        let (cached_tokens, bootstrap_logprob, bootstrap_topk_row, draft_bootstrap) = {
+            let mut state = self.state();
             if state.ended(room) {
                 return;
             }
@@ -1272,14 +1274,25 @@ impl Shared {
                 state.cached_tokens.get(&room).copied().unwrap_or(0),
                 state.bootstrap_logprobs.get(&room).copied(),
                 state.bootstrap_topk_rows.get(&room).cloned(),
+                state.draft_bootstrap_rows.remove(&room),
             )
         };
+        let mut spec_candidate_ids = spec_candidate_ids.clone();
+        if let Some(ids) = &mut spec_candidate_ids {
+            if draft_bootstrap
+                .as_deref()
+                .is_some_and(wire::carries_draft_hidden)
+            {
+                ids.truncate(1);
+            }
+        }
         let message = StatusMessage {
             room,
             status: TransferPoll::Success,
             prefill_rank: self.status_rank,
             bootstrap_token,
-            spec_candidate_ids: spec_candidate_ids.clone(),
+            draft_bootstrap: spec_candidate_ids.as_ref().and(draft_bootstrap),
+            spec_candidate_ids,
             cached_tokens,
             bootstrap_logprob,
             bootstrap_topk_row,
@@ -2033,6 +2046,7 @@ impl TransferPeer for PrefillPeer {
             state.cached_tokens.remove(&room);
             state.bootstrap_logprobs.remove(&room);
             state.bootstrap_topk_rows.remove(&room);
+            state.draft_bootstrap_rows.remove(&room);
             state.rooms.update(room, TransferPoll::Bootstrapping);
             if state.cancelled.contains_key(&room) {
                 state.rooms.update(room, TransferPoll::Failed);
@@ -2414,6 +2428,16 @@ impl TransferPeer for PrefillPeer {
         }
         if let Some(row) = bootstrap_topk_row {
             state.bootstrap_topk_rows.insert(sender.room, row.to_vec());
+        }
+    }
+
+    fn record_draft_bootstrap(&mut self, rid: &str, payload: Bytes) {
+        let Some(sender) = self.senders.get(rid) else {
+            return;
+        };
+        let mut state = self.shared.state();
+        if !state.ended(sender.room) {
+            state.draft_bootstrap_rows.insert(sender.room, payload);
         }
     }
 }

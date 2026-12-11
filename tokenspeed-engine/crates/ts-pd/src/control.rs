@@ -133,6 +133,8 @@ pub struct RemotePrefill {
     pub bootstrap_topk_row: Option<Vec<u8>>,
     /// The prefill node's drafter candidates, if any.
     pub spec_candidate_ids: Option<Vec<i32>>,
+    /// The candidates' dense proposal distributions, when recorded.
+    pub draft_bootstrap: Option<bytes::Bytes>,
     /// The request's slot here.
     pub request_pool_index: i32,
     /// Local observation after KV and bootstrap arrived, before emitting the event.
@@ -231,6 +233,9 @@ pub trait TransferPeer {
         bootstrap_logprob: Option<f64>,
         bootstrap_topk_row: Option<&[u8]>,
     );
+
+    /// P role: keep the final prefill's proposal distributions until transfer completion.
+    fn record_draft_bootstrap(&mut self, _rid: &str, _state: bytes::Bytes) {}
 
     /// The scheduling loop ended `rid` while its transfer may still run:
     /// stop it. Unless it succeeds first, [`PdEvent::Stopped`] reports it

@@ -133,7 +133,7 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
     gc.collect()
     assert exported[8].tolist() == [0.875]
     assert exported[9] == [1]
-    assert len(exported) == 10
+    assert exported[10] is None
 
 
 def test_completed_result_keeps_absent_columns_absent():
@@ -144,7 +144,7 @@ def test_completed_result_keeps_absent_columns_absent():
     exported = completed_result(
         result, serving_compiles=None, grammar_terminated_at=None
     )
-    assert exported == ([7], [1], None, None, None, None, None, None, None, None)
+    assert exported == ([7], [1], None, None, None, None, None, None, None, None, None)
 
 
 def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
@@ -164,6 +164,39 @@ def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
     del result, packed, sampled
     gc.collect()
     assert exported[0].tolist() == [-0.5, -1.25]
+
+
+def test_completed_result_exports_only_the_final_draft_rows():
+    q = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3) / 32
+    expected = [b"\0" + row.numpy().astype("<f4", copy=False).tobytes() for row in q]
+    result = ModelExecutionResult(
+        output_tokens=torch.tensor([0, 1, 2]),
+        output_lengths=torch.tensor([0, 1, 1]),
+        bootstrap_draft_probs=([1, 2], q),
+    )
+    payload = completed_result(
+        result, serving_compiles=None, grammar_terminated_at=None
+    )[10]
+    q.zero_()
+    assert payload == dict(enumerate(expected, start=1))
+
+
+def test_completed_result_preserves_bf16_bootstrap_bits_and_rng():
+    from tokenspeed.runtime.execution.draft_bootstrap import RemoteDraftHidden
+
+    words = torch.tensor([[[-32768, 32705], [16256, 0]]], dtype=torch.int16)
+    rng = torch.tensor([[42, (1 << 40) + 2048]], dtype=torch.int64)
+    result = ModelExecutionResult(
+        output_tokens=torch.tensor([422], dtype=torch.int32),
+        output_lengths=torch.tensor([1], dtype=torch.int32),
+        bootstrap_draft_hidden=([0], words.view(torch.bfloat16), rng),
+    )
+    payload = completed_result(
+        result, serving_compiles=None, grammar_terminated_at=None
+    )[10][0]
+    hidden = RemoteDraftHidden.from_wire(payload)
+    assert (hidden.seed, hidden.offset, hidden.steps) == (42, (1 << 40) + 2048, 2)
+    assert hidden.rows == words.numpy().astype("<i2", copy=False).tobytes()
 
 
 @pytest.mark.parametrize("score_rows,packed_rows", [(1, 2), (2, 1)])

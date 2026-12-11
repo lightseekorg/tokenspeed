@@ -885,6 +885,7 @@ class DeviceHandle:
                 sampled_top_k=planned.sampled_top_k,
                 stop_criteria=planned.stop_criteria,
                 admission_ids=planned.admission_ids,
+                remote_draft_hidden=planned.remote_draft_hidden,
             )
 
     def poll_cache_results(self) -> list:
@@ -1222,25 +1223,22 @@ class DeviceHandle:
 
     def run_remote_prefill_landing(
         self,
-        candidate_info: tuple[int, list[int]] | None,
+        candidate_info: tuple[int, list[int], bytes | None] | None,
         remote_cache_slot: int | None,
     ) -> None:
         """Apply a completed remote prefill's device-side effects, in order.
 
-        The candidate ids must precede the readiness arm: hydration reads the
-        row the candidates were just written into.
+        Candidates and q must land before the first verify reads the slot.
 
         Args:
-            candidate_info: ``(req_pool_idx, candidate_ids)`` when the prefill
-                node shipped speculative candidates, else None.
+            candidate_info: The slot, candidate IDs and optional dense q.
             remote_cache_slot: The slot to arm for first-decode hydration, or
                 None when the request no longer needs one.
         """
         self.settle()
         executor = self._executor
         if candidate_info is not None:
-            req_pool_idx, candidate_ids = candidate_info
-            executor.write_remote_spec_candidate_ids(req_pool_idx, candidate_ids)
+            executor.write_remote_spec_candidate_ids(*candidate_info)
         if remote_cache_slot is not None:
             executor.mark_remote_cache_ready(remote_cache_slot)
 

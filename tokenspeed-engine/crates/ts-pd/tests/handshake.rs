@@ -85,6 +85,9 @@ fn a_request_bootstraps_transfers_and_lands() {
         .record_usage(rid, 128, Some(-0.5), Some(&topk_row));
     // Prefill owns the bootstrap row after the caller reuses its output buffer.
     topk_row.fill(0);
+    let draft_bootstrap = bytes::Bytes::from_static(&[0, 0, 0, 0, 63, 0, 0, 128, 63]);
+    pair.prefill
+        .record_draft_bootstrap(rid, draft_bootstrap.clone());
     pair.send(rid, 777, vec![1, 2, 3]).unwrap();
     assert_eq!(
         next_event(&mut pair.prefill, &mut mesh, &group),
@@ -107,6 +110,7 @@ fn a_request_bootstraps_transfers_and_lands() {
             bootstrap_logprob: Some(-0.5),
             bootstrap_topk_row: Some(expected_topk_row),
             spec_candidate_ids: Some(vec![1, 2, 3]),
+            draft_bootstrap: Some(draft_bootstrap),
             request_pool_index: 3,
             kv_ready_at,
         })

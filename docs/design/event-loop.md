@@ -1824,6 +1824,19 @@ bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
 are told it failed. A decode room whose KV lands without the request's first
 token fails: the first decode feeds on it.
 
+Sampled dense DFlash includes its proposal state in the final completion
+status. Base DFlash with a rank-local BF16 proposal head and bitwise
+per-request sampling sends the rows before the LM head with their seed and
+offset on CUDA with prefill graphs disabled. Decode keeps that payload with
+the admission, then projects and samples it before first verify using the
+slot of the scheduled forward. Retraction can move the request to another
+slot while the payload is pending. Cancellation drops it with the admission.
+
+Other dense DFlash configurations send the first candidates and their FP32
+proposal probabilities. The result fence covers both formats' tensor copies.
+See [Speculative decoding](../configuration/speculative-decoding.md) for
+deployment requirements and payload sizes.
+
 `pd::TransferStoppedEvent` retires the transfer of the parked request. Its
 resources still wait for any outstanding local forward results before release:
 a transport fence does not fence this engine's execution stream. A late success

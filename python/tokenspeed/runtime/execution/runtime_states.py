@@ -674,13 +674,24 @@ class RuntimeStates:
         self.spec_candidates_ready.index_fill_(0, req_pool_indices, True)
 
     def write_remote_spec_candidate_ids(
-        self, req_pool_idx: int, candidate_ids: list[int]
+        self, req_pool_idx: int, candidate_ids: list[int], draft_probs: bytes | None
     ) -> None:
         width = self.future_input_map.shape[1]
         if len(candidate_ids) != width:
             raise RuntimeError(
                 f"remote spec candidate width mismatch: got {len(candidate_ids)}, expected {width}"
             )
+        if draft_probs is not None:
+            if self.draft_probs is None:
+                raise ValueError("remote draft probabilities require a dense q table")
+            target = self.draft_probs[req_pool_idx, :-1]
+            if len(draft_probs) != target.numel() * target.element_size():
+                raise ValueError(
+                    "remote draft probabilities have the wrong byte length"
+                )
+            staged = torch.empty(target.shape, dtype=torch.float32, pin_memory=True)
+            memoryview(staged.numpy()).cast("B")[:] = draft_probs
+            target.copy_(staged, non_blocking=True)
         ids = torch.tensor(
             candidate_ids,
             dtype=torch.int32,
@@ -691,9 +702,3 @@ class RuntimeStates:
         # fill_, not `[req_pool_idx] = True`: assigning a Python scalar stages
         # it through a pageable host tensor, a host sync on the forward thread.
         self.spec_candidates_ready[req_pool_idx].fill_(True)
-        # The candidates come without their draft distribution; the row's
-        # draft_probs still hold the sentinel reset_states wrote when the
-        # remote cache length was seeded, so the first local verify rejects
-        # them at column 1 and samples token 0 from the full target. A sparse
-        # draft q (future_draft_q) row holds slot -1 from the same reset, so
-        # there the first verify checks them by the target-only rule.
