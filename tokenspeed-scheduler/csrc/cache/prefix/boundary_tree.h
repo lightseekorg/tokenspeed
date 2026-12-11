@@ -961,6 +961,9 @@ private:
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : first_root_) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
         }
+        if (auto* ranker = GdsRanker()) {
+            ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kBoundaryErase, .hash = node.hash});
+        }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.
         const auto entry = nodes_.ExtractObject(node.hash, node);

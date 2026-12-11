@@ -267,6 +267,8 @@ private:
         std::size_t host_orphan_cursor{0};
         std::size_t host_clean_cursor{0};
         std::size_t host_ranked_cursor{0};
+        std::size_t trace_size{0};
+        std::priority_queue<GdsRankedUnit, std::vector<GdsRankedUnit>, RankedUnitGreater> promoted_host;
         GdsEvictionStats stats;
     };
 
@@ -282,6 +284,8 @@ private:
             .host_orphan_cursor = host_orphan_cursor_,
             .host_clean_cursor = host_clean_cursor_,
             .host_ranked_cursor = host_ranked_cursor_,
+            .trace_size = trace_.size(),
+            .promoted_host = promoted_host_,
             .stats = stats_,
         };
     }
@@ -332,6 +336,8 @@ private:
         host_orphan_cursor_ = mark.host_orphan_cursor;
         host_clean_cursor_ = mark.host_clean_cursor;
         host_ranked_cursor_ = mark.host_ranked_cursor;
+        trace_.resize(mark.trace_size);
+        promoted_host_ = mark.promoted_host;
         stats_ = mark.stats;
     }
 
@@ -677,6 +683,7 @@ private:
             bool is_state;
             bool copyable;
             bool demoted;
+            bool strict_exclusive;
         };
         std::vector<DevItem> items;
         bool any_undemoted = false;
@@ -703,6 +710,7 @@ private:
                     .is_state = is_st,
                     .copyable = !dem && !sup,
                     .demoted = dem,
+                    .strict_exclusive = true,
                 });
             });
         };
@@ -711,25 +719,33 @@ private:
         inspect_and_collect(node, /*only_state=*/true);
 
         // Exclusive Device KV pages deepest-first if `node` has no remaining Device-dependent descendants.
+        // Buffer each page so a pinned/protected block on any KV group discards the entire page and stops
+        // immediately (preserving the Host-suffix invariant across all KV groups on the page).
         const bool is_dev_leaf = liveDevDependentSubtreeCkpts(node) <= 1;
+        bool reached_parent_ckpt = false;
         if (is_dev_leaf) {
-            for (const auto* p = &node; p != nullptr && liveDevDependentSubtreeCkpts(*p) <= 1; p = p->parent) {
-                bool hit_protected = false;
+            const BoundaryTree::Node* p = &node;
+            for (; p != nullptr && liveDevDependentSubtreeCkpts(*p) <= 1; p = p->parent) {
+                std::vector<DevItem> page_items;
+                bool page_safe = true;
+                bool page_any_undemoted = false;
+                bool page_all_copyable = true;
+                const bool page_strict_exclusive = liveAnySubtreeCkpts(*p) <= 1;
                 CacheKey boundary{.content_hash = p->hash};
                 store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
-                    if (store_.GroupIsState(g)) return;
+                    if (store_.GroupIsState(g) || !page_safe) return;
                     const auto entry = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key);
                     if (!entry || dev_removed_locs_.contains(entry->location)) return;
                     if (entry->pinned || isDevProtected(entry->location)) {
-                        hit_protected = true;
+                        page_safe = false;
                         return;
                     }
                     const bool dem =
                         entry->metadata.demoted || (entry->metadata.session && entry->metadata.session->demoted);
                     const bool sup = entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch;
-                    if (!dem) any_undemoted = true;
-                    if (dem || sup) all_copyable = false;
-                    items.push_back(DevItem{
+                    if (!dem) page_any_undemoted = true;
+                    if (dem || sup) page_all_copyable = false;
+                    page_items.push_back(DevItem{
                         .group = static_cast<std::uint32_t>(g),
                         .loc = entry->location,
                         .key = key,
@@ -737,9 +753,16 @@ private:
                         .is_state = false,
                         .copyable = !dem && !sup,
                         .demoted = dem,
+                        .strict_exclusive = page_strict_exclusive,
                     });
                 });
-                if (hit_protected && p != &node) break;
+                if (!page_safe) break;
+                if (page_any_undemoted) any_undemoted = true;
+                if (!page_all_copyable) all_copyable = false;
+                items.insert(items.end(), page_items.begin(), page_items.end());
+            }
+            if (p == nullptr || liveDevDependentSubtreeCkpts(*p) > 1) {
+                reached_parent_ckpt = true;
             }
         }
 
@@ -885,7 +908,7 @@ private:
                 ++stats_.demoted_units;
             ObserveGdsScore(trace_, {unit.hash, CacheTier::kDevice, GdsScoreObservation::Cause::kEviction, unit.tokens,
                                      unit.fallback_tokens, unit.stamp, unit.size_blocks, unit.score, stats_.watermark});
-            if (wb_count == items.size()) {
+            if (is_dev_leaf && reached_parent_ckpt && wb_count == items.size()) {
                 markCheckpointDevReleased(node);
                 maybePromoteParentOnDevice(unit);
             }
@@ -893,10 +916,23 @@ private:
         }
 
         // 2. Logical drop (WB disabled, demoted, or Host rejected/exhausted migration).
-        // Check whether dropping `items` actually breaks the checkpoint's route (any removed block
+        // Never logically drop KV blocks shared with surviving lower-tier descendants/siblings
+        // (strict_exclusive == false); only own State blocks and strictly exclusive KV pages may
+        // be discarded without copying to Host.
+        bool drop_any_undemoted = false;
+        std::vector<DevItem> drop_items;
+        drop_items.reserve(items.size());
+        for (const auto& item : items) {
+            if (!item.is_state && !item.strict_exclusive) continue;
+            if (!item.demoted) drop_any_undemoted = true;
+            drop_items.push_back(item);
+        }
+        if (drop_items.empty()) return false;
+
+        // Check whether dropping `drop_items` actually breaks the checkpoint's route (any removed block
         // lacking a live Host/Disk replica breaks the route even if its State was on Host!).
         bool route_broken = !hasCompleteLowerState(node);
-        for (const auto& item : items) {
+        for (const auto& item : drop_items) {
             addDeviceRemoval(item.group, item.loc, item.key, item.depth);
             if (!route_broken && !hasLiveHostOrDisk(item.key)) {
                 route_broken = true;
@@ -907,7 +943,7 @@ private:
             markCheckpointDropped(node);
             losses_.push_back(unit.hash);
 
-            const bool ordinary = any_undemoted && unit.ordinary;
+            const bool ordinary = drop_any_undemoted && unit.ordinary;
             const auto next_ord = peekNextOrdinaryDeviceScore();
             const bool rejected =
                 rejected_by_host_fresh || (unit.fresh && ordinary && next_ord.has_value() && unit.score < *next_ord);
@@ -943,11 +979,13 @@ private:
                              (rejected_by_host || attempted_wb_host) ? stats_.host_watermark : stats_.watermark});
 
             if (store_.HostPool() != nullptr && !isStateHeldOnHost(node)) {
-                evictCheckpointExclusiveHostBlocks(node);
+                // `node` was already removed from `liveLowerSubtreeCkpts` by `markCheckpointDropped(node)`
+                // (or was Device-only and never counted), so only 0 remaining lower-tier checkpoints is exclusive.
+                evictCheckpointExclusiveHostBlocks(node, /*max_allowed_lower=*/0);
             }
             maybePromoteParentOnDevice(unit);
         } else {
-            if (any_undemoted)
+            if (drop_any_undemoted)
                 ++stats_.evicted_units;
             else
                 ++stats_.demoted_units;
@@ -969,7 +1007,7 @@ private:
         }
     }
 
-    void evictCheckpointExclusiveHostBlocks(const BoundaryTree::Node& node) {
+    void evictCheckpointExclusiveHostBlocks(const BoundaryTree::Node& node, std::int32_t max_allowed_lower) {
         if (!store_.HostPool()) return;
         for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
             if (!store_.GroupIsState(g)) continue;
@@ -979,8 +1017,8 @@ private:
                 addHostRemoval(static_cast<std::uint32_t>(g), entry->location, key, node.boundary_tokens);
             }
         }
-        if (liveLowerSubtreeCkpts(node) <= 1) {
-            for (const auto* p = &node; p != nullptr && liveLowerSubtreeCkpts(*p) <= 1; p = p->parent) {
+        if (liveLowerSubtreeCkpts(node) <= max_allowed_lower) {
+            for (const auto* p = &node; p != nullptr && liveLowerSubtreeCkpts(*p) <= max_allowed_lower; p = p->parent) {
                 CacheKey boundary{.content_hash = p->hash};
                 store_.ForEachBoundaryKey(boundary, p->tail_tokens, [&](std::size_t g, const CacheKey& key) {
                     if (store_.GroupIsState(g)) return;
@@ -1211,7 +1249,9 @@ private:
             }
 
             const std::size_t before_rem = host_removals_.size();
-            evictCheckpointExclusiveHostBlocks(*node);
+            const bool self_counted_in_lower =
+                node->HasCheckpoint(BoundaryTree::kHost) || node->HasCheckpoint(BoundaryTree::kDisk);
+            evictCheckpointExclusiveHostBlocks(*node, /*max_allowed_lower=*/self_counted_in_lower ? 1 : 0);
             if (host_removals_.size() == before_rem) continue;
 
             bool has_dev_state = true;
@@ -1246,9 +1286,11 @@ private:
                     ++stats_.demoted_units;
                 }
             } else {
-                dropped_lower_node_log_.push_back(node);
-                for (const auto* anc = node; anc != nullptr; anc = anc->parent) {
-                    ++dropped_lower_subtree_delta_[anc];
+                if (self_counted_in_lower) {
+                    dropped_lower_node_log_.push_back(node);
+                    for (const auto* anc = node; anc != nullptr; anc = anc->parent) {
+                        ++dropped_lower_subtree_delta_[anc];
+                    }
                 }
                 if (unit.ordinary) {
                     ++stats_.evicted_units;

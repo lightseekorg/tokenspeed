@@ -527,6 +527,8 @@ void CacheStore::initGdsRanker() {
     cfg.group_is_prefix_closed.reserve(groups_.size());
     cfg.group_is_sliding.reserve(groups_.size());
     cfg.group_is_replayable.reserve(groups_.size());
+    cfg.group_sliding_window.reserve(groups_.size());
+    cfg.group_sink_blocks.reserve(groups_.size());
     cfg.group_blocks_per_boundary.reserve(groups_.size());
     cfg.group_block_granularity.reserve(groups_.size());
     cfg.device_group_weights.reserve(groups_.size());
@@ -539,6 +541,9 @@ void CacheStore::initGdsRanker() {
         cfg.group_is_prefix_closed.push_back(groups_[g].Matcher().IsPrefixClosed());
         cfg.group_is_sliding.push_back(spec.attn_kind == AttnKind::kSlidingWindow);
         cfg.group_is_replayable.push_back(spec.replayable);
+        cfg.group_sliding_window.push_back(spec.attn_kind == AttnKind::kSlidingWindow ? spec.sliding_window : 0);
+        cfg.group_sink_blocks.push_back(
+            spec.attn_kind == AttnKind::kSlidingWindow ? groups_[g].Allocator().KeptHeadBlocks() : 0);
         cfg.group_blocks_per_boundary.push_back(BlocksPerBoundary(static_cast<std::int32_t>(g)));
         cfg.group_block_granularity.push_back(
             spec.attn_kind == AttnKind::kState ? 0 : metadata_.geometry[g].BlockGranularity());

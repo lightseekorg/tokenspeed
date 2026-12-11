@@ -41,6 +41,7 @@ inline bool ContentHashLess(const ContentHash& a, const ContentHash& b) {
 
 enum class GdsMutationKind : std::uint8_t {
     kBoundaryLink,
+    kBoundaryErase,
     kEntryRegister,
     kEntryErase,
     kEntryDemote,
@@ -121,6 +122,7 @@ struct GdsRankSnapshot {
     std::uint64_t epoch{0};
     std::uint64_t total_checkpoints{0};
     std::uint64_t total_boundary_nodes{0};
+    std::uint64_t bnode_table_size{0};
     std::uint64_t device_indexed_blocks{0};
     std::uint64_t host_indexed_blocks{0};
 

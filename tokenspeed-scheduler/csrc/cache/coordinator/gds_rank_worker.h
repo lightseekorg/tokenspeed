@@ -43,6 +43,8 @@ struct GdsRankConfig {
     std::vector<bool> group_is_prefix_closed;
     std::vector<bool> group_is_sliding;
     std::vector<bool> group_is_replayable;
+    std::vector<std::int32_t> group_sliding_window;
+    std::vector<std::int32_t> group_sink_blocks;
     std::vector<std::int32_t> group_blocks_per_boundary;
     std::vector<std::int32_t> group_block_granularity;
     std::vector<std::int64_t> device_group_weights;
