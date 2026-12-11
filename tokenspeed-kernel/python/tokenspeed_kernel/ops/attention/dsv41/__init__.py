@@ -134,6 +134,7 @@ __all__ = [
     "rope_weights_inplace",
     "rope_pad_query",
     "rope_pad_query_swa_scatter",
+    "rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
     "verify_layout",
     "select_verify_budget",
@@ -856,12 +857,19 @@ def selected_attention_rope(
     schedule: object | None,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
+    query_cos_sin: torch.Tensor | None,
 ) -> torch.Tensor:
     """Paged decode ``selected_attention`` followed by ``rope_inplace`` on its output.
 
     Arguments follow ``selected_attention`` (paged inputs, query_chunk_size 256)
     and ``rope_inplace``. A kernel that rotates the output in its epilogue is
     used when one is registered; otherwise the two ops run back to back.
+
+    With ``query_cos_sin`` (an FP32 [positions, 64] table), q's RoPE tail is
+    not yet rotated and is rotated with that table before the attention, as
+    ``rope_pad_query`` would. A kernel may rotate it in its prologue and leave
+    q unchanged; otherwise q's tail is rotated in place. With None, q is
+    already rotated.
     """
     try:
         kernel = select_kernel(
@@ -875,6 +883,8 @@ def selected_attention_rope(
             override=None,
         )
     except NoKernelFoundError:
+        if query_cos_sin is not None:
+            rope_inplace(q, positions, query_cos_sin, None)
         out = selected_attention(
             q,
             swa_cache,
@@ -906,6 +916,7 @@ def selected_attention_rope(
         schedule,
         positions,
         cos_sin_cache,
+        query_cos_sin,
     )
 
 
@@ -1717,6 +1728,65 @@ def rope_pad_query_swa_scatter(
         norm_weight,
         norm_eps,
         heads_out,
+    )
+
+
+def rmsnorm_quantize_fp8_group32_swa_scatter(
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    scale_layout: str,
+    return_normalized: bool,
+    swa: torch.Tensor,
+    swa_positions: torch.Tensor,
+    swa_cos_sin_cache: torch.Tensor,
+    swa_cache: torch.Tensor,
+    slots: torch.Tensor,
+    cache_format: str,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    solution: str | None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """``rmsnorm_quantize_fp8_group32`` of the decode tokens' q latent and
+    :func:`swa_rope_scatter` (without ``out``) of their SWA rows in one launch,
+    each bit for bit its op's portable Triton kernel.
+
+    Args:
+        values, weight, eps, scale_layout, return_normalized: As
+            ``rmsnorm_quantize_fp8_group32``'s ``x``, ``weight``, ``eps``,
+            ``scale_layout`` and ``return_normalized``.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As :func:`swa_rope_scatter`'s ``values``,
+            ``positions``, ``cos_sin_cache``, ``cache``, ``slots``,
+            ``cache_format``, ``norm_weight`` and ``norm_eps``; a SWA row a
+            row of ``values``.
+        solution: Optional registered implementation restriction.
+
+    Returns:
+        ``rmsnorm_quantize_fp8_group32``'s normalized rows (or None), E4M3
+        codes and scales.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsv41_rmsnorm_quantize_fp8_group32_swa_scatter",
+        dense_format_signature(("values",), (values.dtype,)),
+        traits={},
+        solution=solution,
+    )
+    return kernel(
+        values,
+        weight,
+        eps,
+        scale_layout,
+        return_normalized,
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
     )
 
 

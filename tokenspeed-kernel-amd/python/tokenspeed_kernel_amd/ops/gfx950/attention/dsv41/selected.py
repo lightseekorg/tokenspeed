@@ -39,7 +39,10 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+    dense_prefill,
+    dense_prefill_sparse,
+)
 
 __all__ = ["launch_gluon_dsv41_selected_attention_gfx950"]
 
@@ -265,6 +268,39 @@ def _query_chunks(q_tile, q_smem, READ_LAYOUT: gl.constexpr, DOT_LAYOUT: gl.cons
 
 
 @gluon.jit
+def _query_rope_tables(q_tile, cos_sin_row, ROPE_DIM: gl.constexpr):
+    """Cosine and sine [1, pairs] for the (even, odd) dim pairs of q_tile [BLOCK_H, 512].
+
+    The loads are unmasked: pairs outside the RoPE tail read some table pair
+    and _rope_query leaves them unrotated.
+    """
+    rows: gl.constexpr = q_tile.shape[0]
+    pairs: gl.constexpr = q_tile.shape[1] // 2
+    even, odd = gl.split(gl.reshape(q_tile, [rows, pairs, 2]))
+    pair = gl.arange(0, pairs, layout=gl.SliceLayout(0, even.type.layout))
+    table = pair % (ROPE_DIM // 2)
+    cosine = gl.load(cos_sin_row + table)[None, :]
+    sine = gl.load(cos_sin_row + ROPE_DIM // 2 + table)[None, :]
+    return cosine, sine
+
+
+@gluon.jit
+def _rope_query(q_tile, cosine, sine, ROPE_DIM: gl.constexpr, LAYOUT: gl.constexpr):
+    """Rotate the RoPE tail of a BF16 q_tile [BLOCK_H, 512] as rope_pad_query does.
+
+    A lane holds 8 adjacent dims, so each (even, odd) pair stays in its
+    registers. The result is BF16 in LAYOUT.
+    """
+    rows: gl.constexpr = q_tile.shape[0]
+    pairs: gl.constexpr = q_tile.shape[1] // 2
+    even, odd = gl.split(gl.reshape(q_tile.to(gl.float32), [rows, pairs, 2]))
+    pair = gl.arange(0, pairs, layout=gl.SliceLayout(0, even.type.layout))
+    tail = (pair >= pairs - ROPE_DIM // 2)[None, :]
+    rotated = dense_prefill._rotate(even, odd, cosine, sine, tail)
+    return gl.convert_layout(gl.reshape(rotated, [rows, 2 * pairs]), LAYOUT)
+
+
+@gluon.jit
 def _key_operand(kv, LAYOUT: gl.constexpr):
     """K^T [128, TILE_K] of a chunk [TILE_K, 4, 32] in the order of _query_chunks."""
     rows: gl.constexpr = kv.shape[0]
@@ -461,12 +497,15 @@ def gluon_dsv41_selected_attention_gfx950(
     rope_positions,
     rope_cos_sin,
     stride_rope: tl.int64,
+    query_cos_sin,
+    stride_query_rope: tl.int64,
     HAS_GLOBAL: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
     HEAD_DIM: gl.constexpr,
     ROPE_DIM: gl.constexpr,
+    QUERY_ROPE_DIM: gl.constexpr,
 ):
     # Program (t, s, b) covers query row t, the s-th contiguous share of its
     # selected tiles (SWA tiles first, then global tiles) and head block b.
@@ -557,12 +596,16 @@ def gluon_dsv41_selected_attention_gfx950(
     q_heads = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_layout))
     q_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_layout))
     # With ROPE_DIM > 0 the single-split epilogue applies the inverse RoPE.
+    # With QUERY_ROPE_DIM > 0 the query's RoPE tail is rotated before the QK
+    # products. Both read the token's row of their table.
     rope_row = rope_cos_sin
-    if ROPE_DIM > 0:
-        rope_row += (
-            gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
-            * stride_rope
-        )
+    query_row = query_cos_sin
+    if ROPE_DIM > 0 or QUERY_ROPE_DIM > 0:
+        position = gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
+        if ROPE_DIM > 0:
+            rope_row += position * stride_rope
+        if QUERY_ROPE_DIM > 0:
+            query_row += position * stride_query_rope
     # Partial rows are [token, split, head].
     part_row = (token_idx * num_splits + split_idx).to(tl.int64)
     log2e: gl.constexpr = 1.4426950408889634
@@ -594,6 +637,10 @@ def gluon_dsv41_selected_attention_gfx950(
             mask=(heads < num_heads)[:, None],
             other=0.0,
         )
+        if QUERY_ROPE_DIM > 0:
+            # Issued with q, before the slot and row loads, so the rotation
+            # before the Q staging waits for none of those.
+            q_cos, q_sin = _query_rope_tables(q_tile, query_row, QUERY_ROPE_DIM)
         # Software pipeline: raw slots are fetched two tiles ahead and rows
         # one tile ahead of the tile being dequantized and attended. Both
         # segments' first tiles are issued before the SWA loop. Loaded values
@@ -648,6 +695,8 @@ def gluon_dsv41_selected_attention_gfx950(
         s_next_score = _load_slots(
             swa_slots, swa_row, (swa_first + 1) * TILE_K + score_ids, swa_width
         )
+        if QUERY_ROPE_DIM > 0:
+            q_tile = _rope_query(q_tile, q_cos, q_sin, QUERY_ROPE_DIM, q_layout)
         q0, q1, q2, q3 = _query_chunks(
             q_tile,
             kv0.reinterpret(gl.bfloat16, [BLOCK_H, HEAD_DIM], q_smem_layout),
@@ -1016,19 +1065,23 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     prefill_indices,
     rope_positions=None,
     rope_cos_sin=None,
+    query_cos_sin=None,
 ):
     """Fused SWA+global selected attention over V4.1 page-planar caches.
 
     With ``rope_positions`` [tokens] and an FP32 ``rope_cos_sin`` table
     [positions, rope_dim] (inverse signs), the output tail is also rotated, as
-    ``rope_inplace`` would do afterwards. Paged decode inputs only.
+    ``rope_inplace`` would do afterwards. With ``rope_positions`` and an FP32
+    ``query_cos_sin`` table [positions, rope_dim], q's tail is not yet rotated:
+    the kernel rotates it, as ``rope_pad_query`` would do before, and leaves q
+    unchanged. Paged decode inputs only.
     """
     attn_sink = attn_sink[: q.shape[1]]
     if prefill_kv is not None:
         if prefill_indices is None:
             raise ValueError("prefill_kv requires prefill_indices")
-        if rope_cos_sin is not None:
-            raise ValueError("output RoPE needs paged decode inputs")
+        if rope_cos_sin is not None or query_cos_sin is not None:
+            raise ValueError("in-kernel RoPE needs paged decode inputs")
         from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
         out = _output(out, q.shape, q.dtype, q.device)
@@ -1071,17 +1124,19 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     if prefill_indices is not None:
         raise ValueError("prefill_indices requires prefill_kv")
     rope = rope_cos_sin is not None
-    if rope:
-        if (
-            rope_cos_sin.ndim != 2
-            or rope_cos_sin.dtype != torch.float32
-            or rope_cos_sin.stride(1) != 1
-            or rope_cos_sin.shape[1] not in (2, 4, 8, 16, 32, 64)
+    query_rope = query_cos_sin is not None
+    for table in (rope_cos_sin, query_cos_sin):
+        if table is not None and (
+            table.ndim != 2
+            or table.dtype != torch.float32
+            or table.stride(1) != 1
+            or table.shape[1] not in (2, 4, 8, 16, 32, 64)
         ):
-            raise ValueError("rope_cos_sin must be FP32 [positions, rope_dim]")
+            raise ValueError("RoPE tables must be FP32 [positions, rope_dim]")
+    if rope or query_rope:
         _integers(rope_positions, (q.shape[0],), "rope_positions")
     elif rope_positions is not None:
-        raise ValueError("rope_positions requires rope_cos_sin")
+        raise ValueError("rope_positions requires a RoPE table")
     if q.ndim != 3 or q.shape[-1] != 512 or q.dtype != torch.bfloat16 or q.shape[1] < 1:
         raise ValueError("q must be BF16 [tokens, heads, 512]")
     if query_chunk_size < 1:
@@ -1209,15 +1264,18 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         swa_cache.shape[0] * _PAGE_ROWS,
         global_capacity,
         q.shape[1],
-        rope_positions if rope else swa_lens_i,
+        rope_positions if rope or query_rope else swa_lens_i,
         rope_cos_sin if rope else sink,
         rope_cos_sin.stride(0) if rope else 0,
+        query_cos_sin if query_rope else sink,
+        query_cos_sin.stride(0) if query_rope else 0,
         HAS_GLOBAL=has_global,
         HEAD_GROUPS=head_groups,
         BLOCK_H=_BLOCK_H,
         TILE_K=_TILE_K,
         HEAD_DIM=_HEAD_DIM,
         ROPE_DIM=rope_cos_sin.shape[1] if rope else 0,
+        QUERY_ROPE_DIM=query_cos_sin.shape[1] if query_rope else 0,
         num_warps=4,
         num_stages=1,
     )

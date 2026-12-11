@@ -115,6 +115,7 @@ def test_attention_core_matches_regular_kernels(rows, world, glb_w):
         None,
         positions,
         cos_sin,
+        None,
     )
     dims = Dims(hidden=5120, inter=2304 // world, world=world)
     plan = layer.ffn_plan(dims, rows, 1, False, True, (128, glb_w), False).only(

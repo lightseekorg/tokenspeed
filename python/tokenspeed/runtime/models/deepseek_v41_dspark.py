@@ -146,6 +146,11 @@ class _WindowAttention:
         # prefill support here would raise instead of falling back.
         return False
 
+    def write_decode_swa_with_q_norm(self, *args, **kwargs):
+        # The draft's SWA rows feed its window workspace, not a cache: the
+        # layer normalizes the q latent and rotates the query as before.
+        return None
+
     def _workspace(self, swa, positions, swa_rope_cache, swa_norm_weight, swa_norm_eps):
         """Per-request ``[batch, window + block, head_dim]`` BF16 rows.
 

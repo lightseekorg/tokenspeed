@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _index_k_layernorm_fp8_scatter_row,
 )
 from tokenspeed_kernel.ops.layernorm.triton import reference_rmsnorm_row
+from tokenspeed_kernel.ops.quantization import triton as quantization_triton
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
     _e2m1_decode,
     _e2m1_encode,
@@ -2392,6 +2393,54 @@ def _rope_pad_query_swa_insert(
         )
 
 
+def _decode_swa_rows(
+    swa,
+    positions,
+    cos_sin_cache,
+    cache,
+    slots,
+    cache_format,
+    norm_weight,
+    norm_eps,
+    n,
+):
+    """Check one SWA row a decode token for _swa_rope_insert_row's in-launch writes.
+
+    Returns:
+        The cache as flat pages of bytes, the rows a page, the quantization
+        group and the value bytes a row.
+    """
+    if cache_format not in _PAGED_FORMATS["swa"].values():
+        raise ValueError(f"{cache_format!r} is not a SWA row format")
+    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
+    _cache(cache, cache_format)
+    _same_device(swa, (positions, cos_sin_cache, cache, slots, norm_weight))
+    if norm_weight is not None and (
+        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or norm_eps <= 0
+    ):
+        raise ValueError(
+            "SWA normalization requires contiguous [512] weights and positive epsilon"
+        )
+    if swa.dtype != torch.bfloat16 or swa.shape != (n, 512):
+        raise ValueError("SWA values must be BF16 [tokens,512], a row a query token")
+    _integers(positions, swa.shape[:1], "positions")
+    _integers(slots, swa.shape[:1], "slots")
+    if (
+        cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[1] != 64
+        or cos_sin_cache.dtype != torch.float32
+        or cos_sin_cache.stride(1) != 1
+    ):
+        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
+    if cache.stride(1) != row_bytes or cache.stride(2) != 1:
+        raise ValueError("Fused SWA requires contiguous page bytes")
+    page_size = 64
+    flat = cache.as_strided(
+        (cache.shape[0], page_size * row_bytes), (cache.stride(0), 1)
+    )
+    return flat, page_size, group, value_bytes
+
+
 @_register_rope("dsv41_rope_pad_query_swa_scatter")
 def rope_pad_query_swa_scatter(
     values,
@@ -2412,33 +2461,16 @@ def rope_pad_query_swa_scatter(
     if hp < h:
         raise ValueError(f"heads_out {hp} is below the query's {h} heads")
     output = torch.empty((n, hp, 512), dtype=values.dtype, device=values.device)
-    if cache_format not in _PAGED_FORMATS["swa"].values():
-        raise ValueError(f"{cache_format!r} is not a SWA row format")
-    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
-    _cache(swa_cache, cache_format)
-    _same_device(swa, (swa_positions, swa_cos_sin_cache, swa_cache, slots, norm_weight))
-    if norm_weight is not None and (
-        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or norm_eps <= 0
-    ):
-        raise ValueError(
-            "SWA normalization requires contiguous [512] weights and positive epsilon"
-        )
-    if swa.dtype != torch.bfloat16 or swa.shape != (n, 512):
-        raise ValueError("SWA values must be BF16 [tokens,512], a row a query token")
-    _integers(swa_positions, swa.shape[:1], "positions")
-    _integers(slots, swa.shape[:1], "slots")
-    if (
-        swa_cos_sin_cache.ndim != 2
-        or swa_cos_sin_cache.shape[1] != 64
-        or swa_cos_sin_cache.dtype != torch.float32
-        or swa_cos_sin_cache.stride(1) != 1
-    ):
-        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
-    if swa_cache.stride(1) != row_bytes or swa_cache.stride(2) != 1:
-        raise ValueError("Fused SWA requires contiguous page bytes")
-    page_size = 64
-    swa_cache = swa_cache.as_strided(
-        (swa_cache.shape[0], page_size * row_bytes), (swa_cache.stride(0), 1)
+    swa_cache, page_size, group, value_bytes = _decode_swa_rows(
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
+        n,
     )
     if n:
         _rope_pad_query_swa_insert[(n, hp + 1)](
@@ -2480,6 +2512,202 @@ def rope_pad_query_swa_scatter(
             debug=True,
         )
     return output
+
+
+@triton.jit(
+    do_not_specialize=["M", "X0", "SA", "NP"],
+    do_not_specialize_on_alignment=["SWA_POS", "SLOTS"],
+)
+def _rmsnorm_fp8_group32_swa_insert(
+    X,
+    W,
+    N,
+    Q,
+    S,
+    M,
+    X0,
+    SA,
+    K: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LAYOUT: tl.constexpr,
+    PADDED_GROUPS: tl.constexpr,
+    RETURN_NORMALIZED: tl.constexpr,
+    SWA,
+    SWA_W,
+    SWA_EPS: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    SWA_POS,
+    CS,
+    CACHE,
+    SLOTS,
+    SWA0,
+    SWA1: tl.constexpr,
+    POS0: tl.constexpr,
+    CS0: tl.constexpr,
+    C0: tl.constexpr,
+    S0: tl.constexpr,
+    P: tl.constexpr,
+    NP,
+    MAX_POS: tl.constexpr,
+    GROUP: tl.constexpr,
+    VALUES: tl.constexpr,
+    SCALE_BYTES: tl.constexpr,
+):
+    """_rmsnorm_fp8_group32_ue8m0 (programs ``(r, 0)``) and _swa_rope_insert
+    without ``out`` (programs ``(t, 1)`` for t < M) in one launch, each program
+    bit for bit its kernel's."""
+    row = tl.program_id(0).to(tl.int64)
+    if tl.program_id(1) == 0:
+        quantization_triton._rmsnorm_fp8_group32_ue8m0_row(
+            row,
+            X,
+            W,
+            N,
+            Q,
+            S,
+            M,
+            X0,
+            SA,
+            K,
+            EPS,
+            BLOCK,
+            LAYOUT,
+            PADDED_GROUPS,
+            RETURN_NORMALIZED,
+            None,
+        )
+    elif row < M:
+        _swa_rope_insert_row(
+            row,
+            SWA,
+            SWA_W,
+            SWA_EPS,
+            HAS_NORM,
+            SWA_POS,
+            CS,
+            CACHE,
+            SLOTS,
+            SWA,
+            SWA0,
+            SWA1,
+            POS0,
+            CS0,
+            C0,
+            S0,
+            0,
+            0,
+            P,
+            NP,
+            MAX_POS,
+            GROUP,
+            VALUES,
+            SCALE_BYTES,
+            False,
+            None,
+        )
+
+
+@_register_rope("dsv41_rmsnorm_quantize_fp8_group32_swa_scatter")
+def rmsnorm_quantize_fp8_group32_swa_scatter(
+    values,
+    weight,
+    eps,
+    scale_layout,
+    return_normalized,
+    swa,
+    swa_positions,
+    swa_cos_sin_cache,
+    swa_cache,
+    slots,
+    cache_format,
+    norm_weight,
+    norm_eps,
+):
+    """Normalize and quantize the q latent, and write the decode SWA rows, in one launch.
+
+    Programs (r, 0) run the row of triton_rmsnorm_fp8_group32_ue8m0 and
+    programs (t, 1) the row of swa_rope_scatter's kernel (without out), each
+    bit for bit. The SWA rows are normalized, rotated, quantized and written
+    into swa_cache in place.
+
+    Args:
+        values, weight, eps, scale_layout, return_normalized: As the x,
+            weight, eps, scale_layout and return_normalized of
+            triton_rmsnorm_fp8_group32_ue8m0.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As the values, positions, cos_sin_cache, cache,
+            slots, cache_format, norm_weight and norm_eps of swa_rope_scatter;
+            one BF16 [512] SWA row for each row of values.
+
+    Returns:
+        The normalized BF16 rows (or None), the E4M3 codes and the scales, as
+        triton_rmsnorm_fp8_group32_ue8m0 returns them.
+    """
+    normalized, quantized, scales, rows, scale_stride = (
+        quantization_triton.rmsnorm_fp8_group32_buffers(
+            values, weight, eps, scale_layout, return_normalized
+        )
+    )
+    m, k = values.shape
+    swa_cache, page_size, group, value_bytes = _decode_swa_rows(
+        swa,
+        swa_positions,
+        swa_cos_sin_cache,
+        swa_cache,
+        slots,
+        cache_format,
+        norm_weight,
+        norm_eps,
+        m,
+    )
+    if m:
+        kernel_launcher(_rmsnorm_fp8_group32_swa_insert, (rows, 2))(
+            values,
+            weight,
+            normalized if normalized is not None else values,
+            quantized,
+            scales,
+            m,
+            values.stride(0),
+            scale_stride,
+            k,
+            eps,
+            triton.next_power_of_2(k),
+            scale_layout,
+            triton.next_power_of_2(triton.cdiv(k, 128) * 4),
+            return_normalized,
+            swa,
+            norm_weight,
+            norm_eps,
+            norm_weight is not None,
+            swa_positions,
+            swa_cos_sin_cache,
+            swa_cache,
+            slots,
+            swa.stride(0),
+            swa.stride(1),
+            swa_positions.stride(0),
+            swa_cos_sin_cache.stride(0),
+            swa_cache.stride(0),
+            slots.stride(0),
+            page_size,
+            swa_cache.shape[0],
+            swa_cos_sin_cache.shape[0],
+            group,
+            value_bytes,
+            _scale_bytes(cache_format),
+            num_warps=4,
+            enable_fp_fusion=False,
+            debug=True,
+        )
+    return normalized, quantized, scales
+
+
+register_triton_warmup(
+    _rmsnorm_fp8_group32_swa_insert,
+    variants=({"RETURN_NORMALIZED": (False, True)},),
+)
 
 
 @triton.jit
