@@ -4343,7 +4343,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         if join:
             residual2, pre2, post2, comb2, x2, codes, scales, tap = joined
-            if self.monokernel.engram_joins(self.layer_id):
+            if self.monokernel.engram_joins(self.layer_id, x2.shape[0]):
                 # The launch's join stores the tap before its Engram write.
                 tap = None
             joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2, tap)
@@ -5254,7 +5254,7 @@ class DeepseekV41Model(nn.Module):
             and following.engram is not None
             and state.hashes is not None
             and self.monokernel is not None
-            and self.monokernel.engram_joins(layer.layer_id)
+            and self.monokernel.engram_joins(layer.layer_id, hidden.shape[0])
             and self.monokernel.serves(ctx, hidden.shape[0], state.image_mask)
         )
         if engram_join:
