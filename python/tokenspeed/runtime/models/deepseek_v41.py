@@ -1485,6 +1485,7 @@ class DeepseekV41Indexer(nn.Module):
         rotary: DeepseekV41RotaryEmbedding,
         *,
         precomputed_weights: torch.Tensor | None,
+        defer_rope: bool,
     ) -> tuple[torch.Tensor | IndexQueryInput, torch.Tensor]:
         """Project indexer queries and head weights.
 
@@ -1500,6 +1501,9 @@ class DeepseekV41Indexer(nn.Module):
             rotary: Rotary embedding applied to projected indexer queries.
             precomputed_weights: Optional tensor of precomputed indexer head
                 weights; ``None`` computes the weights with ``weights_proj``.
+            defer_rope: Whether the query's consumer takes a deferred
+                ``IndexQueryInput`` on CDNA4, as the decode selection does;
+                the prefill paths read rotated queries.
 
         Returns:
             Tuple of ``(query, weights)`` produced by
@@ -1516,10 +1520,10 @@ class DeepseekV41Indexer(nn.Module):
             weights, _ = self.weights_proj(x, block_scale=None, output_dtype=None)
         else:
             weights = precomputed_weights
-        return self.query_from_projections(q, weights, positions, rotary)
+        return self.query_from_projections(q, weights, positions, rotary, defer_rope)
 
     def query_from_projections(
-        self, q, weights, positions, rotary, prefill_cos_sin=None
+        self, q, weights, positions, rotary, defer_rope, prefill_cos_sin=None
     ):
         q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
         if prefill_cos_sin is not None:
@@ -1548,7 +1552,8 @@ class DeepseekV41Indexer(nn.Module):
         if q.is_cuda and (current_platform().is_cdna4 or current_platform().is_cdna5):
             rotary._prepare_cache(q.device)
             if (
-                current_platform().is_cdna4
+                defer_rope
+                and current_platform().is_cdna4
                 and self.n_local_heads == 32
                 and q.dtype == weights.dtype == torch.bfloat16
                 and self.head_dim == 128
@@ -2514,7 +2519,7 @@ class DeepseekV41Attention(nn.Module):
             if overlap:
                 weights.record_stream(torch.cuda.current_stream())
             index_q, weights = indexer.query_from_projections(
-                index_q, weights, positions, self.rotary_emb
+                index_q, weights, positions, self.rotary_emb, False
             )
             index_q, weights = backend.prepare_index_query(
                 self.layer_id, index_q, weights
@@ -2624,6 +2629,7 @@ class DeepseekV41Attention(nn.Module):
                 positions,
                 self.rotary_emb,
                 precomputed_weights=None,
+                defer_rope=False,
             )
         out = self._prefill_attention_core(
             hidden, q, swa, index_q, index_weights, ctx, decoder_source
@@ -3154,6 +3160,7 @@ class DeepseekV41Attention(nn.Module):
                                     weights,
                                     index_positions,
                                     self.rotary_emb,
+                                    mode.is_decode(),
                                     **(
                                         {"prefill_cos_sin": prefill_table}
                                         if prefill_table is not None
@@ -3169,6 +3176,7 @@ class DeepseekV41Attention(nn.Module):
                                 index_positions,
                                 self.rotary_emb,
                                 precomputed_weights=precomputed_weights,
+                                defer_rope=mode.is_decode(),
                             )
                         else:
                             index_q = index_x.new_empty(
