@@ -2162,6 +2162,8 @@ def dsv41_index_logits_gfx950(
 # Radix-select digit split of the 32-bit order key: 11 + 11 + 10 bits.
 _SELECT_RADIX_BITS = 11
 _SELECT_WARPS = 16
+_SELECT_UNROLL = gl.constexpr(4)
+_SELECT_SEGMENT = 1024
 
 
 def _select_launch_metadata(grid, kernel, args):
@@ -2298,8 +2300,12 @@ def _select_top_digit_pass(
     """Histogram the top key digit of the live columns; return the pivot digit."""
     hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
     gl.barrier()
-    lane = gl.arange(0, BLOCK, layout=L)
-    for c0 in range(0, width, BLOCK):
+    # _SELECT_UNROLL vectors of 4 columns a lane: their loads are in flight
+    # together before the first is histogrammed.
+    LU: gl.constexpr = gl.BlockedLayout([4 * _SELECT_UNROLL], [64], [L.warps_per_cta[0]], [0])  # fmt: skip
+    ones = gl.full([BLOCK * _SELECT_UNROLL], 1, gl.int32, layout=LU)
+    lane = gl.arange(0, BLOCK * _SELECT_UNROLL, layout=LU)
+    for c0 in range(0, width, BLOCK * _SELECT_UNROLL):
         col = c0 + lane
         # Masking whole 4-column groups keeps the load vectorized when the row
         # capacity is a multiple of four; the tail is masked by value.
@@ -2564,7 +2570,8 @@ def select_program(
     )
     count = above + remaining
     FLAT: gl.constexpr = NUM_WARPS * REGION
-    FLAT_CAPACITY: gl.constexpr = FLAT - NUM_WARPS * SEGMENT
+    # Misses write one dump slot, the last of the flat buffer.
+    FLAT_CAPACITY: gl.constexpr = FLAT - 1
     # Collect the keys whose bits from ``shift`` up are >= ``prefix``. When the
     # pivot digit is too large to collect, refine it with the next digit.
     prefix = pivot
@@ -2598,7 +2605,7 @@ def select_program(
         shift = LOW_BITS
 
     # Collect: warp w scans columns [w * seg, (w + 1) * seg) in column order.
-    # Lanes without a hit write the region's last SEGMENT slots.
+    # Lanes without a hit write the region's last slot (column -1).
     L2: gl.constexpr = gl.BlockedLayout(
         [1, SEGMENT // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
     )
@@ -2606,7 +2613,7 @@ def select_program(
         [1, REGION // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
     )
     SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    CAPACITY: gl.constexpr = REGION - SEGMENT
+    CAPACITY: gl.constexpr = REGION - 1
     key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
     col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
     col_smem.store(gl.full([NUM_WARPS, REGION], -1, gl.int32, layout=LI))
@@ -2627,7 +2634,7 @@ def select_program(
         h = hit.to(gl.int32)
         slot = found[:, None] + gl.cumsum(h, 1) - h
         hit = hit & (slot < CAPACITY)
-        slot = gl.where(hit, slot, CAPACITY + lane)
+        slot = gl.where(hit, slot, CAPACITY)
         key_smem.scatter(key, slot, axis=1)
         col_smem.scatter(gl.where(hit, col, -1), slot, axis=1)
         found += gl.sum(h, 1)
@@ -2640,7 +2647,7 @@ def select_program(
     col_flat = col_smem.reshape([FLAT])
     if exact:
         written = gl.cumsum(found[:, None], 0) - found[:, None]
-        dump = FLAT - NUM_WARPS * SEGMENT + warp * SEGMENT + lane
+        dump = FLAT - 1
         gl.barrier()
         for c0 in range(0, seg, SEGMENT):
             col = start + c0 + lane
@@ -3016,7 +3023,7 @@ def _launch_select(
         RADIX_BITS=_SELECT_RADIX_BITS,
         NUM_WARPS=warps,
         REGION=512,
-        SEGMENT=256,
+        SEGMENT=_SELECT_SEGMENT,
         VEC=width % 4 == 0,
         num_warps=warps,
     )
