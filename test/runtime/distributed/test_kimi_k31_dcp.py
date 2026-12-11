@@ -79,7 +79,7 @@ def _sharded_layer(
     spec_width: int,
     index_topk: int,
     heads: int = _HEADS,
-    dsa_kernel_solution: str | None = None,
+    dsa_kernel_solution: str | None,
 ):
     from test.runtime.test_kimi_k31 import _k31_attention_stack
 
@@ -106,7 +106,11 @@ def _dense_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     )
 
     attention, comm, router, pool = _sharded_layer(
-        rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=2048
+        rank,
+        kv_cache_dtype=kv_cache_dtype,
+        spec_width=spec_width,
+        index_topk=2048,
+        dsa_kernel_solution=None,
     )
     prompt = 300
     hidden = torch.randn(
@@ -173,8 +177,8 @@ def _selection_case(
     fraction: float,
     fused_query: bool,
     value_tail: bool,
-    heads: int = _HEADS,
-    dsa_kernel_solution: str | None = None,
+    heads: int,
+    dsa_kernel_solution: str | None,
 ):
     """History past index_topk: the group selects what one rank holding the
     whole history selects, and attends it to the same output; with
@@ -305,7 +309,11 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
     run = dict(prompt=1200, spec_width=spec_width, blocks=blocks)
     attention, *rest = _sharded_layer(
-        rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
+        rank,
+        kv_cache_dtype=kv_cache_dtype,
+        spec_width=spec_width,
+        index_topk=512,
+        dsa_kernel_solution=None,
     )
     expected = _prefill_then_decode_twice(attention, *rest, hidden, **run)
     aux = torch.cuda.Stream()
@@ -358,7 +366,11 @@ def _prefix_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 
     stacks = [
         _sharded_layer(
-            rank, kv_cache_dtype=kv_cache_dtype, spec_width=spec_width, index_topk=512
+            rank,
+            kv_cache_dtype=kv_cache_dtype,
+            spec_width=spec_width,
+            index_topk=512,
+            dsa_kernel_solution=None,
         )
         for _ in range(2)
     ]
@@ -444,7 +456,15 @@ def test_kvp2_selects_and_attends_like_one_rank_holding_the_history(
     ranks, kv_cache_dtype, spec_width, fraction, fused_query
 ):
     ranks.run(
-        2, _selection_case, kv_cache_dtype, spec_width, fraction, fused_query, False
+        2,
+        _selection_case,
+        kv_cache_dtype,
+        spec_width,
+        fraction,
+        fused_query,
+        False,
+        _HEADS,
+        None,
     )
 
 
@@ -458,7 +478,17 @@ def test_kvp2_value_tail_merges_and_projects_like_one_rank(
         (10, 7),
     ):
         pytest.skip("the fused decode value tail runs on SM100, SM103 and SM107")
-    ranks.run(2, _selection_case, kv_cache_dtype, spec_width, fraction, False, True)
+    ranks.run(
+        2,
+        _selection_case,
+        kv_cache_dtype,
+        spec_width,
+        fraction,
+        False,
+        True,
+        _HEADS,
+        None,
+    )
     # The group keeps its decode exchange and value tail for its lifetime.
     ranks.close()
 

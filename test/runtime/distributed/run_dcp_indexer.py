@@ -342,6 +342,7 @@ def main() -> None:
     backend.slot_order = "selection"
     # configure_runtime's probe verdicts on a BF16 cache.
     backend._dcp_decode_records_core = False
+    backend._dcp_padded_decode_query = False
     # A three-row verify without causal lengths: decode derives them from seq_lens_k.
     backend.is_draft = False
     backend.spec_num_tokens = 3

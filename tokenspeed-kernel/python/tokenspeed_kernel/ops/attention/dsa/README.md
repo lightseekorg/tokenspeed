@@ -935,12 +935,13 @@ heads; this changes neither arithmetic nor the supported numerics envelopes.
 
 TRTLLM-GEN does not accept 65–127 query heads. The FlashInfer sparse adapter
 pads these queries to 128 heads and returns only the original heads; the
-selected KV slots, scales, and FP8/BF16 input values stay unchanged. Where the
-DSA backend's startup probe enables it (an FP8 cache, no kernel plan, and every
-LSE selection of the mode being `flashinfer_trtllm_dsa_prefill` or
-`flashinfer_trtllm_dsa_decode`), a KVP prefill or decode that gathers 65–127
-heads lands them in a zero-padded 128-head query itself, which the adapter runs
-without a copy, and keeps the live heads' partials. Supplied
+selected KV slots, scales, and FP8/BF16 input values stay unchanged. The DSA
+backend's startup probe enables padded KVP queries per mode when the cache is
+FP8, no kernel plan is set, and every LSE selection of the mode is
+`flashinfer_trtllm_dsa_prefill` or `flashinfer_trtllm_dsa_decode`. A KVP
+prefill or decode so enabled that gathers 65–127 heads lands them in a
+zero-padded 128-head query itself, which the adapter runs without a copy, and
+keeps the live heads' partials. Supplied
 output buffers retain their identity and shape. Padding tensors are call-local
 and follow the same stream and graph lifetime rules described above.
 An output buffer must use BF16 and reside on the query device, as required by

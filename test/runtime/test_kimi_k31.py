@@ -2385,7 +2385,7 @@ def _k31_attention_stack(
     q_lora_rank: int = 128,
     alt_stream: torch.cuda.Stream | None = None,
     dsa_index_k_format: str = "fp8_scaled",
-    dsa_kernel_solution: str | None = None,
+    dsa_kernel_solution: str | None,
 ):
     """A real K3.1 sparse MLA layer (id 3) over the K3.1 pool and the DSA
     router, at TP8's 12 local heads and K3's latent geometry (a narrow q
@@ -2583,6 +2583,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=None,
     )
     packed = torch.zeros(
         (tokens, heads * 192 + 4096), device="cuda", dtype=torch.bfloat16
@@ -2862,6 +2863,7 @@ def test_k31_attention_matches_dense_mla_and_replays_in_a_decode_graph(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=None,
     )
     if fused_query:
         attention.fuse_query_projections()
@@ -2924,6 +2926,7 @@ def test_the_decode_chain_entry_attends_like_forward(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=None,
     )
     indexer = attention.indexer
     prompt = 40
@@ -3054,6 +3057,7 @@ def test_a_decode_round_quantizes_its_query_in_the_index_k_write(
         kvp_rank=0,
         full_blocks=num_blocks,
         context_len=max(4096, 2 * total),
+        dsa_kernel_solution=None,
     )
     if not attention.index_k_write_quantizes_query:
         pytest.skip("needs the fused decode top-k (SM100-SM103)")
@@ -3275,6 +3279,7 @@ def test_a_decode_chain_round_runs_the_fused_front(
         context_len=max(4096, 2 * total),
         q_lora_rank=1536,
         dsa_index_k_format=index_k_format,
+        dsa_kernel_solution=None,
     )
     front = attention.decode_front
     if front is None:
@@ -3484,6 +3489,7 @@ def test_decode_rounds_fork_the_top_k_only_on_nvidia(monkeypatch, nvidia) -> Non
         kvp_size=1,
         kvp_rank=0,
         alt_stream=aux,
+        dsa_kernel_solution=None,
     )
     assert attention.decode_topk_fork.aux_stream is (aux if nvidia else None)
 
@@ -3532,6 +3538,7 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
         context_len=max(4096, 2 * total),
         q_lora_rank=1536,
         dsa_index_k_format=index_k_format,
+        dsa_kernel_solution=None,
     )
     attention.indexer.fuse_key_weight_projections()
     attention.fuse_query_projections()
@@ -3710,6 +3717,7 @@ def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> Non
         context_len=4096,
         q_lora_rank=128,
         dsa_index_k_format="mxfp4",
+        dsa_kernel_solution=None,
     )
     placement = CachePlacement(
         block_granularity=128, virtual_block_count=4, group=(0, 1), rank=0
@@ -3846,6 +3854,7 @@ def test_k31_extend_over_a_cached_prefix_matches_one_prefill(
                 kvp_rank=0,
                 full_blocks=num_blocks,
                 context_len=max(4096, 2 * history),
+                dsa_kernel_solution=None,
             )
         )
     hidden = torch.randn(history, 256, device="cuda", dtype=torch.bfloat16)
@@ -4342,6 +4351,7 @@ def test_k31_attention_replays_a_padded_breakable_prefill_capture(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=None,
     )
     requests, prefix_lens, new_lens, blocks = _PADDED_CASES[case]
     # Each request's prompt plus the token its decode step feeds.
@@ -4441,6 +4451,7 @@ def test_k31_decode_graph_replays_after_a_padded_prefill_capture_and_replay(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=None,
     )
 
     def forward(positions, states, ctx):
@@ -4548,6 +4559,7 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
         index_topk=2048,
         kvp_size=1,
         kvp_rank=0,
+        dsa_kernel_solution=None,
     )
     requests, prefix_lens, new_lens, blocks = _PADDED_CASES["prefix_and_fresh"]
     hidden = [
