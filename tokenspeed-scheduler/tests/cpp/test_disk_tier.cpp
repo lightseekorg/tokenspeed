@@ -1503,6 +1503,16 @@ TEST(DiskTierConfigTest, ADiskTierNeedsHostWriteBackAndItsLimits) {
     config.disk_config->max_host_blocks = 25;
     EXPECT_THROW(config.Validate(), std::invalid_argument) << "more credits than Host blocks";
     config.disk_config->max_host_blocks = 1;
+    // Write-back takes L3 storage, but not beside a Disk tier.
+    SchedulerConfig with_l3 = config;
+    with_l3.enable_l3_storage = true;
+    with_l3.storage_config = StorageConfig{4, 16, 1, 16, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}};
+    try {
+        with_l3.Validate();
+        ADD_FAILURE() << "a Disk tier beside L3 storage";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string{error.what()}.find("a Disk tier excludes L3 storage"), std::string::npos) << error.what();
+    }
     config.disk_allocator.total_pages = 1;
     EXPECT_THROW(config.Validate(), std::invalid_argument) << "disk_config without a Disk tier";
 }

@@ -27,11 +27,14 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
@@ -8655,6 +8658,204 @@ TEST_F(BoundedReplayDecodeRoleSuite, RemoteAdmissionLandsTheRetainedTailAndRepla
     ExpectHolesThenPages(admission->BlockTables().at("tail").at(0), /*first_page=*/39 / 2, /*min_pages=*/40 / 2,
                          "tail");
     EXPECT_EQ(FindForwardBatch(plan)->request_ids.size(), 0u) << "the peer prefills; nothing runs locally";
+}
+
+// L3 under the write-back Host policy: nothing reaches the Host, and so L3,
+// when a page is cached; what the Device evicts is written back and, once
+// its segment publishes, backed up. An L3 read lands in Host blocks as under
+// write-through.
+class L3WriteBackSuite : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = SchedulerTestSuite::MakeConfig();
+        cfg.device_allocator.total_pages = 12;
+        cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+        cfg.host_allocator.total_pages = 17;
+        cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+        cfg.enable_l3_storage = true;
+        cfg.storage_config = StorageConfig{16,
+                                           32,
+                                           cfg.host_allocator.total_pages - 1,
+                                           64,
+                                           32,
+                                           2,
+                                           100,
+                                           100,
+                                           StoragePressure{16, 1048576, 1000},
+                                           StoragePressure{8, 524288, 500}};
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+
+    // One generated token, so a prompt's limit is its length plus one.
+    RequestSpec Spec(const std::string& id, std::int32_t num_pages, std::int32_t start) {
+        RequestSpec spec = MakeRequestSpec(id, num_pages, start);
+        spec.max_new_tokens = 1;
+        return spec;
+    }
+
+    // Eight pages and the generated token take the whole Device.
+    static constexpr std::int32_t kPressurePages = 8;
+
+    void Tick(std::int64_t now_us, bool allow_forward = true) {
+        ExecutionEvent tick;
+        tick.With(cache::StorageTick{now_us, allow_forward, true, StoragePressure{0, 0, 0}});
+        scheduler_->Advance(std::move(tick));
+    }
+
+    static std::vector<StorageOperation> StorageOps(const ExecutionPlan& plan) {
+        std::vector<StorageOperation> result;
+        for (const auto& operation : plan.Operations()) {
+            if (const auto* cache = std::get_if<CacheOperation>(&operation)) {
+                if (const auto* storage = std::get_if<StorageOperation>(cache)) result.push_back(*storage);
+            }
+        }
+        return result;
+    }
+
+    template <typename Op>
+    static std::vector<Op> StorageOpsOfKind(const ExecutionPlan& plan) {
+        std::vector<Op> result;
+        for (const auto& operation : StorageOps(plan)) {
+            if (const auto* op = std::get_if<Op>(&operation)) result.push_back(*op);
+        }
+        return result;
+    }
+
+    void AckStorage(std::uint64_t op_id, std::size_t num_keys, bool success = true) {
+        ExecutionEvent done;
+        done.With(cache::StorageDone{op_id, std::vector<std::uint8_t>(num_keys, success ? 1 : 0), true,
+                                     std::vector<std::uint8_t>(num_keys, 0)});
+        scheduler_->Advance(std::move(done));
+    }
+
+    // Plans until `id` has run its prompt, returns its one token and
+    // finishes, acknowledging every write-back and load on the way and
+    // answering its L3 query with misses; returns the plans' L3 PUTs.
+    std::vector<StoragePutOperation> RunToFinish(const RequestSpec& spec) {
+        std::vector<StoragePutOperation> puts;
+        Submit(spec);
+        for (int round = 0; round < 8; ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            for (const auto& put : StorageOpsOfKind<StoragePutOperation>(plan)) puts.push_back(put);
+            for (const auto& query : StorageOpsOfKind<StorageQueryOperation>(plan)) {
+                AckStorage(query.op_id, query.keys.size(), /*success=*/false);
+            }
+            for (const CacheOperation& op : ExtractCacheOpsOfKind<LoadBackBatch>(plan)) {
+                for (const std::uint32_t id : std::get<LoadBackBatch>(op).op_ids) SendLoadBackDone(id);
+            }
+            AckWriteBacks(plan);
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            if (batch != nullptr &&
+                std::ranges::find(batch->request_ids, spec.request_id) != batch->request_ids.end()) {
+                SendForwardDone(spec.request_id, {9});
+                SendFinish(spec.request_id);
+                const ExecutionPlan after = PlanOnce();
+                for (const auto& put : StorageOpsOfKind<StoragePutOperation>(after)) puts.push_back(put);
+                AckWriteBacks(after);
+                return puts;
+            }
+        }
+        ADD_FAILURE() << spec.request_id << " never ran";
+        return puts;
+    }
+
+    std::set<std::string> PutHashes(std::span<const StoragePutOperation> puts) {
+        std::set<std::string> hashes;
+        for (const auto& put : puts) {
+            for (const auto& key : put.keys) hashes.insert(key.content_hash.ToString());
+        }
+        return hashes;
+    }
+};
+
+TEST_F(L3WriteBackSuite, WhatTheDeviceEvictsIsBackedUpOnceItsSegmentPublishes) {
+    Tick(1);
+    // Four finished prompts leave eight cached pages on the Device.
+    std::vector<RequestSpec> seeds;
+    for (std::int32_t i = 0; i < 4; ++i) {
+        seeds.push_back(Spec("seed" + std::to_string(i), /*num_pages=*/2, /*start=*/1 + 100 * i));
+        EXPECT_TRUE(RunToFinish(seeds.back()).empty()) << "a cached page is not copied to the Host, so not to L3";
+    }
+
+    // An eight-page prompt evicts the oldest seeds' pages, and they are
+    // written back.
+    const RequestSpec pressure = Spec("pressure", kPressurePages, /*start=*/1001);
+    Submit(pressure);
+    const std::vector<StorageQueryOperation> queries = StorageOpsOfKind<StorageQueryOperation>(PlanOnce());
+    ASSERT_EQ(queries.size(), 1u);
+    AckStorage(queries.front().op_id, queries.front().keys.size(), /*success=*/false);
+    const ExecutionPlan admit = PlanOnce();
+    ASSERT_EQ(FindForwardBatch(admit)->request_ids, std::vector<std::string>{"pressure"});
+    ASSERT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(admit).empty());
+    EXPECT_TRUE(StorageOpsOfKind<StoragePutOperation>(admit).empty()) << "nothing is on the Host before the ACK";
+    AckWriteBacks(admit);
+
+    // The ACK publishes the segments on the Host; the next plan backs them up.
+    const std::vector<StoragePutOperation> puts = StorageOpsOfKind<StoragePutOperation>(PlanOnce());
+    ASSERT_EQ(puts.size(), 1u);
+    const std::set<std::string> put_hashes = PutHashes(puts);
+    for (const std::string& hash : scheduler_->PrefixHashesForTokens(seeds.front().tokens)) {
+        EXPECT_TRUE(put_hashes.contains(hash)) << "the oldest seed's " << hash;
+    }
+    for (const std::string& hash : scheduler_->PrefixHashesForTokens(pressure.tokens)) {
+        EXPECT_FALSE(put_hashes.contains(hash)) << "the Device still holds " << hash;
+    }
+    EXPECT_EQ(put_hashes.size(), puts.front().keys.size()) << "one PUT per evicted page";
+}
+
+TEST_F(L3WriteBackSuite, AnL3ReadRestoresAndIsNotBackedUpAgainWhenEvicted) {
+    // No forward yet: the prompt waits for its L3 query.
+    Tick(1, /*allow_forward=*/false);
+    const RequestSpec hit = Spec("hit", /*num_pages=*/3, /*start=*/1);
+    const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(hit.tokens);
+    Submit(hit);
+    const std::vector<StorageQueryOperation> queries = StorageOpsOfKind<StorageQueryOperation>(PlanOnce());
+    ASSERT_EQ(queries.size(), 1u);
+    AckStorage(queries.front().op_id, queries.front().keys.size());
+    const std::vector<StorageGetOperation> gets = StorageOpsOfKind<StorageGetOperation>(PlanOnce());
+    ASSERT_EQ(gets.size(), 1u);
+    ASSERT_FALSE(gets.front().keys.empty());
+    std::set<std::string> restored;
+    for (const auto& key : gets.front().keys) restored.insert(key.content_hash.ToString());
+    AckStorage(gets.front().op_id, gets.front().keys.size());
+
+    // The read landed on the Host: the prompt admits on it and loads it.
+    Tick(2);
+    const ExecutionPlan admit = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(admit);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"hit"});
+    EXPECT_GT(batch->extend_prefix_lens.at(0), 0) << "a Host hit restored from L3";
+    EXPECT_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(admit).empty());
+    for (const CacheOperation& op : ExtractCacheOpsOfKind<LoadBackBatch>(admit)) {
+        for (const std::uint32_t id : std::get<LoadBackBatch>(op).op_ids) SendLoadBackDone(id);
+    }
+    AckWriteBacks(admit);
+    SendForwardDone("hit", {9});
+    SendFinish("hit");
+    AckWriteBacks(PlanOnce());
+
+    // Pressure evicts hit's Device pages (hit is the oldest). The restored
+    // pages go back to the Host blocks the read filled and are not backed up
+    // again; what L3 does not hold is.
+    std::vector<StoragePutOperation> puts;
+    for (std::int32_t i = 0; i < 3; ++i) {
+        for (const auto& put : RunToFinish(Spec("seed" + std::to_string(i), /*num_pages=*/2, /*start=*/101 + 100 * i)))
+            puts.push_back(put);
+    }
+    for (const auto& put : RunToFinish(Spec("pressure", kPressurePages, /*start=*/1001))) puts.push_back(put);
+    for (const auto& put : StorageOpsOfKind<StoragePutOperation>(PlanOnce())) puts.push_back(put);
+    const std::set<std::string> put_hashes = PutHashes(puts);
+    EXPECT_FALSE(put_hashes.empty()) << "pages L3 lacks were evicted and backed up";
+    for (const std::string& hash : restored) {
+        EXPECT_FALSE(put_hashes.contains(hash)) << "L3 holds " << hash;
+    }
+    for (const std::string& hash : restored) {
+        EXPECT_FALSE(CacheCoordinatorTestAccess::DeviceLocationOf(SchedulerTestAccess::Coordinator(*scheduler_), 0,
+                                                                  CacheKey{.content_hash = ContentHash{hash}}))
+            << "the check above saw " << hash << " evicted";
+    }
 }
 
 }  // namespace tokenspeed::test
