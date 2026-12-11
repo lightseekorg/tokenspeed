@@ -42,6 +42,11 @@ namespace {
 
 constexpr std::size_t kMaxPlacementAttempts = 4;
 constexpr std::size_t kMaxReserveDeclines = 32;
+// Bound fallback LRU RB-tree traversal per tick so a single empty repair scan
+// never walks hundreds of thousands of Host blocks synchronously on the
+// scheduler thread (the oldest entries most at risk of Host eviction are always
+// scanned first).
+constexpr std::size_t kMaxRepairFallbackCandidates = 4096;
 
 // Maintain a Host clean reserve bounded by the configured write credits, in
 // whole LCM parents. `max_write_host_blocks` counts blocks in the densest
@@ -69,6 +74,10 @@ constexpr std::uint32_t kInitialWriteBackoffTicks = 8;
 constexpr std::uint32_t kMaxWriteBackoffTicks = 256;
 constexpr std::uint32_t kInitialIdleScanBackoffTicks = 8;
 constexpr std::uint32_t kMaxIdleScanBackoffTicks = 256;
+// After this many consecutive signal-triggered wakeups that still produce zero
+// placements, enforce the exponential tick cooldown unconditionally so
+// continuous churn of un-cleanable blocks cannot defeat backoff.
+constexpr std::uint32_t kMaxImmediateEmptyWakeups = 3;
 
 struct PlannedBranch {
     std::optional<ContentHash> tip_hash;
@@ -135,11 +144,12 @@ DiskTransferManager::CleaningWakeState DiskTransferManager::captureCleaningWakeS
         .repair_host_inserts = store.RepairHostInserts(),
         .pending_host_keys = store.PendingHostKeys().size(),
     };
+    const bool hybrid = store.NumStateGroups() > 0;
     for (const auto& group : store.Groups()) {
         if (disk_pool != nullptr) {
             state.disk_membership += group.Index().Membership(*disk_pool);
         }
-        if (host_pool != nullptr) {
+        if (host_pool != nullptr && (store.UsesGds() || !hybrid || store.GroupIsState(group.Id()))) {
             state.qualifying_first_acquires += group.Index().QualifyingFirstAcquires(*host_pool);
             state.qualifying_undemotions += group.Index().QualifyingUndemotions(*host_pool);
         }
@@ -160,7 +170,7 @@ bool DiskTransferManager::cleaningWakeStateChanged() const {
     if (config_.require_reuse_for_cleaning && cur.qualifying_first_acquires != prev.qualifying_first_acquires) {
         return true;
     }
-    if (prev.pending_host_keys > 0 && cur.pending_host_keys < prev.pending_host_keys) {
+    if (prev.pending_host_keys > 0 && cur.pending_host_keys == 0) {
         return true;
     }
     return false;
@@ -168,6 +178,7 @@ bool DiskTransferManager::cleaningWakeStateChanged() const {
 
 void DiskTransferManager::resetIdleScanBackoff() noexcept {
     consecutive_empty_scans_ = 0;
+    consecutive_empty_wakeups_ = 0;
     idle_scan_backoff_ticks_ = 0;
 }
 
@@ -349,13 +360,16 @@ void DiskTransferManager::StartCleaning() {
         std::min({limit - held, write_limit - write_held, static_cast<std::size_t>(config_.max_blocks_per_operation)});
 
     // After an empty scan (e.g., Host filled with entries filtered by
-    // `min_clean_tokens` or `require_reuse_for_cleaning`), avoid rescanning
-    // the entire Host pool on every tick while short/un-reused churn continues.
-    // Wake immediately on any Disk mutation, qualifying Host insert/reuse/
-    // undemotion, or settlement of a previously observed pending Host store.
+    // `min_clean_tokens`, `require_reuse_for_cleaning`, or demotion), avoid
+    // rescanning the entire Host pool on every tick while churn continues.
+    // Wake immediately on a genuine Disk/qualifying-Host signal unless
+    // consecutive wakeups have repeatedly found nothing to clean (in which
+    // case the exponential tick cooldown is enforced unconditionally).
+    bool woke_from_signal = false;
     if (idle_scan_backoff_ticks_ > 0) {
-        if (cleaningWakeStateChanged()) {
-            resetIdleScanBackoff();
+        if (consecutive_empty_wakeups_ < kMaxImmediateEmptyWakeups && cleaningWakeStateChanged()) {
+            idle_scan_backoff_ticks_ = 0;
+            woke_from_signal = true;
         } else {
             --idle_scan_backoff_ticks_;
             ++idle_scan_skips_;
@@ -1504,10 +1518,12 @@ void DiskTransferManager::StartCleaning() {
                 const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
                 CacheEvictionCandidates candidates{store.Groups(), history_groups, host_pool, CheckpointAging{}};
                 std::unordered_set<NodeGroupKey, NodeGroupKeyHash> checked_history;
-                while (keep_scanning) {
+                std::size_t scanned_candidates = 0;
+                while (keep_scanning && scanned_candidates < kMaxRepairFallbackCandidates) {
                     const auto candidate =
                         candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
                     if (!candidate) break;
+                    ++scanned_candidates;
                     const auto& index = store.Groups()[candidate->group_id].Index();
                     const BoundaryTree::Node* node = index.BoundaryOf(host_pool, candidate->location);
                     if (node == nullptr || !subtree_has_repair_tip(node)) continue;
@@ -1669,10 +1685,12 @@ void DiskTransferManager::StartCleaning() {
                 std::pmr::monotonic_buffer_resource scratch;
                 const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
                 CacheEvictionCandidates candidates{store.Groups(), host_pool, CheckpointAging{}};
-                while (keep_scanning) {
+                std::size_t scanned_candidates = 0;
+                while (keep_scanning && scanned_candidates < kMaxRepairFallbackCandidates) {
                     const auto candidate =
                         candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
                     if (!candidate) break;
+                    ++scanned_candidates;
                     const auto& index = store.Groups()[candidate->group_id].Index();
                     const BoundaryTree::Node* node = index.BoundaryOf(host_pool, candidate->location);
                     const auto key = index.KeyOf(host_pool, candidate->location);
@@ -1720,6 +1738,9 @@ void DiskTransferManager::StartCleaning() {
     if (!placed) {
         if (consecutive_empty_scans_ < std::numeric_limits<std::uint32_t>::max()) {
             ++consecutive_empty_scans_;
+        }
+        if (woke_from_signal && consecutive_empty_wakeups_ < std::numeric_limits<std::uint32_t>::max()) {
+            ++consecutive_empty_wakeups_;
         }
         const std::uint32_t shift = std::min<std::uint32_t>(consecutive_empty_scans_ - 1, 5);
         idle_scan_backoff_ticks_ =

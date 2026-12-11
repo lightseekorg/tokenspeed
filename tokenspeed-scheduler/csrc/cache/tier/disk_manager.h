@@ -195,6 +195,7 @@ private:
     std::uint32_t consecutive_write_failures_{0};
     std::uint32_t write_backoff_ticks_remaining_{0};
     std::uint32_t consecutive_empty_scans_{0};
+    std::uint32_t consecutive_empty_wakeups_{0};
     std::uint32_t idle_scan_backoff_ticks_{0};
     CleaningWakeState last_empty_scan_wake_{};
     std::uint64_t idle_scan_skips_{0};

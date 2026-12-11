@@ -431,7 +431,9 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
         }
         const bool on_disk = (node == nullptr || node->OnDisk()) && index.Contains(*store_.DiskPool(), key);
         if (!on_disk) {
-            if (store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
+            const bool is_primary_group = store_.NumStateGroups() == 0 || store_.GroupIsState(key.group_id);
+            if (is_primary_group &&
+                store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
                 store_.NoteQualifyingHostInsert();
             } else if (node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0) {
                 store_.NoteRepairHostInsert();

@@ -5000,5 +5000,165 @@ TEST(DiskTierTest, LruCleaningLargePoolShortPromptsDoesNotSpin) {
     }
 }
 
+TEST(DiskTierTest, LruCleaningHybridZeroMinTokensWithDemotedCheckpointsAndKvChurn) {
+    // 1. Packed Hybrid pool (Full packing=8, State packing=1) with
+    //    min_clean_tokens=0 and demoted State checkpoints (simulating
+    //    --kvstore-release-checkpoint-cache): demoted State parents count as
+    //    cleanly evictable reserve (matching planHostSegments' VictimClass::kDemoted)
+    //    without polluting `counted_disk_clean_parents`.
+    const std::vector<CacheGroupSpec> packed_hybrid{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 8, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 0;
+        limits.max_host_blocks = 64;
+        limits.max_write_host_blocks = 32;  // target = ceil(32 / 8) = 4 parents
+        limits.max_blocks_per_operation = 32;
+        DiskTierCache cache(packed_hybrid, /*disk_parents=*/64, limits, /*host_parents=*/16);
+        cache.coordinator.SetCheckpointDemotion(true);
+
+        // Fill Host completely (0 empty parents): 12 live branches + 4 demoted
+        // State checkpoints (occupying 4 whole State parents).
+        std::vector<std::vector<CacheKey>> branches;
+        for (std::int32_t s = 1; s <= 12; ++s) {
+            branches.push_back(cache.OnHostOnly(Prompt(2, s)));
+        }
+        // Checkpoints 1..4 are demoted; with packing=1 each demoted State
+        // occupies 1 whole Host parent -> 4 cleanable parents >= target 4.
+        for (int i = 0; i < 4; ++i) {
+            const std::array state_only{branches[i].back()};
+            ASSERT_EQ(
+                cache.coordinator.DemoteEntries(state_only, CacheCoordinator::DemotionCause::kSupersededCheckpoint), 1);
+        }
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            branches.push_back(cache.OnHostOnly(Prompt(1, 100 + static_cast<std::int32_t>(branches.size()))));
+        }
+        ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+
+        const auto reserve_met = cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/4);
+        EXPECT_TRUE(reserve_met.meets_target) << "4 demoted whole State parents must satisfy target=4 clean reserve";
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+
+        // Evict one demoted State parent and refill with a live dirty branch so
+        // only 3 demoted State parents remain (< target 4): CleanReserveStatus
+        // must report meets_target=false with empty counted_disk_clean_parents,
+        // and StartCleaning() must wake and clean the oldest live dirty branch.
+        cache.EvictFromHost(std::span{branches[0]}.last(1));
+        cache.OnHostOnly(Prompt(1, 999));
+        ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+        const auto reserve_below = cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/4);
+        EXPECT_FALSE(reserve_below.meets_target);
+        EXPECT_TRUE(reserve_below.counted_disk_clean_parents.empty())
+            << "non-Disk demoted parents must not be recorded as Disk-backed reserve parents";
+
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        EXPECT_GT(cache.coordinator.Disk().NumDiskCachedBlocks(), 0);
+    }
+
+    // 2. Hybrid with min_clean_tokens=0, non-State KV churn AND continuous
+    //    pinned-State churn: non-State KV inserts must NOT wake backed-off
+    //    cleaning, and repeated empty wakeups from pinned State inserts must
+    //    trip the wakeup-storm breaker and stay exponentially backed off.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 0;
+        limits.max_host_blocks = 64;
+        limits.max_write_host_blocks = 64;  // target = 8 parents
+        limits.max_blocks_per_operation = 32;
+        DiskTierCache cache(packed_hybrid, /*disk_parents=*/64, limits, /*host_parents=*/24);
+
+        // Seed 1 Disk-only checkpoint so hybrid repair sees repairable Disk State.
+        const auto disk_seed = cache.OnHostOnly(Prompt(2, 1));
+        CopyToDisk(cache, disk_seed);
+        cache.EvictFromHost(disk_seed);
+
+        // Fill Host with demoted branches (fewer than target=8 State parents
+        // by holding 1 live pinned State + KV blocks so meets_target == false).
+        std::vector<CacheBlockRef> pins;
+        std::vector<std::vector<CacheKey>> live_pinned;
+        for (std::int32_t s = 10; s < 26; ++s) {
+            const auto keys = cache.OnHostOnly(Prompt(2, s));
+            // Pin the State checkpoint so StartCleaning() cannot clean it.
+            CacheBlockRef pin = cache.coordinator.Store().Groups()[1].Index().Find(cache.host, keys.back());
+            ASSERT_TRUE(pin);
+            pins.push_back(std::move(pin));
+            live_pinned.push_back(keys);
+        }
+        std::int32_t kv_seed = 500;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            const Prompt p(2, kv_seed++);
+            auto tables = cache.OnDevice(p);
+            cache.coordinator.Free(tables);
+            const auto keys = cache.DeviceKeys(p);
+            // Insert ONLY non-State KV blocks onto Host.
+            for (const auto& k : keys) {
+                if (k.group_id == 0) {
+                    CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(0, 0);
+                    ASSERT_TRUE(blk);
+                    cache.coordinator.Host().CacheHostBlock(blk, k, std::nullopt);
+                }
+            }
+            ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+        }
+        ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+        ASSERT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        // First scan finds 0 cleanable branches and enters backoff.
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 0u);
+
+        // 100 ticks of continuous non-State KV inserts (min_clean_tokens=0!):
+        // MUST NOT trigger spurious wakeups on a Hybrid model.
+        for (int tick = 0; tick < 100; ++tick) {
+            if (tick % 2 == 0) {
+                const Prompt p(1, kv_seed++);
+                auto tables = cache.OnDevice(p);
+                cache.coordinator.Free(tables);
+                const auto kv_key = cache.DeviceKeys(p).front();
+                CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(0, 0);
+                ASSERT_TRUE(blk);
+                cache.coordinator.Host().CacheHostBlock(blk, kv_key, std::nullopt);
+                ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
+            }
+            cache.disks.StartCleaning();
+            EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        }
+        EXPECT_GE(cache.disks.IdleScanSkips(), 95u)
+            << "non-State KV inserts must not defeat Hybrid idle-scan backoff even when min_clean_tokens=0";
+
+        // Now simulate a wakeup storm: fresh State checkpoints land every 2
+        // ticks while immediately pinned (un-cleanable). After 3 empty wakeups,
+        // the wakeup-storm breaker must enforce exponential backoff.
+        const std::uint64_t skips_before_storm = cache.disks.IdleScanSkips();
+        for (int tick = 0; tick < 100; ++tick) {
+            if (tick % 2 == 0) {
+                // Release & evict oldest pinned State to make room, then insert
+                // a new pinned State checkpoint.
+                pins.front().reset();
+                cache.EvictFromHost(std::span{live_pinned.front()}.last(1));
+                pins.erase(pins.begin());
+                live_pinned.erase(live_pinned.begin());
+
+                const auto keys = cache.OnHostOnly(Prompt(1, kv_seed++));
+                CacheBlockRef pin = cache.coordinator.Store().Groups()[1].Index().Find(cache.host, keys.back());
+                ASSERT_TRUE(pin);
+                pins.push_back(std::move(pin));
+                live_pinned.push_back(keys);
+            }
+            cache.disks.StartCleaning();
+            EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        }
+        EXPECT_GE(cache.disks.IdleScanSkips() - skips_before_storm, 85u)
+            << "wakeup-storm breaker must enforce exponential backoff after repeated empty wakeups";
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
