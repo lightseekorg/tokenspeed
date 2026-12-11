@@ -19,9 +19,12 @@
 // SOFTWARE.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <memory_resource>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <span>
@@ -31,8 +34,9 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/clean_host_copies.h"
+#include "cache/coordinator/flat_hash_map.h"
+#include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"
 #include "utils.h"
@@ -41,299 +45,570 @@
 
 namespace tokenspeed {
 
-void VisitHostKvDuplicateCandidates(const CacheStore& store,
-                                    const std::function<bool(const HostKvDuplicateCandidate&)>& visit) {
-    if (!store.Boundaries().HasHostKvDuplicateCandidate()) {
-        return;
+namespace {
+
+bool HostCopyOlder(const HostCopyVictim& a, const HostCopyVictim& b) {
+    return std::tuple{a.epoch, a.members.front().first, a.members.front().second.lcm_block_id,
+                      a.members.front().second.slot_index} < std::tuple{b.epoch, b.members.front().first,
+                                                                        b.members.front().second.lcm_block_id,
+                                                                        b.members.front().second.slot_index};
+}
+
+class HostKvDuplicateCursor {
+public:
+    explicit HostKvDuplicateCursor(const CacheStore& store) : store_{store} {
+        if (!store_.Boundaries().HasHostKvDuplicateCandidate()) {
+            done_ = true;
+            return;
+        }
+        for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+            if (store_.Groups()[i].Matcher().IsPrefixClosed()) {
+                closed_groups_.push_back(i);
+            }
+            if (const std::int32_t sink_blocks = store_.Groups()[i].Allocator().KeptHeadBlocks(); sink_blocks > 0) {
+                sink_span_tokens_ = std::max(sink_span_tokens_, static_cast<std::int64_t>(sink_blocks) *
+                                                                    store_.Geometry()[i].BlockGranularity());
+            }
+            if (!store_.GroupIsReplayable(i) && !store_.GroupIsState(i) &&
+                !store_.Groups()[i].Matcher().IsPrefixClosed()) {
+                lookback_tokens_ = std::max(
+                    lookback_tokens_, static_cast<std::int64_t>(store_.Groups()[i].Matcher().BoundaryLookbackBlocks()) *
+                                          store_.Geometry()[i].BlockGranularity());
+            }
+        }
+        cursors_.resize(closed_groups_.size());
+        unpinned_.resize(closed_groups_.size());
+        next_unpinned_.assign(closed_groups_.size(), 0);
+        next_.resize(closed_groups_.size());
+        startPhase(/*pinned=*/true);
     }
-    std::pmr::monotonic_buffer_resource scratch;
-    std::int64_t lookback_tokens = 0;
-    // The leading tokens whose pages hold some group's sink blocks.
-    std::int64_t sink_span_tokens = 0;
-    std::vector<std::size_t> closed_groups;
-    for (std::size_t i = 0; i < store.Groups().size(); ++i) {
-        if (store.Groups()[i].Matcher().IsPrefixClosed()) {
-            closed_groups.push_back(i);
+
+    std::optional<HostKvDuplicateCandidate> Next() {
+        while (!done_) {
+            if (batch_index_ < batch_.size()) {
+                return batch_[batch_index_++];
+            }
+            batch_.clear();
+            batch_index_ = 0;
+            std::optional<std::uint64_t> epoch;
+            for (const auto& entry : next_) {
+                if (entry) {
+                    epoch = std::max(epoch.value_or(0), entry->source.metadata.eviction.last_access_epoch);
+                }
+            }
+            if (!epoch) {
+                if (pinned_phase_) {
+                    startPhase(/*pinned=*/false);
+                    continue;
+                }
+                done_ = true;
+                return std::nullopt;
+            }
+            for (std::size_t i = 0; i < closed_groups_.size(); ++i) {
+                while (next_[i] && next_[i]->source.metadata.eviction.last_access_epoch == *epoch) {
+                    const PrefixCacheIndex::CommonEntry& device = *next_[i];
+                    const bool boundary_key =
+                        device.key->namespace_id == kDefaultCacheNamespaceId && device.key->page_offset >= 0 &&
+                        device.key->page_offset <
+                            store_.BlocksPerBoundary(static_cast<std::int32_t>(closed_groups_[i]));
+                    const BoundaryTree::Node* node =
+                        boundary_key ? store_.Boundaries().Find(device.key->content_hash) : nullptr;
+                    if (node != nullptr && !device.peer.pinned && eligible(*node)) {
+                        batch_.push_back(HostKvDuplicateCandidate{
+                            .group_id = store_.Groups()[closed_groups_[i]].Id(),
+                            .location = device.peer.location,
+                            .boundary_tokens = node->boundary_tokens,
+                            .device_in_use = pinned_phase_,
+                        });
+                    }
+                    next_[i] = nextEntry(i, pinned_phase_);
+                }
+            }
+            std::ranges::sort(batch_, [](const HostKvDuplicateCandidate& lhs, const HostKvDuplicateCandidate& rhs) {
+                return std::tuple{lhs.boundary_tokens, lhs.group_id, lhs.location.lcm_block_id,
+                                  lhs.location.slot_index} < std::tuple{rhs.boundary_tokens, rhs.group_id,
+                                                                        rhs.location.lcm_block_id,
+                                                                        rhs.location.slot_index};
+            });
         }
-        if (const std::int32_t sink_blocks = store.Groups()[i].Allocator().KeptHeadBlocks(); sink_blocks > 0) {
-            sink_span_tokens = std::max(
-                sink_span_tokens, static_cast<std::int64_t>(sink_blocks) * store.Geometry()[i].BlockGranularity());
-        }
-        if (!store.GroupIsReplayable(i) && !store.GroupIsState(i) && !store.Groups()[i].Matcher().IsPrefixClosed()) {
-            lookback_tokens = std::max(lookback_tokens,
-                                       static_cast<std::int64_t>(store.Groups()[i].Matcher().BoundaryLookbackBlocks()) *
-                                           store.Geometry()[i].BlockGranularity());
-        }
+        return std::nullopt;
     }
-    std::vector<const BoundaryTree::Node*> ancestors;
-    std::vector<const BoundaryTree::Node*> pending;
-    std::pmr::unordered_map<const BoundaryTree::Node*, std::int32_t> device_window_splits{&scratch};
-    const auto device_window_split = [&](const BoundaryTree::Node& boundary) {
-        const auto found = device_window_splits.find(&boundary);
-        if (found != device_window_splits.end()) {
-            return found->second;
+
+private:
+    std::int32_t deviceWindowSplit(const BoundaryTree::Node& boundary) {
+        if (const auto* found = device_window_splits_.Find(&boundary)) {
+            return *found;
         }
         // Match the Host-suffix split: only a missing Device window block
         // below the full-page frontier forces closed KV onto the Host.
         // Several duplicate pages can depend on the same checkpoint window.
         std::int32_t split = boundary.boundary_tokens - boundary.tail_tokens;
         const BoundaryTree::Node* page = boundary.tail_tokens > 0 ? boundary.parent : &boundary;
-        const std::int64_t first_window_token = std::max<std::int64_t>(0, boundary.boundary_tokens - lookback_tokens);
+        const std::int64_t first_window_token = std::max<std::int64_t>(0, boundary.boundary_tokens - lookback_tokens_);
         while (page != nullptr && page->boundary_tokens > first_window_token) {
-            const std::int32_t page_start = page->boundary_tokens - store.PrefixGranularity();
-            store.ForEachBoundaryKey(
+            const std::int32_t page_start = page->boundary_tokens - store_.PrefixGranularity();
+            store_.ForEachBoundaryKey(
                 CacheKey{.content_hash = page->hash}, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& key) {
-                    if (store.GroupIsState(i) || store.Groups()[i].Matcher().IsPrefixClosed()) {
+                    if (store_.GroupIsState(i) || store_.Groups()[i].Matcher().IsPrefixClosed()) {
                         return;
                     }
-                    const std::int32_t block = page_start / store.Geometry()[i].BlockGranularity() + key.page_offset;
+                    const std::int32_t block = page_start / store_.Geometry()[i].BlockGranularity() + key.page_offset;
                     const CacheStore::BlockRange window =
-                        store.SlidingWindowBlocks(static_cast<std::int32_t>(i), boundary.boundary_tokens);
+                        store_.SlidingWindowBlocks(static_cast<std::int32_t>(i), boundary.boundary_tokens);
                     if (block >= window.first && block < window.past_end &&
-                        !store.Groups()[i].Index().Contains(store.DevicePool(), key)) {
+                        !store_.Groups()[i].Index().Contains(store_.DevicePool(), key)) {
                         split = std::min(split, page_start);
                     }
                 });
             page = page->parent;
         }
-        device_window_splits.emplace(&boundary, split);
+        device_window_splits_.TryEmplace(&boundary, split);
         return split;
-    };
+    }
+
     // Whether the Device holds every sink block keyed under this page. A
     // missing one lowers the Host-suffix split of every boundary above the
     // page to it, so the Host KV from there on is no duplicate.
-    const auto device_holds_sink_blocks = [&](const BoundaryTree::Node& page) {
-        const std::int32_t page_start = page.boundary_tokens - store.PrefixGranularity();
+    bool deviceHoldsSinkBlocks(const BoundaryTree::Node& page) const {
+        const std::int32_t page_start = page.boundary_tokens - store_.PrefixGranularity();
         bool held = true;
-        store.ForEachBoundaryKey(
+        store_.ForEachBoundaryKey(
             CacheKey{.content_hash = page.hash}, /*tail_tokens=*/0, [&](std::size_t i, const CacheKey& key) {
-                const std::int32_t sink_blocks = store.Groups()[i].Allocator().KeptHeadBlocks();
+                const std::int32_t sink_blocks = store_.Groups()[i].Allocator().KeptHeadBlocks();
                 if (sink_blocks == 0) {
                     return;
                 }
-                const std::int32_t block = page_start / store.Geometry()[i].BlockGranularity() + key.page_offset;
-                held = held && (block >= sink_blocks || store.Groups()[i].Index().Contains(store.DevicePool(), key));
+                const std::int32_t block = page_start / store_.Geometry()[i].BlockGranularity() + key.page_offset;
+                held = held && (block >= sink_blocks || store_.Groups()[i].Index().Contains(store_.DevicePool(), key));
             });
         return held;
-    };
+    }
+
     // Only a complete Device prefix with no store on its way to the Host at or
     // above it can replace a Host copy: every page from the root down is whole
     // on the Device, sink blocks included, and continues its parent. Candidate
     // chains share ancestors, so each answer is kept for the rest of this
     // scan, while entries, stores and links cannot change.
-    std::pmr::unordered_map<const BoundaryTree::Node*, bool> device_prefix_backed{&scratch};
-    const auto device_prefix_backs = [&](const BoundaryTree::Node& node) {
-        ancestors.clear();
+    bool devicePrefixBacks(const BoundaryTree::Node& node) {
+        ancestors_.clear();
         const BoundaryTree::Node* ancestor = &node;
         bool backed = true;
         while (ancestor != nullptr) {
-            if (const auto known = device_prefix_backed.find(ancestor); known != device_prefix_backed.end()) {
-                backed = known->second;
+            if (const auto* known = device_prefix_backed_.Find(ancestor)) {
+                backed = *known != 0;
                 break;
             }
-            ancestors.push_back(ancestor);
-            if (ancestor->PendingHostStores() > 0 || !store.Boundaries().DeviceKvPageExtendsPrefix(*ancestor) ||
+            ancestors_.push_back(ancestor);
+            if (ancestor->PendingHostStores() > 0 || !store_.Boundaries().DeviceKvPageExtendsPrefix(*ancestor) ||
                 (ancestor->tail_tokens == 0 &&
-                 ancestor->boundary_tokens - store.PrefixGranularity() < sink_span_tokens &&
-                 !device_holds_sink_blocks(*ancestor))) {
+                 ancestor->boundary_tokens - store_.PrefixGranularity() < sink_span_tokens_ &&
+                 !deviceHoldsSinkBlocks(*ancestor))) {
                 backed = false;
                 break;
             }
             ancestor = ancestor->parent;
         }
-        for (const BoundaryTree::Node* visited : ancestors) {
-            device_prefix_backed.emplace(visited, backed);
+        for (const BoundaryTree::Node* visited : ancestors_) {
+            device_prefix_backed_.TryEmplace(visited, backed ? 1 : 0);
         }
         return backed;
-    };
-    std::pmr::unordered_map<const BoundaryTree::Node*, bool> eligible_nodes{&scratch};
-    const auto eligible = [&](const BoundaryTree::Node& node) {
+    }
+
+    bool eligible(const BoundaryTree::Node& node) {
         if (!node.HasHostKvDuplicate()) {
             return false;
         }
-        const auto [entry, inserted] = eligible_nodes.try_emplace(&node, false);
+        const auto [entry, inserted] = eligible_nodes_.TryEmplace(&node, 0);
         if (!inserted) {
-            return entry->second;
+            return *entry != 0;
         }
-        if (!device_prefix_backs(node)) {
+        if (!devicePrefixBacks(node)) {
             return false;
         }
         // A checkpoint can need this page only within its lookback distance.
         // Inspect that bounded subtree, including pinned and pending states,
         // rather than scanning every checkpoint in the cache for every plan.
-        if (lookback_tokens > 0) {
-            const std::int64_t past_end = node.boundary_tokens + lookback_tokens;
-            pending.clear();
-            pending.push_back(&node);
-            while (!pending.empty()) {
-                const BoundaryTree::Node& boundary = *pending.back();
-                pending.pop_back();
+        if (lookback_tokens_ > 0) {
+            const std::int64_t past_end = node.boundary_tokens + lookback_tokens_;
+            pending_.clear();
+            pending_.push_back(&node);
+            while (!pending_.empty()) {
+                const BoundaryTree::Node& boundary = *pending_.back();
+                pending_.pop_back();
                 if (boundary.PendingHostStores() > 0 ||
-                    ((store.NumStateGroups() == 0 || boundary.HasCheckpoint(BoundaryTree::kDevice) ||
+                    ((store_.NumStateGroups() == 0 || boundary.HasCheckpoint(BoundaryTree::kDevice) ||
                       boundary.HasCheckpoint(BoundaryTree::kHost)) &&
-                     device_window_split(boundary) < node.boundary_tokens)) {
+                     deviceWindowSplit(boundary) < node.boundary_tokens)) {
                     return false;
                 }
                 for (const BoundaryTree::Node* child = boundary.first_child; child != nullptr;
                      child = child->next_sibling) {
                     if (child->boundary_tokens < past_end) {
-                        pending.push_back(child);
+                        pending_.push_back(child);
                     }
                 }
             }
         }
-        entry->second = true;
+        *entry = 1;
         return true;
-    };
-    // Held Device copies cannot be demoted. Among the rest, newer Device
-    // copies are likely to stay longer and avoid another Host write-back.
-    // The indexes already order Device accesses. Merge one epoch at a time
-    // across closed groups, sorting only its boundary/location ties, so a
-    // placement that fits early never inspects every older duplicate.
-    std::vector<PrefixCacheIndex::CommonCursor> cursors(closed_groups.size());
-    std::vector<std::vector<PrefixCacheIndex::CommonEntry>> unpinned(closed_groups.size());
-    std::vector<std::size_t> next_unpinned(closed_groups.size(), 0);
-    const auto next_entry = [&](std::size_t i, bool pinned) -> std::optional<PrefixCacheIndex::CommonEntry> {
+    }
+
+    std::optional<PrefixCacheIndex::CommonEntry> nextEntry(std::size_t i, bool pinned) {
         if (pinned) {
-            while (const auto entry =
-                       store.Groups()[closed_groups[i]].Index().NextCommonRecentEntry(store.DevicePool(), cursors[i])) {
+            while (const auto entry = store_.Groups()[closed_groups_[i]].Index().NextCommonRecentEntry(
+                       store_.DevicePool(), cursors_[i])) {
                 if (entry->source.pinned) {
                     return entry;
                 }
-                unpinned[i].push_back(*entry);
+                unpinned_[i].push_back(*entry);
             }
             return std::nullopt;
         }
         // The first pass exhausted the index before reaching this class.
         // Its borrowed snapshots retain the same order and ownership facts.
-        if (next_unpinned[i] < unpinned[i].size()) {
-            return unpinned[i][next_unpinned[i]++];
+        if (next_unpinned_[i] < unpinned_[i].size()) {
+            return unpinned_[i][next_unpinned_[i]++];
         }
         return std::nullopt;
-    };
-    for (const bool pinned : {true, false}) {
-        std::vector<std::optional<PrefixCacheIndex::CommonEntry>> next(closed_groups.size());
-        for (std::size_t i = 0; i < closed_groups.size(); ++i) {
-            next[i] = next_entry(i, pinned);
+    }
+
+    void startPhase(bool pinned) {
+        pinned_phase_ = pinned;
+        for (std::size_t i = 0; i < closed_groups_.size(); ++i) {
+            next_[i] = nextEntry(i, pinned);
         }
-        std::vector<HostKvDuplicateCandidate> candidates;
-        while (true) {
-            std::optional<std::uint64_t> epoch;
-            for (const auto& entry : next) {
-                if (entry) {
-                    epoch = std::max(epoch.value_or(0), entry->source.metadata.eviction.last_access_epoch);
-                }
-            }
-            if (!epoch) {
-                break;
-            }
-            candidates.clear();
-            for (std::size_t i = 0; i < closed_groups.size(); ++i) {
-                while (next[i] && next[i]->source.metadata.eviction.last_access_epoch == *epoch) {
-                    const PrefixCacheIndex::CommonEntry& device = *next[i];
-                    const bool boundary_key =
-                        device.key->namespace_id == kDefaultCacheNamespaceId && device.key->page_offset >= 0 &&
-                        device.key->page_offset < store.BlocksPerBoundary(static_cast<std::int32_t>(closed_groups[i]));
-                    const BoundaryTree::Node* node =
-                        boundary_key ? store.Boundaries().Find(device.key->content_hash) : nullptr;
-                    if (node != nullptr && !device.peer.pinned && eligible(*node)) {
-                        candidates.push_back(HostKvDuplicateCandidate{
-                            .group_id = store.Groups()[closed_groups[i]].Id(),
-                            .location = device.peer.location,
-                            .boundary_tokens = node->boundary_tokens,
-                            .device_in_use = pinned,
-                        });
-                    }
-                    next[i] = next_entry(i, pinned);
-                }
-            }
-            std::ranges::sort(candidates, [](const HostKvDuplicateCandidate& lhs, const HostKvDuplicateCandidate& rhs) {
-                return std::tuple{lhs.boundary_tokens, lhs.group_id, lhs.location.lcm_block_id,
-                                  lhs.location.slot_index} < std::tuple{rhs.boundary_tokens, rhs.group_id,
-                                                                        rhs.location.lcm_block_id,
-                                                                        rhs.location.slot_index};
-            });
-            for (const HostKvDuplicateCandidate& candidate : candidates) {
-                if (!visit(candidate)) {
-                    return;
-                }
-            }
+    }
+
+    const CacheStore& store_;
+    std::pmr::monotonic_buffer_resource scratch_;
+    std::int64_t lookback_tokens_{0};
+    std::int64_t sink_span_tokens_{0};
+    std::vector<std::size_t> closed_groups_;
+    std::vector<const BoundaryTree::Node*> ancestors_;
+    std::vector<const BoundaryTree::Node*> pending_;
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> device_window_splits_{&scratch_};
+    FlatHashMap<const BoundaryTree::Node*, std::uint8_t> device_prefix_backed_{&scratch_};
+    FlatHashMap<const BoundaryTree::Node*, std::uint8_t> eligible_nodes_{&scratch_};
+    std::vector<PrefixCacheIndex::CommonCursor> cursors_;
+    std::vector<std::vector<PrefixCacheIndex::CommonEntry>> unpinned_;
+    std::vector<std::size_t> next_unpinned_;
+    std::vector<std::optional<PrefixCacheIndex::CommonEntry>> next_;
+    std::vector<HostKvDuplicateCandidate> batch_;
+    std::size_t batch_index_{0};
+    bool pinned_phase_{true};
+    bool done_{false};
+};
+
+}  // namespace
+
+void VisitHostKvDuplicateCandidates(const CacheStore& store,
+                                    const std::function<bool(const HostKvDuplicateCandidate&)>& visit) {
+    if (!store.Boundaries().HasHostKvDuplicateCandidate()) {
+        return;
+    }
+    HostKvDuplicateCursor cursor{store};
+    while (const auto candidate = cursor.Next()) {
+        if (!visit(*candidate)) {
+            return;
         }
     }
 }
 
-std::vector<HostCopyVictim> HostCopiesBeforeDirty(const CacheStore& store) {
-    if (!store.DiskPool() || !store.HostPool()) return {};
-    const auto& host = *store.HostPool();
-    // Use the same three-tier gap/pending rules as dead collection. A Disk
-    // ancestor keeps its Host descendants live; a missing ancestor does not.
-    struct Boundary {
-        const BoundaryTree::Node* node;
-        bool gap;
-    };
-    std::vector<Boundary> pending;
-    for (auto* root = store.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling)
-        pending.push_back({root, false});
-    std::unordered_set<const BoundaryTree::Node*> dead;
-    while (!pending.empty()) {
-        const auto [node, ancestor_gap] = pending.back();
-        pending.pop_back();
-        const bool gap =
-            ancestor_gap || (node->PendingHostStores() == 0 &&
-                             ((store.HasPrefixClosedGroups() && !node->HasClosedEntries()) ||
-                              (node->tail_tokens > 0 && !store.Boundaries().Tails().Contains(node->hash))));
-        if (node->PendingHostStores() == 0 &&
-            (gap || (store.NumStateGroups() > 0 && !node->HasCheckpointBoundaryInSubtree())))
-            dead.insert(node);
-        for (auto* child = node->first_child; child != nullptr; child = child->next_sibling)
-            pending.push_back({child, gap});
+struct HostCopyCursor::State {
+    enum class Stage : std::uint8_t { kDead, kDeviceState, kHostKvDuplicate, kDiskClean, kDone };
+
+    State(const CacheStore& store, bool disk_clean_only)
+        : store_{store},
+          host_pool_{store.HostPool()},
+          disk_pool_{store.DiskPool()},
+          stage_{disk_clean_only ? Stage::kDiskClean : Stage::kDead} {
+        if (!disk_pool_ || !host_pool_) {
+            stage_ = Stage::kDone;
+        }
     }
 
-    std::vector<HostCopyVictim> result;
-    std::vector<HostCopyVictim> device_states;
-    std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> seen;
-    for (const auto& group : store.Groups()) {
-        group.Index().ForEachEntry(host, [&](const CacheKey& key, const auto& entry) {
-            if (entry.pinned || seen.contains(entry.location) || key.namespace_id != kDefaultCacheNamespaceId) return;
-            const auto* node = store.Boundaries().Find(key.content_hash);
-            const bool is_dead = node != nullptr && dead.contains(node);
-            if (!is_dead && (!store.GroupIsState(group.Id()) || !group.Index().Contains(store.DevicePool(), key)))
-                return;
-            HostCopyVictim copy{entry.metadata.eviction.last_access_epoch, {{group.Id(), entry.location}}};
-            bool covered = true;
-            if (store.GroupIsState(group.Id())) {
+    std::optional<HostCopyVictim> Next() {
+        while (true) {
+            if (buffered_index_ < buffered_.size()) {
+                return std::move(buffered_[buffered_index_++]);
+            }
+            buffered_.clear();
+            buffered_index_ = 0;
+
+            switch (stage_) {
+                case Stage::kDead:
+                    loadDeadStage();
+                    stage_ = Stage::kDeviceState;
+                    continue;
+                case Stage::kDeviceState:
+                    loadDeviceStateStage();
+                    stage_ = Stage::kHostKvDuplicate;
+                    continue;
+                case Stage::kHostKvDuplicate: {
+                    if (!kv_dup_initialized_) {
+                        kv_dup_initialized_ = true;
+                        if (store_.Boundaries().HasHostKvDuplicateCandidate()) {
+                            kv_dup_cursor_ = std::make_unique<HostKvDuplicateCursor>(store_);
+                        }
+                    }
+                    while (kv_dup_cursor_) {
+                        const auto candidate = kv_dup_cursor_->Next();
+                        if (!candidate) {
+                            kv_dup_cursor_.reset();
+                            break;
+                        }
+                        if (seen_.insert(candidate->location)) {
+                            return HostCopyVictim{0, {{candidate->group_id, candidate->location}}};
+                        }
+                    }
+                    stage_ = Stage::kDiskClean;
+                    continue;
+                }
+                case Stage::kDiskClean:
+                    if (!loadNextDiskCleanEpoch()) {
+                        stage_ = Stage::kDone;
+                        return std::nullopt;
+                    }
+                    continue;
+                case Stage::kDone:
+                    return std::nullopt;
+            }
+        }
+    }
+
+private:
+    void loadDeadStage() {
+        // O(1) skip when no node in BoundaryTree is locally dead or a gap.
+        if (!store_.Boundaries().HasDeadOrGapNodes()) {
+            return;
+        }
+        struct Boundary {
+            const BoundaryTree::Node* node;
+            bool gap;
+        };
+        std::vector<Boundary> pending;
+        for (auto* root = store_.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling) {
+            pending.push_back({root, false});
+        }
+        FlatHashSet<const BoundaryTree::Node*> dead{&scratch_};
+        while (!pending.empty()) {
+            const auto [node, ancestor_gap] = pending.back();
+            pending.pop_back();
+            const bool gap =
+                ancestor_gap || (node->PendingHostStores() == 0 &&
+                                 ((store_.HasPrefixClosedGroups() && !node->HasClosedEntries()) ||
+                                  (node->tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node->hash))));
+            if (node->PendingHostStores() == 0 &&
+                (gap || (store_.NumStateGroups() > 0 && !node->HasCheckpointBoundaryInSubtree()))) {
+                dead.insert(node);
+            }
+            for (auto* child = node->first_child; child != nullptr; child = child->next_sibling) {
+                pending.push_back({child, gap});
+            }
+        }
+        if (dead.empty()) {
+            return;
+        }
+        for (const auto& group : store_.Groups()) {
+            const bool is_state = store_.GroupIsState(group.Id());
+            group.Index().ForEachEntryWithBoundary(
+                *host_pool_, [&](const CacheKey& key, const auto& entry, const BoundaryTree::Node* node) {
+                    if (entry.pinned || seen_.contains(entry.location) || key.namespace_id != kDefaultCacheNamespaceId)
+                        return;
+                    const BoundaryTree::Node* resolved =
+                        node != nullptr ? node : store_.Boundaries().Find(key.content_hash);
+                    if (resolved == nullptr || !dead.contains(resolved)) return;
+                    HostCopyVictim copy{entry.metadata.eviction.last_access_epoch, {{group.Id(), entry.location}}};
+                    if (is_state) {
+                        store_.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
+                            if (g == group.Id() || !store_.GroupIsState(g)) return;
+                            const auto other = store_.Groups()[g].Index().Inspect(*host_pool_, sibling);
+                            if (!other || other->pinned) return;
+                            copy.members.emplace_back(static_cast<std::uint32_t>(g), other->location);
+                            copy.epoch = std::max(copy.epoch, other->metadata.eviction.last_access_epoch);
+                        });
+                    }
+                    for (const auto& [g, location] : copy.members) seen_.insert(location);
+                    buffered_.push_back(std::move(copy));
+                });
+        }
+        std::ranges::sort(buffered_, HostCopyOlder);
+    }
+
+    void loadDeviceStateStage() {
+        if (store_.NumStateGroups() == 0) {
+            return;
+        }
+        for (const auto& group : store_.Groups()) {
+            if (!store_.GroupIsState(group.Id())) continue;
+            const std::int32_t dev_entries = group.Index().NumEntries(store_.DevicePool());
+            const std::int32_t host_entries = group.Index().NumEntries(*host_pool_);
+            if (dev_entries == 0 || host_entries == 0) continue;
+
+            const auto try_collect = [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& host_entry) {
+                if (host_entry.pinned || seen_.contains(host_entry.location) ||
+                    key.namespace_id != kDefaultCacheNamespaceId) {
+                    return;
+                }
+                HostCopyVictim copy{host_entry.metadata.eviction.last_access_epoch,
+                                    {{group.Id(), host_entry.location}}};
+                bool covered = true;
                 // Removing a State takes its unpinned siblings too. Every
                 // sibling must be on Device before this is a duplicate loss.
-                store.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
-                    if (g == group.Id() || !store.GroupIsState(g)) return;
-                    const auto other = store.Groups()[g].Index().Inspect(host, sibling);
+                store_.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
+                    if (!covered || g == group.Id() || !store_.GroupIsState(g)) return;
+                    const auto other = store_.Groups()[g].Index().Inspect(*host_pool_, sibling);
                     if (!other || other->pinned) return;
-                    covered = covered && (is_dead || store.Groups()[g].Index().Contains(store.DevicePool(), sibling));
+                    if (!store_.Groups()[g].Index().Contains(store_.DevicePool(), sibling)) {
+                        covered = false;
+                        return;
+                    }
                     copy.members.emplace_back(static_cast<std::uint32_t>(g), other->location);
                     copy.epoch = std::max(copy.epoch, other->metadata.eviction.last_access_epoch);
                 });
+                if (!covered) return;
+                for (const auto& [g, location] : copy.members) seen_.insert(location);
+                buffered_.push_back(std::move(copy));
+            };
+
+            if (dev_entries < host_entries) {
+                group.Index().ForEachEntryWithBoundary(
+                    store_.DevicePool(), [&](const CacheKey& key, const auto&, const BoundaryTree::Node* node) {
+                        if (key.namespace_id != kDefaultCacheNamespaceId || (node != nullptr && !node->OnHost())) {
+                            return;
+                        }
+                        const auto host_entry = group.Index().Inspect(*host_pool_, key);
+                        if (!host_entry) return;
+                        try_collect(key, *host_entry);
+                    });
+            } else {
+                group.Index().ForEachEntryWithBoundary(
+                    *host_pool_, [&](const CacheKey& key, const auto& entry, const BoundaryTree::Node* node) {
+                        if (entry.pinned || seen_.contains(entry.location) ||
+                            key.namespace_id != kDefaultCacheNamespaceId || (node != nullptr && !node->OnDevice()) ||
+                            !group.Index().Contains(store_.DevicePool(), key)) {
+                            return;
+                        }
+                        try_collect(key, entry);
+                    });
             }
-            if (!covered) return;
-            for (const auto& [g, location] : copy.members) seen.insert(location);
-            (is_dead ? result : device_states).push_back(std::move(copy));
-        });
+        }
+        std::ranges::sort(buffered_, HostCopyOlder);
     }
-    const auto older = [](const HostCopyVictim& a, const HostCopyVictim& b) {
-        return std::tuple{a.epoch, a.members.front().first, a.members.front().second.lcm_block_id,
-                          a.members.front().second.slot_index} < std::tuple{b.epoch, b.members.front().first,
-                                                                            b.members.front().second.lcm_block_id,
-                                                                            b.members.front().second.slot_index};
-    };
-    std::ranges::sort(result, older);
-    std::ranges::sort(device_states, older);
-    for (auto& copy : device_states) result.push_back(std::move(copy));
-    VisitHostKvDuplicateCandidates(store, [&](const HostKvDuplicateCandidate& copy) {
-        if (seen.insert(copy.location).second) result.push_back({0, {{copy.group_id, copy.location}}});
+
+    bool loadNextDiskCleanEpoch() {
+        if (!disk_clean_initialized_) {
+            disk_clean_initialized_ = true;
+            for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+                if (store_.Groups()[i].Index().NumDiskCommonEntries(*host_pool_) > 0) {
+                    disk_groups_.push_back(i);
+                }
+            }
+            disk_cursors_.resize(disk_groups_.size());
+        }
+        while (buffered_.empty()) {
+            std::optional<std::uint64_t> min_epoch;
+            for (std::size_t i = 0; i < disk_groups_.size(); ++i) {
+                if (const auto ep =
+                        store_.Groups()[disk_groups_[i]].Index().PeekDiskCommonEpoch(*host_pool_, disk_cursors_[i])) {
+                    min_epoch = min_epoch ? std::min(*min_epoch, *ep) : *ep;
+                }
+            }
+            if (!min_epoch) {
+                return false;
+            }
+            for (std::size_t i = 0; i < disk_groups_.size(); ++i) {
+                const std::size_t g = disk_groups_[i];
+                const auto& group = store_.Groups()[g];
+                const auto ep = group.Index().PeekDiskCommonEpoch(*host_pool_, disk_cursors_[i]);
+                if (!ep || *ep != *min_epoch) continue;
+                raw_disk_entries_.clear();
+                group.Index().NextDiskCommonEpoch(*host_pool_, disk_cursors_[i], *min_epoch, raw_disk_entries_);
+                const bool is_state = store_.GroupIsState(g);
+                for (const PrefixCacheIndex::DiskCommonEntry& entry : raw_disk_entries_) {
+                    if (seen_.contains(entry.location)) continue;
+                    if (!is_state) {
+                        seen_.insert(entry.location);
+                        buffered_.push_back(HostCopyVictim{*min_epoch, {{group.Id(), entry.location}}});
+                        continue;
+                    }
+                    // Multi-State boundaries rank by max(unpinned sibling epochs)
+                    // with members ordered by ascending group_id. Defer while any
+                    // sibling has a strictly newer epoch; visiting that newest
+                    // sibling at max_epoch emits the boundary in exact order.
+                    HostCopyVictim copy{*min_epoch, {}};
+                    bool clean = true;
+                    std::uint64_t max_epoch = *min_epoch;
+                    store_.ForEachBoundaryKey(*entry.key, 0, [&](std::size_t sg, const CacheKey& sibling) {
+                        if (!clean || !store_.GroupIsState(sg)) return;
+                        const auto host = store_.Groups()[sg].Index().Inspect(*host_pool_, sibling);
+                        if (!host || host->pinned) return;
+                        if (!host->has_disk_peer) {
+                            clean = false;
+                            return;
+                        }
+                        max_epoch = std::max(max_epoch, host->metadata.eviction.last_access_epoch);
+                        copy.members.emplace_back(static_cast<std::uint32_t>(sg), host->location);
+                    });
+                    if (!clean || max_epoch > *min_epoch) continue;
+                    copy.epoch = max_epoch;
+                    std::erase_if(copy.members, [&](const auto& member) { return seen_.contains(member.second); });
+                    if (copy.members.empty()) continue;
+                    for (const auto& [sg, loc] : copy.members) seen_.insert(loc);
+                    buffered_.push_back(std::move(copy));
+                }
+            }
+            if (buffered_.size() > 1) {
+                std::ranges::sort(buffered_, HostCopyOlder);
+            }
+        }
         return true;
-    });
-    for (auto& copy : DiskCleanHostCopies(store)) {
-        std::erase_if(copy.members, [&](const auto& member) { return seen.contains(member.second); });
-        if (!copy.members.empty()) result.push_back(std::move(copy));
+    }
+
+    const CacheStore& store_;
+    const BlockPool* host_pool_;
+    const BlockPool* disk_pool_;
+    Stage stage_;
+    static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
+    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buf_;
+    std::pmr::monotonic_buffer_resource scratch_{scratch_buf_.data(), scratch_buf_.size()};
+    FlatHashSet<CacheBlockLocation> seen_{&scratch_};
+    std::vector<HostCopyVictim> buffered_;
+    std::size_t buffered_index_{0};
+    bool kv_dup_initialized_{false};
+    std::unique_ptr<HostKvDuplicateCursor> kv_dup_cursor_;
+    bool disk_clean_initialized_{false};
+    std::vector<std::size_t> disk_groups_;
+    std::vector<PrefixCacheIndex::DiskCommonCursor> disk_cursors_;
+    std::vector<PrefixCacheIndex::DiskCommonEntry> raw_disk_entries_;
+};
+
+HostCopyCursor::HostCopyCursor(const CacheStore& store, bool disk_clean_only)
+    : state_{std::make_unique<State>(store, disk_clean_only)} {}
+HostCopyCursor::~HostCopyCursor() = default;
+HostCopyCursor::HostCopyCursor(HostCopyCursor&&) noexcept = default;
+HostCopyCursor& HostCopyCursor::operator=(HostCopyCursor&&) noexcept = default;
+
+std::optional<HostCopyVictim> HostCopyCursor::Next() {
+    return state_ ? state_->Next() : std::nullopt;
+}
+
+std::vector<HostCopyVictim> HostCopiesBeforeDirty(const CacheStore& store) {
+    if (!store.DiskPool() || !store.HostPool()) return {};
+    std::vector<HostCopyVictim> result;
+    HostCopyCursor cursor{store, /*disk_clean_only=*/false};
+    while (auto copy = cursor.Next()) {
+        result.push_back(std::move(*copy));
+    }
+    return result;
+}
+
+std::vector<HostCopyVictim> DiskCleanHostCopies(const CacheStore& store) {
+    if (!store.DiskPool() || !store.HostPool()) return {};
+    std::vector<HostCopyVictim> result;
+    HostCopyCursor cursor{store, /*disk_clean_only=*/true};
+    while (auto copy = cursor.Next()) {
+        result.push_back(std::move(*copy));
     }
     return result;
 }
@@ -1044,10 +1319,24 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
     const BlockPool* disk_pool = store_.DiskPool();
     if (disk_pool == nullptr) return {.meets_target = false, .disk_saturated = false};
 
-    std::vector<std::int32_t> clean_slots(static_cast<std::size_t>(host_pool->NumLcmBlocks()) + 1, 0);
+    // Reuse the monotonic arena backing buffer across CleanReserveStatus calls
+    // so large BoundaryTrees avoid repeated glibc mmap/munmap page faults.
+    const std::size_t reserve_nodes = std::min<std::size_t>(store_.Boundaries().Size() / 4 + 64, 4096);
+    const std::size_t desired_scratch =
+        static_cast<std::size_t>(host_pool->NumLcmBlocks() + 1) * 8 + reserve_nodes * 32 + 64 * 1024;
+    if (clean_reserve_scratch_.size() < desired_scratch) {
+        clean_reserve_scratch_.resize(desired_scratch);
+    }
+    std::pmr::monotonic_buffer_resource arena{clean_reserve_scratch_.data(), clean_reserve_scratch_.size()};
+
+    const auto parent_slots = static_cast<std::size_t>(host_pool->NumLcmBlocks()) + 1;
+    std::pmr::vector<std::int32_t> clean_slots(parent_slots, 0, &arena);
+    std::pmr::vector<std::uint8_t> dirty_parent(parent_slots, 0, &arena);
+    std::pmr::vector<std::uint8_t> parent_has_disk_entry(parent_slots, 0, &arena);
     std::int32_t clean_parents = 0;
-    const auto record_clean_location = [&](CacheBlockLocation loc) {
+    const auto record_clean_location = [&](CacheBlockLocation loc, bool backed_by_disk) {
         const auto idx = static_cast<std::size_t>(loc.lcm_block_id);
+        if (backed_by_disk) parent_has_disk_entry[idx] = 1;
         if (++clean_slots[idx] == host_pool->OccupiedCount(loc.lcm_block_id)) {
             ++clean_parents;
             return empty_parents + clean_parents >= target_parents;
@@ -1055,72 +1344,148 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
         return false;
     };
 
+    // Scan lowest-packing groups first (e.g., packing=1 State before packing=8/16
+    // Full KV): whole single-slot State parents satisfy `meets_target` in O(target)
+    // without touching tens of thousands of packed KV entries.
+    std::vector<std::size_t> group_order(store_.Groups().size());
+    std::iota(group_order.begin(), group_order.end(), 0);
+    std::ranges::stable_sort(group_order, [&](std::size_t a, std::size_t b) {
+        return host_pool->Packing(store_.Groups()[a].Id()) < host_pool->Packing(store_.Groups()[b].Id());
+    });
+
+    std::vector<std::size_t> state_groups;
+    for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
+        if (store_.GroupIsState(g)) state_groups.push_back(g);
+    }
+    const bool multi_state = state_groups.size() > 1;
+    const bool demotes_checkpoints = evictor_.DemotesCheckpoints();
+
     const auto all_host_state_clean = [&](const ContentHash& hash) {
-        bool clean = true;
-        for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
-            if (!store_.GroupIsState(g)) continue;
+        for (const std::size_t g : state_groups) {
             const CacheKey skey{.group_id = store_.Groups()[g].Id(), .content_hash = hash, .page_offset = 0};
-            const auto host = store_.Groups()[g].Index().Inspect(*host_pool, skey);
-            if (!host) continue;
-            if (host->pinned ||
-                (!store_.Groups()[g].Index().Contains(*disk_pool, skey) && !evictor_.IsDemotedEntry(host->metadata))) {
-                clean = false;
-                break;
+            const auto host = store_.Groups()[g].Index().InspectResidency(*host_pool, skey);
+            if (!host.present) continue;
+            if (host.pinned || (!host.has_disk_peer && !(demotes_checkpoints && host.demoted))) {
+                return false;
             }
         }
-        return clean;
+        return true;
+    };
+
+    const auto all_host_state_demoted = [&](const ContentHash& hash) {
+        bool any = false;
+        for (const std::size_t g : state_groups) {
+            const CacheKey skey{.group_id = store_.Groups()[g].Id(), .content_hash = hash, .page_offset = 0};
+            const auto host = store_.Groups()[g].Index().InspectResidency(*host_pool, skey);
+            if (!host.present) continue;
+            any = true;
+            if (host.pinned || !(demotes_checkpoints && host.demoted)) return false;
+        }
+        return any;
     };
 
     if (store_.UsesGds()) {
-        const bool multi_state = store_.NumStateGroups() > 1;
-        for (const auto& group : store_.Groups()) {
+        for (const std::size_t gi : group_order) {
+            const auto& group = store_.Groups()[gi];
+            if (group.Index().NumDiskCommonEntries(*host_pool) == 0) continue;
+            const std::span<const std::int32_t> disk_by_parent = group.Index().DiskCommonByParent(*host_pool);
             const bool is_state = store_.GroupIsState(group.Id());
-            bool met = false;
-            group.Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& entry) {
-                if (met || entry.pinned || !group.Index().Contains(*disk_pool, key)) return;
-                if (is_state && multi_state && !all_host_state_clean(key.content_hash)) return;
-                if (record_clean_location(entry.location)) met = true;
-            });
-            if (met) return {.meets_target = true, .disk_saturated = false};
+            const std::int32_t num_parents = host_pool->NumLcmBlocks();
+            for (std::int32_t lcm_id = 1; lcm_id <= num_parents; ++lcm_id) {
+                const auto idx = static_cast<std::size_t>(lcm_id);
+                const std::int32_t disk_cnt = disk_by_parent[idx];
+                if (disk_cnt == 0) continue;
+                const std::int32_t occ = host_pool->OccupiedCount(lcm_id);
+                if (occ <= 0 || disk_cnt < occ) {
+                    dirty_parent[idx] = 1;
+                    continue;
+                }
+                const bool all_ok = group.Index().ForEachParentEntryWithBoundary(
+                    *host_pool, lcm_id,
+                    [&](const CacheKey& key, CacheBlockLocation, bool pinned, const BoundaryTree::Node*) {
+                        if (pinned) return false;
+                        if (is_state && multi_state && !all_host_state_clean(key.content_hash)) return false;
+                        return true;
+                    });
+                if (!all_ok) {
+                    dirty_parent[idx] = 1;
+                    continue;
+                }
+                clean_slots[idx] = occ;
+                parent_has_disk_entry[idx] = 1;
+                if (empty_parents + ++clean_parents >= target_parents) {
+                    return {.meets_target = true, .disk_saturated = false};
+                }
+            }
         }
     } else {
-        // A Host node is subtree-clean when neither it nor any Host descendant
-        // holds a pinned entry, pending store, or dirty Host-only entry that
-        // would force planHostSegments to drop dirty data.
-        std::unordered_map<const BoundaryTree::Node*, bool> subtree_clean_cache;
+        // Single arena-backed flat hash map packing subtree/segment clean and
+        // evictable states into 1 byte per node (eliminating 4 separate
+        // std::unordered_maps and per-node heap churn). BoundaryTree::Node O(1)
+        // pin and Disk-pair counts avoid per-group hash lookups on clean chains.
+        constexpr std::uint8_t kSubtreeCleanKnown = 1u << 0;
+        constexpr std::uint8_t kSubtreeClean = 1u << 1;
+        constexpr std::uint8_t kSegmentCleanKnown = 1u << 2;
+        constexpr std::uint8_t kSegmentClean = 1u << 3;
+        constexpr std::uint8_t kSubtreeEvictKnown = 1u << 4;
+        constexpr std::uint8_t kSubtreeEvict = 1u << 5;
+        constexpr std::uint8_t kDemotedEvictKnown = 1u << 6;
+        constexpr std::uint8_t kDemotedEvict = 1u << 7;
+
+        FlatHashMap<const BoundaryTree::Node*, std::uint8_t> node_cache{&arena};
+        if (reserve_nodes > 16) {
+            node_cache.reserve(reserve_nodes);
+        }
+        std::vector<const BoundaryTree::Node*> climb_path;
+
+        const auto set_flag = [&](const BoundaryTree::Node* node, std::uint8_t known_bit, std::uint8_t val_bit,
+                                  bool value) {
+            std::uint8_t& bits = node_cache[node];
+            bits = static_cast<std::uint8_t>((bits & ~val_bit) | known_bit | (value ? val_bit : 0));
+        };
+
         const auto node_covered_by_device = [&](const BoundaryTree::Node& node) {
-            return (store_.NumStateGroups() == 0 || node.HasCheckpoint(BoundaryTree::kDevice)) &&
-                   store_.DeviceBoundaryResidency(CacheKey{.content_hash = node.hash}, node.tail_tokens) ==
-                       CacheStore::BoundaryResidency::kComplete;
+            return node.OnDevice() && (store_.NumStateGroups() == 0 || node.HasCheckpoint(BoundaryTree::kDevice)) &&
+                   store_.DeviceBoundaryComplete(node);
         };
         const auto node_self_clean = [&](const BoundaryTree::Node& node) {
-            if (node.PendingHostStores() > 0) return false;
+            if (node.PendingHostStores() > 0 || node.PinnedHostEntries() > 0) return false;
+            const std::int32_t host_entries = node.Entries(BoundaryTree::kHost);
+            if (host_entries == 0 || node.DiskHostPairs() == host_entries) return true;
             const bool dead_tail = node.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node.hash);
-            const bool device_covered = !dead_tail && node_covered_by_device(node);
+            if (dead_tail) return true;
+            const bool device_covered = node_covered_by_device(node);
+            if (device_covered && node.StateEntries(BoundaryTree::kHost) == 0) return true;
+            if (!device_covered && node.Entries(BoundaryTree::kHost) - node.StateEntries(BoundaryTree::kHost) >
+                                       node.Entries(BoundaryTree::kDisk) - node.StateEntries(BoundaryTree::kDisk)) {
+                return false;
+            }
             bool clean = true;
-            store_.ForEachBoundaryKey(CacheKey{.content_hash = node.hash}, node.tail_tokens,
-                                      [&](std::size_t g, const CacheKey& bkey) {
-                                          if (!clean) return;
-                                          const auto entry = store_.Groups()[g].Index().Inspect(*host_pool, bkey);
-                                          if (!entry) return;
-                                          if (entry->pinned) {
-                                              clean = false;
-                                              return;
-                                          }
-                                          if (dead_tail || store_.Groups()[g].Index().Contains(*disk_pool, bkey))
-                                              return;
-                                          if (store_.GroupIsState(g)) {
-                                              if (!evictor_.IsDemotedEntry(entry->metadata)) clean = false;
-                                          } else if (!device_covered) {
-                                              clean = false;
-                                          }
-                                      });
+            std::int32_t found_host = 0;
+            store_.ForEachBoundaryKey(
+                CacheKey{.content_hash = node.hash}, node.tail_tokens, [&](std::size_t g, const CacheKey& bkey) {
+                    if (!clean || found_host == host_entries) return;
+                    if (store_.GroupIsState(g) && node.StateEntries(BoundaryTree::kHost) == 0) return;
+                    const auto res = store_.Groups()[g].Index().InspectResidency(*host_pool, bkey);
+                    if (!res.present) return;
+                    ++found_host;
+                    if (res.pinned) {
+                        clean = false;
+                        return;
+                    }
+                    if (res.has_disk_peer) return;
+                    if (store_.GroupIsState(g)) {
+                        if (!(demotes_checkpoints && res.demoted)) clean = false;
+                    } else if (!device_covered) {
+                        clean = false;
+                    }
+                });
             return clean;
         };
         const auto subtree_clean = [&](const BoundaryTree::Node* root) -> bool {
             if (root == nullptr) return false;
-            if (const auto it = subtree_clean_cache.find(root); it != subtree_clean_cache.end()) {
-                return it->second;
+            if (const auto* it = node_cache.Find(root); it != nullptr && (*it & kSubtreeCleanKnown) != 0) {
+                return (*it & kSubtreeClean) != 0;
             }
             struct Frame {
                 const BoundaryTree::Node* node;
@@ -1132,7 +1497,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
             while (!stack.empty()) {
                 Frame& top = stack.back();
                 if (!top.clean) {
-                    subtree_clean_cache.emplace(top.node, false);
+                    set_flag(top.node, kSubtreeCleanKnown, kSubtreeClean, false);
                     stack.pop_back();
                     if (!stack.empty()) stack.back().clean = false;
                     continue;
@@ -1140,94 +1505,294 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                 if (const BoundaryTree::Node* child = top.next_child) {
                     top.next_child = child->next_sibling;
                     if (!child->OnHost()) continue;
-                    if (const auto it = subtree_clean_cache.find(child); it != subtree_clean_cache.end()) {
-                        if (!it->second) top.clean = false;
+                    if (const auto* it = node_cache.Find(child); it != nullptr && (*it & kSubtreeCleanKnown) != 0) {
+                        if ((*it & kSubtreeClean) == 0) top.clean = false;
                         continue;
                     }
                     stack.push_back(Frame{child, child->first_child, node_self_clean(*child)});
                     continue;
                 }
-                subtree_clean_cache.emplace(top.node, true);
+                set_flag(top.node, kSubtreeCleanKnown, kSubtreeClean, true);
                 stack.pop_back();
             }
-            return subtree_clean_cache.at(root);
+            const auto* result = node_cache.Find(root);
+            return result != nullptr && (*result & kSubtreeClean) != 0;
         };
 
-        std::unordered_map<const BoundaryTree::Node*, bool> pinned_cache;
-        const auto node_has_pinned_host_entry = [&](const BoundaryTree::Node& node) {
-            if (const auto it = pinned_cache.find(&node); it != pinned_cache.end()) {
-                return it->second;
+        const auto subtree_unpinned_and_settled = [&](const BoundaryTree::Node* root) -> bool {
+            if (root == nullptr) return false;
+            if (const auto* it = node_cache.Find(root); it != nullptr && (*it & kSubtreeEvictKnown) != 0) {
+                return (*it & kSubtreeEvict) != 0;
             }
-            bool pinned = false;
-            store_.ForEachBoundaryKey(CacheKey{.content_hash = node.hash}, node.tail_tokens,
-                                      [&](std::size_t g, const CacheKey& bkey) {
-                                          if (pinned) return;
-                                          const auto entry = store_.Groups()[g].Index().Inspect(*host_pool, bkey);
-                                          if (entry && entry->pinned) pinned = true;
-                                      });
-            pinned_cache.emplace(&node, pinned);
-            return pinned;
+            struct Frame {
+                const BoundaryTree::Node* node;
+                const BoundaryTree::Node* next_child;
+                bool ok;
+            };
+            const auto node_ok = [&](const BoundaryTree::Node& n) {
+                return n.PendingHostStores() == 0 && n.PinnedHostEntries() == 0;
+            };
+            std::vector<Frame> stack;
+            stack.push_back(Frame{root, root->first_child, node_ok(*root)});
+            while (!stack.empty()) {
+                Frame& top = stack.back();
+                if (!top.ok) {
+                    set_flag(top.node, kSubtreeEvictKnown, kSubtreeEvict, false);
+                    stack.pop_back();
+                    if (!stack.empty()) stack.back().ok = false;
+                    continue;
+                }
+                if (const BoundaryTree::Node* child = top.next_child) {
+                    top.next_child = child->next_sibling;
+                    if (!child->OnHost()) continue;
+                    if (const auto* it = node_cache.Find(child); it != nullptr && (*it & kSubtreeEvictKnown) != 0) {
+                        if ((*it & kSubtreeEvict) == 0) top.ok = false;
+                        continue;
+                    }
+                    stack.push_back(Frame{child, child->first_child, node_ok(*child)});
+                    continue;
+                }
+                set_flag(top.node, kSubtreeEvictKnown, kSubtreeEvict, true);
+                stack.pop_back();
+            }
+            const auto* result = node_cache.Find(root);
+            return result != nullptr && (*result & kSubtreeEvict) != 0;
         };
-        std::unordered_map<const BoundaryTree::Node*, const BoundaryTree::Node*> climb_top_cache;
-        const auto segment_clean = [&](const BoundaryTree::Node* node) {
+
+        const auto exclusive_unpinned_parent = [&](const BoundaryTree::Node* node) -> bool {
+            return node->parent != nullptr && node->parent->OnHost() && node->parent->PendingHostStores() == 0 &&
+                   node->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] ==
+                       node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] &&
+                   node->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] ==
+                       node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] &&
+                   node->parent->PinnedHostEntries() == 0;
+        };
+
+        const auto segment_clean = [&](const BoundaryTree::Node* node) -> bool {
             // Match planHostSegments' upward climb: with State groups, evicting
             // a segment also sweeps exclusive Host ancestors serving no other
-            // Host or Device checkpoint. Memoize climb targets so long chains
-            // stay O(nodes) per tick.
+            // Host or Device checkpoint. Abort immediately on the first dirty
+            // exclusive ancestor and memoize linear chains on the way up.
+            if (const auto* it = node_cache.Find(node); it != nullptr && (*it & kSegmentCleanKnown) != 0) {
+                return (*it & kSegmentClean) != 0;
+            }
+            if (store_.NumStateGroups() == 0) {
+                const bool ok =
+                    (node->parent == nullptr || node->parent->PendingHostStores() == 0) && subtree_clean(node);
+                set_flag(node, kSegmentCleanKnown, kSegmentClean, ok);
+                return ok;
+            }
+            if (!subtree_clean(node)) {
+                set_flag(node, kSegmentCleanKnown, kSegmentClean, false);
+                return false;
+            }
             const BoundaryTree::Node* top = node;
-            if (store_.NumStateGroups() > 0) {
-                if (const auto it = climb_top_cache.find(node); it != climb_top_cache.end()) {
-                    top = it->second;
-                } else {
-                    std::vector<const BoundaryTree::Node*> path;
-                    while (top->parent != nullptr && top->parent->OnHost() && top->parent->PendingHostStores() == 0 &&
-                           top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] ==
-                               top->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] &&
-                           top->parent->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] ==
-                               top->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] &&
-                           !node_has_pinned_host_entry(*top->parent)) {
-                        path.push_back(top);
-                        top = top->parent;
-                        if (const auto cached = climb_top_cache.find(top); cached != climb_top_cache.end()) {
-                            top = cached->second;
-                            break;
+            climb_path.clear();
+            while (exclusive_unpinned_parent(top)) {
+                const BoundaryTree::Node* parent = top->parent;
+                if (parent->children_on_host > 1 || climb_path.size() % 8 == 0) {
+                    if (const auto* it = node_cache.Find(parent); it != nullptr && (*it & kSegmentCleanKnown) != 0) {
+                        const bool ok = (*it & kSegmentClean) != 0;
+                        climb_path.push_back(top);
+                        for (std::size_t i = 0; i < climb_path.size(); ++i) {
+                            if (i == 0 || i + 1 == climb_path.size() || (i % 8) == 0 ||
+                                climb_path[i]->children_on_host > 1) {
+                                set_flag(climb_path[i], kSegmentCleanKnown, kSegmentClean, ok);
+                            }
+                        }
+                        return ok;
+                    }
+                }
+                if (!node_self_clean(*parent)) {
+                    set_flag(parent, kSubtreeCleanKnown, kSubtreeClean, false);
+                    climb_path.push_back(top);
+                    for (std::size_t i = 0; i < climb_path.size(); ++i) {
+                        if (i == 0 || i + 1 == climb_path.size() || (i % 8) == 0 ||
+                            climb_path[i]->children_on_host > 1) {
+                            set_flag(climb_path[i], kSegmentCleanKnown, kSegmentClean, false);
                         }
                     }
-                    path.push_back(top);
-                    for (const BoundaryTree::Node* visited : path) {
-                        climb_top_cache.emplace(visited, top);
+                    return false;
+                }
+                if (parent->children_on_host > 1) {
+                    // Temporarily mark `top` clean so subtree_clean(parent)
+                    // skips the branch we already verified.
+                    set_flag(top, kSubtreeCleanKnown, kSubtreeClean, true);
+                    if (!subtree_clean(parent)) {
+                        climb_path.push_back(top);
+                        for (std::size_t i = 0; i < climb_path.size(); ++i) {
+                            if (i == 0 || i + 1 == climb_path.size() || (i % 8) == 0 ||
+                                climb_path[i]->children_on_host > 1) {
+                                set_flag(climb_path[i], kSegmentCleanKnown, kSegmentClean, false);
+                            }
+                        }
+                        return false;
                     }
                 }
+                climb_path.push_back(top);
+                top = parent;
             }
-            if (top->parent != nullptr && top->parent->PendingHostStores() > 0) return false;
-            return subtree_clean(top);
+            const bool ok = (top->parent == nullptr || top->parent->PendingHostStores() == 0);
+            climb_path.push_back(top);
+            for (std::size_t i = 0; i < climb_path.size(); ++i) {
+                if (i == 0 || i + 1 == climb_path.size() || (i % 8) == 0 || climb_path[i]->children_on_host > 1) {
+                    set_flag(climb_path[i], kSegmentCleanKnown, kSegmentClean, ok);
+                }
+            }
+            return ok;
         };
 
-        for (const auto& group : store_.Groups()) {
-            const bool is_state = store_.GroupIsState(group.Id());
-            bool met = false;
-            group.Index().ForEachEntry(*host_pool, [&](const CacheKey& key, const auto& entry) {
-                if (met || entry.pinned || !group.Index().Contains(*disk_pool, key)) return;
-                const BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
-                if (node == nullptr) return;
-                bool clean = false;
-                if (is_state) {
-                    const bool independent_ckpt = node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] >= 2 ||
-                                                  node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] > 0;
-                    clean = all_host_state_clean(key.content_hash) && (independent_ckpt || segment_clean(node));
-                } else {
-                    clean = segment_clean(node);
+        // In planHostSegments, a demoted State checkpoint ranks in
+        // VictimClass::kDemoted (evicted ahead of VictimClass::kClean without
+        // requiring Disk copies of its exclusive segment), provided the swept
+        // segment has no pinned entries or pending Host stores.
+        const auto demoted_segment_evictable = [&](const BoundaryTree::Node* node) -> bool {
+            if (const auto* it = node_cache.Find(node); it != nullptr && (*it & kDemotedEvictKnown) != 0) {
+                return (*it & kDemotedEvict) != 0;
+            }
+            if (store_.NumStateGroups() == 0) {
+                const bool ok = (node->parent == nullptr || node->parent->PendingHostStores() == 0) &&
+                                subtree_unpinned_and_settled(node);
+                set_flag(node, kDemotedEvictKnown, kDemotedEvict, ok);
+                return ok;
+            }
+            if (!subtree_unpinned_and_settled(node)) {
+                set_flag(node, kDemotedEvictKnown, kDemotedEvict, false);
+                return false;
+            }
+            const BoundaryTree::Node* top = node;
+            climb_path.clear();
+            while (exclusive_unpinned_parent(top)) {
+                const BoundaryTree::Node* parent = top->parent;
+                if (const auto* it = node_cache.Find(parent); it != nullptr && (*it & kDemotedEvictKnown) != 0) {
+                    const bool ok = (*it & kDemotedEvict) != 0;
+                    climb_path.push_back(top);
+                    for (const BoundaryTree::Node* visited : climb_path) {
+                        set_flag(visited, kDemotedEvictKnown, kDemotedEvict, ok);
+                    }
+                    return ok;
                 }
-                if (clean && record_clean_location(entry.location)) met = true;
-            });
-            if (met) return {.meets_target = true, .disk_saturated = false};
+                if (parent->children_on_host > 1) {
+                    set_flag(top, kSubtreeEvictKnown, kSubtreeEvict, true);
+                    if (!subtree_unpinned_and_settled(parent)) {
+                        climb_path.push_back(top);
+                        for (const BoundaryTree::Node* visited : climb_path) {
+                            set_flag(visited, kDemotedEvictKnown, kDemotedEvict, false);
+                        }
+                        return false;
+                    }
+                }
+                climb_path.push_back(top);
+                top = parent;
+            }
+            const bool ok = (top->parent == nullptr || top->parent->PendingHostStores() == 0);
+            set_flag(node, kDemotedEvictKnown, kDemotedEvict, ok);
+            set_flag(top, kDemotedEvictKnown, kDemotedEvict, ok);
+            return ok;
+        };
+
+        const bool has_state = store_.NumStateGroups() > 0;
+        const std::int32_t num_parents = host_pool->NumLcmBlocks();
+        for (const std::size_t gi : group_order) {
+            const auto& group = store_.Groups()[gi];
+            const bool is_state = store_.GroupIsState(group.Id());
+            if (!is_state) {
+                if (group.Index().NumDiskCommonEntries(*host_pool) == 0) continue;
+                const std::span<const std::int32_t> disk_by_parent = group.Index().DiskCommonByParent(*host_pool);
+                const BoundaryTree::Node* prev_clean_node = nullptr;
+                for (std::int32_t lcm_id = 1; lcm_id <= num_parents; ++lcm_id) {
+                    const auto idx = static_cast<std::size_t>(lcm_id);
+                    const std::int32_t disk_cnt = disk_by_parent[idx];
+                    if (disk_cnt == 0) continue;
+                    const std::int32_t occ = host_pool->OccupiedCount(lcm_id);
+                    if (occ <= 0 || disk_cnt < occ) {
+                        dirty_parent[idx] = 1;
+                        continue;
+                    }
+                    const bool all_ok = group.Index().ForEachParentEntryWithBoundary(
+                        *host_pool, lcm_id,
+                        [&](const CacheKey& key, CacheBlockLocation, bool pinned, const BoundaryTree::Node* node) {
+                            if (pinned) return false;
+                            const BoundaryTree::Node* resolved =
+                                node != nullptr ? node : store_.Boundaries().Find(key.content_hash);
+                            if (resolved == nullptr) return false;
+                            // Consecutive slots in a packed KV parent usually
+                            // belong to the same exclusive chain: if this node
+                            // climbs straight through `prev_clean_node` (or
+                            // vice versa), it shares the exact same clean top.
+                            if (prev_clean_node != nullptr &&
+                                (resolved == prev_clean_node ||
+                                 (has_state &&
+                                  ((resolved->parent == prev_clean_node && exclusive_unpinned_parent(resolved)) ||
+                                   (prev_clean_node->parent == resolved &&
+                                    exclusive_unpinned_parent(prev_clean_node)))))) {
+                                prev_clean_node = resolved;
+                                return true;
+                            }
+                            if (!segment_clean(resolved)) return false;
+                            prev_clean_node = resolved;
+                            return true;
+                        });
+                    if (!all_ok) {
+                        dirty_parent[idx] = 1;
+                        continue;
+                    }
+                    clean_slots[idx] = occ;
+                    parent_has_disk_entry[idx] = 1;
+                    if (empty_parents + ++clean_parents >= target_parents) {
+                        return {.meets_target = true, .disk_saturated = false};
+                    }
+                }
+            } else {
+                bool met = false;
+                group.Index().ForEachEntryResidencyWithBoundary(
+                    *host_pool, [&](const CacheKey& key, CacheBlockLocation loc,
+                                    PrefixCacheIndex::ResidencySnapshot res, const BoundaryTree::Node* node) {
+                        const auto idx = static_cast<std::size_t>(loc.lcm_block_id);
+                        if (met || dirty_parent[idx]) return;
+                        if (res.pinned) {
+                            dirty_parent[idx] = 1;
+                            return;
+                        }
+                        const bool on_disk = res.has_disk_peer;
+                        const bool demoted_state = !on_disk && demotes_checkpoints && res.demoted;
+                        if (!on_disk && !demoted_state) {
+                            dirty_parent[idx] = 1;
+                            return;
+                        }
+                        const BoundaryTree::Node* resolved =
+                            node != nullptr ? node : store_.Boundaries().Find(key.content_hash);
+                        if (resolved == nullptr) {
+                            dirty_parent[idx] = 1;
+                            return;
+                        }
+                        const bool independent_ckpt =
+                            resolved->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] >= 2 ||
+                            resolved->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] > 0;
+                        bool clean = false;
+                        if (on_disk) {
+                            clean = (!multi_state || all_host_state_clean(key.content_hash)) &&
+                                    (independent_ckpt || segment_clean(resolved));
+                        } else {
+                            clean = (!multi_state || all_host_state_demoted(key.content_hash)) &&
+                                    (independent_ckpt || demoted_segment_evictable(resolved));
+                        }
+                        if (!clean) {
+                            dirty_parent[idx] = 1;
+                            return;
+                        }
+                        if (record_clean_location(loc, /*backed_by_disk=*/on_disk)) met = true;
+                    });
+                if (met) return {.meets_target = true, .disk_saturated = false};
+            }
         }
     }
 
     std::unordered_set<std::int32_t> counted_disk_clean_parents;
     for (std::int32_t lcm_id = 1; lcm_id <= host_pool->NumLcmBlocks(); ++lcm_id) {
+        const auto idx = static_cast<std::size_t>(lcm_id);
         const std::int32_t occ = host_pool->OccupiedCount(lcm_id);
-        if (occ > 0 && clean_slots[static_cast<std::size_t>(lcm_id)] == occ) {
+        if (!dirty_parent[idx] && parent_has_disk_entry[idx] && occ > 0 && clean_slots[idx] == occ) {
             counted_disk_clean_parents.insert(lcm_id);
         }
     }
@@ -1241,7 +1806,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
             }
         }
     }
-    if (disk_has_free) {
+    if (disk_has_free || counted_disk_clean_parents.empty()) {
         return {.meets_target = false,
                 .disk_saturated = false,
                 .counted_disk_clean_parents = std::move(counted_disk_clean_parents)};
@@ -1250,16 +1815,19 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
     bool any_unpinned_reserve_disk = false;
     std::int64_t indexed_disk_entries = 0;
     for (const auto& group : store_.Groups()) {
-        group.Index().ForEachEntry(*disk_pool, [&](const CacheKey& key, const auto& dentry) {
-            ++indexed_disk_entries;
-            if (dentry.pinned) return;
-            const auto hentry = group.Index().Inspect(*host_pool, key);
-            if (!hentry || !counted_disk_clean_parents.contains(hentry->location.lcm_block_id)) {
-                any_non_reserve_victim = true;
-            } else {
+        const bool keep_going =
+            group.Index().ForEachEntryUntil(*disk_pool, [&](const CacheKey& key, const auto& dentry) {
+                ++indexed_disk_entries;
+                if (dentry.pinned) return true;
+                const auto hentry = group.Index().Inspect(*host_pool, key);
+                if (!hentry || !counted_disk_clean_parents.contains(hentry->location.lcm_block_id)) {
+                    any_non_reserve_victim = true;
+                    return false;
+                }
                 any_unpinned_reserve_disk = true;
-            }
-        });
+                return true;
+            });
+        if (!keep_going) break;
     }
     const bool saturated =
         !any_non_reserve_victim && indexed_disk_entries >= disk_pool->NumOccupiedSlots() && any_unpinned_reserve_disk;
