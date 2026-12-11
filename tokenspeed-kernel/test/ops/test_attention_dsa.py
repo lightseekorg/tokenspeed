@@ -1042,8 +1042,9 @@ def test_deep_gemm_sharded_index_candidates_global_windows(device, degree):
         assert actual == expected
 
 
+@pytest.mark.parametrize("causal_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("page", [16, 64])
-def test_dsa_compact_index_pages_mixed_rows_graph_replay(device, page):
+def test_dsa_compact_index_pages_mixed_rows_graph_replay(device, page, causal_dtype):
     """Decode's full-width compaction matches the reference on mixed rows.
 
     One batch of very different rows is checked on eager calls with new lengths
@@ -1076,7 +1077,7 @@ def test_dsa_compact_index_pages_mixed_rows_graph_replay(device, page):
         (2, width // 2 + 3),
     ]
     requests = torch.tensor([r for r, _ in rows], dtype=torch.int32, device=device)
-    causal = torch.tensor([n for _, n in rows], dtype=torch.int32, device=device)
+    causal = torch.tensor([n for _, n in rows], dtype=causal_dtype, device=device)
 
     def check(actual):
         expected = torch_dsa_compact_index_pages(

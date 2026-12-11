@@ -60,8 +60,10 @@ def _compact_bounded(
         stored = valid & (index < OUT_COLS)
         tl.store(Pages + row * OUT_COLS + index, page, mask=stored)
         tl.store(Positions + row * OUT_COLS + index, col, mask=stored)
+        # A column holds at most PAGE tokens, so int32 keeps the sum's type whatever Causal's dtype.
         tokens += tl.sum(
-            tl.where(stored, tl.minimum(PAGE, length - col * PAGE), 0), axis=0
+            tl.where(stored, tl.minimum(PAGE, length - col * PAGE).to(tl.int32), 0),
+            axis=0,
         )
         found += tl.sum(valid.to(tl.int32), axis=0)
     tl.store(Lengths + row, tokens)
