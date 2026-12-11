@@ -2502,11 +2502,11 @@ gfx950 contract and split above. The decode layout pads queries to 64/128
 heads with zero rows. A 16-head group whose query is all zero scores exactly
 zero, so its output is `row_sum(V) * e^-m / (count * e^-m + e^(sink - m))`
 with `m = max(sink, 0)`: such groups skip the score and PV passes, and one
-all-ones WMMA per tile accumulates the V row sum for all of them. QK and PV use 16x16x32
-BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a unit
-scale and then multiplied by the block scale: the E8M0 SWA scale as an exact
-BF16 power of two, the E4M3 global scale as BF16. V is read from LDS only
-after QK, so the K and V operands are never live together.
+all-ones WMMA per tile accumulates the V row sum for all of them. QK and PV use
+16x16x32 BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a
+unit scale and then multiplied by the block scale: the E8M0 SWA scale as an
+exact BF16 power of two, the E4M3 global scale as BF16. V is read from LDS
+only after QK, so the K and V operands are never live together.
 
 Unlike gfx950, each split stores its `P @ V` partial in FP16, normalized by
 the split's own denominator, which bounds it by the largest value row.

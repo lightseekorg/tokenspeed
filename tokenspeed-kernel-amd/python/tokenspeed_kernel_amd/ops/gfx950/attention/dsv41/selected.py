@@ -37,6 +37,7 @@ import math
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse
 
@@ -57,8 +58,6 @@ _MAX_SPLITS = 16
 _REDUCE_DIM_BLOCK = 64
 # One workgroup covers at most 64 query heads (four 16-head groups).
 _HEAD_GROUPS_PER_CTA = 4
-# Per-device zero rows that invalid selected rows read instead of their slot.
-_zero_rows = {}
 
 
 @gluon.jit
@@ -1167,12 +1166,12 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     else:
         part_stats = sink
         part_acc = out
-    zero_row = _zero_rows.get(q.device)
-    if zero_row is None:
-        # Invalid selected rows read these zeros instead of their slot.
-        zero_row = _zero_rows[q.device] = torch.zeros(
-            1024, dtype=torch.uint8, device=q.device
-        )
+    # Invalid selected rows read these zeros instead of their slot.
+    zero_row = stream_scratch(
+        ("dsv41_zero_row",),
+        q.device,
+        lambda: torch.zeros(1024, dtype=torch.uint8, device=q.device),
+    )
     gluon_dsv41_selected_attention_gfx950[(tokens, splits, head_blocks)](
         q,
         swa_cache,
