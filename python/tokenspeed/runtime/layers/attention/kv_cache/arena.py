@@ -58,6 +58,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.storage import (
     plan_cache_storage,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -766,9 +767,12 @@ class CacheArena:
                         and not drained
                         and source_ranges[region_id]
                     ):
-                        if torch.device(self.device).type == "cuda":
-                            torch.cuda.current_stream(self.device).synchronize()
-                        self.synchronize()
+                        with allow_host_sync(
+                            "drain GPU writers before copying host-backed KV blocks"
+                        ):
+                            if torch.device(self.device).type == "cuda":
+                                torch.cuda.current_stream(self.device).synchronize()
+                            self.synchronize()
                         drained = True
                     for (src, size), (dst, _) in ranges:
                         region[dst : dst + size].copy_(region[src : src + size])
