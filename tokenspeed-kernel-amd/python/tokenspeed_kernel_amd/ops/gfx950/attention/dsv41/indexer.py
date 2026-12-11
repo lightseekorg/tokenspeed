@@ -1344,15 +1344,31 @@ def gluon_dsv41_index_grouped_gfx950(
 ):
     """Score up to 6 consecutive query rows against the paged FP4 index cache.
 
-    Program (g, s) scores rows 6g..6g+5 over tiles s * tiles_per_cta onward,
-    each of 64 keys. q, q_scales and weights are the packed queries and head
-    weights; visible gives each row's visible key count; page_table maps a
-    row's logical pages to cache pages. Consecutive rows with one request id
-    in the group share the first such row's page table, so each key tile is
-    read once for all of them. Rows past rows, with no visible key, or at a
-    different request id are not scored with another row's table. The kernel
-    stores logits[row, key] for every key below the row's visible count and
-    writes nothing else.
+    Program (g, s) scores rows 6g..6g+5 over tiles of 64 keys, from tile
+    s * tiles_per_cta on. Consecutive rows with one request id share the first
+    such row's page table, so each key tile is read once for all of them. A row
+    past rows or with no visible key is scored with no other row's table. For
+    every scored row the kernel stores logits[row, key] for each key below the
+    row's visible count, pads with -inf up to the next multiple of 8 (capped at
+    width), and writes nothing else.
+
+    Args:
+        q: Packed E2M1 query values, [rows, 32, 64] uint8.
+        q_scales: E8M0 query scales, [rows, 32] int32 words viewed as uint8.
+        weights: FP32 head weights, [rows, 32].
+        index_k_cache: Page-planar MXFP4 key bytes, [num_pages, page bytes].
+        visible: Visible key count of each row, [rows].
+        page_table: Physical page ids, [rows, table_width] int32.
+        request_ids: Request id of each row, [rows] int32.
+        logits: FP32 destination, [rows, width].
+        rows: Number of query rows.
+        table_stride: Elements between page table rows.
+        table_width: Logical pages a page table row holds.
+        logits_stride: Elements between logits rows.
+        page_stride_bytes: Bytes between cache pages.
+        num_pages: Cache pages; a page id outside [0, num_pages) scores -inf.
+        width: Columns of logits (keys of a row).
+        tiles_per_cta: Tiles of 64 keys a program scores.
     """
     first_row = gl.program_id(0) * _GROUP_ROWS
     split = gl.program_id(1)
@@ -1472,6 +1488,22 @@ def _cu_count(device):
 
 
 def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, logits):
+    """Score the rows of logits with the request-grouped Full scorer, in place.
+
+    Args:
+        values: Packed E2M1 query values, [rows, 32, 64].
+        scales: E8M0 query scales as int32 words, [rows, 32].
+        w: FP32 head weights, [rows, 32].
+        cache_2d: Page-planar MXFP4 bytes, [pages, page bytes], unit byte stride.
+        table: Physical page ids, [rows, logical_pages].
+        visible: Visible key counts, [rows].
+        request_ids: Contiguous int32 [rows]; consecutive equal ids share a table.
+        logits: FP32 destination, [rows, width]; written as the kernel documents.
+
+    The grid is one program per group of 6 rows and per run of tiles. The runs
+    split the tiles so that the first launch's resident waves (cached per
+    device from the compiled kernel's registers) are all busy.
+    """
     rows, width = logits.shape
     groups = triton.cdiv(rows, _GROUP_ROWS)
     tiles = triton.cdiv(width, 64)
@@ -1623,13 +1655,32 @@ def gluon_dsv41_index_candidates_gfx950(
 ):
     """Score each query row's candidate blocks against the paged FP4 index cache.
 
-    Program (r, s) scores row r over candidate tiles s * tiles_per_cta onward.
-    A tile is 8 consecutive entries of the row's candidates (blocks of 8
-    keys), so logits[r, 64 * t + 8 * j + k] is key k of block candidates[r,
-    8 * t + j]. A block that is negative, outside the page table, or at or past
-    the row's visible count scores -inf. q, q_scales and weights are the packed
-    queries and head weights; the kernel writes the logits of every tile of
-    the row and nothing else.
+    Program (r, s) scores row r over candidate tiles, from tile
+    s * tiles_per_cta on. A tile is 8 consecutive candidates of the row (blocks
+    of 8 keys), so logits[r, 64 * t + 8 * j + k] is key k of block
+    candidates[r, 8 * t + j]. A key scores -inf if its block is negative or
+    outside the page table, or if its position (block * 8 + key) is at or past
+    the row's visible count. The kernel writes every logit of the row's tiles
+    and nothing else.
+
+    Args:
+        q: Packed E2M1 query values, [rows, 32, 64] uint8.
+        q_scales: E8M0 query scales, [rows, 32] int32 words viewed as uint8.
+        weights: FP32 head weights, [rows, 32].
+        index_k_cache: Page-planar MXFP4 key bytes, [num_pages, page bytes].
+        visible: Visible key count of each row, [rows].
+        page_table: Physical page ids, [rows, table_width] int32.
+        candidates: Candidate block ids, [rows, 8 * tiles] int32.
+        logits: FP32 destination, [rows, 64 * tiles].
+        rows: Number of query rows.
+        table_stride: Elements between page table rows.
+        table_width: Logical pages a page table row holds.
+        cand_stride: Elements between candidate rows.
+        logits_stride: Elements between logits rows.
+        page_stride_bytes: Bytes between cache pages.
+        num_pages: Cache pages; a page id outside [0, num_pages) scores -inf.
+        tiles: Tiles of 8 candidates a row holds.
+        tiles_per_cta: Tiles a program scores.
     """
     # One query row a CTA over a run of its candidate tiles (8 blocks of 8 keys).
     # Keys are copied to LDS two tiles ahead; a tile's page ids are read two
@@ -1773,6 +1824,23 @@ def gluon_dsv41_index_candidates_gfx950(
 
 
 def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, logits):
+    """Score each row's candidate blocks into logits, in place.
+
+    Args:
+        values: Packed E2M1 query values, [rows, 32, 64].
+        scales: E8M0 query scales as int32 words, [rows, 32].
+        w: FP32 head weights, [rows, 32].
+        cache_2d: Page-planar MXFP4 bytes, [pages, page bytes], unit byte stride.
+        table: Physical page ids, [rows, logical_pages]; fewer than 2**31
+            logical rows (the scorer forms block * 8 + key in int32).
+        visible: Visible key counts, [rows].
+        candidates: Candidate block ids, [rows, blocks] int32.
+        logits: FP32 destination, [rows, 8 * blocks], fully written.
+
+    The grid is one program per row and per run of tiles of 8 candidates. The
+    run length keeps the resident waves (cached per device from the compiled
+    kernel's registers and LDS) busy.
+    """
     rows, width = logits.shape
     # The scorer forms logical rows (block * 8 + key) in int32.
     if table.shape[1] * 64 >= 2**31:
@@ -1826,7 +1894,7 @@ def dsv41_index_logits_gfx950(
     candidates,
     logits,
     score_chunk_size,
-    request_ids=None,
+    request_ids,
 ):
     """Score prepared 32-head MXFP4 queries into caller-owned CSA2 logits.
 
@@ -1842,7 +1910,7 @@ def dsv41_index_logits_gfx950(
             a query's visible count (all columns with candidates) is written,
             -inf where no cache row is scored; other columns are untouched.
         score_chunk_size: Positive multiple-of-eight upper bound on rows per CTA.
-        request_ids: Optional contiguous int32 [T]. Consecutive equal IDs mark
+        request_ids: Contiguous int32 [T], or None. Consecutive equal IDs mark
             rows of one request with the same page table; Full scoring then
             reads each page once for the rows of a six-row group that share
             an ID.

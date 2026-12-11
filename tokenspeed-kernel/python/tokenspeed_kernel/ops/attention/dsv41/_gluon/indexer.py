@@ -386,9 +386,15 @@ def run_dsv41_csa2_index_topk(
                 logits,
                 score_chunk_size,
                 **(
-                    {}
-                    if request_ids is None
-                    else {"request_ids": request_ids[output_begin:output_end]}
+                    {
+                        "request_ids": (
+                            None
+                            if request_ids is None
+                            else request_ids[output_begin:output_end]
+                        )
+                    }
+                    if group_requests
+                    else {}
                 ),
             )
             within = (
@@ -473,7 +479,7 @@ def launch_gfx950_logits(
     candidates,
     logits,
     score_chunk_size,
-    request_ids=None,
+    request_ids,
 ):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         dsv41_index_logits_gfx950,

@@ -222,10 +222,30 @@ def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
     launch = getattr(gluon_backend, name)
     tiles = []
 
-    def record(values, scales, w, cache_2d, table, visible, candidates, logits, chunk):
+    def record(
+        values,
+        scales,
+        w,
+        cache_2d,
+        table,
+        visible,
+        candidates,
+        logits,
+        chunk,
+        request_ids,
+    ):
         tiles.append((logits.data_ptr(), logits.shape))
         return launch(
-            values, scales, w, cache_2d, table, visible, candidates, logits, chunk
+            values,
+            scales,
+            w,
+            cache_2d,
+            table,
+            visible,
+            candidates,
+            logits,
+            chunk,
+            request_ids,
         )
 
     monkeypatch.setattr(gluon_backend, name, record)
@@ -443,7 +463,12 @@ def test_gfx950_index_logits_match_reference(device, reindex, score_chunk):
         dsv41_index_logits_gfx950,
     )
 
-    _check_index_logits(device, reindex, score_chunk, dsv41_index_logits_gfx950)
+    _check_index_logits(
+        device,
+        reindex,
+        score_chunk,
+        lambda *args: dsv41_index_logits_gfx950(*args, None),
+    )
 
 
 @pytest.mark.parametrize("solution", ["triton", "gluon"])
@@ -582,6 +607,7 @@ def test_index_topk_preserves_arena_page_stride(
         candidates,
         logits,
         score_chunk_size,
+        **extra,
     ):
         assert cache_2d.stride(1) == 1
         if byte_stride == 1 and not page_gap:
@@ -601,6 +627,7 @@ def test_index_topk_preserves_arena_page_stride(
             candidates,
             logits,
             score_chunk_size,
+            **extra,
         )
 
     monkeypatch.setattr(gluon_backend, name, check_page_view)
