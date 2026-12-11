@@ -73,6 +73,7 @@ __all__ = [
     "mega_gate_warmup_token_counts",
     "moe_apply",
     "moe_plan",
+    "default_mxfp4_moe_activation",
     "moe_prepare_input_buffers",
     "moe_prepare_mega_moe_staging_buffers",
     "moe_process_weights",
@@ -2211,6 +2212,15 @@ def _router_topk_kernel(
     return kernel, traits
 
 
+def default_mxfp4_moe_activation() -> tuple[str, str | None]:
+    """Return the activation dtype and scale rounding for MXFP4 experts
+    when the checkpoint only specifies the weight format.
+    """
+    if current_platform().is_ppu:
+        return "mxfp4", "ceil"
+    return "input", None
+
+
 def _normalize_weight_dtype(weight_dtype: str) -> str:
     if weight_dtype in {"bf16", "fp16", "float16", "bfloat16", "unquantized"}:
         return "unquant"
@@ -2861,6 +2871,7 @@ def moe_plan(
     top_k: int | None = None,
     fp8_scale_block_shape: tuple[int, int] | None = None,
     internal_activation_dtype: str | None = None,
+    activation_scale_calculation_mode: str | None = None,
     expert_layout: str | None = None,
     with_bias: bool = False,
     process_group: object | None = None,
@@ -2921,6 +2932,8 @@ def moe_plan(
             "input" is a special value that uses the whatever dtype the input
             activations have. "mxfp4" requests dynamic MXFP4 activation
             quantization. Defaults to "input" if not set.
+        activation_scale_calculation_mode: Optional activation scale rounding
+            contract, such as "ceil" for round-up MXFP4 scales.
         expert_layout: Optional storage layout the selected kernel must read
             the routed-expert banks in (for example "gdot128" or "n16" for the
             gfx950 MXFP4 SiTU kernels). The selected kernel must declare it, or
@@ -3024,7 +3037,13 @@ def moe_plan(
 
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
     traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
+    if activation_scale_calculation_mode is not None:
+        traits["activation_scale_calculation_mode"] = activation_scale_calculation_mode
 
+    if activation_scale_calculation_mode not in (None, "even", "ceil"):
+        raise ValueError(
+            f"Unknown activation scale rounding: {activation_scale_calculation_mode!r}"
+        )
     kernel, apply_spec = _select_moe_apply(input_dtype, traits, solution, features)
     # A kernel that routes from logits keeps an FP32 correction bias only if
     # its hook says so; TokenSpeed's top-k routers always add it in FP32.
@@ -3043,6 +3062,14 @@ def moe_plan(
         _log_fp32_correction_bias_fallback(apply_spec.name)
         routing_mode = traits["routing_mode"] = "precomputed_topk"
         kernel, apply_spec = _select_moe_apply(input_dtype, traits, solution, features)
+    # Existing MXFP4 providers implement round-to-even. A checkpoint asking
+    # for round-up must select a provider that explicitly promises it.
+    if activation_scale_calculation_mode == "ceil" and "ceil" not in (
+        apply_spec.traits.get("activation_scale_calculation_mode", frozenset())
+    ):
+        raise ValueError(
+            f"MoE kernel {apply_spec.name!r} does not declare round-up activation scales"
+        )
     _validate_selected_deepep_mode(
         a2a_backend,
         deepep_mode,
@@ -3219,6 +3246,7 @@ def moe_plan(
         "supports_all_to_all_ep": traits["supports_all_to_all_ep"],
         "solution": apply_spec.solution,
         "internal_activation_dtype": internal_activation_dtype,
+        "activation_scale_calculation_mode": activation_scale_calculation_mode,
         "fp32_correction_bias": fp32_correction_bias,
     }
 
@@ -3612,9 +3640,9 @@ import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
 
 if current_platform().is_nvidia:
     import tokenspeed_kernel.ops.moe.block_scaled  # noqa: E402,F401
-from tokenspeed_kernel.ops.moe.native import (
+from tokenspeed_kernel.ops.moe.native import (  # noqa: E402
     torch_softmax_topk,
     torch_softmax_bias_topk,
-)  # noqa: E402
+)
 
 # isort: on

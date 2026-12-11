@@ -4258,7 +4258,10 @@ class _SharedHeadDraftTransformer(torch.nn.Module):
 
 
 @pytest.mark.parametrize("attention_dp", [False, True])
-def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_dp):
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+def test_qwen4_exp_nextn_shares_unquantized_target_head(
+    monkeypatch, attention_dp, quantization
+):
     from tokenspeed.runtime.layers.linear import ReplicatedLinear
     from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
     from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
@@ -4283,8 +4286,11 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_d
         attn_tp_size=1,
         attn_dp_size=2 if attention_dp else 1,
     )
-    quant = Nvfp4Config(
-        exclude_modules=["lm_head", "mtp.fc_embedding", "mtp.fc_hidden"]
+    ignored = ["lm_head", "mtp.fc_embedding", "mtp.fc_hidden"]
+    quant = (
+        Nvfp4Config(exclude_modules=ignored)
+        if quantization == "nvfp4"
+        else Mxfp4Config.from_config({"quant_method": "mxfp4", "ignore": ignored})
     )
     draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(config, mapping, quant)
     target_head = ReplicatedLinear(
@@ -4297,6 +4303,10 @@ def test_qwen4_exp_nextn_shares_unquantized_target_head(monkeypatch, attention_d
     )
     with torch.no_grad():
         target_head.weight.copy_(torch.randn_like(target_head.weight))
+    # Weight postprocessing runs before the target shares its head with the draft.
+    if quantization == "mxfp4":
+        assert draft.lm_head.weight.shape == target_head.weight.shape
+        draft.lm_head.quant_method.process_weights_after_loading(draft.lm_head)
     embed = torch.nn.Embedding(128, 128, dtype=torch.bfloat16).weight
     draft.set_embed_and_head_module(embed, target_head)
     hidden = torch.randn(3, 128, dtype=torch.bfloat16)

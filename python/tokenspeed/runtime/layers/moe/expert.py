@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
+    default_mxfp4_moe_activation,
 )
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
@@ -293,6 +294,7 @@ class MoELayer(torch.nn.Module):
 
         fp8_scale_block_shape = None
         internal_activation_dtype = "input"
+        activation_scale_calculation_mode = None
         if self._quant_kind in ("fp8", "w8a16_fp8_block"):
             fp8_scale_block_shape = tuple(self.quant_config.weight_block_size)
             # The loader slices each rank's block scales at ceil(ispp / block)
@@ -334,6 +336,17 @@ class MoELayer(torch.nn.Module):
                 internal_activation_dtype = "fp8"
             elif getattr(self.quant_config, "use_dynamic_mxfp4_activations", False):
                 internal_activation_dtype = "mxfp4"
+                if isinstance(self.quant_config, Mxfp4Config):
+                    activation_scale_calculation_mode = (
+                        self.quant_config.activation_scale_calculation_mode
+                    )
+            elif (
+                isinstance(self.quant_config, Mxfp4Config)
+                and self.quant_config.quant_method == "mxfp4"
+            ):
+                internal_activation_dtype, activation_scale_calculation_mode = (
+                    default_mxfp4_moe_activation()
+                )
         # --moe-mxfp4-fp8-activation: FP8 activations for every MXFP4 routed
         # expert layer in the model. "fp8" matches only the FlashInfer cutlass
         # W4A8 registration, so the flag fails closed where that kernel is
@@ -606,6 +619,11 @@ class MoELayer(torch.nn.Module):
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,
             internal_activation_dtype=internal_activation_dtype,
+            activation_scale_calculation_mode=(
+                activation_scale_calculation_mode
+                if internal_activation_dtype == "mxfp4"
+                else None
+            ),
             expert_layout=expert_layout,
             with_bias=with_bias,
             process_group=process_group,
