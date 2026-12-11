@@ -98,22 +98,11 @@ def warmup_gdn_projection(x: torch.Tensor, weight: torch.Tensor) -> tuple[int, .
             tune.set_cublaslt_requested_algo_count(min(count, 8))
             tune.set_max_tuning_duration(min(duration or 30, 30))
             tune.set_max_tuning_iterations(min(iterations or 6, 6))
-            if 288 in rows:
-                from tokenspeed_kernel.thirdparty.cuda.cublaslt_tuning import (
-                    tune_projection,
-                )
-
-                with torch.no_grad(), persistent_workspace_region():
-                    tune_projection(
-                        x[:288], weight, neighbor_rows=256, count=min(count, 8)
-                    )
             tune.enable(True)
             # Only these GEMMs execute with search on. A BLAS workspace lazily
             # allocated on this stream must survive the rank's release/resume.
             with torch.no_grad(), persistent_workspace_region():
                 for m in rows:
-                    if m == 288:
-                        continue  # Already measured with neighboring heuristic candidates.
                     torch.mm(x[:m], weight.T, out=out[:m])
         except BaseException:
             tune.enable(False)

@@ -267,11 +267,9 @@ the same inputs, eager or replayed, agree bit for bit.
 
 Set `TOKENSPEED_CUBLASLT_TUNED=1` to tune a merged, unquantized BF16 GDN
 input projection on SM107 during startup. The normal warmup forward supplies
-the layer and its layout. A rank tunes 160 and 192 rows when present in its decode graph plan. For a
-merged projection with K=2560 and N=16480, it also tunes 288 rows if captured.
-At 288 rows it queries the installed cuBLASLt for suggestions at 288 and 256
-rows, validates each configuration at 288 rows, and compares its BF16 output
-and CUDA graph time against the default at that shape. At 128
+the layer and its layout. A rank searches the 160- and 192-row shapes present
+in its decode graph plan. At K=2560 and N=16480 it also searches 288 rows
+when the plan captures that shape. At 128
 rows the default remains in use.
 `--enforce-eager` and `--disable-autotune` both skip this warmup.
 
@@ -279,8 +277,7 @@ Each key requests up to eight cuBLASLt heuristics, with at most six iterations
 and 30 ms per candidate. After warmup, Torch only looks up exact GEMM keys.
 Other shapes keep the default implementation. The tuner stores its choices in
 CPU memory. They apply to matching GEMMs in this rank regardless of caller.
-The 288-row search imports its choice through a temporary PyTorch results file
-and discards the file during startup. An externally configured PyTorch TunableOp takes
+There is no tuning file. An externally configured PyTorch TunableOp takes
 precedence, including disabled tuning and an existing default results file.
 
 ## Offline-tuned BLAS solutions with TunableOp (ROCm)
