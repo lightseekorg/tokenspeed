@@ -1,0 +1,5 @@
+packaging
+wheel
+psutil
+numpy
+# Torch, Triton, and TVM FFI must come from the T-HEAD SDK image.

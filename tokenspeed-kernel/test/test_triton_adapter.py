@@ -20,6 +20,7 @@
 
 import ast
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -31,17 +32,18 @@ ROOT = Path(__file__).resolve().parents[2]
 ADAPTER = ROOT / "tokenspeed-kernel/python/tokenspeed_kernel/_triton.py"
 
 
-def _load_adapter(*, is_npu):
+def _load_adapter(*, is_npu, is_ppu=False):
     names = ["torch"]
+    triton_package = "triton" if is_ppu else "tokenspeed_triton"
     if is_npu:
         names += ["tokenspeed_kernel_npu._triton"]
     else:
         names += [
-            "tokenspeed_triton.experimental.gluon.language",
-            "tokenspeed_triton.language.core",
-            "tokenspeed_triton.language.extra",
-            "tokenspeed_triton.tools.tensor_descriptor",
-            "tokenspeed_triton.profiler",
+            f"{triton_package}.experimental.gluon.language",
+            f"{triton_package}.language.core",
+            f"{triton_package}.language.extra",
+            f"{triton_package}.tools.tensor_descriptor",
+            f"{triton_package}.profiler",
         ]
     modules = {}
     for name in names:
@@ -57,18 +59,26 @@ def _load_adapter(*, is_npu):
                         modules[".".join(parts[: depth - 1])], parts[depth - 1], module
                     )
     modules["torch"].npu = SimpleNamespace(is_available=lambda: is_npu)
-    # Like a CUDA or Ascend torch build; the adapter picks its launch cache by it.
     modules["torch"].version = SimpleNamespace(hip=None)
+    if is_ppu:
+        modules["torch"].version.sail = "ppu"
+    modules["torch"].cuda = SimpleNamespace(is_available=lambda: False)
     if is_npu:
         provider = modules["tokenspeed_kernel_npu._triton"]
         for name in ("libdevice", "proton", "tl", "triton"):
             setattr(provider, name, object())
         modules["tokenspeed_triton"] = None
     else:
-        modules["tokenspeed_triton.language.core"]._aggregate = object()
-        modules["tokenspeed_triton.language.extra"].libdevice = object()
-        modules["tokenspeed_triton.tools.tensor_descriptor"].TensorDescriptor = object()
+        modules[f"{triton_package}.language.core"]._aggregate = object()
+        modules[f"{triton_package}.language.extra"].libdevice = object()
+        modules[f"{triton_package}.tools.tensor_descriptor"].TensorDescriptor = object()
+        if is_ppu:
+            modules["tokenspeed_triton"] = None
     with patch.dict(sys.modules, modules):
+        if is_ppu:
+            # Load the provider against this test's SDK even on PPU workers.
+            sys.modules.pop("tokenspeed_kernel_ppu", None)
+            sys.modules.pop("tokenspeed_kernel_ppu._triton", None)
         adapter = runpy.run_path(str(ADAPTER))
     return adapter, modules
 
@@ -123,6 +133,35 @@ class TestGluonAdapter:
         assert adapter["triton"] is modules["tokenspeed_triton"]
         assert adapter["gluon"] is modules["tokenspeed_triton.experimental.gluon"]
         assert adapter["gl"] is modules["tokenspeed_triton.experimental.gluon.language"]
+
+
+def test_platform_import_leaves_cuda_uninitialized():
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("Requires a visible CUDA device")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import torch; import tokenspeed_kernel.platform; "
+            "assert not torch.cuda.is_initialized()",
+        ],
+        check=True,
+    )
+
+
+def test_ppu_preserves_sdk_triton_imports_without_devices(monkeypatch):
+    monkeypatch.syspath_prepend(ROOT / "tokenspeed-kernel-ppu/python")
+    adapter, modules = _load_adapter(is_npu=False, is_ppu=True)
+    with patch.dict(sys.modules, modules):
+        with adapter["redirect_triton_to_tokenspeed_triton"]():
+            import triton
+            from triton import language
+
+            assert triton is adapter["triton"]
+            assert language is adapter["tl"]
+        assert sys.modules["triton"] is triton
 
 
 def test_kernel_sources_use_tokenspeed_triton_adapter():

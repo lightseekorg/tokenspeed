@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokenspeed-kernel-ppu"
+version = "0.1.0"
+description = "TokenSpeed kernels for T-HEAD PPU."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["filelock"]
+
+[project.urls]
+Homepage = "https://github.com/lightseekorg/tokenspeed/tree/main/tokenspeed-kernel-ppu"
+Repository = "https://github.com/lightseekorg/tokenspeed"
+
+[tool.setuptools.packages.find]
+where = ["python"]

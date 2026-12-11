@@ -21,7 +21,7 @@
 """
 Build and package tokenspeed_kernel.
 
-This script will automatically detect the CUDA or ROCm backend and install the
+This script will automatically detect the CUDA, ROCm, or PPU backend and install the
 appropriate dependencies, and compile the native kernels for the selected
 backend.
 
@@ -55,6 +55,9 @@ On systems without an NVIDIA CUDA build target, the build is skipped and the
 package installs as a pure-Python stub. Cached CUDA binaries carry a toolchain
 identity, so CUDA 12/13 and architecture changes invalidate them in either
 direction. The cu129 source recipe always rebuilds its in-tree CUDA kernels.
+
+The PPU backend uses the Torch, Triton, and operator libraries supplied by the
+T-HEAD SDK image. Set TOKENSPEED_KERNEL_BACKEND=ppu when building without hgcc.
 """
 
 import importlib

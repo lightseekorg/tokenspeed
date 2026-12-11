@@ -24,8 +24,8 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform, max_active_ctas
 
 pytestmark = pytest.mark.skipif(
-    current_platform().vendor not in {"nvidia", "amd"},
-    reason="Compiled-kernel occupancy requires a CUDA or HIP GPU",
+    current_platform().vendor not in {"nvidia", "amd", "thead"},
+    reason="Compiled-kernel occupancy requires a CUDA, HIP or HGGC device",
 )
 
 
