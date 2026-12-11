@@ -95,6 +95,7 @@ ORDER = (
     "up",
     "shd",
     "down",
+    "dcb",
     "red",
     "mix",
 )
@@ -114,6 +115,7 @@ ORDER_TAIL = (
     "up",
     "shd",
     "down",
+    "dcb",
     "join",
     "xa",
 )
@@ -141,6 +143,8 @@ BASES = {
     # the routed down tasks there do not wait behind it.
     "shd": 176,
     "down": 0,
+    # The expert-major down's combine (past EXPERT_DOWN_ROWS).
+    "dcb": 0,
     "red": 96,
     "mix": 200,
     # A join task on its seam task's CTA (it reads back that task's res').
@@ -237,7 +241,9 @@ def ffn_plan(
                 H,
             )
             + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
-            + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
+            + experts.stages(
+                bases("up", "down", "dcb", "red"), rows, H, dims.inter
+            )
             + seam.tail_stages(bases("join"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
             + head.stages(bases("woa", "wob"), rows, H, dims.world)
@@ -264,7 +270,8 @@ def ffn_plan(
         order = ("woa", "wob") + order[1:]
     if core_widths:
         order = ("att", "atc") + order
-    stages = tuple(by_name[name] for name in order)
+    # dcb runs only with the expert-major down.
+    stages = tuple(by_name[name] for name in order if name in by_name)
     return Plan(
         grid=GRID,
         stages=stages,
@@ -463,7 +470,16 @@ def gluon_deepseek_v41_ffn_gfx950(
         if active:
             shared.shd_stage(mb, task, sops, H, INTER, RANK, "shd")
     gl.amd.hint.sched_barrier()
-    if schedule.has_stage(PLAN, "down"):
+    if schedule.has_stage(PLAN, "dcb"):
+        task, rounds = schedule.stage_rounds(PLAN, "down")
+        rounds = experts.live_rounds(picks, task, rounds, H // experts.DY_N, G)
+        for i in range(rounds):
+            experts.down_unit_stage(mb, task + i * G, eops, H, INTER, picks, "down")
+        gl.amd.hint.sched_barrier()
+        task, rounds = schedule.stage_rounds(PLAN, "dcb")
+        for i in range(rounds):
+            experts.dcb_stage(mb, task + i * G, H, RANK, "dcb")
+    elif schedule.has_stage(PLAN, "down"):
         task, rounds = schedule.stage_rounds(PLAN, "down")
         for i in range(rounds):
             experts.down_stage(mb, task + i * G, eops, H, INTER, RANK, "down")

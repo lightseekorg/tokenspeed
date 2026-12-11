@@ -77,6 +77,13 @@ KS = gl.constexpr(4)  # scale groups of a K tile
 UP_DEPTH = gl.constexpr(10)
 # Prefetched weight tiles of a down task (its routes' chains in order).
 DOWN_DEPTH = gl.constexpr(10)
+# Output columns of an expert-major down task (a unit's picks).
+DY_N = gl.constexpr(128)
+# Rows from which down runs expert-major: a task a unit of picks of one
+# expert, its weights streamed once for them, each pick's output to dy; a
+# combine (dcb) then sums a row's picks. Fewer rows run a task a row, which
+# streams the weights of all the row's routes.
+EXPERT_DOWN_ROWS = 2
 
 
 def up_columns(rows: int) -> int:
@@ -111,6 +118,11 @@ def up_blocks(inter: int, rows: int) -> int:
     return 2 * inter // up_columns(rows)
 
 
+def expert_down(rows: int) -> bool:
+    """Whether down runs expert-major (``EXPERT_DOWN_ROWS``)."""
+    return rows >= EXPERT_DOWN_ROWS
+
+
 def chain_words(inter: int) -> int:
     """Words of a route's intermediate in ``hw``: the E2M1 bytes, then a
     word an exponent."""
@@ -127,6 +139,10 @@ def regions(hidden: int, inter: int) -> tuple[tuple[str, int], ...]:
         ("mpart", int(seam.MAX_WORLD) * hidden // 4),
         # [source rank][64 columns]: a down task raises one flag a 64 columns.
         ("mflag", int(seam.MAX_WORLD) * (hidden // int(DOWN_N))),
+        # [route][H / 2 words]: a pick's BF16 down output (expert-major).
+        ("dy", dims.TOP_K * hidden // 4),
+        # [route][DY_N columns]: a flag an expert-major down task's pick.
+        ("dyflag", dims.TOP_K * (hidden // int(DY_N))),
     )
 
 
@@ -137,7 +153,36 @@ FLAGS = ("mflag",)
 def stages(
     bases: dict[str, int], rows: int, hidden: int, inter: int
 ) -> tuple[Stage, ...]:
-    up, down, red = placement(bases, ("up", "down", "red"))
+    up, down, dcb, red = placement(bases, ("up", "down", "dcb", "red"))
+    if expert_down(rows):
+        downs = (
+            # A task a (unit of picks, DY_N columns); units as up's, at most
+            # a unit a pick.
+            Stage(
+                "down",
+                rows * dims.TOP_K * (hidden // int(DY_N)),
+                down,
+                reads=("rt", "hw", "hflag"),
+                writes=("dy", "dyflag"),
+            ),
+            Stage(
+                "dcb",
+                rows * (hidden // int(DY_N)),
+                dcb,
+                reads=("dy", "dyflag"),
+                writes=("mpart", "mflag"),
+            ),
+        )
+    else:
+        downs = (
+            Stage(
+                "down",
+                rows * (hidden // down_columns(rows)),
+                down,
+                reads=("rt", "hw", "hflag"),
+                writes=("mpart", "mflag"),
+            ),
+        )
     return (
         Stage(
             "up",
@@ -146,13 +191,7 @@ def stages(
             reads=("rt", "xw", "xflag"),
             writes=("hw", "hflag"),
         ),
-        Stage(
-            "down",
-            rows * (hidden // down_columns(rows)),
-            down,
-            reads=("rt", "hw", "hflag"),
-            writes=("mpart", "mflag"),
-        ),
+        *downs,
         Stage(
             "red",
             hidden // int(DOWN_N),
@@ -377,12 +416,21 @@ def live_rounds(table, task, rounds, NB: gl.constexpr, G: gl.constexpr):
 
 @gluon.jit
 def _stage_rows(
-    xb, row_bytes, live, code0, scale0, NKT: gl.constexpr, K_SCALES: gl.constexpr
+    xb,
+    row_bytes,
+    live,
+    code0,
+    scale0,
+    NKT: gl.constexpr,
+    K_SCALES: gl.constexpr,
+    K_BYTES: gl.constexpr,
+    SCALE_STRIDE: gl.constexpr,
 ):
     """Copy the MXFP4 K tiles of ``M`` rows (row ``j`` at byte ``row_bytes[j]``
-    of ``xb``, its codes from ``code0`` and exponents from ``scale0``) into
-    LDS, past the caches: tile ``kt`` is rows ``M kt ..``. Dead rows read
-    as 0 (exponent 127)."""
+    of ``xb``, its codes from ``code0`` and exponents ``SCALE_STRIDE`` bytes
+    apart from ``scale0``) into LDS, past the caches: tile ``kt`` is rows
+    ``M kt ..``. Dead rows, bytes past ``K_BYTES`` and exponents past
+    ``K_SCALES`` read as 0 (exponent 127)."""
     M: gl.constexpr = row_bytes.shape[0]
     TP: gl.constexpr = triton.next_power_of_2(NKT)
     NW: gl.constexpr = gl.num_warps()
@@ -394,7 +442,7 @@ def _stage_rows(
     codes = gl.amd.cdna4.buffer_load(
         xb,
         rb3[None, :, None] + code0 + t3 * KP + b3,
-        mask=(t3 < NKT) & lv3[None, :, None] & (b3 >= 0),
+        mask=(t3 < NKT) & lv3[None, :, None] & (t3 * KP + b3 < K_BYTES),
         other=0,
         cache=".cv",
     )
@@ -405,7 +453,7 @@ def _stage_rows(
     lvs = gl.convert_layout(live, gl.SliceLayout(0, gl.SliceLayout(2, ls)))
     scales = gl.amd.cdna4.buffer_load(
         xb,
-        rs3[None, :, None] + scale0 + ts * KS + js,
+        rs3[None, :, None] + scale0 + (ts * KS + js) * SCALE_STRIDE,
         mask=(ts * KS + js < K_SCALES) & lvs[None, :, None],
         other=127,
         cache=".cv",
@@ -509,6 +557,8 @@ def _up_stage_slots(
             4 * moe_input.x4s_word(H),
             NKT,
             H // 32,
+            K_PACKED,
+            1,
         )
         acc = gl.zeros((M, UP_N), dtype=gl.float32, layout=mfma)
         for kt in gl.static_range(NKT):
@@ -830,6 +880,175 @@ def down_stage(
     word = gl.convert_layout(word, wl)
     wr = gl.arange(0, M_DUP, gl.SliceLayout(1, wl))[:, None]
     wc = gl.arange(0, DN // 2, gl.SliceLayout(0, wl))[None, :]
+    W: gl.constexpr = schedule.world(mb.plan)
+    index = RANK * (H // 2) + cb * (DN // 2) + wc + wr * 0
+    for q in gl.static_range(W):
+        mr.store_words_peer("mpart", q, index, word, mask=wr == 0)
+    # A flag a 64 columns (red's and the join's unit).
+    for j in gl.static_range(DN // DOWN_N):
+        mr.raise_flag_peers("mflag", RANK * (H // DOWN_N) + cb * (DN // DOWN_N) + j)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def down_unit_stage(
+    mb, task, ops, H: gl.constexpr, INTER: gl.constexpr, table, STAGE: gl.constexpr
+):
+    """Run task ``task`` of the expert-major down.
+
+    The task runs columns ``DY_N (task % NB) ..`` of unit ``task // NB`` of
+    ``table`` (:func:`pick_table`): the expert's weights for them streamed
+    once for every pick of the unit, each pick on its own MFMA row. A pick's
+    output is down's for its route, BF16 times the BF16 gate, to ``dy``
+    with a flag; :func:`dcb_stage` sums a row's routes.
+    """
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    M: gl.constexpr = up_rows(R)
+    DN: gl.constexpr = DY_N
+    NB: gl.constexpr = H // DN
+    u = task // NB
+    cb = task % NB
+    active, expert, rows, routes, live = _unit_picks(table, u, M)
+    if active:
+        layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(M, DN, KS, gl.num_warps())
+        mfma: gl.constexpr = layouts[0]
+        dot_a: gl.constexpr = layouts[1]
+        dot_b: gl.constexpr = layouts[2]
+        a_scale_l: gl.constexpr = layouts[3]
+        b_scale_l: gl.constexpr = layouts[4]
+        bk = gl.arange(0, KP, gl.SliceLayout(1, dot_b))[:, None]
+        bn = gl.arange(0, DN, gl.SliceLayout(0, dot_b))[None, :]
+        bsn = gl.arange(0, DN, gl.SliceLayout(1, b_scale_l))[:, None]
+        bsk = gl.arange(0, KS, gl.SliceLayout(0, b_scale_l))[None, :]
+        n_cols = cb * DN + bn
+        n_cols_s = cb * DN + bsn
+        w_off = expert.to(gl.int64) * ops.w2_stride_e
+        s_off = expert.to(gl.int64) * ops.w2s_stride_e
+        K_PACKED: gl.constexpr = INTER // 2
+        NKT: gl.constexpr = (K_PACKED + KP - 1) // KP
+        weights = ()
+        for kt in gl.static_range(NKT):
+            weights += (
+                _direct_mxfp4_load_weight_tile(
+                    kt,
+                    bk,
+                    bsk,
+                    ops.w2,
+                    ops.w2_scale,
+                    w_off,
+                    s_off,
+                    n_cols,
+                    n_cols_s,
+                    ops.w2s_stride_lin,
+                    ops.w2s_stride_nb,
+                    H,
+                    INTER,
+                    H,
+                    K_PACKED,
+                    KP,
+                    KS,
+                    True,
+                ),
+            )
+        # Every up block of every pick's route (a dead place polls the
+        # unit's first pick's, which is live).
+        NBU: gl.constexpr = 2 * INTER // up_n(R)
+        fl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [gl.num_warps(), 1], [1, 0])
+        fs: gl.constexpr = gl.SliceLayout(1, fl)
+        fj = gl.arange(0, M, fs)
+        fr = gl.convert_layout(rows, fs)
+        fk = gl.convert_layout(routes, fs)
+        fv = gl.convert_layout(live, fs)
+        fr = gl.where(fv, fr, gl.sum(gl.where(fj == 0, fr, 0), axis=0))
+        fk = gl.where(fv, fk, gl.sum(gl.where(fj == 0, fk, 0), axis=0))
+        fb = gl.arange(0, triton.next_power_of_2(NBU), gl.SliceLayout(0, fl))[None, :]
+        mb.poll_flags(
+            "hflag",
+            (mb.row_offset(fr) + fk * NBU)[:, None] + gl.minimum(fb, NBU - 1),
+        )
+        gl.barrier()
+        mb.stamp(STAGE, trace.READY)
+        CW: gl.constexpr = INTER // 8 + INTER // 32
+        hb = mb._words("hw").to(gl.pointer_type(gl.uint8), bitcast=True)
+        a_smem, s_smem = _stage_rows(
+            hb,
+            8 * mb.row_offset(rows) + 4 * CW * routes,
+            live,
+            0,
+            4 * (INTER // 8),
+            NKT,
+            INTER // 32,
+            K_PACKED,
+            4,
+        )
+        gate = mb.poll("rt", mb.row_offset(rows) + TOP_K + routes).to(
+            gl.float32, bitcast=True
+        )
+        acc = gl.zeros((M, DN), dtype=gl.float32, layout=mfma)
+        for kt in gl.static_range(NKT):
+            a = a_smem.slice(kt * M, M, 0).load(dot_a)
+            a_s = s_smem.slice(kt * M, M, 0).load(a_scale_l)
+            acc = _direct_mxfp4_mfma(acc, a, weights[kt][0], a_s, weights[kt][1])
+        mb.stamp(STAGE, trace.COMPUTED)
+        # down_stage's rounding of a route: BF16, times the BF16 gate.
+        g = gl.convert_layout(gate.to(gl.bfloat16), gl.SliceLayout(1, mfma))
+        y = acc.to(gl.bfloat16) * g[:, None]
+        words = _row_words(y.to(gl.float32))  # [M, DN / 2]
+        wl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
+        words = gl.convert_layout(words, wl)
+        wc = gl.arange(0, DN // 2, gl.SliceLayout(0, wl))[None, :]
+        wrow = gl.convert_layout(
+            2 * mb.row_offset(rows) + routes * (H // 2), gl.SliceLayout(1, wl)
+        )[:, None]
+        wlive = gl.convert_layout(live, gl.SliceLayout(1, wl))[:, None]
+        mb.store_words("dy", wrow + cb * (DN // 2) + wc, words, mask=wlive)
+        # A flag a pick: its route's DY_N columns cb.
+        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+        flag = gl.convert_layout(mb.row_offset(rows) + routes * NB + cb, lanes)
+        flive = gl.convert_layout(live, lanes)
+        jj = gl.arange(0, M, lanes)
+        indices = ()
+        masks = ()
+        for i in gl.static_range(M):
+            indices += (gl.sum(gl.where(jj == i, flag, 0), axis=0),)
+            masks += (gl.sum(gl.where((jj == i) & flive, 1, 0), axis=0) > 0,)
+        mb.raise_flags("dyflag", indices, masks)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def dcb_stage(mb, task, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
+    """Run task ``task`` of the combine of the expert-major down.
+
+    Columns ``DY_N (task % NB) ..`` of row ``task // NB``: the row's routes'
+    outputs (``dy``) summed in route order in FP32, as :func:`down_stage`
+    sums them, then pushed to every rank as down's routed partial.
+    """
+    mb.stamp(STAGE, trace.START)
+    DN: gl.constexpr = DY_N
+    NB: gl.constexpr = H // DN
+    r = task // NB
+    cb = task % NB
+    mr = mb.row(r)
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    k = gl.arange(0, triton.next_power_of_2(TOP_K), lanes)
+    mr.poll_flags("dyflag", gl.minimum(k, TOP_K - 1) * NB + cb)
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    wl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
+    wr = gl.arange(0, M_DUP, gl.SliceLayout(1, wl))[:, None]
+    wc = gl.arange(0, DN // 2, gl.SliceLayout(0, wl))[None, :]
+    lo = gl.zeros((M_DUP, DN // 2), dtype=gl.float32, layout=wl)
+    hi = gl.zeros((M_DUP, DN // 2), dtype=gl.float32, layout=wl)
+    for q in gl.static_range(TOP_K):
+        got = mr.load_words("dy", q * (H // 2) + cb * (DN // 2) + wc + wr * 0)
+        lo += (got << 16).to(gl.float32, bitcast=True)
+        hi += (got & -65536).to(gl.float32, bitcast=True)
+    mb.stamp(STAGE, trace.COMPUTED)
+    word = (lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+        hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
+    )
     W: gl.constexpr = schedule.world(mb.plan)
     index = RANK * (H // 2) + cb * (DN // 2) + wc + wr * 0
     for q in gl.static_range(W):
