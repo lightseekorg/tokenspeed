@@ -223,7 +223,14 @@ def _random_batch(batch, extends, outputs, width, pool, seed):
 @requires_cuda
 @pytest.mark.parametrize(
     ("batch", "extends", "outputs", "width"),
-    ((9, 0, 0, 4), (12, 5, 3, 3), (6, 6, 6, 1), (1, 0, 0, 1), (200, 70, 70, 5)),
+    (
+        (9, 0, 0, 4),
+        (12, 5, 3, 3),
+        (6, 6, 6, 1),
+        (1, 0, 0, 1),
+        (200, 70, 70, 5),
+        (8, 8, 0, 4),
+    ),
 )
 def test_kernel_matches_the_tensor_path(batch, extends, outputs, width):
     pool = max(64, batch + 2)

@@ -222,7 +222,7 @@ def prepare_decode_tables(
     "prepare_decode_tables",
     name="triton_prepare_decode_tables",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     signatures=format_signatures("tables", "dense", {torch.int32}),
     priority=Priority.PORTABLE,
 )

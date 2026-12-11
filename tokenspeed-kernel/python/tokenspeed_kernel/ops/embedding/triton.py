@@ -1371,7 +1371,7 @@ def _vocab_shard_embedding_kernel(
         format_signature(weight=dense_tensor_format(dtype))
         for dtype in (torch.bfloat16, torch.float16, torch.float32)
     ],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     priority=Priority.PORTABLE,
 )
 def vocab_shard_embedding(
