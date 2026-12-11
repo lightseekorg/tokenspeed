@@ -84,7 +84,7 @@ A 16k-token prefill chunk is unchanged.
 
 For a single-GPU 72-slot verify graph with four query rows per slot,
 `TOKENSPEED_CUBLASLT_TUNED=1` also tunes the 288-row merged BF16 projection
-at startup. See [cuBLASLt projection tuning](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/README.md#startup-tuning-of-cublaslt-projections-nvidia).
+during startup, before CUDA graph capture.
 
 ### GSM8K CI validation
 
