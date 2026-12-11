@@ -2344,6 +2344,16 @@ def _select_store(ptr, values, mask, CACHE: gl.constexpr):
 
 
 @gluon.jit
+def _select_buffer(row, col, mask, CACHE: gl.constexpr):
+    """``row[col]`` by a buffer load (32-bit offsets); a masked lane reads 0."""
+    if CACHE == "":
+        values = gl.amd.cdna4.buffer_load(ptr=row, offsets=col, mask=mask)
+    else:
+        values = gl.amd.cdna4.buffer_load(ptr=row, offsets=col, mask=mask, cache=CACHE)
+    return values
+
+
+@gluon.jit
 def _select_values(row, col, mask, floor, CACHE: gl.constexpr):
     """A row's logits at ``col``: -inf when masked or below ``floor``."""
     values = _select_load(row, col, mask, -float("inf"), CACHE)
@@ -2353,13 +2363,9 @@ def _select_values(row, col, mask, floor, CACHE: gl.constexpr):
 @gluon.jit
 def _select_order_key(values):
     # Monotone map from FP32 to uint32: larger value -> larger key.
-    bits = values.to(gl.uint32, bitcast=True)
-    flip = gl.where(
-        (bits >> 31) != 0,
-        gl.full(bits.shape, 0xFFFFFFFF, gl.uint32, bits.type.layout),
-        gl.full(bits.shape, 0x80000000, gl.uint32, bits.type.layout),
-    )
-    return bits ^ flip
+    # Negative values flip every bit, others only the sign bit.
+    bits = values.to(gl.int32, bitcast=True)
+    return (bits ^ ((bits >> 31) | -0x80000000)).to(gl.uint32, bitcast=True)
 
 
 @gluon.jit
@@ -2437,24 +2443,32 @@ def _select_top_digit_pass(
     # _SELECT_UNROLL vectors of 4 columns a lane: their loads are in flight
     # together before the first is histogrammed.
     LU: gl.constexpr = gl.BlockedLayout([4 * _SELECT_UNROLL], [64], [L.warps_per_cta[0]], [0])  # fmt: skip
-    ones = gl.full([BLOCK * _SELECT_UNROLL], 1, gl.int32, layout=LU)
-    lane = gl.arange(0, BLOCK * _SELECT_UNROLL, layout=LU)
-    for c0 in range(0, width, BLOCK * _SELECT_UNROLL):
-        col = c0 + lane
+    STEP: gl.constexpr = BLOCK * _SELECT_UNROLL
+    ones = gl.full([STEP], 1, gl.int32, layout=LU)
+    lane = gl.arange(0, STEP, layout=LU)
+    # Keys are added unmasked: -inf (and NaN) keys, and those below the floor
+    # as -inf, all land in digits below SINK, which are cleared before the
+    # pivot is chosen. Whole steps need no
+    # column bound; the last partial step reads -inf past the width.
+    full = width // STEP * STEP
+    for c0 in range(0, full, STEP):
+        values = _select_load(row, c0 + lane, None, None, CACHE)
+        key = _select_order_key(gl.where(values >= floor, values, -float("inf")))
+        hist_smem.atomic_scatter_add(ones, (key >> SHIFT).to(gl.int32), axis=0)
+    if full < width:
+        col = full + lane
         # Masking whole 4-column groups keeps the load vectorized when the row
         # capacity is a multiple of four; the tail is masked by value.
-        group = (c0 + (lane // 4) * 4) if VEC else col
+        group = (full + (lane // 4) * 4) if VEC else col
         values = _select_values(row, col, group < width, floor, CACHE)
         values = gl.where(col < width, values, -float("inf"))
         key = _select_order_key(values)
-        hist_smem.atomic_scatter_add(
-            ones,
-            (key >> SHIFT).to(gl.int32),
-            axis=0,
-            mask=values > -float("inf"),
-        )
+        hist_smem.atomic_scatter_add(ones, (key >> SHIFT).to(gl.int32), axis=0)
     gl.barrier()
-    hist = hist_smem.load(LBIN)
+    # The order key of -inf is 0x007FFFFF: digits below SINK hold only -inf
+    # and NaN keys.
+    SINK: gl.constexpr = (0x007FFFFF >> SHIFT) + 1
+    hist = gl.where(d < SINK, 0, hist_smem.load(LBIN))
     remaining = gl.minimum(take, gl.sum(hist, 0))
     at_or_above = gl.cumsum(hist, 0, reverse=True)
     pick = gl.maximum(gl.sum((at_or_above >= remaining).to(gl.int32), 0) - 1, 0)
@@ -2761,10 +2775,12 @@ def select_program(
     for c0 in range(0, seg, SEGMENT):
         col = start + c0 + lane
         group = (start + c0 + (lane // 4) * 4) if VEC else col
-        values = _select_values(row, col, group < end, floor, CACHE)
-        values = gl.where(col < end, values, -float("inf"))
+        # A masked lane reads 0; the column bound masks its hit.
+        values = _select_buffer(row, col, group < end, CACHE)
         key = _select_order_key(values)
-        hit = (values > -float("inf")) & ((key >> shift) >= prefix)
+        # A -inf key never reaches the pivot digit (its digits are cleared in
+        # the first pass), so the column bound and the floor mask a hit.
+        hit = (col < end) & (values >= floor) & ((key >> shift) >= prefix)
         h = hit.to(gl.int32)
         slot = found[:, None] + gl.cumsum(h, 1) - h
         hit = hit & (slot < CAPACITY)
@@ -2786,10 +2802,10 @@ def select_program(
         for c0 in range(0, seg, SEGMENT):
             col = start + c0 + lane
             group = (start + c0 + (lane // 4) * 4) if VEC else col
-            values = _select_values(row, col, group < end, floor, CACHE)
-            values = gl.where(col < end, values, -float("inf"))
+            # A masked lane reads 0; the column bound masks its hit.
+            values = _select_buffer(row, col, group < end, CACHE)
             key = _select_order_key(values)
-            hit = (values > -float("inf")) & ((key >> shift) >= prefix)
+            hit = (col < end) & (values >= floor) & ((key >> shift) >= prefix)
             h = hit.to(gl.int32)
             slot = gl.reshape(
                 gl.where(hit, written + gl.cumsum(h, 1) - h, dump),
