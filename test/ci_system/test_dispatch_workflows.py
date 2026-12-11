@@ -471,7 +471,7 @@ def test_kernel_ut_tasks_cover_every_test_once_per_runner():
         "b200-1gpu",
         "gb200-1gpu",
         "b300-1gpu",
-        "amd-mi35x-1gpu-test",
+        "amd-mi355-1gpu",
     }
     for label in labels:
         executions = Counter()

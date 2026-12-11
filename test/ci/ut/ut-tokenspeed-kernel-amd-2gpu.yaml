@@ -31,7 +31,7 @@ ignore_changes:
 changed_paths: true
 runner:
   labels:
-    - amd-mi35x-2gpu-test
+    - amd-mi355-2gpu
 env:
   CI: "true"
 install:
