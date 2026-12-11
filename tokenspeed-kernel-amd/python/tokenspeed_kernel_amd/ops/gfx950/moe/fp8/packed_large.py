@@ -437,7 +437,10 @@ def _packed_large_product(
             value = gate * (1.0 / (1.0 + gl.extra.libdevice.exp(-gate))) * up
         else:
             rows = pid_m * 64 + repeat * 16 + gl.arange(0, 16, row_layout)
-            weight = gl.load(sorted_weights_ptr + rows, rows < em, other=0.0)
+            if not USE_NT and K == 512 and N == 4096 and pid_m * 64 + 64 <= em:
+                weight = gl.amd.cdna4.buffer_load(sorted_weights_ptr, rows)
+            else:
+                weight = gl.load(sorted_weights_ptr + rows, rows < em, other=0.0)
             value = gate_accs[repeat] * weight[:, None]
         values += (value,)
     value = gl.join(gl.join(values[0], values[1]), gl.join(values[2], values[3]))

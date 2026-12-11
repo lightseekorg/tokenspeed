@@ -573,8 +573,11 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
         }
 
 
+@pytest.mark.parametrize("use_nt", [False, True])
 @pytest.mark.parametrize("route_rows", [65, 127])
-def test_packed_large_stage2_partial_route_storage(route_rows: int) -> None:
+def test_packed_large_stage2_partial_route_storage(
+    route_rows: int, use_nt: bool
+) -> None:
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_large import (
         gluon_fp8_packed_large_stage2_gfx950,
     )
@@ -600,17 +603,31 @@ def test_packed_large_stage2_partial_route_storage(route_rows: int) -> None:
         device="cuda",
         dtype=torch.float32,
     )
-    token_ids = torch.arange(route_rows, device="cuda", dtype=torch.int32)
-    route_weights = ((token_ids % 16 + 1) / 16.0).to(torch.float32)
+    # Every routed row uses a different weight, including across M16 repeats.
+    token_ids = torch.arange(route_rows, device="cuda", dtype=torch.int32).roll(17)
+    # Invalid destinations remain masked even when their route weights are nonzero.
+    token_ids[3] = tokens
+    token_ids[route_rows // 2] = tokens + 3
+    live = token_ids < tokens
+    route_weights = (
+        torch.arange(route_rows, device="cuda", dtype=torch.float32) + 1
+    ) / 128.0
     experts = torch.zeros(2, device="cuda", dtype=torch.int32)
     expected = torch.zeros((tokens, output_dim), device="cuda", dtype=torch.bfloat16)
     # The only nonzero contribution per token is 512 * 0.125 * 0.0625 * weight.
-    expected[:route_rows].copy_((4.0 * route_weights)[:, None].expand(-1, output_dim))
+    expected[token_ids[live].long()] = (
+        (4.0 * route_weights[live])[:, None].expand(-1, output_dim).to(expected.dtype)
+    )
 
     def run(storage_rows: int) -> torch.Tensor:
         ids = torch.full((storage_rows,), tokens, device="cuda", dtype=torch.int32)
         ids[:route_rows].copy_(token_ids)
-        scales = torch.zeros(storage_rows, device="cuda", dtype=torch.float32)
+        prefix = int(route_rows == 65 and not use_nt)
+        scales = torch.zeros(storage_rows + prefix, device="cuda", dtype=torch.float32)[
+            prefix:
+        ]
+        if prefix:
+            assert scales.data_ptr() % 16 == 4
         scales[:route_rows].copy_(route_weights)
         valid = torch.tensor([storage_rows], device="cuda", dtype=torch.int32)
         output = torch.zeros_like(expected)
@@ -629,7 +646,7 @@ def test_packed_large_stage2_partial_route_storage(route_rows: int) -> None:
             K=input_dim,
             N=output_dim,
             TOPK=topk,
-            USE_NT=False,
+            USE_NT=use_nt,
             num_warps=4,
             num_stages=1,
         )
