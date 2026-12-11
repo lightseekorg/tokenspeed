@@ -331,6 +331,63 @@ def test_gate_keeps_fused_call_for_split_k_unaligned_k_and_extras() -> None:
 
 
 @requires_down
+def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
+    from tokenspeed_kernel.ops.moe import flashinfer as moe_flashinfer
+    from tokenspeed_kernel.ops.moe._cute_dsl import mxfp4_down
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
+        fc2_tile_configs,
+    )
+
+    w = _weights()
+    device = torch.cuda.current_device()
+    situ = moe_flashinfer.ActivationType.Situ
+    # Start from no compiled variant, as a fresh server does.
+    mxfp4_down._compiled.cache_clear()
+    with kernel_warmup(enabled=True), torch.no_grad():
+        _apply(w, *_routes(16, 3))
+    variants = {}
+    for tile_n in (8, 16, 32, 64):
+        candidates = moe_flashinfer._mxfp4_down_candidates(w, HIDDEN, tile_n, situ)
+        for config in fc2_tile_configs(tile_n, device):
+            kernel = moe_flashinfer._mxfp4_down_kernel(
+                candidates, w, HIDDEN, tile_n, config, device
+            )
+            if kernel is not None:
+                variants[(tile_n, kernel.mma_k)] = kernel
+    assert {tile_n for tile_n, _ in variants} == {8, 16, 32, 64}, variants
+    num_tiles = 5
+    with assert_no_cute_compile():
+        for (tile_n, mma_k), kernel in variants.items():
+            rows = num_tiles * tile_n
+            x = torch.zeros(rows, ISPP, dtype=torch.float8_e4m3fn, device="cuda")
+            scales = torch.full(
+                (rows * ISPP // 32,), 127, dtype=torch.uint8, device="cuda"
+            )
+            experts, limits = _route_tables(tile_n, num_tiles, NUM_EXPERTS, tile_n)
+            out = torch.empty(
+                max(rows, -(-128 * 1024 // (2 * HIDDEN))),
+                HIDDEN,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            kernel.down(
+                x,
+                scales,
+                w.w2_weight,
+                w.w2_weight_scale.view(torch.uint8),
+                experts,
+                limits,
+                torch.tensor([num_tiles], dtype=torch.int32, device="cuda"),
+                out,
+                tile_n=tile_n,
+                mma_k=mma_k,
+                enable_pdl=True,
+            )
+    torch.cuda.synchronize()
+
+
+@requires_down
 @pytest.mark.parametrize("mma_k", [32, 64])
 def test_down_row_counts_reuse_one_compile(mma_k: int) -> None:
     if mma_k == 64 and torch.cuda.get_device_capability() != (10, 7):

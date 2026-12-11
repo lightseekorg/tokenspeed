@@ -29,7 +29,11 @@ from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_autotuning
+from tokenspeed_kernel.ops.tuning import (
+    get_autotune_max_num_tokens,
+    is_autotuning,
+    is_warming_up,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -2020,6 +2024,7 @@ if platform.is_nvidia:
     )
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
         fc2_config,
+        fc2_tile_configs,
         launch_mxfp4_situ_fc1,
         situ_workspace_bytes,
     )
@@ -2653,6 +2658,52 @@ if platform.is_nvidia:
             if spec_matches_traits(spec, traits)
         ]
 
+    @dataclasses.dataclass(frozen=True)
+    class _Mxfp4DownKernel:
+        """A registered down kernel and the MMA K it issues for one FC2 config."""
+
+        down: Callable
+        mma_k: int
+
+    def _mxfp4_down_kernel(
+        candidates: list[KernelSpec],
+        w: torch.nn.Module,
+        hidden: int,
+        tile_n: int,
+        fc2_config_index: int,
+        device_index: int,
+    ) -> _Mxfp4DownKernel | None:
+        """Select the down kernel that reproduces one trtllm-gen FC2 config, if any.
+
+        Args:
+            candidates: Specs from ``_mxfp4_down_candidates``.
+            w: The MoE layer with prepared MXFP4 weights.
+            hidden: MoE input width.
+            tile_n: Rows per route tile of the config.
+            fc2_config_index: Batched-GEMM config index of the FC2.
+            device_index: CUDA device of the call.
+
+        Returns:
+            The kernel and its MMA K, or ``None`` when no candidate reproduces it.
+        """
+        fc2 = fc2_config(tile_n, fc2_config_index, device_index)
+        traits = {
+            "route_tile": tile_n,
+            "ispp": w.intermediate_size_per_partition,
+            "hidden": hidden,
+            "block_scale_layout": fc2.input_scale_layout,
+            "mma_k": fc2.mma_k,
+            "k_slices": fc2.k_slices,
+        }
+        if not any(spec_matches_traits(spec, traits) for spec in candidates):
+            return None
+        return _Mxfp4DownKernel(
+            down=select_kernel(
+                "moe", "mxfp4_down", _MXFP4_DOWN_SIGNATURE, traits=traits
+            ),
+            mma_k=fc2.mma_k,
+        )
+
     def _mxfp4_down_plan(
         candidates: list[KernelSpec],
         w: torch.nn.Module,
@@ -2676,24 +2727,86 @@ if platform.is_nvidia:
         """
         if not candidates or configs is None or configs.tile_n != tile_n:
             return None
-        fc2 = fc2_config(tile_n, configs.fc2_config, device_index)
-        traits = {
-            "route_tile": tile_n,
-            "ispp": w.intermediate_size_per_partition,
-            "hidden": hidden,
-            "block_scale_layout": fc2.input_scale_layout,
-            "mma_k": fc2.mma_k,
-            "k_slices": fc2.k_slices,
-        }
-        if not any(spec_matches_traits(spec, traits) for spec in candidates):
+        kernel = _mxfp4_down_kernel(
+            candidates, w, hidden, tile_n, configs.fc2_config, device_index
+        )
+        if kernel is None:
             return None
         return _Mxfp4DownPlan(
-            down=select_kernel(
-                "moe", "mxfp4_down", _MXFP4_DOWN_SIGNATURE, traits=traits
-            ),
-            fc1_config=configs.fc1_config,
-            mma_k=fc2.mma_k,
+            down=kernel.down, fc1_config=configs.fc1_config, mma_k=kernel.mma_k
         )
+
+    def _warm_mxfp4_down(
+        w: torch.nn.Module,
+        hidden: int,
+        activation_type: int,
+        enable_pdl: bool,
+        device: torch.device,
+    ) -> int:
+        """Compile every down kernel variant this layer can select, at startup.
+
+        The split path needs a routing slot, which the startup warm-up forward
+        may not allocate, and its first launch of a route tile or MMA K would
+        otherwise compile on the serving thread. Each variant some trtllm-gen
+        FC2 config of a registered route tile maps to launches once on zero
+        route tiles, which compiles it and does no work.
+
+        Args:
+            w: The MoE layer with prepared MXFP4 weights.
+            hidden: MoE input width.
+            activation_type: FlashInfer activation type of the layer.
+            enable_pdl: The PDL setting serving launches with.
+            device: CUDA device of the layer.
+
+        Returns:
+            Variants launched.
+        """
+        specs = KernelRegistry.get().get_for_operator(
+            "moe",
+            "mxfp4_down",
+            platform=current_platform(),
+            format_signature=_MXFP4_DOWN_SIGNATURE,
+        )
+        tiles = sorted({t for spec in specs for t in spec.traits["route_tile"]})
+        variants = {}
+        for tile_n in tiles:
+            candidates = _mxfp4_down_candidates(w, hidden, tile_n, activation_type)
+            if not candidates:
+                continue
+            for config in fc2_tile_configs(tile_n, device.index):
+                kernel = _mxfp4_down_kernel(
+                    candidates, w, hidden, tile_n, config, device.index
+                )
+                if kernel is not None:
+                    variants[(tile_n, kernel.mma_k)] = kernel
+        if not variants:
+            return 0
+        k = w.intermediate_size_per_partition
+        # A whole tile of each width; TMA boxes may touch the first 128 KiB of either operand.
+        rows = max(max(tile_n for tile_n, _ in variants), -(-128 * 1024 // k))
+        x = torch.zeros(rows, k, dtype=torch.float8_e4m3fn, device=device)
+        x_scale = torch.zeros(
+            -(-rows // 128) * 128 * k // 32, dtype=torch.uint8, device=device
+        )
+        out = x.new_empty(
+            (max(rows, -(-128 * 1024 // (2 * hidden))), hidden), dtype=torch.bfloat16
+        )
+        no_tiles = torch.zeros(1, dtype=torch.int32, device=device)
+        for (tile_n, mma_k), kernel in variants.items():
+            kernel.down(
+                x,
+                x_scale,
+                w.w2_weight,
+                w.w2_weight_scale.view(torch.uint8),
+                no_tiles,
+                no_tiles,
+                no_tiles,
+                out,
+                tile_n=tile_n,
+                mma_k=mma_k,
+                enable_pdl=enable_pdl,
+            )
+        return len(variants)
 
     def _mxfp4_situ_down(
         w: torch.nn.Module,
@@ -2840,6 +2953,9 @@ if platform.is_nvidia:
         do_finalize: bool,
         routing_metadata: TrtllmMoERoutingMetadataSlot | None,
     ):
+        # Any SiTU call of the startup warm-up, so serving never compiles the split path's FC2.
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            _warm_mxfp4_down(w, x.shape[1], ActivationType.Situ, enable_pdl, x.device)
         if topk_weights is not None:
             return _call_mxfp4_routed_moe(
                 w,

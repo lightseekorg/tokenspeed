@@ -113,6 +113,21 @@ def fc2_config(tile: int, config: int, device_index: int) -> Fc2Config:
 
 
 @cache
+def fc2_tile_configs(tile: int, device_index: int) -> tuple[int, ...]:
+    """List every trtllm-gen MXFP4 FC2 config of a route tile, whatever the call shape.
+
+    Args:
+        tile: Route tile rows.
+        device_index: CUDA device the configs run on.
+
+    Returns:
+        Their batched-GEMM config indices.
+    """
+    module = load_mxfp4_situ_fc1_module(torch.device("cuda", device_index))
+    return tuple(int(config) for config in module.mxfp4_tile_configs(2, tile))
+
+
+@cache
 def gemm_config_name(config: int, device_index: int) -> str:
     """Name the kernel function of a batched-GEMM config.
 
