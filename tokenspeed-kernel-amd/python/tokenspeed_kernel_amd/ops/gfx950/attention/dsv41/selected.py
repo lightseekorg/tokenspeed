@@ -198,7 +198,6 @@ def _dequant_global_rows(values, scales):
 
 @gluon.jit
 def _attend_tile(
-    kv,
     kv_shared,
     valid_rows,
     q_dot,
@@ -215,14 +214,13 @@ def _attend_tile(
     TILE_K: gl.constexpr,
     MFMA_LAYOUT: gl.constexpr,
 ):
-    """Fold one dequantized BF16 tile [TILE_K, 512] into the softmax."""
+    """Fold the dequantized BF16 tile [TILE_K, 512] in kv_shared into the softmax."""
     k_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=MFMA_LAYOUT, k_width=8
     )
     p_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=MFMA_LAYOUT, k_width=8
     )
-    kv_shared.store(kv)
     v_dot = kv_shared.load(k_dot_layout)
     if active:
         k_dot = kv_shared.permute([1, 0]).load(k_dot_layout)
@@ -572,12 +570,13 @@ def gluon_dsv41_selected_attention_gfx950(
                     TILE_K,
                     score_row_layout,
                 )
+                kv_shared.store(_dequant_swa_rows(s_values, s_scales))
+                # The next rows load once this tile is in LDS, so they do not
+                # overlap the BF16 tile in registers.
                 n_values, n_scales = _load_swa_rows(
                     swa_cache, n_slot, n_valid, swa_page_stride, swa_raw_layout
                 )
-                kv = _dequant_swa_rows(s_values, s_scales)
                 max_value, denominator, accumulator, row_sum, row_count = _attend_tile(
-                    kv,
                     kv_shared,
                     s_score,
                     q_dot,
@@ -634,6 +633,7 @@ def gluon_dsv41_selected_attention_gfx950(
                         TILE_K,
                         score_row_layout,
                     )
+                    kv_shared.store(_dequant_global_rows(g_values, g_scales))
                     n_values, n_scales = _load_global_rows(
                         global_cache,
                         n_slot,
@@ -641,10 +641,8 @@ def gluon_dsv41_selected_attention_gfx950(
                         global_page_stride,
                         global_raw_layout,
                     )
-                    kv = _dequant_global_rows(g_values, g_scales)
                     max_value, denominator, accumulator, row_sum, row_count = (
                         _attend_tile(
-                            kv,
                             kv_shared,
                             g_score,
                             q_dot,
