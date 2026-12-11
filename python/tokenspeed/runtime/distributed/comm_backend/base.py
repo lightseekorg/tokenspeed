@@ -378,6 +378,15 @@ class CommBackend(ABC):
 
         return False
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether ``all_reduce_mhc_post`` fuses a producer output shaped like ``x``.
+
+        Selects fusion before the producer runs: ``x`` describes the
+        anticipated [T, H] BF16 output in producer-direct memory. Depends on
+        the spec, the group and prepared state only, so every rank agrees.
+        """
+        return False
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,

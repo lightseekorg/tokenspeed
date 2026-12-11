@@ -545,6 +545,21 @@ class IrisBackend(CommBackend):
             max_bytes=max_bytes,
         )
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether the prepared Lamport two-shot fuses the mHC post for this spec.
+
+        The fused pull is slower than the pull and a separate post, so only
+        the Lamport two-shot is admitted.
+        """
+        if not current_platform().is_cdna4:
+            return False
+        state = self.state(group, x.dtype)
+        return (
+            state is not None
+            and state.lamport_mhc_post_serves(tuple(x.shape))
+            and self.can_acquire_all_reduce_outputs((tuple(x.shape),), x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,

@@ -470,6 +470,16 @@ def all_reduce_mhc_norm(
     )
 
 
+def supports_all_reduce_mhc_post(x: torch.Tensor, group: Group) -> bool:
+    """Select all_reduce_mhc_post before scheduling the producer's all-reduce.
+
+    ``x`` describes the producer's anticipated [T, H] output. When this
+    returns True, the producer writes into ``acquire_all_reduce_outputs``
+    memory and leaves the reduction to its consumer's ``all_reduce_mhc_post``.
+    """
+    return get_global_backend().supports_all_reduce_mhc_post(x, group)
+
+
 def all_reduce_mhc_post(
     tensor: torch.Tensor,
     residual: torch.Tensor,

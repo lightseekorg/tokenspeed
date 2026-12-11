@@ -570,6 +570,19 @@ class AutoBackend(CommBackend):
             x, residual, post, comb, pre, weight, eps, group
         )
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Admit Iris's fused all-reduce and mHC post where all_reduce_mhc_post runs it."""
+        return (
+            current_platform().is_amd
+            and not self._batch_invariant_collectives()
+            and not self._force_deterministic_rsag()
+            and self.route(Collective.ALL_REDUCE, x, group) is Route.TIERED
+            and not self._trtllm_ar.has_trtllm_ar(group)
+            and not self._group_spans_nodes(group)
+            and self._iris_reaches(group)
+            and self._iris.supports_all_reduce_mhc_post(x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
