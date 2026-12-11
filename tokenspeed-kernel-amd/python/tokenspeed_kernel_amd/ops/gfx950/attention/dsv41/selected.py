@@ -303,9 +303,9 @@ def _softmax_pv(
     reduced once after the last tile, so a tile needs no cross-wave sum.
 
     Returns:
-        (next_max, partial_sum, acc0, acc1, acc2, acc3): the running row max
-        in the scaled base-2 domain, the updated per-lane partial sum, and the
-        four output accumulators, one per 128-dim chunk i of the V tile (the
+        A tuple (next_max, partial_sum, acc0, acc1, acc2, acc3) of the running
+        row max in the scaled base-2 domain, the updated per-lane partial sum,
+        and the four output accumulators, one per 128-dim chunk i of the V tile (the
         head dims of _rope_chunk), each rescaled by the change of the running
         max and then updated with this tile's P.V.
     """
