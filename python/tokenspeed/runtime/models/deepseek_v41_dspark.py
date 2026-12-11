@@ -59,6 +59,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     _merged,
     _norm,
     _replicated,
+    _use_ascend_fp32_vocab_projection,
     _v41_hc_input,
     v41_hc_pre,
     v41_mxfp8_config,
@@ -134,6 +135,11 @@ class _WindowAttention:
         return True
 
     @property
+    def supports_canonical_fused_decode(self) -> bool:
+        # The draft supplies a BF16 window to the workspace attention kernel.
+        return True
+
+    @property
     def supports_fused_prefill(self) -> bool:
         # The drafter runs its window attention as decode rows only, and
         # forward_v41 below serves the fused path for decode alone. Declaring
@@ -148,7 +154,7 @@ class _WindowAttention:
         the target writes its own SWA rows.
         """
         batch, block = self.history_slots.shape[0], self.block_size
-        if swa.is_cuda and swa.shape[-1] == 512:
+        if swa.device.type in ("cuda", "npu") and swa.shape[-1] == 512:
             return dsv41.dspark_workspace(
                 swa,
                 swa_norm_weight,
@@ -297,7 +303,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 f"{tuple(head.shape)} {head.dtype} for {hidden_states.dtype}."
             )
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-        if flat.is_cuda and current_platform().is_cdna5:
+        if _use_ascend_fp32_vocab_projection(head) or (
+            flat.is_cuda and current_platform().is_cdna5
+        ):
             logits = dsv4_linear_fp32(flat, head, override=None, solution=None)
         elif flat.is_cuda:
             # dsv4_linear_fp32's NVIDIA kernels are router GEMMs sized for
@@ -432,14 +440,19 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         for stage, layer in enumerate(self.layers):
             window = cache_pool.dspark_kv(stage)
             stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
-            if kv.is_cuda and head_dim == 512:
-                layer.attn.rotary_emb._prepare_cache(kv.device)
+            if kv.device.type in ("cuda", "npu") and head_dim == 512:
+                rotary = layer.attn.rotary_emb
+                if kv.device.type == "npu":
+                    rope_table = rotary.prepare_prefill_table(kv.device)
+                else:
+                    rotary._prepare_cache(kv.device)
+                    rope_table = rotary.cos_sin_cache
                 dsv41.dspark_rows(
                     stage_kv,
                     layer.attn.kv_norm.weight,
                     layer.attn.kv_norm.variance_epsilon,
                     positions,
-                    layer.attn.rotary_emb.cos_sin_cache,
+                    rope_table,
                     window,
                     slots,
                     None,
@@ -468,6 +481,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         confidence head; the returned drafting features remain normalized.
         """
         batch = bonus_token_ids.numel()
+        block_size = ctx.output_layout.decode_width
+        if not 1 <= block_size <= self.block_size:
+            raise ValueError("DSpark proposal count exceeds the trained block")
         # Every stage's window field shares the SWA page geometry, so the
         # history addressing and the workspace selection are built once.
         ids, positions, pre_mix, request_indices, page, row, indices = (
@@ -478,10 +494,16 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 self.noise_token_id,
                 cache_pool.dspark_kv(0).shape[1],
                 self.config.hc_mult,
-                self.block_size,
+                block_size,
             )
         )
         selection = _WindowSelection(page, row, indices)
+        gate_rows = None
+        if self.random_decode_gate:
+            # Short windows have trailing padding. A live window contains its
+            # anchor, whereas a filler request has no valid slot at all.
+            valid = (history_slots >= 0).any(dim=1).repeat_interleave(block_size)
+            gate_rows = self._make_gate_rows(valid, random=True)
         h = self.embed_tokens(ids)
         h = h[:, None, :].repeat(1, self.config.hc_mult, 1)
         pending_post = None
@@ -490,7 +512,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 positions,
                 cache_pool.dspark_kv(stage),
                 history_slots,
-                self.block_size,
+                block_size,
                 selection,
                 request_indices,
             )
@@ -505,15 +527,14 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 capture_input=False,
                 # The draft has no Engram layers.
                 engram_prefetch=None,
+                **({"gate_rows": gate_rows} if gate_rows is not None else {}),
             )
         if pending_post is not None:
             h = pending_post.finish(h)
         if confidence_hidden_out is None:
-            return _v41_hc_input(h, pre_mix, self.norm).reshape(
-                batch, self.block_size, -1
-            )
+            return _v41_hc_input(h, pre_mix, self.norm).reshape(batch, block_size, -1)
         combined = v41_hc_pre(h, pre_mix)
-        features = combined.reshape(batch, self.block_size, -1)
+        features = combined.reshape(batch, block_size, -1)
         if (
             confidence_hidden_out.shape != features.shape
             or confidence_hidden_out.dtype != combined.dtype
@@ -521,7 +542,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         ):
             raise ValueError("DSpark confidence capture must match pre-norm features")
         confidence_hidden_out.copy_(features)
-        return _norm(combined, self.norm).reshape(batch, self.block_size, -1)
+        return _norm(combined, self.norm).reshape(batch, block_size, -1)
 
     def confidence_logits(
         self, hidden_before_norm: torch.Tensor, previous_token_ids: torch.Tensor
@@ -536,8 +557,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         """
         if (
             hidden_before_norm.ndim != 3
-            or hidden_before_norm.shape[1:]
-            != (self.block_size, self.config.hidden_size)
+            or not 1 <= hidden_before_norm.shape[1] <= self.block_size
+            or hidden_before_norm.shape[2] != self.config.hidden_size
             or previous_token_ids.shape != hidden_before_norm.shape[:2]
             or previous_token_ids.dtype not in (torch.int32, torch.int64)
             or previous_token_ids.device != hidden_before_norm.device

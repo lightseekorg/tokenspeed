@@ -433,6 +433,9 @@ class Envs:
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
     TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.

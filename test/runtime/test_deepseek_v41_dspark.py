@@ -610,13 +610,14 @@ def test_window_attention_kernel_matches_reference():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "sampled,hidden_size",
+    "sampled,hidden_size,proposal_count",
     [
-        pytest.param(False, 256, id="greedy"),
-        pytest.param(False, 5120, id="packed-mhc"),
+        pytest.param(False, 256, 3, id="greedy-three-proposals"),
+        pytest.param(False, 5120, 5, id="packed-mhc"),
         pytest.param(
             True,
             256,
+            5,
             id="sampled",
             marks=pytest.mark.skipif(
                 not (torch.cuda.is_available() and current_platform().is_hopper_plus),
@@ -625,7 +626,9 @@ def test_window_attention_kernel_matches_reference():
         ),
     ],
 )
-def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_size):
+def test_draft_forward_graph_and_context_seeding(
+    monkeypatch, sampled, hidden_size, proposal_count
+):
     if hidden_size == 5120:
         _require_packed_mhc()
         monkeypatch.setitem(global_server_args_dict, "layer_boundary_norm", "unfused")
@@ -705,12 +708,12 @@ def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_si
     starts = torch.tensor([4, 4], device="cuda:0")
     history = torch.empty(2, 128, dtype=torch.int32, device="cuda:0")
     history.copy_(_history_slots(starts, 128, 64))
-    ctx = _ctx(None, 10, ForwardMode.DECODE)
+    ctx = _ctx(None, 2 * proposal_count, ForwardMode.DECODE)
     ctx.bs, ctx.num_extends = 2, 0
-    ctx.output_layout = ForwardOutputLayout(0, 0, 2, 5)
+    ctx.output_layout = ForwardOutputLayout(0, 0, 2, proposal_count)
 
     confidence_features = torch.empty(
-        2, model.block_size, config.hidden_size, dtype=torch.bfloat16, device="cuda:0"
+        2, proposal_count, config.hidden_size, dtype=torch.bfloat16, device="cuda:0"
     )
 
     def forward():
@@ -1352,6 +1355,40 @@ def test_reference_draft_architecture():
 
 
 class TestDSparkBaseLogits:
+    @pytest.mark.skipif(
+        not current_platform().is_ascend_950, reason="requires Ascend 950"
+    )
+    def test_ascend_draft_reads_shared_bf16_head_and_emits_fp32(self):
+        pytest.importorskip("deep_gemm")
+        model = object.__new__(DeepseekV41DSparkModel)
+        # n=8192 covers a vocabulary shard and makes a full FP32 head copy observable.
+        rows, width, vocab = 24, 5120, 8192
+        gen = torch.Generator().manual_seed(854)
+        x = torch.randn((rows, width), generator=gen).bfloat16()
+        w = torch.randn((vocab, width), generator=gen).bfloat16()
+        hidden, head = x.npu().reshape(8, 3, width), w.npu()
+        model.local_base_logits(hidden, head)
+        torch.npu.synchronize()
+        torch.npu.reset_peak_memory_stats()
+        before = torch.npu.memory_allocated()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            logits = model.local_base_logits(hidden, head)
+        assert torch.npu.max_memory_allocated() - before < head.numel() * 4
+        assert logits.dtype == torch.float32
+        assert logits.shape == (8, 3, vocab)
+        for sign in (1, -1):
+            if sign == -1:
+                head.neg_()
+            graph.replay()
+            expected = x.float() @ w[:32].float().T * sign
+            torch.testing.assert_close(
+                logits[:, :, :32].cpu().reshape_as(expected),
+                expected,
+                atol=5e-4,
+                rtol=2e-5,
+            )
+
     def test_dspark_base_logits_use_public_fp32_head_math(self):
         model = object.__new__(DeepseekV41DSparkModel)
         hidden = torch.tensor([[[1.0, -2.0]], [[0.5, 4.0]]], dtype=torch.bfloat16)

@@ -105,6 +105,7 @@ __all__ = [
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
     "plan_fp8_projection",
+    "plan_grouped_fp8_output_projection",
     "fp8_projection",
     "grouped_fp8_projection",
     "grouped_fp8_projection_quantize_fp8",
@@ -1684,6 +1685,36 @@ def grouped_bf16_projection_quantize_fp8(
 
 def _fp8_projection_signature():
     return dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype))
+
+
+def plan_grouped_fp8_output_projection(
+    grouped_weight: torch.Tensor, output_weight: torch.Tensor
+) -> KernelPlan:
+    """Select a fused grouped projection, MXFP8 cast and output projection.
+
+    Weights are E4M3 [groups, rank, input_dim] and [hidden_size, groups*rank].
+    The selected kernel takes MXFP8 activations and both prepared scale pairs,
+    and returns BF16 hidden states. Unsupported geometries raise during planning.
+    """
+    groups, rank, width = grouped_weight.shape
+    if output_weight.shape[1] != groups * rank:
+        raise ValueError("Output projection width must equal the grouped output width")
+    return KernelPlan.select(
+        "gemm",
+        "grouped_fp8_output_projection",
+        _fp8_projection_signature(),
+        features=frozenset(),
+        static_traits={
+            "groups": groups,
+            "rank": rank,
+            "width": width,
+            "hidden": output_weight.shape[0],
+        },
+        variable_traits=frozenset(),
+        declared_traits=frozenset(),
+        solution=None,
+        ignore_layout=False,
+    )
 
 
 def plan_fp8_projection(
