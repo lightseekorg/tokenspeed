@@ -400,14 +400,11 @@ def _on_device(monkeypatch, sms, version):
     Kernel selections are cached under the real device, so the spoofed one
     gets empty caches that neither answer from nor outlive the real device's.
     """
-    real = current_platform()
 
     class _Platform:
-        # The real platform reporting another architecture.
+        # The platform fields the window's tile and tensor-core rules read.
         arch_version = version
-
-        def __getattr__(self, name):
-            return getattr(real, name)
+        is_blackwell = version.major == 10
 
     floor = window_kernel._two_per_sm(torch.cuda.current_device())[1]
     monkeypatch.setattr(window_kernel, "current_platform", lambda: _Platform())
