@@ -241,6 +241,12 @@ class SamplingBackend(ABC):
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
     supports_packed_verify_filters: bool = False
+    # Backends that can consume a deferred decode NanGuard logits audit inside
+    # their fused verify-sampling kernel.
+    supports_deferred_nan_audit: bool = False
+    # Backends that can consume zero-copy 3-D untransposed decode logits
+    # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
+    supports_untransposed_logits: bool = False
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True

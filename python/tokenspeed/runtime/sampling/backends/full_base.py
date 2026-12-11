@@ -79,6 +79,11 @@ class FullSamplingBackendBase(PooledSamplingBackend):
             dtype=torch.bfloat16,
             device=config.device,
         )
+        self._has_logit_bias = torch.zeros(
+            (pool_rows,),
+            dtype=torch.uint8,
+            device=config.device,
+        )
         self._min_p_pool = torch.zeros(
             (pool_rows,), dtype=torch.float32, device=config.device
         )
@@ -103,7 +108,9 @@ class FullSamplingBackendBase(PooledSamplingBackend):
 
         bias_map = getattr(sp, "logit_bias", None)
         if not bias_map:
+            self._has_logit_bias[pool_idx].fill_(0)
             return
+        self._has_logit_bias[pool_idx].fill_(1)
         vocab = self._logit_bias.shape[1]
         raw_ids = [int(token_id) for token_id in bias_map]
         assert all(0 <= token_id < vocab for token_id in raw_ids), (

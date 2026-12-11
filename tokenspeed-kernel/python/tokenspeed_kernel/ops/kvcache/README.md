@@ -231,3 +231,9 @@ snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
   colocated RL `pause("kv_cache")` releases staging HBM without CPU backup,
   while static geometry and block-ID metadata remain in
   `named_region("cache_transfer")`.
+
+
+On Ascend 950, monolithic arena clears across groups share one launch.
+A step uploads validated page IDs and per-group field-table addresses, then
+tiles over just those pages on the clearing stream. All offsets are in bytes.
+The arena owns the field tables for the lifetime of its backing allocation.

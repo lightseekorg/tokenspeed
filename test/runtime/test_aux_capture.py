@@ -58,14 +58,13 @@ from tokenspeed.runtime.models.qwen3 import Qwen3ForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.qwen3_5 import (  # noqa: E402
     Qwen3_5AttentionDecoderLayer,
     Qwen3_5ForCausalLM,
+    Qwen3_5ForConditionalGeneration,
     Qwen3_5LinearDecoderLayer,
+    Qwen3_5MoeForCausalLM,
 )
 from tokenspeed.runtime.models.qwen3_moe import Qwen3MoeForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.qwen3_omni import (  # noqa: E402
     Qwen3OmniMoeForConditionalGeneration,
-)
-from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
-    Qwen4ExpForConditionalGeneration,
 )
 
 TP = 2
@@ -403,7 +402,6 @@ def _bare(model_cls):
         Qwen3MoeForCausalLM,
         Qwen3OmniMoeForConditionalGeneration,
         DeepseekV41ForCausalLM,
-        Qwen4ExpForConditionalGeneration,
     ],
 )
 def test_capture_is_refused_where_forward_returns_no_taps(model_cls):
@@ -431,6 +429,24 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm.set_eagle3_layers_to_capture([1, 5])
 
     assert lm.model.layers_to_capture == [2, 6]
+
+
+@pytest.mark.parametrize(
+    "model_cls", [Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM]
+)
+def test_qwen35_refuses_last_layer_ids(model_cls):
+    # Qwen3.5's forward has no post-loop final-norm tap, so an id naming the
+    # last layer would silently yield one tap fewer than the draft expects.
+    lm = _bare(model_cls)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+
+    with pytest.raises(ValueError, match=r"got ids \[3, 4\]"):
+        lm.set_eagle3_layers_to_capture([1, 3, 4])
+    with pytest.raises(ValueError, match=r"invalid ids \[3\]"):
+        lm.set_dflash_layers_to_capture([1, 3])
+
+    lm.set_eagle3_layers_to_capture([0, 2])
+    assert lm.model.layers_to_capture == [1, 3]
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ from tokenspeed_kernel.platform import pdl_enabled
 
 
 @triton.jit(
-    do_not_specialize_on_alignment=["candidates_ptr"],
+    do_not_specialize_on_alignment=["candidates_ptr", "active_mask_ptr"],
     do_not_specialize=[
         "predicts_stride",
         "accept_index_row_stride",
@@ -42,6 +42,7 @@ from tokenspeed_kernel.platform import pdl_enabled
         "candidates_col_stride",
         "target_sampled_stride",
         "row_accept_stride",
+        "active_mask_stride",
     ],
 )
 def _verify_chain_target_sampled_kernel(
@@ -51,6 +52,7 @@ def _verify_chain_target_sampled_kernel(
     candidates_ptr,
     target_sampled_ptr,
     row_accept_ptr,
+    active_mask_ptr,
     predicts_stride,
     accept_index_row_stride,
     accept_index_col_stride,
@@ -59,6 +61,7 @@ def _verify_chain_target_sampled_kernel(
     candidates_col_stride,
     target_sampled_stride,
     row_accept_stride,
+    active_mask_stride,
     NUM_DRAFT_TOKENS: tl.constexpr,
     WRITE_REJECTED_TARGETS: tl.constexpr,
     FROM_ROW_DECISIONS: tl.constexpr,
@@ -70,61 +73,71 @@ def _verify_chain_target_sampled_kernel(
     row = tl.program_id(0).to(tl.int64)
     base = row * NUM_DRAFT_TOKENS
 
-    tl.store(accept_index_ptr + row * accept_index_row_stride, base)
+    enabled = True
+    if active_mask_ptr is not None:
+        enabled = tl.load(active_mask_ptr + row * active_mask_stride)
+    if enabled:
+        tl.store(accept_index_ptr + row * accept_index_row_stride, base)
 
-    active = tl.full((), 1, tl.int32)
-    num_accepted = tl.full((), 0, tl.int32)
-    for i in tl.range(1, NUM_DRAFT_TOKENS):
-        target_id = tl.load(target_sampled_ptr + (base + i - 1) * target_sampled_stride)
+        active = tl.full((), 1, tl.int32)
+        num_accepted = tl.full((), 0, tl.int32)
+        for i in tl.range(1, NUM_DRAFT_TOKENS):
+            target_id = tl.load(
+                target_sampled_ptr + (base + i - 1) * target_sampled_stride
+            )
+            if WRITE_REJECTED_TARGETS:
+                # The Torch greedy reference converts target ids before comparing.
+                target_id = target_id.to(tl.int32)
+            draft_id = tl.load(
+                candidates_ptr + row * candidates_row_stride + i * candidates_col_stride
+            )
+            if FROM_ROW_DECISIONS:
+                # The row decided acceptance itself; an accepted row emits its
+                # draft, a rejected one the token it would stop on.
+                accepted = (
+                    tl.load(row_accept_ptr + (base + i - 1) * row_accept_stride) != 0
+                )
+                match = (active != 0) & accepted
+                target_id = tl.where(accepted, draft_id, target_id)
+            else:
+                match = (active != 0) & (draft_id == target_id)
+
+            if WRITE_REJECTED_TARGETS:
+                tl.store(predicts_ptr + (base + i - 1) * predicts_stride, target_id)
+                tl.store(
+                    accept_index_ptr
+                    + row * accept_index_row_stride
+                    + i * accept_index_col_stride,
+                    tl.where(match, base + i, -1),
+                )
+            else:
+                tl.store(
+                    predicts_ptr + (base + i - 1) * predicts_stride,
+                    target_id,
+                    mask=match,
+                )
+                tl.store(
+                    accept_index_ptr
+                    + row * accept_index_row_stride
+                    + i * accept_index_col_stride,
+                    base + i,
+                    mask=match,
+                )
+
+            num_accepted = tl.where(match, i, num_accepted)
+            active = tl.where(match, 1, 0)
+
         if WRITE_REJECTED_TARGETS:
-            # The Torch greedy reference converts target ids before comparing.
-            target_id = target_id.to(tl.int32)
-        draft_id = tl.load(
-            candidates_ptr + row * candidates_row_stride + i * candidates_col_stride
+            last = base + NUM_DRAFT_TOKENS - 1
+            tl.store(
+                predicts_ptr + last * predicts_stride,
+                tl.load(target_sampled_ptr + last * target_sampled_stride),
+            )
+        final_id = tl.load(
+            target_sampled_ptr + (base + num_accepted) * target_sampled_stride
         )
-        if FROM_ROW_DECISIONS:
-            # The row decided acceptance itself; an accepted row emits its
-            # draft, a rejected one the token it would stop on.
-            accepted = tl.load(row_accept_ptr + (base + i - 1) * row_accept_stride) != 0
-            match = (active != 0) & accepted
-            target_id = tl.where(accepted, draft_id, target_id)
-        else:
-            match = (active != 0) & (draft_id == target_id)
-
-        if WRITE_REJECTED_TARGETS:
-            tl.store(predicts_ptr + (base + i - 1) * predicts_stride, target_id)
-            tl.store(
-                accept_index_ptr
-                + row * accept_index_row_stride
-                + i * accept_index_col_stride,
-                tl.where(match, base + i, -1),
-            )
-        else:
-            tl.store(
-                predicts_ptr + (base + i - 1) * predicts_stride, target_id, mask=match
-            )
-            tl.store(
-                accept_index_ptr
-                + row * accept_index_row_stride
-                + i * accept_index_col_stride,
-                base + i,
-                mask=match,
-            )
-
-        num_accepted = tl.where(match, i, num_accepted)
-        active = tl.where(match, 1, 0)
-
-    if WRITE_REJECTED_TARGETS:
-        last = base + NUM_DRAFT_TOKENS - 1
-        tl.store(
-            predicts_ptr + last * predicts_stride,
-            tl.load(target_sampled_ptr + last * target_sampled_stride),
-        )
-    final_id = tl.load(
-        target_sampled_ptr + (base + num_accepted) * target_sampled_stride
-    )
-    tl.store(accept_token_num_ptr + row * accept_token_num_stride, num_accepted)
-    tl.store(predicts_ptr + (base + num_accepted) * predicts_stride, final_id)
+        tl.store(accept_token_num_ptr + row * accept_token_num_stride, num_accepted)
+        tl.store(predicts_ptr + (base + num_accepted) * predicts_stride, final_id)
 
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -192,6 +205,7 @@ def verify_chain_target_sampled(
     target_sampled: torch.Tensor,
     *,
     write_rejected_targets: bool,
+    active_mask: torch.Tensor | None = None,
     enable_pdl: bool | None = None,
 ) -> None:
     """Verify a chain against target token ids, with an explicit output policy.
@@ -207,6 +221,8 @@ def verify_chain_target_sampled(
             after the same int32 conversion, and fills rejected indices with -1,
             matching the Torch greedy reference. False preserves rejected token
             and index tails, so accept_index must be -1-filled on entry.
+        active_mask: Optional bool [batch] mask on the same device. False rows
+            leave every output unchanged. None verifies every request.
         enable_pdl: Override the platform PDL setting when supplied.
 
     Returns:
@@ -218,6 +234,12 @@ def verify_chain_target_sampled(
         predicts, accept_index, accept_token_num, candidates, target_sampled
     )
     bs, num_draft_tokens = candidates.shape
+    if active_mask is not None and (
+        active_mask.shape != (bs,)
+        or active_mask.dtype != torch.bool
+        or active_mask.device != candidates.device
+    ):
+        raise ValueError("active_mask must be bool [batch] on the candidates device")
     if bs == 0:
         return
 
@@ -230,12 +252,14 @@ def verify_chain_target_sampled(
         candidates,
         target_sampled,
         None,
+        active_mask,
         predicts.stride(0),
         *accept_index.stride(),
         accept_token_num.stride(0),
         *candidates.stride(),
         target_sampled.stride(0),
         0,
+        0 if active_mask is None else active_mask.stride(0),
         NUM_DRAFT_TOKENS=num_draft_tokens,
         WRITE_REJECTED_TARGETS=write_rejected_targets,
         FROM_ROW_DECISIONS=False,
@@ -302,12 +326,14 @@ def verify_chain_row_decisions(
         candidates,
         row_token,
         row_accept,
+        None,
         predicts.stride(0),
         *accept_index.stride(),
         accept_token_num.stride(0),
         *candidates.stride(),
         row_token.stride(0),
         row_accept.stride(0),
+        0,
         NUM_DRAFT_TOKENS=num_draft_tokens,
         WRITE_REJECTED_TARGETS=False,
         FROM_ROW_DECISIONS=True,

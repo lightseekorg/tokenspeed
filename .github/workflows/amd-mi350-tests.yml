@@ -58,6 +58,8 @@ jobs:
       unit_test_has_tasks: ${{ steps.plan.outputs.unit_test_has_tasks }}
       model_test_matrix: ${{ steps.plan.outputs.model_test_matrix }}
       model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
+      perf_test_matrix: ${{ steps.plan.outputs.perf_test_matrix }}
+      perf_test_has_tasks: ${{ steps.plan.outputs.perf_test_has_tasks }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -80,7 +82,7 @@ jobs:
           TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
         run: >-
           python3 test/ci_system/plan.py --runner-group amd-mi350
-          --stages import-check unit-test model-test
+          --stages import-check unit-test model-test perf-test
           --selector path-filter --model-multi-node exclude
 
   import-check:
@@ -173,6 +175,39 @@ jobs:
           install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
           hf-token: ${{ secrets.HF_TOKEN }}
 
+  perf-test:
+    name: perf-test / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: [plan, unit-test, model-test]
+    if: |
+      !cancelled() &&
+      needs.plan.outputs.perf_test_has_tasks == 'true' &&
+      (needs.unit-test.result == 'success' || needs.plan.outputs.unit_test_has_tasks != 'true') &&
+      (needs.model-test.result == 'success' || needs.plan.outputs.model_test_has_tasks != 'true')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.perf_test_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+
   # The default-branch ruleset requires a check named `finish`. A stage that
   # has tasks must succeed; a stage without tasks may only be skipped.
   finish:
@@ -181,7 +216,7 @@ jobs:
       (github.event_name == 'pull_request' ||
         github.repository == 'lightseekorg/tokenspeed' ||
         github.repository == vars.TOKENSPEED_CI_REPOSITORY)
-    needs: [plan, import-check, unit-test, model-test]
+    needs: [plan, import-check, unit-test, model-test, perf-test]
     runs-on: ubuntu-latest
     steps:
       - name: Finish
@@ -190,12 +225,13 @@ jobs:
           IMPORT_CHECK: ${{ needs.plan.outputs.import_check_has_tasks }}:${{ needs.import-check.result }}
           UNIT_TEST: ${{ needs.plan.outputs.unit_test_has_tasks }}:${{ needs.unit-test.result }}
           MODEL_TEST: ${{ needs.plan.outputs.model_test_has_tasks }}:${{ needs.model-test.result }}
+          PERF_TEST: ${{ needs.plan.outputs.perf_test_has_tasks }}:${{ needs.perf-test.result }}
         run: |
           if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
             echo "plan did not finish successfully: result=$PLAN"
             exit 1
           fi
-          for stage in IMPORT_CHECK UNIT_TEST MODEL_TEST; do
+          for stage in IMPORT_CHECK UNIT_TEST MODEL_TEST PERF_TEST; do
             expected=${!stage%%:*}
             result=${!stage#*:}
             if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then

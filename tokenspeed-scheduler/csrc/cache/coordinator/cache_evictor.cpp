@@ -147,6 +147,7 @@ void CacheEvictor::releasePendingKey(const CacheKey& key, bool reserved) noexcep
     const auto extra = pending_eviction_extra_refs_.find(key);
     if (extra == pending_eviction_extra_refs_.end()) {
         store_.pending_host_keys_.erase(store_.pending_host_keys_.find(key));
+        ++store_.pending_host_key_settlements_;
     } else if (--extra->second == 0) {
         pending_eviction_extra_refs_.erase(extra);
     }

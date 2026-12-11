@@ -114,6 +114,7 @@ public:
     std::uint64_t FailedReads() const { return failed_reads_; }
     std::uint64_t FailedWrites() const { return failed_writes_; }
     std::uint64_t DroppedCleanings() const { return dropped_cleanings_; }
+    std::uint64_t IdleScanSkips() const { return idle_scan_skips_; }
 
 private:
     struct Ticket {
@@ -158,6 +159,16 @@ private:
         CacheCoordinator::RecoveryMetadata recovery_metadata;
     };
 
+    struct CleaningWakeState {
+        std::uint64_t disk_membership{0};
+        std::uint64_t qualifying_host_inserts{0};
+        std::uint64_t repair_host_inserts{0};
+        std::uint64_t qualifying_first_acquires{0};
+        std::uint64_t qualifying_undemotions{0};
+        std::size_t pending_host_keys{0};
+        std::uint64_t pending_host_key_settlements{0};
+    };
+
     std::uint64_t nextId();
     void detach(std::uint64_t id) noexcept override;
     std::size_t numOperations(DiskOpKind kind) const;
@@ -167,6 +178,9 @@ private:
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
     bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
+    CleaningWakeState captureCleaningWakeState() const;
+    bool cleaningWakeStateChanged() const;
+    void resetIdleScanBackoff() noexcept;
 
     CacheCoordinator& coordinator_;
     const DiskConfig config_;
@@ -181,6 +195,15 @@ private:
     std::uint64_t failed_writes_{0};
     std::uint32_t consecutive_write_failures_{0};
     std::uint32_t write_backoff_ticks_remaining_{0};
+    std::uint32_t consecutive_empty_scans_{0};
+    std::uint32_t consecutive_empty_wakeups_{0};
+    std::uint32_t idle_scan_backoff_ticks_{0};
+    CleaningWakeState last_empty_scan_wake_{};
+    // Epoch cursor for bounded multi-tick fallback repair scans: resumes
+    // strictly after this epoch on the next probe until wrap-around so newer
+    // repairable ancestors behind thousands of clean entries are never starved.
+    std::optional<std::uint64_t> repair_scan_resume_epoch_;
+    std::uint64_t idle_scan_skips_{0};
     std::uint64_t dropped_cleanings_{0};
 };
 

@@ -35,6 +35,7 @@ pub mod landing;
 pub mod layout;
 pub mod net;
 pub mod push;
+mod push_stream;
 pub mod read;
 pub mod registered;
 pub mod servicer;
@@ -58,6 +59,20 @@ use self::{
     landing::Timeouts, net::PeerNet, push::PagePusher, read::PageReader, servicer::empty_event,
 };
 const READ_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+// Fallback teardown budget used by `Reads::drop`; `ts-host` seals and drains
+// peer reads before drop so cancel-freeze grace does not spuriously quarantine.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
+
+fn join_before(worker: thread::JoinHandle<()>, deadline: Instant) -> bool {
+    while !worker.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+    worker.join().is_ok()
+}
 
 /// Data-transfer endpoints owned by this member's peer read workers.
 pub struct PeerTransfers {
@@ -399,6 +414,12 @@ fn start_endpoint(
                             if let Err(error) = net.versioned(&to, &reply) {
                                 tracing::warn!(to, %error, "peer layout reply not sent");
                             }
+                        } else {
+                            tracing::debug!(
+                                bytes = payload.len(),
+                                version = payload.get(1),
+                                "dropped unrecognized or cross-version peer layout request"
+                            );
                         }
                         continue;
                     }
@@ -415,6 +436,13 @@ fn start_endpoint(
                                     queue.push_back((Instant::now(), message));
                                     versioned_wake.notify();
                                 }
+                            } else {
+                                tracing::debug!(
+                                    kind = ?kind,
+                                    bytes = payload.len(),
+                                    version = payload.get(1),
+                                    "dropped unrecognized or cross-version peer v1 frame"
+                                );
                             }
                         }
                         continue;

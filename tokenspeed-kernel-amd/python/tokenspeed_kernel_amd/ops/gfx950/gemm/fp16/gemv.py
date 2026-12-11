@@ -67,6 +67,8 @@ waits for that load, which serialized the chunks (2x slower).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
@@ -1193,12 +1195,54 @@ _PREFERRED_LAST_M: dict[tuple[int, int], int] = {
 }
 
 
-def prefers_gluon_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
-    """Whether this GEMV measured faster than the default selection here."""
+# (N, K) -> first row count of the 5-16 bucket from which the default is
+# faster than this GEMV when it replays a tuned BLAS solution (TunableOp) for
+# the GEMM, as the ROCm 7.2 section of _hipblaslt/configs/gcn_arch=gfx950.csv
+# lists. Without one (another software stack's section, or no file loaded)
+# the GEMV keeps these rows: it beat the untuned default there. Qwen3.8-27B
+# TP1, MI355X, cold-weight graph replay against the tuned solutions.
+_TUNED_DEFAULT_FIRST_M: dict[tuple[int, int], int] = {
+    # GDN in_proj_qkvzba: the tuned default is 8-15% faster at 5-16 rows.
+    (16480, 5120): 5,
+    # MLP gate-up: within 3% at 5-10 rows, 1-7% slower at 11-16.
+    (34816, 5120): 11,
+    # MLP down: 2-8% faster at 5-10 rows, even at 11, 2-9% slower at 12-16.
+    (5120, 17408): 12,
+    # Attention QKV with the output gate: 2-3% faster at 5-10 rows, within
+    # 1% at 11-12 (no tuned solution there), 6-10% slower at 13-16.
+    (14336, 5120): 13,
+}
+
+
+def prefers_gluon_gemv_a16w16_gfx950(
+    m: int,
+    n: int,
+    k: int,
+    default_is_tuned: Callable[[int, int, int], bool] | None = None,
+) -> bool:
+    """Whether this GEMV measured faster than the default selection here.
+
+    Args:
+        m: Rows of the activation.
+        n: Rows of the weight (output features).
+        k: Shared dimension.
+        default_is_tuned: ``(m, n, k) -> bool``, whether the default runs a
+            tuned BLAS solution for this GEMM in this process. Asked only on
+            the rows where a tuned default measured faster than this GEMV;
+            None counts as untuned.
+    """
     bucket = 1 if m == 1 else 4 if m <= 4 else 16 if m <= MAX_M else None
-    return bucket in _PREFERRED_BUCKETS.get(
+    if bucket not in _PREFERRED_BUCKETS.get(
         (n, k), frozenset()
-    ) and m <= _PREFERRED_LAST_M.get((n, k), MAX_M)
+    ) or m > _PREFERRED_LAST_M.get((n, k), MAX_M):
+        return False
+    first = _TUNED_DEFAULT_FIRST_M.get((n, k))
+    return (
+        first is None
+        or m < first
+        or default_is_tuned is None
+        or not default_is_tuned(m, n, k)
+    )
 
 
 def launch_gluon_gemv_a16w16_gfx950(

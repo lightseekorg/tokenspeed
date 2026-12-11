@@ -96,3 +96,20 @@ IDs. Ascend uses unsigned integer remainder for the hash. GPUs use a
 precomputed reciprocal and a high multiply. Both implement exact integer
 modulo. An uncovered seed raises a device error which may surface at a later
 synchronization and invalidate the device context.
+
+After verification, the same Triton operation on Ascend and CUDA commits
+each request's three accepted lookback IDs, seed flag and cache length.
+On Ascend without a drafter, it also writes the sampled IDs for the next
+forward to the request's slot. Only completing prefill requests have a
+sampled row. Decode requests use their packed output span. Padding slots
+receive no writes, and zero accepted inputs preserve the prepared history.
+
+## Ascend prefill setup
+
+A packed extend or mixed batch uploads its request spans, stop criteria and
+prompt/shifted token IDs together. One device operation stages these inputs,
+refreshes logits rows and padding, resets admitted slots and binds stop criteria
+only for changed owners. Decode rows retain their committed lengths. Each
+upload owns its pinned source until the asynchronous copy completes.
+Engram reads the raw IDs for lookbacks and hashes. The same operation writes
+the bounded IDs used by the embedding to separate storage.

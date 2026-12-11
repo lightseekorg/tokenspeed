@@ -464,17 +464,25 @@ class DeepseekV4MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
+        *,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> TopKOutput:
         router_logits, correction_bias, hash_indices_table, routing_input_ids = (
             self._routing_inputs(hidden_states, input_ids)
         )
-        return self.topk(
+        result = self.topk(
             hidden_states,
             router_logits,
             routing_correction_bias=correction_bias,
             hash_indices_table=hash_indices_table,
             input_ids=routing_input_ids,
         )
+        if out is None:
+            return result
+        weights, ids = out
+        weights.copy_(result.topk_weights)
+        ids.copy_(result.topk_ids)
+        return result._replace(topk_weights=weights, topk_ids=ids)
 
     def _compute_staged_topk_output(
         self,
@@ -498,7 +506,7 @@ class DeepseekV4MoE(nn.Module):
         max_num_tokens_per_gpu: int,
         do_finalize: bool,
         *,
-        x_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        x_quantized: tuple[torch.Tensor, ...] | None,
         routing_staged: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the routed experts with optional pre-staged MegaMoE inputs.
@@ -554,6 +562,8 @@ class DeepseekV4MoE(nn.Module):
         ctx: ForwardContext,
         comm_manager: CommManager,
         staging: MegaMoEStagingBuffers | None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        random_route_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """MegaMoE over ``hidden_states``, the shared expert included.
 
@@ -574,16 +584,45 @@ class DeepseekV4MoE(nn.Module):
             else None
         )
         with nvtx_range("moe_select_experts"):
-            topk_output = (
-                None
-                if routing_out is None
-                else self._compute_staged_topk_output(
-                    hidden_states, input_ids, routing_out
+            if (
+                x_quantized is not None
+                and self.static_dispatch is None
+                and self.eplb_routing is None
+            ):
+                _, _, ids, weights = self.experts.input_buffers(
+                    hidden_states.shape[0], max_num_tokens_per_gpu
                 )
-            )
-            routing_staged = topk_output is not None
-            if topk_output is None:
-                topk_output = self._compute_topk_output(hidden_states, input_ids)
+                routing_out = weights, ids
+            if random_route_rows is not None:
+                config = self.topk.topk_config
+                weights, ids = moe_topk(
+                    None,
+                    config.top_k,
+                    "sqrt_softplus",
+                    "topk",
+                    config.renormalize,
+                    config.routed_scaling_factor,
+                    correction_bias=self.gate.e_score_correction_bias,
+                    hidden_states=hidden_states,
+                    gate_weight=self.gate.weight,
+                    random_routing=(random_route_rows, self.mapping.moe.ep_rank),
+                    topk_indices_dtype=torch.int64,
+                    topk_weights_dtype=torch.float32,
+                    out=routing_out,
+                )
+                topk_output = StandardTopKOutput(weights, ids, None)
+                routing_staged = routing_out is not None
+            else:
+                topk_output = (
+                    None
+                    if routing_out is None
+                    else self._compute_staged_topk_output(
+                        hidden_states, input_ids, routing_out
+                    )
+                )
+                routing_staged = topk_output is not None
+                if topk_output is None:
+                    topk_output = self._compute_topk_output(hidden_states, input_ids)
         if self.shared_expert_fused:
             # The routed output already includes the shared expert.
             with nvtx_range("moe_mega_experts"):
@@ -593,7 +632,7 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=True,
-                    x_quantized=None if staging is None else staging.x_quantized,
+                    x_quantized=x_quantized if staging is None else staging.x_quantized,
                     routing_staged=routing_staged,
                 )
         shared = None
@@ -605,7 +644,7 @@ class DeepseekV4MoE(nn.Module):
                     num_global_tokens,
                     max_num_tokens_per_gpu,
                     do_finalize=True,
-                    x_quantized=None,
+                    x_quantized=x_quantized,
                     routing_staged=False,
                 )
             with fork.branch():
@@ -677,6 +716,8 @@ class DeepseekV4MoE(nn.Module):
         comm_manager: CommManager | None = None,
         out: torch.Tensor | None = None,
         staging: MegaMoEStagingBuffers | None = None,
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        random_route_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
         if self.use_mega_moe:
@@ -690,8 +731,14 @@ class DeepseekV4MoE(nn.Module):
                 ctx,
                 comm_manager,
                 staging,
+                x_quantized=x_quantized,
+                random_route_rows=random_route_rows,
             )
-        if staging is not None:
+        if (
+            staging is not None
+            or x_quantized is not None
+            or random_route_rows is not None
+        ):
             raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
             hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out

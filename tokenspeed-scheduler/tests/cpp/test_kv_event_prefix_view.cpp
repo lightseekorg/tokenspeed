@@ -361,4 +361,657 @@ TEST_F(KvEventSnapshotTestSuite, ADrainedBatchOwnsNoCacheOrRequestResources) {
     EXPECT_EQ(std::get<KvBlockStoredEvent>(before[1]).token_ids, (std::vector<std::int32_t>{3, 4}));
 }
 
+TEST(KvEventPrefixView, LargeMultiChainBucketSortAndNodeReusePreserveExactOrder) {
+    KvEventPrefixView view;
+    EXPECT_TRUE(view.ApplyMutations({}).Empty());
+
+    // 4 independent chains x 32 blocks = 128 blocks (>64 bucket-sort threshold),
+    // inserted in reversed depth order with mixed media.
+    std::vector<KvEventMutation> stores;
+    stores.reserve(128);
+    for (int depth = 31; depth >= 0; --depth) {
+        for (int chain = 3; chain >= 0; --chain) {
+            const std::uint64_t hash =
+                static_cast<std::uint64_t>(chain + 1) * 1000u + static_cast<std::uint64_t>(depth);
+            const std::optional<std::uint64_t> parent =
+                depth == 0 ? std::nullopt : std::optional<std::uint64_t>{hash - 1};
+            const auto media = (chain % 2 == 0) ? kOnDevice : kOnBoth;
+            stores.push_back(Resident(hash, parent, media));
+        }
+    }
+    const auto stored_feed = Feed(view.ApplyMutations(stores));
+    ASSERT_EQ(stored_feed.size(), 192u);  // 2 Device-only chains (64) + 2 Device+Host chains (128).
+    // Verify strictly ascending (depth, medium, hash).
+    for (std::size_t i = 1; i < stored_feed.size(); ++i) {
+        const auto [s0, m0, h0] = stored_feed[i - 1];
+        const auto [s1, m1, h1] = stored_feed[i];
+        EXPECT_TRUE(s0 && s1);
+        const auto key0 = std::tuple{h0 % 1000u, static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{h1 % 1000u, static_cast<std::uint8_t>(m1), h1};
+        EXPECT_LT(key0, key1) << "out-of-order stored event at index " << i;
+    }
+
+    // Remove all 4 roots: cascades 192 removals in strictly descending (depth, medium, hash),
+    // then prunes all nodes back into the freelist.
+    std::vector<KvEventMutation> removals;
+    removals.reserve(128);
+    for (int chain = 0; chain < 4; ++chain) {
+        for (int depth = 0; depth < 32; ++depth) {
+            removals.push_back(Gone(static_cast<std::uint64_t>(chain + 1) * 1000u + static_cast<std::uint64_t>(depth)));
+        }
+    }
+    const auto removed_feed = Feed(view.ApplyMutations(removals));
+    ASSERT_EQ(removed_feed.size(), 192u);
+    for (std::size_t i = 1; i < removed_feed.size(); ++i) {
+        const auto [s0, m0, h0] = removed_feed[i - 1];
+        const auto [s1, m1, h1] = removed_feed[i];
+        EXPECT_FALSE(s0 || s1);
+        const auto key0 = std::tuple{h0 % 1000u, static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{h1 % 1000u, static_cast<std::uint8_t>(m1), h1};
+        EXPECT_GT(key0, key1) << "out-of-order removed event at index " << i;
+    }
+
+    // Re-insert into recycled freelist nodes and confirm identical output.
+    EXPECT_EQ(Feed(view.ApplyMutations(stores)), stored_feed);
+}
+
+TEST(KvEventPrefixView, DeepSparseAndDeepDenseBatchesPreserveExactOrder) {
+    KvEventPrefixView view;
+    // Build a deep Device spine covering depths 0..=16448 plus 2 extra sibling
+    // branches at depth 16384 to exercise (depth, medium, hash) tie-breaking.
+    constexpr std::int32_t kSpineLen = 16449;
+    constexpr std::uint64_t kSiblingA = 100001u;
+    constexpr std::uint64_t kSiblingB = 100002u;
+    std::vector<KvEventMutation> spine;
+    spine.reserve(kSpineLen + 2);
+    for (std::int32_t d = 0; d < kSpineLen; ++d) {
+        const std::uint64_t hash = static_cast<std::uint64_t>(d) + 1u;
+        const std::optional<std::uint64_t> parent = d == 0 ? std::nullopt : std::optional<std::uint64_t>{hash - 1u};
+        spine.push_back(Resident(hash, parent, kOnDevice));
+    }
+    spine.push_back(Resident(kSiblingA, 16384u, kOnDevice));
+    spine.push_back(Resident(kSiblingB, 16384u, kOnDevice));
+    ASSERT_EQ(view.ApplyMutations(spine).Size(), static_cast<std::size_t>(kSpineLen + 2));
+
+    const auto depth_of = [](std::uint64_t hash) noexcept -> std::uint64_t {
+        return (hash == kSiblingA || hash == kSiblingB) ? 16384u : (hash - 1u);
+    };
+
+    // 1) Deep sparse batch: 67 events across depths 0, 256, ..., 16384 plus
+    // sibling tie-breakers at depth 16384 (depth_span = 16385,
+    // num_buckets > 4 * N => std::sort fallback).
+    constexpr std::array<bool, kNumKvEventMedia> kDeviceAndDisk{true, false, true};
+    std::vector<KvEventMutation> sparse_add;
+    std::vector<KvEventMutation> sparse_del;
+    sparse_add.reserve(67);
+    sparse_del.reserve(67);
+    sparse_add.push_back(Resident(kSiblingB, 16384u, kOnBoth));
+    sparse_add.push_back(Resident(kSiblingA, 16384u, kOnBoth));
+    sparse_del.push_back(Resident(kSiblingA, 16384u, kOnDevice));
+    sparse_del.push_back(Resident(kSiblingB, 16384u, kOnDevice));
+    for (int i = 0; i < 65; ++i) {
+        // Scramble submission order so sort must actually reorder.
+        const int idx = (i * 29 + 13) % 65;
+        const std::int32_t depth = idx * 256;
+        const std::uint64_t hash = static_cast<std::uint64_t>(depth) + 1u;
+        const std::optional<std::uint64_t> parent = depth == 0 ? std::nullopt : std::optional<std::uint64_t>{hash - 1u};
+        const auto media = (idx % 2 == 0) ? kOnBoth : kDeviceAndDisk;
+        sparse_add.push_back(Resident(hash, parent, media));
+        sparse_del.push_back(Resident(hash, parent, kOnDevice));
+    }
+    const auto sparse_stored = Feed(view.ApplyMutations(sparse_add));
+    ASSERT_EQ(sparse_stored.size(), 67u);
+    for (std::size_t i = 1; i < sparse_stored.size(); ++i) {
+        const auto [s0, m0, h0] = sparse_stored[i - 1];
+        const auto [s1, m1, h1] = sparse_stored[i];
+        EXPECT_TRUE(s0 && s1);
+        const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
+        EXPECT_LT(key0, key1) << "out-of-order deep sparse stored event at index " << i;
+    }
+    const auto sparse_removed = Feed(view.ApplyMutations(sparse_del));
+    ASSERT_EQ(sparse_removed.size(), 67u);
+    for (std::size_t i = 1; i < sparse_removed.size(); ++i) {
+        const auto [s0, m0, h0] = sparse_removed[i - 1];
+        const auto [s1, m1, h1] = sparse_removed[i];
+        EXPECT_FALSE(s0 || s1);
+        const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
+        EXPECT_GT(key0, key1) << "out-of-order deep sparse removed event at index " << i;
+    }
+
+    // 2) Deep dense batch: 67 events at contiguous depths 16384..=16448 plus
+    // sibling tie-breakers at depth 16384 (min_depth = 16384, depth_span = 65,
+    // num_buckets = 195 <= 4 * 67 => min_depth-offset bucket sort).
+    std::vector<KvEventMutation> dense_add;
+    std::vector<KvEventMutation> dense_del;
+    dense_add.reserve(67);
+    dense_del.reserve(67);
+    dense_add.push_back(Resident(kSiblingB, 16384u, kOnBoth));
+    dense_add.push_back(Resident(kSiblingA, 16384u, kOnBoth));
+    dense_del.push_back(Resident(kSiblingA, 16384u, kOnDevice));
+    dense_del.push_back(Resident(kSiblingB, 16384u, kOnDevice));
+    for (int i = 0; i < 65; ++i) {
+        const int idx = (i * 37 + 7) % 65;
+        const std::int32_t depth = 16384 + idx;
+        const std::uint64_t hash = static_cast<std::uint64_t>(depth) + 1u;
+        const auto media = (idx % 2 == 0) ? kOnBoth : kDeviceAndDisk;
+        dense_add.push_back(Resident(hash, hash - 1u, media));
+        dense_del.push_back(Resident(hash, hash - 1u, kOnDevice));
+    }
+    const auto dense_stored = Feed(view.ApplyMutations(dense_add));
+    ASSERT_EQ(dense_stored.size(), 67u);
+    for (std::size_t i = 1; i < dense_stored.size(); ++i) {
+        const auto [s0, m0, h0] = dense_stored[i - 1];
+        const auto [s1, m1, h1] = dense_stored[i];
+        EXPECT_TRUE(s0 && s1);
+        const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
+        EXPECT_LT(key0, key1) << "out-of-order deep dense stored event at index " << i;
+    }
+    const auto dense_removed = Feed(view.ApplyMutations(dense_del));
+    ASSERT_EQ(dense_removed.size(), 67u);
+    for (std::size_t i = 1; i < dense_removed.size(); ++i) {
+        const auto [s0, m0, h0] = dense_removed[i - 1];
+        const auto [s1, m1, h1] = dense_removed[i];
+        EXPECT_FALSE(s0 || s1);
+        const auto key0 = std::tuple{depth_of(h0), static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{depth_of(h1), static_cast<std::uint8_t>(m1), h1};
+        EXPECT_GT(key0, key1) << "out-of-order deep dense removed event at index " << i;
+    }
+}
+
+TEST_F(KvEventSnapshotTestSuite, ColdFirstChunkAdmissionEmitsNoEventsUntilPublication) {
+    Submit(RequestSpec{.request_id = "cold", .tokens = {10, 11, 12, 13, 14, 15, 16, 17}});
+    PlanOnce();
+    // Cold first chunk should not produce any KV events before forward completion publishes pages.
+    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    SendForwardDone("cold", {18});
+    SendFinish("cold");
+    PlanOnce();
+    const auto stored = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_EQ(stored.size(), 4u);
+    for (const auto& event : stored) {
+        EXPECT_TRUE(std::holds_alternative<KvBlockStoredEvent>(event));
+    }
+}
+
+TEST_F(KvEventSnapshotTestSuite, WarmPrefixHitAndTailSeedParentHashWithoutRehashingPrefix) {
+    // Seed a 2-page prefix (4 tokens).
+    Submit(RequestSpec{.request_id = "seed", .tokens = {10, 11, 12, 13}});
+    PlanOnce();
+    SendForwardDone("seed", {99});
+    SendFinish("seed");
+    PlanOnce();
+    const auto seed_events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_EQ(seed_events.size(), 2u);
+    const std::uint64_t h0 = HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt);
+    const std::uint64_t h1 = HashKvBlock(std::vector<std::int32_t>{12, 13}, h0);
+    EXPECT_EQ(std::get<KvBlockStoredEvent>(seed_events[0]).block_hashes, std::vector<std::uint64_t>{h0});
+    EXPECT_EQ(std::get<KvBlockStoredEvent>(seed_events[1]).block_hashes, std::vector<std::uint64_t>{h1});
+
+    // Second request hits the cached 2-page prefix and extends by 2 pages + 1 tail token on decode.
+    Submit(RequestSpec{.request_id = "ext", .tokens = {10, 11, 12, 13, 14, 15, 16, 17}});
+    PlanOnce();
+    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+    SendForwardDone("ext", {18});
+    PlanOnce();
+    // First decode step publishes prompt pages 2 and 3 (seeded from cached page 1).
+    const auto ext_events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_EQ(ext_events.size(), 2u);
+    const std::uint64_t h2 = HashKvBlock(std::vector<std::int32_t>{14, 15}, h1);
+    const std::uint64_t h3 = HashKvBlock(std::vector<std::int32_t>{16, 17}, h2);
+    const auto& ev2 = std::get<KvBlockStoredEvent>(ext_events[0]);
+    const auto& ev3 = std::get<KvBlockStoredEvent>(ext_events[1]);
+    EXPECT_EQ(ev2.block_hashes, std::vector<std::uint64_t>{h2});
+    EXPECT_EQ(ev2.parent_block_hash, std::optional<std::uint64_t>{h1});
+    EXPECT_EQ(ev3.block_hashes, std::vector<std::uint64_t>{h3});
+    EXPECT_EQ(ev3.parent_block_hash, std::optional<std::uint64_t>{h2});
+
+    // Finish after one decode step publishes the 1-token tail seeded from h3.
+    SendForwardDone("ext", {19});
+    SendFinish("ext");
+    PlanOnce();
+    const auto tail_events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_EQ(tail_events.size(), 1u);
+    const std::uint64_t h_tail = HashKvBlock(std::vector<std::int32_t>{18}, h3);
+    const auto& ev_tail = std::get<KvBlockStoredEvent>(tail_events[0]);
+    EXPECT_EQ(ev_tail.block_hashes, std::vector<std::uint64_t>{h_tail});
+    EXPECT_EQ(ev_tail.parent_block_hash, std::optional<std::uint64_t>{h3});
+}
+
+TEST(FlatPointerIndex, ReserveRejectsUnrepresentableCapacity) {
+    struct Entry {
+        int key;
+    };
+    struct KeyOfEntry {
+        int operator()(const Entry* e) const noexcept { return e->key; }
+    };
+    FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> index{nullptr};
+    EXPECT_THROW(index.Reserve(std::numeric_limits<std::size_t>::max()), std::length_error);
+    EXPECT_TRUE(index.empty());
+    Entry a{42};
+    index.Reserve(8);
+    EXPECT_TRUE(index.FindOrInsert(42, [&]() { return &a; }).second);
+    EXPECT_EQ(index.Find(42), &a);
+}
+
+TEST(FlatPointerIndex, MoveResetsMovedFromSizeAndAllowsReuse) {
+    struct Entry {
+        int key;
+    };
+    struct KeyOfEntry {
+        int operator()(const Entry* e) const noexcept { return e->key; }
+    };
+    std::vector<Entry> entries(100);
+    for (int i = 0; i < 100; ++i) entries[static_cast<std::size_t>(i)].key = i;
+
+    FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> a{nullptr};
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_TRUE(a.FindOrInsert(i, [&]() { return &entries[static_cast<std::size_t>(i)]; }).second);
+    }
+    ASSERT_EQ(a.size(), 100u);
+
+    // Move construction must leave moved-from `a` empty with size 0.
+    FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> b{std::move(a)};
+    EXPECT_EQ(b.size(), 100u);
+    EXPECT_EQ(b.Find(77), &entries[77]);
+    EXPECT_EQ(a.size(), 0u);
+    EXPECT_TRUE(a.empty());
+    EXPECT_EQ(a.Find(77), nullptr);
+
+    // Reuse moved-from `a` and verify exact size tracking.
+    ASSERT_TRUE(a.FindOrInsert(5, [&]() { return &entries[5]; }).second);
+    EXPECT_EQ(a.size(), 1u);
+    EXPECT_EQ(a.Find(5), &entries[5]);
+
+    // Move assignment must also reset moved-from `b` to size 0 and allow reuse.
+    a = std::move(b);
+    EXPECT_EQ(a.size(), 100u);
+    EXPECT_EQ(a.Find(42), &entries[42]);
+    EXPECT_EQ(b.size(), 0u);
+    EXPECT_TRUE(b.empty());
+    EXPECT_EQ(b.Find(42), nullptr);
+
+    ASSERT_TRUE(b.FindOrInsert(9, [&]() { return &entries[9]; }).second);
+    EXPECT_EQ(b.size(), 1u);
+    EXPECT_EQ(b.ExtractObject(9, entries[9]), &entries[9]);
+    EXPECT_EQ(b.size(), 0u);
+    EXPECT_TRUE(b.empty());
+}
+
+TEST(KvEventPrefixView, MoveConstructAndMoveAssignSupportReuse) {
+    using EventList = std::vector<std::tuple<bool, KvEventMedium, std::uint64_t>>;
+    KvEventPrefixView src;
+    std::vector<KvEventMutation> init;
+    init.reserve(32);
+    for (std::uint64_t h = 1; h <= 32; ++h) {
+        init.push_back(Resident(h, h == 1 ? std::nullopt : std::optional<std::uint64_t>{h - 1}, kOnDevice));
+    }
+    ASSERT_EQ(src.ApplyMutations(init).Size(), 32u);
+
+    // Move-construct into `moved`, then reuse `src` for a fresh independent tree.
+    KvEventPrefixView moved{std::move(src)};
+    const auto moved_evict = Feed(moved.ApplyMutations(std::vector<KvEventMutation>{Gone(32)}));
+    EXPECT_EQ(moved_evict, (EventList{{false, KvEventMedium::kDevice, 32}}));
+
+    const auto reused_store = Feed(src.ApplyMutations(std::vector<KvEventMutation>{
+        Resident(500, std::nullopt, kOnDevice),
+        Resident(501, 500, kOnDevice),
+    }));
+    EXPECT_EQ(reused_store, (EventList{
+                                {true, KvEventMedium::kDevice, 500},
+                                {true, KvEventMedium::kDevice, 501},
+                            }));
+    const auto reused_evict = Feed(src.ApplyMutations(std::vector<KvEventMutation>{Gone(500)}));
+    EXPECT_EQ(reused_evict, (EventList{
+                                {false, KvEventMedium::kDevice, 501},
+                                {false, KvEventMedium::kDevice, 500},
+                            }));
+
+    // Move-assign `moved` into `target`, then reuse `moved` for another fresh tree.
+    KvEventPrefixView target;
+    ASSERT_EQ(target.ApplyMutations(std::vector<KvEventMutation>{Resident(900, std::nullopt, kOnDevice)}).Size(), 1u);
+    target = std::move(moved);
+    const auto target_evict = Feed(target.ApplyMutations(std::vector<KvEventMutation>{Gone(31)}));
+    EXPECT_EQ(target_evict, (EventList{{false, KvEventMedium::kDevice, 31}}));
+
+    const auto moved_reused = Feed(moved.ApplyMutations(std::vector<KvEventMutation>{
+        Resident(600, std::nullopt, kOnDevice),
+    }));
+    EXPECT_EQ(moved_reused, (EventList{{true, KvEventMedium::kDevice, 600}}));
+}
+
+TEST(KvEventPrefixView, WideSingleDepthAndSkewedBatchesPreserveExactOrder) {
+    KvEventPrefixView view;
+    // 1) Wide single-depth batch: 200 independent Device roots all at depth 0
+    // (all_same_bucket fast path: direct hash-only sort without scatter).
+    std::vector<KvEventMutation> wide_add;
+    std::vector<KvEventMutation> wide_del;
+    wide_add.reserve(200);
+    wide_del.reserve(200);
+    for (int i = 0; i < 200; ++i) {
+        const std::uint64_t hash = static_cast<std::uint64_t>((i * 73 + 19) % 200) + 1u;
+        wide_add.push_back(Resident(hash, std::nullopt, kOnDevice));
+        wide_del.push_back(Gone(hash));
+    }
+    const auto wide_stored = Feed(view.ApplyMutations(wide_add));
+    ASSERT_EQ(wide_stored.size(), 200u);
+    for (std::size_t i = 0; i < wide_stored.size(); ++i) {
+        const auto [s, m, h] = wide_stored[i];
+        EXPECT_TRUE(s);
+        EXPECT_EQ(m, kD);
+        EXPECT_EQ(h, static_cast<std::uint64_t>(i + 1u));
+    }
+    const auto wide_removed = Feed(view.ApplyMutations(wide_del));
+    ASSERT_EQ(wide_removed.size(), 200u);
+    for (std::size_t i = 0; i < wide_removed.size(); ++i) {
+        const auto [s, m, h] = wide_removed[i];
+        EXPECT_FALSE(s);
+        EXPECT_EQ(m, kD);
+        EXPECT_EQ(h, static_cast<std::uint64_t>(200u - i));
+    }
+
+    // 2) Skewed multi-depth batch: 180 Device roots at depth 0 + 12 Device
+    // children at depth 1 (one bucket > 75% of N => bypasses scatter).
+    std::vector<KvEventMutation> skewed_add;
+    std::vector<KvEventMutation> skewed_del;
+    skewed_add.reserve(192);
+    skewed_del.reserve(192);
+    for (int i = 0; i < 12; ++i) {
+        const std::uint64_t parent_h = static_cast<std::uint64_t>(i + 1);
+        const std::uint64_t child_h = 1000u + static_cast<std::uint64_t>((i * 7 + 3) % 12);
+        skewed_add.push_back(Resident(child_h, parent_h, kOnDevice));
+        skewed_del.push_back(Gone(child_h));
+    }
+    for (int i = 0; i < 180; ++i) {
+        const std::uint64_t root_h = static_cast<std::uint64_t>((i * 53 + 11) % 180) + 1u;
+        skewed_add.push_back(Resident(root_h, std::nullopt, kOnDevice));
+        skewed_del.push_back(Gone(root_h));
+    }
+    const auto skewed_depth = [](std::uint64_t hash) noexcept -> std::uint64_t { return hash >= 1000u ? 1u : 0u; };
+    const auto skewed_stored = Feed(view.ApplyMutations(skewed_add));
+    ASSERT_EQ(skewed_stored.size(), 192u);
+    for (std::size_t i = 1; i < skewed_stored.size(); ++i) {
+        const auto [s0, m0, h0] = skewed_stored[i - 1];
+        const auto [s1, m1, h1] = skewed_stored[i];
+        EXPECT_TRUE(s0 && s1);
+        const auto key0 = std::tuple{skewed_depth(h0), static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{skewed_depth(h1), static_cast<std::uint8_t>(m1), h1};
+        EXPECT_LT(key0, key1) << "out-of-order skewed stored event at index " << i;
+    }
+    const auto skewed_removed = Feed(view.ApplyMutations(skewed_del));
+    ASSERT_EQ(skewed_removed.size(), 192u);
+    for (std::size_t i = 1; i < skewed_removed.size(); ++i) {
+        const auto [s0, m0, h0] = skewed_removed[i - 1];
+        const auto [s1, m1, h1] = skewed_removed[i];
+        EXPECT_FALSE(s0 || s1);
+        const auto key0 = std::tuple{skewed_depth(h0), static_cast<std::uint8_t>(m0), h0};
+        const auto key1 = std::tuple{skewed_depth(h1), static_cast<std::uint8_t>(m1), h1};
+        EXPECT_GT(key0, key1) << "out-of-order skewed removed event at index " << i;
+    }
+}
+
+class KvEventFullStateL3TestSuite : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto config = SchedulerTestSuite::MakeConfig();
+        config.prefix_granularity = 2;
+        config.device_allocator.total_pages = 32;
+        config.host_allocator.total_pages = 32;
+        config.disable_l2_cache = false;
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+        config.enable_l3_storage = true;
+        config.storage_config = StorageConfig{16,
+                                              32,
+                                              config.host_allocator.total_pages - 1,
+                                              64,
+                                              32,
+                                              2,
+                                              100,
+                                              100,
+                                              StoragePressure{16, 1048576, 1000},
+                                              StoragePressure{8, 524288, 500}};
+        config.enable_kv_cache_events = true;
+        config.cache_groups = {
+            CacheGroupConfig{
+                .group_id = "full_attention",
+                .block_granularity = 2,
+                .total_pages = 32,
+                .attn_kind = AttnKind::kFull,
+            },
+            CacheGroupConfig{
+                .group_id = "state_group",
+                .block_granularity = 0,
+                .total_pages = 32,
+                .attn_kind = AttnKind::kState,
+            },
+        };
+        SetTestSnapshotPool(config);
+        return config;
+    }
+};
+
+TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHostRootAtColdAdmission) {
+    // 1. Seed a 2-page root prefix [10, 11, 12, 13] and drain its initial Device+Host events.
+    Submit(RequestSpec{.request_id = "seed", .tokens = {10, 11, 12, 13, 14}});
+    PlanOnce();
+    SendForwardDone("seed", {99});
+    SendFinish("seed");
+    const ExecutionPlan seed_finish = PlanOnce();
+    AckWriteBacks(seed_finish);
+    const auto seed_events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_FALSE(seed_events.empty());
+
+    // 2. Evict all local Device and Host entries and drain the removals so the
+    // root's local KV-event descriptor is dropped.
+    ASSERT_TRUE(scheduler_->ClearCache());
+    const auto removed_events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_FALSE(removed_events.empty());
+
+    // 3. Submit a new prompt sharing page 0 [10, 11] plus cold pages [20, 21, 22, 23, 24].
+    const RequestSpec req{.request_id = "l3_partial", .tokens = {10, 11, 20, 21, 22, 23, 24}};
+    const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(req.tokens);
+    ASSERT_EQ(hashes.size(), 3u);
+    const std::string root_hash = hashes[0];
+    Submit(req);
+
+    // Trigger L3 QUERY (allow storage, pause forward while prefetch runs).
+    ExecutionEvent tick1;
+    tick1.With(cache::StorageTick{1, /*allow_forward=*/false, /*allow_storage=*/true, StoragePressure{0, 0, 0}});
+    scheduler_->Advance(std::move(tick1));
+    const ExecutionPlan query_plan = PlanOnce();
+    std::vector<StorageOperation> query_ops;
+    for (const auto& op : query_plan.Operations()) {
+        if (const auto* cache = std::get_if<CacheOperation>(&op)) {
+            if (const auto* storage = std::get_if<StorageOperation>(cache)) query_ops.push_back(*storage);
+        }
+    }
+    ASSERT_EQ(query_ops.size(), 1u);
+    const auto& query = std::get<StorageQueryOperation>(query_ops.front());
+    // Report only root page 0 (Full + State) as present in L3.
+    std::vector<std::uint8_t> present;
+    present.reserve(query.keys.size());
+    for (const auto& key : query.keys) {
+        present.push_back(key.content_hash.ToString() == root_hash ? 1 : 0);
+    }
+    ExecutionEvent query_done;
+    query_done.With(cache::StorageDone{query.op_id, present, true, std::vector<std::uint8_t>(query.keys.size(), 0)});
+    scheduler_->Advance(std::move(query_done));
+
+    // Plan the L3 GET for root page 0 (Full + State).
+    const ExecutionPlan get_plan = PlanOnce();
+    std::vector<StorageOperation> get_ops;
+    for (const auto& op : get_plan.Operations()) {
+        if (const auto* cache = std::get_if<CacheOperation>(&op)) {
+            if (const auto* storage = std::get_if<StorageOperation>(cache)) get_ops.push_back(*storage);
+        }
+    }
+    ASSERT_EQ(get_ops.size(), 1u);
+    const auto& get = std::get<StorageGetOperation>(get_ops.front());
+    ASSERT_EQ(get.keys.size(), 2u);
+
+    // Partial L3 GET completion: Full KV (group 0) succeeds and lands on Host,
+    // while State checkpoint (group 1) fails so admission cannot resume on Host.
+    std::vector<std::uint8_t> get_success(get.keys.size(), 0);
+    std::vector<std::uint8_t> get_failures(get.keys.size(), 0);
+    for (std::size_t i = 0; i < get.keys.size(); ++i) {
+        if (get.keys[i].group_id == 0) {
+            get_success[i] = 1;
+        } else {
+            get_failures[i] = 1;
+        }
+    }
+    ExecutionEvent get_done;
+    get_done.With(cache::StorageDone{get.op_id, get_success, /*retired=*/true, get_failures});
+    scheduler_->Advance(std::move(get_done));
+    // Before admission supplies the prompt tokens, the undescribed Host root emits nothing.
+    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+
+    // 4. Re-enable forward: the request finishes prefetch and is admitted cold
+    // (hit_tokens == 0, no Host extension), yet the resident Host root MUST
+    // receive its descriptor and emit a Host BlockStored event while cold pages
+    // 1 and 2 remain unregistered until publication.
+    ExecutionEvent tick2;
+    tick2.With(cache::StorageTick{2, /*allow_forward=*/true, /*allow_storage=*/false, StoragePressure{0, 0, 0}});
+    scheduler_->Advance(std::move(tick2));
+    const ExecutionPlan admit_plan = PlanOnce();
+    const auto* fwd = FindForwardBatch(admit_plan);
+    ASSERT_NE(fwd, nullptr);
+    ASSERT_EQ(fwd->request_ids, std::vector<std::string>{"l3_partial"});
+    EXPECT_EQ(fwd->extend_prefix_lens.at(0), 0);
+
+    const auto admission_events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_EQ(admission_events.size(), 1u);
+    const auto* host_stored = std::get_if<KvBlockStoredEvent>(&admission_events[0]);
+    ASSERT_NE(host_stored, nullptr);
+    EXPECT_EQ(host_stored->medium, KvEventMedium::kHost);
+    EXPECT_EQ(host_stored->block_hashes,
+              std::vector<std::uint64_t>{HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt)});
+    EXPECT_EQ(host_stored->parent_block_hash, std::nullopt);
+    EXPECT_EQ(host_stored->token_ids, (std::vector<std::int32_t>{10, 11}));
+}
+
+TEST_F(KvEventFullStateL3TestSuite, StateOnlyPartialL3ReadAllowsLaterHostStoreEventBeforeSecondAdmission) {
+    // 1. Seed a 2-page root prefix [10, 11, 12, 13] and clear local caches so
+    // the root's local KV-event descriptor is dropped.
+    Submit(RequestSpec{.request_id = "seed", .tokens = {10, 11, 12, 13, 14}});
+    PlanOnce();
+    SendForwardDone("seed", {99});
+    SendFinish("seed");
+    AckWriteBacks(PlanOnce());
+    ASSERT_FALSE(scheduler_->DrainKvEventBatch().Empty());
+
+    ASSERT_TRUE(scheduler_->ClearCache());
+    ASSERT_FALSE(scheduler_->DrainKvEventBatch().Empty());
+
+    // 2. Submit two prompts sharing root page 0 [10, 11] with distinct suffixes.
+    const RequestSpec req_a{.request_id = "l3_state_a", .tokens = {10, 11, 20, 21, 22}};
+    const RequestSpec req_b{.request_id = "l3_full_b", .tokens = {10, 11, 30, 31, 32}};
+    const std::string root_hash = scheduler_->PrefixHashesForTokens(req_a.tokens).at(0);
+    Submit(req_a);
+    Submit(req_b);
+
+    auto collect_storage_ops = [](const ExecutionPlan& plan) {
+        std::vector<StorageOperation> ops;
+        for (const auto& op : plan.Operations()) {
+            if (const auto* cache = std::get_if<CacheOperation>(&op)) {
+                if (const auto* storage = std::get_if<StorageOperation>(cache)) ops.push_back(*storage);
+            }
+        }
+        return ops;
+    };
+
+    // Pause forwards while issuing L3 QUERY + GET for both requests.
+    ExecutionEvent tick1;
+    tick1.With(cache::StorageTick{1, /*allow_forward=*/false, /*allow_storage=*/true, StoragePressure{0, 0, 0}});
+    scheduler_->Advance(std::move(tick1));
+
+    std::vector<StorageGetOperation> gets;
+    for (int step = 0; step < 6 && gets.size() < 2u; ++step) {
+        const auto ops = collect_storage_ops(PlanOnce());
+        for (const auto& op : ops) {
+            if (const auto* query = std::get_if<StorageQueryOperation>(&op)) {
+                std::vector<std::uint8_t> present;
+                present.reserve(query->keys.size());
+                for (const auto& key : query->keys) {
+                    present.push_back(key.content_hash.ToString() == root_hash ? 1 : 0);
+                }
+                ExecutionEvent query_done;
+                query_done.With(cache::StorageDone{query->op_id, present, /*retired=*/true,
+                                                   std::vector<std::uint8_t>(query->keys.size(), 0)});
+                scheduler_->Advance(std::move(query_done));
+            } else if (const auto* get = std::get_if<StorageGetOperation>(&op)) {
+                gets.push_back(*get);
+            }
+        }
+    }
+    ASSERT_EQ(gets.size(), 2u);
+
+    // 3. Request A's GET lands ONLY State (group 1) on Host; Full KV (group 0) fails.
+    {
+        const auto& get_a = gets[0];
+        ASSERT_EQ(get_a.keys.size(), 2u);
+        std::vector<std::uint8_t> ok(get_a.keys.size(), 0);
+        std::vector<std::uint8_t> fail(get_a.keys.size(), 0);
+        for (std::size_t i = 0; i < get_a.keys.size(); ++i) {
+            if (get_a.keys[i].group_id == 1) {
+                ok[i] = 1;
+            } else {
+                fail[i] = 1;
+            }
+        }
+        ExecutionEvent done_a;
+        done_a.With(cache::StorageDone{get_a.op_id, ok, /*retired=*/true, fail});
+        scheduler_->Advance(std::move(done_a));
+    }
+    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+
+    // 4. Admit Request A cold while Request B's GET is still in flight. A's
+    // admission must register and retain the root descriptor because Host State
+    // already holds the root boundary.
+    ExecutionEvent tick2;
+    tick2.With(cache::StorageTick{2, /*allow_forward=*/true, /*allow_storage=*/false, StoragePressure{0, 0, 0}});
+    scheduler_->Advance(std::move(tick2));
+    const ExecutionPlan admit_a = PlanOnce();
+    const auto* fwd_a = FindForwardBatch(admit_a);
+    ASSERT_NE(fwd_a, nullptr);
+    ASSERT_EQ(fwd_a->request_ids, std::vector<std::string>{"l3_state_a"});
+    EXPECT_EQ(fwd_a->extend_prefix_lens.at(0), 0);
+    // State-only Host residency is not yet host-publishable, so no event yet.
+    EXPECT_TRUE(scheduler_->DrainKvEventBatch().Empty());
+
+    // 5. Pause forwards and complete Request B's in-flight GET with Full KV
+    // (group 0). Draining BEFORE B is admitted MUST emit Host BlockStored.
+    ExecutionEvent tick3;
+    tick3.With(cache::StorageTick{3, /*allow_forward=*/false, /*allow_storage=*/true, StoragePressure{0, 0, 0}});
+    scheduler_->Advance(std::move(tick3));
+    {
+        const auto& get_b = gets[1];
+        ASSERT_EQ(get_b.keys.size(), 2u);
+        std::vector<std::uint8_t> ok(get_b.keys.size(), 0);
+        std::vector<std::uint8_t> fail(get_b.keys.size(), 0);
+        for (std::size_t i = 0; i < get_b.keys.size(); ++i) {
+            if (get_b.keys[i].group_id == 0) {
+                ok[i] = 1;
+            } else {
+                fail[i] = 1;
+            }
+        }
+        ExecutionEvent done_b;
+        done_b.With(cache::StorageDone{get_b.op_id, ok, /*retired=*/true, fail});
+        scheduler_->Advance(std::move(done_b));
+    }
+
+    const auto events = scheduler_->DrainKvEventBatch().ToEvents();
+    ASSERT_EQ(events.size(), 1u);
+    const auto* host_stored = std::get_if<KvBlockStoredEvent>(&events[0]);
+    ASSERT_NE(host_stored, nullptr);
+    EXPECT_EQ(host_stored->medium, KvEventMedium::kHost);
+    EXPECT_EQ(host_stored->block_hashes,
+              std::vector<std::uint64_t>{HashKvBlock(std::vector<std::int32_t>{10, 11}, std::nullopt)});
+    EXPECT_EQ(host_stored->parent_block_hash, std::nullopt);
+    EXPECT_EQ(host_stored->token_ids, (std::vector<std::int32_t>{10, 11}));
+}
+
 }  // namespace tokenspeed::test

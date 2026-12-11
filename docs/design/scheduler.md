@@ -51,8 +51,8 @@ not cross a state transition or outlive the request.
 
 Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
 `Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
-workspace outside KV pages (e.g. KDA retained decode records) so it does not
-grow with `max_resident_requests`:
+workspace outside KV pages, including GDN and KDA retained decode records.
+Its capacity follows `max_batch_size`.
 
 - **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
   acquisition).
@@ -255,7 +255,9 @@ The pending match views the request-owned hashes. Mutable execution progress
 copies the reused prefix only after admission succeeds.
 KV-event descriptors are also registered only after first admission succeeds,
 before any new cache publication, so capacity-blocked retries do not rebuild
-them.
+them; cold absent pages are deferred until their publication, while Host-warm
+extension pages and any resident, undescribed lower-tier full pages (for
+example, after an L3 read into Host) are registered at admission.
 
 An eviction write-back releases its Device entries before its Host segment
 becomes visible. If recorded or in-flight segment keys would extend a submitted
@@ -1303,10 +1305,13 @@ admission wait.
 
 Speculative decode admission grows from the committed token frontier plus the verify
 spans still in flight, the span being scheduled and the next span, which the
-draft steps write; that last span stops at the request's token limit, so it
-stays inside the admission limit, a request without a declared budget reserves
-none, and the capacity model charges it per live request. Already reserved slots
-cover that extent first. A prefill interruption must not charge the same
+draft steps write. The next draft anchor is bounded by the request's token
+limit, but its complete block remains backed beyond that limit: non-causal
+block attention reads those positions even when only the first proposals
+can be emitted. Both single-request and concurrent capacity bounds charge
+that full draft window. A request without a declared budget reserves no
+additional draft window. Already reserved slots cover that extent first.
+A prefill interruption must not charge the same
 speculative slots again when decode resumes; otherwise rejected draft tokens
 accumulate in the logical tables beyond the context-length bound.
 
@@ -2613,7 +2618,15 @@ an old abort.
 
 ## Deferred recurrent state
 
-With deferred recurrent replay enabled, ordinary decode completion advances
+Retained KDA and GDN histories use the same `ExecutionPlan.state_folds`. The
+device commits state for requests that end in a forward. A host-only end
+aborts without publishing a checkpoint. Retraction lists the victim's live
+State pages and execution slot, including when a publication survives a
+failed snapshot allocation. The runtime folds them before snapshot, store
+and reuse. The holder allows peer PINs for each published State page after
+the replica acknowledges its commit.
+
+With single-round GDN replay enabled, ordinary decode completion advances
 the token frontier as usual. The GPU owns the replay record. The runtime
 uses the request slots already carried by snapshot operations and tracks the
 last decode slot for request releases and scheduler aborts. It materializes

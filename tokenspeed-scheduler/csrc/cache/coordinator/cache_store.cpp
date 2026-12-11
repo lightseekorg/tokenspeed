@@ -142,13 +142,19 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         if (group.Matcher().IsPrefixClosed() && host_pool_ != nullptr) {
             group.Index().TrackCommonEntries(pool_, *host_pool_);
         }
+        if (host_pool_ != nullptr && disk_pool_ != nullptr) {
+            group.Index().TrackDiskCommonEntries(*host_pool_, *disk_pool_);
+        }
         group.Index().TrackBoundaries(boundary_tree_, pool_, host_pool_, disk_pool_, spec.attn_kind == AttnKind::kState,
                                       group.Matcher().IsPrefixClosed());
-        // Only admissions without State groups read them
-        // (AdmissionPlanner::candidatesThroughParentFit), and a replayable
-        // group publishes nothing for its parents to hold.
-        if (metadata_.num_state_groups == 0 && !spec.replayable) {
+        // Parent-fit eviction reads per-parent entry counts for non-State
+        // cached groups on Device and Host; State groups stay on the
+        // checkpoint-aging traversal, and replayable groups publish nothing.
+        if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
             group.Index().TrackParentEntries(pool_);
+            if (host_pool_ != nullptr) {
+                group.Index().TrackParentEntries(*host_pool_);
+            }
         }
     }
 }

@@ -625,12 +625,38 @@ or draft revision is unpinned. Live peers trust the configured versions.
 A flushed weight update must name its `weight_version`,
 which moves the namespace, as it does for L3.
 
-With `--enable-memory-saver`, the supported configuration is Ascend Prefill
-or Decode with a single member per replica (attention TP1/KVP1), Device
-landing and local cache tiers. It uses a model recipe with a transferable
-cache ABI, DFlash draft retention, target weight discard and an explicit
-weight version with the WeightStore updater. After releasing Peer KV, call
-`resume_scheduler` after restoring all memory regions on both P/D endpoints.
+With `--enable-memory-saver`, single-member unified, Prefill and Decode
+replicas (attention TP1/KVP1) can share KV using local cache tiers and an
+explicit weight version. Readers land in Host memory. Ordinary target-only KV
+requires identical layouts. Workers with the same served model name may keep
+identical checkpoints in different local directories. Qwen3 resolves the backbone
+prefix from checkpoint tensor names. A checkpoint containing both spellings of
+the same backbone tensor is rejected. A custom state recipe supplies its ABI
+and, when present, the retained DFlash draft's weight identity and layout.
+On Ascend, CPU-backed target weights preserve reusable Device KV across a same-checkpoint sleep.
+Disk reloads require released KV, a complete flushed load and an agreed version.
+Publish the complete checkpoint before starting a load and keep its files stable
+until the load returns. Each load fingerprints the local checkpoint contents,
+including paths under the Hugging Face snapshot cache. If the loader can read
+the shards but cannot fingerprint the local checkpoint, the worker serves with
+a private peer identity for that load. Run:ai object-store loads use the versions
+of the selected shards, including indexed subdirectories. With `sharded_state`,
+each replica fingerprints the parts loaded for its rank. When a forward uses
+other ranks’ weights, its identity also includes their ordered fingerprints.
+An independent replica
+reads Run:ai shards locally during a disk reload.
+Later loads may reuse the directory. Weights can change
+on reload, but each worker keeps the model configuration it started with. Peers
+must agree on that configuration, including settings such as RoPE, to reuse KV.
+A CPU-backed peer refuses a disk reload before flushing its cache if startup
+repacked its weights. It also refuses updates it cannot validate as complete.
+A WeightStore request requires a configured Model Updater. After a refusal the
+peer can resume with its resident weights.
+The worker retains the identity of its loaded checkpoint across remaps, including
+when a WeightStore updater is configured. A dummy bootstrap uses a private
+identity. Only a complete, replica-wide WeightStore commit moves a worker into
+the shared store version.
+Call `resume_scheduler` after restoring all memory regions.
 Separate calls to restore KV and graph memory leave scheduler dispatch paused.
 
 ## Local Disk tier
@@ -674,7 +700,7 @@ defaults:
 | `min_prefetch_tokens` | 256 | The fewest tokens past the local hit worth a read. |
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |
 | `ready_timeout_ms` | 5000 | How long a finished read is held for its prompt. |
-| `push_ring_mb` | 512 | With `--peer-prefix-port`, the staging memory a peer push reads Disk blocks into, rounded up to whole blocks. |
+| `push_ring_mb` | 512 | With `--peer-prefix-port`, the staging ring budget a peer push maps and registers for Disk reads, rounded up to whole sub-chunk slots (at most 4 MiB each). With coalescing enabled (the default), up to `min(total_slots / 2, 16)` slots are carved out of this budget as reserved pack slots for gathering fragmented writes (keeping at least 1 read slot and 1 pack slot when the budget fits only 1 slot). Set `TOKENSPEED_PEER_PUSH_COALESCE=0` to devote every slot to reads. |
 | `min_clean_tokens` | 0 | Minimum prefix branch length (in tokens) required to clean a Host tip to Disk when the branch length is known; `0` disables the length filter. |
 | `require_reuse_for_cleaning` | false | When `true`, skip cleaning Host tips that were never reused after initial publication. |
 

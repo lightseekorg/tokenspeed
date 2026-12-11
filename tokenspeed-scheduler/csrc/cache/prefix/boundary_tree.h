@@ -115,6 +115,7 @@ public:
     // The child counts carry routes that continue through this boundary.
     struct RouteSummary {
         std::vector<GroupRouteSummary> groups;
+        std::int32_t boundary_tokens{0};
         bool full_chain{false};
         bool history_on_host_or_disk{false};
         bool endpoint_ram{false};
@@ -185,6 +186,10 @@ public:
         std::int32_t ClosedEntries(std::size_t tier) const noexcept { return closed_entries_[tier]; }
         // The prefix-closed blocks of this hash indexed on both tiers.
         std::int32_t ClosedPairs() const noexcept { return closed_pairs_; }
+        // Entries of this hash indexed on both Host and Disk.
+        std::int32_t DiskHostPairs() const noexcept { return disk_host_pairs_; }
+        // Host entries of this hash currently held outside the index.
+        std::int32_t PinnedHostEntries() const noexcept { return pinned_host_entries_; }
         // The blocks of this hash an eviction write-back has recorded and not
         // settled yet.
         std::int32_t PendingHostStores() const noexcept { return pending_stores_; }
@@ -239,9 +244,12 @@ public:
         std::array<std::int32_t, kNumCacheTiers> state_entries_{};
         std::array<std::int32_t, kNumCacheTiers> closed_entries_{};
         std::int32_t closed_pairs_{0};
+        std::int32_t disk_host_pairs_{0};
+        std::int32_t pinned_host_entries_{0};
         std::int32_t pending_stores_{0};
         std::int32_t pending_checkpoint_stores_{0};
         std::int32_t publications_{0};
+        bool locally_dead_or_gap_{false};
         BoundaryTree* tree_;
     };
 
@@ -266,6 +274,10 @@ public:
         // the same key too (PrefixCacheIndex's common entries). Ignored by an
         // empty hold.
         void SetPaired(bool paired) noexcept;
+        // For a Host entry: whether the Disk tier also indexes the same key.
+        void SetDiskPaired(bool paired) noexcept;
+        // For a Host entry: whether an external owner currently pins its block.
+        void SetHostPinned(bool pinned) noexcept;
         // Drops the claim now and leaves the hold empty.
         void reset() noexcept;
 
@@ -285,6 +297,10 @@ public:
         bool closed_{false};
         // Counted among the node's prefix-closed blocks on both tiers.
         bool paired_{false};
+        // Counted among the node's Host entries also indexed on Disk.
+        bool disk_paired_{false};
+        // Counted among the node's currently pinned Host entries.
+        bool host_pinned_{false};
     };
 
     // `checkpoints` (null: none) receives every change of a State
@@ -397,9 +413,18 @@ public:
         std::unordered_set<ContentHash> parents;
     };
     // The first drain enables tracking for subsequent mutations.
-    RouteChanges TakeRouteChanges() {
+    void TakeRouteChanges(RouteChanges& out) noexcept {
         track_routes_ = true;
-        return std::exchange(route_changes_, {});
+        if (!out.subtrees.empty()) out.subtrees.clear();
+        if (!out.endpoints.empty()) out.endpoints.clear();
+        if (!out.parents.empty()) out.parents.clear();
+        using std::swap;
+        swap(out, route_changes_);
+    }
+    RouteChanges TakeRouteChanges() {
+        RouteChanges out;
+        TakeRouteChanges(out);
+        return out;
     }
     // The oldest Host leaf; next_host_leaf walks the rest.
     const Node* FirstHostLeaf() const { return first_host_leaf_; }
@@ -460,6 +485,11 @@ public:
         return false;
     }
 
+    // Whether any node in the tree is locally a gap, an unhinted tail, or
+    // checkpointless (with PendingHostStores() == 0). When false, no node in
+    // the tree can be dead under HostCopiesBeforeDirty.
+    bool HasDeadOrGapNodes() const noexcept { return locally_dead_or_gap_nodes_ > 0; }
+
     std::size_t Size() const { return nodes_.size(); }
 
     // The published tail boundaries. A tail's hint leaves with its node.
@@ -467,7 +497,16 @@ public:
     // TailTable::Add: the tail the per-prior cap dropped, if any.
     std::optional<TailTable::Tail> RecordTail(const ContentHash& prior, std::int32_t tail_tokens,
                                               const ContentHash& hash) {
-        return tails_.Add(prior, tail_tokens, hash);
+        std::optional<TailTable::Tail> dropped = tails_.Add(prior, tail_tokens, hash);
+        if (Node* added = Find(hash)) {
+            refreshDeadFlag(*added);
+        }
+        if (dropped) {
+            if (Node* evicted = Find(dropped->hash)) {
+                refreshDeadFlag(*evicted);
+            }
+        }
+        return dropped;
     }
     bool TouchTail(const ContentHash& hash) { return tails_.Touch(hash); }
 
@@ -502,7 +541,10 @@ public:
             invalidate();
             return;
         }
-        for (auto& node : node_storage_) node.checkpoint_boundaries_in_subtree[kDisk] = 0;
+        for (auto& node : node_storage_) {
+            node.checkpoint_boundaries_in_subtree[kDisk] = 0;
+            refreshDeadFlag(node);
+        }
         struct RestoreCounting {
             bool& invalidating;
             ~RestoreCounting() { invalidating = false; }
@@ -517,8 +559,12 @@ public:
     // and the queued candidates go too.
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
+        _assert(locally_dead_or_gap_nodes_ == 0, "a cleared cache leaves no dead/gap boundary count");
         tails_.Clear();
         dead_candidates_.clear();
+        if (!route_changes_.subtrees.empty()) route_changes_.subtrees.clear();
+        if (!route_changes_.endpoints.empty()) route_changes_.endpoints.clear();
+        if (!route_changes_.parents.empty()) route_changes_.parents.clear();
     }
 
 private:
@@ -557,6 +603,7 @@ private:
             node.closed_entries_[kDevice] += hold.closed_ ? delta : 0;
             FatalCheck(node.entries_[kDevice] >= 0 && node.closed_entries_[kDevice] >= 0,
                        "a boundary node lost a holder it did not have");
+            refreshDeadFlag(node);
             if (config_.has_disk_tier && !hold.closed_ && lower_tier_entries_observer_) {
                 lower_tier_entries_observer_(node.hash);
             }
@@ -578,16 +625,17 @@ private:
                 node.state_entries_[hold.tier_] += hold.state_ ? delta : 0;
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
-                if (((hold.tier_ != kDevice && (hold.closed_ || config_.has_disk_tier)) ||
-                     (hold.state_ && config_.has_disk_tier)) &&
-                    lower_tier_entries_observer_) {
+                node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
+                node.pinned_host_entries_ += hold.host_pinned_ ? delta : 0;
+                if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
                 break;
             case Hold::Kind::kPendingStore:
                 node.pending_stores_ += delta;
                 node.pending_checkpoint_stores_ += hold.state_ ? delta : 0;
-                if (config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0) &&
+                if (((config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0)) ||
+                     node.OnHost() != was_on_host) &&
                     lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
@@ -597,7 +645,8 @@ private:
                 break;
         }
         FatalCheck(node.entries_[hold.tier_] >= 0 && node.state_entries_[hold.tier_] >= 0 &&
-                       node.closed_entries_[hold.tier_] >= 0 && node.closed_pairs_ >= 0 && node.pending_stores_ >= 0 &&
+                       node.closed_entries_[hold.tier_] >= 0 && node.closed_pairs_ >= 0 && node.disk_host_pairs_ >= 0 &&
+                       node.pinned_host_entries_ >= 0 && node.pending_stores_ >= 0 &&
                        node.pending_checkpoint_stores_ >= 0 && node.publications_ >= 0,
                    "a boundary node lost a holder it did not have");
         bool checkpoint_flipped = false;
@@ -613,6 +662,7 @@ private:
         if (node.HasHostKvDuplicate() != had_duplicate) {
             host_kv_duplicates_ += had_duplicate ? -1 : 1;
         }
+        refreshDeadFlag(node);
         // A hold's release runs in destructors, so the CheckpointTree's checks
         // on this path are fatal checks, like the ones above.
         if (moves_checkpoint) {
@@ -634,6 +684,8 @@ private:
         bool checkpoint_flipped_or_node_removed = apply(hold, -1);
         hold.node_ = nullptr;
         hold.paired_ = false;
+        hold.disk_paired_ = false;
+        hold.host_pinned_ = false;
         bool is_gap = config_.has_prefix_closed_groups && !node.HasClosedEntries() && node.pending_stores_ == 0;
         Node* current = &node;
         while (unheld(*current) && current->first_child == nullptr) {
@@ -662,6 +714,32 @@ private:
         }
     }
 
+    void changeDiskPairs(Node& node, std::int32_t delta) noexcept {
+        node.disk_host_pairs_ += delta;
+        FatalCheck(node.disk_host_pairs_ >= 0, "a boundary node lost a disk-host pair it did not have");
+    }
+
+    void changeHostPinned(Node& node, std::int32_t delta) noexcept {
+        node.pinned_host_entries_ += delta;
+        FatalCheck(node.pinned_host_entries_ >= 0, "a boundary node lost a pinned Host entry it did not have");
+    }
+
+    bool isLocallyDeadOrGap(const Node& node) const noexcept {
+        return node.pending_stores_ == 0 && ((config_.has_prefix_closed_groups && !node.HasClosedEntries()) ||
+                                             (node.tail_tokens > 0 && !tails_.Contains(node.hash)) ||
+                                             (config_.num_state_groups > 0 && !node.HasCheckpointBoundaryInSubtree()));
+    }
+
+    void refreshDeadFlag(Node& node) noexcept {
+        const bool now = isLocallyDeadOrGap(node);
+        if (now == node.locally_dead_or_gap_) {
+            return;
+        }
+        node.locally_dead_or_gap_ = now;
+        locally_dead_or_gap_nodes_ += now ? 1 : -1;
+        FatalCheck(locally_dead_or_gap_nodes_ >= 0, "dead/gap boundary node count underflowed");
+    }
+
     // The node of `hash`. A new one is the last child of `parent` (null:
     // none); an existing one keeps its links and boundary, unless it was
     // started without a known parent: a publication through its hash gives
@@ -679,6 +757,7 @@ private:
             if (node.boundary_tokens == 0 && boundary_tokens > 0) {
                 node.boundary_tokens = boundary_tokens;
                 node.tail_tokens = tail_tokens;
+                refreshDeadFlag(node);
                 if (track_routes_) route_changes_.subtrees.insert(node.hash);
             }
             return node;
@@ -718,6 +797,7 @@ private:
                     for (const std::size_t tier : kTiers) {
                         ancestor->checkpoint_boundaries_in_subtree[tier] += node.checkpoint_boundaries_in_subtree[tier];
                     }
+                    refreshDeadFlag(*ancestor);
                     if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
                         lower_tier_entries_observer_(ancestor->hash);
                     }
@@ -733,6 +813,7 @@ private:
             (last_root_ != nullptr ? last_root_->next_sibling : first_root_) = &node;
             last_root_ = &node;
         }
+        refreshDeadFlag(node);
         return node;
     }
 
@@ -749,6 +830,7 @@ private:
             ancestor->checkpoint_boundaries_in_subtree[tier] += delta;
             FatalCheck(ancestor->checkpoint_boundaries_in_subtree[tier] >= 0,
                        "a subtree holds a negative number of checkpoint boundaries");
+            refreshDeadFlag(*ancestor);
             if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
                 lower_tier_entries_observer_(ancestor->hash);
             }
@@ -790,8 +872,14 @@ private:
     // Takes a childless node nothing holds out of the tree, with its tail hint.
     void erase(Node& node) noexcept {
         FatalCheck(unheld(node) && node.first_child == nullptr && node.closed_pairs_ == 0 &&
+                       node.disk_host_pairs_ == 0 && node.pinned_host_entries_ == 0 &&
                        !node.HasCheckpointBoundaryInSubtree(),
                    "only a childless node nothing holds leaves the tree");
+        if (node.locally_dead_or_gap_) {
+            node.locally_dead_or_gap_ = false;
+            --locally_dead_or_gap_nodes_;
+            FatalCheck(locally_dead_or_gap_nodes_ >= 0, "dead/gap boundary node count underflowed");
+        }
         // Nothing hangs under a tail, so a tail hash leaves the tail table
         // exactly when nothing holds its node.
         tails_.Remove(node.hash);
@@ -852,6 +940,8 @@ private:
     Node* last_host_leaf_{nullptr};
     // How many nodes have HasHostKvDuplicate.
     std::int32_t host_kv_duplicates_{0};
+    // How many nodes currently satisfy isLocallyDeadOrGap.
+    std::int32_t locally_dead_or_gap_nodes_{0};
     TailTable tails_;
     std::deque<ContentHash> dead_candidates_;
 };
@@ -862,7 +952,9 @@ inline BoundaryTree::Hold::Hold(Hold&& other) noexcept
       tier_{other.tier_},
       state_{other.state_},
       closed_{other.closed_},
-      paired_{std::exchange(other.paired_, false)} {}
+      paired_{std::exchange(other.paired_, false)},
+      disk_paired_{std::exchange(other.disk_paired_, false)},
+      host_pinned_{std::exchange(other.host_pinned_, false)} {}
 
 inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept {
     if (this != &other) {
@@ -873,6 +965,8 @@ inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept 
         state_ = other.state_;
         closed_ = other.closed_;
         paired_ = std::exchange(other.paired_, false);
+        disk_paired_ = std::exchange(other.disk_paired_, false);
+        host_pinned_ = std::exchange(other.host_pinned_, false);
     }
     return *this;
 }
@@ -884,6 +978,24 @@ inline void BoundaryTree::Hold::SetPaired(bool paired) noexcept {
     FatalCheck(kind_ == Kind::kEntry && closed_, "only a prefix-closed group's entry pairs across tiers");
     paired_ = paired;
     node_->tree_->changePairs(*node_, paired ? 1 : -1);
+}
+
+inline void BoundaryTree::Hold::SetDiskPaired(bool paired) noexcept {
+    if (node_ == nullptr || paired == disk_paired_) {
+        return;
+    }
+    FatalCheck(kind_ == Kind::kEntry && tier_ == kHost, "only a Host entry pairs with Disk");
+    disk_paired_ = paired;
+    node_->tree_->changeDiskPairs(*node_, paired ? 1 : -1);
+}
+
+inline void BoundaryTree::Hold::SetHostPinned(bool pinned) noexcept {
+    if (node_ == nullptr || pinned == host_pinned_) {
+        return;
+    }
+    FatalCheck(kind_ == Kind::kEntry && tier_ == kHost, "only a Host entry tracks Host pin count");
+    host_pinned_ = pinned;
+    node_->tree_->changeHostPinned(*node_, pinned ? 1 : -1);
 }
 
 inline void BoundaryTree::Hold::reset() noexcept {

@@ -429,6 +429,9 @@ PREFILL_COLLECTIVE_PAYLOADS = ("bf16", "int8-block16")
 ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
+DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY = 16
+
+
 def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -> int:
     """Return a capacity large enough for a full verify window and its int32 count."""
     if type(capacity) is not int or not verify_width <= capacity < (1 << 31):
@@ -624,7 +627,9 @@ class ServerArgs:
     # Other runtime options
     stream_interval: int = 1
     seed: int | None = None
+    cpu_collective_timeout_seconds: float | None = None
     distributed_timeout_seconds: int | None = None
+    bootstrap_send_timeout_seconds: float = 300.0
     download_dir: str | None = None
     # Used for customizing extensible models
     ext_yaml: str | None = None
@@ -815,8 +820,6 @@ class ServerArgs:
     # of their pages, reserved from the KV cache budget; see the flag's help.
     enable_qsa_prefill_bf16_scratch: bool = False
     enable_ple_hot_cache: bool = False
-    # Pack Qwen4-Exp target and draft cache fields into one physical plane.
-    qwen4_exp_flat_kv: bool = True
     sampling_backend: str | None = None
     # Random stream of the non-greedy rows of the FlashInfer sampling backends:
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
@@ -929,7 +932,6 @@ class ServerArgs:
     spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
-    gdn_history_capacity: int | None = None
     eagle3_layers_to_capture: str | None = None
     # EAGLE-Harness dynamic draft trees for EAGLE4 (see the flags' help).
     speculative_exec_mode: int = -1
@@ -1091,8 +1093,9 @@ class ServerArgs:
     disaggregation_mode: str = "null"
     # Prefill role only; None resolves to "early" there (resolve_disaggregation).
     disaggregation_decode_allocation_policy: str | None = None
-    # None keeps waiting for a remote-write fence after cancellation.
+    # None uses the default 60-second CancelAck wait.
     disaggregation_retirement_timeout: float | None = None
+    disaggregation_unsafe_retirement_on_timeout: bool = False
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -1195,6 +1198,12 @@ class ServerArgs:
             raise ValueError("GDS prefill cost requires finite D > 0 and E >= 0")
 
     def __post_init__(self):
+        if self.cpu_collective_timeout_seconds is not None and not (
+            0 < self.cpu_collective_timeout_seconds < float("inf")
+        ):
+            raise ValueError(
+                "--cpu-collective-timeout-seconds must be finite and positive"
+            )
         self.validate_prefix_cache_eviction()
         self.validate_decode_extra_slots()
         self.validate_weight_memory_policy()
@@ -2966,6 +2975,12 @@ class ServerArgs:
 
     def resolve_disaggregation(self):
         timeout = self.disaggregation_retirement_timeout
+        if self.disaggregation_unsafe_retirement_on_timeout:
+            logger.warning(
+                "--disaggregation-unsafe-retirement-on-timeout is deprecated. "
+                "Decode now waits for CancelAck for --disaggregation-retirement-timeout "
+                "seconds (default 60) before releasing the failed request."
+            )
         if timeout is not None:
             if not 0 < timeout < float("inf"):
                 raise ValueError(
@@ -3212,28 +3227,31 @@ class ServerArgs:
             missing = [
                 requirement
                 for supported, requirement in (
-                    (self.device == "npu", "Ascend"),
                     (
-                        self.disaggregation_mode in ("prefill", "decode"),
-                        "a Prefill or Decode worker",
+                        self.disaggregation_mode in ("null", "prefill", "decode"),
+                        "a unified, Prefill or Decode worker",
                     ),
                     (
                         self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
                         "one member per replica (attention TP1/KVP1)",
                     ),
                     (
-                        self.weight_memory_policy == "discard",
-                        "--weight-memory-policy discard",
+                        self.speculative_algorithm in (None, "DFLASH"),
+                        "target-only or DFlash cache layout",
                     ),
-                    (self.model_update_config is not None, "--model-update-config"),
-                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
                     (
-                        self.model_update_draft_weights == "retain",
-                        "--model-update-draft-weights retain",
+                        self.speculative_algorithm is None
+                        or self.model_update_draft_weights != "refresh",
+                        "retained draft weights",
                     ),
                     (
                         weight_version not in ("", "default"),
                         "an explicit --weight-version",
+                    ),
+                    (
+                        self.model_update_config is not None
+                        or self.load_format != "dummy",
+                        "checkpoint-backed target weights",
                     ),
                     (
                         self.disk_tier_paths is None and self.shared_l2_config is None,
@@ -3539,7 +3557,10 @@ class ServerArgs:
                     raise ValueError(
                         "Weight discard requires memory saver and Model Updater configuration"
                     )
-                if self.model_update_draft_weights not in ("retain", "refresh"):
+                if (
+                    self.peer_prefix_port is None
+                    or self.speculative_algorithm is not None
+                ) and self.model_update_draft_weights not in ("retain", "refresh"):
                     raise ValueError(
                         "Weight discard requires an explicit draft update policy"
                     )
@@ -3577,9 +3598,10 @@ class ServerArgs:
         """Require the Model Updater SDK flags together, or none of them.
 
         The config alone cannot select the SDK module, the engine type, or
-        the draft policy, so those three are mandatory with it and
-        meaningless without it.
+        the policy for an installed draft. Target-only peers do
+        not load or restore a draft.
         """
+        peer_saver = self.enable_memory_saver and self.peer_prefix_port is not None
         companions = {
             "--model-update-sdk-module": self.model_update_sdk_module,
             "--model-update-engine-type": self.model_update_engine_type,
@@ -3587,9 +3609,11 @@ class ServerArgs:
         }
         if self.model_update_config is None:
             if (
-                self.device == "npu"
-                and self.enable_memory_saver
-                and self.weight_memory_policy == "discard"
+                self.enable_memory_saver
+                and (
+                    self.peer_prefix_port is not None
+                    or self.weight_memory_policy == "discard"
+                )
                 and self.model_update_draft_weights == "retain"
             ):
                 companions.pop("--model-update-draft-weights")
@@ -3597,6 +3621,12 @@ class ServerArgs:
             if given:
                 raise ValueError(f"{', '.join(given)} require --model-update-config")
             return
+        if (
+            peer_saver
+            and self.speculative_algorithm is None
+            and self.model_update_draft_weights is None
+        ):
+            companions.pop("--model-update-draft-weights")
         missing = [flag for flag, value in companions.items() if value is None]
         if missing:
             raise ValueError(f"--model-update-config requires {', '.join(missing)}")
@@ -3606,7 +3636,7 @@ class ServerArgs:
             raise ValueError("--model-update-config must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("--model-update-config must be a JSON object")
-        if self.model_update_draft_weights not in ("retain", "refresh"):
+        if self.model_update_draft_weights not in (None, "retain", "refresh"):
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
@@ -3978,44 +4008,19 @@ class ServerArgs:
                 "all-reduce does not produce"
             )
 
-    def _validate_gdn_history_capacity(
-        self, capacity: int, *, verify_width: int
-    ) -> int:
-        if self.speculative_algorithm is None or verify_width < 2:
-            raise ValueError(
-                "GDN history requires speculative verification with a verify width of at least 2 tokens"
-            )
-        if (
-            self.speculative_draft_tree
-            or self.decode_monokernel
-            or self.pipeline_parallel_size != 1
-        ):
-            raise ValueError(
-                "GDN history requires chain verify with one pipeline stage and no monokernel"
-            )
-        return validate_linear_attn_history_capacity(
-            capacity, verify_width=verify_width
-        )
-
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
-        for family, legacy_capacity in (
-            ("gdn", self.gdn_history_capacity),
-            ("kda", self.kda_history_capacity),
-        ):
-            if legacy_capacity is None:
-                continue
-            if backend != family:
-                raise ValueError(
-                    f"--{family}-history-capacity requires a {family.upper()} target"
-                )
+        legacy_capacity = self.kda_history_capacity
+        if legacy_capacity is not None:
+            if backend != "kda":
+                raise ValueError("--kda-history-capacity requires a KDA target")
             if capacity is not None and capacity != legacy_capacity:
                 raise ValueError(
-                    f"--{family}-history-capacity conflicts with --linear-attn-history-capacity"
+                    "--kda-history-capacity conflicts with --linear-attn-history-capacity"
                 )
             warnings.warn(
-                f"--{family}-history-capacity is deprecated. "
+                "--kda-history-capacity is deprecated. "
                 "Use --linear-attn-history-capacity instead.",
                 FutureWarning,
                 stacklevel=2,
@@ -4039,7 +4044,14 @@ class ServerArgs:
         if backend == "gdn":
             if not self.enable_replay_ssm:
                 raise ValueError("GDN history requires ReplaySSM")
-            return self._validate_gdn_history_capacity(capacity, verify_width=width)
+            if (
+                self.speculative_draft_tree
+                or self.decode_monokernel
+                or self.pipeline_parallel_size != 1
+            ):
+                raise ValueError(
+                    "GDN history requires chain verify with one pipeline stage and no monokernel"
+                )
         return validate_linear_attn_history_capacity(capacity, verify_width=width)
 
     def validate(self):
@@ -4050,15 +4062,6 @@ class ServerArgs:
         self.validate_allreduce_quantization()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
-        if self.gdn_history_capacity is not None:
-            if not self.enable_replay_ssm:
-                raise ValueError(
-                    "--gdn-history-capacity requires ReplaySSM for speculative verification"
-                )
-            width = self.speculative_num_draft_tokens or 1
-            self._validate_gdn_history_capacity(
-                self.gdn_history_capacity, verify_width=width
-            )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
         if self.acl_graph_memory_policy == "cpu_backup" and (
@@ -4426,8 +4429,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_cache_dtype,
             choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
-            help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
-            'rows (fp16 activations convert on write). "fp8" is an alias for '
+            help='Data type for attention KV storage. "auto" defaults to BF16 and '
+            'selects FP8 E4M3 when the checkpoint declares FP8 KV. "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
@@ -5095,6 +5098,13 @@ class ServerArgs:
             help="The random seed.",
         )
         parser.add_argument(
+            "--bootstrap-send-timeout-seconds",
+            type=float,
+            default=ServerArgs.bootstrap_send_timeout_seconds,
+            help="Maximum time to send launch arguments to one native rank; "
+            "does not limit model loading or readiness.",
+        )
+        parser.add_argument(
             "--distributed-timeout-seconds",
             metavar="DISTRIBUTED_TIMEOUT_SECONDS",
             type=int,
@@ -5103,6 +5113,12 @@ class ServerArgs:
             "(initialization and collectives); the fused KVP history "
             "all-gather's in-kernel waits end before it (see "
             "docs/serving/parallelism.md).",
+        )
+        parser.add_argument(
+            "--cpu-collective-timeout-seconds",
+            type=float,
+            default=ServerArgs.cpu_collective_timeout_seconds,
+            help="Optional total timeout for active Rust CPU collectives; idle frontend relay waits are excluded. Choose a budget that covers rank skew during model operations.",
         )
         parser.add_argument(
             "--download-dir",
@@ -5516,8 +5532,9 @@ class ServerArgs:
             "--linear-attn-history-capacity",
             type=int,
             default=ServerArgs.linear_attn_history_capacity,
-            help="FP32 decode records per history slot and GDN or KDA layer, "
-            "including the full verify window. KDA defaults to 16.",
+            help="FP32 decode records per execution slot and GDN or KDA layer, "
+            "including the full verify window. Supported GDN and KDA targets "
+            f"default to {DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY}.",
         )
         legacy_history_args = parser.add_argument_group(
             "Deprecated linear-attention capacity options"
@@ -5589,17 +5606,6 @@ class ServerArgs:
             "Requires PLE offloading and a supported table format and CUDA kernel. "
             "Small lookups and CUDA graphs use regular host gather. "
             "TOKENSPEED_PLE_HOST_CACHE_SLOTS must be a power of two greater than one.",
-        )
-        parser.add_argument(
-            "--qwen4-exp-flat-kv",
-            action=argparse.BooleanOptionalAction,
-            dest="qwen4_exp_flat_kv",
-            default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
-            "one plane per pipeline stage by default. Full-history block IDs "
-            "translate to contiguous atom pages. State and recent windows use "
-            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
-            "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(
             "--sampling-backend",
@@ -6118,14 +6124,8 @@ class ServerArgs:
             "--enable-deferred-gdn-state",
             action="store_true",
             default=ServerArgs.enable_deferred_gdn_state,
-            help="Defer accepted GDN recurrent replay to the next layer's WY (BF16 T4 chains).",
-        )
-        legacy_history_args.add_argument(
-            "--gdn-history-capacity",
-            type=int,
-            default=ServerArgs.gdn_history_capacity,
-            help="Keep this many GDN recurrent records per request and layer, "
-            "including the verify window. Requires --enable-deferred-gdn-state.",
+            help="Defer accepted GDN recurrent replay by one round (BF16 T4 chains) "
+            "when --linear-attn-history-capacity is omitted.",
         )
         parser.add_argument(
             "--disable-replay-ssm",
@@ -6895,9 +6895,14 @@ class ServerArgs:
             "--disaggregation-retirement-timeout",
             type=float,
             default=ServerArgs.disaggregation_retirement_timeout,
-            help="Decode only: seconds to wait for a failed receive's remote-write "
-            "fence before failing the engine. Does not release unfenced KV pages. "
-            "Requires an external restart supervisor. Omitted: keep waiting.",
+            help="Seconds Decode waits for CancelAck after the first cancellation send "
+            "attempt (default: 60). If acknowledgments are missing at expiry, Decode "
+            "releases that request's pages; late remote writes may corrupt reused pages.",
+        )
+        parser.add_argument(
+            "--disaggregation-unsafe-retirement-on-timeout",
+            action="store_true",
+            help="Deprecated compatibility option. Decode always uses the CancelAck timeout.",
         )
         parser.add_argument(
             "--epd-admission-max-waiting",

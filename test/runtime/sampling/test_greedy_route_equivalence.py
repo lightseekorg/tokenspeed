@@ -245,3 +245,102 @@ def test_verify_top_k1_equals_greedy_chain(backend_name):
     for b in range(bs):
         acc = int(ref_accept[b])
         torch.testing.assert_close(predict[b, :acc], ref_predict[b, :acc])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [1, 8])
+def test_canonical_overlay_preserves_mixed_outputs(device, dtype, width):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from tokenspeed_kernel.ops.sampling import argmax
+
+    from tokenspeed.runtime.sampling.backends.flashinfer import canonical_greedy_verify
+    from tokenspeed.runtime.sampling.backends.greedy import _verify_chain_greedy
+
+    bs, vocab = 4, 1024
+    logits = torch.randn(bs * width, vocab, device=device, dtype=dtype)
+    candidates = torch.randint(vocab, (bs, width), device=device, dtype=torch.int32)
+    topks = torch.ones(bs * width, device=device, dtype=torch.int32)
+    initial = [
+        torch.arange(bs * width, device=device, dtype=torch.int32),
+        torch.full((bs, width), -7, device=device, dtype=torch.int32),
+        torch.full((bs,), 37, device=device, dtype=torch.int32),
+    ]
+    output = [x.clone() for x in initial]
+
+    def run():
+        canonical_greedy_verify(
+            logits=logits,
+            top_ks=topks,
+            candidates=candidates,
+            predict=output[0],
+            accept_index=output[1],
+            accept_length=output[2],
+        )
+
+    run()
+    graph = None
+    if device == "cuda":
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+    for step in range(8):
+        logits.normal_()
+        if step == 2:
+            logits.zero_()
+            logits[:, ::2] = -0.0
+        elif step == 3:
+            logits[:, 7] = float("nan")
+        elif step == 4:
+            logits.fill_(float("nan"))
+        elif step == 5:
+            logits[:, 3] = float("inf")
+        elif step == 6:
+            logits.fill_(float("-inf"))
+        selected = torch.tensor([1, 2, 1, 1073741824], device=device).roll(step)
+        if step == 0:
+            selected.fill_(1)
+        elif step == 1:
+            selected.fill_(1073741824)
+        topks.copy_(selected.repeat_interleave(width))
+        target = argmax(logits).view(bs, width)
+        if width > 1:
+            candidates[:, 1:].copy_(target[:, :-1])
+        greedy = [
+            target.reshape(-1).int(),
+            torch.full_like(initial[1], -1),
+            torch.empty_like(initial[2]),
+        ]
+        _verify_chain_greedy(*greedy, candidates, target, bs, width)
+        expected = [
+            torch.where(
+                (selected == 1).repeat_interleave(width), greedy[0], initial[0]
+            ),
+            torch.where((selected == 1)[:, None], greedy[1], initial[1]),
+            torch.where(selected == 1, greedy[2], initial[2]),
+        ]
+        for a, b in zip(output, initial):
+            a.copy_(b)
+        graph.replay() if graph is not None else run()
+        assert all(torch.equal(a, b) for a, b in zip(output, expected))
+
+
+def test_masked_greedy_rejects_inconsistent_explicit_width():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from tokenspeed.runtime.sampling.backends.greedy import _verify_chain_greedy
+
+    candidates = torch.zeros((2, 8), device="cuda", dtype=torch.int32)
+    mask = torch.ones(2, device="cuda", dtype=torch.bool)
+    with pytest.raises(ValueError, match="matching"):
+        _verify_chain_greedy(
+            candidates.flatten().clone(),
+            candidates.clone(),
+            candidates[:, 0].clone(),
+            candidates,
+            candidates.long(),
+            2,
+            7,
+            active_mask=mask,
+        )

@@ -492,6 +492,7 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
         residual,
         ctx: ForwardContext,
         input_ids: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, None]:
         """Run the Gated DeltaNet layer's launch. Returns the output streams.
 
@@ -501,6 +502,7 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
         the memory-side cache.
         """
         del positions
+        _refuse_aux_capture(aux_hidden_states)
         state = self.monokernel_state
         rows = hidden_states.shape[0]
         hidden_states = _streams(hidden_states, residual)
@@ -619,6 +621,7 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         residual,
         ctx: ForwardContext,
         input_ids: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, None]:
         """Run the QSA layer's launch. Returns the output streams.
 
@@ -629,6 +632,7 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         its output becomes the state's ``lm_head_input``.
         """
         del input_ids
+        _refuse_aux_capture(aux_hidden_states)
         state = self.monokernel_state
         rows = hidden_states.shape[0]
         hidden_states = _streams(hidden_states, residual)
@@ -778,6 +782,19 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         return (
             hidden_states.index_select(0, live),
             positions.index_select(1, live).contiguous(),
+        )
+
+
+def _refuse_aux_capture(aux_hidden_states: list[torch.Tensor] | None) -> None:
+    """A launch runs the whole layer and hands over no attention input, so
+    it cannot give an EAGLE3/DFLASH tap. The model passes ``None`` for a
+    layer it does not tap; ``require_aux_capture`` refuses taps with
+    ``--decode-monokernel`` at startup, so a tap request here is a bug.
+    """
+    if aux_hidden_states is not None:
+        raise RuntimeError(
+            "a monokernel launch got an aux hidden-state tap request: "
+            "EAGLE3/DFLASH capture does not support --decode-monokernel"
         )
 
 

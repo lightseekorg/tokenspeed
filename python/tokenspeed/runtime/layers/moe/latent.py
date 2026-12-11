@@ -424,6 +424,14 @@ class Kimi3LatentProjection(ReplicatedLinear):
             return local
         return all_gather(local.contiguous(), self.column_group, dim=-1)
 
+    def gathers_columns(self, num_tokens: int) -> bool:
+        """Whether ``forward`` projects this rank's columns and all-gathers them at this width."""
+        return (
+            self.narrowed
+            and self.column_group is not None
+            and not self.multicast_down.handles(num_tokens)
+        )
+
     def project_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's ``output_size/tp`` columns, ungathered.
 

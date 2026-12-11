@@ -43,12 +43,16 @@ Every task declares one `workflow_stage`:
 - `unit-test` for kernel and runtime tests
 - `kernel-benchmark` for registration-level kernel performance tests
 - `model-test` for model evaluation and performance tests
+- `perf-test` for model performance tests that run after the model tests
+  (AMD MI350 only)
 
 Only AMD workflows run the `import-check` stage, so its tasks must use AMD
-runner labels. Validation rejects other runner labels for that stage.
+runner labels. Validation rejects other runner labels for that stage. Only
+AMD MI350 Tests runs the `perf-test` stage, so its tasks must use MI350 runner
+labels, and validation rejects other runner labels for it.
 
 The NVIDIA B200 Tests and AMD Tests workflows run unit tests before model
-tests. AMD kernel benchmarks run in the separate AMD Kernel Benchmark workflow,
+tests. AMD MI350 Tests then runs its model performance tests in `perf-test`. AMD kernel benchmarks run in the separate AMD Kernel Benchmark workflow,
 concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
@@ -249,8 +253,8 @@ ignore_changes:
 ```
 
 `model_sources` lists the model modules (directly under
-`python/tokenspeed/runtime/models/`) that a model-test task serves, including
-those its model and draft model import. On pull requests the scan drops the
+`python/tokenspeed/runtime/models/`) that a `model-test` or `perf-test` task
+serves, including those its model and draft model import. On pull requests the scan drops the
 task when every changed file is Markdown, another model's module, or a test
 under `test/runtime/` or `tokenspeed-kernel/test/`; a unit-test task keeps the
 tests its definition names, as files or directories, and every test helper. A
@@ -463,7 +467,8 @@ workflow, except the disabled `NVIDIA ARM Tests` and the scheduled
 own jobs: a `plan` job that runs
 `test/ci_system/plan.py --runner-group <group>`, one job per stage (such as
 `unit-test` and `model-test`), and a `finish` job. A `model-test` job waits for
-the workflow's unit tests. Each stage job runs one task per matrix entry with
+the workflow's unit tests, and the MI350 `perf-test` job waits for its model
+tests. Each stage job runs one task per matrix entry with
 an action from `.github/actions/`: `run-arc` on ARC runner pods, `run-npu` on
 Ascend NPU runners, or `run-slurm` on the GB200 and GB300 Slurm clusters.
 Among the CI test workflows, only `nvidia-b200-tests-pack.yml` is called by
@@ -959,8 +964,8 @@ They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
 otherwise caches under the container's discarded home directory and every task
 would compile its kernels cold.
 
-The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
-CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
+The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.7 by image digest.
+CUDA job setup installs FlashInfer 0.7.7 and cuDNN Frontend 1.33.0 from
 the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
 cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
 the JIT-cache providers from the matching FlashInfer CUDA index and verifies
@@ -992,7 +997,9 @@ generated Slurm commands and scripts.
 `--wait` keeps the dispatcher process alive until every submitted Slurm job
 reaches a terminal state. `--report-dir PATH` then collects a `manifest.json`,
 Markdown summary, per-job logs, and available `result.json` files under
-`PATH`. The command succeeds only when every job reaches `COMPLETED`. SIGINT or
+`PATH`. The command succeeds only when every job reaches `COMPLETED` and every
+required packed task has a passing result. Completed allocations allow up to
+60 seconds for required task result files to become readable. SIGINT or
 SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
 
 Packed tasks show their own results rather than the allocation's combined exit

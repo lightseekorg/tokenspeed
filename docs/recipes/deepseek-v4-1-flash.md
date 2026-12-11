@@ -37,6 +37,12 @@ the model name in inference requests.
 
 ## Control masked token IDs
 
+On Ascend 950, the standard dense target head reads BF16 hidden states and
+checkpoint weights and writes FP32 logits with DeepGEMM. Each vocabulary shard
+keeps that precision through masking, so sampling can distinguish scores
+that would tie if rounded to BF16. Explicit bitwise numerics use their
+configured projection plan.
+
 The target LM head masks BOS, PAD, and the image control/placeholder token IDs
 `0, 2, 129262..129264` to `-inf`. The mask applies before ordinary sampling,
 fused argmax, and speculative verification, and to target-side logprob scoring;

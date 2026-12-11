@@ -37,6 +37,10 @@ pub struct Peer {
     origin: Instant,
     member: usize,
     metrics: Option<Arc<ts_metrics::PeerMetrics>>,
+    physical_metrics: Option<Arc<ts_metrics::PeerMetrics>>,
+    pusher: Arc<dyn super::push::PagePusher>,
+    push_totals: [u64; 5],
+    next_push_sample_us: i64,
     next_sample_us: i64,
     previous_totals: [u64; 4],
 }
@@ -91,7 +95,12 @@ impl Peer {
             }
             control.async_host = true;
         }
-        let reads = read::Reads::start(transfers.reader, transfers.pusher, READ_CONCURRENCY)?;
+        let reads = read::Reads::start(
+            transfers.reader,
+            transfers.pusher.clone(),
+            READ_CONCURRENCY,
+            Duration::from_millis(retirement_bound_ms.into()),
+        )?;
         Ok(Self {
             reads: Arc::new(Mutex::new(reads)),
             control: Arc::new(Mutex::new(control)),
@@ -107,6 +116,10 @@ impl Peer {
             origin,
             member,
             metrics: None,
+            physical_metrics: None,
+            pusher: transfers.pusher,
+            push_totals: [0; 5],
+            next_push_sample_us: 0,
             next_sample_us: 0,
             previous_totals: [0; 4],
         })
@@ -199,6 +212,7 @@ impl Peer {
     /// Supply native registration ownership for coordinated KV memory transitions.
     pub fn enable_memory_transitions(&mut self, registration: Box<dyn Registration>) {
         self.control.lock().require_retirement = true;
+        self.reads.lock().require_retirement();
         self.registration = Some(registration);
     }
 
@@ -263,6 +277,7 @@ impl Peer {
         physical: Option<Arc<ts_metrics::PeerMetrics>>,
     ) {
         self.metrics = logical.clone();
+        self.physical_metrics = physical.clone();
         let mut control = self.control.lock();
         control.logical_meter = logical;
         control.meter = physical;
@@ -277,6 +292,27 @@ impl Peer {
     }
     /// The native counters survive gaps between scrapes; gauges are sampled once per second.
     pub fn sample_scheduler(&mut self, scheduler: &mut Scheduler, now_us: i64) {
+        if let Some(metrics) = &self.physical_metrics {
+            if now_us >= self.next_push_sample_us {
+                self.next_push_sample_us = now_us.saturating_add(1_000_000);
+                let stats = self.pusher.push_stats();
+                let totals = [
+                    ("push_disk_read_bytes", stats.physical_disk_read_bytes),
+                    ("push_requested_bytes", stats.logical_requested_bytes),
+                    ("push_rdma_written_bytes", stats.rdma_written_bytes),
+                    ("push_shared_subchunk_hits", stats.shared_subchunk_hits),
+                    ("push_legacy_rejections", stats.legacy_rejections),
+                ];
+                for ((name, total), previous) in totals.into_iter().zip(&mut self.push_totals) {
+                    metrics.increment(name, total.saturating_sub(*previous));
+                    *previous = total;
+                }
+                metrics.snapshot(
+                    "push_active_pinned_subchunks",
+                    stats.active_pinned_subchunks as usize,
+                );
+            }
+        }
         let Some(metrics) = self.metrics.as_ref().filter(|_| self.member == 0) else {
             return;
         };

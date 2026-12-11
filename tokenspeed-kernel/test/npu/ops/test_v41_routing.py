@@ -59,6 +59,30 @@ def test_mega_gate_matches_score_routing(rows):
         gate_weight=wp,
         override="ascend_bf16_mega_gate",
     )
+    route_out = (
+        torch.empty_like(actual),
+        torch.empty_like(indices, dtype=torch.int64),
+    )
+    direct = moe_topk(
+        None,
+        6,
+        "sqrt_softplus",
+        "topk",
+        True,
+        1.5,
+        correction_bias=bias.npu(),
+        hidden_states=xp,
+        gate_weight=wp,
+        topk_indices_dtype=torch.int64,
+        out=route_out,
+    )
+    for produced, destination, expected_value in zip(
+        direct, route_out, (actual, indices.long()), strict=True
+    ):
+        assert produced.data_ptr() == destination.data_ptr()
+        torch.testing.assert_close(
+            destination.cpu(), expected_value.cpu(), rtol=0, atol=0
+        )
     expected_ids, order = ids.sort(dim=-1)
     actual_ids, actual_order = indices.cpu().long().sort(dim=-1)
     torch.testing.assert_close(actual_ids, expected_ids)
@@ -102,6 +126,11 @@ def test_mega_gate_with_checkpoint_router():
     ids = (scores + bias).topk(k).indices.sort(dim=1).values
     expected = scores.gather(1, ids)
     expected = expected / expected.sum(dim=1, keepdim=True) * factor
+    device_inputs = dict(
+        correction_bias=bias.npu(),
+        hidden_states=x.npu(),
+        gate_weight=weight.npu(),
+    )
     actual, indices = moe_topk(
         None,
         k,
@@ -109,13 +138,67 @@ def test_mega_gate_with_checkpoint_router():
         "topk",
         True,
         factor,
-        correction_bias=bias.npu(),
-        hidden_states=x.npu(),
-        gate_weight=weight.npu(),
         override="ascend_bf16_mega_gate",
+        **device_inputs,
     )
+    direct = torch.empty_like(actual), torch.empty_like(indices, dtype=torch.int64)
+    moe_topk(
+        None,
+        k,
+        "sqrt_softplus",
+        "topk",
+        True,
+        factor,
+        topk_indices_dtype=torch.int64,
+        out=direct,
+        **device_inputs,
+    )
+    torch.testing.assert_close(direct[0].cpu(), actual.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(direct[1].cpu(), indices.cpu().long(), rtol=0, atol=0)
     actual_ids, order = indices.cpu().long().sort(dim=1)
     torch.testing.assert_close(actual_ids, ids)
     torch.testing.assert_close(
         actual.cpu().gather(1, order), expected, rtol=2e-5, atol=2e-5
     )
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_random_mega_gate_uses_ep_rank_and_masks_padding():
+    hidden = torch.zeros((257, 5120), dtype=torch.bfloat16, device="npu")
+    gate = torch.zeros((384, 5120), dtype=hidden.dtype, device=hidden.device)
+    active = torch.arange(hidden.shape[0], device=hidden.device) % 17 != 0
+    out = (
+        torch.empty((257, 6), dtype=torch.float32, device=hidden.device),
+        torch.empty((257, 6), dtype=torch.int64, device=hidden.device),
+    )
+
+    def route(ep_rank):
+        weights, indices = moe_topk(
+            None,
+            6,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            hidden_states=hidden,
+            gate_weight=gate,
+            out=out,
+            topk_indices_dtype=torch.int64,
+            random_routing=(active, ep_rank),
+        )
+        assert weights.data_ptr() == out[0].data_ptr()
+        assert indices.data_ptr() == out[1].data_ptr()
+        return weights.cpu(), indices.cpu()
+
+    live = active.cpu()
+    all_ids = []
+    for rank in range(8):
+        weights, ids = route(rank)
+        assert (ids[~live] == -1).all() and (weights[~live] == 0).all()
+        selected = ids[live].sort(dim=1).values
+        assert ((selected >= 0) & (selected < 384)).all()
+        assert (selected[:, 1:] != selected[:, :-1]).all()
+        assert ((weights[live] > 0) & (weights[live] <= 1)).all()
+        assert all(not torch.equal(ids, other) for other in all_ids)
+        all_ids.append(ids)
+    assert torch.equal(route(0)[1], all_ids[0])

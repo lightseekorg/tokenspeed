@@ -328,6 +328,11 @@ bool CoversTier(std::uint8_t residency, std::size_t tier) {
     return (residency & accepted) != 0;
 }
 
+constexpr std::uint8_t CoverageBits(std::uint8_t residency) {
+    return static_cast<std::uint8_t>(
+        (residency & TierBit(BoundaryTree::kHost)) ? (residency | TierBit(BoundaryTree::kDisk)) : residency);
+}
+
 }  // namespace
 
 CacheCoordinator::BoundaryEventStatus CacheCoordinator::GetBoundaryEventStatus(const CacheKey& boundary,
@@ -361,6 +366,11 @@ CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(c
     return status;
 }
 
+bool CacheCoordinator::HasLowerTierBoundary(const ContentHash& content_hash) const {
+    const auto* node = store_.Boundaries().Find(content_hash);
+    return node != nullptr && (node->OnHost() || node->OnDisk());
+}
+
 std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabled) {
     return refreshBoundaryRoutesImpl<false>(disk_enabled, nullptr);
 }
@@ -379,15 +389,25 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
     const bool rebuild = boundary_routes_disk_enabled_ != disk_enabled;
     boundary_routes_disk_enabled_ = disk_enabled;
     auto& tree = store_.Boundaries();
-    auto changes = tree.TakeRouteChanges();
+    auto& scratch = route_refresh_scratch_;
+    tree.TakeRouteChanges(scratch.changes);
+    auto& changes = scratch.changes;
     std::vector<ContentHash> changed;
     if (!rebuild && changes.subtrees.empty() && changes.endpoints.empty() && changes.parents.empty()) return changed;
 
+    struct ClearScratchOnExit {
+        BoundaryRouteRefreshScratch& scratch;
+        ~ClearScratchOnExit() { scratch.Clear(); }
+    } clear_on_exit{scratch};
+
     using Node = BoundaryTree::Node;
+    const auto num_groups = store_.Groups().size();
     const auto page = store_.PrefixGranularity();
     const auto* host = store_.HostPool();
-    std::vector<std::int32_t> blocks_per_page(store_.Groups().size());
-    std::vector<std::int32_t> sink_limits(store_.Groups().size());
+    auto& blocks_per_page = scratch.blocks_per_page;
+    auto& sink_limits = scratch.sink_limits;
+    blocks_per_page.assign(num_groups, 0);
+    sink_limits.assign(num_groups, 0);
     constexpr auto kMax = std::numeric_limits<std::int32_t>::max();
     for (const auto group : store_.MatchOrder()) {
         const auto id = static_cast<std::int32_t>(group);
@@ -403,16 +423,25 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
             (host && index.Contains(*host, key) ? TierBit(BoundaryTree::kHost) : 0) |
             (disk_enabled && index.Contains(*disk, key) ? TierBit(BoundaryTree::kDisk) : 0));
     };
-    const auto refresh_history = [&](Node& node) {
+    struct HistoryRefreshOutcome {
+        bool summary_changed{true};
+        std::int64_t swa_dirty_until_tokens{0};
+    };
+    const auto refresh_history = [&](Node& node) -> HistoryRefreshOutcome {
         auto& routes = node.routes;
+        const bool had_summary = !rebuild && routes.groups.size() == num_groups &&
+                                 routes.boundary_tokens == node.boundary_tokens && routes.full_chain;
         const bool tail = node.tail_tokens > 0;
         const auto full_pages = node.boundary_tokens / page;
         const auto* parent = node.parent;
+        routes.boundary_tokens = node.boundary_tokens;
         routes.full_chain =
             !tail &&
             (parent ? parent->routes.full_chain && parent->boundary_tokens / page == full_pages - 1 : full_pages == 1);
         routes.history_on_host_or_disk = true;
-        routes.groups.resize(store_.Groups().size());
+        routes.groups.resize(num_groups);
+        HistoryRefreshOutcome outcome{.summary_changed = !had_summary || !routes.full_chain,
+                                      .swa_dirty_until_tokens = 0};
         for (const auto group : store_.MatchOrder()) {
             if (store_.GroupIsState(group)) continue;
             auto& summary = routes.groups[group];
@@ -420,6 +449,12 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
             const auto required =
                 tail ? store_.TailBlocksFor(static_cast<std::int32_t>(group), node.tail_tokens) : per_page;
             const bool prefix_closed = store_.Groups()[group].Matcher().IsPrefixClosed();
+            const bool had_local = had_summary && summary.local_mask.size() == static_cast<std::size_t>(per_page);
+            const auto prev_dev_prefix = summary.dev_prefix;
+            const auto prev_last_missing = summary.last_missing;
+            const auto prev_sink_host = summary.sink_last_missing_host;
+            const auto prev_sink_disk = summary.sink_last_missing_disk;
+            bool swa_local_changed = !had_local && !prefix_closed;
             summary.local_mask.resize(per_page);
             summary.dev_prefix = 0;
             summary.last_missing.fill(-1);
@@ -434,6 +469,9 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
             }
             for (std::int32_t offset = 0; offset < per_page; ++offset) {
                 const auto mask = residency(group, node.hash, offset);
+                if (had_local && !prefix_closed && CoverageBits(summary.local_mask[offset]) != CoverageBits(mask)) {
+                    swa_local_changed = true;
+                }
                 summary.local_mask[offset] = mask;
                 if (prefix_closed && offset < required) {
                     routes.history_on_host_or_disk &= CoversTier(mask, BoundaryTree::kDisk);
@@ -450,7 +488,18 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
                     if (!CoversTier(mask, BoundaryTree::kDisk)) summary.sink_last_missing_disk = block;
                 }
             }
+            if (!had_local || summary.dev_prefix != prev_dev_prefix || summary.last_missing != prev_last_missing ||
+                summary.sink_last_missing_host != prev_sink_host || summary.sink_last_missing_disk != prev_sink_disk) {
+                outcome.summary_changed = true;
+            }
+            if (swa_local_changed) {
+                const auto lookback = std::max<std::int64_t>(
+                    0, static_cast<std::int64_t>(store_.Groups()[group].Spec().sliding_window) - 1);
+                outcome.swa_dirty_until_tokens = std::max(outcome.swa_dirty_until_tokens,
+                                                          static_cast<std::int64_t>(node.boundary_tokens) + lookback);
+            }
         }
+        return outcome;
     };
     const auto refresh_endpoint = [&](Node& node) {
         auto& routes = node.routes;
@@ -538,14 +587,14 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
         return true;
     };
 
-    std::unordered_set<ContentHash> missing;
+    auto& missing = scratch.missing;
     const auto find_changed = [&](const ContentHash& hash) {
         auto* node = tree.Find(hash);
         if (!node && missing.insert(hash).second) changed.push_back(hash);
         return node;
     };
-    std::vector<Node*> roots;
-    std::unordered_set<const Node*> climbed;
+    auto& roots = scratch.roots;
+    auto& climbed = scratch.climbed;
     for (const auto& hash : changes.subtrees) {
         if (auto* node = find_changed(hash); node && !rebuild) {
             if (!climbed.insert(node).second) continue;
@@ -561,7 +610,7 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
             if (!covered) roots.push_back(node);
         }
     }
-    std::vector<Node*> endpoints;
+    auto& endpoints = scratch.endpoints;
     for (const auto& hash : changes.endpoints) {
         if (auto* node = find_changed(hash); node && !rebuild) endpoints.push_back(node);
     }
@@ -570,18 +619,14 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
     } else {
         std::ranges::sort(roots, {}, &Node::boundary_tokens);
     }
-    std::unordered_set<const Node*> visited_subtree;
-    std::vector<Node*> dirty_parents;
-    struct Frame {
-        Node* node;
-        bool leaving;
-    };
-    std::vector<Frame> stack;
+    auto& visited_subtree = scratch.visited_subtree;
+    auto& dirty_parents = scratch.dirty_parents;
+    auto& stack = scratch.stack;
     for (auto* root : roots) {
         if (visited_subtree.contains(root)) continue;
-        stack.push_back({root, false});
+        stack.push_back({root, 0, false});
         while (!stack.empty()) {
-            const auto [node, leaving] = stack.back();
+            const auto [node, dirty_local_until_tokens, leaving] = stack.back();
             stack.pop_back();
             if (leaving) {
                 if (refresh_route(*node) && node == root && node->parent) dirty_parents.push_back(node->parent);
@@ -589,11 +634,24 @@ std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_e
             }
             if (!rebuild) visited_subtree.insert(node);
             if constexpr (TrackStats) ++stats->visited_nodes;
-            refresh_history(*node);
+            const auto history = refresh_history(*node);
             refresh_endpoint(*node);
             changed.push_back(node->hash);
-            stack.push_back({node, true});
-            for (auto* child = node->first_child; child; child = child->next_sibling) stack.push_back({child, false});
+            stack.push_back({node, 0, true});
+            const auto next_dirty_until = std::max(dirty_local_until_tokens, history.swa_dirty_until_tokens);
+            // Every attached child boundary extends this node by at least one token,
+            // so skip walking the child list when neither the inherited summary nor
+            // any sliding-window lookback reaches beyond this node.
+            if (rebuild || history.summary_changed ||
+                next_dirty_until > static_cast<std::int64_t>(node->boundary_tokens) + 1) {
+                for (auto* child = node->first_child; child; child = child->next_sibling) {
+                    if constexpr (TrackStats) ++stats->examined_child_links;
+                    if (rebuild || history.summary_changed ||
+                        static_cast<std::int64_t>(child->boundary_tokens) < next_dirty_until) {
+                        stack.push_back({child, next_dirty_until, false});
+                    }
+                }
+            }
         }
     }
     for (auto* node : endpoints) {

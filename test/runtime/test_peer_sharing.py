@@ -43,6 +43,7 @@ from tokenspeed.runtime.cache.peer import (  # noqa: E402
     peer_incarnation,
     peer_scheduler_config,
     peer_semantic_id,
+    remappable_peer_state_abi,
 )
 from tokenspeed.runtime.cache.transfer.layout import (  # noqa: E402
     CacheField,
@@ -485,7 +486,6 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
         ({"kvstore_storage_backend": "mooncake"}, "--kvstore-storage-backend"),
         ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size"),
         ({"query_context_parallel_size": 2}, "--query-context-parallel-size"),
-        ({"enable_memory_saver": True}, "Peer memory saver requires Ascend"),
     ],
 )
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
@@ -509,19 +509,192 @@ def _memory_peer_args(**overrides) -> ServerArgs:
     )
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_peer_memory_saver_admits_single_member_ascend_pd(role):
-    _memory_peer_args(disaggregation_mode=role).validate_peer_prefix_options()
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("draft", [None, "DFLASH"])
+@pytest.mark.parametrize("policy", ["discard", "cpu_backup"])
+def test_peer_memory_saver_admits_role_draft_and_weight_policy_independently(
+    role, draft, policy
+):
+    args = _memory_peer_args(
+        disaggregation_mode=role,
+        speculative_algorithm=draft,
+        weight_memory_policy=policy,
+        model_update_config=None,
+        model_update_draft_weights="retain" if draft and policy == "discard" else None,
+    )
+    args.validate_weight_memory_policy()
+    args.validate_model_update_options()
+    args.validate_peer_prefix_options()
+    if draft and policy == "cpu_backup":
+        args.model_update_draft_weights = "retain"
+        args.validate_model_update_options()
+        args.validate_peer_prefix_options()
+
+
+def test_target_only_peer_updater_requires_only_target_options():
+    args = _memory_peer_args(
+        speculative_algorithm=None,
+        model_update_draft_weights=None,
+        model_update_sdk_module="adapter",
+        model_update_engine_type="target",
+    )
+    args.validate_model_update_options()
+    args.validate_peer_prefix_options()
+    args.speculative_algorithm = "DFLASH"
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
+
+
+def test_gpu_peer_saver_accepts_a_target_only_updater():
+    # Both CUDA and ROCm use ServerArgs.device == "cuda".
+    args = _memory_peer_args(
+        device="cuda",
+        speculative_algorithm=None,
+        model_update_draft_weights=None,
+        model_update_sdk_module="adapter",
+        model_update_engine_type="target",
+    )
+    args.validate_weight_memory_policy()
+    args.validate_peer_prefix_options()
+    args.validate_model_update_options()
+    args.enable_memory_saver = False
+    args.validate_peer_prefix_options()
+    with pytest.raises(ValueError, match="requires --model-update-draft-weights"):
+        args.validate_model_update_options()
+
+
+def test_remappable_peer_layout_is_independent_of_checkpoint_location(tmp_path):
+    from types import SimpleNamespace
+
+    from transformers import Qwen3Config
+
+    from tokenspeed.runtime.cache.l3.factory import cache_layout_deployment_id
+    from tokenspeed.runtime.execution.weight_loader import loaded_peer_checkpoint_id
+    from tokenspeed.runtime.model_loader.loader import LoadedCheckpointSource
+
+    args = _peer_args(
+        served_model_name="qwen",
+        weight_version="1",
+        enable_memory_saver=True,
+        extra_server_args={},
+        model_loader_extra_config={},
+    )
+    config = Qwen3Config()
+    model = SimpleNamespace(
+        hf_config=config,
+        model_override_args={},
+        dtype="bfloat16",
+        quantization=None,
+        revision=None,
+        runtime_config=None,
+    )
+    groups = (CacheGroupLayout("full", 1, (CacheField("k", 0, 0, 16, 16),)),)
+
+    def layout(path, *, for_peer=True):
+        args.model = model.model_path = str(path)
+        return cache_layout_deployment_id(
+            args,
+            model,
+            None,
+            cache_layout=SimpleNamespace(groups=groups),
+            checkpoint_granularities=(),
+            group_shard_counts=(1,),
+            attention_backend_name="mha",
+            draft_attention_backend_name="",
+            world_cpu_group=None,
+            for_peer=for_peer,
+        )
+
+    def semantic(path):
+        abi = remappable_peer_state_abi(
+            None, ordinary_layout=layout(path), target_config=config, draft_config=None
+        )
+        abi["target_checkpoint"] = loaded_peer_checkpoint_id(
+            [LoadedCheckpointSource(str(path))], args, "safetensors"
+        )
+        return peer_semantic_id(args.served_model_name, None, args.weight_version, abi)
+
+    reader, holder = tmp_path / "reader", tmp_path / "holder"
+    for path in (reader, holder):
+        config.save_pretrained(path)
+        (path / "model.safetensors").write_bytes(b"same weights")
+    accepted = semantic(reader)
+    assert semantic(holder) == accepted
+    args.disable_tf32 = not args.disable_tf32
+    assert semantic(holder) != accepted
+    args.disable_tf32 = not args.disable_tf32
+    (holder / "model.safetensors").write_bytes(b"other weights")
+    assert semantic(holder) != accepted
+    (holder / "model.safetensors").write_bytes(b"same weights")
+    assert layout(reader, for_peer=False) != layout(holder, for_peer=False)
+    args.enable_memory_saver = False
+    assert layout(reader) != layout(holder)
+
+
+def test_remappable_recipe_identifies_only_the_loaded_models():
+    from transformers import Qwen3Config
+
+    config = Qwen3Config()
+    single = dict(target_config=config, draft_config=None)
+    kwargs = dict(ordinary_layout=None, target_config=config, draft_config=config)
+    target = {"target": "schema"}
+    with pytest.raises(ValueError, match="state ABI"):
+        remappable_peer_state_abi(None, ordinary_layout=None, **single)
+    plain = remappable_peer_state_abi(None, ordinary_layout="layout-a", **single)
+    config.name_or_path = "/another/worker/snapshot"
+    assert (
+        remappable_peer_state_abi(None, ordinary_layout="layout-a", **single) == plain
+    )
+    other = remappable_peer_state_abi(None, ordinary_layout="layout-b", **single)
+    assert peer_semantic_id("target", None, "v1", plain) != peer_semantic_id(
+        "target", None, "v1", other
+    )
+    assert (
+        remappable_peer_state_abi(target, ordinary_layout=None, **single)["target"]
+        == "schema"
+    )
+    for draft in (
+        None,
+        {"window": 256},
+        {"checkpoint": "", "window": 256},
+        {"checkpoint": "sha256:" + "a" * 64},
+    ):
+        with pytest.raises(ValueError, match="draft checkpoint and layout"):
+            remappable_peer_state_abi({**target, "draft": draft}, **kwargs)
+    abi = {**target, "draft": {"checkpoint": "sha256:" + "a" * 64, "window": 256}}
+    pair = remappable_peer_state_abi(abi, **kwargs)
+    other_config = Qwen3Config(hidden_size=config.hidden_size * 2)
+    changed_draft = remappable_peer_state_abi(
+        abi, **{**kwargs, "draft_config": other_config}
+    )
+    assert peer_semantic_id("target", None, "v1", pair) != peer_semantic_id(
+        "target", None, "v1", changed_draft
+    )
+    for change in ({"checkpoint": "snapshot-92f0"}, {"window": 512}):
+        changed = remappable_peer_state_abi(
+            {**abi, "draft": {**abi["draft"], **change}}, **kwargs
+        )
+        assert peer_semantic_id("target", None, "v1", pair) != peer_semantic_id(
+            "target", None, "v1", changed
+        )
+    assert remappable_peer_state_abi(
+        abi, ordinary_layout=None, **single
+    ) == remappable_peer_state_abi(target, ordinary_layout=None, **single)
+    with pytest.raises(ValueError, match="state ABI"):
+        remappable_peer_state_abi({"draft": abi["draft"]}, **kwargs)
 
 
 @pytest.mark.parametrize(
     "overrides,condition",
     [
-        ({"disaggregation_mode": "null"}, "a Prefill or Decode worker"),
-        ({"speculative_algorithm": None}, "DFlash speculation"),
-        ({"weight_memory_policy": "cpu_backup"}, "--weight-memory-policy discard"),
-        ({"model_update_config": None}, "--model-update-config"),
+        ({"disaggregation_mode": "encode"}, "a unified, Prefill or Decode worker"),
+        ({"speculative_algorithm": "EAGLE"}, "target-only or DFlash cache layout"),
+        ({"model_update_draft_weights": "refresh"}, "retained draft weights"),
         ({"weight_version": "default"}, "an explicit --weight-version"),
+        (
+            {"load_format": "dummy", "model_update_config": None},
+            "checkpoint-backed target weights",
+        ),
     ],
 )
 def test_peer_memory_saver_reports_the_failed_requirement(overrides, condition):

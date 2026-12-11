@@ -201,7 +201,7 @@ for decode, MTP, BF16 state, and prefill.
 
 ## Rubin FlashInfer
 
-The audited FlashInfer Python/cubin release for these adapters is `0.7.6`.
+The audited FlashInfer Python/cubin release for these adapters is `0.7.7`.
 Registrations live in `flashinfer.py`; the explicit `flashinfer_rubin` decode
 solution requires the audited release.
 
@@ -473,10 +473,17 @@ launch tiers apply the weighted corrections directly in FP32. Multi-tile
 histories use the general causal solve.
 
 `gdn_retained_commit` uses the same replay arithmetic when the runtime
-folds a prefix. It compacts the selected requests and writes the final
-state directly to their destination pages, rounding to the pool dtype.
+folds a prefix. It writes the final state directly to the selected destination
+pages, rounding to the pool dtype. The same operation copies a dense base
+on a page move with no records to fold.
 Each CTA works on one layer and reuses its state address and stride. When
 the history capacity fits in one tile, each CTA prepares the rank-one
 updates before loading the dense checkpoint and folds them without a
 history loop.
 The NVIDIA BF16 dot path uses a wider value tile in this case.
+
+Retained verify convolution shares the pre-convolution ring update with
+KDA. GDN seeds an empty execution slot from the dense input page, then
+writes candidate inputs to the ring. Acceptance advances the head by the
+committed prefix length. State writeback copies the accepted ring's trailing
+taps to the destination convolution page.

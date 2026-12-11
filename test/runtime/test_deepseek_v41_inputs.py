@@ -1044,6 +1044,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         warmup_sampling_offsets=lambda valid_cache_lengths: None
     )
     executor.prefill_graph = pg
+    executor.forward_step = SimpleNamespace(capture_query_sizes=lambda: ())
     monkeypatch.setattr(model_executor, "autotune", tuner)
     monkeypatch.setattr(
         model_executor,
@@ -1338,6 +1339,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         revision="revision",
         weight_memory_policy=None,
         model_update_draft_weights=None,
+        enable_memory_saver=False,
     )
     config = SimpleNamespace(
         dtype=torch.bfloat16,

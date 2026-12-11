@@ -409,7 +409,8 @@ impl Control {
             if let Some((g, source)) = self
                 .known
                 .get(&target)
-                .filter(|_| !self.rediscover.contains(&target))
+                // A remappable holder may have cycled while this reader stayed online.
+                .filter(|_| !self.require_retirement && !self.rediscover.contains(&target))
             {
                 if let Some(m) = a.query(&self.gen, &self.layout, g, source.clone()) {
                     self.send(m);
@@ -461,7 +462,7 @@ impl Control {
                     || self
                         .attempts
                         .get(id)
-                        .is_none_or(|a| a.lookup.holder != g.name)
+                        .is_none_or(|a| !a.accepts_layout(&g.name, now))
                 {
                     return;
                 }
@@ -505,8 +506,23 @@ impl Control {
                 } else {
                     Message::Offered(k.clone(), None)
                 };
-                if matches!(&reply, Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous)
-                {
+                let reply = match reply {
+                    Message::Offered(k, Some((_, _, pages)))
+                        if pages.len() > super::v1::MAX_MANIFEST_ROWS =>
+                    {
+                        tracing::warn!(
+                            rows = pages.len(),
+                            limit = super::v1::MAX_MANIFEST_ROWS,
+                            "peer offer exceeded manifest row limit; answering as miss"
+                        );
+                        Message::Offered(k, None)
+                    }
+                    other => other,
+                };
+                if matches!(
+                    &reply,
+                    Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous
+                ) {
                     self.proposals.push((now, m.clone(), reply.clone()));
                 }
                 self.send(reply);

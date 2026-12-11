@@ -137,7 +137,11 @@ def test_a_slot_holds_an_item_and_its_deepstack_rows_within_its_bytes(
     # Slot starts stay aligned for any element type.
     assert main % 256 == 0
     pools = ReceivePools(
-        slots=3, slot_bytes=slot_bytes, num_deepstack=num_deepstack, device="cpu"
+        slots=3,
+        slot_bytes=slot_bytes,
+        num_deepstack=num_deepstack,
+        device="cpu",
+        http_rvq=False,
     )
     assert pools.buffer.numel() <= 3 * slot_bytes
     assert (pools.slot_bytes, pools.deepstack_slot_bytes) == (main, deep)
@@ -148,7 +152,9 @@ def test_a_slot_holds_an_item_and_its_deepstack_rows_within_its_bytes(
 
 
 def test_slots_address_disjoint_bytes_of_their_pools():
-    pools = ReceivePools(slots=2, slot_bytes=8192, num_deepstack=1, device="cpu")
+    pools = ReceivePools(
+        slots=2, slot_bytes=8192, num_deepstack=1, device="cpu", http_rvq=False
+    )
     width = HIDDEN
     rows = pools.slot_bytes // (width * 4)
     views = [
@@ -168,7 +174,9 @@ def test_slots_address_disjoint_bytes_of_their_pools():
 
 
 def test_publish_copies_each_landed_item_out_of_its_slot():
-    pools = ReceivePools(slots=2, slot_bytes=4096, num_deepstack=0, device="cpu")
+    pools = ReceivePools(
+        slots=2, slot_bytes=4096, num_deepstack=0, device="cpu", http_rvq=False
+    )
     publisher = _publisher(pools)
     first, second = _item(5), _item(3)
     rows_a, _ = _land(pools, 1, 5)
@@ -188,7 +196,9 @@ def test_publish_copies_each_landed_item_out_of_its_slot():
 
 
 def test_publish_takes_the_deepstack_rows_from_the_same_slot():
-    pools = ReceivePools(slots=2, slot_bytes=8192, num_deepstack=3, device="cpu")
+    pools = ReceivePools(
+        slots=2, slot_bytes=8192, num_deepstack=3, device="cpu", http_rvq=False
+    )
     publisher = _publisher(pools, num_deepstack=3)
     item = _item(4)
     _land(pools, 0, 4, num_deepstack=3, base=500.0)
@@ -202,7 +212,9 @@ def test_publish_takes_the_deepstack_rows_from_the_same_slot():
 
 
 def test_a_shard_lands_at_its_rows_and_the_ranks_rebuild_the_rest(monkeypatch):
-    pools = ReceivePools(slots=1, slot_bytes=8192, num_deepstack=1, device="cpu")
+    pools = ReceivePools(
+        slots=1, slot_bytes=8192, num_deepstack=1, device="cpu", http_rvq=False
+    )
     shards = ShardGroup(nccl_group="nccl", group_ranks=(7, 9))
     publisher = _publisher(pools, num_deepstack=1, shards=shards)
     calls = _record_broadcasts(monkeypatch)
@@ -248,7 +260,9 @@ def test_a_shard_lands_at_its_rows_and_the_ranks_rebuild_the_rest(monkeypatch):
 
 
 def test_an_empty_shard_takes_no_slot_but_joins_the_rebuild(monkeypatch):
-    pools = ReceivePools(slots=1, slot_bytes=4096, num_deepstack=0, device="cpu")
+    pools = ReceivePools(
+        slots=1, slot_bytes=4096, num_deepstack=0, device="cpu", http_rvq=False
+    )
     shards = ShardGroup(nccl_group="nccl", group_ranks=(0, 1, 2, 3))
     publisher = _publisher(pools, shards=shards)
     calls = _record_broadcasts(monkeypatch)
@@ -269,7 +283,9 @@ def test_publish_copies_items_as_they_land_and_frees_each_slot():
     """A request's items arrive across publishes: each copy takes its own
     slot, and the receiver leases it again while the request still waits for
     the next item."""
-    pools = ReceivePools(slots=2, slot_bytes=4096, num_deepstack=0, device="cpu")
+    pools = ReceivePools(
+        slots=2, slot_bytes=4096, num_deepstack=0, device="cpu", http_rvq=False
+    )
     publisher = _publisher(pools)
     first, second = _item(5), _item(3)
     rows_a, _ = _land(pools, 1, 5)
@@ -289,7 +305,9 @@ def test_rebuild_fills_admitted_items_in_request_and_item_order(monkeypatch):
     """The rebuild's broadcasts must match across the replica: the requests
     come in admission order and their items in index order, whatever order
     the items landed in."""
-    pools = ReceivePools(slots=2, slot_bytes=8192, num_deepstack=0, device="cpu")
+    pools = ReceivePools(
+        slots=2, slot_bytes=8192, num_deepstack=0, device="cpu", http_rvq=False
+    )
     shards = ShardGroup(nccl_group="nccl", group_ranks=(0, 1))
     publisher = _publisher(pools, shards=shards)
     calls = _record_broadcasts(monkeypatch)
@@ -314,7 +332,9 @@ def test_rebuild_fills_admitted_items_in_request_and_item_order(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_a_slot_returns_only_once_its_copy_finished():
-    pools = ReceivePools(slots=1, slot_bytes=1 << 20, num_deepstack=0, device="cuda")
+    pools = ReceivePools(
+        slots=1, slot_bytes=1 << 20, num_deepstack=0, device="cuda", http_rvq=False
+    )
     publisher = _publisher(pools, device="cuda")
     item = _item(8)
     rows, _ = _land(pools, 0, 8)
@@ -599,7 +619,9 @@ def test_npu_receive_publishes_rows_before_releasing_slot():
     if not torch.npu.is_available():
         pytest.skip("needs an NPU")
     device = torch.device("npu", torch.npu.current_device())
-    pools = ReceivePools(slots=1, slot_bytes=1 << 20, num_deepstack=0, device=device)
+    pools = ReceivePools(
+        slots=1, slot_bytes=1 << 20, num_deepstack=0, device=device, http_rvq=False
+    )
     publisher = _publisher(pools, device=device)
     item = _item(8)
     rows, _ = _land(pools, 0, 8)
