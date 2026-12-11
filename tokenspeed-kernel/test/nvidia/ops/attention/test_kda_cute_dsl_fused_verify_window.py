@@ -458,7 +458,7 @@ def _compile_buckets(window, *, packed):
     """
     device = torch.device("cuda", torch.cuda.current_device())
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    capacity = 15 if packed else window
+    capacity = window + 12 if packed else window
     buckets = {}
     for batch in range(1, 65):
         rows = window_kernel._window_value_tile_rows(batch, HEADS, window, device)
@@ -473,8 +473,9 @@ def _compile_buckets(window, *, packed):
     return buckets
 
 
+@pytest.mark.parametrize("window", [3, 8])
 @pytest.mark.parametrize("packed", [False, True])
-def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
+def test_serving_batches_reuse_one_compiled_kernel(window, packed, monkeypatch):
     # One compile per value tile, spread on the test device's SMs and record
     # copy: the first batch of each bucket warms it and every other batch
     # reuses it. The compile cache starts empty, so no earlier test's kernel
@@ -488,17 +489,20 @@ def test_serving_batches_reuse_one_compiled_kernel(packed, monkeypatch):
         lambda *args: copy_records.append(args[-2]) or compile_kernel(*args),
     )
     # Window 3 exercises all three tile sizes (32, 64, 128) including 64-row record copies.
-    buckets = _compile_buckets(3, packed=packed)
+    # Window 8 exercises the tensor-core product on whole-head tiles.
+    buckets = _compile_buckets(window, packed=packed)
     # SM107 keeps 64-row tiles only past one CTA per SM, so no batch copies records there.
     sm107 = torch.cuda.get_device_capability() == (10, 7)
-    assert any(copies for *_, copies in buckets) == (packed and not sm107)
+    assert any(copies for *_, copies in buckets) == (
+        packed and window == 3 and not sm107
+    )
 
     def fused(batch, seed, copies):
-        x = _inputs(batch, 3, seed=seed)
+        x = _inputs(batch, window, seed=seed)
         if packed:  # room for 12 records beside the window
-            _fused_packed(x, 15, 0)
+            _fused_packed(x, window + 12, 0)
         else:
-            run_fused(x, 3)
+            run_fused(x, window)
         assert copy_records.pop() is copies
 
     for (*_, copies), batches in buckets.items():
