@@ -502,7 +502,7 @@ def gluon_dsv41_selected_attention_gfx950(
     )
     score_row_layout: gl.constexpr = gl.SliceLayout(0, mfma)
     head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
-    # A chunk row is 256 bytes; 16 bytes of padding a row put the 16 rows of a
+    # A chunk row is 256 bytes; 16 bytes of padding per row put the 16 rows of a
     # store phase on distinct banks.
     kv_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[128, 8]], [TILE_K, 128], [1, 0]
