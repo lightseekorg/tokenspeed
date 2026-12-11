@@ -3420,7 +3420,11 @@ use 32-row state panels, other cases 16-row panels. Up to six tokens per
 request and two value splits, eight waves split each panel's value rows while
 every program still has a CU, otherwise four. Programs with at most two value
 splits stage up to 16 accepted records in LDS once and replay each panel from
-there.
+there. These choices follow the request count, which a mixed batch's decode
+rows take unpadded (three requests walk four value splits that four never
+do), so under kernel warmup (`warm_variants`) one verify compiles the plan
+of every request count for its gate inputs, with the layer's output norm
+operands for the plans that fuse it.
 gfx1250 walks one 16-, 32-, or 64-row panel for a value split, or two 64-row
 panels for a whole head. Its split programs prefetch the gate inputs for
 dense windows and reload them if the packed token boundaries differ. Both

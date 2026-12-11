@@ -22,10 +22,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops._kda_records import (
     kda_records_launch_metadata,
     kda_retained_panel,
@@ -1306,6 +1307,290 @@ def kda_retained_verify_fuses_output_norm_gfx950(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class _VerifyPlan:
+    """How the retained verify runs one batch: the per-head kernel or the
+    value-split panels, the gate projection, and the panel launch shape."""
+
+    head: bool
+    # A separate GEMM projects the gate before the panel kernel.
+    gate_gemm: bool
+    value_splits: int
+    warps: int
+    staged_records: int
+
+
+def _verify_plan(
+    batch: int,
+    rows: int,
+    tokens: int,
+    raw_g_given: bool,
+    heads: int,
+    capacity: int,
+    cus: int,
+) -> _VerifyPlan:
+    """The verify plan of ``batch`` requests over ``rows`` query rows on
+    ``cus`` CUs."""
+    if _kda_head_verify(batch, tokens, raw_g_given):
+        return _VerifyPlan(
+            head=True,
+            gate_gemm=False,
+            value_splits=1,
+            warps=8,
+            staged_records=min(triton.next_power_of_2(capacity), 16),
+        )
+    value_splits = _kda_value_splits(batch)
+    return _VerifyPlan(
+        head=False,
+        gate_gemm=not raw_g_given and not _kda_inline_gate(rows, tokens),
+        value_splits=value_splits,
+        warps=_kda_verify_warps(heads, batch, value_splits, tokens, cus),
+        staged_records=_kda_staged_records(capacity, value_splits, tokens),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _VerifyOperands:
+    """The retained verify inputs every plan launches with."""
+
+    mixed_qkv: torch.Tensor
+    qkv_ring: torch.Tensor
+    qkv_ring_heads: torch.Tensor
+    conv_weights: torch.Tensor
+    beta_logits: torch.Tensor
+    A_log: torch.Tensor
+    dt_bias: torch.Tensor
+    state_pool: torch.Tensor
+    read_indices: torch.Tensor
+    output: torch.Tensor
+    correction: torch.Tensor
+    query_start_loc: torch.Tensor
+    retained_key: torch.Tensor
+    retained_decay: torch.Tensor
+    retained_length: torch.Tensor
+    live_indices: torch.Tensor
+    record_slots: torch.Tensor
+    num_heads: int
+    head_dim: int
+    draft_token_num: int
+    lower_bound: float | None
+
+
+def _issue_verify(
+    ops: _VerifyOperands,
+    plan: _VerifyPlan,
+    *,
+    raw_g: torch.Tensor | None,
+    f_a_out: torch.Tensor | None,
+    f_b_weight: torch.Tensor | None,
+    output_norm: tuple[torch.Tensor, torch.Tensor, float] | None,
+    compile_only: bool,
+) -> None:
+    """Launch ``plan`` over ``ops``, or with ``compile_only`` only compile it."""
+    norm_gate, norm_weight, norm_eps = output_norm or (None, None, 0.0)
+    batch = ops.read_indices.numel()
+    if plan.head:
+        kernel = gluon_kda_retained_verify_head_gfx950
+        grid = (ops.num_heads, batch)
+    else:
+        kernel = gluon_kda_fused_paged_verify_nostore_vmajor_gfx950
+        grid = (ops.num_heads * plan.value_splits, batch)
+    launch = functools.partial(compile_ahead, kernel) if compile_only else kernel[grid]
+    if plan.head:
+        launch(
+            ops.mixed_qkv,
+            ops.qkv_ring,
+            ops.conv_weights,
+            ops.qkv_ring_heads,
+            f_a_out,
+            f_b_weight,
+            ops.beta_logits,
+            ops.state_pool,
+            ops.read_indices,
+            ops.output,
+            ops.correction,
+            ops.query_start_loc,
+            ops.retained_key,
+            ops.retained_decay,
+            ops.retained_length,
+            ops.live_indices,
+            ops.record_slots,
+            ops.correction.stride(3),
+            ops.retained_key.stride(3),
+            ops.retained_decay.stride(0),
+            ops.retained_decay.stride(1),
+            ops.retained_decay.stride(2),
+            ops.retained_decay.stride(3),
+            ops.retained_length.stride(0),
+            ops.live_indices.stride(0),
+            ops.record_slots.stride(0),
+            ops.correction.stride(0),
+            ops.correction.stride(1),
+            ops.correction.stride(2),
+            ops.retained_key.stride(0),
+            ops.retained_key.stride(1),
+            ops.retained_key.stride(2),
+            ops.read_indices.stride(0),
+            ops.query_start_loc.stride(0),
+            ops.correction.shape[0],
+            ops.mixed_qkv.shape[0] - 1,
+            ops.A_log,
+            ops.dt_bias,
+            norm_gate,
+            norm_weight,
+            H=ops.num_heads,
+            D=ops.head_dim,
+            TOKENS_PER_SEQUENCE=ops.draft_token_num,
+            TOKEN_WIDTH=8,
+            MIXED_ROW_STRIDE=ops.mixed_qkv.stride(0),
+            QKV_RING_SLOT_STRIDE=ops.qkv_ring.stride(0),
+            CONV_WEIGHT_ROW_STRIDE=ops.conv_weights.stride(0),
+            CONV_WEIGHT_COL_STRIDE=ops.conv_weights.stride(1),
+            QKV_RING_HEAD_STRIDE=ops.qkv_ring_heads.stride(0),
+            QKV_RING_ROW_STRIDE=ops.qkv_ring.stride(1),
+            F_A_ROW_STRIDE=f_a_out.stride(0),
+            BETA_ROW_STRIDE=ops.beta_logits.stride(0),
+            CAPACITY=ops.correction.shape[2],
+            STAGED_RECORDS=plan.staged_records,
+            STATE_POOL_PAGE_STRIDE=ops.state_pool.stride(0),
+            NUM_POOL_SLOTS=ops.state_pool.shape[0],
+            HAS_LOWER_BOUND=ops.lower_bound is not None,
+            LOWER_BOUND=0.0 if ops.lower_bound is None else ops.lower_bound,
+            NORM_GATE_ROW_STRIDE=0 if norm_gate is None else norm_gate.stride(0),
+            NORM_EPS=norm_eps,
+            WARPS=plan.warps,
+            num_warps=plan.warps,
+            debug=False,
+            sanitize_overflow=False,
+        )
+        return
+    launch(
+        ops.mixed_qkv,
+        ops.qkv_ring,
+        ops.conv_weights,
+        ops.qkv_ring_heads,
+        raw_g,
+        f_a_out,
+        f_b_weight,
+        ops.beta_logits,
+        ops.state_pool,
+        ops.read_indices,
+        ops.output,
+        ops.correction,
+        ops.query_start_loc,
+        ops.retained_key,
+        ops.retained_decay,
+        ops.retained_length,
+        ops.live_indices,
+        ops.record_slots,
+        ops.correction.stride(3),
+        ops.retained_key.stride(3),
+        ops.retained_decay.stride(0),
+        ops.retained_decay.stride(1),
+        ops.retained_decay.stride(2),
+        ops.retained_decay.stride(3),
+        ops.retained_length.stride(0),
+        ops.live_indices.stride(0),
+        ops.record_slots.stride(0),
+        ops.correction.stride(0),
+        ops.correction.stride(1),
+        ops.correction.stride(2),
+        ops.retained_key.stride(0),
+        ops.retained_key.stride(1),
+        ops.retained_key.stride(2),
+        ops.read_indices.stride(0),
+        ops.query_start_loc.stride(0),
+        ops.correction.shape[0],
+        ops.A_log,
+        ops.dt_bias,
+        norm_gate,
+        norm_weight,
+        H=ops.num_heads,
+        D=ops.head_dim,
+        F_A=ops.head_dim,
+        TOKENS_PER_SEQUENCE=ops.draft_token_num,
+        TOKEN_WIDTH=triton.next_power_of_2(ops.draft_token_num),
+        # The batched preparation takes at most 16 tokens.
+        BATCH_TOKENS=4 <= ops.draft_token_num <= 16,
+        VALUE_SPLITS=plan.value_splits,
+        MIXED_ROW_STRIDE=ops.mixed_qkv.stride(0),
+        QKV_RING_SLOT_STRIDE=ops.qkv_ring.stride(0),
+        CONV_WEIGHT_ROW_STRIDE=ops.conv_weights.stride(0),
+        CONV_WEIGHT_COL_STRIDE=ops.conv_weights.stride(1),
+        QKV_RING_HEAD_STRIDE=ops.qkv_ring_heads.stride(0),
+        QKV_RING_ROW_STRIDE=ops.qkv_ring.stride(1),
+        GATE_ROW_STRIDE=0 if raw_g is None else raw_g.stride(0),
+        F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
+        BETA_ROW_STRIDE=ops.beta_logits.stride(0),
+        CAPACITY=ops.correction.shape[2],
+        STAGED_RECORDS=plan.staged_records,
+        STATE_POOL_PAGE_STRIDE=ops.state_pool.stride(0),
+        NUM_POOL_SLOTS=ops.state_pool.shape[0],
+        HAS_LOWER_BOUND=ops.lower_bound is not None,
+        LOWER_BOUND=0.0 if ops.lower_bound is None else ops.lower_bound,
+        NORM_GATE_ROW_STRIDE=0 if norm_gate is None else norm_gate.stride(0),
+        NORM_EPS=norm_eps,
+        WARPS=plan.warps,
+        num_warps=plan.warps,
+        num_stages=2,
+        debug=False,
+        sanitize_overflow=False,
+    )
+
+
+def _warm_verify_plans(
+    ops: _VerifyOperands,
+    *,
+    raw_g_given: bool,
+    raw_g: torch.Tensor | None,
+    f_a_out: torch.Tensor | None,
+    f_b_weight: torch.Tensor | None,
+    output_norm: tuple[torch.Tensor, torch.Tensor, float] | None,
+) -> None:
+    """Compile, without launching, the verify plans other request counts
+    take with this call's gate inputs.
+
+    A mixed batch verifies its decode requests at their own count, which
+    the decode graphs never captured (three requests take the value-split
+    panels that four never do). ``output_norm`` holds the operands of the
+    gated output norm the plans that fuse it take, or None when the layer
+    has none.
+    """
+    tokens = ops.draft_token_num
+    capacity = ops.correction.shape[2]
+    cus = _num_cus(ops.mixed_qkv.device.index)
+    seen = set()
+    # Past one request per CU and past the inline gate's rows, every count
+    # takes one plan: one value split at four waves and a projected gate.
+    for batch in range(1, max(cus, _INLINE_GATE_MAX_ROWS) + 1):
+        rows = batch * tokens
+        plan = _verify_plan(
+            batch, rows, tokens, raw_g_given, ops.num_heads, capacity, cus
+        )
+        fuses_norm = kda_retained_verify_fuses_output_norm_gfx950(
+            batch, rows, tokens, raw_g_given
+        )
+        if (plan, fuses_norm) in seen or (fuses_norm and output_norm is None):
+            continue
+        seen.add((plan, fuses_norm))
+        if plan.gate_gemm and raw_g is None:
+            # The GEMM's output: one contiguous row of gates per query row.
+            gate = torch.empty(
+                (1, f_b_weight.shape[0]), dtype=f_a_out.dtype, device=f_a_out.device
+            )
+        else:
+            gate = raw_g
+        _issue_verify(
+            ops,
+            plan,
+            raw_g=gate,
+            f_a_out=None if gate is not None else f_a_out,
+            f_b_weight=None if gate is not None else f_b_weight,
+            output_norm=output_norm if fuses_norm else None,
+            compile_only=True,
+        )
+
+
 def _launch_kda_verify_gfx950(
     *,
     mixed_qkv: torch.Tensor,
@@ -1332,24 +1617,29 @@ def _launch_kda_verify_gfx950(
     live_indices,
     record_slots,
     output_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+    warm_variants: bool = False,
+    warm_output_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ) -> torch.Tensor:
     batch = read_indices.numel()
-    norm_gate, norm_weight, norm_eps = output_norm or (None, None, 0.0)
-    if output_norm is not None and (
-        not kda_retained_verify_fuses_output_norm_gfx950(
-            batch, mixed_qkv.shape[0], draft_token_num, raw_g is not None
-        )
-        or norm_gate.shape != (mixed_qkv.shape[0], num_heads * head_dim)
-        or norm_gate.stride(-1) != 1
-        or norm_weight.shape != (head_dim,)
-    ):
-        raise ValueError("fused KDA output norm needs one value split per head")
+    rows = mixed_qkv.shape[0]
+    raw_g_given = raw_g is not None
+    if output_norm is not None:
+        norm_gate, norm_weight, _ = output_norm
+        if (
+            not kda_retained_verify_fuses_output_norm_gfx950(
+                batch, rows, draft_token_num, raw_g_given
+            )
+            or norm_gate.shape != (rows, num_heads * head_dim)
+            or norm_gate.stride(-1) != 1
+            or norm_weight.shape != (head_dim,)
+        ):
+            raise ValueError("fused KDA output norm needs one value split per head")
     output = torch.empty(
-        (1, mixed_qkv.shape[0], num_heads, head_dim),
+        (1, rows, num_heads, head_dim),
         device=mixed_qkv.device,
         dtype=mixed_qkv.dtype,
     )
-    if not batch or not mixed_qkv.shape[0]:
+    if not batch or not rows:
         return output
     if (
         conv_weights.shape != (3 * num_heads * head_dim, 4)
@@ -1362,161 +1652,59 @@ def _launch_kda_verify_gfx950(
             "fused KDA verify requires four-tap convolution, a window + 3 row "
             "pre-convolution ring and V-major state"
         )
-    if _kda_head_verify(batch, draft_token_num, raw_g is not None):
-        gluon_kda_retained_verify_head_gfx950[(num_heads, batch)](
-            mixed_qkv,
-            qkv_ring,
-            conv_weights,
-            qkv_ring_heads,
-            f_a_out,
-            f_b_weight,
-            beta_logits,
-            state_pool,
-            read_indices,
-            output,
-            correction,
-            query_start_loc,
-            retained_key,
-            retained_decay,
-            retained_length,
-            live_indices,
-            record_slots,
-            correction.stride(3),
-            retained_key.stride(3),
-            retained_decay.stride(0),
-            retained_decay.stride(1),
-            retained_decay.stride(2),
-            retained_decay.stride(3),
-            retained_length.stride(0),
-            live_indices.stride(0),
-            record_slots.stride(0),
-            correction.stride(0),
-            correction.stride(1),
-            correction.stride(2),
-            retained_key.stride(0),
-            retained_key.stride(1),
-            retained_key.stride(2),
-            read_indices.stride(0),
-            query_start_loc.stride(0),
-            correction.shape[0],
-            mixed_qkv.shape[0] - 1,
-            A_log,
-            dt_bias,
-            norm_gate,
-            norm_weight,
-            H=num_heads,
-            D=head_dim,
-            TOKENS_PER_SEQUENCE=draft_token_num,
-            TOKEN_WIDTH=8,
-            MIXED_ROW_STRIDE=mixed_qkv.stride(0),
-            QKV_RING_SLOT_STRIDE=qkv_ring.stride(0),
-            CONV_WEIGHT_ROW_STRIDE=conv_weights.stride(0),
-            CONV_WEIGHT_COL_STRIDE=conv_weights.stride(1),
-            QKV_RING_HEAD_STRIDE=qkv_ring_heads.stride(0),
-            QKV_RING_ROW_STRIDE=qkv_ring.stride(1),
-            F_A_ROW_STRIDE=f_a_out.stride(0),
-            BETA_ROW_STRIDE=beta_logits.stride(0),
-            CAPACITY=correction.shape[2],
-            STAGED_RECORDS=min(triton.next_power_of_2(correction.shape[2]), 16),
-            STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
-            NUM_POOL_SLOTS=state_pool.shape[0],
-            HAS_LOWER_BOUND=lower_bound is not None,
-            LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
-            NORM_GATE_ROW_STRIDE=0 if norm_gate is None else norm_gate.stride(0),
-            NORM_EPS=norm_eps,
-            WARPS=8,
-            num_warps=8,
-            debug=False,
-            sanitize_overflow=False,
+    ops = _VerifyOperands(
+        mixed_qkv=mixed_qkv,
+        qkv_ring=qkv_ring,
+        qkv_ring_heads=qkv_ring_heads,
+        conv_weights=conv_weights,
+        beta_logits=beta_logits,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state_pool=state_pool,
+        read_indices=read_indices,
+        output=output,
+        correction=correction,
+        query_start_loc=query_start_loc,
+        retained_key=retained_key,
+        retained_decay=retained_decay,
+        retained_length=retained_length,
+        live_indices=live_indices,
+        record_slots=record_slots,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        draft_token_num=draft_token_num,
+        lower_bound=lower_bound,
+    )
+    plan = _verify_plan(
+        batch,
+        rows,
+        draft_token_num,
+        raw_g_given,
+        num_heads,
+        correction.shape[2],
+        _num_cus(mixed_qkv.device.index),
+    )
+    if warm_variants:
+        _warm_verify_plans(
+            ops,
+            raw_g_given=raw_g_given,
+            raw_g=raw_g,
+            f_a_out=f_a_out,
+            f_b_weight=f_b_weight,
+            output_norm=warm_output_norm,
         )
-        return output
-    if raw_g is None and not _kda_inline_gate(mixed_qkv.shape[0], draft_token_num):
+    if plan.gate_gemm:
         raw_g = torch.nn.functional.linear(f_a_out, f_b_weight)
         f_a_out = None
         f_b_weight = None
-    value_splits = _kda_value_splits(batch)
-    warps = _kda_verify_warps(
-        num_heads,
-        batch,
-        value_splits,
-        draft_token_num,
-        _num_cus(mixed_qkv.device.index),
-    )
-    gluon_kda_fused_paged_verify_nostore_vmajor_gfx950[
-        (num_heads * value_splits, batch)
-    ](
-        mixed_qkv,
-        qkv_ring,
-        conv_weights,
-        qkv_ring_heads,
-        raw_g,
-        f_a_out,
-        f_b_weight,
-        beta_logits,
-        state_pool,
-        read_indices,
-        output,
-        correction,
-        query_start_loc,
-        retained_key,
-        retained_decay,
-        retained_length,
-        live_indices,
-        record_slots,
-        correction.stride(3),
-        retained_key.stride(3),
-        retained_decay.stride(0),
-        retained_decay.stride(1),
-        retained_decay.stride(2),
-        retained_decay.stride(3),
-        retained_length.stride(0),
-        live_indices.stride(0),
-        record_slots.stride(0),
-        correction.stride(0),
-        correction.stride(1),
-        correction.stride(2),
-        retained_key.stride(0),
-        retained_key.stride(1),
-        retained_key.stride(2),
-        read_indices.stride(0),
-        query_start_loc.stride(0),
-        correction.shape[0],
-        A_log,
-        dt_bias,
-        norm_gate,
-        norm_weight,
-        H=num_heads,
-        D=head_dim,
-        F_A=head_dim,
-        TOKENS_PER_SEQUENCE=draft_token_num,
-        TOKEN_WIDTH=triton.next_power_of_2(draft_token_num),
-        # The batched preparation takes at most 16 tokens.
-        BATCH_TOKENS=4 <= draft_token_num <= 16,
-        VALUE_SPLITS=value_splits,
-        MIXED_ROW_STRIDE=mixed_qkv.stride(0),
-        QKV_RING_SLOT_STRIDE=qkv_ring.stride(0),
-        CONV_WEIGHT_ROW_STRIDE=conv_weights.stride(0),
-        CONV_WEIGHT_COL_STRIDE=conv_weights.stride(1),
-        QKV_RING_HEAD_STRIDE=qkv_ring_heads.stride(0),
-        QKV_RING_ROW_STRIDE=qkv_ring.stride(1),
-        GATE_ROW_STRIDE=0 if raw_g is None else raw_g.stride(0),
-        F_A_ROW_STRIDE=0 if f_a_out is None else f_a_out.stride(0),
-        BETA_ROW_STRIDE=beta_logits.stride(0),
-        CAPACITY=correction.shape[2],
-        STAGED_RECORDS=_kda_staged_records(
-            correction.shape[2], value_splits, draft_token_num
-        ),
-        STATE_POOL_PAGE_STRIDE=state_pool.stride(0),
-        NUM_POOL_SLOTS=state_pool.shape[0],
-        HAS_LOWER_BOUND=lower_bound is not None,
-        LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
-        NORM_GATE_ROW_STRIDE=0 if norm_gate is None else norm_gate.stride(0),
-        NORM_EPS=norm_eps,
-        WARPS=warps,
-        num_warps=warps,
-        num_stages=2,
-        debug=False,
-        sanitize_overflow=False,
+    _issue_verify(
+        ops,
+        plan,
+        raw_g=raw_g,
+        f_a_out=f_a_out,
+        f_b_weight=f_b_weight,
+        output_norm=output_norm,
+        compile_only=False,
     )
     return output
 
@@ -1553,8 +1741,18 @@ def launch_gluon_kda_retained_verify_gfx950(
     draft_token_num,
     lower_bound,
     output_norm=None,
+    warm_variants=False,
+    warm_output_norm=None,
 ):
-    """Launch the gfx950 Gluon fused KDA verify kernel with retained records and QKV ring."""
+    """Launch the gfx950 Gluon fused KDA verify kernel with retained records and QKV ring.
+
+    ``output_norm`` is the gated output norm's ``(gate, weight, eps)`` when
+    this request count fuses it (``kda_retained_verify_fuses_output_norm_gfx950``).
+    ``warm_variants`` also compiles, without launching, the plans other
+    request counts take (``_warm_verify_plans``), for startup warmup; those
+    that fuse the norm take ``warm_output_norm``, the layer's norm operands
+    whatever this count fuses, or None when it has no norm.
+    """
     validate_kda_retained_verify(
         mixed_qkv,
         qkv_ring,
@@ -1604,4 +1802,6 @@ def launch_gluon_kda_retained_verify_gfx950(
         live_indices=live_indices,
         record_slots=record_slots,
         output_norm=output_norm,
+        warm_variants=warm_variants,
+        warm_output_norm=warm_output_norm,
     )

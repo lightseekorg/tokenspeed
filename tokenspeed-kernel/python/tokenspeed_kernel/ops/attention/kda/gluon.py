@@ -285,6 +285,11 @@ def gluon_kda_retained_verify_gfx950(
     fuse_norm = output_norm is not None and _verify_fuses_norm_gfx950(
         read_indices.numel(), mixed_qkv.shape[0], draft_token_num, raw_g is not None
     )
+    norm_operands = (
+        None
+        if output_norm is None
+        else (output_norm.gate, output_norm.weight, output_norm.eps)
+    )
     result = _retained_verify_gfx950(
         mixed_qkv=mixed_qkv,
         qkv_ring=qkv_ring.rows,
@@ -309,11 +314,9 @@ def gluon_kda_retained_verify_gfx950(
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
-        output_norm=(
-            (output_norm.gate, output_norm.weight, output_norm.eps)
-            if fuse_norm
-            else None
-        ),
+        output_norm=norm_operands if fuse_norm else None,
+        warm_variants=is_warming_up(),
+        warm_output_norm=norm_operands,
     )
     if fuse_norm:
         return result.view(result.shape[1], -1)

@@ -40,7 +40,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_fused_paged_verify,
     resolve_kda_batched_retained_commit,
 )
-from utils import assert_no_triton_compile, is_cdna4, is_cdna5
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4, is_cdna5
 
 if not (is_cdna4() or is_cdna5()):
     pytest.skip("requires gfx950 or gfx1250", allow_module_level=True)
@@ -991,6 +991,42 @@ def test_retained_gfx950_head_verify_does_not_recompile():
     _case(8, 6, 2, (1,), lengths=[6] * 4, arena_step=2, **options)
     with assert_no_triton_compile(DECODE.gluon_kda_retained_verify_head_gfx950):
         _case(8, 6, 2, (1,), lengths=[6] * 5, arena_step=3, **options)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 verify plans")
+@pytest.mark.parametrize("width", [2, 4])
+def test_retained_gfx950_warmup_covers_every_request_count(width):
+    """Startup verifies one request count (the eager decode warmup's); a
+    mixed batch verifies its decode requests at any count. Under warmup that
+    one verify compiles every plan the others take: the value-split panels
+    at each split count, with and without the fused output norm and the gate
+    GEMM, and the per-head kernel."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    options = dict(
+        cross_page=True,
+        strided=False,
+        projected=True,
+        lower_bound=-5.0,
+        output_norm=True,
+    )
+
+    def run(batch):
+        _case(8, width, 2, (1,), lengths=[width] * batch, **options)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(4)
+
+    assert_warmup_covers(
+        (
+            DECODE.gluon_kda_fused_paged_verify_nostore_vmajor_gfx950,
+            DECODE.gluon_kda_retained_verify_head_gfx950,
+        ),
+        warm,
+        run,
+        (1, 2, 3, 5, 9, 17, 40),
+    )
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
