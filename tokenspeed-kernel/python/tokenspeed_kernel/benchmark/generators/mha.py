@@ -623,6 +623,7 @@ def prepare_gqa_prologue(
             weight_offset=0.0,
             eps=1e-5,
             round_before_rope=False,
+            batch_invariant=False,
         )
         if has_norm
         else None
