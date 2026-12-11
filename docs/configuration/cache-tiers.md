@@ -297,7 +297,7 @@ A hybrid model restores only at a published State checkpoint, and a cold
 prompt publishes one only at its end, so a window that stops short of the end
 restores nothing. With a State group the prefetch window therefore defaults to
 the model's context length and a GET may hold up to half of the Host pool. The
-default key budget of 8192 still covers about 200,000 tokens of Kimi K3.1, so a
+default key budget of 8,192 still covers about 200,000 tokens of Kimi K3.1, so a
 longer prompt can miss its end checkpoint unless `max_keys_per_operation` is
 raised.
 `max_host_blocks` is a logical-reference budget, not bytes or a per-worker
