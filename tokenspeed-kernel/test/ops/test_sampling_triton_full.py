@@ -118,6 +118,42 @@ def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> No
     torch.testing.assert_close(predicts, targets)
 
 
+def test_chain_verifier_reuses_compile_for_mixed_batch_target_rows(
+    device: str,
+) -> None:
+    """A mixed batch verifies its decode requests' target tokens from the
+    request after its extends on, at any row of the sampled targets."""
+    width = 4
+    rows = 6
+    sampled = torch.arange(rows * width, dtype=torch.int64, device=device).view(
+        rows, width
+    )
+    candidates = sampled.to(torch.int32).clone()
+    candidates[:, 1:] = sampled[:, :-1].to(torch.int32)
+
+    def run(first: int) -> torch.Tensor:
+        count = rows - first
+        predicts = torch.zeros(count * width, dtype=torch.int32, device=device)
+        indices = torch.full((count, width), -1, dtype=torch.int32, device=device)
+        lengths = torch.zeros(count, dtype=torch.int32, device=device)
+        verify_chain_target_sampled(
+            predicts,
+            indices,
+            lengths,
+            candidates[first:],
+            sampled[first:],
+            write_rejected_targets=True,
+        )
+        return lengths
+
+    kernel = verify._verify_chain_target_sampled_kernel
+    kernel.device_caches.clear()
+    assert torch.all(run(0) == width - 1)
+    with assert_no_triton_compile(kernel):
+        for first in (1, 2, 3):
+            assert torch.all(run(first) == width - 1)
+
+
 @pytest.mark.parametrize("with_chain", [False, True])
 def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
     device: str,

@@ -31,8 +31,14 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import pdl_enabled
 
 
+# A mixed batch verifies its decode rows from slices at its first decode
+# request: the candidates, the target tokens and the active mask.
 @triton.jit(
-    do_not_specialize_on_alignment=["candidates_ptr", "active_mask_ptr"],
+    do_not_specialize_on_alignment=[
+        "candidates_ptr",
+        "target_sampled_ptr",
+        "active_mask_ptr",
+    ],
     do_not_specialize=[
         "predicts_stride",
         "accept_index_row_stride",
