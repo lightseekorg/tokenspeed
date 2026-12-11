@@ -44,6 +44,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     decode_graph_floors,
     first_rank_value,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.cost import max_batch_size
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
@@ -110,7 +111,11 @@ class TestEagleHarnessConfig:
             (("EAGLE4", 2, 65, 64), harness, "2..64 steps"),
             (("EAGLE4", 2, 33, 64), harness, "for at most 32 steps"),
             (("EAGLE4", 3, 6, 16), harness, "1, 2, 4 or 8"),
-            (tree, {**harness, "max_num_seqs": 80}, "serve at most 32"),
+            (
+                tree,
+                {**harness, "max_num_seqs": max_batch_size("high_intensity") + 1},
+                f"serve at most {max_batch_size('high_intensity')}",
+            ),
             (("EAGLE4", 1, 16, 16), chain, "at most 15 steps"),
             # Chain cost data covers widths up to 16 whatever the chain serving it verifies.
             (

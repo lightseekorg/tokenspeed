@@ -253,9 +253,10 @@ def checkpoints(tmp_path_factory) -> Path:
     return root
 
 
-@pytest.mark.parametrize("mode", list(_MODES))
-def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
-    topk, steps, draft_tokens, harness = _MODES[mode]
+def _engine_args(
+    checkpoints: Path, mode: str | None, max_num_seqs: int = _MAX_NUM_SEQS
+) -> list[str]:
+    """``ts serve``'s arguments for ``mode`` (None: no speculative decoding)."""
     args = [
         "--model",
         str(checkpoints / "target"),
@@ -274,10 +275,15 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
         "--max-model-len",
         "1024",
         "--max-num-seqs",
-        str(_MAX_NUM_SEQS),
+        str(max_num_seqs),
         "--gpu-memory-utilization",
         "0.3",
         "--disable-kvstore",
+    ]
+    if mode is None:
+        return args
+    topk, steps, draft_tokens, harness = _MODES[mode]
+    args += [
         "--speculative-algorithm",
         "EAGLE4",
         "--speculative-draft-model-path",
@@ -300,26 +306,34 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
             "--speculative-data-path",
             str(checkpoints / "harness"),
         ]
+    return args
+
+
+def _serve(args: list[str], prompts: list[list[int]], max_new_tokens: list[int]):
+    """Greedy completions of ``prompts``, ``max_new_tokens`` each."""
+    with WireDriver(
+        args, num_engines=1, routing="round_robin", startup_timeout_s=1200
+    ) as driver:
+        return driver.generate(
+            [
+                generate_request(
+                    prompt,
+                    {"temperature": 0.0, "max_new_tokens": n, "ignore_eos": True},
+                )
+                for prompt, n in zip(prompts, max_new_tokens)
+            ]
+        )
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
     prompts = [
         [(17 * i + 5 * j) % (_VOCAB - 16) + 3 for j in range(16 + 8 * i)]
         for i in range(_MAX_NUM_SEQS)
     ]
-    with WireDriver(
-        args, num_engines=1, routing="round_robin", startup_timeout_s=1200
-    ) as driver:
-        results = driver.generate(
-            [
-                generate_request(
-                    prompt,
-                    {
-                        "temperature": 0.0,
-                        "max_new_tokens": _MAX_NEW_TOKENS,
-                        "ignore_eos": True,
-                    },
-                )
-                for prompt in prompts
-            ]
-        )
+    results = _serve(
+        _engine_args(checkpoints, mode), prompts, [_MAX_NEW_TOKENS] * len(prompts)
+    )
     for result in results:
         assert result.finish_reason == "length", result.finish_details
         assert result.completion_tokens == _MAX_NEW_TOKENS
@@ -332,3 +346,30 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
                 result.spec_verify_ct
                 <= -(-(_MAX_NEW_TOKENS - 1) // _CHAIN_ACCEPT_LENGTH) + 1
             ), (result.spec_verify_ct, result.accept_draft_tokens)
+
+
+def test_eagle_harness_large_batch_keeps_greedy_outputs(checkpoints: Path):
+    """An EAGLE-Harness tree batch past 128 requests (the ranking's grouped
+    single-column and split column-mean orders) serves every request's
+    greedy tokens of plain decoding; requests of different lengths finish
+    one after another, so the rounds pass through every smaller batch.
+    Platforms whose trees serve 32 requests (NVIDIA) skip."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
+        max_batch_size,
+    )
+
+    num_seqs = min(max_batch_size("high_intensity"), 160)
+    if num_seqs <= 32:
+        pytest.skip("trees serve at most 32 requests on this platform")
+    prompts = [
+        [(13 * i + 7 * j) % (_VOCAB - 16) + 3 for j in range(16 + 4 * (i % 32))]
+        for i in range(num_seqs)
+    ]
+    lengths = [8 + (5 * i) % 24 for i in range(num_seqs)]
+    plain = _serve(_engine_args(checkpoints, None, num_seqs), prompts, lengths)
+    harness = _serve(_engine_args(checkpoints, "harness", num_seqs), prompts, lengths)
+    for n, a, b in zip(lengths, plain, harness):
+        assert len(a.output_ids) == len(b.output_ids) == n
+        assert b.output_ids == a.output_ids, (n, a.output_ids, b.output_ids)
+        # Every token after the prefill's came from a verify round.
+        assert 1 <= b.spec_verify_ct <= n - 1

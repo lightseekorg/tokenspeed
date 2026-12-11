@@ -62,7 +62,7 @@ CHAIN_F64 = 5
 MAX_HISTORY = 32
 MAX_WIDTHS = 32
 MAX_DEPTH = 32
-RANK_MAX_ROWS = 32
+RANK_MAX_ROWS = 256
 RANK_MAX_COLS = 64
 
 
@@ -710,6 +710,55 @@ def _shift_in(values, offs, n, value):
 
 
 @triton.jit
+def _last_pow2(n):
+    """The largest power of two not above ``n`` (1 for ``n <= 1``)."""
+    p = n * 0 + 1
+    while p * 2 <= n:
+        p *= 2
+    return p
+
+
+@triton.jit
+def _split_column_total(top_ptr, top_stride, rows, cols, split, c):
+    """Column sums of ``top[:rows, :cols]`` with the rows split over
+    ``split`` threads (thread ``y`` adds rows ``y, y + split, ...`` into
+    accumulator ``j % 4`` of its ``j``-th row), each combined as ``((a0 + a1)
+    + a2) + a3``, then a halving tree over the threads (``y += y + h`` for
+    ``h = split / 2, ..., 1``); ``split * next_pow2(cols) <= 1024``."""
+    _LANES: tl.constexpr = 1024
+    colp = cols * 0 + 1
+    while colp < cols:
+        colp *= 2
+    e = tl.arange(0, _LANES)
+    y = e // colp
+    cc = e % colp
+    ok = (y < split) & (cc < cols)
+    acc0 = tl.zeros([_LANES], dtype=tl.float32)
+    acc1 = tl.zeros([_LANES], dtype=tl.float32)
+    acc2 = tl.zeros([_LANES], dtype=tl.float32)
+    acc3 = tl.zeros([_LANES], dtype=tl.float32)
+    for j in range(0, (rows + split - 1) // split):
+        row = y + j * split
+        x = tl.load(
+            top_ptr + row.to(tl.int64) * top_stride + cc,
+            mask=ok & (row < rows),
+            other=0.0,
+        )
+        acc0 = tl.where(j % 4 == 0, acc0 + x, acc0)
+        acc1 = tl.where(j % 4 == 1, acc1 + x, acc1)
+        acc2 = tl.where(j % 4 == 2, acc2 + x, acc2)
+        acc3 = tl.where(j % 4 == 3, acc3 + x, acc3)
+    part = ((acc0 + acc1) + acc2) + acc3
+    h = split // 2
+    while h > 0:
+        src = e + h * colp
+        other = tl.gather(part, tl.where(src < _LANES, src, 0), 0)
+        part = tl.where(y < h, part + other, part)
+        h = h // 2
+    return tl.gather(part, tl.where(c < colp, c, 0), 0)
+
+
+@triton.jit
 def _scan_item(top_ptr, top_stride, means, t, i, rows, cols, flat):
     """Blocked item ``i`` of scan thread ``t``: entry ``t * 16 + i`` of the
     scanned scores (zero past them)."""
@@ -771,12 +820,14 @@ def _policy_select_verify_kernel(
     ``RANK_MAX_COLS`` columns): the prefix sums of its column means, or of
     ``t`` flattened row-major for a flat round. Fixed summation order:
 
-    * column means: four accumulators per column (row ``k`` added in
-      increasing ``k`` into ``k % 4``), combined as ``((a0 + a1) + a2) +
-      a3`` and scaled by the fp32 quotient ``cols / (rows * cols)``; a
-      single column instead sums its rows by a pairwise tree over the
-      largest power of two not above ``rows`` (lane ``i`` holds ``t[i] +
-      t[i + w]``, then adjacent pairs of 32 zero-padded lanes, five levels);
+    * column means: torch's (ROCm) mean(dim=0) order, spelled out on
+      ``triton_eagle_harness_policy_select_verify``: four accumulators per
+      column (row ``k`` into ``k % 4``) combined as ``((a0 + a1) + a2) +
+      a3``, with the rows split over the block height and summed by a
+      halving tree when torch splits them (``rows >= 16 * height`` or
+      ``rows >= 256``); a single column sums 64 lanes as adjacent pairs
+      (from 128 rows, loaded as groups of four); scaled by the fp32 quotient
+      ``cols / (rows * cols)``;
     * prefix sums: one tile of 128 lanes x 16 consecutive items (lane ``l``
       holds items ``16 l`` to ``16 l + 15``, zero past the count); each
       lane sums its items left to right, an inclusive scan runs within
@@ -847,14 +898,25 @@ def _policy_select_verify_kernel(
         threshold_stable = tl.load(verify_f64_ptr + verify_row * 2)
         threshold_unstable = tl.load(verify_f64_ptr + verify_row * 2 + 1)
 
-        # Column means: four strided accumulators per column, rows <= 32, cols <= 64.
+        # Column means (cols > 1): torch's block for a [rows, cols] mean(dim=0)
+        # (outputs vectorized by 4 when cols % 4 == 0, 512 threads); a thread
+        # sums a column's rows unless rows >= 16 * block height or rows >= 256,
+        # which split them over the block height.
+        vec = tl.where(cols % 4 == 0, 4, 1)
+        max_threads = 512 // vec
+        block_width = tl.minimum(_last_pow2(cols // vec), 64)
+        block_height = tl.minimum(
+            tl.where(rows < max_threads, _last_pow2(rows), max_threads),
+            max_threads // block_width,
+        )
+        split = tl.where((rows >= block_height * 16) | (rows >= 256), block_height, 1)
         factor = tl.math.div_rn(cols.to(tl.float32), (rows * cols).to(tl.float32))
         col_ok = c < cols
         acc0 = tl.zeros([64], dtype=tl.float32)
         acc1 = tl.zeros([64], dtype=tl.float32)
         acc2 = tl.zeros([64], dtype=tl.float32)
         acc3 = tl.zeros([64], dtype=tl.float32)
-        if ~flat:
+        if ~flat & (split == 1):
             for k in range(0, rows):
                 x = tl.load(top_ptr + k * top_stride + c, mask=col_ok, other=0.0)
                 acc0 = tl.where(k % 4 == 0, acc0 + x, acc0)
@@ -862,21 +924,58 @@ def _policy_select_verify_kernel(
                 acc2 = tl.where(k % 4 == 2, acc2 + x, acc2)
                 acc3 = tl.where(k % 4 == 3, acc3 + x, acc3)
         column_total = ((acc0 + acc1) + acc2) + acc3
-        # One column: a pairwise tree over the last power of two <= rows lanes.
-        width = rows * 0 + 1
-        while width * 2 <= rows:
-            width *= 2
-        lane = tl.arange(0, 32)
-        first = tl.load(
-            top_ptr + lane * top_stride, mask=(lane < width) & ~flat, other=0.0
-        )
-        second = tl.load(
-            top_ptr + (lane + width) * top_stride,
-            mask=(lane < width) & (lane + width < rows) & ~flat,
+        if ~flat & (cols > 1) & (split > 1):
+            column_total = _split_column_total(
+                top_ptr, top_stride, rows, cols, split, c
+            )
+        # One column: below 128 rows, lane x < w = min(last_pow2(rows), 64)
+        # holds t[x] + t[x + w]; from 128, rows load as groups of four: lane
+        # x < w = min(last_pow2(rows // 4), 64) sums element k of groups x and
+        # x + w into accumulator k, adds the tail element 4 * (rows // 4) + x
+        # into accumulator 0 and combines ((a0 + a1) + a2) + a3. Then the 64
+        # zero-padded lanes sum as adjacent pairs, six levels.
+        lane = tl.arange(0, 64)
+        grouped = rows >= 128
+        groups = rows // 4
+        width = tl.minimum(_last_pow2(tl.where(grouped, groups, rows)), 64)
+        live = (lane < width) & ~flat & (cols == 1)
+        step = tl.where(grouped, 4, 1)
+        second_ok = tl.where(grouped, lane + width < groups, lane + width < rows)
+        a0 = tl.load(top_ptr + (lane * step) * top_stride, mask=live, other=0.0)
+        a0 = a0 + tl.load(
+            top_ptr + ((lane + width) * step) * top_stride,
+            mask=live & second_ok,
             other=0.0,
         )
-        lanes = tl.where(lane < width, first + second, 0.0)
-        for _ in tl.static_range(5):
+        a1 = tl.zeros([64], dtype=tl.float32)
+        a2 = tl.zeros([64], dtype=tl.float32)
+        a3 = tl.zeros([64], dtype=tl.float32)
+        if grouped:
+            a1 = tl.load(top_ptr + (lane * 4 + 1) * top_stride, mask=live, other=0.0)
+            a1 = a1 + tl.load(
+                top_ptr + ((lane + width) * 4 + 1) * top_stride,
+                mask=live & second_ok,
+                other=0.0,
+            )
+            a2 = tl.load(top_ptr + (lane * 4 + 2) * top_stride, mask=live, other=0.0)
+            a2 = a2 + tl.load(
+                top_ptr + ((lane + width) * 4 + 2) * top_stride,
+                mask=live & second_ok,
+                other=0.0,
+            )
+            a3 = tl.load(top_ptr + (lane * 4 + 3) * top_stride, mask=live, other=0.0)
+            a3 = a3 + tl.load(
+                top_ptr + ((lane + width) * 4 + 3) * top_stride,
+                mask=live & second_ok,
+                other=0.0,
+            )
+            a0 = a0 + tl.load(
+                top_ptr + (groups * 4 + lane) * top_stride,
+                mask=live & (groups * 4 + lane < rows),
+                other=0.0,
+            )
+        lanes = tl.where(lane < width, ((a0 + a1) + a2) + a3, 0.0)
+        for _ in tl.static_range(6):
             lanes = tl.sum(tl.reshape(lanes, (lanes.shape[0] // 2, 2)), axis=1)
         single_total = tl.reshape(lanes, ())
         means = tl.where(cols == 1, tl.where(c == 0, single_total, 0.0), column_total)
