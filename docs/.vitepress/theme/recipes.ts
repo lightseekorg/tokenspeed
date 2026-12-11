@@ -112,6 +112,11 @@ const kimiK25Args = (name: string) => [
   "--port 8000"
 ];
 
+// One CUDA graph per decode batch size up to the sequence limit, so no decode
+// batch is padded.
+const dsv41Mi355xGraphSizes = (sizes: number[]) => `--cudagraph-capture-sizes ${sizes.join(" ")}`;
+const dsv41Mi355xUpTo32 = Array.from({ length: 32 }, (_, i) => i + 1);
+
 const kimiK3Verify = (model: string) =>
   [
     "curl --fail http://127.0.0.1:8000/v1/chat/completions \\",
@@ -215,6 +220,65 @@ export const recipes: Recipe[] = [
     name: "DeepSeek V4.1-Flash",
     page: "deepseek-v4-1-flash",
     variants: [
+      {
+        id: "mi355x-tp4",
+        platforms: ["mi355x"],
+        topology: "4 GPUs",
+        weights: "DSpark, agentic tuning",
+        bin: "tokenspeed serve",
+        model: "deepseek-ai/DeepSeek-V4.1-Flash",
+        args: [
+          "--served-model-name deepseek-v41-flash",
+          "--trust-remote-code",
+          "--tensor-parallel-size 4",
+          "--gpu-memory-utilization 0.85",
+          "--max-num-seqs 32",
+          "--chunked-prefill-size 16384",
+          "--chunk-prefill-kv-size 1310720",
+          dsv41Mi355xGraphSizes(dsv41Mi355xUpTo32),
+          "--prefill-decode-interval 16",
+          "--speculative-algorithm DSPARK",
+          "--speculative-num-draft-tokens 6",
+          "--decode-monokernel",
+          "--deepseek-v41-indexer-query-parallel-size 4",
+          "--disable-kvstore",
+          "--host 0.0.0.0",
+          "--port 8000"
+        ],
+        options: [
+          {
+            id: "conc",
+            label: "Concurrent requests",
+            help: "Sets the prefill-decode interval, the sequence limit, and the decode graphs.",
+            default: "c32",
+            choices: [
+              { id: "c1", label: "1", remove: ["--prefill-decode-interval"] },
+              { id: "c4", label: "4-8", set: ["--prefill-decode-interval 192"] },
+              { id: "c16", label: "16", set: ["--prefill-decode-interval 96"] },
+              { id: "c32", label: "32" },
+              {
+                id: "c64",
+                label: "64",
+                set: [
+                  "--max-num-seqs 64",
+                  dsv41Mi355xGraphSizes([...dsv41Mi355xUpTo32, 48, 64])
+                ]
+              }
+            ]
+          },
+          {
+            id: "agentx",
+            label: "Benchmark acceptance length",
+            help: "Fixes DSpark acceptance at the AgentX benchmark's 3.51 tokens. Benchmarks only.",
+            default: "off",
+            on: {
+              set: ["--synthetic-acceptance-length 3.51"],
+              note: "Generated text is not valid output; do not use this server for evaluation or production traffic."
+            }
+          }
+        ],
+        verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
+      },
       {
         id: "tp8",
         platforms: ["gb200", "gb300", "mi355x"],
