@@ -1076,9 +1076,11 @@ def _group_store(s0, s1, ok, logits, row, live, vis, positions, logits_stride, w
 
 @gluon.aggregate
 class _Query:
-    """A query row's MFMA A operands and head weights: FP4 values and E8M0
-    scales of dims 0-63 (a) and 64-127 (b), and the row's head-weight
-    register (``_group_weight``)."""
+    """A query row's MFMA A operands and head weights.
+
+    The operands are FP4 values and E8M0 scales of dims 0-63 (a) and 64-127
+    (b); w is the row's head-weight register (_group_weight).
+    """
 
     qa: gl.tensor
     sa: gl.tensor
@@ -1096,8 +1098,11 @@ class _Query:
 
 @gluon.aggregate
 class _KeyTile:
-    """A 64-key tile's MFMA B operands from an LDS stage: keys 0-31 (n0) and
-    32-63 (n1), each split into dims 0-63 (a) and 64-127 (b), with scales."""
+    """A 64-key tile's MFMA B operands from an LDS stage.
+
+    The operands are keys 0-31 (n0) and 32-63 (n1), each split into dims 0-63
+    (a) and 64-127 (b), with their scales.
+    """
 
     n0a: gl.tensor
     n0a_s: gl.tensor
@@ -1127,8 +1132,11 @@ class _KeyTile:
 
 @gluon.aggregate
 class _GroupRow:
-    """A row of a 6-row group: its query, request id, visible key count, and
-    whether it exists."""
+    """A row of a 6-row group.
+
+    It holds the row's query, request id, visible key count, and whether the
+    row exists.
+    """
 
     query: _Query
     request: gl.tensor
@@ -1342,7 +1350,7 @@ def gluon_dsv41_index_grouped_gfx950(
     dot_b: gl.constexpr = layouts[2]
     a_half: gl.constexpr = layouts[5]
     b_item: gl.constexpr = layouts[7]
-    capacity = gl.minimum(table_width * 64, width)
+    capacity = gl.minimum(table_width.to(gl.int64) * 64, width.to(gl.int64))
     group = _group_load(
         q, q_scales, weights, visible, request_ids, first_row, rows, capacity,
         mfma, dot_a, a_half,
@@ -1614,7 +1622,10 @@ def gluon_dsv41_index_candidates_gfx950(
     dot_b: gl.constexpr = layouts[2]
     a_half: gl.constexpr = layouts[5]
     b_item: gl.constexpr = layouts[7]
-    vis = gl.minimum(gl.maximum(gl.load(visible + row), 0), table_width * 64)
+    vis = gl.minimum(
+        gl.maximum(gl.load(visible + row).to(gl.int64), 0),
+        table_width.to(gl.int64) * 64,
+    ).to(gl.int32)
     query = _Query.load(q, q_scales, weights, row, mfma, dot_a, a_half)
     lanes = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, _GROUP_OUT))
     value_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, 1], [1, 0])
@@ -1741,6 +1752,9 @@ def gluon_dsv41_index_candidates_gfx950(
 
 def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, logits):
     rows, width = logits.shape
+    # The scorer forms logical rows (block * 8 + key) in int32.
+    if table.shape[1] * 64 >= 2**31:
+        raise ValueError("The candidate scorer needs fewer than 2**31 logical rows")
     tiles = width // 64
     device = logits.device
     slots = _CAND_SLOTS.get(device, 3 * 4 * _cu_count(device))
