@@ -46,6 +46,7 @@ from tokenspeed_kernel.hot_reload import (
 
 from tokenspeed.runtime.engine.gc_hooks import freeze_startup_heap
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.common import maybe_inference_mode
 
 logger = get_colorful_logger(__name__)
 
@@ -126,7 +127,9 @@ class ForwardReloader:
         gc.unfreeze()
         try:
             warm_started = time.perf_counter()
-            _, error = self._agree(warm)
+            # Warmup refreshes buffers retained by serving forwards. Graph
+            # capture still allocates its buffers under its own startup policy.
+            _, error = self._agree(maybe_inference_mode()(warm))
             if error is not None:
                 self._restore(report)
                 return False, (

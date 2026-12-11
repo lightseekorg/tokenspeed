@@ -59,3 +59,24 @@ def test_rubin_adapter_executes_before_registry_import():
         [sys.executable, "-c", program], capture_output=True, text=True, timeout=180
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(
+    not is_available(), reason="SM107 and FlashInfer PR6604 are required"
+)
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_rubin_cache_lock_names_fit_a_filename(enable_pdl):
+    """The longest upstream kernel name still gives a lock file name within 255 bytes."""
+    from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
+    from tokenspeed_kernel.thirdparty.flashinfer import gdn_rubin
+
+    kernel_name = make_kernel_name("t1", "x" * 400)
+    spec = JitSpecCuteDsl(
+        gdn_rubin._masked_module_name(gdn_rubin._upstream._CUTE_DSL_MODULE, enable_pdl),
+        kernel_name,
+        lambda: None,
+        "0",
+    )
+    assert len(spec.lock_path.name.encode()) <= 255
+    assert len(spec.module_lock_path.name.encode()) <= 255

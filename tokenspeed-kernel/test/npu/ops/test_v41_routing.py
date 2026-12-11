@@ -163,19 +163,20 @@ def test_mega_gate_with_checkpoint_router():
 
 
 @pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
-def test_random_mega_gate_uses_ep_rank_and_masks_padding():
+@pytest.mark.parametrize(("experts", "top_k"), [(384, 6), (128, 3)])
+def test_random_mega_gate_uses_ep_rank_and_masks_padding(experts, top_k):
     hidden = torch.zeros((257, 5120), dtype=torch.bfloat16, device="npu")
-    gate = torch.zeros((384, 5120), dtype=hidden.dtype, device=hidden.device)
+    gate = torch.zeros((experts, 5120), dtype=hidden.dtype, device=hidden.device)
     active = torch.arange(hidden.shape[0], device=hidden.device) % 17 != 0
     out = (
-        torch.empty((257, 6), dtype=torch.float32, device=hidden.device),
-        torch.empty((257, 6), dtype=torch.int64, device=hidden.device),
+        torch.empty((257, top_k), dtype=torch.float32, device=hidden.device),
+        torch.empty((257, top_k), dtype=torch.int64, device=hidden.device),
     )
 
     def route(ep_rank):
         weights, indices = moe_topk(
             None,
-            6,
+            top_k,
             "sqrt_softplus",
             "topk",
             True,
@@ -196,9 +197,67 @@ def test_random_mega_gate_uses_ep_rank_and_masks_padding():
         weights, ids = route(rank)
         assert (ids[~live] == -1).all() and (weights[~live] == 0).all()
         selected = ids[live].sort(dim=1).values
-        assert ((selected >= 0) & (selected < 384)).all()
+        assert ((selected >= 0) & (selected < experts)).all()
         assert (selected[:, 1:] != selected[:, :-1]).all()
         assert ((weights[live] > 0) & (weights[live] <= 1)).all()
         assert all(not torch.equal(ids, other) for other in all_ids)
         all_ids.append(ids)
     assert torch.equal(route(0)[1], all_ids[0])
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("random_rank", [None, 3])
+@pytest.mark.parametrize("replica_width", [1, 2])
+def test_decode_gate_graph_replays_static_placement_and_live_rows(
+    random_rank, replica_width
+):
+    from tokenspeed_kernel.ops.moe import ExpertDispatch, MaskedGateRouting
+
+    gen = torch.Generator().manual_seed(42)
+    x = torch.randn(8, 5120, generator=gen).bfloat16().npu()
+    w = (torch.randn(384, 5120, generator=gen) * 0.012).bfloat16().npu()
+    bias = torch.linspace(-0.31, 0.27, 384).npu()
+    mask = torch.ones(8, dtype=torch.bool, device="npu")
+    logical = torch.arange(384, dtype=torch.int32)
+    table = torch.stack([logical + j * 384 for j in range(replica_width)], dim=1)
+    copies = 1 + logical % replica_width
+    replicas = table.npu()
+    counts = copies.npu()
+    routing = MaskedGateRouting(mask, random_rank, ExpertDispatch(replicas, counts))
+    dest = (
+        torch.empty((8, 6), dtype=torch.float32, device="npu"),
+        torch.empty((8, 6), dtype=torch.int64, device="npu"),
+    )
+    kwargs = dict(
+        hidden_states=x,
+        gate_weight=w,
+        correction_bias=bias,
+        topk_indices_dtype=torch.int64,
+    )
+    args = (None, 6, "sqrt_softplus", "topk", True, 1.5)
+    moe_topk(*args, **kwargs, prepared_routing=routing, out=dest)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        moe_topk(*args, **kwargs, prepared_routing=routing, out=dest)
+    for live, offset in ((8, 0), (3, 64), (0, 31), (7, 11)):
+        active = torch.arange(8) < live
+        if live == 7:
+            active = active.roll(2)
+        mask.copy_(active)
+        replicas.copy_(table + offset)
+        # The reference selects logical IDs before the separate static remap.
+        ref_w, ref_ids = moe_topk(
+            *args,
+            **kwargs,
+            random_routing=None if random_rank is None else (mask, random_rank),
+        )
+        expected = torch.full((8, 6), -1, dtype=torch.int64)
+        logical_ids = ref_ids.cpu()[active]
+        row = torch.arange(8)[active, None]
+        replica = (row * 23333 + (random_rank or 0)) % copies[logical_ids]
+        expected[active] = (table[logical_ids, replica] + offset).long()
+        graph.replay()
+        torch.testing.assert_close(
+            dest[0].cpu(), ref_w.cpu().masked_fill(~active[:, None], 0), rtol=0, atol=0
+        )
+        torch.testing.assert_close(dest[1].cpu(), expected, rtol=0, atol=0)

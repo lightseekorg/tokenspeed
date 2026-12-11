@@ -127,7 +127,7 @@ def test_verify_gathers_recorded_rows_and_selects_the_draft_prob_rule(
         else ff.FlashInferFullSamplingBackend
     )
     backend = backend_cls(_config(enable=True))
-    assert backend._draft_probs_gather_buf.shape == (MAX_BS, N, VOCAB)
+    assert not hasattr(backend, "_draft_probs_gather_buf")
 
     torch.manual_seed(0)
     recorded = _recorded_draft_probs()
@@ -145,14 +145,10 @@ def test_verify_gathers_recorded_rows_and_selects_the_draft_prob_rule(
     draft = seen["draft_probs"]
     assert draft.shape == (2, N, VOCAB)
     assert torch.equal(draft, recorded[[4, 1]])
-    # The gather lands in the persistent buffer the captured graph records.
-    if module is ff:
-        assert draft.data_ptr() == backend._draft_probs_gather_buf.data_ptr()
-    else:
-        assert seen["draft_probs_arg"] is recorded
-        assert torch.equal(
-            seen["draft_pool_indices"], torch.tensor([4, 1], dtype=torch.int32)
-        )
+    assert seen["draft_probs_arg"] is recorded
+    assert torch.equal(
+        seen["draft_pool_indices"], torch.tensor([4, 1], dtype=torch.int32)
+    )
     assert seen["target_probs"].shape == (2, N, VOCAB)
 
     # Without recorded distributions the target-only call is unchanged.
@@ -234,7 +230,7 @@ def test_verify_refuses_draft_probs_on_a_backend_built_without_the_flag(monkeypa
     seen: dict = {}
     _fake_kernels(monkeypatch, fi, seen)
     backend = fi.FlashInferSamplingBackend(_config(enable=False))
-    assert backend._draft_probs_gather_buf is None
+    assert not hasattr(backend, "_draft_probs_gather_buf")
     logits = torch.randn(2 * N, VOCAB)
     candidates = torch.zeros(2, N, dtype=torch.int64)
     with pytest.raises(RuntimeError, match="without enable_speculative_sampling"):
@@ -247,18 +243,12 @@ def test_verify_refuses_draft_probs_on_a_backend_built_without_the_flag(monkeypa
     assert "use_draft_prob" not in seen
 
 
-@pytest.mark.parametrize("batch_order", [False, True])
-def test_gather_refuses_a_chain_width_the_buffer_was_not_sized_for(
-    monkeypatch, batch_order
-):
+def test_validate_refuses_a_chain_width_the_backend_was_not_sized_for():
     backend = fi.FlashInferSamplingBackend(_config(enable=True))
     with pytest.raises(RuntimeError, match="geometry"):
-        backend._prepare_draft_probs(
+        backend._validate_draft_probs(
             torch.zeros(POOL + 1, N + 1, VOCAB),
-            torch.tensor([0, 1]),
-            2,
             N + 1,
-            batch_order=batch_order,
         )
 
 
@@ -280,3 +270,41 @@ def test_sampling_batch_info_slices_keep_the_pool_indexed_draft_probs():
     tail = info[2:]
     assert tail.draft_probs is recorded
     assert tail.req_pool_indices.tolist() == [2, 3]
+
+
+def test_flashinfer_block_verify_passes_pool_indexed_draft_probs_without_gather(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
+    seen: dict = {}
+    _fake_kernels(monkeypatch, fi, seen)
+
+    def _capture_block(**kwargs):
+        seen.update(kwargs)
+        kwargs["accept_token_num"].zero_()
+        kwargs["accept_index"].fill_(-1)
+        kwargs["accept_index"][:, 0] = (
+            torch.arange(kwargs["candidates"].shape[0], dtype=torch.int32)
+            * kwargs["candidates"].shape[1]
+        )
+
+    monkeypatch.setattr(fi, "block_speculative_sampling", _capture_block)
+    backend = fi.FlashInferSamplingBackend(_config(enable=True))
+    assert not hasattr(backend, "_draft_probs_gather_buf")
+
+    torch.manual_seed(0)
+    recorded = _recorded_draft_probs()
+    logits = torch.randn(2 * N, VOCAB)
+    candidates = torch.randint(0, VOCAB, (2, N), dtype=torch.int64)
+    backend.verify(
+        LogitsProcessorOutput(next_token_logits=logits),
+        _info(recorded),
+        candidates,
+        tree=None,
+    )
+
+    assert seen["draft_probs"].data_ptr() == recorded.data_ptr()
+    assert seen["draft_pool_indices"].tolist() == [4, 1]
+    assert seen["target_probs"].shape == (2, N, VOCAB)

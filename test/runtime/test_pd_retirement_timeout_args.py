@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Decode retirement is an opt-in failure policy, not a request deadline."""
+"""Decode configuration for the CancelAck waiting period."""
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -30,26 +31,35 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed.runtime.utils.server_args import (  # noqa: E402
-    ServerArgs,
-    prepare_server_args,
-)
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+
+
+class DecodeArgs(ServerArgs):
+    """Resolve the PD configuration without loading a model or allocating a device."""
+
+    def __post_init__(self):
+        self.mapping = Mapping()
+        self.resolve_disaggregation()
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser()
+    DecodeArgs.add_cli_args(parser)
+    return DecodeArgs.from_cli_args(parser.parse_args(argv))
 
 
 @pytest.mark.parametrize("role", ["null", "prefill", "decode", "encode"])
-def test_default_preserves_unbounded_retirement(role):
-    assert (
-        ServerArgs(
-            model="unused", disaggregation_mode=role
-        ).disaggregation_retirement_timeout
-        is None
-    )
+def test_omitted_timeout_selects_the_native_default(role):
+    args = DecodeArgs(model="unused", disaggregation_mode=role)
+    assert args.disaggregation_retirement_timeout is None
+    assert args.disaggregation_unsafe_retirement_on_timeout is False
 
 
 @pytest.mark.parametrize("role", ["null", "prefill", "encode"])
 def test_non_decode_refuses_retirement_timeout(role):
     with pytest.raises(ValueError, match="requires --disaggregation-mode decode"):
-        ServerArgs(
+        DecodeArgs(
             model="unused",
             disaggregation_mode=role,
             disaggregation_retirement_timeout=30,
@@ -59,7 +69,7 @@ def test_non_decode_refuses_retirement_timeout(role):
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), -float("inf")])
 def test_retirement_timeout_must_be_finite_and_positive(timeout):
     with pytest.raises(ValueError, match="finite and positive"):
-        ServerArgs(
+        DecodeArgs(
             model="unused",
             disaggregation_mode="decode",
             disaggregation_retirement_timeout=timeout,
@@ -67,7 +77,7 @@ def test_retirement_timeout_must_be_finite_and_positive(timeout):
 
 
 def test_cli_preserves_explicit_retirement_deadline():
-    args = prepare_server_args(
+    args = parse_args(
         [
             "--model",
             "unused",
@@ -78,3 +88,23 @@ def test_cli_preserves_explicit_retirement_deadline():
         ]
     )
     assert args.disaggregation_retirement_timeout == 12.5
+    assert args.disaggregation_unsafe_retirement_on_timeout is False
+
+
+@pytest.mark.parametrize(
+    "legacy_timeout_args", [[], ["--disaggregation-retirement-timeout", "12.5"]]
+)
+def test_deprecated_flag_preserves_the_explicit_ack_timeout(legacy_timeout_args):
+    args = parse_args(
+        [
+            "--model",
+            "unused",
+            "--disaggregation-mode",
+            "decode",
+            "--disaggregation-unsafe-retirement-on-timeout",
+            *legacy_timeout_args,
+        ]
+    )
+    assert args.disaggregation_retirement_timeout == (
+        12.5 if legacy_timeout_args else None
+    )
