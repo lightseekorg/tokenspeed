@@ -175,7 +175,7 @@ def test_uncut_graph_producer_and_verifier(
         predicts.fill_(-1)
         indices.fill_(-1)
         logits.copy_(source)
-        softmax(logits, out=probs, enable_pdl=enable_pdl)
+        softmax(logits, out=probs, enable_pdl=enable_pdl, batch_invariant=False)
         fused_topk_topp_renorm(
             probs,
             top_ks,

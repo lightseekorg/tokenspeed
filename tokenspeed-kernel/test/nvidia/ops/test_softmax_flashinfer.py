@@ -33,6 +33,52 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("vocab", [40001, 163840])
+@pytest.mark.parametrize("graph_replay", [False, True])
+def test_softmax_batch_invariance(dtype, vocab, graph_replay):
+    """Packing a row across the 128-row boundary retains its probability bits."""
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    base = torch.randn(8, vocab, device="cuda", dtype=dtype, generator=generator)
+    base_temperature = torch.linspace(0.5, 1.5, 8, device="cuda")
+    base_top_ks = torch.tensor([1, -1, -1, 1, -1, -1, -1, -1], device="cuda").int()
+    indices = torch.arange(257, device="cuda") % 8
+    logits = base[indices].contiguous()
+    temperature = base_temperature[indices]
+    top_ks = base_top_ks[indices]
+    out = torch.full_like(logits, 7.0, dtype=torch.float32)
+
+    def run():
+        return softmax(
+            logits,
+            temperature=temperature,
+            skip_greedy_top_ks=top_ks,
+            out=out,
+            enable_pdl=False,
+            batch_invariant=True,
+        )
+
+    run()
+    if graph_replay:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        base.mul_(1.125)
+        base_temperature.mul_(0.7)
+        logits.copy_(base[indices])
+        temperature.copy_(base_temperature[indices])
+        graph.replay()
+    expected = softmax(
+        base,
+        temperature=base_temperature,
+        skip_greedy_top_ks=base_top_ks,
+        out=torch.full_like(base, 7.0, dtype=torch.float32),
+        enable_pdl=False,
+        batch_invariant=False,
+    )
+    assert torch.equal(out, expected[indices])
+
+
 @triton.jit
 def _publish_after_release(source, target, rows, BLOCK: tl.constexpr):
     # Release the softmax first, then write the temperatures after a delay.
@@ -65,8 +111,9 @@ def _publish_after_release(source, target, rows, BLOCK: tl.constexpr):
     ],
 )
 @pytest.mark.parametrize("graph_replay", [False, True])
+@pytest.mark.parametrize("batch_invariant", [False, True])
 def test_softmax_waits_for_temperature(
-    rows: int, vocab: int, graph_replay: bool, device: str
+    rows: int, vocab: int, graph_replay: bool, batch_invariant: bool, device: str
 ) -> None:
     logits = torch.randn(rows, vocab, device=device)
     published = torch.linspace(0.5, 1.5, rows, device=device)
@@ -82,7 +129,12 @@ def test_softmax_waits_for_temperature(
             BLOCK=triton.next_power_of_2(rows),
             launch_pdl=True,
         )
-        return softmax(logits, temperature=temperature, enable_pdl=True)
+        return softmax(
+            logits,
+            temperature=temperature,
+            enable_pdl=True,
+            batch_invariant=batch_invariant,
+        )
 
     stream = torch.cuda.Stream(device)
     stream.wait_stream(torch.cuda.current_stream(device))
@@ -111,8 +163,14 @@ def test_softmax_waits_for_temperature(
 @pytest.mark.parametrize(
     "dtype,graph_replay", [(torch.float32, False), (torch.bfloat16, True)]
 )
+@pytest.mark.parametrize("batch_invariant", [False, True])
 def test_softmax_skips_greedy_rows(
-    rows: int, vocab: int, dtype: torch.dtype, graph_replay: bool, device: str
+    rows: int,
+    vocab: int,
+    dtype: torch.dtype,
+    graph_replay: bool,
+    batch_invariant: bool,
+    device: str,
 ) -> None:
     """Rows whose top-k is 1 leave their output rows untouched; the others
     match the call without skips bit for bit. The top-ks are published by a
@@ -123,7 +181,7 @@ def test_softmax_skips_greedy_rows(
     temperature = torch.linspace(0.5, 1.5, rows, device=device)
     published = torch.where(torch.arange(rows, device=device) % 3 == 1, 1, 20).int()
     computed = published != 1
-    expected = softmax(logits, temperature=temperature)
+    expected = softmax(logits, temperature=temperature, batch_invariant=batch_invariant)
     top_ks = torch.empty_like(published)
     out = torch.empty(rows, vocab, device=device)
 
@@ -143,6 +201,7 @@ def test_softmax_skips_greedy_rows(
             enable_pdl=True,
             skip_greedy_top_ks=top_ks,
             out=out,
+            batch_invariant=batch_invariant,
         )
 
     stream = torch.cuda.Stream(device)

@@ -126,7 +126,8 @@ std::int64_t CapacityModel::copyInReserveBlocks(std::size_t group_index) const {
 std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t token_limit) const {
     _assert(token_limit >= 0, "single-request token limit must be non-negative");
     const std::int64_t decode_width = decodeWidth();
-    const std::int64_t protected_tokens = protectedTokens();
+    // Include the full final draft block, as in the concurrent bound.
+    const std::int64_t protected_tokens = protectedTokens() + (token_limit > 0 ? DraftWindowTokens(config_) : 0);
     // The largest accepted prompt must still leave the first decode/MTP
     // reservation inside token_limit.
     const std::int64_t max_prompt_tokens =

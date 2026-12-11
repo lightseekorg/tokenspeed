@@ -144,7 +144,11 @@ def test_draft_sample_records_biased_rows_without_recompiling(
     if probability_order == "canonical" and current_platform().is_nvidia:
         from tokenspeed_kernel.ops.sampling.flashinfer import softmax
 
-        expected = softmax(combined.contiguous(), temperature=temperatures[slots, None])
+        expected = softmax(
+            combined.contiguous(),
+            temperature=temperatures[slots, None],
+            batch_invariant=False,
+        )
     else:
         expected = torch.softmax(combined.float() / temperatures[slots, None], -1)
     invalid = ~torch.isfinite(expected).all(1)

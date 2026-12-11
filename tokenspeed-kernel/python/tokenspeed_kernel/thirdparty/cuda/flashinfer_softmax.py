@@ -60,6 +60,8 @@ def softmax(
     enable_pdl: bool | None = None,
     skip_greedy_top_ks: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    *,
+    batch_invariant: bool,
 ) -> torch.Tensor:
     """softmax(logits / temperature). Returns fp32 probs.
 
@@ -70,6 +72,9 @@ def softmax(
     ``skip_greedy_top_ks`` (``[rows]`` int32, read after the same wait): rows
     whose top-k is 1 do no work and leave their row of the output (``out``
     when given) unwritten.
+
+    ``batch_invariant`` caps launches at 128 rows to prevent the large-vocabulary
+    dispatcher from switching from map/reduce to a fused reduction.
     """
     enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
     assert logits.is_contiguous(), "softmax expects contiguous logits"
@@ -91,15 +96,18 @@ def softmax(
 
     output = torch.empty_like(logits, dtype=torch.float32) if out is None else out
     workspace = _get_workspace(logits.device)
-    _load_module().softmax(
-        workspace,
-        logits,
-        output,
-        temp_arr,
-        float(temp_val),
-        skip_greedy_top_ks,
-        enable_pdl,
-    )
+    row_tile = 128 if batch_invariant else max(1, logits.shape[0])
+    for start in range(0, logits.shape[0], row_tile):
+        rows = slice(start, start + row_tile)
+        _load_module().softmax(
+            workspace,
+            logits[rows],
+            output[rows],
+            None if temp_arr is None else temp_arr[rows],
+            float(temp_val),
+            None if skip_greedy_top_ks is None else skip_greedy_top_ks[rows],
+            enable_pdl,
+        )
     return output
 
 
@@ -119,15 +127,9 @@ def softmax_independent_steps(
     rows, vocab = logits.shape
     if rows_per_step <= 0 or rows % rows_per_step:
         raise ValueError("softmax step rows must divide the flattened row count")
-    # Match SMALL_BATCH_THRESHOLD / LARGE_VOCAB_THRESHOLD in flashinfer_softmax.cu.
-    chunk_rows = 128 if rows_per_step <= 128 and vocab >= 24576 else rows
-    if rows <= chunk_rows:
-        return softmax(logits, temperature=temperature)
-    output = torch.empty_like(logits, dtype=torch.float32)
-    for start in range(0, rows, chunk_rows):
-        softmax(
-            logits[start : start + chunk_rows],
-            temperature=temperature[start : start + chunk_rows],
-            out=output[start : start + chunk_rows],
-        )
-    return output
+    # Preserve the algorithm the CUDA dispatcher uses for one step.
+    return softmax(
+        logits,
+        temperature=temperature,
+        batch_invariant=rows_per_step <= 128 and vocab >= 24576,
+    )

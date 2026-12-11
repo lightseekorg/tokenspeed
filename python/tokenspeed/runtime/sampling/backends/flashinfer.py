@@ -721,6 +721,8 @@ class FlashInferSamplingBackend(SamplingBackend):
             probs = softmax(
                 logits,
                 temperature=temperatures.view(-1, 1),
+                batch_invariant=global_server_args_dict["numerics"]
+                in BITWISE_ENVELOPES,
             )
             batch_next_token_ids = top_k_top_p_sampling_from_probs(
                 probs,
@@ -933,6 +935,8 @@ class FlashInferSamplingBackend(SamplingBackend):
             target_probs = softmax(
                 logits,
                 temperature=temperatures,
+                batch_invariant=global_server_args_dict["numerics"]
+                in BITWISE_ENVELOPES,
             )
             if _FUSED_TOPK_TOPP_AVAILABLE:
                 # Fused replacement for the back-to-back top_k_renorm_prob +
@@ -1174,7 +1178,11 @@ class FlashInferSamplingBackend(SamplingBackend):
             top_p=self._top_p_pool,
             n=1,
         )
-        probabilities = softmax(logits, temperature=temperatures)
+        probabilities = softmax(
+            logits,
+            temperature=temperatures,
+            batch_invariant=global_server_args_dict["numerics"] in BITWISE_ENVELOPES,
+        )
         # Sub-tile vocabularies need the generic filter; the fused radix
         # implementation can leave those probability rows empty.
         if _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB:
@@ -1322,6 +1330,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             logits,
             temperature=temperatures,
             skip_greedy_top_ks=top_ks if _FUSED_TOPK_TOPP_AVAILABLE else None,
+            batch_invariant=global_server_args_dict["numerics"] in BITWISE_ENVELOPES,
         )
         if _FUSED_TOPK_TOPP_AVAILABLE:
             probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
