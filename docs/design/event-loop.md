@@ -2028,7 +2028,10 @@ can raise before the callback records a failure or requests shutdown.
 The headless readiness wait also stops once the launcher records a shutdown
 request. The launcher then supervises ranks using the grace period measured
 from the first request, including ranks blocked in startup with their ready
-pipe open.
+pipe open. Serving supervision watches all process sentinels together, so a
+failed rank does not wait behind a join for each healthy rank. Cleanup joins
+share a total budget across the owned ranks and do not restart an expired
+termination grace period.
 
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
