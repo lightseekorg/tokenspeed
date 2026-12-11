@@ -52,9 +52,13 @@ off a decode layer's index chain.
 The paged selection cleaner writes its final aligned score layout directly.
 It masks invalid pages and initializes the last live tile's prefetch padding;
 wholly future tiles are unspecified. Native token selection consumes this
-buffer with exclusive row ends, avoiding another alignment copy. Candidate
-block reduction similarly initializes only live blocks and their final aligned
-segment, and native selection uses the valid block counts. The full-width
+buffer with exclusive row ends, avoiding another alignment copy. Candidate selection masks holes in the visible pages and computes the
+last eight-key block's score using only live keys. A finite or positive
+infinite maximum pins this block. An empty block stays at negative infinity
+and a NaN remains a NaN. The Ascend reducer schedules 16K-key tiles from
+the current per-row lengths on the device. It writes a BF16 maximum for
+each live block into aligned rows. DeepSelect consumes these rows up to
+their exclusive block counts on each graph replay. The full-width
 cleaner and generic score-preparation helpers retain their existing contracts.
 Paged Full without prepared blocks skips that copy, as dense Full does: it
 sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
@@ -63,6 +67,19 @@ padded width. It keeps the cleaned copy when DeepGEMM's row stride misses
 DeepSelect's input alignment. The cleaner remains for prepared blocks.
 The mask runs one program per row and 1024-page chunk, so a long row's
 pages are checked in parallel rather than by one looping program.
+
+On Ascend, paged Full prepares a contiguous int32 page table, bounded row
+lengths and query IDs for DeepGEMM in one launch. Consecutive verified
+queries from one request share the KV reads and keep their own causal
+lengths. The scheduler uses the last live query's length and the first
+query's page table. Padding receives a separate ID. Windows without known
+request order give each row its own ID. Invalid pages map to zero for
+addressing. Selection uses the original table to exclude those holes.
+Paged Full with native DeepSelect checks table entries only
+through each row's device-provided end. Up to eight programs per row stride
+over the visible pages, including interior holes when a graph replay has a
+longer history than capture. For up to 64 query rows with at most 512 picks
+and a physical slot mapping, one program per row writes the selected slots.
 
 Each native selection tile finishes in one kernel (`finish_write_selection`):
 the filter and position sort of `finish_selection`, the output copy and
@@ -105,6 +122,29 @@ Reindex scores only candidate blocks and maps its picks back to logical IDs.
 Hopper and portable scorers retain per-request windows. Cache planning uses
 the same capability check as window merging.
 
+Ascend 950 Full prefill charges two bytes per BF16 score and releases each
+score tensor after TopK, before allocating the next tile. With 1,048,576
+history columns, the default 10 GiB logits budget fits 5,120 query rows.
+Packed index keys and selection scratch also occupy device memory.
+
+Ascend 950 paged Full and native sparse Reindex decode use the caller's
+query tile, like Blackwell. An input with 256 requests and four verify rows
+per request scores 1,024 rows together. Full produces BF16 logits across the
+history width. With DeepSelect installed, paged Full selects rows from these
+BF16 scores and candidate-source Full also selects blocks from FP32 block
+maxima. The Ascend selector supports score widths below 2,097,152 columns.
+An Ascend sparse consumer can bind the owner's index cache to this
+forward after the owner has written it. Layers sharing that cache, the
+same candidates, table, visible lengths and stream pack the selected K once.
+Full and Reindex share page geometry even when they score different K owners.
+Each owner has its own packed keys. Each layer scores its own Q and weights.
+Capture records the first pack so
+every replay reads current page bytes. Without an immutable cache binding,
+each call reads K again. Sparse Reindex selects the scored rows with
+DeepSelect and maps compact row indices back to request-local positions.
+Graph replay reads the current visible length for each query. The cache planner
+reserves capacity for the larger peak, including selection temporaries.
+
 Dense prefill scoring packs each request history's pages and row starts once
 per `IndexMetadata`, keyed by table width, so layers sharing the metadata reuse
 them. Dispatchers build their dense signatures through the cached
@@ -114,10 +154,14 @@ and without a candidate pool at each pool block width, Dense Reindex, and BF16
 native sparse Reindex with and without unscored short rows. A launch with slots
 also compiles the slot-free variants and both compression ratios.
 
-Ascend 950 prefill passes the pre-RoPE index query and its frequency table to
-the scorer. TileKernels rotates its interleaved tail and casts to per-32
-MXFP4 directly in the dense MQA input format. The keys share the existing
-index-norm/RoPE and global-RoPE page writers. Slot resolution applies page
+On Ascend 950, prefill and unpartitioned decode (including speculative
+verification) pass the BF16 index Q from the joint projection and its RoPE
+table to the scorer. TileKernels rotates the trailing 64 channels and packs
+each group of 32 into MXFP4 for MQA. The scorer applies the head-weight
+scale once. Prefill and decode write compressed main K and index K directly
+into their page planes. The main writer rotates and quantizes the compressed
+latent. The index writer also applies RMSNorm to the projected key. Ascend
+fused attention reads main Q at the token stride of the joint projection. Slot resolution applies page
 bounds, causal limits and the prefix replay floor on device. Owners with the
 same compression ratio share workspace addressing; cached KV contents still
 belong to one owner. Unsharded global FP4 history is read from its actual
@@ -133,8 +177,11 @@ logical rows against the global table and applies the per-query causal
 bound, including when the index and global fields have different page IDs.
 The candidate-producing layer copies each dense index page in 32-bit words
 and keeps the original row and block coordinates across missing pages.
-Each query's causal end bounds the row and block selections. Unaligned or
-byte-strided index fields retain the layout-aware gather.
+Each query's causal end bounds the row and block selections. The shared
+indexer accepts up to 512 rows and 2048 candidate blocks. For a shorter
+history DeepSelect selects at most the available columns and pads the output
+with -1. The word copy requires contiguous page bytes, a 4-byte-aligned field
+address and a page stride divisible by 4. Other fields use the byte-wise gather.
 For native sparse prefill, candidate blocks are deduplicated and compacted
 before MQA. The last block may end partway through a page. DeepSelect
 receives the exact valid row count; its finishing kernel restores selected
@@ -161,7 +208,21 @@ On Ascend 950, pure prefill with local attention and 64 or 128 query heads
 (eight per output group) can consume the BF16 workspace and selected rows
 with fused FlashMLA. It rotates the canonical Q and returns inverse-rotated
 FP8 output with two per-32 scale exponents per int16 for the grouped output
-projection. SWA and global cache fields keep their page-planar layout.
+projection. The same rotations and quantizer serve local V4.1 decode. Each
+SWA page stores 512 value bytes and 16 scale bytes per row in two planes.
+Each compressed page stores 256 packed value bytes and 32 scale bytes per row
+in its own two planes. Ascend canonical decode requires FlashMLA's
+`decode_page_planar` entry point. The kernel gathers both planes directly into
+its on-chip buffer using physical slots and per-query lengths. The vector unit
+computes payload offsets and scale displacements for slot pairs. Eight consecutive
+rows in a page use two strided transfers. Gaps, duplicates and page crossings use
+per-pair transfers. Planar reads use an L2 allocation hint so neighboring queries
+can reuse records. Builds missing
+this entry point raise an error. The indexer
+scores its own pages of 64 keys, with 4,096 bytes of MXFP4 data followed by
+256 bytes of scale exponents per page.
+The grouped FP8 output projection can write its quantized result and scales
+directly for the final output projection.
 
 For current SWA rows, the Ascend prefill path gathers the retained prefix
 before reusing its sliding-window slots. It normalizes BF16 rows, rotates
@@ -176,6 +237,17 @@ The Ascend prefill Q up-projection shares the canonical per-32 exponent
 bytes with the indexer when their projections share the same latent input.
 For supported shapes, one TileKernels launch computes the reciprocal RMS,
 applies the norm weight, rounds to BF16, and writes E4M3 values and exponents.
+
+On Ascend 950, prefill uploads the request spans in one packet. A single
+kernel expands token positions and request indices, resolves SWA and both
+compressor-tail slots against the scheduler's LCM tables, and emits the
+decoder's retained rows alongside the full coordinates. Extend and verify
+rows can share a batch. Missing pages resolve to -1. Standalone compressor
+and page-table queries use the same address rules.
+
+For packed decode, the verify-layout producer bounds each request's retained
+prefix and the total query count. Ascend graph replay reads the current CSR
+boundaries from device memory. Eager calls also check their values on the host.
 
 For each unsharded prefill batch, `prefill_workspace_rows` expands compact
 scheduler spans in one launch into SWA prefix and current-row maps, query
@@ -194,9 +266,36 @@ When fused FlashMLA also needs RoPE positions, the first column tile gathers
 the same query rows and writes contiguous int32 positions with padding mapped
 to zero.
 
-For a mapped prefill workspace, Ascend processes several SWA rows per vector
-tile. The same kernel computes the FP32 reciprocal RMS, applies the norm
-weight and RoPE, encodes the retained cache rows, and writes restored BF16
-values to the attention workspace. Each row keeps its own cache slot and
-workspace target. Both SWA formats retain their rounding boundaries. The
-FP32 reduction order can change values close to a rounding boundary.
+For mapped SWA prefill, Ascend's TileLang solution uses the four-accumulator
+FP32 RMSNorm and FP8 round trip from DeepInfer. The projection and norm
+weight are BF16 with contiguous channels. RoPE operates on the last 64
+channels. The kernel writes each mapped BF16 workspace row and copies the
+retained payload and scales to separate planes in the existing LCM page.
+The 584-byte format preserves the final 64 channels in BF16. Projections with a non-unit channel
+stride are packed before the vector transfer. Other norm-weight types use
+the Triton implementation.
+
+On Ascend 950, the TileLang decode writer reads the 512 BF16 channels of a
+new SWA KV directly from the joint projection using its row stride. In one
+launch it normalizes, rounds to BF16, rotates the last 64 channels and
+writes the page's KV and scale planes. The V4.1 528-byte cache uses the same
+four FP32 square-sum accumulators and compensated reciprocal square root as
+its prefill writer. If finite BF16 inputs overflow the FP32 sum of squares,
+the fused V4.1 decode writer stores E4M3 NaN codes (0x7f) and zero scale
+bytes for that row, matching DeepInfer. The 584-byte cache retains the device
+FP32 mean's reduction order, square root and correctly rounded reciprocal.
+The portable writer
+handles strided channels and other weight types. Canonical decode prepares
+nonnegative int32 RoPE positions with the SWA window once per step. All
+target layers reuse that buffer when calling FlashMLA.
+
+On Ascend, the candidate-source indexer computes one maximum per eight valid
+keys and passes the device block counts to DeepSelect. The page mask also
+checks the newest partial block, including holes and NaNs. Vector cores
+reduce tiles of visible keys. Each replay can change history lengths without
+scanning the unused tail of the reserved logits row.
+
+Decode derives packed query owners, SWA read slots and compressor addresses from
+the same live row spans. Full index layers gather selection pages and lengths on
+device. The Ascend host page-table upload transfers only the live segments when
+the device reconstructs the complete graph input.

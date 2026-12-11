@@ -98,8 +98,7 @@ class PrefillSettings:
             control port, which the host adds.
         bootstrap_timeout_s: How long a request may wait for its Decode
             ranks' pre-allocations.
-        failed_session_ttl_s: How long a session whose transfer failed
-            fails fast; 0 disables.
+        failed_session_ttl_s: Deprecated. Accepted for compatibility and ignored.
         transfer_workers: Transfer worker threads.
         layout: This rank's cache transfer contract's wire bytes, with its
             fields' landing addresses: the stage's resident fields only
@@ -142,12 +141,10 @@ class DecodeSettings:
         tp_size: The attention TP size.
         tp_rank: The attention TP rank.
         waiting_timeout_s: Maximum wait before manifest publication and, separately,
-            from publication until KV arrival; cancellation still fences remote writes,
-            and a failed receive still unfenced after another such wait revokes the
-            transfer engine.
+            from publication until KV arrival.
         heartbeat_interval_s: How often the Prefill nodes' health is checked.
-        retirement_timeout_s: Optional cancellation drain deadline; expiry fails
-            the engine without releasing unfenced KV pages.
+        retirement_timeout_s: ACK grace measured from the first attempt to send Cancel.
+            The default is 60 seconds.
         heartbeat_max_failures: Failed checks after which a node is lost.
     """
 

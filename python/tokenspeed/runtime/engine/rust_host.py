@@ -62,6 +62,7 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 
 import msgspec
 import torch
@@ -101,6 +102,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.engine import memory_protocol, zmq_wire
+from tokenspeed.runtime.engine.bootstrap_pipe import send_bootstrap
 from tokenspeed.runtime.engine.gc_hooks import (
     FULL_COLLECTION_INTERVAL,
     GcHooks,
@@ -132,6 +134,7 @@ from tokenspeed.runtime.epd.prefill_receive import (
     assert_embeddings_received,
     build_epd_receive,
 )
+from tokenspeed.runtime.epd.recv_pool import use_http_rvq
 from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
@@ -399,6 +402,8 @@ def start_rust_host(
     start_context: AbstractContextManager,
     metrics_relay_endpoint: str | None,
     parent_death_signal: bool,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> tuple[HostProcess, Connection]:
     """Start ``binary`` for the rank ``server_args.mapping.rank`` names; the
     caller has checked ``rust_host_refusals``.
@@ -423,9 +428,17 @@ def start_rust_host(
             ``utils.process.set_parent_death_signal``). For a node that is
             the only owner of its ranks.
 
+        stop_requested: Optional launcher shutdown latch, checked while the
+            child reads bootstrap arguments. A cancellation kills the partial rank.
+
     Returns:
         The process and the launcher's end of the pipe.
     """
+    timeout_s = server_args.bootstrap_send_timeout_seconds
+    if not 0 < timeout_s < float("inf"):
+        raise ValueError("--bootstrap-send-timeout-seconds must be finite and positive")
+    # Serialization failures must not leave a child waiting for arguments.
+    payload = ForkingPickler.dumps((server_args, port_args, metrics_relay_endpoint))
     parent, child = Pipe(duplex=True)
     try:
         sentinel, held_until_exit = os.pipe()
@@ -490,7 +503,9 @@ def start_rust_host(
         # Only the host may hold the receiving end while bootstrap is sent.
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
-        parent.send((server_args, port_args, metrics_relay_endpoint))
+        send_bootstrap(
+            parent, payload, timeout_s=timeout_s, stop_requested=stop_requested
+        )
         return (
             HostProcess(
                 popen,
@@ -502,7 +517,12 @@ def start_rust_host(
     except BaseException:
         if popen is not None:
             popen.kill()
-            popen.wait()
+            try:
+                popen.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.error(
+                    f"Bootstrap process {popen.pid} did not exit after SIGKILL"
+                )
             # This spawn failed before a HostProcess could own its cleanup.
             try:
                 if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
@@ -758,6 +778,7 @@ class HostConfig:
     pp_ranks: tuple[int, ...] | None
     dp_ranks: tuple[int, ...] | None
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     multimodal: bool
     memory_saver: bool
     memory_regions: tuple[str, ...]
@@ -1376,6 +1397,7 @@ class HostDataPlane:
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
+        rvq_bytes: list[list[bytes | None]] | None = None,
     ) -> None:
         """EPD: copy the rows the host's receiver landed since its previous
         report out of their slots onto their requests' items ``(rid, landed
@@ -1385,10 +1407,14 @@ class HostDataPlane:
         round first, and that settlement must stay at the same point on every
         receiving rank of the attention-TP group."""
         self._device.settle()
-        self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
-            admissions=[self._admission_id(rid) for rid, _ in landed],
-        )
+        groups = [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+        admissions = [self._admission_id(rid) for rid, _ in landed]
+        if rvq_bytes is not None and any(
+            payload is not None for row in rvq_bytes for payload in row
+        ):
+            self._epd.publish(groups, admissions=admissions, rvq_bytes=rvq_bytes)
+        else:
+            self._epd.publish(groups, admissions=admissions)
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
         """EPD: rebuild each admitted request's received items ``(rid, item
@@ -1996,6 +2022,7 @@ class HostBootstrap:
                 collective_bind_host=(
                     "127.0.0.1" if mapping.nnodes == 1 else wildcard_host_for(get_ip())
                 ),
+                cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
                 multimodal=model_config.is_multimodal_active,
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),
@@ -2137,7 +2164,7 @@ class HostBootstrap:
                 replica_memory_transitions=replica_memory_transitions,
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
-                defer_recurrent_state=server_args.enable_deferred_gdn_state,
+                defer_recurrent_state=device.specs.replay_retirement_enabled,
                 draft_layer_offset=(
                     specs.expert_rebalance.num_layers
                     if specs.draft_expert_rebalance is not None
@@ -2146,6 +2173,13 @@ class HostBootstrap:
             )
             self._device = device.handle
             on_startup_failure.pop_all()
+
+    def wait_for_prefill_transfer_peers(self) -> None:
+        """Let the KV peers finish binding before any HTTP EPD sockets open."""
+        if use_http_rvq():
+            # The transfer library checks an available port before binding it.
+            # Other ranks' EPD listeners must wait until that bind has finished.
+            dist.barrier(group=self._world_cpu_group)
 
     def collective_addresses(self, port: int) -> list[str]:
         """Every rank's collective address, in rank order, given this rank's

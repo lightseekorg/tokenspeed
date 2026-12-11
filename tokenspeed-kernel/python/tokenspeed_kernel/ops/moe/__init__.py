@@ -53,6 +53,7 @@ __all__ = [
     "ExpertDispatch",
     "EplbDispatch",
     "MegaMoEStagingBuffers",
+    "MaskedGateRouting",
     "dispatch_topk_ids",
     "record_expert_load",
     "validate_record_expert_load_inputs",
@@ -248,7 +249,7 @@ def prepare_sm90_fp8_moe(
         returning its output list. Private modes additionally accept a positive
         uint32 ``expected_m`` or None. Callers compute that hint from their own
         routing layout. Initialize before warmup and CUDA graph capture;
-        private modes require FlashInfer 0.7.6, Hopper, and a working JIT compiler.
+        private modes require FlashInfer 0.7.7, Hopper, and a working JIT compiler.
     """
     from tokenspeed_kernel.thirdparty.flashinfer.sm90_moe import make_cutlass_fused_moe
 
@@ -304,6 +305,20 @@ class ExpertDispatch:
     @property
     def max_replicas(self) -> int:
         return self.replicas.shape[1]
+
+
+@dataclass(frozen=True)
+class MaskedGateRouting:
+    """Live token rows for fused sqrt-softplus routing, with optional replica mapping.
+
+    A nonnegative random_rank selects native random routes for live rows.
+    With random_rank=None the router uses checkpoint scores. Both paths write
+    -1 IDs and zero weights for masked rows before dispatch.
+    """
+
+    valid_rows: torch.Tensor
+    random_rank: int | None
+    dispatch: ExpertDispatch | None
 
 
 @dataclass(frozen=True)
@@ -1472,7 +1487,8 @@ def moe_topk(
         prepared_routing: The experts' routing buffers (``moe_plan``'s
             ``prepare_routing``) for a fused router kernel to fill in the
             same launch. Only forwarded when given; kernels that cannot fill
-            them reject it.
+            them reject it. Fused sqrt-softplus accepts MaskedGateRouting to
+            mask inactive rows and optionally map selected IDs to physical slots.
         num_token_non_padded: Optional [1] INT32 device count of the leading
             rows biased sigmoid routing routes from router logits; later rows
             (a padded graph's filler) get ids -1 and weights 0.
@@ -1485,6 +1501,37 @@ def moe_topk(
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
     """
+    if isinstance(prepared_routing, MaskedGateRouting):
+        rows = prepared_routing.valid_rows
+        dispatch = prepared_routing.dispatch
+        if (
+            score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or random_routing is not None
+            or rows.shape != hidden_states.shape[:1]
+            or rows.dtype != torch.bool
+            or rows.device != hidden_states.device
+            or not rows.is_contiguous()
+            or (
+                prepared_routing.random_rank is not None
+                and prepared_routing.random_rank < 0
+            )
+        ):
+            raise ValueError(
+                "Masked gate routing requires fused sqrt-softplus and one boolean per token"
+            )
+        if dispatch is not None and (
+            dispatch.replicas.shape[0] != gate_weight.shape[0]
+            or dispatch.max_replicas == 0
+            or dispatch.replicas.device != rows.device
+            or dispatch.num_replicas.device != rows.device
+        ):
+            raise ValueError(
+                "Gate dispatch requires colocated replica tables for every expert"
+            )
     if random_routing is not None:
         valid_rows, ep_rank = random_routing
         if (
@@ -1670,8 +1717,10 @@ def moe_topk(
 
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
     per_token_bias = correction_bias is not None and correction_bias.ndim == 2
-    if prepared_routing is not None:
-        raise ValueError("only a fused sigmoid router top-k fills prepared routing")
+    if prepared_routing is not None and not isinstance(
+        prepared_routing, MaskedGateRouting
+    ):
+        raise ValueError("Unsupported prepared routing for sqrt-softplus")
     if fused:
         if per_token_bias:
             raise ValueError("fused router top-k does not accept per-token bias")
@@ -1689,7 +1738,7 @@ def moe_topk(
             topk_indices_dtype,
             override,
             solution,
-            None,
+            prepared_routing,
             image_bias,
             image_token_mask,
             out,
@@ -1796,6 +1845,11 @@ def _fused_router_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
+    features = frozenset()
+    if isinstance(prepared_routing, MaskedGateRouting):
+        features = frozenset({"masked_routing"})
+    elif random_routing is not None:
+        features = frozenset({"random_routing"})
     kernel, fused_traits = _router_topk_kernel(
         hidden_states,
         gate_weight,
@@ -1807,7 +1861,7 @@ def _fused_router_topk(
         has_image_bias=image_bias is not None,
         override=override,
         solution=solution,
-        random_routing=random_routing is not None,
+        features=features,
     )
     ShapeCapture.get().record(
         "moe", "router_topk", kernel.name, hidden_states.dtype, fused_traits
@@ -1863,7 +1917,7 @@ def _router_topk_kernel(
     has_image_bias: bool,
     override: str | None,
     solution: str | None,
-    random_routing: bool,
+    features: frozenset[str],
 ):
     traits = {
         "tokens": int(hidden_states.shape[0]),
@@ -1892,7 +1946,7 @@ def _router_topk_kernel(
             gate_weight=dense_tensor_format(gate_weight.dtype),
         ),
         traits=traits,
-        features=frozenset({"random_routing"}) if random_routing else frozenset(),
+        features=features,
         override=override,
         solution=solution,
     )
@@ -2667,6 +2721,11 @@ def moe_plan(
         "input_dtype": input_dtype,
         "features": features,
         "supports_valid_token_mask": "valid_token_mask" in apply_spec.features,
+        "decode_low_latency_rows": (
+            kernel.impl._tokenspeed_decode_low_latency_rows
+            if "decode_low_latency" in apply_spec.features
+            else None
+        ),
         "routed_fp8_input_buffers": "routed_fp8_input_buffers" in apply_spec.features,
         "weight_preprocessor": apply_spec.weight_preprocessor,
         "prepare_input_buffers": getattr(
@@ -3025,6 +3084,8 @@ def moe_apply(
         if _uses_all_to_all_ep(plan.get("a2a_backend"))
         else {}
     )
+    if plan.get("decode_low_latency_rows") is not None:
+        a2a_kwargs["low_latency"] = low_latency
     shared_tensors = (shared_input, shared_weight, shared_out)
     if any(value is not None for value in shared_tensors) and not all(
         value is not None for value in shared_tensors

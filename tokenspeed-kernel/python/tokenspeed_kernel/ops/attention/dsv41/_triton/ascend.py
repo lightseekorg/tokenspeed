@@ -40,6 +40,14 @@ def _ascend_e4m3_to_fp32(quantized):
     return tl.where((bits & 128) != 0, -magnitude, magnitude)
 
 
+@triton.jit(do_not_specialize=["row_stride", "channel_stride"])
+def _ascend_swa_square(X, SQUARE, row_stride, channel_stride):
+    row = tl.program_id(0).to(tl.int64)
+    channels = tl.arange(0, 512)
+    x = tl.load(X + row * row_stride + channels * channel_stride).to(tl.float32)
+    tl.store(SQUARE + row * 512 + channels, x * x)
+
+
 @triton.jit
 def _swa_rstd(x, eps: tl.constexpr):
     return tl.rsqrt(tl.sum(x * x, axis=1) * (1.0 / 512) + eps)

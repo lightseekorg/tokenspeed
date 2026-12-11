@@ -38,7 +38,7 @@ import pr_test_scope
 import ut_gpu_routing
 
 PIPELINE = Path(__file__).resolve().with_name("pipeline.py")
-STAGES = ("import-check", "unit-test", "model-test", "kernel-benchmark")
+STAGES = ("import-check", "unit-test", "model-test", "perf-test", "kernel-benchmark")
 RUNNER_GROUPS = (*ci_path_filter.RUNNER_GROUPS, "npu")
 # Slurm per-commit tasks come from the NVIDIA ARM task list, one cluster each.
 SLURM_RUNNER_PREFIXES = {

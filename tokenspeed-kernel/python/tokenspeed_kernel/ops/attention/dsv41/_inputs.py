@@ -126,3 +126,23 @@ class PreparedRoPEPositions:
     """Contiguous int32 positions in query order, with padding mapped to row zero."""
 
     values: torch.Tensor
+
+
+@dataclass(frozen=True)
+class DecodeAddressOutputs:
+    """SWA window and ratio-2 compressor addresses derived from decode rows.
+
+    Tables are two-dimensional integer page maps. Outputs are caller-owned
+    contiguous token vectors, except for the [tokens, 128] SWA read slots.
+    Compressor outputs follow the order of compressor_metadata().
+    """
+
+    swa_table: torch.Tensor
+    swa_pages: int
+    swa_write: torch.Tensor
+    swa_read: torch.Tensor
+    swa_lens: torch.Tensor
+    rope_positions: torch.Tensor
+    tail_table: torch.Tensor
+    tail_pages: int
+    compressor: tuple[torch.Tensor, ...]

@@ -109,6 +109,13 @@ pub trait EncodeDataPlane {
     /// call: each one's rows, or why it failed.
     #[allow(clippy::type_complexity)]
     fn encoded(&mut self) -> Result<Vec<(u64, Result<EncodedRows, String>)>, DataPlaneError>;
+
+    /// Read the completed HTTP RVQ send slot into owned host bytes.
+    fn rvq_bytes(&mut self, _slot: usize, _nbytes: usize) -> Result<Bytes, DataPlaneError> {
+        Err(DataPlaneError(
+            "the encode data plane does not expose HTTP RVQ bytes".into(),
+        ))
+    }
 }
 
 /// Where the first rank takes the frontend's requests from.
@@ -359,6 +366,8 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 }
             }
         }
+        // Even without requests intake waits at most IDLE_WAIT. Every rank
+        // must join this rendezvous, so the configured budget also applies here.
         let parts = self.mesh.all_gather(&self.group, &part.finish())?;
         let mut round = Round {
             stop: false,
@@ -748,6 +757,18 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             }
             match outcome {
                 Ok(rows) => {
+                    let rvq_bytes = if self.sender.wants_rvq_bytes() {
+                        match self.data_plane.rvq_bytes(slot, rows.nbytes as usize) {
+                            Ok(bytes) => Some(bytes),
+                            Err(error) => {
+                                self.free_slot(admission);
+                                self.sender.fail(request.room, &error.to_string());
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     self.sending.insert(request.room, admission);
                     self.sender.send(EmbeddingChunk {
                         room: request.room,
@@ -763,6 +784,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         },
                         deepstack_width: rows.deepstack_width,
                         deepstack_nbytes: rows.deepstack_nbytes,
+                        rvq_bytes,
                     });
                 }
                 Err(reason) => {
@@ -1126,6 +1148,47 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[test]
+    fn configured_deadline_bounds_encode_exchange_with_a_stalled_peer() {
+        let mut ranks = ranks(2, &[0, 0], Vec::new());
+        ranks[0]
+            .encode
+            .mesh
+            .set_operation_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        // Keep the peer socket alive without joining the next exchange.
+        let mut first = ranks.remove(0);
+        let interrupt = first.encode.mesh.interrupt_handle().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(first.encode.exchange(false, Vec::new()));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        // A regression must fail this test rather than hang its test process.
+        interrupt.shutdown();
+        worker.join().unwrap();
+        let error = result
+            .expect("encode exchange exceeded its budget")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EncodeError::Collective(ts_collective::Error::OperationTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn idle_encode_rounds_complete_with_a_configured_deadline() {
+        let mut ranks = ranks(2, &[0, 0], Vec::new());
+        for rank in &mut ranks {
+            rank.encode
+                .mesh
+                .set_operation_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        // No external requests are needed for encode ranks to rendezvous.
+        run(&mut ranks, 4);
     }
 
     #[test]

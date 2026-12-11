@@ -165,8 +165,7 @@ pub struct PrefillConfig {
     /// Destination allocation timeout, from registration under early
     /// allocation or from holding all prompt pages under deferred allocation.
     pub bootstrap_timeout: Duration,
-    /// After a transfer to a session fails, its later transfers fail fast
-    /// for this long; zero disables.
+    /// Deprecated compatibility setting. A failed write closes only its room.
     pub failed_session_ttl: Duration,
     /// Transfer workers.
     pub transfer_workers: usize,
@@ -270,15 +269,14 @@ fn ready_step(address: usize) -> u64 {
 #[derive(Default)]
 struct State {
     rooms: RoomTable,
+    /// The forward producer has stopped and will supply no more steps or metadata.
+    shutting_down: bool,
     /// The rooms of the requests the scheduling loop tracks: a sleep may
     /// not release the cache while one may still send.
     tracked: HashSet<u64>,
-    // Queued and executing jobs that can still read source pages.
+    /// Each queued job owns a reference until its synchronous writes return,
+    /// on both success and failure.
     pending_chunks: HashMap<u64, usize>,
-    /// A native write error does not establish a remote DMA fence. Such a
-    /// room must never acknowledge cancellation and release its destinations
-    /// unless the opt-in unsafe retirement timeout expires.
-    uncertain: HashMap<u64, Instant>,
     /// Cancelled room ids, retained until their associated cache identities
     /// retire. An empty set has not received a manifest yet: no TTL proves
     /// that a delayed manifest can no longer arrive. Failures/timeouts also
@@ -301,7 +299,6 @@ struct State {
     /// Rejected or retired cache identities: their reply route. Never revive them.
     rejected: HashMap<String, (String, u16)>,
     destinations: HashMap<u64, Vec<Destination>>,
-    failed_sessions: HashMap<String, Instant>,
     cached_tokens: HashMap<u64, i64>,
     bootstrap_logprobs: HashMap<u64, f64>,
     bootstrap_topk_rows: HashMap<u64, Vec<u8>>,
@@ -325,46 +322,27 @@ struct State {
 }
 
 impl State {
-    /// Take cancellation replies only after all writers retired with no
-    /// uncertain native write (unless the opt-in unsafe retirement timeout
-    /// expired with no chunks still pending). Failure notices alone never
-    /// release D pages.
-    #[allow(clippy::type_complexity)]
-    fn take_cancellation_replies(
-        &mut self,
-        unsafe_retirement_timeout: Option<Duration>,
-        now: Instant,
-    ) -> Vec<((u64, String), (String, u16))> {
-        if let Some(timeout) = unsafe_retirement_timeout {
-            let expired: Vec<u64> = self
-                .uncertain
-                .iter()
-                .filter(|(&room, since)| {
-                    !self.pending_chunks.contains_key(&room)
-                        && now.saturating_duration_since(**since) >= timeout
-                })
-                .map(|(&room, _)| room)
-                .collect();
-            if !expired.is_empty() {
-                for &room in &expired {
-                    self.uncertain.remove(&room);
-                }
-                let sample_rooms: Vec<u64> = expired.iter().copied().take(8).collect();
-                tracing::warn!(
-                    stage = "pd_kv_send",
-                    timeout_secs = timeout.as_secs_f64(),
-                    expired_rooms = expired.len(),
-                    ?sample_rooms,
-                    "event=ts_transfer_retirement_forced force-retiring uncertain PD KV room(s) after unsafe retirement timeout"
-                );
-            }
+    fn sender_status(&self, room: u64, concluded: Option<TransferPoll>) -> TransferPoll {
+        let observed = self.rooms.get(room).unwrap_or(TransferPoll::Failed);
+        // A local success may still be waiting for the replica or the last
+        // job. Cancellation or a native error during that wait wins.
+        if self.cancelled.contains_key(&room) || observed == TransferPoll::Failed {
+            TransferPoll::Failed
+        } else {
+            concluded.unwrap_or(observed)
         }
+    }
+
+    fn writes_retired(&self, room: u64) -> bool {
+        !self.pending_chunks.contains_key(&room)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_cancellation_replies(&mut self) -> Vec<((u64, String), (String, u16))> {
         let ready: Vec<_> = self
             .cancellation_replies
             .keys()
-            .filter(|(room, _)| {
-                !self.pending_chunks.contains_key(room) && !self.uncertain.contains_key(room)
-            })
+            .filter(|(room, _)| self.writes_retired(*room))
             .cloned()
             .collect();
         ready
@@ -516,7 +494,6 @@ struct Shared {
     layout: PrefillLayout,
     state: Mutex<State>,
     status_rank: i64,
-    failed_session_ttl: Duration,
     metrics: Option<Arc<ts_metrics::KvTransferMetrics>>,
     layerwise: Option<Layerwise>,
     /// Decode allocates only after this rank's notice that it holds all
@@ -526,7 +503,6 @@ struct Shared {
     interval_fields: Vec<Option<BTreeSet<String>>>,
     /// Signaled when a layerwise room's bootstrap payload arrives.
     metadata_ready: Condvar,
-    unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl Shared {
@@ -717,9 +693,7 @@ impl Shared {
     /// This also runs without any registered Prefill request: an unclaimed
     /// room's cancellation must not wait for the bootstrap TTL or a forward.
     fn flush_cancellations(&self) {
-        let replies = self
-            .state()
-            .take_cancellation_replies(self.unsafe_retirement_timeout, Instant::now());
+        let replies = self.state().take_cancellation_replies();
         for ((room, cache_id), (endpoint, port)) in replies {
             let _ = self.transport.sockets.send_coalesced(
                 &endpoint,
@@ -869,7 +843,6 @@ impl Shared {
             }
             let route = (registration.endpoint.clone(), registration.port);
             let mut state = self.state();
-            state.failed_sessions.remove(&cache_id);
             state
                 .registration_gates
                 .entry(cache_id.clone())
@@ -1104,35 +1077,6 @@ impl Shared {
         }
     }
 
-    fn session_failed(&self, cache_id: &str) -> bool {
-        if self.failed_session_ttl.is_zero() {
-            return false;
-        }
-        let mut state = self.state();
-        match state.failed_sessions.get(cache_id) {
-            None => false,
-            Some(at) if at.elapsed() < self.failed_session_ttl => true,
-            Some(_) => {
-                state.failed_sessions.remove(cache_id);
-                false
-            }
-        }
-    }
-
-    fn mark_session_failed(&self, cache_id: &str) {
-        if self.failed_session_ttl.is_zero() {
-            return;
-        }
-        tracing::warn!(
-            session = cache_id,
-            ttl = ?self.failed_session_ttl,
-            "Decode session marked failed"
-        );
-        self.state()
-            .failed_sessions
-            .insert(cache_id.to_owned(), Instant::now());
-    }
-
     /// Run one chunk of transfer work.
     fn transfer(&self, chunk: &Chunk) -> Result<(), String> {
         match chunk {
@@ -1184,21 +1128,16 @@ impl Shared {
         .map_err(|error| error.0)
     }
 
-    /// The live destinations' registrations, failing if one's session failed.
+    /// Resolve the destinations against the current cache registrations.
     fn live_registrations(
         &self,
         destinations: &[Destination],
     ) -> Result<Vec<Registration>, String> {
+        let state = self.state();
         destinations
             .iter()
             .map(|destination| {
-                if self.session_failed(&destination.cache_id) {
-                    return Err(format!(
-                        "Decode session {} is not alive",
-                        destination.cache_id
-                    ));
-                }
-                self.state()
+                state
                     .registrations
                     .get(&destination.cache_id)
                     .cloned()
@@ -1232,16 +1171,17 @@ impl Shared {
         {
             return Err("CachePD transfer references a retired cache instance".to_owned());
         }
-        if self.state().ended(room) {
+        let may_submit = || !self.state().ended(room);
+        if !may_submit() {
             return Err("CachePD transfer room was cancelled or ended".to_owned());
         }
         let started = Instant::now();
-        if let Err(error) =
-            self.transport
-                .write_cache(&registration.session_id, &registration.cache_id, copies)
-        {
-            self.state().uncertain.insert(room, Instant::now());
-            self.mark_session_failed(&registration.cache_id);
+        if let Err(error) = self.transport.write_cache(
+            &registration.session_id,
+            &registration.cache_id,
+            copies,
+            may_submit,
+        ) {
             return Err(format!(
                 "Mooncake transfer failed for {}:{}: {error}",
                 registration.endpoint, registration.port
@@ -1263,60 +1203,39 @@ impl Shared {
         bootstrap_token: i64,
         spec_candidate_ids: &Option<Vec<i32>>,
     ) {
-        let (cached_tokens, bootstrap_logprob, bootstrap_topk_row) = {
-            let state = self.state();
-            if state.ended(room) {
-                return;
-            }
-            (
-                state.cached_tokens.get(&room).copied().unwrap_or(0),
-                state.bootstrap_logprobs.get(&room).copied(),
-                state.bootstrap_topk_rows.get(&room).cloned(),
-            )
-        };
+        let mut state = self.state();
+        if state.ended(room) {
+            return;
+        }
+        // Publish to the local outbound queues under the same lock as
+        // cancellation. The socket workers perform network I/O separately.
         let message = StatusMessage {
             room,
             status: TransferPoll::Success,
             prefill_rank: self.status_rank,
             bootstrap_token,
             spec_candidate_ids: spec_candidate_ids.clone(),
-            cached_tokens,
-            bootstrap_logprob,
-            bootstrap_topk_row,
+            cached_tokens: state.cached_tokens.get(&room).copied().unwrap_or(0),
+            bootstrap_logprob: state.bootstrap_logprobs.get(&room).copied(),
+            bootstrap_topk_row: state.bootstrap_topk_rows.get(&room).cloned(),
         };
         for registration in registrations {
             self.notify((registration.endpoint.clone(), registration.port), &message);
         }
-        let mut state = self.state();
         state.rooms.update(room, TransferPoll::Success);
         state.destinations.remove(&room);
     }
 
-    /// Wait until the producer step `target` landed, failing if the room ends or a
-    /// destination's session fails first.
-    fn wait_for_step(
-        &self,
-        address: usize,
-        target: u64,
-        room: u64,
-        sessions: &[String],
-    ) -> Result<(), String> {
-        let mut next_session_check = Instant::now();
+    /// Wait until the producer step lands or its room is closed.
+    fn wait_for_step(&self, address: usize, target: u64, room: u64) -> Result<(), String> {
         loop {
-            if self.state().ended(room) {
+            let state = self.state();
+            if state.ended(room) || state.shutting_down {
                 return Err(format!(
                     "Cache-transfer layerwise wait aborted for room {room}"
                 ));
             }
-            let now = Instant::now();
-            if !sessions.is_empty() && now >= next_session_check {
-                if sessions.iter().any(|session| self.session_failed(session)) {
-                    return Err(format!(
-                        "Cache-transfer layerwise peer failed for room {room}"
-                    ));
-                }
-                next_session_check = now + Duration::from_millis(100);
-            }
+            drop(state);
             if step_ready(ready_step(address), target) {
                 return Ok(());
             }
@@ -1351,7 +1270,6 @@ impl Shared {
             return Err("CachePD transfer room has no destinations".to_owned());
         }
         let registrations = self.live_registrations(&destinations)?;
-        let sessions: Vec<String> = destinations.iter().map(|d| d.cache_id.clone()).collect();
         // Every peer's copies of every interval, planned once, before any DMA.
         let plans = registrations
             .iter()
@@ -1366,7 +1284,7 @@ impl Shared {
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (interval, &target) in target_steps.iter().enumerate() {
-            self.wait_for_step(address, target, room, &sessions)?;
+            self.wait_for_step(address, target, room)?;
             for (registration, plan) in registrations.iter().zip(&plans) {
                 let copies = plan
                     .get(interval)
@@ -1393,6 +1311,9 @@ impl Shared {
             }
             if let Some(metadata) = state.prefill_metadata.remove(&room) {
                 break metadata;
+            }
+            if state.shutting_down {
+                return Ok(());
             }
             let (_state, _) = self
                 .metadata_ready
@@ -1824,8 +1745,10 @@ impl PrefillPeer {
     /// Start the transfer engine, register the cache, open the control
     /// socket, start the threads and register with the bootstrap server.
     pub fn start(config: PrefillConfig) -> Result<(Self, PrefillOutbox), StartError> {
+        let starting;
         let (incoming, messages) = mpsc::channel();
         let transport = Transport::start(&config.peer, incoming)?;
+        starting = crate::StartingPeer::new(&transport);
         let port = transport.sockets.port();
         let interval_fields = config
             .layerwise
@@ -1837,15 +1760,13 @@ impl PrefillPeer {
             layout: config.layout,
             state: Mutex::new(State::default()),
             status_rank: config.status_rank,
-            failed_session_ttl: config.failed_session_ttl,
             metrics: config.peer.metrics.clone(),
             layerwise: config.layerwise,
             deferred: config.bootstrap_payload["decode_allocation_policy"] == "deferred",
             interval_fields,
             metadata_ready: Condvar::new(),
-            unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
         });
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = starting.stop.clone();
         {
             let shared = shared.clone();
             let stop = stop.clone();
@@ -1854,14 +1775,10 @@ impl PrefillPeer {
                 .name("ts-pd-bootstrap".to_owned())
                 .spawn(move || {
                     let mut swept = Instant::now();
-                    loop {
+                    while !stop.load(Ordering::Relaxed) {
                         match messages.recv_timeout(SOCKET_POLL) {
                             Ok(frames) => shared.handle(&frames),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                if stop.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         }
                         if swept.elapsed() >= SOCKET_POLL {
@@ -1919,6 +1836,7 @@ impl PrefillPeer {
             queues: queues.clone(),
             armed_steps: Arc::new(Mutex::new(0)),
         };
+        starting.started();
         Ok((
             Self {
                 shared,
@@ -1934,6 +1852,13 @@ impl PrefillPeer {
             },
             outbox,
         ))
+    }
+
+    /// Disconnects once the last user of the transport, including its native
+    /// engine destructors and socket runtime, has finished. Drop all peer and
+    /// outbox owners before waiting.
+    pub fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        self.shared.transport.shutdown_completion()
     }
 
     /// The control socket's port.
@@ -2012,6 +1937,12 @@ impl PrefillPeer {
 impl Drop for PrefillPeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .shutting_down = true;
+        self.shared.metadata_ready.notify_all();
     }
 }
 
@@ -2075,43 +2006,40 @@ impl TransferPeer for PrefillPeer {
                 } else {
                     Some(sender.started)
                 };
-                let poll = match sender.concluded {
-                    Some(poll) => poll,
-                    None => match state.rooms.get(sender.room).unwrap_or(TransferPoll::Failed) {
-                        status @ (TransferPoll::Success | TransferPoll::Failed) => {
-                            sender.concluded = Some(status);
-                            status
-                        }
-                        TransferPoll::Bootstrapping
-                            if since.is_some_and(|since| now - since >= self.bootstrap_timeout) =>
-                        {
-                            let elapsed = since.map_or(0.0, |since| (now - since).as_secs_f64());
-                            if !self.timeout_logged {
-                                self.timeout_logged = true;
-                                tracing::warn!(
-                                    "Some requests timed out waiting for their decode cache \
+                let poll = match state.sender_status(sender.room, sender.concluded) {
+                    status @ (TransferPoll::Success | TransferPoll::Failed) => {
+                        sender.concluded = Some(status);
+                        status
+                    }
+                    TransferPoll::Bootstrapping
+                        if since.is_some_and(|since| now - since >= self.bootstrap_timeout) =>
+                    {
+                        let elapsed = since.map_or(0.0, |since| (now - since).as_secs_f64());
+                        if !self.timeout_logged {
+                            self.timeout_logged = true;
+                            tracing::warn!(
+                                "Some requests timed out waiting for their decode cache \
                                      manifest. Raise TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT \
                                      if a longer TTFT is acceptable."
-                                );
-                            }
-                            // The room's abort below replaces this reason.
-                            state.rooms.record_failure(
-                                sender.room,
-                                format!(
-                                    "Request {} timed out after {elapsed:.1}s in \
-                                     TransferPoll.Bootstrapping",
-                                    sender.room
-                                ),
                             );
-                            if let Some(metrics) = &self.shared.metrics {
-                                metrics.record_timeout("bootstrapping");
-                            }
-                            state.handshake_failures.insert(sender.room);
-                            sender.concluded = Some(TransferPoll::Failed);
-                            TransferPoll::Failed
                         }
-                        status => status,
-                    },
+                        // The room's abort below replaces this reason.
+                        state.rooms.record_failure(
+                            sender.room,
+                            format!(
+                                "Request {} timed out after {elapsed:.1}s in \
+                                     TransferPoll.Bootstrapping",
+                                sender.room
+                            ),
+                        );
+                        if let Some(metrics) = &self.shared.metrics {
+                            metrics.record_timeout("bootstrapping");
+                        }
+                        state.handshake_failures.insert(sender.room);
+                        sender.concluded = Some(TransferPoll::Failed);
+                        TransferPoll::Failed
+                    }
+                    status => status,
                 };
                 polls.push(poll as i64);
                 waits.push(since);
@@ -2150,7 +2078,15 @@ impl TransferPeer for PrefillPeer {
             let mut fields: Vec<i64> = self
                 .order
                 .iter()
-                .map(|rid| i64::from(!state.pending_chunks.contains_key(&self.senders[rid].room)))
+                .zip(&agreed)
+                .map(|(rid, &poll)| {
+                    let sender = &self.senders[rid];
+                    // A cancellation can arrive during the status collective.
+                    let still_success = poll != TransferPoll::Success as i64
+                        || state.sender_status(sender.room, sender.concluded)
+                            == TransferPoll::Success;
+                    i64::from(still_success && state.writes_retired(sender.room))
+                })
                 .collect();
             // A follower can be the only rank to see a handshake rejection.
             // The agreed status determines which rooms carry a cause on the
@@ -2186,11 +2122,11 @@ impl TransferPeer for PrefillPeer {
                     PdEvent::Bootstrapped(rid.clone())
                 });
             } else if poll == TransferPoll::Failed {
-                let handshake_failed = *causes.next().expect("one cause per agreed failure") == 0;
+                let cause = *causes.next().expect("one cause per agreed failure");
                 if sender.local != TransferPoll::Failed {
                     if replica.index() == 0 {
                         if let Some(metrics) = &self.shared.metrics {
-                            let outcome = if handshake_failed {
+                            let outcome = if cause == 0 {
                                 "handshake_failed"
                             } else {
                                 "failed"
@@ -2653,7 +2589,6 @@ mod tests {
     #[test]
     fn cancellation_ack_waits_for_the_last_pending_chunk() {
         let mut state = State::default();
-        let now = Instant::now();
         let key = (4, "cache".to_owned());
         let route = ("decode".to_owned(), 7000);
         state.cancel_room(4, Some("cache"));
@@ -2661,61 +2596,27 @@ mod tests {
             .cancellation_replies
             .insert(key.clone(), route.clone());
         state.pending_chunks.insert(4, 2);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.take_cancellation_replies().is_empty());
         *state.pending_chunks.get_mut(&4).unwrap() -= 1;
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.take_cancellation_replies().is_empty());
         state.pending_chunks.remove(&4);
-        assert_eq!(state.take_cancellation_replies(None, now), [(key, route)]);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
+        assert!(state.writes_retired(4));
+        assert_eq!(state.take_cancellation_replies(), [(key, route)]);
+        assert!(state.take_cancellation_replies().is_empty());
     }
 
     #[test]
-    fn uncertain_writes_never_acknowledge_cancellation() {
+    fn cancellation_and_failure_override_cached_success_before_retirement() {
         let mut state = State::default();
-        let now = Instant::now();
-        let key = (5, "cache".to_owned());
-        state.cancel_room(5, Some("cache"));
-        state
-            .cancellation_replies
-            .insert(key.clone(), ("decode".to_owned(), 7000));
-        state.uncertain.insert(5, now);
-        state.pending_chunks.insert(5, 1);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
-        state.pending_chunks.remove(&5);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
-        state.clear(5);
-        assert!(state.take_cancellation_replies(None, now).is_empty());
-        assert!(state.cancellation_replies.contains_key(&key));
-    }
-
-    #[test]
-    fn uncertain_writes_acknowledge_after_unsafe_retirement_timeout() {
-        let mut state = State::default();
-        let start = Instant::now();
-        let timeout = Some(Duration::from_secs(300));
-        let key = (6, "cache".to_owned());
-        let route = ("decode".to_owned(), 7000);
-        state.cancel_room(6, Some("cache"));
-        state
-            .cancellation_replies
-            .insert(key.clone(), route.clone());
-        state.uncertain.insert(6, start);
-        state.pending_chunks.insert(6, 1);
-        // Never force-retire while a chunk is still executing, even past timeout.
-        assert!(state
-            .take_cancellation_replies(timeout, start + Duration::from_secs(600))
-            .is_empty());
-        state.pending_chunks.remove(&6);
-        // Before timeout elapses, keep holding the cancellation ack.
-        assert!(state
-            .take_cancellation_replies(timeout, start + Duration::from_secs(299))
-            .is_empty());
-        // Once timeout elapses with no chunks pending, acknowledge cancellation.
-        assert_eq!(
-            state.take_cancellation_replies(timeout, start + Duration::from_secs(300)),
-            [(key, route)]
-        );
-        assert!(!state.uncertain.contains_key(&6));
+        for room in [1, 2, 3] {
+            state.rooms.update(room, TransferPoll::Success);
+        }
+        state.cancel_room(1, None);
+        state.rooms.update(2, TransferPoll::Failed);
+        let cached = Some(TransferPoll::Success);
+        assert_eq!(state.sender_status(1, cached), TransferPoll::Failed);
+        assert_eq!(state.sender_status(2, cached), TransferPoll::Failed);
+        assert_eq!(state.sender_status(3, cached), TransferPoll::Success);
     }
 }
 

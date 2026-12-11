@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
+    softmax_batch_invariant,
     top_k_renorm_prob,
     top_k_top_p_sampling_from_probs,
     top_p_renorm_prob,
@@ -116,8 +117,9 @@ def canonical_greedy_tokens(
     Returns:
         ``[bs]`` tokens in ``token_ids``' dtype.
     """
-    canonical = sampling_argmax(logits)
-    return torch.where(top_ks == 1, canonical.to(token_ids.dtype), token_ids)
+    greedy_rows = top_ks == 1
+    canonical = sampling_argmax(logits, active_mask=greedy_rows)
+    return torch.where(greedy_rows, canonical.to(token_ids.dtype), token_ids)
 
 
 def canonical_greedy_verify(
@@ -144,30 +146,22 @@ def canonical_greedy_verify(
             token is added), rewritten in place.
     """
     bs, n = candidates.shape
-    target_predict = sampling_argmax(logits).reshape(bs, n)
-    # The CUDA chain kernel writes only the accepted prefix and the bonus
-    # slot, but every slot is read (e.g. by the logprob gather): start from
-    # the argmax, which is what an accepted greedy slot holds anyway.
-    greedy_predict = target_predict.reshape(-1).to(predict.dtype)
-    greedy_index = torch.full_like(accept_index, -1)
-    greedy_length = torch.empty_like(accept_length)
+    greedy_positions = top_ks == 1
+    target_predict = sampling_argmax(logits, active_mask=greedy_positions).reshape(
+        bs, n
+    )
+    # Greedy rows need all target slots initialized for the logprob gather;
+    # the GPU mask leaves stochastic rows untouched, including rejected tails.
     _verify_chain_greedy(
-        predicts=greedy_predict,
-        accept_index=greedy_index,
-        accept_token_num=greedy_length,
+        predicts=predict,
+        accept_index=accept_index,
+        accept_token_num=accept_length,
         candidates=candidates.to(torch.int32),
         target_predict=target_predict,
         batch_size=bs,
         num_draft_tokens=n,
+        active_mask=greedy_positions.view(bs, n)[:, 0],
     )
-    greedy_rows = top_ks.view(bs, n)[:, 0] == 1
-    predict.copy_(
-        torch.where(greedy_rows.repeat_interleave(n), greedy_predict, predict)
-    )
-    accept_index.copy_(
-        torch.where(greedy_rows.unsqueeze(1), greedy_index, accept_index)
-    )
-    accept_length.copy_(torch.where(greedy_rows, greedy_length, accept_length))
 
 
 class FlashInferSamplingBackend(SamplingBackend):
@@ -443,21 +437,14 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._accept_index_local_buf: torch.Tensor | None = None
         self._accept_length_local_buf: torch.Tensor | None = None
 
-        # The native chain verifier reads batch-ordered [bs,N,V] rows. The
-        # CuTe verifier addresses the RuntimeStates proposal pool directly.
-        self._draft_probs_gather_buf: torch.Tensor | None = None
-        if config.enable_speculative_sampling:
-            if config.vocab_size <= 0:
-                raise ValueError(
-                    "enable_speculative_sampling needs vocab_size > 0 for "
-                    f"proposal distributions, got {config.vocab_size}"
-                )
-            if not self._dspark_sampling:
-                self._draft_probs_gather_buf = torch.empty(
-                    (max_pad_bs, max_n, config.vocab_size),
-                    dtype=torch.float32,
-                    device=config.device,
-                )
+        # Every speculative verifier (CuTe, Triton block, native chain, and full
+        # backend) addresses the RuntimeStates proposal pool directly via pool
+        # indices, so no gather buffer is needed.
+        if config.enable_speculative_sampling and config.vocab_size <= 0:
+            raise ValueError(
+                "enable_speculative_sampling needs vocab_size > 0 for "
+                f"proposal distributions, got {config.vocab_size}"
+            )
 
         # The per-request stream route (``_sample_per_request``) writes its
         # token ids into a caller-owned buffer.
@@ -465,40 +452,27 @@ class FlashInferSamplingBackend(SamplingBackend):
             (max_pad_bs,), dtype=torch.int32, device=config.device
         )
 
-    def _gather_draft_probs(
+    def _validate_draft_probs(
         self,
         draft_probs: torch.Tensor,
-        pool_indices: torch.Tensor,
-        bs: int,
         num_tokens_per_req: int,
-    ) -> torch.Tensor:
-        """Batch-order the recorded draft distributions for this verify.
-
-        Args:
-            draft_probs: ``[pool_rows, N, V]`` fp32 ``RuntimeStates.draft_probs``.
-            pool_indices: ``[bs]`` pool slot per verify row (padding rows
-                carry slot 0; their outputs are discarded).
-            bs: Verify rows, padded under graph replay or DP sharding.
-            num_tokens_per_req: The chain width N.
-
-        Returns:
-            The ``[bs, N, V]`` leading slice of the persistent gather buffer.
-        """
-        buf = self._draft_probs_gather_buf
-        if buf is None:
+    ) -> None:
+        """Validate pool-indexed ``RuntimeStates.draft_probs`` geometry."""
+        if not self.config.enable_speculative_sampling:
             raise RuntimeError(
                 "verify received draft_probs but the sampling backend was built "
                 "without enable_speculative_sampling"
             )
-        if num_tokens_per_req != buf.shape[1] or draft_probs.shape[1:] != buf.shape[1:]:
+        expected_geometry = (num_tokens_per_req, self.config.vocab_size)
+        if (
+            draft_probs.ndim != 3
+            or num_tokens_per_req > self.config.max_draft_tokens_per_req
+            or tuple(draft_probs.shape[1:]) != expected_geometry
+        ):
             raise RuntimeError(
                 f"draft_probs geometry {tuple(draft_probs.shape[1:])} / N="
-                f"{num_tokens_per_req} does not match the verify buffer "
-                f"{tuple(buf.shape[1:])}"
+                f"{num_tokens_per_req} does not match expected {expected_geometry}"
             )
-        out = buf[:bs]
-        torch.index_select(draft_probs, 0, pool_indices, out=out)
-        return out
 
     @staticmethod
     def _pack_single_verify_result(
@@ -524,6 +498,16 @@ class FlashInferSamplingBackend(SamplingBackend):
             out=accept_index.view(-1),
         )
         return predict, accept_length
+
+    def _verify_softmax(
+        self, logits: torch.Tensor, *, temperature: torch.Tensor
+    ) -> torch.Tensor:
+        normalize = (
+            softmax_batch_invariant
+            if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+            else softmax
+        )
+        return normalize(logits, temperature=temperature)
 
     def _sample_per_request(
         self,
@@ -932,7 +916,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
-            target_probs = softmax(
+            target_probs = self._verify_softmax(
                 logits,
                 temperature=temperatures,
             )
@@ -958,24 +942,24 @@ class FlashInferSamplingBackend(SamplingBackend):
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.
                 predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-            # Draft-prob rule when the drafter recorded its distributions (the
-            # DP shard gathers its own rows); target-only otherwise.
-            use_draft_prob = sampling_info.draft_probs is not None
-            draft_probs = (
-                self._gather_draft_probs(sampling_info.draft_probs, pool_indices, bs, n)
-                if use_draft_prob
-                else None
-            )
-            if (self._block_verify or synthetic) and draft_probs is None:
+            # Both chain and block verification read the RuntimeStates proposal
+            # pool directly via pool_indices.
+            raw_draft_probs = sampling_info.draft_probs
+            use_draft_prob = raw_draft_probs is not None
+            if (self._block_verify or synthetic) and not use_draft_prob:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
                 )
+            if use_draft_prob:
+                assert raw_draft_probs is not None
+                self._validate_draft_probs(raw_draft_probs, n)
             # Synthetic acceptance mirrors vLLM's rejection_sample_method
             # "synthetic": the standard draft-probability chain rule below runs
             # for its cost, then the forced lengths replace its outcome. The
             # block verifier is a different rejection method and is not run.
             if self._block_verify and not synthetic:
+                assert raw_draft_probs is not None
                 block_speculative_sampling(
                     predicts=predict,
                     accept_index=accept_index,
@@ -984,7 +968,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                     uniform_samples=coins,
                     uniform_samples_for_final_sampling=final_coins,
                     target_probs=target_probs,
-                    draft_probs=draft_probs,
+                    draft_probs=raw_draft_probs,
+                    draft_pool_indices=pool_indices,
                     reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
                 )
             else:
@@ -996,11 +981,16 @@ class FlashInferSamplingBackend(SamplingBackend):
                     uniform_samples=coins,
                     uniform_samples_for_final_sampling=final_coins,
                     target_probs=target_probs,
-                    draft_probs=draft_probs,
+                    draft_probs=raw_draft_probs if use_draft_prob else None,
                     threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
                     threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
                     deterministic=per_request_stream or not dp_sampling,
                     use_draft_prob=use_draft_prob,
+                    draft_pool_indices=(
+                        self._req_pool_indices_for_kernels(pool_indices, bs)
+                        if use_draft_prob
+                        else None
+                    ),
                     reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
                 )
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:

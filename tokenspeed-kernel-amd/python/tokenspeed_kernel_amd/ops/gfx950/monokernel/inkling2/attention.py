@@ -74,9 +74,7 @@ unused split publishes nothing.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import aggregate
-from tokenspeed_kernel_amd._triton import cdna4_async_copy as async_copy
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 
 # Every Inkling2 geometry's; the head counts, the head block and the
@@ -218,9 +216,13 @@ def _issue_split(cache, k_buf, v_buf, task, CHAIN: gl.constexpr, plan: gl.conste
     slot = _slots(cache, request, pk, cached)
     d = gl.arange(0, DIM, gl.SliceLayout(0, kv_load))
     at_kv = g * DIM + slot[:, None] * (KV_HEADS * DIM) + d[None, :]
-    async_copy.global_load_to_shared(k_buf, cache.k_cache + at_kv, mask=cached[:, None])
-    async_copy.global_load_to_shared(v_buf, cache.v_cache + at_kv, mask=cached[:, None])
-    async_copy.commit_group()
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        k_buf, cache.k_cache + at_kv, mask=cached[:, None]
+    )
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        v_buf, cache.v_cache + at_kv, mask=cached[:, None]
+    )
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -329,7 +331,7 @@ def _attention_task(
     q_smem.store(qv)
     # This split's copies are complete in this lane; the barrier makes every
     # lane's copies and stores visible.
-    async_copy.wait_group(1)
+    gl.amd.cdna4.async_copy.wait_group(1)
     gl.barrier()
     # The own tokens' tile rows take their mailbox rows, in the (at most
     # two) 8-row blocks that hold them. The tile rows past the split need
@@ -471,7 +473,7 @@ def attention_stage(
                 CHAIN,
                 STAGE,
             )
-        async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
     mb.stamp(STAGE, trace.END)
 
@@ -659,9 +661,13 @@ def _full_issue(
     slot = _slots(cache, request, pk, cached)
     d = gl.arange(0, DIM, gl.SliceLayout(0, kv_load))
     at_kv = g * DIM + slot[:, None] * (KV_HEADS * DIM) + d[None, :]
-    async_copy.global_load_to_shared(k_buf, cache.k_cache + at_kv, mask=cached[:, None])
-    async_copy.global_load_to_shared(v_buf, cache.v_cache + at_kv, mask=cached[:, None])
-    async_copy.commit_group()
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        k_buf, cache.k_cache + at_kv, mask=cached[:, None]
+    )
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        v_buf, cache.v_cache + at_kv, mask=cached[:, None]
+    )
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -696,7 +702,7 @@ def _full_block(
     row_sum: gl.constexpr = _layouts(nw, HB)[3]
     # This block's copies are complete in this lane; the barrier makes
     # every lane's copies visible.
-    async_copy.wait_group(1)
+    gl.amd.cdna4.async_copy.wait_group(1)
     gl.barrier()
     o0 = launch0 - b0key  # the tile row of the first launch token
     if (o0 < BN) & (o0 + CHAIN > 0):
@@ -920,7 +926,7 @@ def full_attention_stage(
                     SPLITS,
                     mb.plan,
                 )
-                async_copy.wait_group(1)
+                gl.amd.cdna4.async_copy.wait_group(1)
                 unit += 1
             else:
                 l_acc = gl.convert_layout(e_sum, gl.SliceLayout(1, mma))
@@ -944,7 +950,7 @@ def full_attention_stage(
                     split_lse.to(gl.int32, bitcast=True),
                     mask=lr < GROUP,
                 )
-        async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
     mb.stamp(STAGE, trace.END)
 
@@ -1119,8 +1125,10 @@ def _block_issue(
     d = gl.arange(0, DIM, gl.SliceLayout(0, kv_load))
     at_kv = g * DIM + slot[:, None] * (KV_HEADS * DIM) + d[None, :]
     src = cache.v_cache if V else cache.k_cache
-    async_copy.global_load_to_shared(buf, src + at_kv, mask=cached[:, None])
-    async_copy.commit_group()
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        buf, src + at_kv, mask=cached[:, None]
+    )
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -1168,13 +1176,13 @@ def _shared_block(
     # This block's keys have landed in this lane (its values and the next
     # keys, the two newest groups, may run: the values land during the
     # scores); the barrier makes every lane's copies visible.
-    async_copy.wait_group(2)
+    gl.amd.cdna4.async_copy.wait_group(2)
     gl.barrier()
     o0 = launch0 - b0key
     own_block = (o0 < BN) & (o0 + RB > 0)
     if own_block:
         # The launch's own tokens' rows of both tiles: the values first.
-        async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.wait_group(1)
         gl.barrier()
         kv_load: gl.constexpr = _layouts(nw, HB)[1]
         b8 = gl.maximum(o0, 0) // 8
@@ -1297,7 +1305,7 @@ def _shared_half(
     probs.store(gl.exp(scores - m_safe[:, None]))
     if WAIT_V:
         # The block's values (the first pass's product reads them first).
-        async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.wait_group(1)
     gl.barrier()
     acc = acc * re_scale[:, None]
     for c in gl.static_range(BN // KH):
@@ -1410,15 +1418,15 @@ def _single_row_task(
             slot = _slots(cache, request, pk, cached)
             d = gl.arange(0, DIM, gl.SliceLayout(0, kv_load))
             at_kv = g * DIM + slot[:, None] * (KV_HEADS * DIM) + d[None, :]
-            async_copy.global_load_to_shared(
+            gl.amd.cdna4.async_copy.global_load_to_shared(
                 k_buf, cache.k_cache + at_kv, mask=cached[:, None]
             )
-            async_copy.global_load_to_shared(
+            gl.amd.cdna4.async_copy.global_load_to_shared(
                 v_buf, cache.v_cache + at_kv, mask=cached[:, None]
             )
-            async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
             # _full_block waits for all but the newest group: an empty one.
-            async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
             e_max, e_sum, acc = _full_block(
                 view,
                 k_buf,
@@ -1708,7 +1716,7 @@ def shared_attention_stage(
             else:
                 # The copies issued for this task were empty (no keys, or
                 # rows that split differently).
-                async_copy.wait_group(0)
+                gl.amd.cdna4.async_copy.wait_group(0)
                 gl.barrier()
                 if ~uniform:
                     # Each row by its own split length (its splits may hold
@@ -1727,7 +1735,7 @@ def shared_attention_stage(
                         SPLITS,
                         PASSES,
                     )
-                    async_copy.wait_group(0)
+                    gl.amd.cdna4.async_copy.wait_group(0)
                     gl.barrier()
                 live = i + 1 < rounds
                 _block_issue(
@@ -1743,6 +1751,6 @@ def shared_attention_stage(
                 )
                 _block_issue(cache, v_buf, nxt, 0, live, True, SPLITS, PASSES, mb.plan)
                 unit += 1
-        async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
     mb.stamp(STAGE, trace.END)

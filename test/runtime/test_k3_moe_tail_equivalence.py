@@ -230,6 +230,40 @@ def _build_attn_comm():
     return comm
 
 
+class _Gate:
+    """Router stand-in: one logit column, or this rank's block of the column route."""
+
+    def __call__(self, hs: torch.Tensor) -> torch.Tensor:
+        return hs[:, :1]
+
+    def project_columns(self, hs: torch.Tensor, rank: int, ranks: int) -> torch.Tensor:
+        return hs[:, 8 * rank : 8 * rank + 8].float()
+
+    @staticmethod
+    def gather_columns(block: torch.Tensor, group: tuple[int, ...]) -> torch.Tensor:
+        stacked = block.new_empty(len(group), *block.shape)
+        dist.all_gather_into_tensor(stacked, block.contiguous())
+        return stacked.permute(1, 0, 2).reshape(block.shape[0], -1)
+
+
+class _LatentDown:
+    """Latent stand-in that, like the real one, gathers columns past the mailbox."""
+
+    def __init__(self, weight: torch.Tensor, world: int) -> None:
+        self.weight = weight
+        self.column_group = tuple(range(world))
+        self.shard_rank = dist.get_rank()
+        self.shard_size = world
+
+    def __call__(self, hs: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return torch.mm(hs, self.weight.t()), None
+
+    def gathers_columns(self, num_tokens: int) -> bool:
+        from tokenspeed.runtime.layers.moe.latent import DOWN_MAILBOX_MAX_TOKENS
+
+        return num_tokens > DOWN_MAILBOX_MAX_TOKENS
+
+
 def _build_layer(
     rank: int, device: torch.device, tail
 ) -> tuple[SimpleNamespace, tuple[torch.Tensor, ...], SimpleNamespace]:
@@ -269,14 +303,16 @@ def _build_layer(
         comm=tail,
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
         _latent_input_projections=lambda hs, shared_out=None: None,
-        gate=lambda hs: hs[:, :1],
+        gate=_Gate(),
         topk=lambda hs, logits, output_format=None, num_token_non_padded=None: torch.sigmoid(
-            logits
+            logits[:, :1]
+        ).to(
+            hs.dtype
         ),
         shared_experts=lambda hs, down_out=None: torch.mm(
             hs[:, :K], shared_down.t(), out=down_out
         ),
-        routed_expert_down_proj=lambda hs: (torch.mm(hs, routed_down.t()), None),
+        routed_expert_down_proj=_LatentDown(routed_down, _world_size()),
         _routed_experts=lambda routed_in, topk, *args, do_finalize, defer_topk_reduce: (
             routed_in * topk
         ),
@@ -415,3 +451,55 @@ def test_shared_branch_overlap_matches_serial_outside_the_decode_graph(m, graph)
 
     serial = forward(StreamFork(None))
     assert torch.equal(forward(StreamFork(torch.cuda.Stream())), serial)
+
+
+@collective
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("m", [1281, 8193])
+def test_column_router_gathers_every_rank_block_bit_for_bit(m, graph, monkeypatch):
+    """Each rank's expert block lands unchanged in every rank's logits."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoEGate
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    rank, dev = _setup()
+    world = _world_size()
+    group = tuple(range(world))
+    # The gather's workspace is sized from the serving limits, as at server start.
+    mapping = Mapping(
+        rank=rank,
+        world_size=world,
+        attn_tp_size=world,
+        nprocs_per_node=torch.cuda.device_count(),
+    )
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 8193)
+    monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 64)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", None)
+    gate = KimiLinearMoEGate(H, 896).to(dev)
+    gw = torch.Generator(device="cpu").manual_seed(5)
+    gate.weight.data.copy_((torch.randn(896, H, generator=gw) * H**-0.5).to(dev))
+    gate.weight.data = gate.weight.data.to(torch.bfloat16)
+    g = torch.Generator(device="cpu").manual_seed(m)
+    hidden = torch.randn(m, H, generator=g).to(dev, torch.bfloat16)
+    expected = torch.cat(
+        [gate.project_columns(hidden, r, world) for r in range(world)], dim=-1
+    )
+
+    def gathered():
+        return gate.gather_columns(gate.project_columns(hidden, rank, world), group)
+
+    logits = gathered().clone()
+    if graph:
+        capture = torch.cuda.Stream()
+        capture.wait_stream(torch.cuda.current_stream())
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured, stream=capture):
+            output = gathered()
+        captured.replay()
+        torch.cuda.synchronize()
+        logits = output.clone()
+    assert logits.dtype == torch.float32 and logits.shape == (m, 896)
+    assert torch.equal(logits, expected)
+    # The replicated router tiles K differently: FP32 accumulation-order noise only.
+    torch.testing.assert_close(logits, gate(hidden), rtol=1e-4, atol=1e-4)

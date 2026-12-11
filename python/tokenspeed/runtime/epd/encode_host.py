@@ -63,6 +63,7 @@ from tokenspeed.runtime.engine.gc_hooks import (
 )
 from tokenspeed.runtime.engine.io_struct import MsgpackDecoder
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest
+from tokenspeed.runtime.epd.recv_pool import RVQ_HTTP_MAX_SHARD_BYTES, use_http_rvq
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
@@ -166,11 +167,25 @@ class SendRing:
     """
 
     def __init__(
-        self, *, slots: int, slot_bytes: int, deepstack: bool, device: Any
+        self,
+        *,
+        slots: int,
+        slot_bytes: int,
+        deepstack: bool,
+        device: Any,
+        http_rvq: bool,
     ) -> None:
         self.slots = slots
         self.slot_bytes = slot_bytes
-        self.buffer = torch.empty(slots * slot_bytes, dtype=torch.uint8, device=device)
+        self.http_rvq = http_rvq
+        if http_rvq and deepstack:
+            raise ValueError("HTTP EPD requires RVQ without deepstack")
+        self.buffer = torch.empty(
+            slots * slot_bytes,
+            dtype=torch.uint8,
+            device="cpu" if http_rvq else device,
+            pin_memory=http_rvq and torch.device(device).type in ("cuda", "npu"),
+        )
         self.deepstack_buffer = (
             torch.empty(slots * slot_bytes, dtype=torch.uint8, device=device)
             if deepstack
@@ -187,12 +202,19 @@ class SendRing:
     def _copy(self, buffer: torch.Tensor, slot: int, rows: torch.Tensor) -> int:
         nbytes = rows.numel() * rows.element_size()
         if nbytes > self.slot_bytes:
+            if self.http_rvq:
+                raise ValueError(
+                    f"EPD RVQ HTTP embedding {nbytes} B exceeds the "
+                    f"{self.slot_bytes} B send slot limit"
+                )
             raise ValueError(
                 f"EPD encode embedding {nbytes} B exceeds the send slot's "
                 f"{self.slot_bytes} B; raise TOKENSPEED_EPD_ENCODE_RING_SLOT_MB"
             )
         start = slot * self.slot_bytes
-        buffer[start : start + nbytes].view(rows.dtype).copy_(rows.reshape(-1))
+        buffer[start : start + nbytes].view(rows.dtype).copy_(
+            rows.reshape(-1), non_blocking=self.http_rvq
+        )
         return nbytes
 
     def copy_into(self, slot: int, item: MultimodalDataItem) -> tuple:
@@ -200,6 +222,8 @@ class SendRing:
         current stream; ``(rows, hidden, dtype, bytes, deepstack width,
         deepstack bytes)``."""
         encoded = item.encoded
+        if self.http_rvq and encoded.dtype != torch.int32:
+            raise ValueError("HTTP EPD accepts only int32 RVQ rows")
         nbytes = self._copy(self.buffer, slot, encoded)
         deep_width = deep_nbytes = 0
         deep = item.encoded_deepstack
@@ -260,11 +284,13 @@ class EncodeSettings:
     rank: int
     tp_ranks: tuple[int, ...]
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     handshake_address: str | None
     engine_index: int
     ready_response: bytes | None
     bootstrap_port: int | None
     bootstrap_url: str
+    http_rvq: bool
     library: str
     local_ip: str
     protocol: str
@@ -492,6 +518,18 @@ class EncodeDataPlane:
             for admission, outcome in done
         ]
 
+    def rvq_bytes(self, slot: int, nbytes: int) -> bytes:
+        """Snapshot a pinned slot after its encode-copy event completed."""
+        ring = self._ring
+        if (
+            not ring.http_rvq
+            or not 0 <= slot < ring.slots
+            or not 0 < nbytes <= ring.slot_bytes
+        ):
+            raise ValueError("Invalid EPD HTTP RVQ send slot or byte count")
+        start = slot * ring.slot_bytes
+        return ring.buffer[start : start + nbytes].numpy().tobytes()
+
 
 class EncodeBootstrap:
     """One encode rank, built: the settings the host starts from and the
@@ -530,6 +568,7 @@ class EncodeBootstrap:
         attn_tp_rank = mapping.attn.tp_rank
         gpu_id = mapping.gpu_id
         device = torch.device(server_args.device, gpu_id)
+        http_rvq = use_http_rvq()
         faulthandler.enable()
         configure_logger(server_args, prefix=f" ATTN TP RANK {attn_tp_rank}")
         install_jit_compile_check()
@@ -568,11 +607,15 @@ class EncodeBootstrap:
         self._multimodal_encoder_dtype = model_runner.multimodal_encoder_dtype
 
         slot_mb = envs.TOKENSPEED_EPD_ENCODE_RING_SLOT_MB.get()
+        slot_bytes = slot_mb << 20 if slot_mb else _DEFAULT_RING_SLOT_BYTES
         ring = SendRing(
             slots=envs.TOKENSPEED_EPD_ENCODE_RING_SLOTS.get(),
-            slot_bytes=slot_mb << 20 if slot_mb else _DEFAULT_RING_SLOT_BYTES,
+            slot_bytes=(
+                min(slot_bytes, RVQ_HTTP_MAX_SHARD_BYTES) if http_rvq else slot_bytes
+            ),
             deepstack=getattr(model, "num_deepstack_embeddings", 0) > 0,
             device=device,
+            http_rvq=http_rvq,
         )
         cache = make_embedding_cache(
             embedding_cache_bytes(envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB),
@@ -612,6 +655,7 @@ class EncodeBootstrap:
             rank=global_rank,
             tp_ranks=tp_ranks,
             collective_bind_host=self._collective_host,
+            cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
             handshake_address=(server_args.zmq_handshake_endpoint() if first else None),
             engine_index=server_args.zmq_engine_index,
             ready_response=zmq_wire.encode(ready_response) if first else None,
@@ -620,9 +664,10 @@ class EncodeBootstrap:
                 f"http://{join_host_port(bootstrap_host, server_args.disaggregation_bootstrap_port)}"
                 "/route"
             ),
-            library=mooncake_library(),
+            http_rvq=http_rvq,
+            library="" if http_rvq else mooncake_library(),
             local_ip=local_ip,
-            protocol=mooncake_protocol(),
+            protocol="" if http_rvq else mooncake_protocol(),
             ib_device=server_args.disaggregation_ib_device or "",
             bootstrap_timeout_s=float(
                 envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()

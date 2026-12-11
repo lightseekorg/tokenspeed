@@ -153,6 +153,8 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   Greedy rows keep the canonical argmax
 │                                   with a one-hot q.
 ├── invariance.batch                per-row-independent reductions
+│   ├── speculative softmax         FlashInfer chain verify and canonical
+│   │                               draft preserve the single-row reduction
 │   ├── no split-KV attention       decode kernels whose split count scales
 │   │                               with batch/SM occupancy are excluded by
 │   │                               the batch_invariant feature
@@ -660,6 +662,17 @@ ties select the lowest global index. Ascend prepares this state before graph
 capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
+
+Greedy verification keeps the selected canonical argmax and applies its chain
+result only to GPU rows whose top-k is one. The shared chain verifier accepts
+an optional per-request mask and writes greedy outputs in place; inactive rows
+retain every stochastic output slot. The mask is refreshed during graph replay,
+so mixed batches use the same path without host-side greedy specialization.
+The canonical argmax accepts a per-row bool mask: inactive indices are zero,
+and active indices keep the selected leaf's NaN and tie behavior. A capable
+leaf can skip inactive rows; other leaves compute their usual result and mask
+it afterward. CuTe skips a row only when every CTA in its cluster covers that
+row, keeping all cluster barriers on a uniform branch.
 
 Accepted stop tokens and length limits are applied on the device before
 recurrent-state commit and accepted-frontier updates. Ascend uses the same

@@ -215,6 +215,39 @@ fn independent_exporters_aggregate_and_retire_without_losing_history() {
 }
 
 #[test]
+fn decode_kv_timeout_releases_count_rooms_by_protocol() {
+    let directory = scratch_dir("decode-kv-timeout-releases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let transfer = KvTransferMetrics::new(&exporter, "m", "app");
+    transfer.record_timeout("waiting_for_input");
+    transfer.record_retirement_error("rdma", "pd_receive", 0);
+    transfer.record_decode_kv_timeout_release("rdma");
+    transfer.record_decode_kv_timeout_release("ascend_direct");
+    transfer.record_decode_kv_timeout_release("rdma");
+
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains("# TYPE tokenspeed:decode_kv_timeout_releases_total counter"));
+    let samples: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("tokenspeed:decode_kv_timeout_releases_total{"))
+        .collect();
+    assert_eq!(
+        samples,
+        [
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="ascend_direct"} 1.0"#,
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="rdma"} 2.0"#,
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn decode_ready_wait_exports_duration_and_the_100ms_bucket() {
     let directory = scratch_dir("decode-ready-wait");
     let exporter = Exporter::new(&MetricsConfig {
@@ -685,6 +718,7 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
             &[("direction", "write")],
             163840.0,
         ),
+        ("tokenspeed:disk_actual_bounce_io_bytes_total", &[][..], 0.0),
         (
             "tokenspeed:disk_io_queued_bytes",
             &[("state", "queued_write")],
@@ -729,6 +763,106 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
     );
     // A job that issued nothing has no queued sample.
     assert_eq!(job_sample("count", &[write, queued]), None);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn disk_bounce_bytes_exports_zero_once_without_relay_spam_and_tracks_growth() {
+    use zeromq::{PullSocket, Socket, SocketRecv};
+
+    let directory = scratch_dir("disk-bounce-relay");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut receiver = PullSocket::new();
+    let endpoint = runtime
+        .block_on(receiver.bind("tcp://127.0.0.1:0"))
+        .unwrap()
+        .to_string();
+
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: Some(endpoint),
+    })
+    .unwrap();
+    let mut metrics = DiskMetrics::new(
+        &exporter,
+        &L3Labels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+            tp_rank: 1,
+            engine_role: "null".to_owned(),
+        },
+    );
+    let scheduler = DiskSchedulerStats::default();
+    let mut io = DiskExecutorStats::default();
+
+    // First sample exports `actual_bounce_io_bytes_total` at 0.0; repeated
+    // identical samples must emit zero additional relay events for it.
+    metrics.record(&scheduler, &io);
+    for _ in 0..4 {
+        metrics.record(&scheduler, &io);
+    }
+    if let Some(rendered) = render(&directory) {
+        let zero_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 0.0";
+        assert!(
+            rendered.contains(zero_line),
+            "no {zero_line} in:\n{rendered}"
+        );
+    }
+
+    // Non-zero growth exports the delta once, and repeated identical samples
+    // remain silent on the relay.
+    io.actual_bounce_io_bytes_total = 4096.0;
+    metrics.record(&scheduler, &io);
+    metrics.record(&scheduler, &io);
+    io.actual_bounce_io_bytes_total = 12288.0;
+    metrics.record(&scheduler, &io);
+
+    // Emit a sentinel counter update after all samples so the pull loop knows
+    // when every preceding relay event has arrived.
+    io.failed_jobs = 1.0;
+    metrics.record(&scheduler, &io);
+
+    let mut bounce_events = Vec::new();
+    loop {
+        let msg = runtime.block_on(receiver.recv()).unwrap();
+        let frame: Vec<u8> = msg.try_into().unwrap();
+        let frames = [frame.into()];
+        let mut decoder = ts_wire::msgpack::Decoder::new(&frames);
+        assert_eq!(decoder.array_len().unwrap(), 6);
+        let _ts = decoder.integer().unwrap();
+        let metric = decoder.str().unwrap().to_owned();
+        let op = decoder.str().unwrap().to_owned();
+        let value = decoder.float().unwrap();
+        decoder.skip().unwrap();
+        let _weight = decoder.integer().unwrap();
+        if metric == "tokenspeed:disk_actual_bounce_io_bytes_total" {
+            bounce_events.push((op, value));
+        }
+        if metric == "tokenspeed:disk_io_failed_jobs_total" {
+            break;
+        }
+    }
+    assert_eq!(
+        bounce_events,
+        vec![
+            ("inc".to_owned(), 0.0),
+            ("inc".to_owned(), 4096.0),
+            ("inc".to_owned(), 8192.0),
+        ]
+    );
+    drop(metrics);
+    if let Some(rendered) = render(&directory) {
+        let grown_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 12288.0";
+        assert!(
+            rendered.contains(grown_line),
+            "no {grown_line} in:\n{rendered}"
+        );
+    }
     std::fs::remove_dir_all(&directory).unwrap();
 }
 

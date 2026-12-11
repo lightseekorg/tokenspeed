@@ -2267,6 +2267,27 @@ class KimiLinearMoEGate(nn.Module):
             self.weight,
         )
 
+    def project_columns(
+        self, hidden_states: torch.Tensor, rank: int, ranks: int
+    ) -> torch.Tensor:
+        """This rank's block of the logits, one of ``ranks`` equal expert blocks."""
+        width = self.weight.shape[0] // ranks
+        return kimi3_router_projection(
+            hidden_states, self.weight.narrow(0, rank * width, width)
+        )
+
+    @staticmethod
+    def gather_columns(block: torch.Tensor, group: tuple[int, ...]) -> torch.Tensor:
+        """All-gather the ranks' expert blocks into the full logits.
+
+        The result may alias the gather backend's workspace for this (group,
+        width), which the next gather of the same width reuses, so consume it on
+        the issuing stream before that gather. Its width differs from the
+        latent's, so the two gathers in flight use separate workspaces.
+        """
+        # FP32 logits travel as BF16 pairs, so the gather moves their bits unchanged.
+        return all_gather(block.view(torch.bfloat16), group, dim=-1).view(torch.float32)
+
 
 # Largest decode batch routed through split AttnRes. On AMD, larger batches
 # would need a separate partials launch, so they use the fused or ordinary
@@ -2280,6 +2301,8 @@ ATTNRES_STREAM_FORK_THRESHOLD = float("inf") if current_platform().is_amd else 0
 # On AMD the MoE routing branch also costs more in cross-stream waits than it
 # hides, so it stays on the main stream. Preserve NVIDIA's policy.
 MOE_ROUTING_STREAM_FORK = not current_platform().is_amd
+# Fewest rows whose router splits by expert: TP8 break-even lies at 2000 to 4000 rows by GPU.
+_COLUMN_ROUTER_MIN_TOKENS = 4096
 
 
 def _attnres_mlp_slot(layer_id: int) -> int:
@@ -4169,8 +4192,19 @@ class KimiLinearMoE(nn.Module):
         fused_inputs = self._latent_input_projections(
             hidden_states, shared_out=shared_out
         )
+        down_proj = self.routed_expert_down_proj
+        # Where the latent gathers its column shards, the logits split by expert the same way.
+        column_router = (
+            num_tokens >= _COLUMN_ROUTER_MIN_TOKENS
+            and down_proj.gathers_columns(num_tokens)
+        )
         if fused_inputs is not None:
             router_logits, routed_in, shared_partial = fused_inputs
+        elif column_router:
+            router_logits = self.gate.project_columns(
+                hidden_states, down_proj.shard_rank, down_proj.shard_size
+            )
+            routed_in = shared_partial = None
         else:
             # Router runs uncontended on main (3us; on aux it starves to 14us
             # under concurrent GEMMs). When the selected experts need
@@ -4185,6 +4219,11 @@ class KimiLinearMoE(nn.Module):
             if routed_in is None:
                 routed_in, _ = self.routed_expert_down_proj(hidden_states)
             with fork.branch():
+                if column_router:
+                    # On the branch the gather overlaps the latent GEMM instead of preceding it.
+                    router_logits = self.gate.gather_columns(
+                        router_logits, down_proj.column_group
+                    )
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
