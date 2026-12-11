@@ -481,7 +481,9 @@ def prepare_mxfp8_weight_scales(
         or weight_scales.device != weight.device
     ):
         raise ValueError("1x32 FP8 weights require canonical UE8M0 [N, K/32] scales")
-    if weight.is_cuda and _platform.is_cdna4:
+    if _platform.is_cdna4 and gfx950_mxfp8_mm.supports_shuffled_mxfp8_weight_scales(
+        weight_scales
+    ):
         gfx950_mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(weight_scales)
     if not (
         has_flashinfer_mxfp8()

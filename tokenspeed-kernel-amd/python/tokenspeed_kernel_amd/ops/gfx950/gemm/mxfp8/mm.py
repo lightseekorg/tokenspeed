@@ -37,6 +37,7 @@ See the ops README for the contract and routing.
 
 from __future__ import annotations
 
+import weakref
 from typing import Callable, NamedTuple
 
 import torch
@@ -714,6 +715,10 @@ def gluon_mm_mxfp8_gfx950(
         smem_bs_all = smem_bs
     smem_bs_read = smem_bs
     if SHUFFLED_B_SCALES:
+        gl.static_assert(
+            BLOCK_N == 256 and 2 * BLOCK_K // SCALE_GROUP == 8,
+            "the shuffled-scale LDS view hardcodes the 256x8 native scale tile",
+        )
         # Each row stores a K-tile pair's eight scales as [t0g0, t0g2, t1g0,
         # t1g2, t0g1, t0g3, t1g1, t1g3]: a lane's MFMA scale bytes of one row
         # are one dword. This view reads the logical [BLOCK_N, 8] tile.
@@ -2424,8 +2429,17 @@ def _fp32_full_wave_rows(m: int, n: int, k: int) -> int:
     return rows
 
 
-# Canonical weight-scale tensor address -> (that tensor, its shuffled copy).
-_shuffled_weight_scales: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+# (device, canonical weight-scale address) -> (weak reference to those
+# scales, their shuffled copy). An entry lives as long as its canonical scales.
+_shuffled_weight_scales: dict[
+    tuple[torch.device, int], tuple[weakref.ref, torch.Tensor]
+] = {}
+
+
+def _drop_shuffled_weight_scales(key: tuple[torch.device, int], ref) -> None:
+    cached = _shuffled_weight_scales.get(key)
+    if cached is not None and cached[0] is ref:
+        _shuffled_weight_scales.pop(key)
 
 
 def shuffle_mxfp8_weight_scales(scales: torch.Tensor) -> torch.Tensor:
@@ -2433,8 +2447,16 @@ def shuffle_mxfp8_weight_scales(scales: torch.Tensor) -> torch.Tensor:
 
     Every eight K32 groups c = 4 * t + g of a K-tile pair t become
     [t0g0, t0g2, t1g0, t1g2, t0g1, t0g3, t1g1, t1g3].
+
+    Args:
+        scales: uint8 E8M0 [N, K / 32] scales with K divisible by 256.
+
+    Returns:
+        A new contiguous [N, K / 32] tensor in the shuffled order.
     """
     rows, groups = scales.shape
+    if groups % 8:
+        raise ValueError("shuffled MXFP8 weight scales require K divisible by 256")
     return (
         scales.reshape(rows, groups // 8, 2, 2, 2)
         .permute(0, 1, 4, 2, 3)
@@ -2443,30 +2465,46 @@ def shuffle_mxfp8_weight_scales(scales: torch.Tensor) -> torch.Tensor:
     )
 
 
+def supports_shuffled_mxfp8_weight_scales(weight_scales: torch.Tensor) -> bool:
+    """Return whether the native GEMM can read a shuffled copy of the scales.
+
+    The scales must be contiguous uint8 E8M0 [N, K / 32] on a GPU with K
+    divisible by 256 (the dword scale walk).
+    """
+    return (
+        weight_scales.is_cuda
+        and weight_scales.dtype == torch.uint8
+        and weight_scales.ndim == 2
+        and weight_scales.is_contiguous()
+        and (weight_scales.shape[1] * MXFP8_SCALE_GROUP) % MXFP8_K_UNROLL == 0
+    )
+
+
 def prepare_mxfp8_weight_scales_gfx950(weight_scales: torch.Tensor) -> None:
     """Keep a shuffled copy of E8M0 weight scales for the native GEMM.
 
-    The GEMM reads the copy whenever it is handed ``weight_scales`` itself and
+    The GEMM reads the copy whenever it is handed weight_scales itself and
     takes the dword scale walk. A repeated call refreshes the copy in place,
-    so captured graphs keep reading the same address.
+    so captured graphs keep reading the same address. The copy is allocated
+    in the caller's memory region and freed with weight_scales.
 
     Args:
-        weight_scales: Contiguous uint8 E8M0 ``[N, K / 32]`` weight scales,
-            kept alive by the registry. Other shapes are ignored.
+        weight_scales: Scales accepted by
+            supports_shuffled_mxfp8_weight_scales.
     """
-    if (
-        weight_scales.dtype != torch.uint8
-        or weight_scales.ndim != 2
-        or not weight_scales.is_contiguous()
-        or (weight_scales.shape[1] * MXFP8_SCALE_GROUP) % MXFP8_K_UNROLL
-    ):
-        return
+    if not supports_shuffled_mxfp8_weight_scales(weight_scales):
+        raise ValueError(
+            "shuffled MXFP8 weight scales require contiguous uint8 GPU "
+            "[N, K / 32] scales with K divisible by 256"
+        )
     shuffled = shuffle_mxfp8_weight_scales(weight_scales)
-    cached = _shuffled_weight_scales.get(weight_scales.data_ptr())
+    key = (weight_scales.device, weight_scales.data_ptr())
+    cached = _shuffled_weight_scales.get(key)
     if cached is not None and cached[1].shape == shuffled.shape:
         cached[1].copy_(shuffled)
         return
-    _shuffled_weight_scales[weight_scales.data_ptr()] = (weight_scales, shuffled)
+    ref = weakref.ref(weight_scales, lambda ref: _drop_shuffled_weight_scales(key, ref))
+    _shuffled_weight_scales[key] = (ref, shuffled)
 
 
 def launch_gluon_mm_mxfp8_gfx950(
@@ -2564,13 +2602,14 @@ def launch_gluon_mm_mxfp8_gfx950(
         )
         if async_scales:
             scale_mode = MXFP8_SCALES_ASYNC
-            shuffled = _shuffled_weight_scales.get(B_scales.data_ptr())
+            cached = _shuffled_weight_scales.get((B_scales.device, B_scales.data_ptr()))
+            canonical = None if cached is None else cached[0]()
             if (
-                shuffled is not None
-                and shuffled[0].shape == B_scales.shape
-                and shuffled[0].stride() == B_scales.stride()
+                canonical is not None
+                and canonical.shape == B_scales.shape
+                and canonical.stride() == B_scales.stride()
             ):
-                B_scales = shuffled[1]
+                B_scales = cached[1]
                 shuffled_b_scales = True
         elif triton.cdiv(k, MXFP8_K_UNROLL) * 2 <= MXFP8_PRELOAD_TILES:
             scale_mode = MXFP8_SCALES_PRELOAD
@@ -2660,7 +2699,7 @@ def _launch_pipeline_fp32_or_native(
     waves_per_eu,
     *,
     channel_scales: bool,
-    shuffled_b_scales: bool = False,
+    shuffled_b_scales: bool,
 ):
     warps_m, warps_n = (
         (2, 2) if fp32_scales and block_m == 64 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -2856,6 +2895,7 @@ def launch_gluon_mm_fp8_channel_gfx950(
         MXFP8_NUM_WARPS,
         MXFP8_WAVES_PER_EU,
         channel_scales=True,
+        shuffled_b_scales=False,
     )
     if splits > 1:
         gluon_mm_mxfp8_reduce_gfx950[
@@ -3063,7 +3103,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
 __all__ = [
     "FP8_CHANNEL_MIN_M",
     "prepare_mxfp8_weight_scales_gfx950",
-    "shuffle_mxfp8_weight_scales",
+    "supports_shuffled_mxfp8_weight_scales",
     "is_fp32_blockscale_decode_problem",
     "launch_gluon_mm_fp8_blockscale_gfx950",
     "launch_gluon_mm_fp8_channel_gfx950",

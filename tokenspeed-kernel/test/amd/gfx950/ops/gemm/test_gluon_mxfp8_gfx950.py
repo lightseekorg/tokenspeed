@@ -139,24 +139,33 @@ def test_mxfp8_gemm_shuffled_weight_scales_match_dequantized_reference(
     m: int, n: int, k: int
 ) -> None:
     a, b, a_scales, b_scales = _inputs(m, n, k)
+
+    def run() -> torch.Tensor:
+        return launch_gluon_mm_mxfp8_gfx950(
+            a,
+            b,
+            a_scales,
+            b_scales,
+            torch.bfloat16,
+            alpha=None,
+            block_size=[1, 32],
+            out=None,
+        )
+
     mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(b_scales)
-
-    actual = launch_gluon_mm_mxfp8_gfx950(
-        a,
-        b,
-        a_scales,
-        b_scales,
-        torch.bfloat16,
-        alpha=None,
-        block_size=[1, 32],
-        out=None,
-    )
     expected = torch_mm_fp8_blockscale(
-        a, b, a_scales, b_scales, actual.dtype, block_size=[1, 32]
+        a, b, a_scales, b_scales, torch.bfloat16, block_size=[1, 32]
     )
+    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
 
-    assert b_scales.data_ptr() in mxfp8_mm._shuffled_weight_scales
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    # The GEMM reads the prepared copy until a repeated call refreshes it.
+    b_scales.add_(1)
+    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
+    mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(b_scales)
+    refreshed = torch_mm_fp8_blockscale(
+        a, b, a_scales, b_scales, torch.bfloat16, block_size=[1, 32]
+    )
+    torch.testing.assert_close(run(), refreshed, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("k", [5120, 576])
