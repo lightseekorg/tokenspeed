@@ -255,6 +255,12 @@ For four-token gfx950 retained verify with eight V splits and inline gate
 projection, each program reads its own V16 panel from shared memory and
 loads its four convolution taps together when the tap bank is contiguous.
 
+At gfx950 batches of four through sixteen with a four-token window, sixteen
+128-channel heads and contiguous record channels, retained preparation
+folds 32 value rows at a time. It applies two records per unrolled step to
+limit register use. A seeded request that keeps its page and whose history
+fits writes the snapshot and skips the page and packed-token bounds checks.
+
 GLM-5.3-Flash's KDA layer supplies its output gate, RMSNorm weight and epsilon
 through this descriptor. Its output projection consumes the backend's
 normalized result, including when the selected kernel applies the norm after

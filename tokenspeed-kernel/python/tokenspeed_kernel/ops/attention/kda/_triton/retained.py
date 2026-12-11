@@ -41,8 +41,6 @@ _QKV_RING_SLOT_STRIDE = tl.constexpr(12)
 # The pre-convolution ring keeps the convolution's 3 past inputs ahead of a
 # verify window's candidates: RING = WINDOW + 3 rows per request slot.
 _QKV_RING_HISTORY = tl.constexpr(3)
-# Records a fold applies per unrolled step, so their loads issue together.
-_FOLD_RECORDS = tl.constexpr(8)
 
 
 @triton.jit(
@@ -303,6 +301,7 @@ def retained_fold_state_tile(
     KEYS: tl.constexpr,
     ROWS: tl.constexpr,
     EXPLICIT_FMA: tl.constexpr,
+    RECORDS_PER_STEP: tl.constexpr = 8,
 ):
     """Fold ``count`` retained records into one ``[ROWS, KEYS]`` state tile in FP32."""
     head64 = head.to(tl.int64)
@@ -326,8 +325,8 @@ def retained_fold_state_tile(
     d_base = d + head64 * d_s2 + keys64 * d_s4
     # Positions past the count are identity records (decay 1, u 0, k -0),
     # which leave every value unchanged, a zero's sign included.
-    for first in range(0, count, _FOLD_RECORDS):
-        for offset in tl.static_range(_FOLD_RECORDS):
+    for first in range(0, count, RECORDS_PER_STEP):
+        for offset in tl.static_range(RECORDS_PER_STEP):
             position = first + offset
             present = position < count
             pos64 = position.to(tl.int64)
@@ -956,6 +955,19 @@ _PREPARE_RUNTIME_ARGUMENTS = [
 ]
 
 
+@triton.jit
+def _prepare_active_row(listed, source, live, pages, tokens, resident):
+    return (
+        listed
+        & (source > 0)
+        & (source < pages)
+        & (live > 0)
+        & (live < pages)
+        & (tokens != 0)
+        & resident
+    )
+
+
 @triton.jit(do_not_specialize=_PREPARE_RUNTIME_ARGUMENTS)
 def retained_batched_prepare_kernel(
     descriptors,
@@ -991,11 +1003,14 @@ def retained_batched_prepare_kernel(
     KEYS: tl.constexpr,
     ROWS: tl.constexpr,
     SEED_BLOCK: tl.constexpr,
+    RECORDS_PER_STEP: tl.constexpr = 8,
+    SKIP_STEADY_ROWS: tl.constexpr = False,
 ):
     """Prepare retained verify: snapshot ``(eff, head)``, seed unseeded rings, copy moved bases, and fold overflows."""
     layer, row = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
-    pages = tl.load(base + _PAGES).to(tl.int64)
+    if not SKIP_STEADY_ROWS:
+        pages = tl.load(base + _PAGES).to(tl.int64)
     group = tl.load(groups + layer).to(tl.int64)
     listed = (group >= 0) & (group < group_count)
     source = tl.load(
@@ -1008,19 +1023,13 @@ def retained_batched_prepare_kernel(
         mask=listed,
         other=0,
     ).to(tl.int64)
-    begin = tl.load(starts + row * query_stride).to(tl.int64)
-    tokens = tl.load(starts + (row + 1) * query_stride).to(tl.int64) - begin
+    if not SKIP_STEADY_ROWS:
+        begin = tl.load(starts + row * query_stride).to(tl.int64)
+        tokens = tl.load(starts + (row + 1) * query_stride).to(tl.int64) - begin
     slot = tl.load(record_slots + row * record_slot_stride).to(tl.int64)
     resident = (slot >= 0) & (slot < record_slot_count)
-    active = (
-        listed
-        & (source > 0)
-        & (source < pages)
-        & (live > 0)
-        & (live < pages)
-        & (tokens != 0)
-        & resident
-    )
+    if not SKIP_STEADY_ROWS:
+        active = _prepare_active_row(listed, source, live, pages, tokens, resident)
     # The accepted count and the ring state belong to the record slot, not
     # to either page.
     count = tl.load(retained_slot_state + slot * state_stride, mask=resident, other=0)
@@ -1034,6 +1043,16 @@ def retained_batched_prepare_kernel(
             snapshot + row * 2 + 1,
             tl.where(qkv_ring_state > 0, qkv_ring_state - 1, _QKV_RING_HISTORY),
         )
+    if SKIP_STEADY_ROWS:
+        # A seeded row whose page and retained history both fit needs only
+        # the published snapshot. No packed bounds or page descriptors enter
+        # that decision.
+        if (qkv_ring_state != 0) & ~overflow & (source == live):
+            return
+        pages = tl.load(base + _PAGES).to(tl.int64)
+        begin = tl.load(starts + row * query_stride).to(tl.int64)
+        tokens = tl.load(starts + (row + 1) * query_stride).to(tl.int64) - begin
+        active = _prepare_active_row(listed, source, live, pages, tokens, resident)
     if active & (qkv_ring_state == 0):
         # Seed ring rows 0..2 with the taps the verify read from the page
         # before the ring held them, oldest first.
@@ -1102,6 +1121,7 @@ def retained_batched_prepare_kernel(
                 KEYS,
                 ROWS,
                 EXPLICIT_FMA=False,
+                RECORDS_PER_STEP=RECORDS_PER_STEP,
             )
 
 
