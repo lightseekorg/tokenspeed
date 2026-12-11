@@ -919,7 +919,9 @@ def _policy_select_verify_kernel(
         acc3 = tl.zeros([64], dtype=tl.float32)
         if ~flat & (split == 1):
             for k in range(0, rows):
-                x = tl.load(top_ptr + k * top_stride + c, mask=col_ok, other=0.0)
+                x = tl.load(
+                    top_ptr + k.to(tl.int64) * top_stride + c, mask=col_ok, other=0.0
+                )
                 acc0 = tl.where(k % 4 == 0, acc0 + x, acc0)
                 acc1 = tl.where(k % 4 == 1, acc1 + x, acc1)
                 acc2 = tl.where(k % 4 == 2, acc2 + x, acc2)
@@ -942,9 +944,11 @@ def _policy_select_verify_kernel(
         live = (lane < width) & ~flat & (cols == 1)
         step = tl.where(grouped, 4, 1)
         second_ok = tl.where(grouped, lane + width < groups, lane + width < rows)
-        a0 = tl.load(top_ptr + (lane * step) * top_stride, mask=live, other=0.0)
+        a0 = tl.load(
+            top_ptr + (lane * step).to(tl.int64) * top_stride, mask=live, other=0.0
+        )
         a0 = a0 + tl.load(
-            top_ptr + ((lane + width) * step) * top_stride,
+            top_ptr + ((lane + width) * step).to(tl.int64) * top_stride,
             mask=live & second_ok,
             other=0.0,
         )
@@ -952,26 +956,32 @@ def _policy_select_verify_kernel(
         a2 = tl.zeros([64], dtype=tl.float32)
         a3 = tl.zeros([64], dtype=tl.float32)
         if grouped:
-            a1 = tl.load(top_ptr + (lane * 4 + 1) * top_stride, mask=live, other=0.0)
+            a1 = tl.load(
+                top_ptr + (lane * 4 + 1).to(tl.int64) * top_stride, mask=live, other=0.0
+            )
             a1 = a1 + tl.load(
-                top_ptr + ((lane + width) * 4 + 1) * top_stride,
+                top_ptr + ((lane + width) * 4 + 1).to(tl.int64) * top_stride,
                 mask=live & second_ok,
                 other=0.0,
             )
-            a2 = tl.load(top_ptr + (lane * 4 + 2) * top_stride, mask=live, other=0.0)
+            a2 = tl.load(
+                top_ptr + (lane * 4 + 2).to(tl.int64) * top_stride, mask=live, other=0.0
+            )
             a2 = a2 + tl.load(
-                top_ptr + ((lane + width) * 4 + 2) * top_stride,
+                top_ptr + ((lane + width) * 4 + 2).to(tl.int64) * top_stride,
                 mask=live & second_ok,
                 other=0.0,
             )
-            a3 = tl.load(top_ptr + (lane * 4 + 3) * top_stride, mask=live, other=0.0)
+            a3 = tl.load(
+                top_ptr + (lane * 4 + 3).to(tl.int64) * top_stride, mask=live, other=0.0
+            )
             a3 = a3 + tl.load(
-                top_ptr + ((lane + width) * 4 + 3) * top_stride,
+                top_ptr + ((lane + width) * 4 + 3).to(tl.int64) * top_stride,
                 mask=live & second_ok,
                 other=0.0,
             )
             a0 = a0 + tl.load(
-                top_ptr + (groups * 4 + lane) * top_stride,
+                top_ptr + (groups * 4 + lane).to(tl.int64) * top_stride,
                 mask=live & (groups * 4 + lane < rows),
                 other=0.0,
             )
