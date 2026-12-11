@@ -287,6 +287,37 @@ def test_atom_translation_gpu_and_graph(packed, graph):
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_flat_qsa_fp8_score_uses_target_compressed_atom_ids(monkeypatch, enabled):
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        QWEN4_EXP_QSA_CACHE_GROUP,
+        qsa_compressed_field,
+        qsa_fp8_score_field,
+    )
+
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE", str(int(enabled)))
+    _, arena, (target, draft) = _qwen4_exp_pool(
+        flat=True,
+        device="cpu",
+        kv_dtype=torch.bfloat16,
+        draft_num_kv_heads=1,
+    )
+    assert qsa_fp8_score_field(draft._field_layer_id(0)) not in arena.field_ids()
+    for layer in (7, 8):
+        field_id = qsa_fp8_score_field(layer)
+        assert (field_id in arena.field_ids()) == enabled
+        if enabled:
+            mirror = arena.plan.field(field_id)
+            base = arena.plan.field(qsa_compressed_field(layer))
+            assert mirror.payload_bytes == base.payload_bytes
+            assert mirror.page_stride_bytes == base.page_stride_bytes
+            ratio = target.atom_pages_per_block(
+                QWEN4_EXP_QSA_CACHE_GROUP, 256, write_slot_dtype=torch.int64
+            )
+            assert ratio == mirror.page_stride_bytes // mirror.payload_bytes
+            assert arena.field(field_id).dtype == torch.float8_e4m3fn
+
+
 @requires_cuda
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])

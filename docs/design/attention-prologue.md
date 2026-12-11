@@ -409,7 +409,14 @@ so quantization error is part of the attention numerics. FP4 writes to padding
 slot 0 are masked to keep the null page finite for grouped reads. The prologue
 derives the logical head width from the format so norm and RoPE keep their
 full-width contract. The QSA indexer's compressed keys and raw-key tail stay
-BF16. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
+BF16. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE=1`, target layers also
+publish an unscaled E4M3 copy of each completed index key into the same FlatKV
+cache group. The copy has the same atom size and page IDs. Target verify uses
+it when the indexer materializes scores, rounding Q to E4M3 in the scorer
+and accumulating in FP32. This can change selected blocks and generated tokens.
+Prefill, streaming selection and the draft continue reading BF16.
+
+Checkpoint per-tensor KV scales are incompatible with FP4 KV.
 
 For aligned 256-channel Q/K with RMSNorm on Blackwell, batches above 256
 rows use a warp per token-head row. The warp reproduces the reference RMSNorm

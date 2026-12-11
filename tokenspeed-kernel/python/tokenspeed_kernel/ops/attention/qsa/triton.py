@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.kvcache.triton import _fp4_value_scale_offset
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _e2m1_decode
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
+    ArchVersion,
     CapabilityRequirement,
     current_platform,
     max_active_ctas,
@@ -280,6 +281,8 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     cos_sin_cache,
     qsa_locs,
     compressed_cache,
+    fp8_keys,
+    fp8_page_stride,
     write_mask,
     draft_raw_cache,
     draft_logical_positions,
@@ -329,6 +332,7 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
     stride_sl_s,
     COMPRESS_RATIO: tl.constexpr,
     NUM_QUERY_HEADS: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
     HAS_QUERY: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     HAS_DRAFT: tl.constexpr,
@@ -685,6 +689,28 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
             norm_pass.to(out_dtype),
             mask=pass_mask,
         )
+        if WRITE_FP8:
+            # Round exactly the canonical BF16 values, including rotary dimensions.
+            dst = (
+                fp8_keys
+                + compressed_page * fp8_page_stride
+                + (within // compress_ratio) * head_dim
+            )
+            tl.store(
+                dst + half_offsets,
+                rotated_first.to(tl.bfloat16).to(tl.float8e4nv),
+                mask=half_mask,
+            )
+            tl.store(
+                dst + second_offsets,
+                rotated_second.to(tl.bfloat16).to(tl.float8e4nv),
+                mask=half_mask,
+            )
+            tl.store(
+                dst + dim_offsets,
+                norm_pass.to(tl.bfloat16).to(tl.float8e4nv),
+                mask=pass_mask,
+            )
     if STAGE_VERIFY or STAGE_DRAFT:
         # Compression has consumed the old raw/draft ring before any staged
         # value can alias it. The PDL-dependent score kernel needs neither
@@ -755,6 +781,7 @@ def qwen4_exp_qsa_compress_and_store(
     compress_ratio: int,
     compressed_token_page_size: int,
     *,
+    fp8_keys: torch.Tensor | None = None,
     sections: tuple[int, ...] | None = None,
     interleaved: bool = False,
     write_mask: torch.Tensor | None = None,
@@ -800,6 +827,8 @@ def qwen4_exp_qsa_compress_and_store(
         compress_ratio: Tokens grouped into one compressed block.
         compressed_token_page_size: Logical tokens covered by one
             compressed page.
+        fp8_keys: Optional paged E4M3 copy of the canonical BF16 keys.
+            Only completed groups are published.
         sections: Optional multimodal section sizes selecting the RoPE
             position axis per rotary half-dimension.
         interleaved: Whether multimodal sections are interleaved by axis.
@@ -837,6 +866,18 @@ def qwen4_exp_qsa_compress_and_store(
     head_dim = token_k.shape[-1]
     if rotary_dim > head_dim:
         raise ValueError("Qwen4-Exp QSA index head is narrower than the rotary dim")
+    if fp8_keys is not None and not current_platform().is_hopper_plus:
+        raise ValueError("FP8 QSA index scoring requires NVIDIA SM90 or later")
+    if fp8_keys is not None and (
+        compressed_cache.dtype != torch.bfloat16
+        or fp8_keys.dtype != torch.float8_e4m3fn
+        or fp8_keys.device != compressed_cache.device
+        or fp8_keys.shape != (*compressed_cache.shape[:2], head_dim)
+        or fp8_keys.stride()[1:] != (head_dim, 1)
+    ):
+        raise ValueError(
+            "FP8 QSA score pages must match the BF16 compressed key layout"
+        )
     query_args = (
         query,
         query_norm_weight,
@@ -948,6 +989,8 @@ def qwen4_exp_qsa_compress_and_store(
         cos_sin_cache,
         qsa_locs,
         compressed_cache,
+        fp8_keys if fp8_keys is not None else compressed_cache,
+        fp8_keys.stride(0) if fp8_keys is not None else 0,
         write_mask,
         draft_raw_cache,
         draft_logical_positions,
@@ -997,6 +1040,7 @@ def qwen4_exp_qsa_compress_and_store(
         staged_logical.stride(1) if staged_logical.ndim > 1 else 0,
         COMPRESS_RATIO=compress_ratio,
         NUM_QUERY_HEADS=int(num_query_heads),
+        WRITE_FP8=fp8_keys is not None,
         HAS_QUERY=has_query,
         HAS_WRITE_MASK=write_mask is not recent_locs,
         HAS_DRAFT=has_draft,
@@ -1606,6 +1650,7 @@ def _qwen4_exp_qsa_score_blocks_kernel(
     stride_q_n,
     stride_q_h,
     stride_q_d,
+    stride_k_page,
     stride_k_n,
     stride_k_d,
     stride_pt_b,
@@ -1652,6 +1697,8 @@ def _qwen4_exp_qsa_score_blocks_kernel(
                 mask=head_mask[:, None] & dim_mask[None, :],
                 other=0.0,
             )
+            if key_cache.dtype.element_ty == tl.float8e4nv:
+                q = q.to(tl.float8e4nv)
             for start in range(
                 tile * BLOCK_N, max_complete, tl.num_programs(1) * BLOCK_N
             ):
@@ -1664,10 +1711,10 @@ def _qwen4_exp_qsa_score_blocks_kernel(
                     mask=valid,
                     other=0,
                 ).to(tl.int64)
-                slots = pages * page_size + offsets
+                key_offsets = pages * stride_k_page + offsets * stride_k_n
                 keys = tl.load(
                     key_cache
-                    + slots[None, :] * stride_k_n
+                    + key_offsets[None, :]
                     + dim_offsets[:, None] * stride_k_d,
                     mask=valid[None, :] & dim_mask[:, None],
                     other=0.0,
@@ -1808,6 +1855,13 @@ def triton_qsa_block_scores(
 ) -> torch.Tensor:
     """Portable QSA block scoring; see ``qsa_block_scores``."""
 
+    paged_fp8 = key_cache.dtype == torch.float8_e4m3fn
+    if paged_fp8 and (
+        key_cache.ndim != 3 or key_cache.shape[1:] != (page_size, query.shape[-1])
+    ):
+        raise ValueError(
+            "FP8 QSA score keys must have shape [pages, page_size, head_dim]"
+        )
     rows = query.shape[0]
     num_blocks = page_table.shape[1] * page_size
     use_pdl = _is_nvidia and enable_pdl
@@ -1847,7 +1901,8 @@ def triton_qsa_block_scores(
         query.stride(0),
         query.stride(1),
         query.stride(2),
-        key_cache.stride(0),
+        key_cache.stride(0) if paged_fp8 else page_size * key_cache.stride(0),
+        key_cache.stride(1) if paged_fp8 else key_cache.stride(0),
         key_cache.stride(2),
         page_table.stride(0),
         logits.stride(0),
@@ -1937,6 +1992,26 @@ register_kernel(
                 key_cache=dense_tensor_format(dtype),
             )
             for dtype in (torch.bfloat16, torch.float16, torch.float32)
+        }
+    ),
+    priority=Priority.PORTABLE,
+    features=frozenset({"logits"}),
+)(triton_qsa_block_scores)
+
+register_kernel(
+    "attention",
+    "qsa_block_scores",
+    name="triton_qsa_block_scores_fp8",
+    solution="triton",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"nvidia"}), min_arch_version=ArchVersion(9, 0)
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                query=dense_tensor_format(torch.bfloat16),
+                key_cache=dense_tensor_format(torch.float8_e4m3fn),
+            )
         }
     ),
     priority=Priority.PORTABLE,

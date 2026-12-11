@@ -798,6 +798,8 @@ def _qwen4_exp_fp8_kv_recipe(
             mamba_ssm_dtype=mamba_ssm_dtype,
             mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
             enable_qsa_prefill_bf16_scratch=False,
+            decode_monokernel=False,
+            numerics="auto",
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(text_config=text_config),
