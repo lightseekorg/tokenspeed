@@ -406,15 +406,15 @@ out-of-range values fail startup.
 
 In a PD-disaggregated deployment (`--disaggregation-mode prefill` /
 `decode`), both engine roles record KV cache transfer metrics when metrics
-are enabled (`--enable-metrics --metrics-reporters prometheus`). The following
-table describes the three metrics, which all carry the `model_name` and
-`app_key` labels:
+are enabled (`--enable-metrics --metrics-reporters prometheus`). All of these
+metrics carry the `model_name` and `app_key` labels.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `tokenspeed:kv_transfer_latency_seconds` | Histogram | Wall time of one KV transfer send to a peer, recorded on the prefill node (one sample per peer per transferred chunk — per layerwise interval in layerwise mode, except an interval with nothing for that peer; buckets span 1 ms to 60 s). |
 | `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`), `waiting_for_admission` (decode never published its manifest; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`), or `waiting_for_input` (decode never received the transfer-done signal; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). |
 | `tokenspeed:kv_transfer_failures_total` | Counter | Transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss (heartbeat) on the decode node. Timeouts are counted separately. |
+| `tokenspeed:decode_kv_timeout_releases_total` | Counter | Decode rooms the replica agreed to release on timeout without confirming that remote writes had stopped. The replica leader counts each room once by `protocol`. Retirement after receiving all cancellation acknowledgments is excluded. A late write could overwrite reused KV. |
 
 Every prefill server states its policy ([P/D admission](pd-transport.md#pd-admission)) in
 what it registers with the bootstrap server (`decode_allocation_policy`,

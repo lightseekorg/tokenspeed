@@ -254,6 +254,211 @@ fn extra_decode(
 }
 
 #[test]
+fn prefill_shutdown_releases_the_final_layerwise_chunk_waiting_for_metadata() {
+    use std::sync::{
+        atomic::{AtomicI64, Ordering},
+        mpsc::RecvTimeoutError,
+    };
+
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0; BYTES];
+    let steps = AtomicI64::new(0);
+    let mut pair = pair_on_port_with_metrics(
+        library.path().to_owned(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+        Some(steps.as_ptr() as usize),
+        0,
+        "early",
+        Some(library.retirement_metrics()),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "shutdown-without-metadata";
+    pair.prefill.register(rid, &pair.bootstrap).unwrap();
+    pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.prefill_outbox
+        .arm_layerwise(&prompt_forward(rid))
+        .unwrap();
+    steps.store(2, Ordering::Release);
+    // The send counter covers both real writes. Only the final bootstrap
+    // token is missing, and its producer will never submit a remote decode.
+    let timeout = Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
+    let bytes = PAGES.iter().map(|pages| pages.len()).sum::<usize>() as f64;
+    while library.transferred_bytes() < bytes {
+        assert!(
+            Instant::now() < deadline,
+            "the final layerwise write never completed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
+    let completion = pair.prefill.shutdown_completion();
+    let (prefill, outbox) = (pair.prefill, pair.prefill_outbox);
+    let close = thread::spawn(move || {
+        drop(outbox);
+        drop(prefill);
+    });
+    assert_eq!(
+        completion.recv_timeout(timeout),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    close.join().unwrap();
+    assert!(landed(&destination, &source));
+}
+
+#[test]
+fn prefill_shutdown_waits_for_the_native_write_and_destructor_to_return() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0; BYTES];
+    let mut pair = pair(
+        library.path().to_owned(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "shutdown-in-flight";
+    pair.prefill.register(rid, &pair.bootstrap).unwrap();
+    pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+
+    let timeout = Duration::from_secs(5);
+    let completion = pair.prefill.shutdown_completion();
+    library.block_writes();
+    pair.send(rid, 17, vec![]).unwrap();
+    let write_entered = library.wait_write_entered(timeout);
+    library.block_destroy();
+    let (prefill, outbox) = (pair.prefill, pair.prefill_outbox);
+    let (closing, started) = mpsc::channel();
+    let close = thread::spawn(move || {
+        drop(outbox);
+        closing.send(()).unwrap();
+        drop(prefill);
+    });
+    started.recv().unwrap();
+    let while_writing = completion.recv_timeout(Duration::from_millis(50));
+    library.release_writes();
+    let destroy_entered = library.wait_destroy_entered(timeout);
+    let while_destroying = completion.recv_timeout(Duration::from_millis(50));
+    library.release_destroy();
+    let after_native_return = completion.recv_timeout(timeout);
+    close.join().unwrap();
+
+    assert!(write_entered);
+    assert_eq!(while_writing, Err(RecvTimeoutError::Timeout));
+    assert!(destroy_entered);
+    assert_eq!(while_destroying, Err(RecvTimeoutError::Timeout));
+    assert_eq!(after_native_return, Err(RecvTimeoutError::Disconnected));
+    let first_page = PAGES[0].start;
+    assert_eq!(destination[first_page], source[first_page]);
+}
+
+#[test]
+fn a_failed_write_to_one_decode_preserves_other_destinations_on_the_same_prefill() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let damaged = vec![0u8; BYTES];
+    let healthy = vec![0u8; BYTES];
+    let mut pair = pair(
+        library.path().to_owned(),
+        &source,
+        &damaged[..PAGES[0].end],
+        Duration::from_secs(60),
+    );
+    let (mut mesh, group) = single_rank();
+    // The backend copies the first layer, then fails on the unregistered
+    // second layer. The same P remains available to an independent D.
+    let rid = "partial";
+    pair.prefill.register(rid, &pair.bootstrap).unwrap();
+    pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    library.block_writes();
+    pair.send(rid, 11, vec![]).unwrap();
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    assert!(pair.prefill.poll(&mut mesh, &group).unwrap().is_empty());
+    assert!(pair.prefill_outbox.release_registration().is_err());
+    library.release_writes();
+    expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
+    assert!(!pair.prefill.has_in_flight() && !pair.decode.has_in_flight());
+    assert_eq!(damaged[PAGES[0].clone()], source[PAGES[0].clone()]);
+    assert!(damaged[PAGES[1].clone()].iter().all(|&b| b == 0));
+    let (another, another_outbox) = extra_decode(&library, &healthy, Duration::from_secs(60));
+    let _failed_decode = std::mem::replace(&mut pair.decode, another);
+    let _failed_outbox = std::mem::replace(&mut pair.decode_outbox, another_outbox);
+    transfer_one(&mut pair, "healthy-destination", 9001, &mut mesh, &group);
+    assert!(landed(&healthy, &source));
+    pair.prefill_outbox.release_registration().unwrap();
+}
+
+#[test]
+fn a_write_error_does_not_reject_the_next_room_on_the_same_decode_cache() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0; BYTES];
+    let mut pair = pair(
+        library.path().to_owned(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+    );
+    let (mut mesh, group) = single_rank();
+    let rid = "failed-room";
+    pair.prefill.register(rid, &pair.bootstrap).unwrap();
+    pair.decode.register(rid, &pair.bootstrap).unwrap();
+    assert_eq!(
+        next_event(&mut pair.decode, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    pair.admit(rid);
+    assert_eq!(
+        next_event(&mut pair.prefill, &mut mesh, &group),
+        PdEvent::Bootstrapped(rid.into())
+    );
+    let identity = (pair.decode.session_id(), pair.decode.cache_id());
+    library.fail_writes_to(&identity.0);
+    pair.send(rid, 17, Vec::new()).unwrap();
+    expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
+    expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
+    assert!(destination.iter().all(|byte| *byte == 0));
+    library.fail_writes_to("");
+    transfer_one(&mut pair, "next-room", 9002, &mut mesh, &group);
+    assert_eq!((pair.decode.session_id(), pair.decode.cache_id()), identity);
+    assert!(landed(&destination, &source));
+}
+
+#[test]
 fn decode_queue_wait_is_bounded_by_waiting_timeout() {
     let library = native::NativeLibrary::new();
     let source = pattern();

@@ -41,7 +41,7 @@ def _owned_replay(records, row_slots, generations, valid, slot, C, S):
 
 
 @triton.jit(
-    do_not_specialize=["C", "B", "S", "N", "T", "MAX_HISTORY"],
+    do_not_specialize=["C", "B", "S", "N", "T"],
     do_not_specialize_on_alignment=["input_slots"],
 )
 def pending_metadata(
@@ -73,12 +73,10 @@ def pending_metadata(
     S,
     N,
     T,
-    MAX_HISTORY,
     L: tl.constexpr,
     LB: tl.constexpr,
     OP: tl.constexpr,
     BLOCK: tl.constexpr,
-    RETAIN_HISTORY: tl.constexpr,
 ):
     if OP == 0:
         offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -104,12 +102,9 @@ def pending_metadata(
         usable &= tl.load(valid + tl.maximum(code, 0))
         usable &= tl.load(generations + tl.maximum(code, 0)) == tl.load(record)
         usable &= tl.load(record + 2) == tl.load(input_frontier + slot)
-        if RETAIN_HISTORY:
-            usable &= tl.load(steps + tl.maximum(code, 0)) <= MAX_HISTORY
-        else:
-            # At verify time each layer can use the same matched prefix.
-            length = tl.load(steps + tl.maximum(code, 0), usable, 0)
-            tl.store(current_steps + row, length)
+        # At verify time each layer can use the same matched prefix.
+        length = tl.load(steps + tl.maximum(code, 0), usable, 0)
+        tl.store(current_steps + row, length)
         tl.store(slots + row, slot)
         tl.store(rows + row, tl.where(usable, code, -1).to(tl.int32))
         if live:
@@ -160,10 +155,7 @@ def pending_metadata(
         current_bank = tl.load(bank).to(tl.int64)
         new_code = current_bank * C + row
         old_code = tl.load(rows + row).to(tl.int64)
-        length = count
-        if RETAIN_HISTORY:
-            length += tl.load(steps + old_code, old_code >= 0, 0)
-        defer = live & (length > 0) & ~tl.load(current_stopped + row) & same_pages
+        defer = live & (count > 0) & ~tl.load(current_stopped + row) & same_pages
         if old_code >= 0:
             if tl.load(consumed + old_code):
                 tl.store(valid + old_code, False)
@@ -175,21 +167,21 @@ def pending_metadata(
             tl.store(record + 2, tl.load(current_frontier + row).to(tl.int64) + count)
         tl.store(row_slots + new_code, slot)
         tl.store(generations + new_code, generation)
-        tl.store(steps + new_code, length)
+        tl.store(steps + new_code, count)
         tl.store(valid + new_code, defer)
         tl.store(
             pages + (current_bank * L + layer.to(tl.int64)) * C + row,
             destination,
             layer < L,
         )
-        tl.store(current_steps + row, length)
+        tl.store(current_steps + row, count)
         tl.store(
             immediate + row,
-            live & ~defer & ((length > 0) | needs_copy) & (current_bank == 0),
+            live & ~defer & ((count > 0) | needs_copy) & (current_bank == 0),
         )
         tl.store(
             immediate + C + row,
-            live & ~defer & ((length > 0) | needs_copy) & (current_bank == 1),
+            live & ~defer & ((count > 0) | needs_copy) & (current_bank == 1),
         )
     elif OP == 7:
         # Each bank compacts its selected requests directly from the slot list.

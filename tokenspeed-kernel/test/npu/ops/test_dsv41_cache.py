@@ -69,6 +69,37 @@ def test_page_planar_round_trip(fmt, dim, data_bytes):
     torch.testing.assert_close(read.cpu(), decoded.bfloat16(), rtol=0, atol=0)
 
 
+def test_packed_decode_graph_replays_changed_prefixes():
+    seq = torch.tensor([12, 31], device="npu", dtype=torch.int32)
+    pools = torch.tensor([17, 5], device="npu", dtype=torch.int64)
+    starts = torch.tensor([0, 2, 5], device="npu", dtype=torch.int32)
+    outputs = tuple(
+        torch.empty(n, device="npu", dtype=torch.int64) for n in (8, 8, 2, 2)
+    )
+
+    def prepare():
+        dsv41.decode_rows(seq, pools, *outputs, 2, 0, 4, query_start_loc=starts)
+
+    prepare()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        prepare()
+    for boundaries, positions, requests, lengths in (
+        ([0, 2, 5], [8, 9, 27, 28, 29], [0, 0, 1, 1, 1], [10, 30]),
+        ([0, 1, 4], [8, 27, 28, 29], [0, 1, 1, 1], [9, 30]),
+    ):
+        starts.copy_(torch.tensor(boundaries, dtype=starts.dtype))
+        graph.replay()
+        padding = [-1] * (8 - len(positions))
+        expected = (positions + padding, requests + padding, lengths, [17, 5])
+        for got, want in zip(outputs, expected, strict=True):
+            assert got.tolist() == want
+
+    starts.copy_(torch.tensor([0, 5, 7], dtype=starts.dtype))
+    with pytest.raises(ValueError, match="packed query intervals"):
+        prepare()
+
+
 def test_packed_decode_positions_and_window():
     def tensor(values):
         return torch.tensor(values, dtype=torch.int32, device="npu")
@@ -94,6 +125,7 @@ def test_packed_decode_positions_and_window():
     write_slots = torch.empty_like(positions, dtype=torch.int64)
     read_slots = torch.empty((4, 128), device="npu", dtype=torch.int32)
     read_lens = torch.empty_like(positions)
+    rope_positions = torch.empty_like(positions, dtype=torch.int32)
     dsv41.decode_window(
         positions,
         requests,
@@ -102,10 +134,219 @@ def test_packed_decode_positions_and_window():
         read_lens,
         tensor([[1], [2], [0]]),
         3,
+        rope_positions=rope_positions,
     )
     assert write_slots.tolist() == [71, 129, 130, -1]
+    assert rope_positions.tolist() == [7, 1, 2, 0]
     assert read_lens.tolist() == [8, 2, 3, 0]
     assert read_slots[0, :9].tolist() == list(range(64, 72)) + [-1]
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_decode_head_window_graph_replay(width):
+    # Change the active rows, sequence lengths and table between graph replays.
+    bs = 23
+    n = bs * width
+    seq = torch.arange(20, dtype=torch.int32) * 7 + 1
+    pools = torch.arange(20, dtype=torch.int64).flip(0)
+    source = torch.tensor([[1, 3, 0], [2, 4, 5], [4, 0, 3]], dtype=torch.int32)
+    source = source.repeat(7, 1)[:20]
+    seq_device, pools_device, source_device = (t.npu() for t in (seq, pools, source))
+
+    def buffers(device):
+        def buf(shape, dtype):
+            return torch.full(shape, 777, device=device, dtype=dtype)
+
+        return (
+            buf((bs, 5), torch.int32),
+            buf((n,), torch.int64),
+            buf((n,), torch.int32),
+            buf((bs,), torch.int32),
+            buf((bs,), torch.int64),
+            buf((n,), torch.int64),
+            buf((n, 128), torch.int32),
+            buf((n,), torch.int32),
+            buf((n,), torch.int32),
+            buf((n,), torch.bool),
+            *(buf((n,), torch.int64) for _ in range(5)),
+        )
+
+    def refresh(out, src, seq_lens, pool):
+        from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+            copy_page_table,
+        )
+
+        table, pos, req, lengths, ids, writes, reads, lens, rope, *comp = out
+        copy_page_table(src, table, live_rows=20)
+        plan = dsv41.DecodeAddressOutputs(
+            swa_table=table,
+            swa_pages=5,
+            swa_write=writes,
+            swa_read=reads,
+            swa_lens=lens,
+            rope_positions=rope,
+            tail_table=src,
+            tail_pages=5,
+            compressor=tuple(comp),
+        )
+        dsv41.decode_rows(
+            seq_lens,
+            pool,
+            pos,
+            req,
+            lengths,
+            ids,
+            20,
+            1,
+            width,
+            query_start_loc=None,
+            cache_addresses=plan,
+        )
+
+    expected, actual = buffers("cpu"), buffers("npu")
+    refresh(actual, source_device, seq_device, pools_device)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        refresh(actual, source_device, seq_device, pools_device)
+    for _ in range(3):
+        for buf in actual:
+            buf.fill_(777)
+        refresh(expected, source, seq, pools)
+        graph.replay()
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+        seq.add_(64)
+        source.copy_(source.roll(1, dims=0))
+        seq_device.copy_(seq)
+        source_device.copy_(source)
+
+
+def test_decode_head_packed_predecessors_and_trailing_padding():
+    width, bs, n = 5, 8, 22
+    boundaries = torch.tensor([0, 2, 7, 10, 14, 19, 20, 20, 20], dtype=torch.int32)
+    lengths = torch.tensor([5, 8, 31, 32, 72, 130], dtype=torch.int32)
+    pool_ids = torch.tensor([3, 2, 7, 1, 0, 5], dtype=torch.int64)
+    table = torch.arange(65, dtype=torch.int32).repeat(bs, 1)
+
+    def prepare(device):
+        def integers(size):
+            return torch.full((size,), 777, device=device, dtype=torch.int64)
+
+        coords = (integers(n), integers(n), integers(bs), integers(bs))
+        compressor = (
+            torch.empty(n, dtype=torch.bool, device=device),
+            *(integers(n) for _ in range(5)),
+        )
+        reads = torch.empty((n, 128), dtype=torch.int32, device=device)
+        plan = dsv41.DecodeAddressOutputs(
+            swa_table=table[:, ::2].to(device),
+            swa_pages=5,
+            swa_write=integers(n),
+            swa_read=reads,
+            swa_lens=integers(n),
+            rope_positions=torch.empty(n, dtype=torch.int32, device=device),
+            tail_table=table.to(device),
+            tail_pages=64,
+            compressor=compressor,
+        )
+        dsv41.decode_rows(
+            lengths.to(device),
+            pool_ids.to(device),
+            *coords,
+            6,
+            0,
+            width,
+            query_start_loc=boundaries.to(device),
+            cache_addresses=plan,
+        )
+        return (
+            *coords,
+            *compressor,
+            reads,
+            plan.swa_write,
+            plan.swa_lens,
+            plan.rope_positions,
+        )
+
+    for actual, expected in zip(prepare("npu"), prepare("cpu"), strict=True):
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_decode_ordered_request_ids_are_narrowed_in_paged_schedule(id_dtype):
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _paged_mqa_inputs,
+    )
+
+    table = torch.tensor([[2], [2], [-1], [4], [0]], dtype=torch.int32, device="npu")
+    lens = torch.tensor([17, 18, 0, 1, 0], dtype=torch.int32, device="npu")
+    ids = torch.tensor([3, 3, -1, 11, -1], dtype=id_dtype, device="npu")
+    meta = dsv41.new_index_metadata(table, lens, ids, history_rows=None)
+    safe, ends, scheduled = _paged_mqa_inputs(table, lens, 5, meta.source.acquire()[2])
+    torch.testing.assert_close(safe.cpu(), table.cpu().clamp_min(0), rtol=0, atol=0)
+    torch.testing.assert_close(ends.cpu(), lens.cpu(), rtol=0, atol=0)
+    first_pad = torch.iinfo(torch.int32).min
+    assert scheduled.dtype == torch.int32
+    assert scheduled.tolist() == [3, 3, first_pad + 2, 11, first_pad + 4]
+
+
+@pytest.mark.parametrize("width", [0, 5, 2049, 16385])
+def test_decode_head_index_selection_table(width):
+    # Repeated, reordered, null and padded request rows with a strided page map.
+    source = torch.arange(3 * (2 * width + 1), dtype=torch.int32).view(3, -1)
+    source[1, 1::4] = -7
+    requests = torch.tensor([1, 0, 1, -1, 3, 2, 0], dtype=torch.int32)
+    positions = torch.tensor([3, 0, 7, -1, 4, 1, 31], dtype=torch.int64)
+    for ratio in (1, 2):
+
+        def select(device):
+            t = source.to(device)[:, 1::2]
+            return dsv41.selection_table(
+                positions.to(device), requests.to(device), t, ratio
+            )
+
+        for actual, expected in zip(select("npu"), select("cpu"), strict=True):
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+def test_decode_head_strided_views_and_page_table_shrink():
+    from tokenspeed_kernel.ops.attention.mla._triton.page_table import copy_page_table
+
+    # Unaligned, non-unit row strides and sentinels expose writes outside a view.
+    table = torch.arange(7 * 13, dtype=torch.int32).view(7, 13)
+    expected = torch.full((9, 19), -77, dtype=torch.int32)
+    actual = expected.npu()
+    source = table.npu()
+    for rows, cols in ((7, 12), (3, 5), (0, 0)):
+        copy_page_table(table[:, 1 : 1 + cols], expected[:, 1:17], rows)
+        copy_page_table(source[:, 1 : 1 + cols], actual[:, 1:17], rows)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    def make(device):
+        def buf(shape):
+            return torch.full(shape, -77, dtype=torch.int64, device=device)
+
+        return buf((16,)), buf((8, 259)), buf((16,))
+
+    pos = torch.tensor([-1, 0, 1, 63, 64, 125, 129, 192], dtype=torch.int64)
+    req = torch.tensor([0, 2, 3, 5, 7, 3, 6, 1], dtype=torch.int32)
+    for dev in ("cpu", "npu"):
+        w, r, l = make(dev)
+        dsv41.decode_window(
+            pos.to(dev),
+            req.to(dev),
+            w[::2],
+            r[:, 1:257:2],
+            l[1::2],
+            table.to(dev),
+            74,
+        )
+        if dev == "cpu":
+            ref = (w, r, l)
+        else:
+            for got, want in zip((w, r, l), ref, strict=True):
+                torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -218,6 +459,62 @@ def test_index_rejects_capacities_outside_shared_contract(topk, candidate_topk):
         )
 
 
+@pytest.mark.parametrize("mode", ["full", "candidate_source", "reindex"])
+def test_decode_topk_graph_replay_reads_current_window(mode):
+    pytest.importorskip("deep_gemm")
+    pytest.importorskip("deep_select")
+    cache = torch.zeros((2, 64, 68), dtype=torch.uint8, device="npu")
+    ids = torch.arange(128)
+    keys = (ids[None, :] <= ids[:, None]).bfloat16().npu()
+    dsv41.cache_scatter(keys, cache, ids.npu(), "index")
+    table = torch.tensor([[0, -1, 1]], dtype=torch.int32, device="npu")
+    visible = torch.full((1,), 132, dtype=torch.int32, device="npu")
+    candidates = (
+        torch.tensor([[16, 8, 0, 16, -1]], dtype=torch.int32, device="npu")
+        if mode == "reindex"
+        else None
+    )
+    q = torch.ones((1, 32, 128), dtype=torch.bfloat16, device="npu")
+    weights = torch.ones((1, 32), dtype=torch.bfloat16, device="npu")
+
+    def select():
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            candidates,
+            4,
+            2 if mode == "candidate_source" else 0,
+            8,
+            1,
+            64,
+            process_group=None,
+            out=None,
+            solution="deep_gemm",
+        )
+
+    select()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        rows, counts, blocks, block_counts = select()
+    for end, expected_rows, expected_blocks in [
+        (132, [128, 129, 130, 131], [7, 16]),
+        (0, [], []),
+        (2, [0, 1], [0]),
+    ]:
+        visible.fill_(end)
+        graph.replay()
+        assert counts.item() == len(expected_rows)
+        assert rows.tolist() == [expected_rows + [-1] * (4 - len(expected_rows))]
+        if mode == "candidate_source":
+            assert block_counts.item() == len(expected_blocks)
+            assert blocks.tolist() == [
+                expected_blocks + [-1] * (2 - len(expected_blocks))
+            ]
+
+
 def test_native_topk_reads_only_visible_scores():
     pytest.importorskip("deep_select")
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
@@ -264,7 +561,7 @@ def test_native_topk_reads_only_visible_scores():
 
 def test_candidate_scores_preserve_nans_holes_and_partial_blocks():
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
-        _mask_and_reduce_index_blocks,
+        _mask_unselectable_pages,
         _prepare_candidate_blocks,
     )
     from utils import assert_no_triton_compile
@@ -282,7 +579,7 @@ def test_candidate_scores_preserve_nans_holes_and_partial_blocks():
     maxima, counts = _prepare_candidate_blocks(
         device_logits, ends.npu(), table.npu(), 1, 64
     )
-    with assert_no_triton_compile(_mask_and_reduce_index_blocks):
+    with assert_no_triton_compile(_mask_unselectable_pages):
         shorter = device_logits[:3, :128].contiguous()
         _prepare_candidate_blocks(shorter, ends[:3].npu(), table[:3, :2].npu(), 1, 64)
     expected_counts = (ends + 7) // 8
@@ -296,9 +593,16 @@ def test_candidate_scores_preserve_nans_holes_and_partial_blocks():
     for row, count in enumerate(expected_counts.tolist()):
         if count and expected[row, count - 1] > -torch.inf:
             expected[row, count - 1] = torch.inf
-    torch.testing.assert_close(
-        maxima.cpu()[:, : width // 8], expected, equal_nan=True, atol=0, rtol=0
-    )
+    # Only the prefix passed to DeepSelect is defined. Its end changes on
+    # replay even when the same physical score storage is reused.
+    for row, count in enumerate(expected_counts.tolist()):
+        torch.testing.assert_close(
+            maxima[row, :count].float().cpu(),
+            expected[row, :count],
+            equal_nan=True,
+            atol=0,
+            rtol=0,
+        )
 
 
 def test_dense_mask_large_row_stride():
@@ -367,6 +671,76 @@ def test_sorted_picks_compact_holes_across_query_tiles():
     check(2)
     with assert_no_triton_compile(_write_sorted_picks):
         check(11)
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 32])
+def test_full_decode_topk_replay_tracks_visible_pages_and_holes(candidate_topk):
+    pytest.importorskip("deep_select")
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _select_visible_logits,
+    )
+    from tokenspeed_kernel.ops.attention.dsv41._inputs import SelectionSlots
+
+    # The long replay must mask pages beyond the first wave of page shards.
+    pages, page_size, k = 1155, 64, 512
+    width = pages * page_size
+    n = 4
+    base = torch.full((n, width), -torch.inf, dtype=torch.bfloat16)
+    markers = [0, 7, 64, 511 * 64 + 3, 512 * 64 + 5, 1024 * 64 + 9, width - 2]
+    base[:, markers] = 1
+    base[:, -1] = torch.nan
+    table = torch.arange(1, pages + 1, dtype=torch.int32).expand(n, -1).clone()
+    table[1, 512] = -1
+    table[2, 1024] = pages + 1
+    table[3, 1] = -1
+    gpu_table, logits = table.npu(), base.npu()
+    ends = torch.zeros(n, dtype=torch.int32, device="npu")
+    positions = torch.full_like(ends, -1)
+    requests = torch.arange(n, dtype=torch.int32, device="npu")
+    out = tuple(
+        torch.empty(shape, dtype=torch.int32, device="npu")
+        for shape in ((n, k), (n,), (n, candidate_topk), (n,))
+    )
+    physical = torch.empty_like(out[0])
+    slots = SelectionSlots(physical, positions, requests, gpu_table, 2, pages + 1)
+
+    def select():
+        _select_visible_logits(
+            logits, ends, gpu_table, pages + 1, k, candidate_topk, out, slots=slots
+        )
+
+    select()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        select()
+
+    for lengths in (
+        [0, 8, 65, 7],
+        [0, width - 1, width - 1, width - 1],
+        [65, 65, 8, 0],
+    ):
+        logits.copy_(base)
+        ends.copy_(torch.tensor(lengths, dtype=torch.int32))
+        positions.copy_(ends * 2 - 1)
+        graph.replay()
+        logical_out, count_out = out[0].cpu(), out[1].cpu()
+        physical_out = physical.cpu()
+        for row, end in enumerate(lengths):
+            want = [
+                x
+                for x in markers
+                if x < end and 1 <= table[row, x // 64].item() <= pages
+            ]
+            mapped = [table[row, x // 64].item() * 64 + x % 64 for x in want]
+            assert count_out[row].item() == len(want)
+            assert logical_out[row].tolist() == want + [-1] * (k - len(want))
+            assert physical_out[row].tolist() == mapped + [-1] * (k - len(want))
+            if candidate_topk:
+                expected_blocks = sorted({index // 8 for index in want})
+                assert out[3][row].item() == len(expected_blocks)
+                assert out[2][row].tolist() == expected_blocks + [-1] * (
+                    candidate_topk - len(expected_blocks)
+                )
 
 
 def test_sorted_picks_full_row_and_candidate_widths():
@@ -485,7 +859,9 @@ def test_batched_dense_request_ranges_and_candidate_ids(chunk, topk, block_topk)
         assert actual.tolist() == reference
 
 
-@pytest.mark.parametrize("heads,prefill", [(32, False), (32, True), (64, True)])
+@pytest.mark.parametrize(
+    "heads,prefill", [(32, False), (32, True), (64, False), (64, True)]
+)
 def test_reindex_long_history_reads_current_candidate_pages(heads, prefill):
     pytest.importorskip("deep_gemm")
 
@@ -573,7 +949,8 @@ def test_reindex_long_history_reads_current_candidate_pages(heads, prefill):
     assert lens.tolist() == [0] * 4
 
 
-def test_paged_reindex_2048_blocks_to_top512():
+@pytest.mark.parametrize("prefill", [False, True])
+def test_paged_reindex_2048_blocks_to_top512(prefill):
     pytest.importorskip("deep_gemm")
     # Each request has 32K compressed rows, and selects half of its blocks.
     # All keys have the same FP4 codes. Only their UE8M0 scales differ.
@@ -611,11 +988,119 @@ def test_paged_reindex_2048_blocks_to_top512():
         None,
         None,
         "deep_gemm",
-        dsv41.new_index_metadata(table, visible, None, history_rows=(1, 1)),
+        dsv41.new_index_metadata(
+            table, visible, None, history_rows=(1, 1) if prefill else None
+        ),
     )
     expected = torch.arange(248 * 64, 264 * 64, dtype=torch.int32).reshape(n, 512)
     torch.testing.assert_close(selected.cpu(), expected, rtol=0, atol=0)
     assert counts.tolist() == [512, 512]
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 4])
+def test_prefill_full_indexer_query_tile_boundary(monkeypatch, candidate_topk):
+    pytest.importorskip("deep_select")
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm import ascend
+
+    n, width = 5, 256
+    rng = torch.Generator().manual_seed(412)
+    cache = torch.empty((4, 64, 68), dtype=torch.uint8, device="npu")
+    keys = torch.randn(width, 128, generator=rng).bfloat16().npu()
+    dsv41.cache_scatter(keys, cache, torch.arange(width, device="npu"), "index")
+    q = torch.randn(n, 32, 128, generator=rng).bfloat16().npu()
+    weights = torch.rand(n, 32, generator=rng).bfloat16().npu()
+    table = torch.tensor([[2, -1, 3, 1]], dtype=torch.int32, device="npu").expand(n, -1)
+    visible = torch.tensor([0, 73, 128, 193, 251], dtype=torch.int32, device="npu")
+
+    def select(budget):
+        monkeypatch.setattr(ascend, "INDEX_LOGIT_BYTES", budget)
+        metadata = dsv41.new_index_metadata(table, visible, None, history_rows=(n,))
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            16,
+            candidate_topk,
+            8,
+            n,
+            64,
+            None,
+            None,
+            "deep_gemm",
+            metadata,
+        )
+
+    # Two full two-row BF16 tiles and a final single row share one history.
+    tiled = select(2 * width * 2)
+    whole = select(n * width * 2)
+    for actual, expected in zip(tiled, whole, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert tiled[1].tolist() == [0, 16, 16, 16, 16]
+
+
+@pytest.mark.parametrize("reindex", [False, True])
+def test_decode_index_query_tiles_preserve_per_request_selection(reindex):
+    pytest.importorskip("deep_gemm")
+    rng = torch.Generator().manual_seed(412)
+    # 33 queries cross the old sparse tile boundary at 30 for 2,048 blocks.
+    n, pages = 33, 64
+    cache = torch.empty((pages, 64, 68), dtype=torch.uint8, device="npu")
+    keys = torch.randn(pages * 64, 128, generator=rng).bfloat16().npu()
+    dsv41.cache_scatter(keys, cache, torch.arange(pages * 64, device="npu"), "index")
+    q = torch.randn(n, 32, 128, generator=rng).bfloat16().npu()
+    weights = torch.rand(n, 32, generator=rng).bfloat16().npu()
+    table = torch.randint(pages, (n, 512), dtype=torch.int32, generator=rng)
+    table[:, 3::11] = -1
+    table = table.npu()
+    visible = torch.randint(4096, 32768, (n,), dtype=torch.int32, generator=rng)
+    visible[-3:] = torch.tensor([0, 7, 73])
+    visible = visible.npu()
+    candidates = None
+    if reindex:
+        candidates = torch.randint(0, 4096, (n, 2048), dtype=torch.int32, generator=rng)
+        candidates[:, :4] = torch.tensor([-1, 0, 0, 3])
+        candidates = candidates.npu()
+
+    def select(chunk):
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            candidates,
+            512,
+            0 if reindex else 2048,
+            8,
+            chunk,
+            64,
+            None,
+            None,
+            "deep_gemm",
+            None,
+        )
+
+    tiled = select(7)
+    whole = select(n)
+    for actual, expected in zip(whole, tiled, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert whole[1][-3].item() == 0
+    assert whole[0][-3].eq(-1).all().item()
+    assert (whole[0][-2, : whole[1][-2].item()] < 7).all().item()
+
+
+@pytest.mark.parametrize("rows", [256, 288, 543, 1024])
+def test_decode_workspace_covers_full_query_batch(rows):
+    columns = 1048640
+    keys = 2048 * 8
+    for width in (columns, keys):
+        workspace = dsv41.paged_decode_index_workspace_bytes(
+            "npu", rows, width, candidate_blocks=2048, index_row_bytes=68
+        )
+        assert workspace == max(3 * rows * width * 2, rows * keys * (68 + 32))
 
 
 @pytest.mark.parametrize("count", [0, 1, 37, 16896])
@@ -664,6 +1149,266 @@ def test_compressor_pool_reads_previous_before_tail_write(count):
     if count:
         expected_tail[1, 1] = projection[0].view(2, 512)
     torch.testing.assert_close(tail.cpu(), expected_tail, atol=0, rtol=0)
+
+
+def test_decode_index_query_packing_matches_polar_in_graph():
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import _pack_queries
+    from tokenspeed_kernel.ops.attention.dsv41._inputs import IndexQueryInput
+
+    rows, heads = 32, 32
+    gen = torch.Generator().manual_seed(1210)
+    joint = torch.randn(rows, (64 * 512) + (heads * 128), generator=gen)
+    q = joint.bfloat16().npu()[:, 64 * 512 :].view(rows, heads, 128)
+    weights = torch.randn(rows, heads, generator=gen).bfloat16().npu()
+    # E2M1 ties, signed zero and neutral scale groups in the unrotated prefix.
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0], device="npu")
+    q[0, :, :8] = midpoints
+    q[0, :, 8:16] = -midpoints
+    q[0, :, 16:32] = -0.0
+    q[0, :, 32:64] = 0
+    inv_freq = (100000.0 ** (-torch.arange(32).float() / 32)).npu()
+    angles = torch.arange(131073, device="npu", dtype=torch.float32)[:, None] * inv_freq
+    table = torch.cat((angles.cos(), angles.sin()), dim=1)
+    positions = torch.arange(rows, device="npu", dtype=torch.int64)
+    scale = (128 * 32) ** -0.5
+    query = IndexQueryInput(q, positions, table, scale)
+
+    _pack_queries(query, weights)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual, actual_weights = _pack_queries(query, weights)
+    for ids in (torch.arange(rows) + 131041, torch.tensor([-1, 0, 131072, 8] * 8)):
+        positions.copy_(ids)
+        # Decode originally forms complex exponentials for each row on device.
+        theta = positions.clamp_min(0).float()[:, None] * inv_freq
+        freqs = torch.polar(torch.ones_like(theta), theta)
+        tail = torch.view_as_complex(
+            q[..., -64:].float().contiguous().view(rows, heads, 32, 2)
+        )
+        rotated = torch.view_as_real(tail * freqs[:, None, :]).flatten(-2).bfloat16()
+        expected, expected_weights = _pack_queries(
+            torch.cat((q[..., :64], rotated), dim=-1), weights * scale
+        )
+        graph.replay()
+        for result, reference in zip(
+            (*actual, actual_weights), (*expected, expected_weights), strict=True
+        ):
+            torch.testing.assert_close(result.cpu(), reference.cpu(), atol=0, rtol=0)
+
+
+def test_paged_mqa_input_metadata_follows_graph_replay():
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _paged_mqa_inputs,
+    )
+
+    rows, pages, physical_pages = 4, 515, 17
+    table = torch.zeros((rows, pages * 2), dtype=torch.int64, device="npu")[:, ::2]
+    lengths = torch.zeros(rows * 2, dtype=torch.int64, device="npu")[::2]
+    _paged_mqa_inputs(table, lengths, physical_pages)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        safe, ends, requests = _paged_mqa_inputs(table, lengths, physical_pages)
+    for shift in (0, 13):
+        raw = (torch.arange(rows * pages).view(rows, pages) + shift) % 23 - 2
+        raw[0, -1] = 1 << 33
+        lens = torch.tensor([-17, 9 + shift, pages * 64 - 1, 1 << 34])
+        table.copy_(raw)
+        lengths.copy_(lens)
+        graph.replay()
+        expected = raw.masked_fill((raw < 0) | (raw >= physical_pages), 0).int()
+        torch.testing.assert_close(safe.cpu(), expected)
+        torch.testing.assert_close(ends.cpu(), lens.clamp(0, pages * 64).int())
+        torch.testing.assert_close(
+            requests.cpu(), torch.arange(rows, dtype=torch.int32)
+        )
+
+
+def test_paged_full_decode_rejects_unsupported_deepselect_width():
+    pytest.importorskip("deep_gemm")
+    # The column limit must be rejected before allocating huge logits.
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _DEEPSELECT_COLUMN_LIMIT,
+    )
+
+    pages = _DEEPSELECT_COLUMN_LIMIT // 64
+    q = torch.zeros(1, 32, 128, device="npu", dtype=torch.bfloat16)
+    weights = torch.ones(1, 32, device="npu", dtype=torch.bfloat16)
+    cache = torch.zeros(1, 64, 68, device="npu", dtype=torch.uint8)
+    table = torch.zeros(1, pages, device="npu", dtype=torch.int32)
+    lens = torch.ones(1, device="npu", dtype=torch.int32)
+    with pytest.raises(ValueError, match="logit columns per query"):
+        dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            lens,
+            None,
+            512,
+            0,
+            8,
+            1,
+            64,
+            None,
+            None,
+            "deep_gemm",
+            None,
+        )
+
+
+def test_paged_full_mqa_shared_queries_match_singletons_on_replay():
+    pytest.importorskip("deep_gemm")
+    pytest.importorskip("deep_select")
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _paged_mqa_inputs,
+    )
+
+    rows, pages, physical = 8, 48, 65
+    rng = torch.Generator().manual_seed(12085)
+    q = torch.randn(rows, 32, 128, generator=rng).bfloat16().npu()
+    weights = torch.randn(rows, 32, generator=rng).bfloat16().npu()
+    packed = torch.randint(256, (physical, 64 * 68), generator=rng, dtype=torch.uint8)
+    packed[:, 64 * 64 :] = 126
+    cache = packed.view(physical, 64, 68).npu()
+    table = torch.zeros((rows, pages), dtype=torch.int32, device="npu")
+    ends = torch.zeros(rows, dtype=torch.int32, device="npu")
+    ids = torch.zeros_like(ends)
+
+    def select(group):
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            ends,
+            None,
+            512,
+            0,
+            8,
+            rows,
+            64,
+            None,
+            None,
+            "deep_gemm",
+            dsv41.new_index_metadata(table, ends, group, history_rows=None),
+        )[:2]
+
+    select(ids)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        selected, counts = select(ids)
+        _, _, scheduled = _paged_mqa_inputs(table, ends, physical, ids)
+
+    layouts = [
+        ([7, 7, 7, 7, 2, 2, 2, 2], [510, 511, 512, 513, 1800, 1801, 1802, 0]),
+        ([5, 5, 3, 3, 3, 0, 0, 0], [0, 1, 2001, 2002, 2003, 64, 65, 66]),
+        ([1, 0, 3, 2, 7, 4, 9, 5], [10, 0, 1030, 1024, 8, 0, 1025, 1024]),
+    ]
+    for request_ids, lengths in layouts:
+        req = torch.tensor(request_ids, dtype=torch.int32)
+        lens = torch.tensor(lengths, dtype=torch.int32)
+        # Each request owns a single row of page addresses, including holes.
+        page = (req[:, None] * 7 + torch.arange(pages)[None, :]) % physical
+        page[:, 9] = -1
+        page[:, 10] = physical
+        table.copy_(page)
+        ends.copy_(lens)
+        ids.copy_(req)
+        graph.replay()
+        ref_selected, ref_counts = select(None)
+        torch.testing.assert_close(selected.cpu(), ref_selected.cpu(), atol=0, rtol=0)
+        torch.testing.assert_close(counts.cpu(), ref_counts.cpu(), atol=0, rtol=0)
+        padding = torch.iinfo(torch.int32).min + torch.arange(rows, dtype=torch.int32)
+        torch.testing.assert_close(scheduled.cpu(), torch.where(lens > 0, req, padding))
+
+
+def test_paged_mqa_metadata_table_strides_and_query_counts():
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _paged_mqa_inputs,
+        _prepare_paged_mqa_inputs,
+    )
+    from utils import assert_no_triton_compile
+
+    lengths = torch.arange(32, dtype=torch.int32, device="npu")
+    table = torch.tensor([[2, -1, 7, 3, 1]], dtype=torch.int32, device="npu")
+    _paged_mqa_inputs(table.expand(32, -1), lengths, 7)
+    with assert_no_triton_compile(_prepare_paged_mqa_inputs):
+        for rows, pages in ((1, 3), (15, 5), (31, 4)):
+            safe, _, _ = _paged_mqa_inputs(
+                table[:, :pages].expand(rows, -1), lengths[:rows], 7
+            )
+            want = torch.tensor([[2, 0, 0, 3, 1]], dtype=torch.int32)
+            torch.testing.assert_close(safe.cpu(), want[:, :pages].expand(rows, -1))
+
+    # Access only two cells at either end of a table whose row offset exceeds int32.
+    wide = torch.empty_strided((2, 2), (2**31 + 32, 1), dtype=torch.int32, device="npu")
+    wide[0].copy_(torch.tensor([3, -1], dtype=torch.int32))
+    wide[1].copy_(torch.tensor([4, 9], dtype=torch.int32))
+    safe, _, _ = _paged_mqa_inputs(wide, lengths[:2], 7)
+    torch.testing.assert_close(
+        safe.cpu(), torch.tensor([[3, 0], [4, 0]], dtype=torch.int32)
+    )
+
+
+def test_decode_key_writes_match_polar_on_graph_replay():
+    rows = 32
+    gen = torch.Generator().manual_seed(2468)
+    pos = torch.arange(rows, dtype=torch.int64, device="npu")
+    slots = pos.clone()
+    inv_freq = (100000.0 ** (-torch.arange(32).float() / 32)).npu()
+    angles = torch.arange(131073, device="npu").float()[:, None] * inv_freq
+    table = torch.cat((angles.cos(), angles.sin()), dim=1)
+    weight = torch.randn(128, generator=gen).bfloat16().npu()
+    main = torch.randn(rows, 512, generator=gen).bfloat16().npu()
+    index = torch.randn(rows, 128, generator=gen).bfloat16().npu()
+    main_cache = torch.full((3, 64, 288), 193, dtype=torch.uint8, device="npu")
+    index_cache = torch.full((3, 64, 68), 193, dtype=torch.uint8, device="npu")
+    expected_main = main_cache.clone()
+    expected_index = index_cache.clone()
+
+    def write_keys():
+        dsv41.global_rope_scatter(main, pos, table, main_cache, slots)
+        dsv41.index_key_norm_rope_scatter(
+            index, weight, pos, table, 1e-6, index_cache, slots
+        )
+
+    write_keys()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        write_keys()
+    main_cache.fill_(193)
+    index_cache.fill_(193)
+    for offset in (0, 131041):
+        pos.copy_(torch.arange(rows) + offset)
+        pos[::7] = -1
+        slots.copy_(torch.arange(rows) * 3 + (offset % 64))
+        slots[::5] = -1
+        theta = pos.clamp_min(0).float()[:, None] * inv_freq
+        coeff = torch.polar(torch.ones_like(theta), theta)
+        norm_index = index.float()
+        norm_index = (
+            weight.float()
+            * (
+                norm_index
+                * torch.rsqrt(norm_index.square().mean(-1, keepdim=True) + 1e-6)
+            )
+        ).bfloat16()
+        for x, cache, fmt in (
+            (main, expected_main, "global"),
+            (norm_index, expected_index, "index"),
+        ):
+            pairs = torch.view_as_complex(
+                x[:, -64:].float().contiguous().view(rows, 32, 2)
+            )
+            tail = torch.view_as_real(pairs * coeff).flatten(-2).bfloat16()
+            dsv41.cache_scatter(torch.cat((x[:, :-64], tail), dim=1), cache, slots, fmt)
+        graph.replay()
+        torch.testing.assert_close(
+            main_cache.cpu(), expected_main.cpu(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            index_cache.cpu(), expected_index.cpu(), rtol=0, atol=0
+        )
 
 
 def test_full_indexer_fused_rope_and_cache_outputs():
@@ -981,3 +1726,161 @@ def test_batched_global_history_writes_partial_pages_and_holes(padded):
     torch.testing.assert_close(
         out.cpu().view(torch.int16), expected.cpu().view(torch.int16), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_full_paged_select_overwrites_poisoned_output(ratio):
+    pytest.importorskip("deep_select")
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        _select_visible_logits,
+    )
+    from tokenspeed_kernel.ops.attention.dsv41._inputs import SelectionSlots
+
+    n, k, pages = 4, 512, 12
+    width = pages * 64
+    scores = torch.full((n, width), -torch.inf, dtype=torch.bfloat16)
+    scores[0, :k] = 1
+    scores[0, k - 1] = torch.inf
+    scores[1:, [0, 63, 64, 129, 287, 383, 510, 511, 512]] = 1
+    scores[1, 64:128] = torch.nan  # Invalid index page inside the visible range.
+    scores[:, -1] = torch.nan  # Outside every visible range.
+    index_table = torch.arange(pages, dtype=torch.int32).expand(n, -1).clone()
+    index_table[1, 1] = -1
+    index_table[2, 4] = pages
+    owner_table = torch.tensor(
+        [[1, 0, 3, 5, 2, 1, 4, 2, 3, 1, 4, 2], [3, 4, 1, 2, 1, 0, 4, 5, 1, 2, 1, 2]],
+        dtype=torch.int32,
+    )
+    request = [0, 1, 2, 0]
+    position = [303 * ratio - 1, 650 * ratio - 1, width * ratio - 1, -1]
+    ends = torch.zeros(n, dtype=torch.int32, device="npu")
+    logits, table = scores.npu(), index_table.npu()
+    out = tuple(
+        torch.empty(shape, dtype=torch.int32, device="npu")
+        for shape in ((n, k), (n,), (n, 0), (n,))
+    )
+    mapped = torch.empty_like(out[0])
+    slots = SelectionSlots(
+        mapped,
+        torch.tensor(position, device="npu"),
+        torch.tensor(request, device="npu"),
+        owner_table.npu(),
+        ratio,
+        5,
+    )
+
+    def select():
+        _select_visible_logits(logits, ends, table, pages, k, 0, out, slots=slots)
+
+    select()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        select()
+    for lengths in ([0, 2, 130, 8], [width - 1] * 4, [0, 23, 11, 0]):
+        for tensor in (*out, mapped):
+            tensor.fill_(97)
+        logits.copy_(scores)
+        ends.copy_(torch.tensor(lengths, dtype=torch.int32))
+        graph.replay()
+        assert out[3].tolist() == [0] * n
+        for i, end in enumerate(lengths):
+            ids = [
+                j
+                for j in range(end)
+                if 0 <= index_table[i, j // 64] < pages and scores[i, j] > -torch.inf
+            ]
+            expected_slots = []
+            for j in ids:
+                page = (
+                    owner_table[request[i], j // 64]
+                    if request[i] < len(owner_table)
+                    else -1
+                )
+                expected_slots.append(
+                    int(page) * 64 + j % 64
+                    if j < (position[i] + 1) // ratio and 1 <= page < 5
+                    else -1
+                )
+            padding = [-1] * (k - len(ids))
+            assert out[0][i].tolist() == ids + padding
+            assert out[1][i].item() == len(ids)
+            assert mapped[i].tolist() == expected_slots + padding
+
+
+def test_reindex_shared_keys_follow_graph_replay():
+    # A later layer uses the same owner's keys, but new Q and a new head mix.
+    # Each replay may replace the paged history and the candidate source's output.
+    n, blocks = 4, 120
+    rng = torch.Generator().manual_seed(1729)
+    cache = torch.empty((17, 64, 68), dtype=torch.uint8, device="npu")
+    second_cache = torch.empty_like(cache)
+    slots = torch.arange(17 * 64, device="npu")
+    table = torch.arange(16, dtype=torch.int32, device="npu").repeat(n, 1)
+    lengths = torch.tensor([1024, 955, 735, 0], dtype=torch.int32, device="npu")
+    candidates = torch.arange(blocks, dtype=torch.int32, device="npu").repeat(n, 1)
+    alternate = candidates.flip([1]).contiguous()
+    queries = [
+        torch.randn(n, 32, 128, generator=rng).bfloat16().npu() for _ in range(4)
+    ]
+    weights = [torch.randn(n, 32, generator=rng).bfloat16().npu() for _ in queries]
+
+    def write_keys():
+        for owner in (cache, second_cache):
+            keys = torch.randn(17 * 64, 128, generator=rng).bfloat16().npu()
+            dsv41.cache_scatter(keys, owner, slots, "index")
+
+    def select(bound):
+        meta = dsv41.new_index_metadata(
+            table, lengths, None, history_rows=None, immutable_index_k=bound
+        )
+        if bound is not None:
+            meta.bind_immutable_index_k(second_cache)
+        return [
+            dsv41.index_topk(
+                q,
+                w,
+                owner,
+                table,
+                lengths,
+                chosen,
+                32,
+                0,
+                8,
+                n,
+                64,
+                None,
+                None,
+                "deep_gemm",
+                meta,
+            )[:2]
+            for q, w, owner, chosen in zip(
+                queries,
+                weights,
+                (cache, second_cache, cache, cache),
+                (candidates, candidates, alternate, candidates),
+                strict=True,
+            )
+        ]
+
+    def check(out):
+        expected = select(None)
+        for (ids, counts), (ref_ids, ref_counts) in zip(out, expected, strict=True):
+            torch.testing.assert_close(ids, ref_ids, rtol=0, atol=0)
+            torch.testing.assert_close(counts, ref_counts, rtol=0, atol=0)
+
+    write_keys()
+    check(select(cache))
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = select(cache)
+    graph.replay()
+    check(result)
+    previous = result[1][0].clone()
+    write_keys()
+    table.add_(1)
+    lengths[0] = 511
+    candidates[:, ::2] = -1
+    alternate[:, 1::3] = -1
+    graph.replay()
+    check(result)
+    assert not torch.equal(result[1][0], previous)

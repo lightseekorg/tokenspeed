@@ -291,6 +291,17 @@ def test_fc2_overlapping_accumulator_tail(tokens, routing):
         assert_equivalent(actual, cubin(banks[1], x, ids, weights))
 
 
+def test_adaptive_route_tmem_lifetime():
+    plans, banks = make_case(hidden=3584, intermediate=384, experts=896, top_k=16)
+    x, ids, weights = inputs(306, hidden=3584, experts=896, top_k=16)
+    ids.copy_((torch.arange(306 * 16, device="cuda") % 894 + 2).reshape(306, 16))
+    ids[:253, 0] = 0
+    ids[:239, 1] = 1
+    expected = cubin(banks[1], x, ids, weights)
+    for _ in range(3):
+        assert_equivalent(run(plans[0], banks[0], x, ids, weights), expected)
+
+
 def test_empty_and_zero_input(small_case):
     plans, banks = small_case
     x, ids, weights = inputs(0)
@@ -300,15 +311,25 @@ def test_empty_and_zero_input(small_case):
     assert torch.count_nonzero(run(plans[0], banks[0], x, ids, weights)) == 0
 
 
-def test_adaptive_route_geometry_graph(small_case):
-    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import sort_routes
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_adaptive_route_geometry_graph(small_case, enable_pdl):
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_moe import (
+        apply_mxfp4_situ,
+        sort_routes,
+    )
 
-    plans, banks = small_case
+    _, banks = small_case
     x, ids, weights = inputs(1792)
-    run(plans[0], banks[0], x, ids, weights)
+
+    def launch():
+        return apply_mxfp4_situ(
+            x, banks[0], weights, ids, output=None, enable_pdl=enable_pdl
+        )
+
+    launch()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = run(plans[0], banks[0], x, ids, weights)
+        actual = launch()
     # Expected tile counts are ordered by physical capacity: 64, 128, 192, 256.
     for sizes, tile_counts in (
         ([448, 448, 448, 448, 448, 448, 448, 448], (0, 0, 0, 16)),
@@ -317,6 +338,8 @@ def test_adaptive_route_geometry_graph(small_case):
         ([0, 0, 0, 0, 0, 0, 0, 3584], (0, 0, 19, 0)),
         ([1, 64, 65, 128, 129, 192, 560, 2445], (2, 2, 18, 0)),
         ([16, 17, 63, 127, 193, 240, 241, 2687], (3, 1, 14, 3)),
+        # The wide pass reuses the small pass's barriers after two skipped passes.
+        ([1, 1, 1, 1, 1, 1, 1789, 1789], (6, 0, 0, 14)),
         ([720, 721, 480, 481, 240, 241, 192, 509], (0, 0, 11, 7)),
         (None, (0, 0, 0, 0)),
         ([448, 448, 448, 448, 448, 448, 448, 448], (0, 0, 0, 16)),
@@ -327,11 +350,13 @@ def test_adaptive_route_geometry_graph(small_case):
             route_ids = torch.repeat_interleave(torch.arange(8), torch.tensor(sizes))
             ids.copy_(route_ids.reshape(2, -1).T)
         x.copy_(torch.randn_like(x) * 0.2)
-        graph.replay()
-        if sizes is None:
-            torch.testing.assert_close(actual, torch.zeros_like(x), atol=0, rtol=0)
-        else:
-            assert_equivalent(actual, cubin(banks[1], x, ids, weights))
+        # Reuse the role-specific barriers with the same geometry on each replay.
+        for _ in range(2):
+            graph.replay()
+            if sizes is None:
+                torch.testing.assert_close(actual, torch.zeros_like(x), atol=0, rtol=0)
+            else:
+                assert_equivalent(actual, cubin(banks[1], x, ids, weights))
         counts = torch.stack(
             [
                 torch.bincount(
@@ -516,7 +541,9 @@ def test_gather_large_element_offset():
 
 
 def _check_release_resume(intermediate):
+    """Validate release/resume in a subprocess without preload-pool teardown."""
     import gc
+    import os
 
     from torch_memory_saver import TorchMemorySaver
 
@@ -558,6 +585,11 @@ def _check_release_resume(intermediate):
                 torch.testing.assert_close(
                     run(plans[0], banks[0], *case).cpu(), reference, rtol=0, atol=0
                 )
+
+    torch.cuda.synchronize()
+    # All checks have completed. Some Torch builds abort when destroying
+    # preload-backed MemPools; this subprocess leaves their cleanup to process exit.
+    os._exit(0)
 
 
 @pytest.mark.parametrize("intermediate", [128, 1024])

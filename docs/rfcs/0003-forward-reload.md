@@ -108,7 +108,8 @@ or KV layouts, attention or MoE backends, or the parallel layout.
    is a definition-level transaction, not process isolation: effects a failed
    module's top-level code had on other objects stay, and a failure on only
    some ranks inside a model collective hangs until the NCCL watchdog fires.
-7. **Graphs captured as startup captures them.** The compile switch
+7. **Graphs captured as startup captures them.** Warmup uses the serving
+   inference mode so it can refresh buffers retained from prior requests. The compile switch
    (`compile_monitor.is_serving`) reopens for the warmup and capture, so the
    kernels that differ between startup and serving are captured as at startup,
    and the compile monitor forgets the reloaded kernels' history. The heap
