@@ -37,7 +37,7 @@ import math
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel_amd._scratch import stream_scratch
+from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse
 
@@ -266,7 +266,7 @@ def _query_chunks(q_tile, q_smem, READ_LAYOUT: gl.constexpr, DOT_LAYOUT: gl.cons
 
 @gluon.jit
 def _key_operand(kv, LAYOUT: gl.constexpr):
-    """K^T [128, TILE_K] of a chunk [TILE_K, 4, 32] in the order of _query_chunk."""
+    """K^T [128, TILE_K] of a chunk [TILE_K, 4, 32] in the order of _query_chunks."""
     rows: gl.constexpr = kv.shape[0]
     kt = kv.reshape([rows, 4, 4, 8]).permute([0, 2, 1, 3]).reshape([rows, 128])
     return gl.convert_layout(kt.permute([1, 0]), LAYOUT)
@@ -1167,7 +1167,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         part_stats = sink
         part_acc = out
     # Invalid selected rows read these zeros instead of their slot.
-    zero_row = stream_scratch(
+    zero_row = _scratch.stream_scratch(
         ("dsv41_zero_row",),
         q.device,
         lambda: torch.zeros(1024, dtype=torch.uint8, device=q.device),

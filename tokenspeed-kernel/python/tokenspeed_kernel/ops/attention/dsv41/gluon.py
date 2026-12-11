@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel import workspace
 from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     launch_gfx950_logits,
     launch_gfx1250_logits,
@@ -39,10 +40,9 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
-from tokenspeed_kernel.workspace import add_state_region_setter
 
 if current_platform().is_amd:
-    from tokenspeed_kernel_amd._scratch import set_scratch_region
+    from tokenspeed_kernel_amd import _scratch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
@@ -59,7 +59,7 @@ if current_platform().is_amd:
     # The gfx950 selected attention caches its zero row in the scratch region,
     # which follows the zeroed-state region (as registered by the GEMMs too,
     # for processes that import only this family).
-    add_state_region_setter(set_scratch_region)
+    workspace.add_state_region_setter(_scratch.set_scratch_region)
 
     _SIGNATURES = frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))})
     _INDEX_TRAITS = {
