@@ -305,6 +305,12 @@ def test_gate_keeps_fused_call_for_split_k_and_unaligned_k(monkeypatch) -> None:
 
     assert plan(unsplit[0]) is not None
     assert plan(split[0]) is None
+    # The split path applies neither expert biases nor a clamp limit.
+    for name in ("w13_weight_bias", "w2_weight_bias", "gemm1_clamp_limit"):
+        setattr(w, name, torch.zeros(NUM_EXPERTS, device="cuda"))
+        assert plan(unsplit[0]) is None, name
+        setattr(w, name, None)
+    assert plan(unsplit[0]) is not None
     # Kimi-K3 at TP16 gives K = 192, not whole 128-wide K stages.
     w.intermediate_size_per_partition = 192
     assert plan(unsplit[0]) is None

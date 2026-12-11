@@ -2136,7 +2136,11 @@ if platform.is_nvidia:
         w2_weight_scale = w.w2_weight_scale.data
         w13_weight = w.w13_weight.data
         w2_weight = w.w2_weight.data
-        has_bias = hasattr(w, "w13_weight_bias") and hasattr(w, "w2_weight_bias")
+        # Layers register expert biases only when they have them; prepared layers declare None.
+        has_bias = (
+            getattr(w, "w13_weight_bias", None) is not None
+            and getattr(w, "w2_weight_bias", None) is not None
+        )
         w13_bias = w.w13_weight_bias.data.to(torch.float32) if has_bias else None
         w2_bias = w.w2_weight_bias.data.to(torch.float32) if has_bias else None
 
@@ -2241,6 +2245,10 @@ if platform.is_nvidia:
                 torch.stack(gemm2_bias_shuffled).reshape(num_experts, -1),
                 requires_grad=False,
             )
+        else:
+            # Declared either way, so the split FC2 gate reads them directly.
+            w.w13_weight_bias = None
+            w.w2_weight_bias = None
         w.intermediate_size_per_partition = ispp_padded
         w.hidden_size_padded = hidden_padded
         w.hidden_size_original = getattr(w, "hidden_size", hidden_padded)
@@ -2617,9 +2625,10 @@ if platform.is_nvidia:
         Returns:
             The kernel and the configs it follows, or ``None`` to keep the fused call.
         """
-        extras = ("w13_weight_bias", "w2_weight_bias", "gemm1_clamp_limit")
+        # Weight preparation declares all three; the split path applies none of them.
+        extras = (w.w13_weight_bias, w.w2_weight_bias, w.gemm1_clamp_limit)
         if activation_type != ActivationType.Situ or any(
-            getattr(w, name, None) is not None for name in extras
+            extra is not None for extra in extras
         ):
             return None
         intermediate = getattr(w, "intermediate_size_per_partition")
