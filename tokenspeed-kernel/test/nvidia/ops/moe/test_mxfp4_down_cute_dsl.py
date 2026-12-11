@@ -51,6 +51,14 @@ requires_down = pytest.mark.skipif(
 
 
 class _MoEWeights(torch.nn.Module):
+    """Raw MXFP4 SiTU expert weights and the routing and expert-parallel metadata the tests need.
+
+    Holds a rank's local experts before weight preparation: W13/W2 E2M1 codes
+    and E8M0 scales, ``num_experts`` global experts with ``ep_rank`` selecting
+    the local range, top-k, hidden size and the SiTU parameters, plus the
+    optional bias and clamp fields, declared absent.
+    """
+
     def __init__(
         self, raw: dict[str, torch.Tensor], num_experts: int, ep_rank: int
     ) -> None:

@@ -224,9 +224,9 @@ def cute_dsl_mxfp4_down(
         x_scale: Its R8c4 E8M0 group-32 scales.
         w: [experts, hidden, k / 2] shuffled E2M1 down weights.
         w_scale: Their R128c4 E8M0 scales.
-        tile_expert: Local expert of each route tile.
-        tile_limit: Exclusive row limit of each route tile.
-        num_tiles: [1] count of route tiles.
+        tile_expert: torch.int32 local expert of each route tile.
+        tile_limit: torch.int32 exclusive row limit of each route tile.
+        num_tiles: torch.int32 [1] count of route tiles.
         out: [rows, hidden] BF16 FC2 rows, bitwise the trtllm-gen FC2's.
         tile_n: Rows per route tile.
         mma_k: K of each block-scaled MMA the trtllm-gen FC2 issues (32 or 64).

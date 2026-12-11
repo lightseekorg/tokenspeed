@@ -59,7 +59,35 @@ _EVICT_FIRST = Int64(0x12F0000000000000)
 
 
 class Mxfp4DownKernel:
-    """FC2 of ``tile_n``-row route tiles: out[rows, hidden] = x[rows, k] @ w[e, hidden, k]^T."""
+    """FC2 of ``tile_n``-row route tiles: out[rows, hidden] = x[rows, k] @ w[e, hidden, k]^T.
+
+    One compile serves every row and route-tile count; the attributes below are
+    fixed for it.
+
+    Attributes:
+        tile_n: Rows per route tile, a multiple of 8 in [8, 128].
+        hidden: Output width (FC2 N), a multiple of 128.
+        k: Reduction width (FC2 K, the expert intermediate size), a multiple of 128.
+        experts: Local experts in the weight tensors.
+        mma_k: K per block-scaled MMA instruction, 32 or 64 (the native FC2
+            config's).
+        enable_pdl: Whether the launch is a programmatic dependent of FC1.
+        a_smem_dtype: Shared-memory element type of the weights: packed E2M1 for
+            K64 MMAs, byte containers (Int8) for K32 ones.
+        k_tiles: 128-wide K stages per unit (``k / 128``).
+        m_tiles: 128-row hidden tiles per route tile (``hidden / 128``).
+        num_ab_stage: Stages of the operand ring (weights, their scales, FC1 rows).
+        num_acc_stage: FP32 TMEM accumulators (``min(4, 448 // tile_n)``).
+        mma_tiler: The (128, tile_n, 128) M x N x K tile of one stage.
+        epi_warps, mma_warp, tma_warp, threads: Warps 0-3 store, warp 4 issues
+            MMAs, warp 5 loads; 192 threads per CTA.
+        sfb_rows_per_lane: FC1 scale rows each MMA-warp lane fills per stage.
+        num_acc_tmem_cols, num_tmem_alloc_cols: TMEM columns of the
+            accumulators and of the whole allocation (512).
+        tiled_mma, *_smem_layout_staged, tCtSFA_layout, tCtSFB_layout,
+        num_sfa_tmem_cols, num_tma_load_bytes, shared_storage: CuTe objects
+            and sizes built while ``__call__`` traces; ``None`` until then.
+    """
 
     def __init__(
         self,
@@ -218,6 +246,22 @@ class Mxfp4DownKernel:
         grid_size: Int32,
         stream: cuda.CUstream,
     ):
+        """Launch the FC2 on ``stream`` (compiled once through ``cute.compile``).
+
+        Args:
+            w_ptr: Shuffled E2M1 W2, [experts, hidden, k / 2] bytes, K-major.
+            w_sf_ptr: Its E8M0 group-32 scales in the R128c4 layout.
+            x_ptr: MXFP8 E4M3 FC1 output, [rows, k], in permuted route order.
+            x_sf_ptr: Its E8M0 group-32 scales in the R8c4 layout, read as 32-bit words.
+            out_ptr: BF16 output, [rows, hidden], written as 32-bit BF16 pairs
+                for valid rows only.
+            tile_expert_ptr: int32 local expert of each route tile.
+            tile_limit_ptr: int32 exclusive row limit of each route tile.
+            num_tiles_ptr: int32 [1] count of route tiles.
+            rows: Rows of ``x`` and ``out`` (sizes the TMA tensors).
+            grid_size: Persistent CTAs, usually the SM count.
+            stream: CUDA stream of the launch.
+        """
         self._setup()
         hidden, k, experts = self.hidden, self.k, self.experts
         w = cute.make_tensor(

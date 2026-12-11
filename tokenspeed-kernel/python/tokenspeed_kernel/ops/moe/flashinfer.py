@@ -2383,7 +2383,12 @@ if platform.is_nvidia:
             topk_ids.to(torch.int32).contiguous(),
             topk_weights.to(torch.bfloat16).contiguous(),
         )
-        if routing_metadata is not None and not do_finalize:
+        # The split FC2 path runs its FC1 on MXFP8 inputs, which carry block scales.
+        if (
+            routing_metadata is not None
+            and not do_finalize
+            and hidden_states_scale is not None
+        ):
             down_plan = _mxfp4_situ_down(
                 w,
                 x,
