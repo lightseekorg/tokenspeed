@@ -201,7 +201,7 @@ for decode, MTP, BF16 state, and prefill.
 
 ## Rubin FlashInfer
 
-The audited FlashInfer Python/cubin release for these adapters is `0.7.6`.
+The audited FlashInfer Python/cubin release for these adapters is `0.7.7`.
 Registrations live in `flashinfer.py`; the explicit `flashinfer_rubin` decode
 solution requires the audited release.
 
@@ -382,8 +382,9 @@ warp keeps its four packed key fragments in registers across the value tiles.
 The banked chain convolution waits for the previous payload and state
 snapshot before releasing its successor. WY uses a completion dependency
 on that convolution, including for eager warmup and multi-wave graphs.
-Other pending callers retain PDL. Startup warms the packed and unpacked
-layouts and the small-batch path.
+Other pending callers retain PDL when enabled. Startup warms the small-batch,
+unpacked and packed layouts. A prepared prefix also warms the packed layout
+that retains replay keys across value tiles.
 Batch sizes, page strides, accepted lengths and bank indices are runtime
 values. State rows are dense K-last and 16-byte aligned, with room for
 padding between rows.

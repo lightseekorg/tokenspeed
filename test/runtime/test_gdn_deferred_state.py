@@ -372,7 +372,11 @@ def test_deferred_workspace_budget_matches_owned_storage(history_capacity):
         replay_ssm=True,
         draft_tree=False,
     )
-    linear = replace(config.component(LinearAttnConfig), num_v_heads=4)
+    linear = replace(
+        config.component(LinearAttnConfig),
+        num_v_heads=4,
+        history_capacity=history_capacity,
+    )
     spec = replace(spec, cache_layer_types=("linear_attention", "full_attention"))
     config = replace(config, components=(spec, linear), max_resident_requests=8)
     assert pending.records.shape[0] == 10  # eight resident slots plus two reserved

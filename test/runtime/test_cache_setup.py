@@ -10,6 +10,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+    GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+)
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
 from tokenspeed.runtime.cache.transfer.layout import (
@@ -506,7 +509,8 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8.
+    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8,
+    # except at the chunked sizes (8 to 16 nodes, or to 32 on gfx950), which keep none.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
@@ -516,7 +520,12 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
         (True, True, 2, 7, 452),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052),
+        (True, True, 2, 17, 1052 if GDN_TREE_VERIFY_CHUNKED_MAX_NODES < 17 else 780),
+        *(
+            ((True, True, 2, 32, 1440), (True, True, 2, 33, 2012))
+            if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32
+            else ()
+        ),
     ),
 )
 def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
@@ -2030,7 +2039,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     )
     monkeypatch.setattr(attention_utils, "pg_manager", groups)
     target = SimpleNamespace(
-        model=object(),
+        model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda tokens: None,
     )

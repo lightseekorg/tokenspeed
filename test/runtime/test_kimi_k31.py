@@ -2384,6 +2384,7 @@ def _k31_attention_stack(
     context_len: int = 4096,
     q_lora_rank: int = 128,
     alt_stream: torch.cuda.Stream | None = None,
+    dsa_index_k_format: str = "fp8_scaled",
 ):
     """A real K3.1 sparse MLA layer (id 3) over the K3.1 pool and the DSA
     router, at TP8's 12 local heads and K3's latent geometry (a narrow q
@@ -2419,7 +2420,9 @@ def _k31_attention_stack(
     from tokenspeed.runtime.models.deepseek_v3 import _prepare_mla_kv_b_proj_weights
     from tokenspeed.runtime.models.kimi_k31 import KimiK31SparseMLAAttention
 
-    recipe = kimi_recipe(dsa_index_k_format="fp8_scaled", kv_cache_dtype=kv_cache_dtype)
+    recipe = kimi_recipe(
+        dsa_index_k_format=dsa_index_k_format, kv_cache_dtype=kv_cache_dtype
+    )
     kvp_group = tuple(range(kvp_size))
     dsa = dataclasses.replace(
         recipe.attn_config.component(DSAConfig),
@@ -3134,6 +3137,7 @@ def test_only_a_decode_chain_round_takes_the_decode_front(monkeypatch, case) -> 
     attention.decode_front = None if case == "no_front" else object()
     attention.q_b_wq_b_weight = None if case == "unstacked_query" else object()
     attention.index_k_write_quantizes_query = case != "separate_write"
+    attention.index_query_mxfp4 = False
     attention.indexer = SimpleNamespace(index_head_dim=128, index_n_heads=32)
     attention.attn_mqa = SimpleNamespace(layer_id=3)
     placement = object() if case == "placed" else None
@@ -3176,7 +3180,9 @@ def test_dsa_core_refuses_a_written_index_query_it_cannot_take(
     """
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
 
-    core = SimpleNamespace(index_k_write_quantizes_query=quantizes)
+    core = SimpleNamespace(
+        index_k_write_quantizes_query=quantizes, index_query_mxfp4=False
+    )
     rows = torch.zeros(1, 4)
     with pytest.raises(ValueError, match="written index query"):
         GlmDsaSparseAttentionMixin.forward_dsa_core(
@@ -3188,7 +3194,7 @@ def test_dsa_core_refuses_a_written_index_query_it_cannot_take(
             SimpleNamespace(num_extends=num_extends),
             None,
             index_key_weights=rows if caller_keys else None,
-            written_index_query=(rows, rows),
+            written_index_query=(rows, None, rows),
         )
 
 
@@ -3221,21 +3227,23 @@ def test_the_front_writes_index_keys_through_the_kvp_placement() -> None:
 
 
 @requires_gpu
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize("spec_width", [1, 8])
 @pytest.mark.parametrize("prompt", [40, 2300], ids=["all_keys", "selected"])
 def test_a_decode_chain_round_runs_the_fused_front(
-    monkeypatch, prompt, spec_width
+    monkeypatch, index_k_format, prompt, spec_width
 ) -> None:
     """A decode chain round runs the fused front where it is registered.
 
     Against the separate launches (``decode_front`` cleared), the front leaves
     the index-K plane, the latent cache and ``q_norm`` bit-identical, hands
-    the core the E4M3 query ``quantize_index_query_weights`` gives for its own
-    projection, and its projection, selection and output agree within the one
-    BF16 step its K order may move a projected value. A CUDA graph of the
-    round replays the next step bit for bit.
+    the core the quantized query (E4M3 + weights or MXFP4 codes + scales) its
+    separate launch gives for its own projection, and its projection, selection
+    and output agree within the one BF16 step its K order may move a projected
+    value. A CUDA graph of the round replays the next step bit for bit.
     """
     from tokenspeed_kernel.ops import gemm
+    from tokenspeed_kernel.ops.attention.dsa import dsa_quantize_index_query_mxfp4
     from tokenspeed_kernel.ops.attention.dsa._triton import topk as dsa_topk
     from tokenspeed_kernel.workspace import capture_session
 
@@ -3243,6 +3251,9 @@ def test_a_decode_chain_round_runs_the_fused_front(
     from tokenspeed.runtime.utils import env
 
     monkeypatch.setitem(env.global_server_args_dict, "chunked_prefill_size", 8192)
+    monkeypatch.setitem(
+        env.global_server_args_dict, "dsa_index_k_format", index_k_format
+    )
     torch.manual_seed(5)
     total = prompt + 2 * spec_width
     num_blocks = -(-total // 128)
@@ -3256,6 +3267,7 @@ def test_a_decode_chain_round_runs_the_fused_front(
         full_blocks=num_blocks,
         context_len=max(4096, 2 * total),
         q_lora_rank=1536,
+        dsa_index_k_format=index_k_format,
     )
     front = attention.decode_front
     if front is None:
@@ -3283,7 +3295,11 @@ def test_a_decode_chain_round_runs_the_fused_front(
                     q_norm.clone(),
                     kwargs["projected_q"].clone(),
                     kwargs["index_query"].clone(),
-                    None if written is None else tuple(t.clone() for t in written),
+                    (
+                        None
+                        if written is None
+                        else tuple(None if t is None else t.clone() for t in written)
+                    ),
                 )
             )
         return core(positions, hidden_states, q_norm, latent_cache, ctx, comm, **kwargs)
@@ -3353,20 +3369,44 @@ def test_a_decode_chain_round_runs_the_fused_front(
         step = _bf16_step(torch.maximum(got.abs(), want.abs()))
         assert ((got - want).abs() <= step + 1e-4 * want.abs().max()).all()
     head_weights = projection(step_hidden)[:, -attention.indexer.index_n_heads :]
-    want_q, want_w = dsa_topk.quantize_index_query_weights(
-        front_index_query, head_weights, attention.indexer.weights_softmax_scale
-    )
-    assert torch.equal(front_written[0].view(torch.uint8), want_q.view(torch.uint8))
-    assert torch.equal(front_written[1].view(torch.int32), want_w.view(torch.int32))
+    front_q, front_s, front_w = front_written
+    if index_k_format == "mxfp4":
+        want_q, want_s = dsa_quantize_index_query_mxfp4(front_index_query)
+        want_w = dsa_topk.combine_topk_weights(
+            head_weights,
+            None,
+            attention.indexer.weights_softmax_scale,
+            out=torch.empty(
+                head_weights.shape,
+                dtype=attention.indexer_logits_dtype,
+                device=head_weights.device,
+            ),
+        )
+        assert torch.equal(front_q, want_q)
+        assert front_s is not None and torch.equal(front_s, want_s)
+        assert torch.equal(front_w.view(torch.int32), want_w.view(torch.int32))
+    else:
+        want_q, want_w = dsa_topk.quantize_index_query_weights(
+            front_index_query, head_weights, attention.indexer.weights_softmax_scale
+        )
+        assert torch.equal(front_q.view(torch.uint8), want_q.view(torch.uint8))
+        assert front_s is None
+        assert torch.equal(front_w.view(torch.int32), want_w.view(torch.int32))
     assert torch.equal(fused[2], separate[2])
     if prompt < 2048:
-        assert torch.equal(fused[1], separate[1])
+        if index_k_format == "mxfp4":
+            assert torch.equal(
+                fused[1].sort(dim=-1).values, separate[1].sort(dim=-1).values
+            )
+        else:
+            assert torch.equal(fused[1], separate[1])
     for got, want, count in zip(fused[1], separate[1], separate[2].tolist()):
         shared = set(got[:count].tolist()) & set(want[:count].tolist())
         assert len(shared) >= 0.98 * count
     _assert_close_to_reference(fused[0], separate[0].float(), 2e-2)
 
-    # A CUDA graph of the fused round replays the next step bit for bit.
+    # A CUDA graph of the fused round replays the next step (bit for bit on
+    # fp8_scaled; up to GVR top-k's unordered slot reduction on mxfp4).
     recording[0] = False
     attention.decode_front = front
     stream = torch.cuda.Stream()
@@ -3392,7 +3432,13 @@ def test_a_decode_chain_round_runs_the_fused_front(
     refresh(total, for_graph_replay=True)
     graph.replay()
     torch.cuda.synchronize()
-    replayed = (captured.clone(), plane.clone(), latent.clone())
+    replayed = (
+        captured.clone(),
+        plane.clone(),
+        latent.clone(),
+        attention._decode_topk_indices_buffer[:spec_width].clone(),
+        attention._decode_topk_lens_buffer[:spec_width].clone(),
+    )
     plane.copy_(before[0])
     latent.copy_(before[1])
     refresh(total)
@@ -3400,7 +3446,15 @@ def test_a_decode_chain_round_runs_the_fused_front(
         eager = attention.o_proj_input(
             step_positions, step_hidden, ctx, comm, projection=projection
         )
-    assert torch.equal(replayed[0].view(torch.int16), eager.view(torch.int16))
+    if index_k_format == "mxfp4":
+        torch.testing.assert_close(replayed[0], eager, atol=1e-2, rtol=1e-2)
+        assert torch.equal(
+            replayed[3].sort(dim=-1).values,
+            attention._decode_topk_indices_buffer[:spec_width].sort(dim=-1).values,
+        )
+        assert torch.equal(replayed[4], attention._decode_topk_lens_buffer[:spec_width])
+    else:
+        assert torch.equal(replayed[0].view(torch.int16), eager.view(torch.int16))
     assert torch.equal(replayed[1], plane)
     assert torch.equal(replayed[2].view(torch.uint8), latent.view(torch.uint8))
 
@@ -3432,9 +3486,10 @@ def test_decode_rounds_fork_the_top_k_only_on_nvidia(monkeypatch, nvidia) -> Non
     not torch.cuda.is_available() or not current_platform().is_nvidia,
     reason="only NVIDIA decode rounds fork the top-k",
 )
+@pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize("spec_width", [1, 8])
 def test_a_decode_round_selects_top_k_beside_the_query_absorption(
-    monkeypatch, spec_width
+    monkeypatch, index_k_format, spec_width
 ) -> None:
     """A decode round's top-k on the alternate stream changes no bit.
 
@@ -3449,7 +3504,12 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
     from tokenspeed.runtime.utils import env
     from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
+    if index_k_format == "mxfp4" and not current_platform().is_blackwell:
+        pytest.skip("mxfp4 indexer requires Blackwell on NVIDIA")
     monkeypatch.setitem(env.global_server_args_dict, "chunked_prefill_size", 8192)
+    monkeypatch.setitem(
+        env.global_server_args_dict, "dsa_index_k_format", index_k_format
+    )
     torch.manual_seed(7)
     prompt = 2300
     total = prompt + 2 * spec_width
@@ -3464,6 +3524,7 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
         full_blocks=num_blocks,
         context_len=max(4096, 2 * total),
         q_lora_rank=1536,
+        dsa_index_k_format=index_k_format,
     )
     attention.indexer.fuse_key_weight_projections()
     attention.fuse_query_projections()
@@ -3477,13 +3538,21 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
     plane, latent = pool.get_index_k_buffer(3), pool.get_key_buffer(3)
     history = (plane.clone(), latent.clone())
     topk_streams = []
+    events = []
     select = attention._compute_decode_topk_indices
+    absorb = attention.forward_absorb_qkv_proj
 
     def record_stream(*args, **kwargs):
         topk_streams.append(torch.cuda.current_stream())
+        events.append("topk")
         return select(*args, **kwargs)
 
+    def record_absorb(*args, **kwargs):
+        events.append("absorb")
+        return absorb(*args, **kwargs)
+
     monkeypatch.setattr(attention, "_compute_decode_topk_indices", record_stream)
+    monkeypatch.setattr(attention, "forward_absorb_qkv_proj", record_absorb)
     decode_mode = forward_batch_info.ForwardMode.DECODE
     ctx = context.ForwardContext(
         attn_backend=router,
@@ -3524,7 +3593,7 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
             ).clone()
         selection = router.sparse_topk.decode
         return (
-            out.view(torch.int16),
+            out,
             selection.topk_indices[:spec_width].clone(),
             selection.topk_lens[:spec_width].clone(),
             plane.clone(),
@@ -3533,9 +3602,22 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
 
     aux = torch.cuda.Stream()
     one_stream = decode(StreamFork(None))
+    events.clear()
     forked = decode(StreamFork(aux))
     assert topk_streams == [torch.cuda.current_stream(), aux]
-    for got, want in zip(forked, one_stream):
+    assert events == ["topk", "absorb"]
+    if index_k_format == "mxfp4":
+        # GVR top-k (selected under mxfp4) returns the same set of slots in
+        # arbitrary order across launches, which changes the sparse attention
+        # reduction order by up to ~1 BF16 ULP even across two identical eager runs.
+        torch.testing.assert_close(forked[0], one_stream[0], atol=1e-2, rtol=1e-2)
+        assert torch.equal(
+            forked[1].sort(dim=-1).values, one_stream[1].sort(dim=-1).values
+        )
+    else:
+        assert torch.equal(forked[0].view(torch.int16), one_stream[0].view(torch.int16))
+        assert torch.equal(forked[1], one_stream[1])
+    for got, want in zip(forked[2:], one_stream[2:]):
         assert torch.equal(got, want)
 
     # Captured with the fork, the round replays the next step as one stream runs it.
@@ -3562,7 +3644,13 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
     refresh(total, for_graph_replay=True)
     graph.replay()
     torch.cuda.synchronize()
-    replayed = (captured.clone(), plane.clone(), latent.clone())
+    replayed = (
+        captured.clone(),
+        plane.clone(),
+        latent.clone(),
+        attention._decode_topk_indices_buffer[:spec_width].clone(),
+        attention._decode_topk_lens_buffer[:spec_width].clone(),
+    )
     plane.copy_(before[0])
     latent.copy_(before[1])
     attention.decode_topk_fork = StreamFork(None)
@@ -3571,9 +3659,136 @@ def test_a_decode_round_selects_top_k_beside_the_query_absorption(
         eager = attention.o_proj_input(
             step_positions, step_hidden, ctx, comm, projection=projection
         )
-    assert torch.equal(replayed[0].view(torch.int16), eager.view(torch.int16))
+    if index_k_format == "mxfp4":
+        torch.testing.assert_close(replayed[0], eager, atol=1e-2, rtol=1e-2)
+        assert torch.equal(
+            replayed[3].sort(dim=-1).values,
+            attention._decode_topk_indices_buffer[:spec_width].sort(dim=-1).values,
+        )
+        assert torch.equal(replayed[4], attention._decode_topk_lens_buffer[:spec_width])
+    else:
+        assert torch.equal(replayed[0].view(torch.int16), eager.view(torch.int16))
     assert torch.equal(replayed[1], plane)
     assert torch.equal(replayed[2].view(torch.uint8), latent.view(torch.uint8))
+
+
+@requires_gpu
+def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> None:
+    """Under KVP, an MXFP4 decode round runs set_index_k_buffer_and_pack_query
+    with the placement write_mask (skipping foreign keys and folding weights)
+    without folding the MLA prologue."""
+    from tokenspeed_kernel.ops.attention.dsa import dsa_quantize_index_query_mxfp4
+    from tokenspeed_kernel.ops.attention.dsa._triton import topk as dsa_topk
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.execution import context, forward_batch_info, output_layout
+    from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
+    from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK
+    from tokenspeed.runtime.utils import env
+
+    if not current_platform().is_blackwell:
+        pytest.skip("mxfp4 indexer requires Blackwell on NVIDIA")
+    monkeypatch.setitem(env.global_server_args_dict, "chunked_prefill_size", 8192)
+    monkeypatch.setitem(env.global_server_args_dict, "dsa_index_k_format", "mxfp4")
+    torch.manual_seed(11)
+    rows = 4
+    attention, comm, router, pool = _k31_attention_stack(
+        kv_cache_dtype=torch.float8_e4m3fn,
+        spec_width=rows,
+        heads=12,
+        index_topk=2048,
+        kvp_size=1,
+        kvp_rank=0,
+        full_blocks=4,
+        context_len=4096,
+        q_lora_rank=128,
+        dsa_index_k_format="mxfp4",
+    )
+    placement = CachePlacement(
+        block_granularity=128, virtual_block_count=4, group=(0, 1), rank=0
+    )
+    monkeypatch.setattr(router, "cache_placement", lambda layer: placement)
+    # Virtual block 0 is null; block 1 -> rank 0 (owned, local block 1), block 2 -> rank 1 (foreign).
+    locs = torch.tensor([128, 129, 256, 257], dtype=torch.int64, device="cuda")
+    monkeypatch.setattr(router, "write_locations", lambda layer, mode: locs)
+
+    seen_topk = []
+    pack_calls = []
+    orig_pack = pool.set_index_k_buffer_and_pack_query
+
+    def spy_pack(*args, **kwargs):
+        pack_calls.append(kwargs)
+        return orig_pack(*args, **kwargs)
+
+    def stub_topk(indexer_output, ctx, **kwargs):
+        seen_topk.append(indexer_output)
+        return GlmDsaDecodeTopK(
+            topk_indices=torch.zeros((rows, 64), dtype=torch.int32, device="cuda"),
+            topk_lens=torch.ones(rows, dtype=torch.int32, device="cuda"),
+        )
+
+    monkeypatch.setattr(pool, "set_index_k_buffer_and_pack_query", spy_pack)
+    monkeypatch.setattr(attention, "_compute_decode_topk_indices", stub_topk)
+    monkeypatch.setattr(
+        attention,
+        "forward_absorb_attn_v_proj",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        attention,
+        "forward_absorb_qkv_proj",
+        lambda *args, **kwargs: torch.zeros(
+            rows, 12, 576, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+    )
+
+    plane = pool.get_index_k_buffer(3)
+    plane.fill_(0x5A)
+    sentinel = plane.clone()
+    q_norm = torch.randn(rows, 128, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(rows, 256, dtype=torch.bfloat16, device="cuda")
+    latent = torch.randn(rows, 576, dtype=torch.bfloat16, device="cuda")
+    positions = torch.arange(rows, dtype=torch.int64, device="cuda")
+    ctx = context.ForwardContext(
+        attn_backend=router,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=rows,
+        forward_mode=forward_batch_info.ForwardMode.DECODE,
+        output_layout=output_layout.ForwardOutputLayout(0, 0, 1, rows),
+    )
+    with torch.no_grad():
+        attention.forward_dsa_core(positions, hidden, q_norm, latent, ctx, comm)
+
+    assert len(pack_calls) == 1
+    assert pack_calls[0]["write_mask"].tolist() == [True, True, False, False]
+    assert "mla_rope" not in pack_calls[0]
+    assert len(seen_topk) == 1
+    out = seen_topk[0]
+    want_q, want_s = dsa_quantize_index_query_mxfp4(out.query_rows(0, rows))
+    want_w = dsa_topk.combine_topk_weights(
+        out.weights,
+        None,
+        attention.indexer.weights_softmax_scale,
+        out=torch.empty(
+            out.weights.shape, dtype=attention.indexer_logits_dtype, device="cuda"
+        ),
+    )
+    assert torch.equal(out.scaled_query[0], want_q)
+    assert torch.equal(out.scaled_query[1], want_s)
+    assert torch.equal(out.folded_weights.view(torch.int32), want_w.view(torch.int32))
+    # Virtual block 1 maps to local block 1 (kernel page 2 for page_size=64, block_granularity=128).
+    pages = plane.view(-1, 64 * 68)
+    sentinel_pages = sentinel.view(-1, 64 * 68)
+    assert torch.equal(pages[:2], sentinel_pages[:2])
+    assert not torch.equal(pages[2, : 2 * 64], sentinel_pages[2, : 2 * 64])
+    assert torch.equal(pages[2, 2 * 64 : 64 * 64], sentinel_pages[2, 2 * 64 : 64 * 64])
+    assert not torch.equal(
+        pages[2, 64 * 64 : 64 * 64 + 8], sentinel_pages[2, 64 * 64 : 64 * 64 + 8]
+    )
+    assert torch.equal(pages[2, 64 * 64 + 8 :], sentinel_pages[2, 64 * 64 + 8 :])
+    assert torch.equal(pages[3:], sentinel_pages[3:])
 
 
 def _extend_over_a_cached_prefix(stack, twin, hidden, *, prefix, blocks):

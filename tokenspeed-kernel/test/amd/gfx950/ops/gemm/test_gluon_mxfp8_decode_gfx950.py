@@ -32,6 +32,7 @@ if not is_cdna4():
     )
 
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
@@ -91,6 +92,9 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         (96, 5120, 576),
         (192, 8192, 1280),
         (256, 1536, 5120),
+        # The 512-row bucket, inside and at its top.
+        (384, 1152, 5120),
+        (512, 4096, 1280),
         # Ragged N and a K that is not a multiple of the K tile.
         (37, 1000, 800),
     ],
@@ -99,6 +103,40 @@ def test_matches_dequantized_reference(m: int, n: int, k: int) -> None:
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _operands(m, n, k)
     actual = _run(a, b, a_scales, b_scales)
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
+
+
+def test_rows_past_256_need_a_512_bucket() -> None:
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(384, 1152, 5120)
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(512, 4096, 1280)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(513, 4096, 1280)
+    # (1000, 800) has no tuned configs, so no 512 bucket.
+    assert decode.supports_gluon_mm_mxfp8_decode_gfx950(256, 1000, 800)
+    assert not decode.supports_gluon_mm_mxfp8_decode_gfx950(257, 1000, 800)
+    # FP32 block scales keep the decode kernel at 256 rows or fewer.
+    assert mm.is_fp32_blockscale_decode_problem(256, 4096, 1280)
+    assert not mm.is_fp32_blockscale_decode_problem(257, 4096, 1280)
+
+
+def test_k_tail_ignores_scale_bytes_past_k() -> None:
+    # K = 800 ends inside a 128-value K tile. The scale rows are views into
+    # rows padded with NaN codes (0xFF); the padded groups must not read them.
+    torch.manual_seed(0)
+    m, n, k = 37, 1000, 800
+    a, b, a_scales, b_scales = _operands(m, n, k)
+    padded = []
+    for scales in (a_scales, b_scales):
+        backing = torch.full(
+            (scales.shape[0], scales.shape[1] + 7),
+            0xFF,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        backing[:, : scales.shape[1]] = scales
+        padded.append(backing[:, : scales.shape[1]])
+    actual = _run(a, b, padded[0], padded[1])
     torch.testing.assert_close(
         actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
     )

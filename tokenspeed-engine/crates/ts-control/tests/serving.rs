@@ -2869,12 +2869,17 @@ async fn start_ranks_with(
             }
         })
         .collect();
-    Engine {
+    let engine = Engine {
         client: listener.accept().await.unwrap(),
         stop,
         ranks,
         replica_size: tp_size,
+    };
+    if engine.ranks.iter().any(|rank| rank.health.is_some()) {
+        // Health bypasses the loop, so registration alone is not Serving.
+        admission_on_every_rank(&engine).await;
     }
+    engine
 }
 
 /// What a scripted frontend hands its engine: one batch of messages per

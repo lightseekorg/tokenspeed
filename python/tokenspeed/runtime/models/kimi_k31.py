@@ -323,14 +323,16 @@ def _fused_decode_topk_solution(
 
 
 def _decode_front_kernel(
-    indexer: KimiK31Indexer, q_lora_rank: int, kv_lora_rank: int, q_b_rows: int
+    indexer: KimiK31Indexer,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    q_b_rows: int,
+    index_k_format: str,
 ) -> Callable | None:
     """The fused decode front (``dsa_decode_front``) serving this layer, or None.
 
     One launch replaces a decode round's q_a / kv_a RMSNorm, its stacked
-    [q_b; wq_b] projection and its index-K write with query quantization. It
-    hands the fused decode top-k E4M3 queries, so a host selects it only with
-    ``index_k_write_quantizes_query``.
+    [q_b; wq_b] projection and its index-K write with query quantization.
     """
     signature = format_signature(
         q_a=dense_tensor_format(torch.bfloat16),
@@ -343,7 +345,7 @@ def _decode_front_kernel(
         "index_heads": indexer.index_n_heads,
         "head_dim": indexer.index_head_dim,
         "page_size": 64,
-        "index_k_format": "fp8_scaled",
+        "index_k_format": index_k_format,
         "index_k_layout": "packed",
     }
     try:
@@ -459,8 +461,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 self.q_lora_rank,
                 self.kv_lora_rank,
                 self.q_b_proj.weight.shape[0],
+                index_k_format,
             )
-            if self.index_k_write_quantizes_query
+            if self.index_k_write_quantizes_query or self.index_query_mxfp4
             else None
         )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
@@ -881,7 +884,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or self.skip_indexer_topk
             or self.decode_front is None
             or self.q_b_wq_b_weight is None
-            or not self.index_k_write_quantizes_query
+            or not (self.index_k_write_quantizes_query or self.index_query_mxfp4)
             or index_key_weights is None
             or is_breakable_capture_active()
         ):
@@ -898,22 +901,25 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         index_key_weights: torch.Tensor,
         ctx: ForwardContext,
     ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor | None, torch.Tensor],
     ]:
         """A decode round's front in one launch, inside the eager break.
 
         It normalizes ``q_a`` into ``q_norm`` and the latent in place exactly as
         ``fused_qk_layernorm`` does, projects ``q_norm`` through the stacked
         [q_b; wq_b] weight (FP32 accumulation in its own K order), writes the
-        round's index keys exactly as ``set_index_k_buffer_and_quantize_query``
-        does and quantizes the index query as it does.
+        round's index keys and quantizes the index query with folded head weights.
 
         Returns:
             ``(q_norm, projected_q, index_query, written_index_query)``: the
-            BF16 ``q_norm``, ``q_b_proj`` rows and ``[T, index_heads,
+            BF16 ``q_norm``, ``q_b_proj`` rows, ``[T, index_heads,
             index_head_dim]`` index query (views of one projection, as the
-            unfused GEMM's split gives them), and the E4M3 query with its FP32
-            head weights for ``forward_dsa_core``.
+            unfused GEMM's split gives them), and the unified
+            ``(q_quant, q_scales, folded_weights)`` triple for
+            ``forward_dsa_core``.
         """
         indexer = self.indexer
         key, head_weights = index_key_weights.split(
@@ -922,7 +928,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         pool = ctx.token_to_kv_pool
         norms = self.fused_qk_layernorm
         q_b_rows = self.q_b_proj.weight.shape[0]
-        q_norm, projected, q_fp8, weights = self.decode_front(
+        q_norm, projected, q_quant, q_scales, folded_weights = self.decode_front(
             q_a,
             latent_cache[..., : self.kv_lora_rank],
             key,
@@ -940,6 +946,10 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             slot_owner=self._index_slot_owner(ctx),
             page_size=pool.index_k_page_size,
             softmax_scale=indexer.weights_softmax_scale,
+            index_k_format="mxfp4" if self.index_query_mxfp4 else "fp8_scaled",
+            weights_dtype=(
+                self.indexer_logits_dtype if self.index_query_mxfp4 else torch.float32
+            ),
         )
         projected_q, index_query = projected.split(
             (q_b_rows, self.indexer.wq_b.weight.shape[0]), dim=-1
@@ -947,7 +957,12 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         index_query = index_query.view(
             -1, indexer.index_n_heads, indexer.index_head_dim
         )
-        return q_norm, projected_q, index_query, (q_fp8, weights)
+        return (
+            q_norm,
+            projected_q,
+            index_query,
+            (q_quant, q_scales, folded_weights),
+        )
 
     def owned_decode_value_weight(self) -> torch.Tensor | None:
         """The absorbed k-major ``w_vc``, or None.

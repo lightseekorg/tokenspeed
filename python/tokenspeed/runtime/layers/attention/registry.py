@@ -67,6 +67,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    OrdinaryRecipe,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
     cache_field_placement,
@@ -104,6 +107,8 @@ logger = logging.getLogger(__name__)
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -141,6 +146,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -804,6 +810,17 @@ def _create_attn_config(
     # composed into config.components (consumers look them up by class via
     # ``component()``).
     linear_attn = _linear_attn_component(server_args, model_config, is_draft)
+    if not is_draft:
+        history_capacity = server_args.resolve_linear_attn_history_capacity(
+            resolve_model_linear_attention(model_config)
+            if linear_attn is not None
+            else None
+        )
+        if history_capacity is not None:
+            assert linear_attn is not None
+            linear_attn = dataclasses.replace(
+                linear_attn, history_capacity=history_capacity
+            )
     if linear_attn is not None:
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
@@ -1263,7 +1280,10 @@ def _prepare_fixed_workspaces(
 
 # ---------- public API ----------
 def _narrow_spec_for_pp(
-    spec: CachePoolSpec, ownership: CacheLayerOwnership
+    spec: CachePoolSpec,
+    ownership: CacheLayerOwnership,
+    *,
+    device: torch.device | str | None = None,
 ) -> CachePoolSpec:
     """Chunk-pipeline stage: physically allocate only this stage's layers'
     planes. The logical geometry (parents, packing, page math) stays the
@@ -1281,7 +1301,7 @@ def _narrow_spec_for_pp(
         spec,
         memory_plan=memory_plan,
         storage_plan=plan_cache_storage(
-            memory_plan, spec.cache_group_specs, offload=offload
+            memory_plan, spec.cache_group_specs, offload=offload, device=device
         ),
     )
 
@@ -1608,7 +1628,7 @@ def create_attn_components(
     logical_plan = None
     if server_args.mapping.has_pp:
         logical_plan = spec.memory_plan
-        spec = _narrow_spec_for_pp(spec, layer_ownership)
+        spec = _narrow_spec_for_pp(spec, layer_ownership, device=config.device)
         target_spec = dataclasses.replace(target_spec, memory_plan=spec.memory_plan)
         if draft_view_spec is not None:
             draft_view_spec = dataclasses.replace(
@@ -1728,6 +1748,8 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=draft_model_config is None
+        and type(recipe) is OrdinaryRecipe,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),

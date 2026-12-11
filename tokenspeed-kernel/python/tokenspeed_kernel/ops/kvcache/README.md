@@ -72,12 +72,13 @@ request IDs (int32 or scheduler int64), persistent hot tags/LRU, and preallocate
 scratch. An invocation resolves the whole request's Q×K selection union.
 Original order, duplicate references, and invalid masks survive in the output.
 
-One CTA per request constructs an open-addressed selection hash. Atomic minimum
-of original indices makes duplicate ownership deterministic. After a CTA barrier,
-resident scanning selects the minimum physical slot for duplicate tags, protects
-selected/current ordinary rows, and stably partitions the old LRU. Unique misses
-use first-occurrence order and the oldest unprotected slots. Before publishing
-tags, an unconditional device trap rejects capacity overflow; probes are bounded.
+One 1024-thread CTA per request constructs an open-addressed selection hash.
+Atomic minimum of original indices makes duplicate ownership deterministic.
+After a CTA barrier, resident scanning selects the minimum physical slot for
+duplicate tags, protects selected/current ordinary rows, and stably partitions
+the old LRU. Unique misses use first-occurrence order and the oldest unprotected
+slots. Before publishing tags, an unconditional device trap rejects capacity
+overflow; probes are bounded.
 The new LRU is remaining old slots, installed misses, then protected old slots.
 Reserved/ring rows participate in lookup but cannot be victims.
 
@@ -91,19 +92,32 @@ existing types. Runtime-scaled address products widen before multiplication.
 The allocator and budget planner share per-entry widths, including int64
 `entry_dest` scratch and int32 final read mappings.
 
-The hash uses int64 keys and int32 owners at a load factor ≤0.5.
-`hash_geometry` selects shared tables whose keys and owners occupy at most
-128 KiB, and budgeted global tables above that threshold.
+Shared tables pack a positive 47-bit history ID and a 16-bit owner into a
+64-bit slot. A per-selection cache records the hash slot for miss detection and
+output mapping. `hash_geometry` prefers a single power-of-two or 1.5x table
+(capped at 24,576 slots) when the full CTA scratch fits the device's opt-in
+SMEM limit (229,568 bytes for W8 with Top-K 2048). When a single table would
+overflow SMEM (for example W16 on SM90 or smaller-SMEM GPUs) and a bounded
+reserved/ring region is present, `HashResolve` switches to a two-tier SMEM plan
+that first indexes reserved/ring tags in a small power-of-two SMEM table so
+ring hits short-circuit before main-table insertion and the main table only
+needs to size for `hot` ordinary keys. If neither SMEM plan fits, the storage
+planner budgets a global table with int64 keys and int32 owners.
 Global `entry_dest` separates canonical destinations from the final output.
-Miss pairs occupy their canonical input positions, with other entries masked;
-the static copy grid therefore requires no CPU read of the miss count.
+Each request's first `miss_counts` pairs hold the compact miss list in
+first-occurrence order. A persistent copy grid reads those counts on the GPU
+and exits early for requests with no misses.
 
-A separate row-parallel CuTe kernel copies mapped pinned host bytes. Integer
-32-bit transfers are used for aligned rows, with a byte path for arbitrary tails.
-Current/seed/accepted/reset helpers also use CuTe. The caller records ready only
-after both resolver and payload copy, and joins write-through before reusing
-current slots. Shared tables are rebuilt on every replay; padding rows never
-write persistent tags or LRU.
+CuTe row copies and seeding use 16-byte L1-bypassing PTX transfers
+(`ld.global.cv.v2.b64` + `st.global.cg.v2.b64` for Host-to-device and
+`ld.global.cg.v2.b64` + `st.global.wt.v2.b64` for writeback) when both base
+addresses and row sizes are 16-byte aligned, falling back to 4-byte and byte
+transfers for smaller alignments. Current/seed/accepted/reset helpers also use CuTe. With prefetch enabled, the
+prefetch stream seeds the consumer, prepares its current-token write slots, and
+resolves and copies misses before recording readiness. The execution stream
+can run the intervening projections before joining that event. The caller joins
+write-through before reusing current slots. Shared tables are rebuilt on every
+replay; padding rows never write persistent tags or LRU.
 
 Compiled executors are cached by device, static geometry, and pointer element
 types. Batch size, pointers, table width/stride, and sequence/accept counts remain
@@ -217,3 +231,9 @@ snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
   colocated RL `pause("kv_cache")` releases staging HBM without CPU backup,
   while static geometry and block-ID metadata remain in
   `named_region("cache_transfer")`.
+
+
+On Ascend 950, monolithic arena clears across groups share one launch.
+A step uploads validated page IDs and per-group field-table addresses, then
+tiles over just those pages on the clearing stream. All offsets are in bytes.
+The arena owns the field tables for the lifetime of its backing allocation.

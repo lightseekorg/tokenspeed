@@ -160,6 +160,7 @@ class CpuConfig:
     disk_metrics: bool = False
     metrics_model_name: str = 'cpu-boundary'
     metrics_app_key: str = ''
+    prefill_execution_time_new_tokens_buckets: tuple = ()
     dp_rank: int = 0
     attn_tp_rank: int = 0
     engine_role: str = 'null'

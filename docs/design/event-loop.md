@@ -197,6 +197,21 @@ if the engine already received the abort. Stream drop and send cleanup compare
 the original local admission's channel before removing an entry. Fresh request
 ids keep delayed wire output or abort messages from reaching a later request.
 
+`abort_engine(rid)` sends the same abort while preserving the original local
+stream and admission. It returns whether a request was found and the abort
+was sent; it does not confirm engine retirement. The native engine normally
+retires a client abort without publishing a terminal frame. Output already in
+transit remains deliverable, but final usage is not guaranteed. The caller
+must bound this drain and drop the stream at its deadline to release local
+admission. An arriving terminal frame or connection failure can end it earlier.
+Explicit abort calls and stream-drop cleanup share send ownership for the
+original admission, even after it leaves the request map. Stream drop releases
+admission immediately; its asynchronous cleanup waits for any in-progress
+abort instead of sending a second one. A successful send suppresses later
+sends for that admission. Failure or cancellation releases send ownership
+without recording success, so the cleanup can retry. This state never belongs
+to a later admission that happens to reuse the request id.
+
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
 request — including fan-out children and retries — must use a fresh room. At
@@ -920,7 +935,8 @@ backpressure. A full queue delays its caller; accepted batches are never discard
 to make room. Eliminating that wait would require an explicit loss/resynchronization
 protocol. A disconnected publisher logs the failed send. Its diagnostic progress
 handle counts outstanding snapshots (including a blocked producer and the active
-worker), their logical bytes and high-water marks, and enqueue-call time. These
+worker), their logical bytes and high-water marks, and blocking enqueue wait
+time (fast non-blocking `try_send` enqueues contribute zero). These
 bytes stay charged until the send completes, even after encoding frees a snapshot.
 They exclude allocator slack and encoded replay buffers; process RSS measures
 those separately. The ownership guard releases counts on failed sends and dropped

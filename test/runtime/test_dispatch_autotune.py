@@ -299,6 +299,9 @@ class _ForwardStepDouble:
         self.max_decode_bs = max_decode_bs
         self.max_tokens_per_req = max_tokens_per_req
 
+    def capture_query_sizes(self):
+        return ()
+
 
 class _AutotuneExecutor:
     """The ModelExecutor state autotune() reads, without the GPU boot."""
@@ -342,6 +345,10 @@ class _AutotuneExecutor:
     def _autotune_draft_experts(self, num_tokens):
         assert tuning_module.is_warming_up()
         self._events.append(("draft_experts", num_tokens))
+
+    def _warmup_runtime_and_scheduler_kernels(self):
+        assert tuning_module.is_warming_up()
+        self._events.append(("runtime_kernels",))
 
 
 class _DrafterDouble:
@@ -506,6 +513,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
             ),
             *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
             *(["draft"] if speculative and not prefill_only else []),
+            ("runtime_kernels",),
             ("group", None),
             *(["save"] if not disabled else []),
         ]
@@ -582,6 +590,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         ("draft_experts", 16),
         *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
+        ("runtime_kernels",),
     ]
     assert not tuning_module.is_warming_up()
 
@@ -656,6 +665,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
     assert events == [
         ("load", None, group, 0),
         ("group", group),
+        ("runtime_kernels",),
         ("group", None),
         ("save", None, group, 0),
     ]
@@ -768,6 +778,7 @@ def test_decode_only_attention_tunes_on_a_decode_step(
         "scrub",
         *([("draft_experts", 24)] if speculative else []),
         "decode",
+        *([] if failure else [("runtime_kernels",)]),
         ("group", None),
         *(["save"] if not disabled and not failure else []),
     ]

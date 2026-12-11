@@ -278,7 +278,9 @@ The pending match views the request-owned hashes. Mutable execution progress
 copies the reused prefix only after admission succeeds.
 KV-event descriptors are also registered only after first admission succeeds,
 before any new cache publication, so capacity-blocked retries do not rebuild
-them.
+them; cold absent pages are deferred until their publication, while Host-warm
+extension pages and any resident, undescribed lower-tier full pages (for
+example, after an L3 read into Host) are registered at admission.
 
 An eviction write-back releases its Device entries before its Host segment
 becomes visible. If recorded or in-flight segment keys would extend a submitted

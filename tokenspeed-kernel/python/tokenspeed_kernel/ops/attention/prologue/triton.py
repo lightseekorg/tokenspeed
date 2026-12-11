@@ -1054,8 +1054,19 @@ def triton_gqa_prologue(
         kernel = _gqa_prologue_fp4_parallel_kernel if parallel else _gqa_prologue_kernel
         launch_options = {"launch_pdl": True} if enable_pdl else {}
         if not parallel:
+            # Standalone direct FP16 rounding is verified on gfx950. Keep
+            # gfx12 unchanged until its standalone midpoint behavior is checked.
             launch_options["DIRECT_FP16_ROUNDING"] = (
-                fp4 and platform.is_cdna4 and q.dtype == torch.float16
+                platform.is_cdna4
+                and q.dtype == torch.float16
+                and (
+                    fp4
+                    or (
+                        cache_format is KVCacheFormat.NATIVE
+                        and cache.k_cache.dtype == torch.float16
+                        and query_dtype == torch.float16
+                    )
+                )
             )
         kernel_launcher(
             kernel,

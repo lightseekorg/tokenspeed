@@ -305,6 +305,12 @@ public:
     // pages, each chained on the one before. A page is hashed once, the first
     // time it is asked for: its tokens never change.
     std::span<const std::uint64_t> KvEventBlockHashes(std::size_t num_pages);
+    // Looks up a previously cached or remembered KV-event block hash for `page`
+    // without forcing FNV-1a hashing of earlier cached prefix pages.
+    std::optional<std::uint64_t> CachedKvEventBlockHash(std::size_t page) const noexcept;
+    // Records an already-known KV-event block hash (from `kv_event_boundaries_`
+    // or newly computed) when extending this request's contiguous cached window.
+    void RememberKvEventBlockHash(std::size_t page, std::uint64_t hash);
     std::span<const std::int32_t> TokenSlice(std::int32_t begin, std::int32_t size) const {
         return token_container_.TokenSlice(TokenContainer::Window{.begin = begin, .size = size});
     }
@@ -461,6 +467,7 @@ private:
     bool destination_ready_{false};
     std::int32_t prefix_granularity_{};
     std::optional<std::vector<std::string>> prompt_prefix_hashes_{};
+    std::size_t kv_event_block_hash_begin_{0};
     std::vector<std::uint64_t> kv_event_block_hashes_;
     fsm::State state_;
 };

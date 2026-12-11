@@ -67,7 +67,9 @@ from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
 )
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -163,7 +165,15 @@ class DraftProposalSampler:
             # logits, which a hot-token head keeps narrower than the full vocab.
             draft_vocab_size = vocab_size if vocab_map is None else vocab_map.shape[0]
             self._sample_workspace = draft_sample_workspace(
-                max_bs, draft_vocab_size, device
+                max_bs * max(1, spec_num_tokens - 1),
+                draft_vocab_size,
+                device,
+                probability_order=(
+                    "canonical"
+                    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                    else "tiled"
+                ),
+                pool_rows=pool_rows,
             )
             if vocab_map is not None:
                 if (
@@ -246,19 +256,24 @@ class DraftProposalSampler:
         """Sample this step's draft tokens and record their distribution.
 
         Args:
-            logits: ``[bs, V_draft]`` draft logits, one row per request in
+            logits: ``[bs, V_draft]`` logits or independent step-major
+                ``[S, bs, V_draft]`` block logits, one row per request in
                 batch order (padding rows included; ``bs`` is the padded
                 graph batch under replay).
             step: Draft step index; the token lands in verify candidate
                 column ``step + 1`` and ``q`` in ``draft_probs[:, step]``.
             bias: Optional Markov correction added in the sampling kernel.
-            out: Optional strided destination for the sampled token IDs.
+            out: Strided token destination; required as ``[bs, S]`` for a block.
 
         Returns:
             ``[bs]`` int32 draft-vocab token ids.
         """
         self._check_step(step)
-        bs = logits.shape[0]
+        bs = logits.shape[-2]
+        if logits.ndim == 3:
+            self._check_step(step + logits.shape[0] - 1)
+            if out is None:
+                raise ValueError("block proposals require an explicit [B, S] output")
         if self._shard_ranks is not None:
             # A forward without logits rows (a cache-only chunk) hands over no shard and proposes nothing.
             if bs == 0:

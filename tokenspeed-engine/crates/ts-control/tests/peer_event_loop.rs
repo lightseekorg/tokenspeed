@@ -126,7 +126,7 @@ struct NoPushes;
 impl PagePusher for NoPushes {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,
@@ -236,7 +236,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
 #[derive(Default)]
 struct FrontendState {
     inbox: StdMutex<VecDeque<EngineRequest>>,
-    finished: StdMutex<HashMap<String, &'static str>>,
+    finished: StdMutex<HashMap<String, StreamedOutput>>,
     replies: StdMutex<Vec<ControlOutput>>,
 }
 impl FrontendState {
@@ -246,8 +246,8 @@ impl FrontendState {
     fn wait_finished(&self, rid: &str) -> &'static str {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(5) {
-            if let Some(&reason) = self.finished.lock().unwrap().get(rid) {
-                return reason;
+            if let Some(output) = self.finished.lock().unwrap().get(rid) {
+                return output.finish_reason.unwrap();
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -287,8 +287,8 @@ impl Frontend for ChannelFrontend {
     fn send(&mut self, outputs: Vec<StreamedOutput>, _: Load) {
         let mut fin = self.state.finished.lock().unwrap();
         for o in outputs {
-            if let Some(reason) = o.finish_reason {
-                fin.insert(o.rid, reason);
+            if o.finish_reason.is_some() {
+                fin.insert(o.rid.clone(), o);
             }
         }
     }
@@ -1165,6 +1165,7 @@ fn peer_registration_case(registration_fails: bool) {
             id: 7,
             end: PAGE,
             manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
         };
         probe
             .versioned(&rank.endpoint, &Message::Pin(key.clone(), offer.clone()))
@@ -1405,7 +1406,7 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         );
     };
     let mut flush_count = 0;
-    let mut read = |holder: &MemoryRank, rid| {
+    let mut read = |endpoint: &str, rid, expected_hits: usize| {
         reader.frontend.push(EngineRequest::Control(Box::new(
             ControlRequest::FlushCache(FlushCacheReqInput {
                 rid: None,
@@ -1422,10 +1423,21 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         let EngineRequest::Add(mut request) = add_req(rid, tokens, 1) else {
             unreachable!()
         };
-        request.peer_holder = Some(holder.endpoint.clone());
+        request.peer_holder = Some(endpoint.to_owned());
         request.peer_expected_tokens = Some(prefix.len() as u64);
+        let before = scheduler.lock().peer_stats().landed_tokens;
         reader.frontend.push(EngineRequest::Add(request));
         assert_eq!(reader.frontend.wait_finished(rid), "length");
+        let landed = scheduler.lock().peer_stats().landed_tokens - before;
+        let outputs = reader.frontend.finished.lock().unwrap();
+        let output = &outputs[rid];
+        assert_eq!(landed, expected_hits as u64, "{rid}");
+        assert_eq!(output.cached_tokens, landed as i64, "{rid}");
+        assert_eq!(output.output_ids.len(), 1, "{rid}");
+        eprintln!(
+            "{rid}: peer={landed} cached={} output={:?}",
+            output.cached_tokens, output.output_ids
+        );
         reads.try_iter().collect::<Vec<_>>()
     };
     let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
@@ -1437,22 +1449,49 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         }
     };
 
+    assert!(read(&holder_a.endpoint, "cold", 0).is_empty());
     seed(&holder_a, "seed-a");
-    check_bytes(read(&holder_a, "read-a"), "reused", 11);
+    check_bytes(
+        read(&holder_a.endpoint, "read-a", prefix.len()),
+        "reused",
+        11,
+    );
     cycle(&holder_a, 0);
     seed(&holder_a, "seed-a-recovered");
-    assert!(read(&holder_a, "stale-layout").is_empty());
-    check_bytes(read(&holder_a, "rediscovered-layout"), "a-new", 22);
+    check_bytes(
+        read(&holder_a.endpoint, "first-after-resume", prefix.len()),
+        "a-new",
+        22,
+    );
+
+    {
+        let outputs = reader.frontend.finished.lock().unwrap();
+        assert_eq!(
+            outputs["first-after-resume"].output_ids,
+            outputs["read-a"].output_ids
+        );
+    }
 
     cycle(&holder_b, 0);
     seed(&holder_b, "seed-b-reused");
     let failed = scheduler.lock().peer_stats().failed_landings;
-    assert!(read(&holder_b, "reused-address").is_empty());
+    assert!(read(&holder_b.endpoint, "reused-address", 0).is_empty());
     assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
     cycle(&holder_b, 3);
     seed(&holder_b, "seed-b-fresh");
-    assert!(read(&holder_b, "stale-b-layout").is_empty());
-    check_bytes(read(&holder_b, "read-b-fresh"), "b-new", 33);
+    check_bytes(
+        read(&holder_b.endpoint, "first-b-fresh", prefix.len()),
+        "b-new",
+        33,
+    );
+    // A listener which never serves discovery must fall back under the lookup budget.
+    let unavailable = PeerListener::bind("127.0.0.1", 0).unwrap();
+    assert!(read(
+        &format!("127.0.0.1:{}", unavailable.port()),
+        "unavailable",
+        0
+    )
+    .is_empty());
     assert!(reader.probe.events().is_empty());
 
     stop.store(true, Ordering::Relaxed);
