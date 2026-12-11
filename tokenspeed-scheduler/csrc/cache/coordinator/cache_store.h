@@ -337,6 +337,32 @@ public:
 
     bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
 
+    // Configures the boundary-token threshold used to distinguish Host inserts
+    // and reuses that may qualify for Disk cleaning from short-prompt churn.
+    void ConfigureDiskCleaningAdmission(std::int32_t min_clean_tokens) {
+        disk_cleaning_min_tokens_ = min_clean_tokens;
+        if (host_pool_ != nullptr) {
+            for (CacheGroup& group : groups_) {
+                group.Index().SetCleaningMinTokens(*host_pool_, min_clean_tokens);
+            }
+        }
+    }
+    bool CouldAdmitForDiskCleaning(const BoundaryTree::Node* node, std::int32_t logical_block_index,
+                                   std::uint32_t group_id) const {
+        if (disk_cleaning_min_tokens_ <= 0) return true;
+        std::int64_t branch_tokens = node != nullptr ? node->boundary_tokens : 0;
+        if (branch_tokens <= 0 && logical_block_index >= 0) {
+            const std::int32_t group_granularity = groups_[group_id].Spec().block_granularity;
+            const std::int64_t span = group_granularity > 0 ? group_granularity : prefix_granularity_;
+            branch_tokens = (static_cast<std::int64_t>(logical_block_index) + 1) * span;
+        }
+        return branch_tokens <= 0 || branch_tokens >= disk_cleaning_min_tokens_;
+    }
+    void NoteQualifyingHostInsert() noexcept { ++qualifying_host_inserts_; }
+    void NoteRepairHostInsert() noexcept { ++repair_host_inserts_; }
+    std::uint64_t QualifyingHostInserts() const noexcept { return qualifying_host_inserts_; }
+    std::uint64_t RepairHostInserts() const noexcept { return repair_host_inserts_; }
+
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
     void ClearGroups() {
@@ -403,6 +429,9 @@ private:
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
     CacheMutationSink mutation_sink_;
+    std::int32_t disk_cleaning_min_tokens_{0};
+    std::uint64_t qualifying_host_inserts_{0};
+    std::uint64_t repair_host_inserts_{0};
 };
 
 }  // namespace tokenspeed

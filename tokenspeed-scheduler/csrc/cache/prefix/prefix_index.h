@@ -586,6 +586,41 @@ public:
         return entry_it->key;
     }
 
+    // The boundary-tree node held by the entry at `location` on this tier, in
+    // O(1) via the location index; null when absent or unbound.
+    const BoundaryTree::Node* BoundaryOf(const BlockPool& pool, CacheBlockLocation location) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return nullptr;
+        }
+        ConstCacheEntryIterator entry_it = findEntry(*cache_index, location);
+        if (entry_it == cache_index->entries.end() || !entry_it->boundary) {
+            return nullptr;
+        }
+        return &entry_it->boundary.node();
+    }
+
+    // Monotonic mutation counter for entries joining, leaving, or relocating on
+    // `pool`'s tier.
+    std::uint64_t Membership(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index == nullptr ? 0 : cache_index->membership;
+    }
+
+    void SetCleaningMinTokens(const BlockPool& pool, std::int32_t min_tokens) {
+        cacheEntries(pool).cleaning_min_tokens = min_tokens;
+    }
+
+    std::uint64_t QualifyingFirstAcquires(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index == nullptr ? 0 : cache_index->qualifying_first_acquires;
+    }
+
+    std::uint64_t QualifyingUndemotions(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index == nullptr ? 0 : cache_index->qualifying_undemotions;
+    }
+
     std::optional<CachedBlockMetadata> MetadataFor(const BlockPool& pool, CacheBlockLocation location) const {
         const CacheEntries* cache_index = findCacheEntries(pool);
         if (cache_index == nullptr) {
@@ -704,6 +739,41 @@ public:
                                                  .metadata = metadataOf(entry),
                                                  .pinned = !entry.block_ref.unique()});
         }
+    }
+
+    // Same as ForEachEntry, also passing the entry's bound BoundaryTree node
+    // (null if unbound) so callers can inspect tier residency without hashing.
+    template <typename Visit>
+    void ForEachEntryWithBoundary(const BlockPool& pool, const Visit& visit) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return;
+        }
+        for (const CacheEntry& entry : cache_index->entries) {
+            const BoundaryTree::Node* node = entry.boundary ? &entry.boundary.node() : nullptr;
+            visit(entry.key,
+                  CachedBlockSnapshot{.location = entry.block_ref->Location(),
+                                      .metadata = metadataOf(entry),
+                                      .pinned = !entry.block_ref.unique()},
+                  node);
+        }
+    }
+
+    // Same as ForEachEntry, stopping as soon as `visit` returns false.
+    template <typename Visit>
+    bool ForEachEntryUntil(const BlockPool& pool, const Visit& visit) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return true;
+        }
+        for (const CacheEntry& entry : cache_index->entries) {
+            if (!visit(entry.key, CachedBlockSnapshot{.location = entry.block_ref->Location(),
+                                                      .metadata = metadataOf(entry),
+                                                      .pinned = !entry.block_ref.unique()})) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Maintenance inspection only: borrowing neither pins the block nor
@@ -1041,7 +1111,13 @@ public:
             // The returned RAII owner pins the block. As for Find(), traversal
             // suspends its order node only if it actually reaches this entry.
             match.blocks[i] = entry_it->block_ref;
-            entry_it->was_acquired = true;
+            if (!entry_it->was_acquired) {
+                entry_it->was_acquired = true;
+                const std::int32_t btokens = entry_it->boundary ? entry_it->boundary.node().boundary_tokens : 0;
+                if (btokens <= 0 || btokens >= cache_index->cleaning_min_tokens) {
+                    ++cache_index->qualifying_first_acquires;
+                }
+            }
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
             mergeSession(*entry_it, session);
             touchEntry(*cache_index, entry_it, access_epoch);
@@ -1175,6 +1251,11 @@ private:
         // Counts the entries that joined, left or moved, so an EvictableEntry
         // can tell that the entry it borrows may be gone or elsewhere.
         std::uint64_t membership{0};
+        // Minimum boundary tokens for a first acquisition or undemotion on this
+        // tier to bump the cleaning wakeup counters below.
+        std::int32_t cleaning_min_tokens{0};
+        std::uint64_t qualifying_first_acquires{0};
+        std::uint64_t qualifying_undemotions{0};
         // TrackParentEntries: by LCM block id; empty when not tracked.
         std::vector<ParentEntries> parent_entries;
     };
@@ -1245,7 +1326,15 @@ private:
     void touchEntry(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t access_epoch) {
         entry_it->max_access_epoch = std::max(entry_it->max_access_epoch, access_epoch);
         // A touch ends a demotion; markDemoted marks the entry after its own.
-        entry_it->demoted = false;
+        if (entry_it->demoted) {
+            entry_it->demoted = false;
+            if (access_epoch != 0) {
+                const std::int32_t btokens = entry_it->boundary ? entry_it->boundary.node().boundary_tokens : 0;
+                if (btokens <= 0 || btokens >= cache_index.cleaning_min_tokens) {
+                    ++cache_index.qualifying_undemotions;
+                }
+            }
+        }
         if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry_it->last_access_epoch;
         if (previous_epoch == access_epoch) {

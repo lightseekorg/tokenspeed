@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory_resource>
 #include <numeric>
@@ -4694,6 +4695,307 @@ TEST(DiskTierTest, LargeSinkTokensDoesNotOverflowInLruCleaning) {
     EXPECT_EQ(write.disk_blocks.size(), 2u);
     cache.disks.Complete(cache::DiskDone{.op_id = write.op_id, .success = true});
     for (const CacheKey& key : keys) {
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+    }
+}
+
+TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvents) {
+    // 1. Full Host filled with < min_clean_tokens dirty entries + non-full Disk:
+    //    StartCleaning() backs off exponentially across continuous short-prompt
+    //    churn (both LRU and GDS) and wakes immediately when a >= min_clean_tokens
+    //    branch lands on Host.
+    for (bool gds : {false, true}) {
+        SCOPED_TRACE(gds);
+        DiskConfig limits = gds ? GdsDiskLimits() : Limits();
+        limits.min_clean_tokens = 4 * kGrain;
+        limits.max_host_blocks = 16;
+        limits.max_write_host_blocks = 8;
+        limits.max_blocks_per_operation = 16;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/64, limits, /*host_parents=*/24);
+        if (gds) ConfigureDiskGds(cache);
+
+        // Seed an existing Disk-only >= min_clean_tokens checkpoint so Disk is
+        // non-empty (and hybrid repair sees repairable Disk State entries).
+        const auto seed = cache.OnHostOnly(Prompt(4, 1));
+        CopyToDisk(cache, seed);
+        cache.EvictFromHost(seed);
+
+        // Fill all remaining Host parents with < min_clean_tokens dirty prompts.
+        std::deque<std::vector<CacheKey>> short_prompts;
+        std::int32_t short_seed = 100;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            short_prompts.push_back(cache.OnHostOnly(Prompt(2, short_seed++)));
+        }
+        ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+        ASSERT_GT(cache.disk.NumEmptyLcmBlocks(), 0);
+
+        // First empty scan enters backoff (8 ticks); 100 ticks of continuous
+        // short-prompt churn must skip >= 95 scans (exponential: 8+16+32+64).
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 0u);
+
+        constexpr std::uint64_t kChurnTicks = 100;
+        for (std::uint64_t tick = 0; tick < kChurnTicks; ++tick) {
+            if (tick % 3 == 0) {
+                // Evict the oldest short prompt whole (matching segment
+                // eviction) and replace it with a fresh < min_clean_tokens prompt.
+                cache.EvictFromHost(short_prompts.front());
+                short_prompts.pop_front();
+                short_prompts.push_back(cache.OnHostOnly(Prompt(2, short_seed++)));
+            }
+            cache.disks.StartCleaning();
+            EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        }
+        EXPECT_GE(cache.disks.IdleScanSkips(), 95u)
+            << "short-prompt Host churn must not defeat empty-scan exponential backoff";
+
+        // Now a qualifying >= min_clean_tokens branch arrives: the very next
+        // StartCleaning() must wake immediately without waiting for backoff.
+        cache.EvictFromHost(short_prompts.front());
+        short_prompts.pop_front();
+        cache.EvictFromHost(short_prompts.front());
+        short_prompts.pop_front();
+        const auto long_keys = cache.OnHostOnly(Prompt(4, 999));
+        // Keep Host below clean-reserve target (0 empty parents).
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            short_prompts.push_back(cache.OnHostOnly(Prompt(1, short_seed++)));
+        }
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "qualifying >= min_clean_tokens branch must wake cleaning immediately";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        for (const auto& key : long_keys) {
+            EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        }
+    }
+
+    // 2. require_reuse_for_cleaning: continuous un-reused Host churn stays
+    //    backed off; reusing a qualifying branch wakes cleaning immediately.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 16;
+        limits.max_write_host_blocks = 8;
+        limits.max_blocks_per_operation = 16;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/64, limits, /*host_parents=*/19);
+
+        const auto target_branch = cache.OnHostOnly(Prompt(3, 1));
+        std::deque<std::vector<CacheKey>> cold_prompts;
+        std::int32_t cold_seed = 200;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cold_prompts.push_back(cache.OnHostOnly(Prompt(2, cold_seed++)));
+        }
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        for (int tick = 0; tick < 25; ++tick) {
+            if (tick % 4 == 0) {
+                cache.EvictFromHost(cold_prompts.front());
+                cold_prompts.pop_front();
+                cold_prompts.push_back(cache.OnHostOnly(Prompt(2, cold_seed++)));
+            }
+            cache.disks.StartCleaning();
+            EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        }
+        EXPECT_GE(cache.disks.IdleScanSkips(), 22u) << "un-reused Host inserts must stay backed off";
+
+        // Reuse target_branch's State checkpoint on Host -> wakes immediately.
+        {
+            const std::array tip{target_branch.back()};
+            auto& state_index = cache.coordinator.Store().Groups()[1].Index();
+            const GroupPrefixProbe probe{.hits = {1}};
+            const auto reused = state_index.AcquireMatched(
+                cache.host, tip, 0, probe, CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator),
+                /*session=*/nullptr);
+            ASSERT_EQ(reused.blocks.size(), 1u);
+        }
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "reusing a qualifying Host branch must wake cleaning immediately";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        for (const auto& key : target_branch) {
+            EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        }
+    }
+
+    // 3. Disk removal under backoff wakes cleaning immediately to repair a
+    //    lost ancestor beneath a Disk-only >= min_clean_tokens checkpoint.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 3 * kGrain;
+        limits.max_host_blocks = 16;
+        limits.max_write_host_blocks = 8;
+        limits.max_blocks_per_operation = 16;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/64, limits, /*host_parents=*/16);
+
+        const auto chain = cache.OnHostOnly(Prompt(3, 77));  // P0, P1, P2, State2
+        CopyToDisk(cache, chain);
+        // Evict P1, P2, State2 from Host; keep P0 on Host+Disk.
+        cache.EvictFromHost(std::span{chain}.subspan(1));
+        std::int32_t short_seed = 400;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, short_seed++));
+        }
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
+
+        // Drop ancestor P0 from Disk -> must wake immediately and repair P0.
+        ASSERT_TRUE(cache.coordinator.Disk().DropUnreadableEntry(chain[0]));
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto repair = cache.disks.TakeCommands();
+        ASSERT_EQ(repair.size(), 1u) << "Disk removal must wake backed-off cleaning immediately for repair";
+        cache.disks.Complete(cache::DiskDone{.op_id = repair[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[0]));
+    }
+
+    // 4. Undemoting a qualifying Host branch wakes cleaning immediately.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+
+        const auto keys = cache.OnHostOnly(Prompt(2, 88));
+        const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
+        ASSERT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
+
+        cache.coordinator.Host().TouchHostKeys(keys);
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "undemoting a qualifying Host branch must wake cleaning immediately";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        for (const auto& key : keys) {
+            EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        }
+    }
+}
+
+TEST(DiskTierTest, LruCleaningLargePoolShortPromptsDoesNotSpin) {
+    // Reproduce the 7P2D hybrid soak topology at unit-test scale:
+    // Full (packing=8) + State (packing=1), min_clean_tokens = 4 pages,
+    // thousands of dirty < min_clean_tokens Host entries (0 empty Host parents)
+    // alongside 500 Disk-only checkpoints sharing a common system-prompt prefix.
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 8, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = 4 * kGrain;
+    limits.max_host_blocks = 256;
+    limits.max_write_host_blocks = 128;
+    limits.max_blocks_per_operation = 64;
+    constexpr std::int32_t kHostParents = 3072;
+    constexpr std::int32_t kDiskParents = 16384;
+    DiskTierCache cache(specs, kDiskParents, limits, kHostParents);
+
+    const Prompt sys_prompt(2, 1);
+    auto make_extended = [&](std::int32_t extra_pages, std::int32_t seed) {
+        Prompt p(2 + extra_pages, 1);
+        for (std::int32_t page = 2; page < 2 + extra_pages; ++page) {
+            for (std::int32_t t = 0; t < kGrain; ++t) {
+                p.tokens[static_cast<std::size_t>(page * kGrain + t)] = seed * 100000 + page * 100 + t;
+            }
+        }
+        std::vector<std::span<const std::int32_t>> spans;
+        for (std::int32_t page = 0; page < 2 + extra_pages; ++page) {
+            spans.emplace_back(p.tokens.data() + page * kGrain, kGrain);
+        }
+        p.hashes = ComputePrefixHashes(spans, "");
+        return p;
+    };
+
+    const ContentHash sys_hash0{sys_prompt.hashes[0]};
+    const ContentHash sys_hash1{sys_prompt.hashes[1]};
+
+    // Seed 500 Disk-only >= min_clean_tokens checkpoints sharing the 2-page prefix
+    // (omitting page 2 from Disk so repair searches traverse the shared subtree
+    // without resolving, reproducing worst-case repair scan work).
+    for (std::int32_t i = 0; i < 500; ++i) {
+        const Prompt long_p = make_extended(2, 100 + i);
+        const auto keys = cache.OnHostOnly(long_p);
+        std::vector<CacheKey> to_disk;
+        for (const auto& k : keys) {
+            if (k.content_hash != sys_hash0 && k.content_hash != sys_hash1 &&
+                k.content_hash != ContentHash{long_p.hashes[2]} &&
+                !cache.coordinator.Disk().ContainsDiskCachedBlock(k)) {
+                to_disk.push_back(k);
+            }
+        }
+        CopyToDisk(cache, to_disk);
+        std::vector<CacheKey> to_evict;
+        for (const auto& k : keys) {
+            if (k.content_hash != sys_hash0 && k.content_hash != sys_hash1) {
+                to_evict.push_back(k);
+            }
+        }
+        cache.EvictFromHost(to_evict);
+    }
+
+    // Fill all remaining Host parents with dirty < min_clean_tokens prompts.
+    std::int32_t next_short_seed = 50000;
+    while (cache.host.NumEmptyLcmBlocks() > 0) {
+        const Prompt short_p(2, next_short_seed++);
+        cache.OnHostOnly(short_p);
+    }
+    ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+    ASSERT_GT(cache.disk.NumEmptyLcmBlocks(), 0);
+    const auto reserve = cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/16);
+    ASSERT_FALSE(reserve.meets_target);
+    ASSERT_FALSE(reserve.disk_saturated);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    cache.disks.StartCleaning();
+    const auto t1 = std::chrono::steady_clock::now();
+    EXPECT_TRUE(cache.disks.TakeCommands().empty());
+
+    // Simulate 200 scheduler ticks with continuous < min_clean_tokens Host churn.
+    constexpr int kTicks = 200;
+    double cleaning_total_ms = 0.0;
+    for (int tick = 0; tick < kTicks; ++tick) {
+        if (tick % 5 == 0) {
+            const Prompt short_p(2, next_short_seed++);
+            cache.OnHostOnly(short_p);
+        }
+        const auto s0 = std::chrono::steady_clock::now();
+        cache.disks.StartCleaning();
+        const auto s1 = std::chrono::steady_clock::now();
+        cleaning_total_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+    }
+    const double first_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    RecordProperty("first_scan_ms", std::to_string(first_ms));
+    RecordProperty("ticks_200_cleaning_ms", std::to_string(cleaning_total_ms));
+    RecordProperty("idle_scan_skips", std::to_string(cache.disks.IdleScanSkips()));
+    EXPECT_GE(cache.disks.IdleScanSkips(), 190u);
+    EXPECT_LT(cleaning_total_ms, 500.0);
+
+    // Once a qualifying >= min_clean_tokens branch lands on Host, cleaning must
+    // still wake immediately and publish it to Disk.
+    const auto qualifying = cache.OnHostOnly(Prompt(4, 999999));
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    ASSERT_EQ(writes.size(), 1u);
+    cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+    for (const auto& key : qualifying) {
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
     }
 }

@@ -409,6 +409,7 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     // store's whose Device entry left before the ACK, one it starts without a
     // parent, until a publication through its hash gives it its boundary (and,
     // past page 0, links it).
+    const std::uint64_t prev_membership = index.Membership(*store_.HostPool());
     index.Register(*store_.HostPool(), block_ref, key, metadata.eviction.last_access_epoch,
                    metadata.eviction.logical_block_index, metadata.eviction.boundary_kind, /*newly_cached=*/nullptr,
                    metadata.session);
@@ -417,11 +418,25 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (metadata.demoted) {
         index.MarkDemoted(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch);
     }
+    BoundaryTree::Node* node = nullptr;
     if (store_.GroupIsState(key.group_id)) {
-        BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
+        node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+    }
+    if (store_.DiskPool() != nullptr && !metadata.demoted && index.Membership(*store_.HostPool()) != prev_membership) {
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
+        const bool on_disk = (node == nullptr || node->OnDisk()) && index.Contains(*store_.DiskPool(), key);
+        if (!on_disk) {
+            if (store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
+                store_.NoteQualifyingHostInsert();
+            } else if (node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0) {
+                store_.NoteRepairHostInsert();
+            }
+        }
     }
 }
 
