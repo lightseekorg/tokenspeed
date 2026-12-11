@@ -2821,8 +2821,10 @@ tile widths are capped to limit register pressure. A bounded CPU cache reuses
 configuration choices across calls. Split counts need not be powers of two;
 the final reduction masks unused partial-result slots.
 
-On gfx950 each logit is read once, so the loads are non-temporal. Rows of
-vocabularies of 180,000 or more split into 32,768-wide tiles up to 128 rows.
+On gfx950 each logit is read once, so the loads are non-temporal. For
+vocabularies with at least 180,000 columns and batches of 33 rows through 128
+rows, each row splits into 32,768-element tiles. Smaller batches split each
+row into narrower tiles, and larger batches use one program per row.
 The row count selects the kernel and its tile: during warmup
 (`is_warming_up()`) the operator compiles every kernel and tile that any row
 count and either output dtype select, so a new batch size compiles nothing

@@ -394,8 +394,9 @@ def _argmax_launch(
         scratch: Empty when ``_split_count(rows, N)`` is None, which is the
             one-program-per-row kernel. Otherwise the split kernels' three
             tensors in this order: FP32 partial maxima ``[rows, splits]``,
-            INT32 partial indices ``[rows, splits]`` and the INT32 per-row
-            counter ``[rows]``.
+            INT32 partial indices ``[rows, splits]`` and the zero-filled
+            INT32 per-row counter ``[rows]``. The kernels count the finished
+            programs of a row in it and restore the zeros.
 
     Returns:
         ``(kernel, grid, args, kwargs)``: the Gluon kernel, its launch grid,
