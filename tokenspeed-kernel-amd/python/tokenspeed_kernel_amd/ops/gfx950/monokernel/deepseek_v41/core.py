@@ -486,8 +486,9 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
             ops.rope
             + gl.maximum(gl.load(ops.positions + row), 0).to(tl.int64) * ROPE_DIM
         )
+        cosine, sine = selected._rope_tables(rope_row, dims, ROPE_DIM)
         result = selected._inverse_rope(
-            result, dims, out_heads, rope_row, db * DIM_BLOCK, ROPE_DIM
+            result, dims, out_heads, cosine, sine, db * DIM_BLOCK, ROPE_DIM
         )
     xo = mb._words("xo").to(gl.pointer_type(gl.bfloat16), bitcast=True)
     cdna4.buffer_store(
