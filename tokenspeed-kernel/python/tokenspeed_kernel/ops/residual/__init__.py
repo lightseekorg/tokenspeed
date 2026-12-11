@@ -963,7 +963,16 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     )
 
     if weight.dtype == _torch.bfloat16:
-        if routed_out is not None or y_fp8_out is not None:
+        if any(
+            target is not None
+            for target in (
+                routed_out,
+                y_fp8_out,
+                y_routed_sf_out,
+                y_shared_sf_out,
+                shared_sf_block_m,
+            )
+        ):
             return None
         return _try_prepared_mhc_shifted_post_pre_norm(
             "mhc_shifted_post_pre_norm_quantize_fp8",
@@ -1158,10 +1167,15 @@ def _try_prepared_mhc_shifted_post_pre_norm(
         (post, (tokens, 4), _torch.float32),
         (comb, (tokens, 4, 4), _torch.float32),
         (norm_weight, (hidden,), _torch.bfloat16),
+        (scale, (3,), _torch.float32),
+        (base, (24,), _torch.float32),
     )
     if (
-        x.dtype != _torch.bfloat16
+        not x.is_cuda
+        or x.dtype != _torch.bfloat16
         or not x.is_contiguous()
+        or weight.device != x.device
+        or not weight.is_contiguous()
         or sinkhorn_iters < 1
         or any(
             t.shape != shape
