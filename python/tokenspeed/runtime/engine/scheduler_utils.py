@@ -857,10 +857,12 @@ class PackedBlockTables(NamedTuple):
         tables: Per-group int32 views into the one device storage.
         tables_cpu: The same tables as views into one pinned host copy, for
             planning that must not wait on the device; empty unless asked for.
+        spans: Per-group ``(released, pages)`` bounds from the same scheduler read.
     """
 
     tables: dict[str, torch.Tensor]
     tables_cpu: dict[str, torch.Tensor]
+    spans: dict[str, np.ndarray]
 
 
 def block_tables_from_forward_op(
@@ -931,7 +933,7 @@ def packed_block_tables_from_forward_op(
     Returns:
         Device and (with ``host_tables``) host per-group tensor views in
         ``expected_group_ids`` order when supplied, otherwise preserving
-        producer order.
+        producer order, together with the row spans read while packing.
 
     Raises:
         ValueError: If strict contract validation or a row span fails before
@@ -1075,7 +1077,7 @@ def packed_block_tables_from_forward_op(
         if host_tables:
             out_cpu[key] = torch.empty((rows, 0), dtype=torch.int32)
     if not packable:
-        return PackedBlockTables(out, out_cpu)
+        return PackedBlockTables(out, out_cpu, spans_by_id)
     pin_memory = device.type in ("cuda", "npu")
     if device.type == "npu":
         staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
@@ -1095,7 +1097,7 @@ def packed_block_tables_from_forward_op(
         shape = (arr.shape[0], columns)
         size = shape[0] * shape[1]
         out[key] = packed[offset : offset + size].view(shape)
-    return PackedBlockTables(out, out_cpu)
+    return PackedBlockTables(out, out_cpu, spans_by_id)
 
 
 def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:

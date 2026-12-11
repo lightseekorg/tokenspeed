@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -36,9 +36,32 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 )
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
+
+
+class BatchBlockTables(Mapping[str, torch.Tensor]):
+    """One forward's table views and the scheduler spans read while packing them."""
+
+    def __init__(
+        self,
+        tables: Mapping[str, torch.Tensor],
+        spans: Mapping[str, np.ndarray],
+    ) -> None:
+        self._tables = tables
+        self.spans = spans
+
+    def __getitem__(self, group_id: str) -> torch.Tensor:
+        return self._tables[group_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._tables)
+
+    def __len__(self) -> int:
+        return len(self._tables)
 
 
 def build_managed_cache_metadata(
@@ -149,6 +172,9 @@ class CacheBatchMetadata:
                 if host_tables
                 else None
             ),
+            group_table_spans={
+                group_id: tables.spans[group_id] for group_id in group_ids
+            },
             num_requests=num_requests,
             forward_op=forward_op,
         )
@@ -160,6 +186,7 @@ class CacheBatchMetadata:
         group_ids: tuple[str, ...],
         group_tables: Mapping[str, torch.Tensor],
         group_tables_cpu: Mapping[str, torch.Tensor] | None,
+        group_table_spans: Mapping[str, np.ndarray],
         num_requests: int,
         forward_op: Any,
     ) -> CacheBatchMetadata:
@@ -203,7 +230,14 @@ class CacheBatchMetadata:
 
         metadata = object.__new__(cls)
         object.__setattr__(metadata, "group_ids", group_ids)
-        object.__setattr__(metadata, "_group_tables", MappingProxyType(ordered))
+        object.__setattr__(
+            metadata,
+            "_group_tables",
+            BatchBlockTables(
+                MappingProxyType(ordered),
+                MappingProxyType(dict(group_table_spans)),
+            ),
+        )
         object.__setattr__(
             metadata,
             "_group_tables_cpu",

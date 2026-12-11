@@ -687,15 +687,24 @@ class SamplingBackend(ABC):
 
         Synthetic lengths and backend RNG buffers must be written before
         capture so captured operations read initialized persistent storage.
+        Capture must not advance the synthetic sequence seen by serving.
         """
-        self._prepare_synthetic_acceptance()
-        if self._prefill_state is not None:
-            self._prefill_state.prepare(capture=True)
-        self._prepare_step_hook(
-            num_tokens_per_req=num_tokens_per_req,
-            bs=bs,
-            request_pool_indices=None,
+        synthetic_generator = self._synthetic_generator
+        synthetic_state = (
+            synthetic_generator.get_state() if synthetic_generator is not None else None
         )
+        try:
+            self._prepare_synthetic_acceptance()
+            if self._prefill_state is not None:
+                self._prefill_state.prepare(capture=True)
+            self._prepare_step_hook(
+                num_tokens_per_req=num_tokens_per_req,
+                bs=bs,
+                request_pool_indices=None,
+            )
+        finally:
+            if synthetic_state is not None:
+                synthetic_generator.set_state(synthetic_state)
 
     def _prepare_synthetic_acceptance(self) -> None:
         if self._synthetic_lengths is None:

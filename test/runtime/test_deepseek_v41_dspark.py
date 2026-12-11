@@ -63,6 +63,7 @@ from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention import registry as attention_registry
+from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41DecoderView,
     V41PrefillSpan,
@@ -1993,18 +1994,20 @@ def test_fine_verify_graph_capture_plan_and_keys():
     runner.sampling_backend = None
     runner.max_tokens_per_req = 6
     runner.drafter = drafter
-    plan = runner.capture_plan
+    runner.attn_backend = object.__new__(AttentionBackend)
+    plans = {bs: runner._cuda_graph_capture_plans(bs) for bs in runner.capture_bs}
     for bs in runner.capture_bs:
-        capacities = [
-            runner._split_query_variant(v, bs)[1]
-            for v, ladder in plan.items()
-            if bs in ladder
-        ]
+        capacities = [plan.query_tokens for plan in plans[bs]]
         assert sorted(capacities) == list(drafter.decode_graph_query_capacities(bs))
-    runner.graphs = {(v, bs): object() for v, ladder in plan.items() for bs in ladder}
+    runner.graphs = {
+        plan.graph_key: object() for bs, items in plans.items() for plan in items
+    }
     runner._decode_query_tokens = 152
     key = runner._cuda_graph_key(32)
-    assert runner._split_query_variant(key[0], key[1]) == ("default", 152)
+    assert key == ("default:query152", 32)
+    assert [
+        plan.query_tokens for plan in plans[32] if plan.graph_variant == key[0]
+    ] == [152]
     runner._decode_query_tokens = 192
     assert runner._cuda_graph_key(32) == ("default", 32)
 

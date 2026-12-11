@@ -794,6 +794,9 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
 
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", str(budget_mb))
+    backend = _qsa_root(
+        kernel_page_size=64, max_bs=4, spec=4, is_draft=False
+    ).indexer_backend
     monkeypatch.setattr(qsa_indexer_module, "qwen4_exp_qsa_block_topk", select_blocks)
     monkeypatch.setattr(
         qsa_indexer_module,
@@ -810,6 +813,8 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
+        live_page_counts=None,
+        backend=backend,
     )
     assert selection.selected_slots is output
     assert selection.selected_blocks.shape == (8, indexer.block_topk)
@@ -818,6 +823,7 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
     assert calls[0]["path"] == path
     assert calls[0]["max_logits_bytes"] == budget_mb << 20
     assert calls[0]["queries_per_request"] == 8
+    assert calls[0]["live_page_counts"] is None
 
 
 def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
@@ -1562,6 +1568,10 @@ def test_qwen4_exp_qsa_select_slots_matches_reference() -> None:
         full_page_size=full_page_size,
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
+        live_page_counts=None,
+        backend=_qsa_root(
+            kernel_page_size=64, max_bs=4, spec=4, is_draft=False
+        ).indexer_backend,
     )
     selected = selection.selected_slots
     for row in range(2):

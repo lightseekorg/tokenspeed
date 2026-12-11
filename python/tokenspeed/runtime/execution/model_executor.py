@@ -3111,7 +3111,7 @@ class ModelExecutor:
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
                 )
-                block_tables = dict(cache_metadata.tables(active_forward_op=forward_op))
+                block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:
                     block_tables_cpu = dict(
                         cache_metadata.tables_cpu(active_forward_op=forward_op)
