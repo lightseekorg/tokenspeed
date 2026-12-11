@@ -985,6 +985,23 @@ def test_retained_gfx950_head_verify(case, monkeypatch):
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
+def test_retained_gfx950_head_verify_mtp3_ragged_graph():
+    _case(
+        16,
+        4,
+        8,
+        (2, 1),
+        cross_page=False,
+        strided=True,
+        projected=True,
+        lower_bound=-5.0,
+        lengths=[4, 3, 0, 1],
+        graph=True,
+        output_norm=True,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
 def test_retained_gfx950_head_verify_does_not_recompile():
     # Batch, page counts, request strides and every retained arena stride change.
     options = dict(cross_page=True, strided=True, projected=True, lower_bound=None)

@@ -919,7 +919,8 @@ def gluon_kda_retained_verify_head_gfx950(
     head_idx = gl.program_id(0)
     sequence_idx = gl.program_id(1).to(gl.int64)
 
-    state_layout: gl.constexpr = gl.BlockedLayout([1, 4], [8, 8], [WARPS, 1], [1, 0])
+    # Keep adjacent value rows in the same lanes and preserve the key reduction.
+    state_layout: gl.constexpr = gl.BlockedLayout([2, 4], [8, 8], [WARPS, 1], [1, 0])
     key_layout: gl.constexpr = gl.SliceLayout(0, state_layout)
     value_layout: gl.constexpr = gl.SliceLayout(1, state_layout)
     key_offsets = gl.arange(0, D, layout=key_layout)
