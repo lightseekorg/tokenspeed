@@ -4130,11 +4130,30 @@ history Device prerequisites strictly remain on Device and tail lifetimes stay
 valid across both issue and ACK, while State prerequisites may independently
 fall back to Disk. Cleaning skips Disk eviction of counted Disk-clean Host
 parents (and stops when Disk is saturated by clean reserve), preventing
-clean-reserve thrashing. Pending writes do not count as prerequisites, and
+clean-reserve thrashing. Under LRU, `CleanReserveStatus` scans lowest-packing
+groups first and also counts whole Host State parents whose checkpoints are
+unpinned and demoted (`VictimClass::kDemoted`, which `planHostSegments` evicts
+ahead of `VictimClass::kClean` without Disk copies) toward the clean-reserve
+target, while excluding non-Disk demoted parents from
+`counted_disk_clean_parents`. Pending writes do not count as prerequisites, and
 failed placement stops at the first infeasible row so only the
 dependency-ordered prefix commits Disk evictions. Repeated Disk write errors
 enter an exponential tick cooldown that probes periodically and resets on any
-successful Disk write. Maintenance
+successful Disk write. Separately, empty cleaning scans (no branch placed while
+below the clean-reserve target) enter an exponential tick backoff (`8` to `256`
+ticks) so sustained short, un-reused, demoted, or pinned Host traffic does not
+rescan the Host pool every tick. Backoff wakes immediately on Disk membership
+mutations, qualifying Host inserts (State-only under LRU hybrid), dirty repair
+ancestor inserts beneath existing Disk entries, qualifying Host first
+acquisitions (`require_reuse_for_cleaning`), qualifying undemotions, monotonic
+`pending_host_key_settlements` changes when pending Host stores were observed,
+and Disk operation completion/detach; after `3` consecutive signal-triggered
+wakeups that still place zero blocks, the wakeup-storm breaker enforces the
+exponential cooldown unconditionally until expiry or placement/completion.
+Fallback LRU repair scans bound both raw RB-tree steps and surviving dirty
+repair candidates per tick and rotate a resume-epoch cursor across ticks so
+newer repairable ancestors behind thousands of older clean entries are reached
+without starving or stalling a single scheduling step. Maintenance
 source handles let peer no-write-back demotion reach queued and issued
 cleaning; issued buffers retire at ACK and demoted results are not published.
 A newer real use cancels an older demotion. Failed reads invalidate only their

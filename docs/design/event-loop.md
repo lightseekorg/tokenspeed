@@ -59,6 +59,17 @@ every rank stops after the same round; a frontend that is gone (its input
 socket closed, which does not reconnect) stops the engine the same way. One
 rank is the same path with groups of one.
 
+`--cpu-collective-timeout-seconds` optionally bounds an active Rust CPU
+collective by one budget shared by all sends, frames and peer replies. The
+connection handshake keeps its separate deadline. Expiry shuts down the mesh
+and makes it unusable, so late frames cannot satisfy another operation; the
+rank reports failure and the launcher retires the engine. Set a budget that
+covers legitimate rank skew, including weight and memory operations. It is
+disabled by default. Frontend relay exchanges deliberately remain unbounded:
+a follower may wait while the owner is idle. Shutdown still interrupts them.
+This bounds CPU transport waits, not device kernels or Python model calls;
+external engine/control supervision remains necessary for those hangs.
+
 The launcher (`entrypoints/engine.py`) starts the ranks through
 `start_rust_host`, whatever the deployment: `ts serve` (SMG's gateway on its
 direct ZMQ lane, which binds the frontend sockets) and `ts serve --headless`
@@ -1105,7 +1116,9 @@ An empty memory-resume request is a successful
 no-op while a drain is pending; it preserves that drain's admission hold
 until the owning pause or memory-release operation finishes.
 
-The following memory-release and NCCL coordination uses protocol 2.
+The following memory-release and NCCL coordination was introduced in protocol 2
+and remains part of protocol 3, used by enabled memory savers. Protocol 3 also
+confirms transition completion across the replica.
 
 With attention DP, memory release waits for every rank to stop admissions
 and drain its requests, forwards, cancelled embedding receives, cache copies,
@@ -2112,7 +2125,8 @@ when decoding reports from older engines. New engines report zero when idle.
 
 A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, a control send failure, or the client being dropped. Control
+output socket, an undecodable engine output, a control send failure, or the
+client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
 [control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
