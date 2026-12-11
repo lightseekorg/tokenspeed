@@ -103,31 +103,33 @@ def softmax(
     return output
 
 
-def softmax_independent_steps(
+def softmax_batch_invariant(
     logits: torch.Tensor,
-    temperature: torch.Tensor,
     *,
-    rows_per_step: int,
+    temperature: torch.Tensor,
+    enable_pdl: bool | None = None,
 ) -> torch.Tensor:
-    """Normalize flattened independent steps with the serial step's reduction.
+    """Normalize rows using the same CUDA reduction as a single request.
 
-    ``logits`` is contiguous ``[steps * rows_per_step, vocab]`` and
-    ``temperature`` holds one FP32 scalar per row. Return FP32 probabilities.
-    The CUDA dispatch uses the map/reduce recipe for at most 128 rows and
-    vocabulary size at least 24576; grouping steps must not cross that boundary.
+    ``logits`` is a contiguous CUDA tensor of shape ``[rows, vocab]`` with
+    dtype BF16, FP16, or FP32. ``temperature`` is a contiguous FP32 tensor
+    on the same device with shape ``[rows]`` or ``[rows, 1]``, with one
+    temperature per row. ``enable_pdl`` overrides the platform PDL setting
+    when supplied.
+
+    Return FP32 probabilities of shape ``[rows, vocab]`` on the logits device.
     """
+    # Match the dispatch thresholds in flashinfer_softmax.cu.
     rows, vocab = logits.shape
-    if rows_per_step <= 0 or rows % rows_per_step:
-        raise ValueError("softmax step rows must divide the flattened row count")
-    # Match SMALL_BATCH_THRESHOLD / LARGE_VOCAB_THRESHOLD in flashinfer_softmax.cu.
-    chunk_rows = 128 if rows_per_step <= 128 and vocab >= 24576 else rows
-    if rows <= chunk_rows:
-        return softmax(logits, temperature=temperature)
+    if rows <= 128 or vocab < 24576:
+        return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
     output = torch.empty_like(logits, dtype=torch.float32)
-    for start in range(0, rows, chunk_rows):
+    for start in range(0, rows, 128):
+        tile = slice(start, start + 128)
         softmax(
-            logits[start : start + chunk_rows],
-            temperature=temperature[start : start + chunk_rows],
-            out=output[start : start + chunk_rows],
+            logits[tile],
+            temperature=temperature[tile],
+            enable_pdl=enable_pdl,
+            out=output[tile],
         )
     return output

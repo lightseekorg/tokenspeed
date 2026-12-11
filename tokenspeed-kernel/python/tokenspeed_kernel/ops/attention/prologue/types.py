@@ -69,6 +69,7 @@ class HeadNorm:
         eps: Epsilon added to the mean square.
         round_before_rope: Require normalized heads to round to the input
             dtype before rotation. False retains the solution's usual numerics.
+        batch_invariant: Keep the head reduction layout fixed across row counts.
     """
 
     q_weight: torch.Tensor
@@ -76,6 +77,7 @@ class HeadNorm:
     weight_offset: float
     eps: float
     round_before_rope: bool
+    batch_invariant: bool
 
 
 @dataclass(frozen=True)

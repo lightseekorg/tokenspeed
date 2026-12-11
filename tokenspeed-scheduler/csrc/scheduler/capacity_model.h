@@ -63,6 +63,8 @@ public:
     // Largest token_limit whose SingleRequestGroupPages fit usable_lcm_blocks,
     // at most MaxRequestTokenLimit.
     std::int32_t MaxSingleRequestTokens(std::int64_t usable_lcm_blocks) const;
+    // Without a generation budget, decode reserves only the verify windows.
+    std::int32_t MaxUnbudgetedRequestTokens(std::int64_t usable_lcm_blocks) const;
 
     // Largest token limit (Scheduler::SubmitRequests) whose int32 token
     // positions stay in range: INT32_MAX less what the scheduler adds past the
@@ -86,6 +88,8 @@ private:
 
     std::int64_t decodeWidth() const;
     std::int64_t protectedTokens() const;
+    std::vector<std::int64_t> singleRequestGroupPages(std::int32_t token_limit, std::int64_t draft_window_tokens) const;
+    std::int32_t maxSingleRequestTokens(std::int64_t usable_lcm_blocks, std::int64_t draft_window_tokens) const;
     std::int64_t tailHandoverBlocks(std::size_t group_index) const;
     std::int64_t copyInReserveBlocks(std::size_t group_index) const;
 

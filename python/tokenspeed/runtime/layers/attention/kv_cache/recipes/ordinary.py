@@ -35,6 +35,9 @@ from functools import cached_property
 import torch
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.configs.qwen3_5_config import QWEN3_5_ARCHITECTURES
+from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     SoftmaxAttnConfig,
 )
@@ -64,11 +67,25 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     layer_attn_kind_windows,
     layer_group_ids,
 )
+from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.hf_transformers_utils import model_loader_architectures
 
 # The identity grain when no kernel needs a wider page: a flexible kernel runs
 # at the block span, and 64 tokens is the page of the fixed-page MHA, MLA and
 # DSA kernels (kernel_page_sizes.py).
 _MIN_PREFIX_GRANULARITY = 64
+
+_QWEN3_MHA_ARCHITECTURES = frozenset(
+    {
+        "Qwen3ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "Qwen3ASRForConditionalGeneration",
+        "Qwen3OmniMoeForConditionalGeneration",
+    }
+)
+_QWEN_MHA_ARCHITECTURES = (
+    _QWEN3_MHA_ARCHITECTURES | QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
+)
 
 
 class OrdinaryRecipe(CacheRecipe):
@@ -82,6 +99,28 @@ class OrdinaryRecipe(CacheRecipe):
     def __init__(self, *, family, **kwargs) -> None:
         super().__init__(**kwargs)
         self.family = family
+        self._uses_flat_kv: bool = False
+        # Standalone cache plans can carry only the target's layer geometry.
+        model = self.model_config
+        if family == "mha" and isinstance(model, ModelConfig):
+            profile = model.model_profile
+            # A plugin profile supplies its hybrid family facts. Only Qwen3
+            # MHA architectures get the Qwen layout default with a profile.
+            qwen_architectures = (
+                _QWEN_MHA_ARCHITECTURES if profile is None else _QWEN3_MHA_ARCHITECTURES
+            )
+            self._uses_flat_kv = (
+                (profile is None or profile.cache_family is None)
+                and not qwen_architectures.isdisjoint(
+                    model_loader_architectures(model.hf_config)
+                )
+                and envs.TOKENSPEED_QWEN_FLAT_KV.get()
+            )
+
+    @property
+    @override
+    def uses_flat_kv(self) -> bool:
+        return self._uses_flat_kv
 
     # ---- layer vocabulary ----
 
@@ -310,7 +349,7 @@ class OrdinaryRecipe(CacheRecipe):
         # The KVP shard count, not layout packing: a layout that packs more
         # than one CacheBlock per parent without sharding must keep the
         # unsharded floor semantics of _capped_parents.
-        shard_count = self._shard_counts[FULL_ATTENTION]
+        shard_count = max(self._shard_counts.values())
         if shard_count > 1:
             logical_pages = self.token_limit // parent_tokens
             if logical_pages < 1:
