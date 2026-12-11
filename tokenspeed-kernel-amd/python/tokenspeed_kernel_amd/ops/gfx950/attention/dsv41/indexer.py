@@ -892,9 +892,9 @@ _GROUP_STAGES = gl.constexpr(2)
 # Per-device resident waves of the grouped and candidate scorers. They come from
 # the register and LDS use of the first compiled launch; later launches reuse
 # them to size the grid.
-_GROUP_SLOTS = {}
+_group_slot_cache = {}
 _CAND_STAGES = gl.constexpr(3)
-_CAND_SLOTS = {}
+_candidate_slot_cache = {}
 # A key's two lane-group head sums in one lane, key L in lane L.
 _GROUP_OUT = gl.constexpr(gl.BlockedLayout([2, 1], [1, 64], [1, 1], [0, 1]))
 # [lane group, n-tile, key]: lane 32 n + i, both lane groups in registers.
@@ -1479,7 +1479,7 @@ def _group_slots(device):
     # count (512 VGPRs a lane a SIMD). A grid of exactly that many CTAs spreads them
     # evenly; one that fills only part of the occupancy leaves some SIMDs with more
     # waves than others.
-    return _GROUP_SLOTS.get(device, 2 * 4 * _cu_count(device))
+    return _group_slot_cache.get(device, 2 * 4 * _cu_count(device))
 
 
 @functools.cache
@@ -1530,9 +1530,9 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
     )
-    if logits.device not in _GROUP_SLOTS:
+    if logits.device not in _group_slot_cache:
         waves = 512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8)
-        _GROUP_SLOTS[logits.device] = waves * 4 * _cu_count(logits.device)
+        _group_slot_cache[logits.device] = waves * 4 * _cu_count(logits.device)
 
 
 @gluon.jit
@@ -1847,7 +1847,7 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         raise ValueError("The candidate scorer needs fewer than 2**31 logical rows")
     tiles = width // 64
     device = logits.device
-    slots = _CAND_SLOTS.get(device, 3 * 4 * _cu_count(device))
+    slots = _candidate_slot_cache.get(device, 3 * 4 * _cu_count(device))
     splits = max(1, min(tiles, triton.cdiv(slots, rows)))
     # A CTA runs whole passes of the three-stage loop. With work for two rounds
     # of runs of three passes, runs are capped there: short CTAs keep every CU
@@ -1877,11 +1877,11 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
     )
-    if device not in _CAND_SLOTS:
+    if device not in _candidate_slot_cache:
         # Resident waves a CU: by registers (512 a SIMD lane) and by LDS (160 KB).
         waves = 4 * (512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8))
         waves = min(waves, 160 * 1024 // max(1, kernel.metadata.shared))
-        _CAND_SLOTS[device] = waves * _cu_count(device)
+        _candidate_slot_cache[device] = waves * _cu_count(device)
 
 
 def dsv41_index_logits_gfx950(

@@ -171,9 +171,11 @@ def _gather_block_logits(
     )
     vis = tl.minimum(tl.load(visible + query).to(tl.int64), width)
     columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
-    live = (block[:, None] >= 0) & (columns < vis)
+    valid_columns = (block[:, None] >= 0) & (columns < vis)
     values = tl.load(
-        logits + query * logits_stride + columns, mask=live, other=-float("inf")
+        logits + query * logits_stride + columns,
+        mask=valid_columns,
+        other=-float("inf"),
     )
     tl.store(
         out + query * out_stride + slots[:, None] * 8 + tl.arange(0, 8)[None, :],
