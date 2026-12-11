@@ -834,7 +834,8 @@ def try_mhc_shifted_post_pre_norm(
         pre: FP32 previous pre-mix [T,4], used to collapse the new residual.
         post: FP32 sublayer output mix [T,4].
         comb: FP32 residual mix [T,4,4], with input then output HC axes.
-        weight: FP32 next mixing projection [24,4*H].
+        weight: FP32 next mixing projection [24,4*H], or its BF16 terms from
+            ``prepare_mhc_shifted_weight`` where that returns them.
         scale: FP32 next pre/post/combine scales [3].
         base: FP32 next mixing biases [24].
         rms_eps: Epsilon for next coefficient RMS normalization.
@@ -847,13 +848,31 @@ def try_mhc_shifted_post_pre_norm(
         New BF16 residual [T,4,H], BF16 normalized input [T,H], and FP32 next
         pre/post/comb [T,4], [T,4], [T,4,4]; or None for unsupported inputs.
         The input uses ``pre``, not the newly generated pre-mix. All tensors
-        must be contiguous and colocated on an SM100-family GPU, with H a
-        positive multiple of 1024 and 0<T<=2**20. Inputs are never mutated.
-        Before CUDA graph capture, warm up on the capture stream to initialize
-        MegaMHC's split barriers.
+        must be contiguous and colocated. With the FP32 weight: an SM100-family
+        GPU, H a positive multiple of 1024 and 0<T<=2**20; before CUDA graph
+        capture, warm up on the capture stream to initialize MegaMHC's split
+        barriers. With the prepared weight, the kernel picks the batch sizes it
+        serves. Inputs are never mutated.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
 
+    if weight.dtype == _torch.bfloat16:
+        return _try_prepared_mhc_shifted_post_pre_norm(
+            "mhc_shifted_post_pre_norm",
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+        )
     if not mega_mhc_eligible(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
     ):
@@ -925,7 +944,9 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3 codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
     strided ``(1, T padded to 4)`` as ``fp8_projection`` reads them; or None
     for unsupported inputs. H must also be a multiple of 128 (always true
-    given the multiple of 1024).
+    given the multiple of 1024). With the prepared weight the scales are
+    uint8 ``[T,H/32]``, as ``mhc_apply_pre_quantize_fp8`` writes them, and the
+    MegaMoE and routed destinations are not supported (None is returned).
 
     The four keyword arguments, given together, are MegaMoE symmetric-buffer
     destinations (``MegaMoEStagingBuffers``): the codes ``y_fp8_out``, the
@@ -940,6 +961,26 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         mega_mhc_direct_staging_eligible,
         mega_mhc_eligible,
     )
+
+    if weight.dtype == _torch.bfloat16:
+        if routed_out is not None or y_fp8_out is not None:
+            return None
+        return _try_prepared_mhc_shifted_post_pre_norm(
+            "mhc_shifted_post_pre_norm_quantize_fp8",
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+        )
 
     if not mega_mhc_eligible(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
@@ -1066,20 +1107,21 @@ def mhc_apply_pre(
     return kernel(residual, pre, norm_weight=norm_weight, norm_eps=norm_eps)
 
 
-def prepare_mhc_join_weight(weight: _torch.Tensor) -> _torch.Tensor | None:
-    """Prepare an mHC mixer for ``try_mhc_join``.
+def prepare_mhc_shifted_weight(weight: _torch.Tensor) -> _torch.Tensor | None:
+    """Prepare an mHC mixer for the shifted post/pre-norm join, when needed.
 
     Args:
         weight: Contiguous FP32 mixing projection ``[24, 4 * H]``.
 
     Returns:
-        The weight in the registered join kernel's layout, or None when no
-        join kernel serves the device.
+        The BF16 weight terms the device's join kernels read in place of the
+        FP32 weight, or None when the device's join, if any, reads the FP32
+        weight itself.
     """
     try:
         kernel = select_kernel(
             "residual",
-            "mhc_join_weight",
+            "mhc_shifted_weight",
             format_signature(weight=dense_tensor_format(weight.dtype)),
             traits=None,
             override=None,
@@ -1090,13 +1132,14 @@ def prepare_mhc_join_weight(weight: _torch.Tensor) -> _torch.Tensor | None:
     return kernel(weight)
 
 
-def try_mhc_join(
+def _try_prepared_mhc_shifted_post_pre_norm(
+    mode: str,
     x: _torch.Tensor,
     residual: _torch.Tensor,
     pre: _torch.Tensor,
     post: _torch.Tensor,
     comb: _torch.Tensor,
-    join_weight: _torch.Tensor,
+    weight: _torch.Tensor,
     scale: _torch.Tensor,
     base: _torch.Tensor,
     rms_eps: float,
@@ -1104,47 +1147,21 @@ def try_mhc_join(
     sinkhorn_iters: int,
     norm_weight: _torch.Tensor,
     norm_eps: float,
-    quantize: bool,
 ) -> tuple[_torch.Tensor, ...] | None:
-    """Fuse HC post, shifted input RMSNorm, and the next HC coefficients.
-
-    The contract of ``try_mhc_shifted_post_pre_norm`` for the weight from
-    ``prepare_mhc_join_weight``; the kernel picks the batches it serves.
-
-    Args:
-        x: BF16 sublayer output ``[T, H]``, already reduced across ranks.
-        residual: BF16 residual before that sublayer ``[T, 4, H]``.
-        pre: FP32 previous pre-mix ``[T, 4]``, used to collapse the new residual.
-        post: FP32 sublayer output mix ``[T, 4]``.
-        comb: FP32 residual mix ``[T, 4, 4]``, with input then output HC axes.
-        join_weight: Next mixing projection from ``prepare_mhc_join_weight``.
-        scale: FP32 next pre/post/combine scales ``[3]``.
-        base: FP32 next mixing biases ``[24]``.
-        rms_eps: Epsilon for the next coefficient RMS normalization.
-        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
-        sinkhorn_iters: Positive number of Sinkhorn iterations.
-        norm_weight: BF16 input RMSNorm weight ``[H]``.
-        norm_eps: Input RMSNorm epsilon.
-        quantize: Also return the input's group-32 E4M3 codes ``[T, H]`` and
-            uint8 UE8M0 scales ``[T, H / 32]``, as ``mhc_apply_pre_quantize_fp8``.
-
-    Returns:
-        New BF16 residual ``[T, 4, H]``, BF16 normalized input ``[T, H]``, FP32
-        next pre/post/comb ``[T, 4]``, ``[T, 4]``, ``[T, 4, 4]``, and the codes
-        and scales when ``quantize`` is set; or None when no kernel serves the
-        inputs. Inputs are never mutated.
-    """
-    hidden = x.shape[-1]
+    """Run a shifted join kernel that reads ``prepare_mhc_shifted_weight``."""
+    if x.ndim != 2:
+        return None
+    tokens, hidden = x.shape
     tensors = (
-        (x, (x.shape[0], hidden), _torch.bfloat16),
-        (residual, (x.shape[0], 4, hidden), _torch.bfloat16),
-        (pre, (x.shape[0], 4), _torch.float32),
-        (post, (x.shape[0], 4), _torch.float32),
-        (comb, (x.shape[0], 4, 4), _torch.float32),
+        (residual, (tokens, 4, hidden), _torch.bfloat16),
+        (pre, (tokens, 4), _torch.float32),
+        (post, (tokens, 4), _torch.float32),
+        (comb, (tokens, 4, 4), _torch.float32),
         (norm_weight, (hidden,), _torch.bfloat16),
     )
     if (
-        x.ndim != 2
+        x.dtype != _torch.bfloat16
+        or not x.is_contiguous()
         or sinkhorn_iters < 1
         or any(
             t.shape != shape
@@ -1158,8 +1175,11 @@ def try_mhc_join(
     try:
         kernel = select_kernel(
             "residual",
-            "mhc_join",
-            format_signature(residual=dense_tensor_format(residual.dtype)),
+            mode,
+            format_signature(
+                residual=dense_tensor_format(residual.dtype),
+                weight=dense_tensor_format(weight.dtype),
+            ),
             traits={
                 "buffer_offsets_fit_int32": residual.numel() < 2**31,
                 "hc_mult": 4,
@@ -1175,7 +1195,7 @@ def try_mhc_join(
         pre,
         post,
         comb,
-        join_weight,
+        weight,
         scale,
         base,
         rms_eps,
@@ -1183,7 +1203,6 @@ def try_mhc_join(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
-        quantize,
     )
 
 
@@ -1558,12 +1577,11 @@ __all__ = [
     "post_norm_residual_pre_norm_bf16",
     "post_norm_residual_pre_norm_bf16_fp8",
     "prepare_mhc_decode_weight",
-    "prepare_mhc_join_weight",
+    "prepare_mhc_shifted_weight",
     "residual_gate_coefficients",
     "set_gated_residual_workspace_region",
     "try_gated_residual_prefill",
     "try_mhc_decode_boundary",
-    "try_mhc_join",
     "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",

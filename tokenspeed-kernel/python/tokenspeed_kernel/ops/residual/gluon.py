@@ -363,12 +363,12 @@ if current_platform().is_amd:
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
-        JOIN_MIN_TOKENS,
+        SHIFTED_MIN_TOKENS,
         launch_gluon_mhc_apply_pre_gfx950,
-        launch_gluon_mhc_join_gfx950,
         launch_gluon_mhc_mixes_gfx950,
         launch_gluon_mhc_post_gfx950,
-        prepare_gluon_mhc_join_weight_gfx950,
+        launch_gluon_mhc_shifted_post_pre_norm_gfx950,
+        prepare_gluon_mhc_shifted_weight_gfx950,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -491,65 +491,61 @@ if current_platform().is_amd:
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
         )
 
+    # The prepared BF16 weight terms select these kernels; the FP32 weight
+    # selects the CUDA ones.
+    _SHIFTED_SIGNATURE = format_signature(
+        residual=dense_tensor_format(torch.bfloat16),
+        weight=dense_tensor_format(torch.bfloat16),
+    )
+    _SHIFTED_TRAITS = {
+        "buffer_offsets_fit_int32": frozenset({True}),
+        "hc_mult": frozenset({4}),
+    }
+
+    def _shifted_post_pre_norm_gfx950(args, quantize):
+        if args[0].shape[0] < SHIFTED_MIN_TOKENS:
+            return None
+        return launch_gluon_mhc_shifted_post_pre_norm_gfx950(*args, quantize)
+
     @register_kernel(
         "residual",
-        "mhc_join",
-        name="gluon_mhc_join_gfx950",
+        "mhc_shifted_post_pre_norm",
+        name="gluon_mhc_shifted_post_pre_norm_gfx950",
         solution="gluon",
         capability=_GFX950,
-        signatures=frozenset(
-            {format_signature(residual=dense_tensor_format(torch.bfloat16))}
-        ),
-        traits={
-            "buffer_offsets_fit_int32": frozenset({True}),
-            "hc_mult": frozenset({4}),
-        },
+        signatures=frozenset({_SHIFTED_SIGNATURE}),
+        traits=_SHIFTED_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_join_gfx950(
-        x,
-        residual,
-        pre,
-        post,
-        comb,
-        weight_terms,
-        scale,
-        base,
-        rms_eps,
-        hc_eps,
-        sinkhorn_iters,
-        norm_weight,
-        norm_eps,
-        quantize,
-    ):
+    def gluon_mhc_shifted_post_pre_norm_gfx950(*args):
         """Fuse the hc=4 post, shifted input RMSNorm and next mixes.
 
-        Returns None below JOIN_MIN_TOKENS rows, where the unfused path is
+        Returns None below SHIFTED_MIN_TOKENS rows, where the unfused path is
         faster.
         """
-        if x.shape[0] < JOIN_MIN_TOKENS:
-            return None
-        return launch_gluon_mhc_join_gfx950(
-            x,
-            residual,
-            pre,
-            post,
-            comb,
-            weight_terms,
-            scale,
-            base,
-            rms_eps,
-            hc_eps,
-            sinkhorn_iters,
-            norm_weight,
-            norm_eps,
-            quantize,
-        )
+        return _shifted_post_pre_norm_gfx950(args, False)
 
     @register_kernel(
         "residual",
-        "mhc_join_weight",
-        name="gluon_mhc_join_weight_gfx950",
+        "mhc_shifted_post_pre_norm_quantize_fp8",
+        name="gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=frozenset({_SHIFTED_SIGNATURE}),
+        traits=_SHIFTED_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950(*args):
+        """The shifted boundary, also returning group-32 E4M3 codes and scales.
+
+        Returns None below SHIFTED_MIN_TOKENS rows.
+        """
+        return _shifted_post_pre_norm_gfx950(args, True)
+
+    @register_kernel(
+        "residual",
+        "mhc_shifted_weight",
+        name="gluon_mhc_shifted_weight_gfx950",
         solution="gluon",
         capability=_GFX950,
         signatures=frozenset(
@@ -557,9 +553,9 @@ if current_platform().is_amd:
         ),
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_join_weight_gfx950(weight):
-        """Split an FP32 mixer into the GFX950 join's BF16 weight terms."""
-        return prepare_gluon_mhc_join_weight_gfx950(weight)
+    def gluon_mhc_shifted_weight_gfx950(weight):
+        """Split an FP32 mixer into the GFX950 shifted boundary's BF16 terms."""
+        return prepare_gluon_mhc_shifted_weight_gfx950(weight)
 
     @register_kernel(
         "residual",
