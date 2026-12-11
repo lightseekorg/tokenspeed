@@ -143,7 +143,9 @@ def _gather_block_logits(
     logits,
     blocks,
     visible,
+    lens,
     out,
+    live,
     logits_stride,
     blocks_stride,
     out_stride,
@@ -156,8 +158,12 @@ def _gather_block_logits(
     # block's 8 logits. A padding block or a column at or past the row's visible
     # length (capped at width) stores -inf. Slots at or past num_blocks are
     # neither read nor written. out is [queries, num_blocks * 8] FP32 and is
-    # fully overwritten.
+    # fully overwritten. live[query] receives the columns of the row that can
+    # be finite: 8 for each of the lens[query] selected blocks.
     query = tl.program_id(0).to(tl.int64)
+    if tl.program_id(1) == 0:
+        selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
+        tl.store(live + query, selected * 8)
     slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
     in_range = slots < num_blocks
     block = tl.load(blocks + query * blocks_stride + slots, mask=in_range, other=-1).to(
@@ -432,25 +438,30 @@ def run_dsv41_csa2_index_topk(
                     dtype=torch.float32,
                     device=logits.device,
                 )
+                live = torch.empty(
+                    query_end - query_begin, dtype=torch.int32, device=logits.device
+                )
                 _gather_block_logits[
-                    (compact.shape[0], triton.cdiv(blocks.shape[1], 64))
+                    (compact.shape[0], triton.cdiv(blocks.shape[1], 256))
                 ](
                     logits,
                     blocks,
                     tile_visible,
+                    block_lens[output_begin:output_end],
                     compact,
+                    live,
                     logits.stride(0),
                     blocks.stride(0),
                     compact.stride(0),
                     blocks.shape[1],
                     width,
-                    BLOCKS=64,
+                    BLOCKS=256,
                     num_warps=4,
                 )
                 select_rows(
                     compact,
                     blocks,
-                    None,
+                    live,
                     int(topk),
                     row_out[output_begin:output_end],
                     row_lens[output_begin:output_end],

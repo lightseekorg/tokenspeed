@@ -2040,7 +2040,7 @@ def dsv41_index_logits_gfx950(
 _SELECT_RADIX_BITS = 11
 _SELECT_WARPS = 16
 _SELECT_UNROLL = gl.constexpr(4)
-_SELECT_SEGMENT = 1024
+_SELECT_SEGMENT = 512
 
 
 def _select_launch_metadata(grid, kernel, args):
@@ -2207,17 +2207,21 @@ def _select_top_digit_pass(
         copies_smem.atomic_scatter_add(
             ones, (key >> SHIFT).to(gl.int32) * COPIES + copy, axis=0
         )
-    if full < width:
-        col = full + lane
+    # The tail, in single-vector steps: a short row does not pay a whole step.
+    tail = gl.arange(0, BLOCK, layout=L)
+    tail_ones = gl.full([BLOCK], 1, gl.int32, layout=L)
+    tail_copy = (tail // 4) % COPIES
+    for c0 in range(full, width, BLOCK):
+        col = c0 + tail
         # Masking whole 4-column groups keeps the load vectorized when the row
-        # capacity is a multiple of four; the tail is masked by value.
-        group = (full + (lane // 4) * 4) if VEC else col
+        # capacity is a multiple of four; the column bound masks the add.
+        group = (c0 + (tail // 4) * 4) if VEC else col
         values = _select_values(row, col, group < width, floor, CACHE)
-        values = gl.where(col < width, values, -float("inf"))
         key = _select_order_key(values)
         copies_smem.atomic_scatter_add(
-            ones, (key >> SHIFT).to(gl.int32) * COPIES + copy, axis=0
-        )
+            tail_ones, (key >> SHIFT).to(gl.int32) * COPIES + tail_copy, axis=0,
+            mask=col < width,
+        )  # fmt: skip
     gl.barrier()
     # The order key of -inf is 0x007FFFFF: digits below SINK hold only -inf
     # and NaN keys.
@@ -2525,7 +2529,7 @@ def select_program(
     CAPACITY: gl.constexpr = REGION - 1
     col_smem.store(gl.full([NUM_WARPS, REGION], -1, gl.int32, layout=LI))
     gl.barrier()
-    seg = gl.cdiv(width, NUM_WARPS * SEGMENT) * SEGMENT
+    seg = gl.cdiv(gl.cdiv(width, NUM_WARPS), 256) * 256
     warp = gl.arange(0, NUM_WARPS, layout=gl.SliceLayout(1, L2))[:, None]
     lane = gl.arange(0, SEGMENT, layout=gl.SliceLayout(0, L2))[None, :]
     start = warp * seg
