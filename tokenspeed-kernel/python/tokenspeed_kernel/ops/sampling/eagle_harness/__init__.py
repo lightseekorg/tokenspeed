@@ -63,6 +63,7 @@ __all__ = [
     "eagle_harness_policy_decide_tree",
     "eagle_harness_policy_decide_chain",
     "eagle_harness_policy_select_verify",
+    "eagle_harness_policy_max_rows",
     "eagle_harness_chain_load",
     "eagle_harness_chain_instantiate",
     "eagle_harness_chain_destroy",
@@ -472,6 +473,17 @@ def eagle_harness_policy_select_verify(
         tree_depth,
         exec_mode,
     )
+
+
+def eagle_harness_policy_max_rows() -> int:
+    """The most live rows (requests) ``eagle_harness_policy_select_verify``
+    ranks on this platform: 256 for the Triton build (AMD), 32 for the CUDA
+    one, whose ranking replicates torch's order up to 32 rows."""
+    try:
+        impl = _kernel("eagle_harness_policy_select_verify").impl
+    except NoKernelFoundError:
+        return 32
+    return getattr(impl, "max_rows", 32)
 
 
 def eagle_harness_chain_load() -> None:

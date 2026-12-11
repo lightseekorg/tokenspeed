@@ -732,18 +732,30 @@ def triton_eagle_harness_policy_select_verify(
     """A tree round's cumulative ranked scores and verify width.
 
     The scores of ``t = top_scores[:live rows, :verify count]`` (fp32, unit
-    column stride, at most 32 rows and 64 columns) are the inclusive prefix
-    sums of its column means, or of ``t`` flattened row-major for a flat
-    round, in fp32 with one rounding per operation in this order:
+    column stride, at most 256 rows and 64 columns) are the inclusive
+    prefix sums of its column means, or of ``t`` flattened row-major for a
+    flat round, in fp32 with one rounding per operation in this order (the
+    column means are ROCm torch's ``t.mean(dim=0)``, bit for bit):
 
-    * column means, ``cols > 1``: four accumulators per column, row ``k``
-      added in increasing ``k`` into accumulator ``k % 4``, combined as
-      ``((a0 + a1) + a2) + a3`` and multiplied by the fp32 quotient
-      ``cols / (rows * cols)``. One column: with ``w`` the largest power of
-      two ``<= rows``, lane ``i < w`` holds ``t[i] + t[i + w]`` (``+ 0`` when
-      ``i + w >= rows``), the 32 zero-padded lanes are summed as adjacent
-      pairs ``(2j, 2j + 1)`` five times, and the total is multiplied by the
-      same quotient (``1 / rows``);
+    * column means, ``cols > 1``: torch's reduction block for ``cols``
+      outputs (vectorized by ``v = 4`` when ``cols % 4 == 0``, else ``v =
+      1``; ``m = 512 / v`` threads) is ``bw = min(last_pow2(cols / v),
+      64)`` wide and ``bh = min(last_pow2(rows) (m when rows >= m), m /
+      bw)`` high; it splits the rows over ``s = bh`` threads when ``rows >=
+      16 bh`` or ``rows >= 256``, else ``s = 1``. Thread ``y < s`` adds rows
+      ``y, y + s, ...`` (its ``j``-th into accumulator ``j % 4``), combines
+      ``((a0 + a1) + a2) + a3``, then the threads sum by a halving tree
+      (``p[y] += p[y + h]`` for ``h = s / 2, ..., 1``); the total is
+      multiplied by the fp32 quotient ``cols / (rows * cols)``.
+    * one column: below 128 rows, with ``w = min(last_pow2(rows), 64)``,
+      lane ``i < w`` holds ``t[i] + t[i + w]`` (``+ 0`` past the rows);
+      from 128 rows, with ``g = rows // 4`` groups of four and ``w =
+      min(last_pow2(g), 64)``, lane ``i < w`` adds element ``k`` of groups
+      ``i`` and ``i + w`` (when ``< g``) into accumulator ``k``, the tail
+      element ``4 g + i`` (when ``< rows``) into accumulator 0, and combines
+      ``((a0 + a1) + a2) + a3``. The 64 zero-padded lanes are summed as
+      adjacent pairs ``(2j, 2j + 1)`` six times, and the total is
+      multiplied by the same quotient (``1 / rows``);
     * prefix sum: the values ``v`` (zero past the count) form one tile of
       128 lanes x 16 consecutive items (lane ``l`` holds ``v[16 l]`` to
       ``v[16 l + 15]``). Each lane sums its items left to right; an
@@ -776,7 +788,7 @@ def triton_eagle_harness_policy_select_verify(
         and top_scores.stride(1) == 1
     ):
         raise ValueError(
-            "eagle_harness: ranked scores: at most 32 rows and 64 unit-stride columns"
+            "eagle_harness: ranked scores: at most 256 rows and 64 unit-stride columns"
         )
     max_widths = interval_i32.size(2) - 1
     if max_widths > _policy.MAX_WIDTHS:
@@ -803,6 +815,11 @@ def triton_eagle_harness_policy_select_verify(
         exec_mode,
         **_EXACT,
     )
+
+
+# The most live rows (requests) the ranking replicates torch's order for: the
+# tree request cap on AMD (eagle_harness_policy_max_rows).
+triton_eagle_harness_policy_select_verify.max_rows = _policy.RANK_MAX_ROWS
 
 
 @register_kernel(

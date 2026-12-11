@@ -88,10 +88,18 @@ CHAIN_RULE_MAX_BATCH_SIZE = COST_BATCH_SIZES[-1]
 
 
 def max_batch_size(compute_intensity: str) -> int:
-    """Largest batch the harness drafts for at this intensity: 32 for trees,
-    512 for chains, whose width table decides every round above
-    ``CHAIN_RULE_MAX_BATCH_SIZE``."""
-    return 512 if compute_intensity == "chain_intensity" else 32
+    """Largest batch the harness drafts for at this intensity: 512 for
+    chains, whose width table decides every round above
+    ``CHAIN_RULE_MAX_BATCH_SIZE``; for trees, the live rows the platform's
+    verify ranking replicates torch's order for (256 on AMD, 32 on NVIDIA),
+    within the cost data's batch sizes."""
+    if compute_intensity == "chain_intensity":
+        return 512
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_policy_max_rows,
+    )
+
+    return min(eagle_harness_policy_max_rows(), COST_BATCH_SIZES[-1])
 
 
 @dataclass(frozen=True)
