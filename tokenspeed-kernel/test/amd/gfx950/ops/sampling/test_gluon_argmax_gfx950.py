@@ -24,7 +24,7 @@ import functools
 
 import pytest
 import torch
-from utils import is_cdna4, is_cdna5
+from utils import assert_warmup_covers, is_cdna4, is_cdna5
 
 MODEL_VOCABS = {
     "dsv4": 129280,  # V4 Pro/Flash and V4.1 Flash share the output vocabulary.
@@ -367,12 +367,20 @@ _WARMUP_VOCABS = {**MODEL_VOCABS, "qwen4": 248320}
 @pytest.mark.parametrize(
     "vocab", list(_WARMUP_VOCABS.values()), ids=list(_WARMUP_VOCABS)
 )
-def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
-    """Startup warms one launch; the sampler then launches any row count with
-    its int32 buffer or the default int64 output, each its own binary."""
-    from utils import assert_warmup_covers
+@pytest.mark.parametrize("out_stride", [1, 3], ids=["contiguous_out", "strided_out"])
+def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int, out_stride: int):
+    """Warmup covers every row tier and both output dtypes.
 
+    Startup warms one launch. The sampler then launches any row count with
+    its int32 buffer or the default int64 output, and each is its own binary.
+    The buffer keeps the stride of the warmed launch, which is a compile-time
+    value of the kernels.
+    """
     logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
+
+    def buffer(rows: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(rows * out_stride, dtype=dtype, device="cuda")[::out_stride]
+
     kernels = (
         argmax_impl.gluon_argmax_gfx950,
         argmax_impl.gluon_argmax_split_fixed_block_gfx950,
@@ -380,7 +388,7 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
     )
 
     def run(rows: int) -> None:
-        for out in (None, torch.empty(rows, dtype=torch.int32, device="cuda")):
+        for out in (None, buffer(rows, torch.int32), buffer(rows, torch.int64)):
             result = argmax_impl.launch_gluon_argmax_gfx950(
                 logits[:rows], out=out, warm_variants=False
             )
@@ -392,7 +400,7 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
         kernels,
         lambda: argmax_impl.launch_gluon_argmax_gfx950(
             logits[:4],
-            out=torch.empty(4, dtype=torch.int64, device="cuda"),
+            out=buffer(4, torch.int64),
             warm_variants=True,
         ),
         run,
@@ -407,8 +415,11 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
     ids=["fixed_split_count", "fixed_split_block", "row_per_program"],
 )
 def test_argmax_row_offsets_past_int32(M: int, N: int):
-    """The last row starts past 2^31 elements (2^32 bytes) of its base; each
-    kernel tier must still read it. A strided view touches only the M rows."""
+    """Every kernel tier reads a last row that starts past 2^31 elements.
+
+    The row starts past 2^31 elements (2^32 bytes) of its base. A strided
+    view touches only the M rows.
+    """
     stride = ((2**31 + 2**20) // (M - 1) + 63) // 64 * 64
     pool = torch.empty((M - 1) * stride + N, device="cuda", dtype=torch.bfloat16)
     logits = pool.as_strided((M, N), (stride, 1))
