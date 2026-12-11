@@ -231,7 +231,8 @@ def run_dsv41_csa2_index_topk(
     select_rows,
     select_blocks,
     legacy_tiles,
-    rows_within_blocks=False,
+    rows_within_blocks,
+    group_requests,
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
@@ -256,10 +257,13 @@ def run_dsv41_csa2_index_topk(
     selected blocks only: for finite scores every top-k row lies in one of the
     best ``candidate_topk`` blocks when ``topk`` is smaller, so the selection
     reads ``candidate_topk * 8`` columns instead of the whole row.
+    ``group_requests`` passes the metadata's request ids to ``launch_logits``,
+    which then scores the rows of one request together.
     """
     request_ids = None
     if (
-        index_metadata is not None
+        group_requests
+        and index_metadata is not None
         and index_metadata.history_rows is None
         and index_metadata.source.tensors[0] is page_table
         and index_metadata.source.tensors[1] is visible_lens
@@ -383,6 +387,7 @@ def run_dsv41_csa2_index_topk(
             )
             within = (
                 rows_within_blocks
+                and tile_candidates is None
                 and make_blocks
                 and int(topk) < int(candidate_topk)
                 and int(candidate_topk) * 8 < width
@@ -492,7 +497,6 @@ def launch_gfx1250_logits(
     candidates,
     logits,
     score_chunk_size,
-    request_ids=None,
 ):
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         dsv41_index_logits_gfx1250,

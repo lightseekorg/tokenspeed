@@ -215,6 +215,7 @@ if current_platform().is_amd:
             select_blocks=select_blocks_gfx950,
             legacy_tiles=False,
             rows_within_blocks=True,
+            group_requests=True,
         )
 
     @register_kernel(
@@ -301,4 +302,6 @@ if current_platform().is_amd:
             select_rows=select_rows_gfx1250,
             select_blocks=index_block_select,
             legacy_tiles=True,
+            rows_within_blocks=False,
+            group_requests=False,
         )

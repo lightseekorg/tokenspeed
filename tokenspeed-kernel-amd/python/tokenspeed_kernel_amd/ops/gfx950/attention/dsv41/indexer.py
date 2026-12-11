@@ -2194,7 +2194,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     SPLIT: gl.constexpr,  # row_chunks programs a query row, each a chunk_width chunk
     RADIX_BITS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    REGION: gl.constexpr,  # LDS entries per warp, a power of two > SEGMENT
+    REGION: gl.constexpr,  # LDS entries per warp, a power of two
     SEGMENT: gl.constexpr,  # columns per warp per step
     VEC: gl.constexpr,  # the row capacity is a multiple of four columns
 ):
@@ -2309,7 +2309,9 @@ def select_program(
             are live.
         RADIX_BITS: Bits of a radix digit.
         NUM_WARPS: Warps of the program.
-        REGION: LDS entries a warp holds, a power of two above ``SEGMENT``.
+        REGION: LDS entries a warp holds, a power of two. A step may collect
+            more hits than fit; the overflow slot takes the extra and the
+            exact rewrite handles an overflowed region.
         SEGMENT: Columns a warp scans a step.
         VEC: The row capacity is a multiple of four columns (vector loads).
         CACHE: The cache modifier of the loads of ``logits`` and ``ids``
