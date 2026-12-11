@@ -9,7 +9,7 @@ decoding, and Engram table configuration for your deployment.
   get access to the `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint.
 - Provide eight GPUs of one supported platform for the baseline
   `--tensor-parallel-size 8` command, or adjust the parallel layout for your
-  hardware.
+  hardware. The MI355X command for agentic traffic uses four GPUs.
 - To reproduce the validated CI configuration, use
   `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The B200 and AMD GSM8K CI jobs, the
   GB300 Slurm 1P1D GSM8K job, and the manual 1P1D smoke test use this
@@ -24,16 +24,70 @@ without a command for this model is unavailable.
 
 <RecipeBuilder :models="['deepseek-v4-1-flash']" />
 
-The command uses eight-way tensor parallelism and expert parallelism. It sets a
-32768-token context, a 262144-token total cache budget, and a 32-sequence
-limit, and serves the model as `deepseek-v41-flash` on port `8000`. To
-reproduce CI, select the `DeepSeek-V4.1-Flash-1017` checkpoint.
+The eight-GPU command uses eight-way tensor parallelism and expert parallelism.
+It sets a 32,768-token context, a 262,144-token total cache budget, and a
+32-sequence limit, and serves the model as `deepseek-v41-flash` on port `8000`.
+To reproduce CI, select the `DeepSeek-V4.1-Flash-1017` checkpoint.
+
+On MI355X, the builder starts with a four-GPU command tuned for agentic
+traffic. It serves the model under its checkpoint name, such as
+`deepseek-ai/DeepSeek-V4.1-Flash`. For more information, see
+[Tune MI355X for agentic traffic](#tune-mi355x-for-agentic-traffic).
 
 Run the verification request from a host that can reach the server. When the
 server is ready, the endpoint returns a successful HTTP status and `curl` exits
 with status `0`. If you run `curl` from another host or changed `--port`,
-replace `127.0.0.1:8000` with the server's address. Use `deepseek-v41-flash` as
-the model name in inference requests.
+replace `127.0.0.1:8000` with the server's address. In inference requests, use
+`deepseek-v41-flash` as the model name for the eight-GPU command, and the
+checkpoint name for the four-GPU MI355X command.
+
+## Tune MI355X for agentic traffic
+
+The four-GPU MI355X command comes from the InferenceX AgentX benchmark, which
+replays multi-turn agentic sessions with high prefix reuse. It uses the
+following settings:
+
+- **Layout and draft**: four-way tensor parallelism and same-checkpoint DSpark
+  with a six-token verify block (`--speculative-num-draft-tokens 6`): five
+  drafted tokens plus the anchor token.
+- **Decode monokernel**: `--decode-monokernel` runs each decoder layer's
+  decode step as one persistent kernel on gfx950. It serves decode steps with
+  1-4 running requests; larger steps use the regular path.
+- **Indexer query parallelism**:
+  `--deepseek-v41-indexer-query-parallel-size 4` splits the long-prefill
+  indexer's query projections and scoring over the four attention TP ranks.
+  The KV cache stays replicated.
+- **Prefill budget**: `--chunked-prefill-size 16384` sets 16,384-token prefill
+  chunks. `--chunk-prefill-kv-size 1310720` limits the KV of one prefill batch,
+  cached prefixes included, to 1,310,720 tokens.
+- **Decode graphs**: with the 32-sequence limit, `--cudagraph-capture-sizes`
+  captures one CUDA graph for each batch size from 1 to 32, so no decode batch
+  is padded to a larger graph. The 64-request option adds only the 48 and 64
+  graphs. Batches of 33-47 requests are padded to 48, and batches of 49-63
+  requests are padded to 64.
+- **Prefill-decode interval**: after a round that runs a prefill chunk,
+  `--prefill-decode-interval` sets how many decode rounds run before the next
+  prefill chunk. A longer interval gives running requests more tokens per
+  second and new requests a later first token.
+
+The interval, the sequence limit, and the decode graphs depend on the number of
+concurrent requests. Select it in the builder's **Concurrent requests** option:
+
+| Concurrent requests | `--prefill-decode-interval` | `--max-num-seqs` | Decode graph sizes |
+| --- | ---: | ---: | --- |
+| 1 | Off | 32 | 1-32 |
+| 4-8 | 192 | 32 | 1-32 |
+| 16 | 96 | 32 | 1-32 |
+| 32 | 16 | 32 | 1-32 |
+| 64 | 16 | 64 | 1-32, 48, 64 |
+
+The interval values, the decode graph sizes, and the 16,384-token chunks follow
+ATOM's AgentX recipe for the same model.
+
+AgentX fixes the mean DSpark acceptance length at 3.51 tokens for every
+engine. To reproduce its numbers, turn on **Benchmark acceptance length**, which
+adds `--synthetic-acceptance-length 3.51`. With this flag, the generated text is
+not valid output. Do not use the server for evaluation or production traffic.
 
 ## Control masked token IDs
 

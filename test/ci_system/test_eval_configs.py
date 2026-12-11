@@ -375,6 +375,44 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
             assert server_tokens[index + 33].startswith("--")
 
 
+def deepseek_v41_mi355x_doc_recipe() -> dict[str, tuple[str, ...]]:
+    # The recipe page renders its launch commands from the builder's data file.
+    text = (REPO_ROOT / "docs" / ".vitepress" / "theme" / "recipes.ts").read_text(
+        encoding="utf-8"
+    )
+    recipe = text.split('    id: "deepseek-v4-1-flash",\n', 1)[1]
+    variant = recipe.split('        id: "mi355x-tp4",\n', 1)[1].split("\n      }", 1)[0]
+    args = re.search(r"^ {8}args: \[(.*?)\n {8}\]", variant, re.M | re.S)
+    assert args is not None, "no args in the DeepSeek V4.1-Flash MI355X recipe"
+    lines = []
+    for line in args.group(1).splitlines():
+        line = line.strip().rstrip(",")
+        if line == "dsv41Mi355xGraphSizes(dsv41Mi355xUpTo32)":
+            sizes = " ".join(str(size) for size in range(1, 33))
+            lines.append(f"--cudagraph-capture-sizes {sizes}")
+        elif line:
+            assert line.startswith('"') and line.endswith('"'), line
+            lines.append(line[1:-1])
+    flags = serve_flags(shlex.split(" ".join(lines)))
+    ckpt = re.search(r'id: "ci",.*?model: "([^"]*)"', variant, re.S)
+    assert ckpt is not None, "no CI checkpoint in the DeepSeek V4.1-Flash MI355X recipe"
+    flags["--model"] = (ckpt.group(1),)
+    return flags
+
+
+def test_deepseek_v41_amd_ci_serves_the_documented_recipe():
+    path = EVAL_CONFIG_DIR / "deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml"
+    task = yaml.safe_load(path.read_text(encoding="utf-8"))
+    tokens = shlex.split(task["server"]["command"])
+    assert tokens[:2] == ["ts", "serve"]
+    ci_flags = serve_flags(tokens[2:])
+    doc_flags = deepseek_v41_mi355x_doc_recipe()
+    # CI binds the server to loopback; the doc binds a public address.
+    assert ci_flags.pop("--host") == ("127.0.0.1",)
+    assert doc_flags.pop("--host") == ("0.0.0.0",)
+    assert ci_flags == doc_flags
+
+
 KIMI_K31_AMD_RECIPE_CONFIGS = (
     (EVAL_CONFIG_DIR, "kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-aime26-amd.yaml"),
     (
