@@ -2476,36 +2476,37 @@ Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
 #### Algorithm
 
 A four-wave workgroup owns one query row, up to 64 heads and a contiguous share
-of the row's 64-row tiles (SWA tiles, then global tiles). Each wave loads 16
-contiguous bytes of a row per lane, dequantizes with the CDNA4 scaled
-conversions (`v_cvt_scalef32_pk_bf16_fp8`; E2M1 through
-`v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale) into BF16 rows
-in LDS, and the waves split the tile's rows for QK and the head dims for PV
-(16x16x32 BF16 MFMA). Slots are prefetched two tiles ahead and rows one tile
-ahead.
+of the row's 64-row tiles (SWA tiles, then global tiles). Each wave owns 16
+rows of a tile: a lane loads a quarter of its row and, per 128-dim chunk,
+dequantizes it with the CDNA4 scaled conversions (`v_cvt_scalef32_pk_bf16_fp8`;
+E2M1 through `v_cvt_scalef32_pk_f32_fp4` times the exact FP32 E4M3 scale) and
+runs QK on it from registers (16x16x32 BF16 MFMA). Q and K share one
+permutation of the head dims, so the loaded bytes are already the QK operand.
+The chunk also goes to LDS, from which each wave reads V for its 128 head dims.
+Invalid rows read a per-device zero row instead of their slot. Slots are
+prefetched two tiles ahead and rows one tile ahead. Zero-query heads (the
+64/128-head padding of other layouts) run the same path: their scores are all
+zero.
 
-The decode layout pads queries to 64/128 heads with zero rows. A 16-head
-group whose query is all zero scores exactly zero, so its output is
-`row_sum(V) * e^-m / (count * e^-m + e^(sink - m))` with `m = max(sink, 0)`:
-such groups skip the score and PV passes, and one all-ones MFMA per tile
-accumulates the V row sum for all of them.
-
-The main kernel runs one workgroup per CU (VGPR-bound). While
-`tokens * head_blocks` is below 256, rows are split over up to 16
-workgroups that store FP32 `(max, sum, P @ V)` partials (zero-query groups store
-the row sum and count). `gluon_dsv41_selected_attention_reduce_gfx950` merges
-them in a fixed order and adds the sink once; each of its workgroups owns one
-token, 16 heads and a 64-dim slice, so the merge of a small batch still spreads
-over many CUs.
+The main kernel fits two workgroups per CU. While `tokens * head_blocks` is
+below 256, rows are split over up to 16 workgroups that store FP32
+`(max, sum)` and BF16 `P @ V` partials.
+`gluon_dsv41_selected_attention_reduce_gfx950` merges them in a fixed order
+and adds the sink once; each of its workgroups owns one token, 16 heads and a
+64-dim slice, so the merge of a small batch still spreads over many CUs.
 
 ### gfx1250 DeepSeek V4.1 selected attention
 
 `gluon_dsv41_selected_attention_gfx1250` and its reduce kernel follow the
-gfx950 contract, split and zero-query shortcut above. QK and PV use 16x16x32
-BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a unit
-scale and then multiplied by the block scale: the E8M0 SWA scale as an exact
-BF16 power of two, the E4M3 global scale as BF16. V is read from LDS only
-after QK, so the K and V operands are never live together.
+gfx950 contract and split above. The decode layout pads queries to 64/128
+heads with zero rows. A 16-head group whose query is all zero scores exactly
+zero, so its output is `row_sum(V) * e^-m / (count * e^-m + e^(sink - m))`
+with `m = max(sink, 0)`: such groups skip the score and PV passes, and one
+all-ones WMMA per tile accumulates the V row sum for all of them. QK and PV use
+16x16x32 BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a
+unit scale and then multiplied by the block scale: the E8M0 SWA scale as an
+exact BF16 power of two, the E4M3 global scale as BF16. V is read from LDS
+only after QK, so the K and V operands are never live together.
 
 Unlike gfx950, each split stores its `P @ V` partial in FP16, normalized by
 the split's own denominator, which bounds it by the largest value row.
