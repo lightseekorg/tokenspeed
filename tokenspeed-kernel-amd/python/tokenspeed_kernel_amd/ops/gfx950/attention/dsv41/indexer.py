@@ -892,6 +892,10 @@ _GROUP_STAGES = gl.constexpr(2)
 _GROUP_SLOTS = {}
 # A key's two lane-group head sums in one lane, key L in lane L.
 _GROUP_OUT = gl.constexpr(gl.BlockedLayout([2, 1], [1, 64], [1, 1], [0, 1]))
+# [lane group, n-tile, key]: lane 32 n + i, both lane groups in registers.
+_GROUP_JOIN = gl.constexpr(
+    gl.BlockedLayout([2, 1, 1], [1, 2, 32], [1, 1, 1], [2, 1, 0])
+)
 
 
 @gluon.constexpr_function
@@ -905,7 +909,10 @@ def _group_layouts():
     b_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [_GROUP_TILE, _SCALE_DIM])
     a_half = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [_GROUP_HEADS, _SCALE_DIM // 2])
     b_half = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [_GROUP_TILE, _SCALE_DIM // 2])
-    return mfma, dot_a, dot_b, a_scale, b_scale, a_half, b_half
+    b_item = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_b, [_GROUP_TILE // 2, _SCALE_DIM // 2]
+    )
+    return mfma, dot_a, dot_b, a_scale, b_scale, a_half, b_half, b_item
 
 
 @gluon.jit
@@ -1013,7 +1020,7 @@ def _group_mma(query, query_scale, key, key_scales, acc):
 def _group_leaves(heads):
     # [lane group g, keys, b4, b3, b1, b0]: head 16 b4 + 8 b3 + 4 g + 2 b1 + b0.
     return gl.permute(
-        gl.reshape(heads, [2, 2, 2, 2, 2, _GROUP_TILE]), [2, 5, 0, 1, 3, 4]
+        gl.reshape(heads, [2, 2, 2, 2, 2, heads.shape[1]]), [2, 5, 0, 1, 3, 4]
     )
 
 
@@ -1352,33 +1359,46 @@ def _group_weight(weights, row, mfma: gl.constexpr):
     # output register Q = k % 16 (head 8 (Q // 4) + 4 g + Q % 4), and
     # row_newbcast:Q hands it to all 16 lanes of the row.
     h = gl.arange(0, _GROUP_HEADS, layout=gl.SliceLayout(1, mfma))[:, None]
-    q = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, mfma))[None, :] % 16
+    q = gl.arange(0, _GROUP_TILE // 2, layout=gl.SliceLayout(0, mfma))[None, :] % 16
     head = 8 * (q // 4) + 4 * ((h // 4) % 2) + q % 4
-    x = _group_leaves(
-        gl.amd.cdna4.buffer_load(ptr=weights, offsets=row * _GROUP_HEADS + head)
-    )
+    # The index tensor's leaf is register renames, so the load is one a lane.
+    x = _group_leaves(head)
     x, _ = gl.split(x)
     x, _ = gl.split(x)
     x, _ = gl.split(x)
     x, _ = gl.split(x)
-    return x
+    return gl.amd.cdna4.buffer_load(ptr=weights, offsets=row * _GROUP_HEADS + x)
 
 
 @gluon.jit
 def _group_first_half(heads, weight):
-    # The leaves with head bit 0 clear: half the chain.
+    # The 4 leaves with head bits 0 and 1 clear: a short first part, so the
+    # 12 after it cover the latency of the MFMA that wrote the heads.
     low, _ = gl.split(_group_leaves(heads))
+    low, _ = gl.split(low)
     low = gl.maximum(low, 0.0, propagate_nan=tl.PropagateNan.ALL)
-    return _dpp_3(low, weight, 0.0, 0, True)
+    return _dpp_2(low, weight, 0.0, 0, True)
 
 
 @gluon.jit
-def _group_second_half(heads, weight, partial, ok, logits, row, live, vis, positions, logits_stride, width, MASKED: gl.constexpr):  # fmt: skip
-    _, high = gl.split(_group_leaves(heads))
+def _group_second_half(heads, weight, partial):
+    # The other 12 leaves, in the same fma order.
+    low, high = gl.split(_group_leaves(heads))
+    _, low = gl.split(low)
+    low = gl.maximum(low, 0.0, propagate_nan=tl.PropagateNan.ALL)
     high = gl.maximum(high, 0.0, propagate_nan=tl.PropagateNan.ALL)
-    # Each lane takes both lane groups' sums of one key (one permlane32 swap),
-    # so the add is local and the store has no duplicate lanes.
-    scores = gl.sum(gl.convert_layout(_dpp_3(high, weight, partial, 1, False), _GROUP_OUT), axis=0)  # fmt: skip
+    return _dpp_3(high, weight, _dpp_2(low, weight, partial, 2, False), 1, False)
+
+
+@gluon.jit
+def _group_store(s0, s1, ok, logits, row, live, vis, positions, logits_stride, width, MASKED: gl.constexpr):  # fmt: skip
+    # A row's head sums over keys 0-31 (s0) and 32-63 (s1), [lane group, key]
+    # each: one permlane32 swap gives lane L both lane groups' sums of key L,
+    # added locally and stored with no duplicate lanes.
+    x = gl.convert_layout(gl.permute(gl.join(s0, s1), [0, 2, 1]), _GROUP_JOIN)
+    scores = gl.convert_layout(
+        gl.reshape(gl.sum(x, axis=0), [_GROUP_TILE]), gl.SliceLayout(0, _GROUP_OUT)
+    )
     if MASKED:
         bound = gl.minimum((vis + 7) // 8 * 8, width)
         gl.store(
@@ -1403,10 +1423,9 @@ def _group_second_half(heads, weight, partial, ok, logits, row, live, vis, posit
 
 
 @gluon.jit
-def _group_step(prev, w_prev, q_lo, s_lo, q_hi, s_hi, k_lo, ks_lo, k_hi, ks_hi, ok, logits, row, live, vis, positions, logits_stride, width, mfma: gl.constexpr, MASKED: gl.constexpr):  # fmt: skip
-    # This row's K halves around the previous row's epilogue halves: each MFMA
-    # pair runs under half an epilogue, and the second waits on the first.
-    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE], dtype=gl.float32, layout=mfma)
+def _group_step(prev, w_prev, q_lo, s_lo, q_hi, s_hi, k_lo, ks_lo, k_hi, ks_hi, mfma: gl.constexpr):  # fmt: skip
+    # This item's K-half MFMAs around the previous item's epilogue halves.
+    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE // 2], dtype=gl.float32, layout=mfma)
     gl.amd.hint.sched_barrier()
     acc = _group_mma(q_lo, s_lo, k_lo, ks_lo, zero)
     gl.amd.hint.sched_barrier()
@@ -1414,153 +1433,34 @@ def _group_step(prev, w_prev, q_lo, s_lo, q_hi, s_hi, k_lo, ks_lo, k_hi, ks_hi, 
     gl.amd.hint.sched_barrier()
     acc = _group_mma(q_hi, s_hi, k_hi, ks_hi, acc)
     gl.amd.hint.sched_barrier()
-    _group_second_half(
-        prev,
-        w_prev,
-        partial,
-        ok,
-        logits,
-        row,
-        live,
-        vis,
-        positions,
-        logits_stride,
-        width,
-        MASKED,
-    )
-    return acc
+    return acc, _group_second_half(prev, w_prev, partial)
 
 
 @gluon.jit
-def _group_tile(qa0, sa0, qb0, sb0, w0, qa1, sa1, qb1, sb1, w1, qa2, sa2, qb2, sb2, w2, qa3, sa3, qb3, sb3, w3, qa4, sa4, qb4, sb4, w4, qa5, sa5, qb5, sb5, w5, k_lo, ks_lo, k_hi, ks_hi, ok, logits, row, l0, l1, l2, l3, l4, l5, v0, v1, v2, v3, v4, v5, positions, logits_stride, width, mfma: gl.constexpr, MASKED: gl.constexpr):  # fmt: skip
-    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE], dtype=gl.float32, layout=mfma)
-    a0 = _group_mma(qb0, sb0, k_hi, ks_hi, _group_mma(qa0, sa0, k_lo, ks_lo, zero))
-    a1 = _group_step(
-        a0,
-        w0,
-        qa1,
-        sa1,
-        qb1,
-        sb1,
-        k_lo,
-        ks_lo,
-        k_hi,
-        ks_hi,
-        ok,
-        logits,
-        row,
-        l0,
-        v0,
-        positions,
-        logits_stride,
-        width,
-        mfma,
-        MASKED,
-    )
-    a2 = _group_step(
-        a1,
-        w1,
-        qa2,
-        sa2,
-        qb2,
-        sb2,
-        k_lo,
-        ks_lo,
-        k_hi,
-        ks_hi,
-        ok,
-        logits,
-        row + 1,
-        l1,
-        v1,
-        positions,
-        logits_stride,
-        width,
-        mfma,
-        MASKED,
-    )
-    a3 = _group_step(
-        a2,
-        w2,
-        qa3,
-        sa3,
-        qb3,
-        sb3,
-        k_lo,
-        ks_lo,
-        k_hi,
-        ks_hi,
-        ok,
-        logits,
-        row + 2,
-        l2,
-        v2,
-        positions,
-        logits_stride,
-        width,
-        mfma,
-        MASKED,
-    )
-    a4 = _group_step(
-        a3,
-        w3,
-        qa4,
-        sa4,
-        qb4,
-        sb4,
-        k_lo,
-        ks_lo,
-        k_hi,
-        ks_hi,
-        ok,
-        logits,
-        row + 3,
-        l3,
-        v3,
-        positions,
-        logits_stride,
-        width,
-        mfma,
-        MASKED,
-    )
-    a5 = _group_step(
-        a4,
-        w4,
-        qa5,
-        sa5,
-        qb5,
-        sb5,
-        k_lo,
-        ks_lo,
-        k_hi,
-        ks_hi,
-        ok,
-        logits,
-        row + 4,
-        l4,
-        v4,
-        positions,
-        logits_stride,
-        width,
-        mfma,
-        MASKED,
-    )
+def _group_tile(qa0, sa0, qb0, sb0, w0, qa1, sa1, qb1, sb1, w1, qa2, sa2, qb2, sb2, w2, qa3, sa3, qb3, sb3, w3, qa4, sa4, qb4, sb4, w4, qa5, sa5, qb5, sb5, w5, k00, ks00, k01, ks01, k10, ks10, k11, ks11, ok, logits, row, l0, l1, l2, l3, l4, l5, v0, v1, v2, v3, v4, v5, positions, logits_stride, width, mfma: gl.constexpr, MASKED: gl.constexpr):  # fmt: skip
+    # Items (row r, 32-key n-tile n), each one's MFMAs under the previous one's
+    # epilogue; a row is stored once both its n-tiles are summed.
+    zero = gl.zeros([_GROUP_HEADS, _GROUP_TILE // 2], dtype=gl.float32, layout=mfma)
+    acc = _group_mma(qb0, sb0, k01, ks01, _group_mma(qa0, sa0, k00, ks00, zero))
+    acc, s_a = _group_step(acc, w0, qa0, sa0, qb0, sb0, k10, ks10, k11, ks11, mfma)  # fmt: skip
+    acc, s_b = _group_step(acc, w0, qa1, sa1, qb1, sb1, k00, ks00, k01, ks01, mfma)  # fmt: skip
+    _group_store(s_a, s_b, ok, logits, row + 0, l0, v0, positions, logits_stride, width, MASKED)  # fmt: skip
+    acc, s_a = _group_step(acc, w1, qa1, sa1, qb1, sb1, k10, ks10, k11, ks11, mfma)  # fmt: skip
+    acc, s_b = _group_step(acc, w1, qa2, sa2, qb2, sb2, k00, ks00, k01, ks01, mfma)  # fmt: skip
+    _group_store(s_a, s_b, ok, logits, row + 1, l1, v1, positions, logits_stride, width, MASKED)  # fmt: skip
+    acc, s_a = _group_step(acc, w2, qa2, sa2, qb2, sb2, k10, ks10, k11, ks11, mfma)  # fmt: skip
+    acc, s_b = _group_step(acc, w2, qa3, sa3, qb3, sb3, k00, ks00, k01, ks01, mfma)  # fmt: skip
+    _group_store(s_a, s_b, ok, logits, row + 2, l2, v2, positions, logits_stride, width, MASKED)  # fmt: skip
+    acc, s_a = _group_step(acc, w3, qa3, sa3, qb3, sb3, k10, ks10, k11, ks11, mfma)  # fmt: skip
+    acc, s_b = _group_step(acc, w3, qa4, sa4, qb4, sb4, k00, ks00, k01, ks01, mfma)  # fmt: skip
+    _group_store(s_a, s_b, ok, logits, row + 3, l3, v3, positions, logits_stride, width, MASKED)  # fmt: skip
+    acc, s_a = _group_step(acc, w4, qa4, sa4, qb4, sb4, k10, ks10, k11, ks11, mfma)  # fmt: skip
+    acc, s_b = _group_step(acc, w4, qa5, sa5, qb5, sb5, k00, ks00, k01, ks01, mfma)  # fmt: skip
+    _group_store(s_a, s_b, ok, logits, row + 4, l4, v4, positions, logits_stride, width, MASKED)  # fmt: skip
+    acc, s_a = _group_step(acc, w5, qa5, sa5, qb5, sb5, k10, ks10, k11, ks11, mfma)  # fmt: skip
     gl.amd.hint.sched_barrier()
-    partial = _group_first_half(a5, w5)
-    _group_second_half(
-        a5,
-        w5,
-        partial,
-        ok,
-        logits,
-        row + 5,
-        l5,
-        v5,
-        positions,
-        logits_stride,
-        width,
-        MASKED,
-    )
+    s_b = _group_second_half(acc, w5, _group_first_half(acc, w5))
+    _group_store(s_a, s_b, ok, logits, row + 5, l5, v5, positions, logits_stride, width, MASKED)  # fmt: skip
 
 
 @gluon.jit
@@ -1593,15 +1493,15 @@ def _group_issue(cache, page, num_pages, page_stride_bytes, values, scales, valu
     rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, value_layout))[:, None]
     dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, value_layout))[None, :]
     # Nontemporal: a decode CTA reads its request's keys once.
-    cdna4_async_copy.global_load_to_shared(
-        values, base + (rows * _PACKED_DIM + dims), cache_modifier=".cg"
+    cdna4_async_copy.buffer_load_to_shared(
+        values, base, rows * _PACKED_DIM + dims, cache_modifier=".cg"
     )
     scale_rows = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, scale_layout))[
         :, None
     ]
     groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, scale_layout))[None, :]
-    cdna4_async_copy.global_load_to_shared(
-        scales, base + (_GROUP_TILE * _PACKED_DIM + scale_rows * _SCALE_DIM + groups)
+    cdna4_async_copy.buffer_load_to_shared(
+        scales, base, _GROUP_TILE * _PACKED_DIM + scale_rows * _SCALE_DIM + groups
     )
     cdna4_async_copy.commit_group()
 
@@ -1641,7 +1541,7 @@ def gluon_dsv41_index_grouped_gfx950(
     dot_a: gl.constexpr = layouts[1]
     dot_b: gl.constexpr = layouts[2]
     a_half: gl.constexpr = layouts[5]
-    b_half: gl.constexpr = layouts[6]
+    b_item: gl.constexpr = layouts[7]
     capacity = gl.minimum(table_width * 64, width)
     id0, v0, in0 = _group_slot(first_row, rows, visible, request_ids, capacity)
     id1, v1, in1 = _group_slot(first_row + 1, rows, visible, request_ids, capacity)
@@ -1781,24 +1681,14 @@ def gluon_dsv41_index_grouped_gfx950(
                         stage_scales = scale_ring.slice(
                             stage * _GROUP_TILE, _GROUP_TILE, dim=0
                         )
-                        k_lo = (
-                            stage_values.slice(0, _PACKED_DIM // 2, dim=1)
-                            .permute([1, 0])
-                            .load(dot_b)
-                        )
-                        k_hi = (
-                            stage_values.slice(
-                                _PACKED_DIM // 2, _PACKED_DIM // 2, dim=1
-                            )
-                            .permute([1, 0])
-                            .load(dot_b)
-                        )
-                        ks_lo = stage_scales.slice(0, _SCALE_DIM // 2, dim=1).load(
-                            b_half
-                        )
-                        ks_hi = stage_scales.slice(
-                            _SCALE_DIM // 2, _SCALE_DIM // 2, dim=1
-                        ).load(b_half)
+                        k00 = stage_values.slice(0 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(0 * (_PACKED_DIM // 2), _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+                        ks00 = stage_scales.slice(0 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(0 * (_SCALE_DIM // 2), _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+                        k01 = stage_values.slice(0 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(1 * (_PACKED_DIM // 2), _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+                        ks01 = stage_scales.slice(0 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(1 * (_SCALE_DIM // 2), _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+                        k10 = stage_values.slice(1 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(0 * (_PACKED_DIM // 2), _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+                        ks10 = stage_scales.slice(1 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(0 * (_SCALE_DIM // 2), _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+                        k11 = stage_values.slice(1 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(1 * (_PACKED_DIM // 2), _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+                        ks11 = stage_scales.slice(1 * (_GROUP_TILE // 2), _GROUP_TILE // 2, dim=0).slice(1 * (_SCALE_DIM // 2), _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
                         if (start + i + 1) * _GROUP_TILE <= full:
                             _group_tile(
                                 qa0,
@@ -1831,10 +1721,14 @@ def gluon_dsv41_index_grouped_gfx950(
                                 qb5,
                                 sb5,
                                 w5,
-                                k_lo,
-                                ks_lo,
-                                k_hi,
-                                ks_hi,
+                                k00,
+                                ks00,
+                                k01,
+                                ks01,
+                                k10,
+                                ks10,
+                                k11,
+                                ks11,
                                 ok,
                                 logits,
                                 first_row,
@@ -1888,10 +1782,14 @@ def gluon_dsv41_index_grouped_gfx950(
                                 qb5,
                                 sb5,
                                 w5,
-                                k_lo,
-                                ks_lo,
-                                k_hi,
-                                ks_hi,
+                                k00,
+                                ks00,
+                                k01,
+                                ks01,
+                                k10,
+                                ks10,
+                                k11,
+                                ks11,
                                 ok,
                                 logits,
                                 first_row,
