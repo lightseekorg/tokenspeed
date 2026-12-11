@@ -67,7 +67,6 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/session_registry.cpp
     csrc/cache/coordinator/cache_store.cpp
     csrc/cache/coordinator/gds_planner.cpp
-    csrc/cache/coordinator/gds_profile.cpp
     csrc/cache/coordinator/gds_rank_worker.cpp
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_tiered.cpp
@@ -177,6 +176,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_coordinator.cpp
         tests/cpp/test_checkpoint_retention.cpp
         tests/cpp/test_gds_eviction.cpp
+        tests/cpp/test_gds_async_ranker.cpp
         tests/cpp/test_checkpoint_demotion.cpp
         tests/cpp/test_peer_exports.cpp
         tests/cpp/test_peer_scheduler.cpp

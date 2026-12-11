@@ -38,7 +38,6 @@
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/gds_capacity_units.h"
-#include "cache/coordinator/gds_profile.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/publication_preview.h"
 #include "cache/coordinator/tier_eviction_planner.h"
@@ -77,12 +76,10 @@ struct RankedUnitGreater {
 // before committing each victim.
 class GdsAdmissionConsumer {
 public:
-    GdsAdmissionConsumer(const CacheStore& store, const AdmissionCandidateConstraints* constraints,
-                         GdsPlanDiagnostics* diagnostics)
+    GdsAdmissionConsumer(const CacheStore& store, const AdmissionCandidateConstraints* constraints)
         : store_{store},
           constraints_{constraints},
           preview_{constraints ? constraints->publication.get() : nullptr},
-          diagnostics_{diagnostics},
           dev_plan_{store.DevicePool(), store.Groups()},
           dev_demand_{EmptyBlockDemands(store)},
           host_demand_{EmptyBlockDemands(store)},
@@ -98,29 +95,11 @@ public:
         }
     }
 
-    static GdsProfileState ReadState(const void* self_ptr) {
-        const auto& self = *static_cast<const GdsAdmissionConsumer*>(self_ptr);
-        GdsProfileState s{};
-        if (self.snapshot_) {
-            s.layout_keys = self.snapshot_->device_indexed_blocks + self.snapshot_->host_indexed_blocks;
-            s.points = self.snapshot_->total_checkpoints;
-            s.candidates[0] = self.snapshot_->device_ranked.size() + self.snapshot_->device_orphans.size();
-            s.candidates[1] = self.snapshot_->host_ranked.size() + self.snapshot_->host_unused.size();
-        }
-        s.removed[0] = self.dev_removals_.size();
-        s.removed[1] = self.host_removals_.size();
-        s.copies = self.host_copies_.size();
-        s.dropped = self.dropped_ckpts_.size();
-        s.preview = self.preview_ != nullptr;
-        return s;
-    }
-
     bool FitDevice(std::span<const BlockPlacementDemand> demand) {
         ProfileSpan profile_span{"GdsConsumer::FitDevice"};
-        GdsProfileScope prof{diagnostics_, GdsProfileStage::FitDevice, 0, ReadState, this};
         dev_demand_.assign(demand.begin(), demand.end());
         if (dev_plan_.Fits(dev_demand_)) {
-            return prof.Return(true);
+            return true;
         }
 
         auto run_snapshot = [&]() -> bool {
@@ -176,7 +155,7 @@ public:
         };
 
         if (run_snapshot()) {
-            return prof.Return(true);
+            return true;
         }
 
         // Deterministic cold-start / turnover sync: if the round-start snapshot exhausted before
@@ -191,43 +170,41 @@ public:
             promoted_dev_ = {};
             promoted_host_ = {};
             if (run_snapshot()) {
-                return prof.Return(true);
+                return true;
             }
         }
 
         // Rare physical capacity fallback (e.g., held State checkpoints whose unowned KV must be
         // reclaimed, or extreme fragmentation where Host migration failed).
         if (fitDeviceCapacityFallback()) {
-            return prof.Return(true);
+            return true;
         }
-        return prof.Return(false);
+        return false;
     }
 
     bool AddHostRows(std::span<const std::uint32_t> groups, std::span<const std::int32_t> buckets, bool allow_loss) {
-        GdsProfileScope prof{diagnostics_, GdsProfileStage::AddHostRows, 1, ReadState, this};
-        if (!host_plan_) return prof.Return(false);
+        if (!host_plan_) return false;
 
         auto saved_demand = host_demand_;
         for (std::size_t i = 0; i < groups.size(); ++i) {
             ++host_demand_[groups[i]].blocks_by_bucket[static_cast<std::size_t>(buckets[i])];
         }
         if (host_plan_->Fits(host_demand_)) {
-            return prof.Return(true);
+            return true;
         }
 
         HostUndoMark mark = markHostState();
         if (fundHost(allow_loss, /*incoming_score=*/std::nullopt, /*incoming_fresh=*/false,
                      /*incoming_hash=*/nullptr)) {
-            return prof.Return(true);
+            return true;
         }
         rollbackHostState(mark);
         host_demand_ = std::move(saved_demand);
-        return prof.Return(false);
+        return false;
     }
 
     std::shared_ptr<const TieredGdsPlan> Finish(bool has_host_tier) {
         ProfileSpan profile_span{"GdsConsumer::Finish"};
-        GdsProfileScope prof{diagnostics_, GdsProfileStage::Finish, -1, ReadState, this};
         auto result = std::make_shared<TieredGdsPlan>();
 
         // O(K log K) sort using pre-recorded depth/is_state — zero hash lookups!
@@ -310,7 +287,6 @@ private:
     }
 
     void rollbackHostState(const HostUndoMark& mark) {
-        GdsProfileScope prof{diagnostics_, GdsProfileStage::Rollback, 1, ReadState, this};
         while (host_removals_.size() > mark.host_removals_size) {
             const auto& rec = host_removals_.back();
             host_plan_->Restore(rec.member.group, rec.member.location);
@@ -1128,10 +1104,9 @@ private:
     // never evict a higher-score ordinary Host checkpoint to admit a cheaper incoming migration.
     bool fundHost(bool allow_loss, std::optional<double> incoming_score, bool incoming_fresh,
                   const ContentHash* incoming_hash, bool* host_beat_incoming = nullptr) {
-        GdsProfileScope prof{diagnostics_, GdsProfileStage::FundHost, 1, ReadState, this};
-        if (!host_plan_) return prof.Return(false);
-        if (host_plan_->Fits(host_demand_)) return prof.Return(true);
-        if (!snapshot_) return prof.Return(false);
+        if (!host_plan_) return false;
+        if (host_plan_->Fits(host_demand_)) return true;
+        if (!snapshot_) return false;
 
         std::int64_t shortfall = host_plan_->ParentShortfall(host_demand_);
         std::size_t removals_at_check = host_removals_.size();
@@ -1195,9 +1170,9 @@ private:
                     if (check_fit()) fitted = true;
                 }
             });
-            if (fitted) return prof.Return(true);
+            if (fitted) return true;
         }
-        if (host_plan_->Fits(host_demand_)) return prof.Return(true);
+        if (host_plan_->Fits(host_demand_)) return true;
 
         // 2. Disk-backed clean Host blocks (evicting keeps Disk route intact!).
         if (store_.DiskPool() != nullptr) {
@@ -1210,13 +1185,13 @@ private:
                 if (!entry || entry->pinned || isHostProtected(entry->location)) continue;
                 if (addHostRemoval(cand.group_id, entry->location, key, cand.depth_tokens)) {
                     ++stats_.host_clean_copies_released;
-                    if (check_fit()) return prof.Return(true);
+                    if (check_fit()) return true;
                 }
             }
-            if (host_plan_->Fits(host_demand_)) return prof.Return(true);
+            if (host_plan_->Fits(host_demand_)) return true;
         }
 
-        if (!allow_loss) return prof.Return(false);
+        if (!allow_loss) return false;
 
         // 3. Logical Host evictions in GDS Host score order.
         while (auto unit_opt = popNextHostUnit()) {
@@ -1232,7 +1207,7 @@ private:
                 if (host_beat_incoming) *host_beat_incoming = true;
                 (void)incoming_fresh;
                 (void)incoming_hash;
-                return prof.Return(false);
+                return false;
             }
 
             const std::size_t before_rem = host_removals_.size();
@@ -1289,9 +1264,9 @@ private:
 
             maybePromoteParentOnHost(unit);
 
-            if (check_fit()) return prof.Return(true);
+            if (check_fit()) return true;
         }
-        return prof.Return(host_plan_->Fits(host_demand_));
+        return host_plan_->Fits(host_demand_);
     }
 
     void maybePromoteParentOnHost(const GdsRankedUnit& dropped_unit) {
@@ -1344,7 +1319,6 @@ private:
     // (stopping the moment Fits() succeeds!), preserving held/protected invariants and accurately
     // accounting for every recovery route lost to capacity fallback.
     bool fitDeviceCapacityFallback() {
-        GdsProfileScope prof{diagnostics_, GdsProfileStage::FinishPhysicalFallback, 0, ReadState, this};
         std::pmr::monotonic_buffer_resource scratch;
         const CacheEvictionCandidates::LocationSet empty{&scratch};
         CacheEvictionCandidates candidates{store_.Groups(), store_.DevicePool(), CheckpointAging{}};
@@ -1402,7 +1376,7 @@ private:
                 }
             }
         }
-        if (!dev_plan_.Fits(dev_demand_)) return prof.Return(false);
+        if (!dev_plan_.Fits(dev_demand_)) return false;
         if (!fallback_changes.empty()) view.Apply(fallback_changes);
 
         for (std::size_t i = 0; i < points.size(); ++i) {
@@ -1420,13 +1394,12 @@ private:
                                  points[i].tokens, 0, points[i].stamp, 0, 0, stats_.watermark});
             }
         }
-        return prof.Return(true);
+        return true;
     }
 
     const CacheStore& store_;
     const AdmissionCandidateConstraints* const constraints_;
     const PublicationPreview* const preview_;
-    GdsPlanDiagnostics* const diagnostics_;
     const std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
 
     std::shared_ptr<const GdsRankSnapshot> snapshot_;
@@ -1488,17 +1461,11 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
                                                         std::span<const BlockPlacementDemand> demands,
                                                         std::pmr::memory_resource* resource) {
     ProfileSpan profile_span{"Gds::TieredPlanAttempt"};
-    auto diagnostics = GdsPlanDiagnostics::Start(store, demands, CacheTier::kDevice);
-    GdsAdmissionConsumer consumer{store, &constraints, diagnostics.get()};
-    GdsProfileScope attempt{diagnostics.get(), GdsProfileStage::Attempt, 0, GdsAdmissionConsumer::ReadState, &consumer};
+    GdsAdmissionConsumer consumer{store, &constraints};
     if (!consumer.FitDevice(demands)) {
-        if (diagnostics) diagnostics->Outcome(false, "device_failed");
-        attempt.Return(false);
         return std::nullopt;
     }
     auto plan = consumer.Finish(store.HostPool() != nullptr);
-    if (diagnostics) diagnostics->Outcome(true, "device_unified_rank");
-    attempt.Return(true);
     return TieredVictims(std::move(plan), resource);
 }
 
@@ -1572,14 +1539,11 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
         return {std::move(plan), std::vector<bool>(groups.size(), true), segment_ends.size()};
     }
 
-    auto diagnostics = GdsPlanDiagnostics::Start(store, demand, CacheTier::kHost);
     auto run_attempt = [&](bool sync_first) -> TieredHostAllocation {
         if (sync_first) {
             if (auto* ranker = store.GdsRanker()) ranker->SyncAndSnapshot();
         }
-        GdsAdmissionConsumer consumer{store, nullptr, diagnostics.get()};
-        GdsProfileScope attempt{diagnostics.get(), GdsProfileStage::Attempt, 1, GdsAdmissionConsumer::ReadState,
-                                &consumer};
+        GdsAdmissionConsumer consumer{store, nullptr};
         std::vector<bool> accepted(groups.size(), false);
         std::set<std::pair<std::uint32_t, std::int32_t>> failed_rows;
         std::size_t first = 0, count = 0;
@@ -1605,8 +1569,6 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
             counted->stats.host_copy_rejections = static_cast<std::uint64_t>(std::ranges::count(accepted, false));
             plan = std::move(counted);
         }
-        if (diagnostics) diagnostics->Outcome(count > 0, "host_unified_rank");
-        attempt.Return(count > 0);
         return {std::move(plan), std::move(accepted), count};
     };
 

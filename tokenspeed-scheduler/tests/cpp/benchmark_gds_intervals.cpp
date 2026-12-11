@@ -30,7 +30,6 @@
 
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/tier_eviction_planner.h"
-#include "cache/coordinator/gds_profile.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
 
@@ -41,15 +40,6 @@ std::int64_t CpuNs() {
     FatalCheck(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) == 0, "thread CPU clock is available");
     return static_cast<std::int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
 }
-class Profile final : public GdsProfileSink {
-public:
-    void Publish(const GdsProfileReport& report) override {
-        for (const auto& stage : report.stages)
-            if (stage.calls)
-                std::cerr << GdsProfileStageName(stage.stage) << ',' << stage.tier << ',' << stage.calls << ','
-                          << stage.cpu_ns / 1e6 << ',' << stage.self_cpu_ns / 1e6 << '\n';
-    }
-};
 }  // namespace
 int main(int argc, char** argv) {
     if (argc != 5) {
@@ -162,10 +152,5 @@ int main(int argc, char** argv) {
         const auto stats = store.RecoveryDependencies().GetStats();
         std::cout << points << ',' << specs.size() << ',' << stats.leaves << ',' << cut << ',' << policy << ','
                   << times[times.size() / 2] << ',' << times.back() << ',' << selected << '\n';
-        std::cerr << "cut," << cut << '\n';
-        Profile profile;
-        auto* previous = SetGdsProfileSinkForThread(&profile);
-        plan();
-        SetGdsProfileSinkForThread(previous);
     }
 }
