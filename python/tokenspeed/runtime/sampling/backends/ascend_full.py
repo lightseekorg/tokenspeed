@@ -28,18 +28,15 @@ import msgspec
 import torch
 from tokenspeed_kernel.ops.sampling.ascend import (
     SamplingWorkspace,
-    accumulate_accepted_prefix_npu,
-    accumulate_counts_single_npu,
     chain_speculative_sampling_target_only,
     fused_topk_topp_renorm,
-    gather_and_expand_scalars,
     has_mega_verify_sampling,
     mega_verify_sampling,
     min_p_renorm_prob,
     prepare_sampling_scores,
-    prepare_sampling_scores_audited,
     sample_from_probs,
 )
+from tokenspeed_kernel.ops.sampling.triton import gather_and_expand_scalars
 
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.sampling.backends.base import (
@@ -71,10 +68,13 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
 
     _SUPPORTS_DP_VERIFY = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
-    supports_deferred_nan_audit = True
     supports_tree_verify = False
     top_k_exclusive_max = None
     _MAX_TOP_K = 4096
+
+    @property
+    def supports_deferred_nan_audit(self) -> bool:
+        return has_mega_verify_sampling()
 
     @property
     def supports_untransposed_logits(self) -> bool:
@@ -224,69 +224,34 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         sampling_info: SamplingBatchInfo,
         pending_audit,
         vocab_mask: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, dict]:
+    ) -> torch.Tensor:
         raw_logits = self._materialize_3d_logits(logits_output)
-        if (
-            pending_audit is not None
-            and vocab_mask is None
-            and logits_output.input_token_logprobs is None
-            and raw_logits.device.type == "npu"
-            and raw_logits.dtype in (torch.bfloat16, torch.float32)
-        ):
-            guard, _ = pending_audit
-            return raw_logits, {
-                "nan_flags": guard.flags,
-                "sanitize_nan_inf": True,
-                "audit_nan": logits_output.logits_layout_plan is None,
-                "writeback_logits": self.config.enable_output_logprobs,
-            }
         if pending_audit is not None:
             pending_audit[0]._audit_logits_eager(logits_output, pending_audit[1])
+            raw_logits = logits_output.next_token_logits
         if vocab_mask is not None:
             logits = raw_logits.float()
             sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
-            return logits, {}
-        return raw_logits, {}
+            return logits
+        return raw_logits
 
     def _prepare_probs(
         self,
         logits: torch.Tensor,
         pool_indices: torch.Tensor,
         candidates: torch.Tensor | None = None,
-        *,
-        nan_flags: torch.Tensor | None = None,
-        sanitize_nan_inf: bool = False,
-        audit_nan: bool = False,
-        writeback_logits: bool = False,
     ) -> torch.Tensor:
-        if sanitize_nan_inf or audit_nan or writeback_logits:
-            scaled_logits = prepare_sampling_scores_audited(
-                logits,
-                pool_indices,
-                self._counts,
-                self._logit_bias,
-                self._rep_pen_pool,
-                self._freq_pen_pool,
-                self._pres_pen_pool,
-                self._temperature_pool,
-                candidates,
-                nan_flags=nan_flags,
-                sanitize_nan_inf=sanitize_nan_inf,
-                audit_nan=audit_nan,
-                writeback_logits=writeback_logits,
-            )
-        else:
-            scaled_logits = prepare_sampling_scores(
-                logits,
-                pool_indices,
-                self._counts,
-                self._logit_bias,
-                self._rep_pen_pool,
-                self._freq_pen_pool,
-                self._pres_pen_pool,
-                self._temperature_pool,
-                candidates,
-            )
+        scaled_logits = prepare_sampling_scores(
+            logits,
+            pool_indices,
+            self._counts,
+            self._logit_bias,
+            self._rep_pen_pool,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._temperature_pool,
+            candidates,
+        )
         width = candidates.shape[1] if candidates is not None else 1
         _, top_ks, top_ps, min_ps = self._gather_sampling_scalars(
             pool_indices,
@@ -313,15 +278,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         accept_length: torch.Tensor,
         num_tokens_per_req: int,
     ) -> None:
-        if self._counts.device.type == "npu":
-            accumulate_accepted_prefix_npu(
-                self._counts,
-                pool_indices,
-                predict,
-                accept_length,
-                num_tokens_per_req,
-            )
-            return
         tokens = predict.view(-1, num_tokens_per_req)
         valid = self._accepted_prefix_mask(accept_length, num_tokens_per_req)
         expanded_pool_indices = (
@@ -340,13 +296,13 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The executor's NanGuard audits and sanitizes these logits before
-        # sampling (or defers decode audit/sanitization into prepare_sampling_scores_audited).
+        # sampling; flush any deferred audit eagerly on the fallback sample path.
         pending_audit = NanGuard.consume_deferred_logits_audit(logits_output)
         pool_indices = sampling_info.req_pool_indices
-        logits, audit_kwargs = self._prepare_fallback_logits(
+        logits = self._prepare_fallback_logits(
             logits_output, sampling_info, pending_audit, sampling_info.vocab_mask
         )
-        probs = self._prepare_probs(logits, pool_indices, **audit_kwargs)
+        probs = self._prepare_probs(logits, pool_indices)
 
         bs = logits.shape[0]
         row0 = sampling_info.batch_row_offset
@@ -365,16 +321,11 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             logits_output.next_token_logprobs = gather_token_logprobs(
                 logits, sampled.long(), logprob_order=self.config.logprob_order
             )
-        if self._counts.device.type == "npu" and (
-            self._prefill_state is None or not self._prefill_state.has_incomplete_rows
-        ):
-            accumulate_counts_single_npu(self._counts, pool_indices, sampled)
-        else:
-            self._accumulate_counts(
-                pool_indices,
-                sampled,
-                self._sample_count_weights[row0 : row0 + bs],
-            )
+        self._accumulate_counts(
+            pool_indices,
+            sampled,
+            self._sample_count_weights[row0 : row0 + bs],
+        )
         return sampled, lengths
 
     @nvtx_range("sampling:verify", color="yellow")
@@ -554,7 +505,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
                 )
             return predict, accept_length
 
-        logits, audit_kwargs = self._prepare_fallback_logits(
+        logits = self._prepare_fallback_logits(
             logits_output, sampling_info, pending_audit, vocab_mask
         )
         accept_index_local.fill_(-1)
@@ -562,7 +513,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             logits,
             pool_indices_local,
             candidates=candidates_i32,
-            **audit_kwargs,
         ).view(local_bs, num_tokens_per_req, -1)
         chain_speculative_sampling_target_only(
             predict_local,

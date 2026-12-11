@@ -810,16 +810,6 @@ class ModelExecutor:
             max_bs,
             self.device,
         )
-        # Pre-sampling consumers (full-vocab top-k and cumulative-prob
-        # diagnostics) read next_token_logits before _sample_and_verify runs
-        # the fused sampling score kernel, so keep eager NaN audit when either
-        # is enabled.
-        if (
-            self.sampling_backend.supports_deferred_nan_audit
-            and self.full_vocab_topk is None
-            and not self.sampling_backend.config.enable_output_cumulative_probs
-        ):
-            self.nan_guard.enable_deferred_logits_audit()
         self.dspark_context_producer = select_dspark_context_producer(
             spec_algo=config.spec_algo,
             pp_size=config.pp_size,
@@ -897,9 +887,11 @@ class ModelExecutor:
             and not self._samples_from_vocab_shard
             and not self.sampling_backend.config.enable_output_logprobs
             and not self.sampling_backend.config.enable_output_cumulative_probs
-            and self.sampling_backend.supports_untransposed_logits
         ):
-            self.model_runner.model.logits_processor.allow_untransposed_decode_logits()
+            if self.sampling_backend.supports_deferred_nan_audit:
+                self.nan_guard.enable_deferred_logits_audit()
+            if self.sampling_backend.supports_untransposed_logits:
+                self.model_runner.model.logits_processor.allow_untransposed_decode_logits()
         # After the target's shard decision: a drafter sharded alike records q over its shard.
         self._init_sampled_drafting(config, spec_num_tokens)
         self._simulated_accept_length = parse_simulated_accept_length(

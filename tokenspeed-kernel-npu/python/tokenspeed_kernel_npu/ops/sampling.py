@@ -135,68 +135,6 @@ def chain_speculative_sampling_target_only(
     )
 
 
-def gather_and_expand_scalars(
-    index: torch.Tensor,
-    *,
-    temperature: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-    min_p: torch.Tensor | None = None,
-    seed: torch.Tensor | None = None,
-    offsets: torch.Tensor | None = None,
-    n: int = 1,
-    enable_pdl: bool | None = None,
-):
-    """Native AscendC gather-and-broadcast for per-request sampling scalars.
-
-    Args:
-        index: 1D request-slot index tensor of shape ``[bs]``.
-        temperature: Per-slot sampling temperature table.
-        top_k: Per-slot top-k table.
-        top_p: Per-slot top-p table.
-        min_p: Optional per-slot min-p table.
-        seed: Optional per-slot RNG seed table.
-        offsets: Optional per-slot RNG offset table (returned as ``int64``).
-        n: Repeat factor per request (``1`` for decode, verify width for spec verify).
-        enable_pdl: Accepted only for CUDA-signature compatibility and ignored on Ascend.
-
-    Returns:
-        A 6-tuple ``(temperature, top_k, top_p, min_p, seed, offsets)`` gathered
-        by ``index`` and repeated ``n`` times per request; optional entries remain
-        ``None`` when their input table is ``None``.
-    """
-    del enable_pdl
-    native_op = getattr(torch.ops.custom, "npu_gather_and_expand_scalars", None)
-    if native_op is not None and index.device.type == "npu":
-        return native_op(index, temperature, top_k, top_p, min_p, seed, offsets, int(n))
-    idx = index.to(torch.int64)
-    if n == 1:
-        return (
-            temperature.index_select(0, idx),
-            top_k.index_select(0, idx),
-            top_p.index_select(0, idx),
-            min_p.index_select(0, idx) if min_p is not None else None,
-            seed.index_select(0, idx) if seed is not None else None,
-            (
-                offsets.index_select(0, idx).to(torch.int64)
-                if offsets is not None
-                else None
-            ),
-        )
-    return (
-        temperature.index_select(0, idx).repeat_interleave(n),
-        top_k.index_select(0, idx).repeat_interleave(n),
-        top_p.index_select(0, idx).repeat_interleave(n),
-        min_p.index_select(0, idx).repeat_interleave(n) if min_p is not None else None,
-        seed.index_select(0, idx).repeat_interleave(n) if seed is not None else None,
-        (
-            offsets.index_select(0, idx).repeat_interleave(n).to(torch.int64)
-            if offsets is not None
-            else None
-        ),
-    )
-
-
 def verify_chain_greedy(
     predicts, accept_index, accept_token_num, candidates, target_predict
 ):
@@ -214,103 +152,6 @@ _NATIVE_SCORE_DTYPES = (torch.bfloat16, torch.float32)
 
 def _native_prepare_sampling_scores():
     return getattr(torch.ops.custom, "npu_prepare_sampling_scores", None)
-
-
-def _native_prepare_sampling_scores_audited():
-    return getattr(torch.ops.custom, "npu_prepare_sampling_scores_audited", None)
-
-
-def nan_merge_oov_decode_npu(
-    output_tokens: torch.Tensor,
-    flags: torch.Tensor,
-    bs: int,
-    decode_width: int,
-    vocab_size: int,
-) -> None:
-    """OR an out-of-vocabulary flag for each request's packed decode tokens."""
-    if bs <= 0:
-        return
-    native_op = getattr(torch.ops.custom, "npu_nan_merge_oov_decode", None)
-    if native_op is not None and output_tokens.device.type == "npu":
-        # Native signature: (output_tokens, nan_flags, vocab_size, decode_width,
-        # num_extends, num_prefill_outputs); pure decode sets the trailing two to 0.
-        num_extends = 0
-        num_prefill_outputs = 0
-        native_op(
-            output_tokens[: bs * decode_width],
-            flags,
-            vocab_size,
-            decode_width,
-            num_extends,
-            num_prefill_outputs,
-        )
-        return
-    toks = output_tokens[: bs * decode_width].view(bs, decode_width)
-    flags[:bs] |= ((toks < 0) | (toks >= vocab_size)).any(dim=-1).to(torch.int32)
-
-
-def accumulate_accepted_prefix_npu(
-    counts: torch.Tensor,
-    pool_indices: torch.Tensor,
-    predicts: torch.Tensor,
-    accept_length: torch.Tensor,
-    num_tokens_per_req: int,
-) -> None:
-    """Count each emitted token in the accepted prefix of a request."""
-    bs = pool_indices.shape[0]
-    if bs == 0:
-        return
-    native_op = getattr(torch.ops.custom, "npu_accumulate_accepted_prefix", None)
-    if native_op is not None and counts.device.type == "npu":
-        native_op(counts, pool_indices, predicts, accept_length, num_tokens_per_req)
-        return
-    toks = predicts[: bs * num_tokens_per_req].view(bs, num_tokens_per_req).long()
-    slots = pool_indices.long().unsqueeze(1).expand_as(toks)
-    steps = torch.arange(num_tokens_per_req, device=toks.device).unsqueeze(0)
-    valid = (
-        (steps < accept_length.unsqueeze(1))
-        & (slots >= 0)
-        & (slots < counts.shape[0])
-        & (toks >= 0)
-        & (toks < counts.shape[1])
-    )
-    # Fixed-shape graph-capturable fallback: clamp out-of-range indices and
-    # zero their accumulation weights instead of boolean-mask indexing.
-    counts.index_put_(
-        (
-            slots.clamp(0, counts.shape[0] - 1),
-            toks.clamp(0, counts.shape[1] - 1),
-        ),
-        valid.to(counts.dtype),
-        accumulate=True,
-    )
-
-
-def accumulate_counts_single_npu(
-    counts: torch.Tensor, pool_indices: torch.Tensor, tokens: torch.Tensor
-) -> None:
-    """Count one emitted token for each request's history slot."""
-    if pool_indices.shape[0] == 0:
-        return
-    native_op = getattr(torch.ops.custom, "npu_accumulate_counts_single", None)
-    if native_op is not None and counts.device.type == "npu":
-        native_op(counts, pool_indices, tokens)
-        return
-    slots, toks = pool_indices.long(), tokens.long()
-    valid = (
-        (slots >= 0)
-        & (slots < counts.shape[0])
-        & (toks >= 0)
-        & (toks < counts.shape[1])
-    )
-    counts.index_put_(
-        (
-            slots.clamp(0, counts.shape[0] - 1),
-            toks.clamp(0, counts.shape[1] - 1),
-        ),
-        valid.to(counts.dtype),
-        accumulate=True,
-    )
 
 
 def _torch_prepare_sampling_scores(
@@ -369,7 +210,14 @@ def prepare_sampling_scores(
     temperature: torch.Tensor,
     candidates: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply pooled penalties, logit bias, and temperature scaling on Ascend."""
+    """Apply pooled penalties, logit bias, and temperature scaling on Ascend.
+
+    Leaves input logits available for selected-token logprobs.
+
+    Uses ``torch.ops.custom.npu_prepare_sampling_scores`` when provided by
+    ``flash_ops`` for BF16/FP32 NPU logits, and falls back to the portable
+    FP32 Torch implementation otherwise.
+    """
     if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
         raise ValueError(
             f"prepare_sampling_scores requires 2D float logits, "
@@ -404,156 +252,6 @@ def prepare_sampling_scores(
         presence_penalty,
         temperature,
         candidates,
-    )
-
-
-def _torch_prepare_sampling_scores_audited(
-    logits: torch.Tensor,
-    pool_indices: torch.Tensor,
-    counts: torch.Tensor,
-    logit_bias: torch.Tensor,
-    repetition_penalty: torch.Tensor,
-    frequency_penalty: torch.Tensor,
-    presence_penalty: torch.Tensor,
-    temperature: torch.Tensor,
-    candidates: torch.Tensor | None = None,
-    *,
-    nan_flags: torch.Tensor | None = None,
-    sanitize_nan_inf: bool,
-    audit_nan: bool,
-    writeback_logits: bool,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    rows, _ = logits.shape
-    width = candidates.shape[1] if candidates is not None else 1
-    bs = rows // width
-    if audit_nan and nan_flags is not None and bs > 0:
-        row_has_nan = torch.isnan(logits).any(dim=-1).view(bs, width).any(dim=-1)
-        nan_flags[:bs] |= row_has_nan.to(torch.int32)
-    work_logits = logits
-    if sanitize_nan_inf:
-        if writeback_logits:
-            torch.nan_to_num_(logits, nan=-1e30, posinf=1e30, neginf=-1e30)
-        else:
-            work_logits = logits.clone()
-            torch.nan_to_num_(work_logits, nan=-1e30, posinf=1e30, neginf=-1e30)
-    result = _torch_prepare_sampling_scores(
-        work_logits,
-        pool_indices,
-        counts,
-        logit_bias,
-        repetition_penalty,
-        frequency_penalty,
-        presence_penalty,
-        temperature,
-        candidates,
-    )
-    if out is not None:
-        out.copy_(result)
-        return out
-    return result
-
-
-def prepare_sampling_scores_audited(
-    logits: torch.Tensor,
-    pool_indices: torch.Tensor,
-    counts: torch.Tensor,
-    logit_bias: torch.Tensor,
-    repetition_penalty: torch.Tensor,
-    frequency_penalty: torch.Tensor,
-    presence_penalty: torch.Tensor,
-    temperature: torch.Tensor,
-    candidates: torch.Tensor | None = None,
-    *,
-    nan_flags: torch.Tensor | None = None,
-    sanitize_nan_inf: bool,
-    audit_nan: bool,
-    writeback_logits: bool,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Apply NaN audit/sanitization, pooled penalties, logit bias, and temperature scaling.
-
-    Args:
-        logits: 2D float tensor ``[bs * width, vocab]`` of raw model logits.
-        pool_indices: 1D request-slot index tensor of shape ``[bs]``.
-        counts: Token-frequency history table ``[req_pool_size, vocab]``.
-        logit_bias: Per-slot additive logit bias table ``[req_pool_size, vocab]``.
-        repetition_penalty: Per-slot repetition penalty vector.
-        frequency_penalty: Per-slot frequency penalty vector.
-        presence_penalty: Per-slot presence penalty vector.
-        temperature: Per-slot temperature vector.
-        candidates: Optional ``[bs, width]`` draft candidate ids (``width > 1``
-            applies incremental prefix counts per verify position).
-        nan_flags: Optional per-request ``int32`` flag buffer; required when
-            ``audit_nan=True``.
-        sanitize_nan_inf: Replace ``NaN``/``-inf`` with ``-1e30`` and ``+inf``
-            with ``+1e30`` before applying penalties and temperature.
-        audit_nan: When ``True``, ORs a non-zero bit into ``nan_flags[:bs]``
-            (where ``bs = logits.shape[0] // width``) for every request that had
-            any ``NaN`` logit row.
-        writeback_logits: When ``True`` and ``sanitize_nan_inf=True``, mutates
-            ``logits`` in place with the sanitized values; when ``False``,
-            sanitizes only the fp32 score output and leaves ``logits`` untouched.
-        out: Optional caller-owned ``float32`` output buffer of shape
-            ``logits.shape`` written in place and returned.
-
-    Returns:
-        The ``float32`` prepared score tensor of shape ``logits.shape`` (``out``
-        when provided).
-    """
-    if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
-        raise ValueError(
-            f"prepare_sampling_scores_audited requires 2D float logits, "
-            f"got shape={tuple(logits.shape)} dtype={logits.dtype}"
-        )
-    if audit_nan and nan_flags is None:
-        raise ValueError("audit_nan=True requires nan_flags")
-    if logits.shape[0] == 0:
-        if out is not None:
-            return out
-        return logits.float()
-    native_op = _native_prepare_sampling_scores_audited()
-    if (
-        native_op is not None
-        and logits.device.type == "npu"
-        and logits.dtype in _NATIVE_SCORE_DTYPES
-    ):
-        if out is None:
-            out = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
-        if nan_flags is None:
-            nan_flags = torch.empty((0,), dtype=torch.int32, device=logits.device)
-        native_op(
-            logits,
-            pool_indices,
-            counts,
-            logit_bias,
-            repetition_penalty,
-            frequency_penalty,
-            presence_penalty,
-            temperature,
-            candidates,
-            nan_flags,
-            out,
-            sanitize_nan_inf,
-            audit_nan,
-            writeback_logits,
-        )
-        return out
-    return _torch_prepare_sampling_scores_audited(
-        logits,
-        pool_indices,
-        counts,
-        logit_bias,
-        repetition_penalty,
-        frequency_penalty,
-        presence_penalty,
-        temperature,
-        candidates,
-        nan_flags=nan_flags,
-        sanitize_nan_inf=sanitize_nan_inf,
-        audit_nan=audit_nan,
-        writeback_logits=writeback_logits,
-        out=out,
     )
 
 
@@ -643,17 +341,12 @@ def mega_verify_sampling(
 
 __all__ = [
     "SamplingWorkspace",
-    "accumulate_accepted_prefix_npu",
-    "accumulate_counts_single_npu",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
-    "gather_and_expand_scalars",
     "has_mega_verify_sampling",
     "mega_verify_sampling",
     "min_p_renorm_prob",
-    "nan_merge_oov_decode_npu",
     "prepare_sampling_scores",
-    "prepare_sampling_scores_audited",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

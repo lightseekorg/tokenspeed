@@ -89,5 +89,5 @@ class LogitsProcessorOutput:
 
     ## Part 4: Internal per-step handoff state.
     # Pending (NanGuard, ForwardContext) tuple when decode NaN auditing is
-    # deferred into a fused sampling score-preparation kernel.
+    # deferred into a fused verify-sampling kernel.
     _deferred_nan_audit: tuple[Any, Any] | None = None

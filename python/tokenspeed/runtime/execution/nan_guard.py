@@ -113,10 +113,10 @@ class NanGuard:
         so their legitimate ``-inf`` entries survive sanitize.
 
         When deferred-audit mode is enabled for an eligible pure-decode batch,
-        auditing and sanitization are handed off to the fused sampling score
+        auditing and sanitization are handed off to the fused verify-sampling
         kernel; when output logprobs are disabled, that kernel sanitizes its
         internal score buffer without writing back ``next_token_logits`` because
-        no downstream consumer reads raw logits after sampling/verify.
+        no downstream consumer reads raw logits after verify.
         """
         logits_output._deferred_nan_audit = None
         logits = logits_output.next_token_logits
@@ -194,25 +194,6 @@ class NanGuard:
         Catches corruption past the logits (sampler/verify kernel output) and
         covers DP-sharded steps. Token ids are already rank-synced here.
         """
-        layout = ctx.output_layout
-        if (
-            output_tokens.device.type == "npu"
-            and ctx.num_extends == 0
-            and ctx.bs > 0
-            and layout.num_decodes == ctx.bs
-            and output_tokens.ndim == 1
-            and output_tokens.numel() >= layout.num_output_tokens
-        ):
-            # Bypass select_kernel: NPU-only packed-decode OOV bitmask merge
-            # re-exported through tokenspeed_kernel.ops.sampling.ascend.
-            # Imported lazily so loading NanGuard or ModelExecutor on an NPU
-            # host without flash_ops does not trigger the sampling op gate.
-            from tokenspeed_kernel.ops.sampling.ascend import nan_merge_oov_decode_npu
-
-            nan_merge_oov_decode_npu(
-                output_tokens, self.flags, ctx.bs, layout.decode_width, vocab_size
-            )
-            return
         self._or_per_request((output_tokens < 0) | (output_tokens >= vocab_size), ctx)
 
     def audit_input_logprob_targets(

@@ -29,50 +29,35 @@ def has_mega_verify_sampling() -> bool:
 
 
 SamplingWorkspace = ErrorClass
-accumulate_accepted_prefix_npu = error_fn
-accumulate_counts_single_npu = error_fn
 chain_speculative_sampling_target_only = error_fn
 fused_topk_topp_renorm = error_fn
-gather_and_expand_scalars = error_fn
 mega_verify_sampling = error_fn
 min_p_renorm_prob = error_fn
-nan_merge_oov_decode_npu = error_fn
 prepare_sampling_scores = error_fn
-prepare_sampling_scores_audited = error_fn
 sample_from_probs = error_fn
 verify_chain_greedy = error_fn
 
 if current_platform().is_npu:
     from tokenspeed_kernel_npu.ops.sampling import (
         SamplingWorkspace,
-        accumulate_accepted_prefix_npu,
-        accumulate_counts_single_npu,
         chain_speculative_sampling_target_only,
         fused_topk_topp_renorm,
-        gather_and_expand_scalars,
         has_mega_verify_sampling,
         mega_verify_sampling,
         min_p_renorm_prob,
-        nan_merge_oov_decode_npu,
         prepare_sampling_scores,
-        prepare_sampling_scores_audited,
         sample_from_probs,
         verify_chain_greedy,
     )
 
 __all__ = [
     "SamplingWorkspace",
-    "accumulate_accepted_prefix_npu",
-    "accumulate_counts_single_npu",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
-    "gather_and_expand_scalars",
     "has_mega_verify_sampling",
     "mega_verify_sampling",
     "min_p_renorm_prob",
-    "nan_merge_oov_decode_npu",
     "prepare_sampling_scores",
-    "prepare_sampling_scores_audited",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

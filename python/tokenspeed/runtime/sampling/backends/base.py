@@ -241,7 +241,7 @@ class SamplingBackend(ABC):
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
     # Backends that can consume a deferred decode NanGuard logits audit inside
-    # their fused score-preparation kernel.
+    # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
     # Backends that can consume zero-copy 3-D untransposed decode logits
     # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
