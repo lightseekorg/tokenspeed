@@ -78,6 +78,18 @@ def _tile_slots(slots, slot_row, tile_idx, length, capacity, TILE_K, LAYOUT):
 
 
 @gluon.jit
+def _page_row(slot, page_stride):
+    """Byte offset of a clamped (non-negative) slot's page and its row in it.
+
+    Unsigned 32-bit math with one 32 x 32 -> 64 multiply: slots and page
+    strides (below 2^31) never need sign handling.
+    """
+    slot = slot.to(gl.uint32, bitcast=True)
+    stride = page_stride.to(gl.uint32, bitcast=True).to(gl.uint64)
+    return (slot >> 6).to(gl.uint64) * stride, slot & 63
+
+
+@gluon.jit
 def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
     """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
 
@@ -86,8 +98,7 @@ def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
     rows (clamped to slot 0) load zero values.
     """
     scale_layout: gl.constexpr = gl.SliceLayout(2, RAW_LAYOUT)
-    page_base = (slot // 64).to(tl.int64) * page_stride
-    row = slot % 64
+    page_base, row = _page_row(slot, page_stride)
     chunks = gl.arange(0, 32, layout=gl.SliceLayout(0, scale_layout))
     lanes = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
     value_offsets = (
@@ -121,8 +132,7 @@ def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr)
     """
     scale_layout: gl.constexpr = gl.SliceLayout(3, RAW_LAYOUT)
     chunk_layout: gl.constexpr = gl.SliceLayout(0, scale_layout)
-    page_base = (slot // 64).to(tl.int64) * page_stride
-    row = slot % 64
+    page_base, row = _page_row(slot, page_stride)
     chunks = gl.arange(0, 16, layout=gl.SliceLayout(1, chunk_layout))
     groups = gl.arange(0, 2, layout=gl.SliceLayout(0, chunk_layout))
     scale_idx = chunks[:, None] * 2 + groups[None, :]
@@ -318,10 +328,10 @@ def gluon_dsv41_selected_attention_gfx950(
     part_active,
     stride_q_t: tl.int64,
     stride_q_h: tl.int64,
-    swa_page_stride: tl.int64,
+    swa_page_stride,
     swa_slot_stride: tl.int64,
     swa_width,
-    global_page_stride: tl.int64,
+    global_page_stride,
     global_slot_stride: tl.int64,
     global_width,
     stride_o_t: tl.int64,
@@ -912,14 +922,18 @@ def _cache(cache, row_bytes, name):
         or cache.shape[1:] != (64, row_bytes)
     ):
         raise ValueError(f"{name} cache must be uint8 [pages, 64, {row_bytes}]")
-    # Native reads need contiguous page bytes and 16-byte aligned pages.
+    # Native reads need contiguous page bytes and 16-byte aligned pages less
+    # than 2 GiB apart.
     if (
         cache.stride(2) != 1
         or cache.stride(1) != row_bytes
         or cache.stride(0) % 16 != 0
+        or cache.stride(0) >= 2**31
         or cache.data_ptr() % 16 != 0
     ):
-        raise ValueError(f"{name} cache pages must be contiguous and 16-byte aligned")
+        raise ValueError(
+            f"{name} cache pages must be contiguous, 16-byte aligned and < 2 GiB apart"
+        )
 
 
 def _integers(x, shape, name):
