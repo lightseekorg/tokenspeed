@@ -134,6 +134,9 @@ _DEFAULT_SWIGLU_ACT = FusedActivation(
 )
 
 
+# Module state because the launch has to cross the runtime's MoE layer and the
+# kernel interface, which take no per-call callbacks. Each
+# between_package_prefill_stages block adds and removes only its own launch.
 _BETWEEN_PACKAGE_PREFILL_STAGES: list[Callable[[], None]] = []
 
 

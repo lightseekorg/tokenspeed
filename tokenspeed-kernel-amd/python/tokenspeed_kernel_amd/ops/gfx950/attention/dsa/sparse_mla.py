@@ -7594,7 +7594,20 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     )
 
 
-@gluon.jit(do_not_specialize_on_alignment=("row_starts",))
+def _offset_selected_rows_launch_metadata(grid, kernel, args):
+    out = args["out"]
+    return {
+        "name": kernel.name,
+        # Each row reads and rewrites its top-k and reads its start.
+        "bytes": grid[0]
+        * (2 * args["TOPK"] * out.element_size() + args["row_starts"].element_size()),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_offset_selected_rows_launch_metadata,
+    do_not_specialize_on_alignment=("row_starts",),
+)
 def _offset_selected_rows_kernel(out, row_starts, out_stride, TOPK: gl.constexpr):
     """Add each row's first workspace row to its selected columns, -1 kept."""
     row = gl.program_id(0)

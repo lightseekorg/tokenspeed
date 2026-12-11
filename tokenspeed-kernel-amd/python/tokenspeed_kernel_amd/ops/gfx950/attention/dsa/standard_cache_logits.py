@@ -1900,6 +1900,7 @@ def _multi_row_index_k_scores_body(
     USE_BUFFER_LOAD: gl.constexpr,
     USE_BUFFER_STORE: gl.constexpr,
     CHUNK_LOOP: gl.constexpr,
+    ROW_RELATIVE: gl.constexpr,
     EXPLICIT_ROW_LENS: gl.constexpr = False,
     NONFINITE_TO_NEG_INF: gl.constexpr = False,
     ROW_RUNS: gl.constexpr = False,
@@ -1907,7 +1908,6 @@ def _multi_row_index_k_scores_body(
     BATCH_PAD: gl.constexpr = 0,
     RUN_CHUNK_N: gl.constexpr = 0,
     RUN_NUM_STAGES: gl.constexpr = 0,
-    ROW_RELATIVE: gl.constexpr = False,
 ):
     # Program (i, j): rows i on chunk j; positive key scales apply after the head sum.
     # BATCH_PAD (decode rows with explicit lengths): programs take the runs of
@@ -2390,6 +2390,7 @@ def gluon_dsa_prefill_topk_bf16_gfx950(
         USE_BUFFER_LOAD,
         USE_BUFFER_STORE,
         False,
+        ROW_RELATIVE=False,
     )
 
 
@@ -2477,6 +2478,7 @@ def gluon_dsa_decode_topk_bf16_gfx950(
         USE_BUFFER_LOAD,
         USE_BUFFER_STORE,
         False,
+        ROW_RELATIVE=False,
     )
 
 
@@ -2539,7 +2541,7 @@ def gluon_dsa_prefill_topk_fp8_rows_gfx950(
     Q_FORMAT: gl.constexpr,
     USE_BUFFER_LOAD: gl.constexpr,
     USE_BUFFER_STORE: gl.constexpr,
-    ROW_RELATIVE: gl.constexpr = False,
+    ROW_RELATIVE: gl.constexpr,
 ):
     """Prefill scorer over a scaled (fp8_scaled or mxfp4) paged plane.
 
@@ -2693,9 +2695,10 @@ def gluon_dsa_owned_prefill_topk_fp8_rows_gfx950(
         USE_BUFFER_LOAD,
         USE_BUFFER_STORE,
         False,
-        False,
-        True,
-        True,
+        ROW_RELATIVE=False,
+        EXPLICIT_ROW_LENS=False,
+        NONFINITE_TO_NEG_INF=True,
+        ROW_RUNS=True,
     )
 
 
@@ -3707,8 +3710,9 @@ def gluon_dsa_decode_topk_fp8_rows_gfx950(
             USE_BUFFER_LOAD,
             USE_BUFFER_STORE,
             CHUNK_LOOP,
-            explicit_row_lens is not None,
-            NONFINITE_TO_NEG_INF,
+            ROW_RELATIVE=False,
+            EXPLICIT_ROW_LENS=explicit_row_lens is not None,
+            NONFINITE_TO_NEG_INF=NONFINITE_TO_NEG_INF,
             work_target=work_target,
             BATCH_PAD=BATCH_PAD,
             RUN_CHUNK_N=RUN_CHUNK_N,
