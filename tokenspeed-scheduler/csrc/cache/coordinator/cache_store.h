@@ -103,6 +103,8 @@ public:
     void ConfigureEviction(PrefixCacheEvictionConfig config) {
         _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
         config.Validate();
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
         if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
             (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
             throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");

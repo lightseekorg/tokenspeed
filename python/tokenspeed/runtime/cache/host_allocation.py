@@ -47,20 +47,115 @@ _HOST_REGISTER_RETRY_DELAYS = (0.25, 1.0)
 
 # Keep mappings alive if CUDA refuses to release their registrations.
 _failed_registrations: list[mmap.mmap] = []
+_HOST_HEADROOM_CAP_BYTES = 4 << 30
+_NUMA_MEMINFO_DIR = "/sys/devices/system/node"
+
+
+def _numa_node_memory_bytes(numa_node: int) -> tuple[int, int] | None:
+    """Return ``(total_bytes, reclaimable_available_bytes)`` for ``numa_node``.
+
+    Reads Linux sysfs meminfo for the target node so callers can fail fast
+    before ``MPOL_BIND`` prefaulting drives a single NUMA node into the kernel
+    OOM killer. Returns ``None`` if sysfs meminfo is unavailable.
+    """
+    path = os.path.join(_NUMA_MEMINFO_DIR, f"node{numa_node}", "meminfo")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return None
+    fields_kb: dict[str, int] = {}
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4 or parts[0] != "Node":
+            continue
+        key = parts[2].rstrip(":")
+        try:
+            fields_kb[key] = int(parts[3])
+        except ValueError:
+            continue
+    total_kb = fields_kb.get("MemTotal")
+    free_kb = fields_kb.get("MemFree")
+    if total_kb is None or free_kb is None:
+        return None
+    # Active/Inactive file pages and SReclaimable can be reclaimed locally
+    # under MPOL_BIND; pinned/Unevictable pages are excluded.
+    reclaimable_kb = (
+        free_kb
+        + fields_kb.get("Active(file)", 0)
+        + fields_kb.get("Inactive(file)", 0)
+        + fields_kb.get("SReclaimable", 0)
+    )
+    return total_kb * 1024, min(total_kb, reclaimable_kb) * 1024
+
+
+def check_host_memory_available(
+    required_bytes: int,
+    *,
+    numa_node: int | None,
+) -> None:
+    """Reject a Host KV allocation before prefaulting can trigger Linux OOM.
+
+    When ``numa_node`` is set, checks that node's local reclaimable memory
+    (matching ``MPOL_BIND`` semantics) rather than aggregate cross-NUMA RAM.
+    """
+    if required_bytes <= 0:
+        return
+    if numa_node is not None:
+        info = _numa_node_memory_bytes(numa_node)
+        if info is None:
+            return
+        total_bytes, available_bytes = info
+        scope = f"NUMA node {numa_node}"
+    else:
+        try:
+            import psutil
+
+            vm = psutil.virtual_memory()
+            total_bytes, available_bytes = int(vm.total), int(vm.available)
+        except Exception:
+            return
+        scope = "Host"
+    if total_bytes <= 0:
+        return
+    reserve_bytes = min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+    if required_bytes + reserve_bytes > available_bytes:
+        raise MemoryError(
+            f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
+            f"(total {total_bytes / (1 << 30):.2f} GiB), which cannot safely "
+            f"pin {required_bytes / (1 << 30):.2f} GiB while keeping "
+            f"{reserve_bytes / (1 << 30):.2f} GiB headroom; lower host_gb in "
+            "--kv-offload-config (remember host_gb is per rank)"
+        )
 
 
 @cache
 def _find_cuda_get_last_error():
+    candidates: list[str | None] = [None]
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    candidates.append("libcudart.so")
     try:
-        return ctypes.CDLL(None).cudaGetLastError
-    except (AttributeError, OSError):
-        pass
-    try:
-        return ctypes.CDLL(
-            ctypes.util.find_library("cudart") or "libcudart.so"
-        ).cudaGetLastError
-    except (AttributeError, OSError):
-        return None
+        import torch
+
+        cuda_version = torch.version.cuda
+    except Exception:
+        cuda_version = None
+    if cuda_version:
+        major = cuda_version.split(".", 1)[0]
+        if major:
+            candidates.append(f"libcudart.so.{major}")
+    seen: set[str | None] = set()
+    for name in candidates:
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            return ctypes.CDLL(name).cudaGetLastError
+        except (AttributeError, OSError):
+            continue
+    return None
 
 
 def _clear_cuda_last_error(runtime) -> None:
@@ -183,7 +278,10 @@ def allocate_registered_host_buffer(
     )
     with pages_on_node(numa_node):
         with lock:
-            backing = _RegisteredHostBuffer(registered_host_bytes(nbytes))
+            mapped_bytes = registered_host_bytes(nbytes)
+            if prefault:
+                check_host_memory_available(mapped_bytes, numa_node=numa_node)
+            backing = _RegisteredHostBuffer(mapped_bytes)
             if prefault:
                 address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
                 ctypes.memset(address, 0, len(backing))
@@ -192,6 +290,14 @@ def allocate_registered_host_buffer(
             serialize=serialize,
             chunk_alignment_bytes=chunk_alignment_bytes,
             min_chunk_bytes=min_chunk_bytes,
+        )
+        backing._restore_spec = (
+            register_chunk_bytes,
+            serialize,
+            chunk_alignment_bytes,
+            min_chunk_bytes,
+            numa_node,
+            prefault,
         )
     return backing
 
@@ -310,6 +416,8 @@ class _RegisteredHostBuffer(mmap.mmap):
         self._torch = torch
         self._runtime = torch.cuda.cudart()
         self._device = torch.cuda.current_device()
+        self._released = False
+        self._restore_spec: tuple[int, bool, int, int, int | None, bool] | None = None
 
     def register(
         self,
@@ -388,10 +496,61 @@ class _RegisteredHostBuffer(mmap.mmap):
                     )
                 self._registered.pop()
 
+    def release(self) -> bool:
+        """Unpin and return physical Host pages while keeping the VA mapping."""
+        if self._released:
+            return False
+        self._unregister()
+        self.madvise(mmap.MADV_DONTNEED)
+        self._released = True
+        return True
+
+    def restore(self) -> bool:
+        """Re-fault zeroed NUMA-local pages and re-pin them at the same VA."""
+        if not self._released:
+            return False
+        if self._restore_spec is None:
+            raise RuntimeError("registered Host buffer cannot be restored")
+        (
+            chunk_bytes,
+            serialize,
+            chunk_alignment_bytes,
+            min_chunk_bytes,
+            numa_node,
+            prefault,
+        ) = self._restore_spec
+        node = "default" if numa_node is None else numa_node
+        lock = (
+            _host_register_lock(f"tokenspeed-host-prefault-node-{node}.lock")
+            if prefault
+            else nullcontext()
+        )
+        address = ctypes.addressof(ctypes.c_char.from_buffer(self))
+        with pages_on_node(numa_node):
+            try:
+                with lock:
+                    if prefault:
+                        check_host_memory_available(len(self), numa_node=numa_node)
+                        ctypes.memset(address, 0, len(self))
+                with self._torch.cuda.device(self._device):
+                    self.register(
+                        chunk_bytes,
+                        serialize=serialize,
+                        chunk_alignment_bytes=chunk_alignment_bytes,
+                        min_chunk_bytes=min_chunk_bytes,
+                    )
+            except BaseException:
+                self.madvise(mmap.MADV_DONTNEED)
+                raise
+        self._released = False
+        return True
+
     def discard(self) -> None:
         """Release pinned physical pages while retired tensor views still exist."""
         self._unregister()
         self.madvise(mmap.MADV_DONTNEED)
+        self._released = True
+        self._restore_spec = None
 
     def close(self) -> None:
         self._unregister()

@@ -1050,14 +1050,25 @@ class DeviceHandle:
         """Quiesce everything that can touch the KV arena before it is unmapped.
 
         The arena's own copy streams (sparse KV offload) and the device are
-        synchronized, then the arena is deregistered from the PD transfer
-        engine: a registration pins the physical pages the release frees.
+        synchronized, transient offload step tensors are dropped, then the
+        arena is deregistered from the PD transfer engine: a registration pins
+        the physical pages the release frees.
         """
         self.settle()
-        self._executor.token_to_kv_pool.arena.synchronize()
+        arena = self._executor.token_to_kv_pool.arena
+        arena.synchronize()
+        offload = getattr(arena, "offload", None)
+        if offload is not None:
+            offload.clear_step_state()
+        attn_backend = getattr(self._executor, "attn_backend", None)
+        if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
+            attn_backend.prepare_kv_release()
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
+        release_host = getattr(arena, "release_host_storage", None)
+        if release_host is not None:
+            release_host()
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
 

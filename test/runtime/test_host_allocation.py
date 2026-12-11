@@ -521,3 +521,178 @@ def test_registered_host_prefault_is_serialized_by_numa_node(
     owner.discard()
     assert cuda_registration.releases == [buffer.data_ptr()]
     assert buffer[-1].item() == 0
+
+
+def test_find_cuda_get_last_error_falls_back_to_versioned_cudart(monkeypatch):
+    from tokenspeed.runtime.cache import host_allocation
+
+    probed: list[str | None] = []
+    sentinel = object()
+
+    class FakeLib:
+        def __init__(self, name):
+            probed.append(name)
+            if name != "libcudart.so.12":
+                raise OSError(f"missing {name}")
+            self.cudaGetLastError = sentinel
+
+    host_allocation._find_cuda_get_last_error.cache_clear()
+    monkeypatch.setattr(host_allocation.ctypes.util, "find_library", lambda _: None)
+    monkeypatch.setattr(host_allocation.ctypes, "CDLL", FakeLib)
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    try:
+        assert host_allocation._find_cuda_get_last_error() is sentinel
+        assert probed == [None, "libcudart.so", "libcudart.so.12"]
+    finally:
+        host_allocation._find_cuda_get_last_error.cache_clear()
+
+
+def test_numa_memory_guard_rejects_over_budget_before_prefault(
+    cuda_registration, monkeypatch, tmp_path
+):
+    from contextlib import contextmanager
+
+    from tokenspeed.runtime.cache import host_allocation
+
+    node_dir = tmp_path / "node0"
+    node_dir.mkdir()
+    # 100 GiB total, 12 GiB reclaimable (8 free + 3 active file + 1 SReclaimable).
+    (node_dir / "meminfo").write_text(
+        "\n".join(
+            [
+                "Node 0 MemTotal:       104857600 kB",
+                "Node 0 MemFree:          8388608 kB",
+                "Node 0 Active(file):     3145728 kB",
+                "Node 0 Inactive(file):         0 kB",
+                "Node 0 Unevictable:     92274688 kB",
+                "Node 0 SReclaimable:     1048576 kB",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(host_allocation, "_NUMA_MEMINFO_DIR", str(tmp_path))
+
+    # 12 GiB available with 4 GiB reserve -> 8 GiB fits, 9 GiB fails fast.
+    host_allocation.check_host_memory_available(8 << 30, numa_node=0)
+    with pytest.raises(MemoryError, match="NUMA node 0.*lower host_gb"):
+        host_allocation.check_host_memory_available(9 << 30, numa_node=0)
+
+    # Also verify allocate_registered_host_buffer fails BEFORE ctypes.memset.
+    memset_called = False
+
+    def fail_if_memset(*args, **kwargs):
+        nonlocal memset_called
+        memset_called = True
+        raise AssertionError("memset must not run when NUMA RAM check fails")
+
+    @contextmanager
+    def noop_pages_on_node(_node):
+        yield
+
+    monkeypatch.setattr(host_allocation, "pages_on_node", noop_pages_on_node)
+    monkeypatch.setattr(host_allocation.ctypes, "memset", fail_if_memset)
+    monkeypatch.setattr(
+        host_allocation,
+        "_numa_node_memory_bytes",
+        lambda _node: (100 << 30, 4 << 30),  # 4 GiB available == 4 GiB reserve
+    )
+    with pytest.raises(MemoryError, match="NUMA node 0"):
+        host_allocation.allocate_registered_host_buffer(
+            mmap.PAGESIZE,
+            register_chunk_bytes=mmap.PAGESIZE,
+            serialize=False,
+            numa_node=0,
+            chunk_alignment_bytes=mmap.PAGESIZE,
+            prefault=True,
+        )
+    assert not memset_called
+
+
+def test_registered_host_buffer_release_and_restore_preserves_va_and_idempotency(
+    cuda_registration,
+):
+    from tokenspeed.runtime.cache.host_allocation import allocate_registered_host_buffer
+
+    owner = allocate_registered_host_buffer(
+        2 * mmap.PAGESIZE,
+        register_chunk_bytes=mmap.PAGESIZE,
+        serialize=False,
+        numa_node=None,
+        chunk_alignment_bytes=mmap.PAGESIZE,
+        prefault=True,
+    )
+    buffer = torch.frombuffer(owner, dtype=torch.uint8)
+    original_ptr = buffer.data_ptr()
+    buffer.fill_(41)
+    assert len(cuda_registration.registrations) == 2
+
+    # Release unpins all chunks and discards physical pages; second call is a no-op.
+    assert owner.release() is True
+    assert owner.release() is False
+    assert len(cuda_registration.releases) == 2
+    assert buffer.data_ptr() == original_ptr
+    assert buffer[0].item() == 0 and buffer[-1].item() == 0
+
+    # Restore re-faults zero pages and re-pins the exact same virtual address.
+    assert owner.restore() is True
+    assert owner.restore() is False
+    assert len(cuda_registration.registrations) == 4
+    assert [addr for addr, _ in cuda_registration.registrations[2:]] == [
+        original_ptr,
+        original_ptr + mmap.PAGESIZE,
+    ]
+    assert buffer.data_ptr() == original_ptr
+    buffer[-1] = 73
+    assert buffer[-1].item() == 73
+
+    # Retired probe buffers cannot be restored after discard().
+    owner.discard()
+    with pytest.raises(RuntimeError, match="cannot be restored"):
+        owner.restore()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or not Path("/proc/self/smaps_rollup").exists(),
+    reason="requires NVIDIA CUDA and Linux smaps_rollup",
+)
+def test_registered_host_buffer_release_returns_physical_rss_and_re_pins():
+    from tokenspeed.runtime.cache.host_allocation import allocate_registered_host_buffer
+
+    def rss_bytes() -> int:
+        for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+            if line.startswith("Rss:"):
+                return int(line.split()[1]) * 1024
+        raise AssertionError("Rss entry missing from /proc/self/smaps_rollup")
+
+    size = 64 << 20
+    owner = allocate_registered_host_buffer(
+        size,
+        register_chunk_bytes=16 << 20,
+        serialize=False,
+        numa_node=None,
+        chunk_alignment_bytes=mmap.PAGESIZE,
+        prefault=True,
+    )
+    tensor = torch.frombuffer(owner, dtype=torch.uint8, count=size)
+    original_ptr = tensor.data_ptr()
+    tensor.fill_(19)
+    assert tensor.is_pinned()
+    rss_live = rss_bytes()
+
+    assert owner.release() is True
+    assert not tensor.is_pinned()
+    assert tensor.data_ptr() == original_ptr
+    rss_released = rss_bytes()
+    assert rss_live - rss_released >= (size * 3) // 4
+
+    assert owner.restore() is True
+    assert tensor.is_pinned()
+    assert tensor.data_ptr() == original_ptr
+    assert tensor[0].item() == 0 and tensor[-1].item() == 0
+    tensor[:4096].fill_(27)
+    assert torch.all(tensor[:4096].to("cuda", non_blocking=True) == 27).item()
+    torch.cuda.synchronize()
+    owner.discard()

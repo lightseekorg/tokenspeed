@@ -173,8 +173,15 @@ def independent_offload_page_counts(
     if not members or {f.field_id for f in members} != selected:
         raise ValueError("independent offload must contain one entire host-only group")
     # Each field has a private registration rounded to OS pages. Find the
-    # largest physical page count whose mappings fit, including the null page.
-    low, high = 0, offload.host_budget_bytes // sum(f.payload_bytes for f in members)
+    # largest physical page count whose mappings fit, including the null page,
+    # while keeping scheduler total_pages within signed int32.
+    low, high = (
+        0,
+        min(
+            offload.host_budget_bytes // sum(f.payload_bytes for f in members),
+            (1 << 31) - 1,
+        ),
+    )
     while low < high:
         pages = (low + high + 1) // 2
         pinned = sum(registered_host_bytes(pages * f.payload_bytes) for f in members)
@@ -235,13 +242,17 @@ def compute_offload_capacity(
         raise ValueError("KV offload fixed hot row IDs must fit int64")
     history_budget = device_budget_bytes - overhead - rows * row_bytes
     if probe_lcm_blocks is None:
+        if history_budget < 0:
+            raise ValueError("configured fixed hot pool exceeds cache budget")
         limits = [max_lcm_blocks]
         if host_parent:
             limits.append(offload.host_budget_bytes // host_parent - 1)
-        if history_budget < 0:
-            raise ValueError("configured fixed hot pool exceeds cache budget")
         if device_parent:
             limits.append(history_budget // device_parent - 1)
+        if not device_parent and not host_parent and independent_group_page_counts:
+            limits.append(
+                min(pages - 1 for pages in independent_group_page_counts.values())
+            )
         parents = min(limits)
     else:
         # A zero budget is the existing geometry-only profiling contract.

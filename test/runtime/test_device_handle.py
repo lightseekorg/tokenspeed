@@ -2090,6 +2090,28 @@ def test_kv_release_quiesces_copies_and_deregisters_the_peer():
     assert trace == ["clear_kv_buffers", "peer.register"]
 
 
+def test_kv_release_frees_host_storage_after_peer_deregister():
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.token_to_kv_pool.arena.release_host_storage = lambda: trace.append(
+        "arena.release_host_storage"
+    )
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=_RegisteringDecodePeer(trace),
+        fence_l2_transfers_before_forward=False,
+    )
+
+    handle.prepare_kv_release()
+    # Host physical pages must only be unpinned/released after RDMA MRs are gone.
+    assert trace == [
+        "arena.synchronize",
+        "device.synchronize",
+        "peer.deregister",
+        "arena.release_host_storage",
+    ]
+
+
 def test_kv_release_without_a_peer_only_quiesces_and_repairs():
     trace = []
     handle = DeviceHandle(

@@ -71,14 +71,24 @@ class KVOffloadAdapter:
         if self.router.spec_num_tokens != self.config.queries:
             raise ValueError("offload verify width disagrees with the backend")
 
-    def begin(self, requests, *, num_extends, stream):
-        """Clear last-step mappings and bind the engine's offloading batch."""
-        self.requests = requests
+    def clear_step_state(self) -> None:
+        """Drop per-step mapping and seed tensors after commit or before sleep."""
+        self.requests = None
         self.writes.clear()
         self.reads.clear()
         self.seeds.clear()
         self.prepared.clear()
+
+    def begin(self, requests, *, num_extends, stream):
+        """Clear last-step mappings and bind the engine's offloading batch."""
+        self.clear_step_state()
+        self.requests = requests
         self.engine.begin(requests, num_extends=num_extends, stream=stream)
+
+    def commit(self, accept_lengths) -> None:
+        """Persist accepted rows and drop transient per-step seed/map tensors."""
+        self.engine.commit(accept_lengths)
+        self.clear_step_state()
 
     def _seed(self, name, positions, *, stream=None):
         """Seed offloaded short-prefix/ring rows using this group's page table."""

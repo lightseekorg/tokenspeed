@@ -212,8 +212,15 @@ def _mha_config() -> AttnConfig:
     return AttnConfig(components=(spec,), **_model_wide_kwargs())
 
 
-@pytest.mark.parametrize("probe_batch_rows,expected_parents", [(None, 4), (2, 2)])
-def test_recipe_sizes_an_all_independent_layout(probe_batch_rows, expected_parents):
+@pytest.mark.parametrize(
+    "probe_batch_rows,max_total_tokens,expected_parents",
+    [(None, 256, 4), (None, None, 15), (None, 1_000_000, 15), (2, 256, 2)],
+)
+def test_recipe_sizes_an_all_independent_layout(
+    monkeypatch, probe_batch_rows, max_total_tokens, expected_parents
+):
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+
     class IndependentRecipe(OrdinaryRecipe):
         @property
         def num_target_layers(self):
@@ -237,7 +244,10 @@ def test_recipe_sizes_an_all_independent_layout(probe_batch_rows, expected_paren
     recipe = IndependentRecipe(
         family="mha",
         server_args=ServerArgs(
-            model="unused", device="cpu", max_total_tokens=256, chunked_prefill_size=64
+            model="unused",
+            device="cpu",
+            max_total_tokens=max_total_tokens,
+            chunked_prefill_size=64,
         ),
         model_config=None,
         attn_config=_mha_config(),
@@ -253,6 +263,22 @@ def test_recipe_sizes_an_all_independent_layout(probe_batch_rows, expected_paren
     assert spec.memory_plan.group(FULL_ATTENTION).independent
     assert spec.storage_plan.device_history_bytes == 0
     assert spec.token_capacity == expected_parents * 64
+
+    # Ensure CacheArena construction on device="cpu" works even on CUDA builds
+    # and respects CacheRuntimeContract token_capacity bounds.
+    zeros = torch.zeros
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+    arena = create_cache_arena(spec, device="cpu", enable_memory_saver=False)
+    assert arena.runtime_contract.token_capacity == expected_parents * 64
 
 
 @pytest.mark.parametrize(

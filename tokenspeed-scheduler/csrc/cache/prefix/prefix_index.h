@@ -370,6 +370,7 @@ public:
     // The coordinator tracks the Device tier of each group it caches, before
     // anything is registered there.
     void TrackParentEntries(const BlockPool& pool) {
+        _assert(!pool.IsL1MappedHostGroup(group_id_), "L1 mapped host groups do not track LCM parent entries");
         CacheEntries& cache_index = cacheEntries(pool);
         _assert(cache_index.parent_entries.empty() && cache_index.entries.empty(),
                 "an index tier tracks its parents once, before anything is registered");
@@ -1322,10 +1323,10 @@ private:
         if (CacheEntries* cache_index = findCacheEntries(pool)) {
             return *cache_index;
         }
+        const BlockPool::LocationParentRange parents = pool.LocationParents(group_id_);
         return *cache_entries_by_pool_
-                    .emplace_back(&pool, std::make_unique<CacheEntries>(pool.Packing(group_id_),
-                                                                        pool.LocationParentCount(group_id_),
-                                                                        pool.FirstLocationParentId(group_id_)))
+                    .emplace_back(&pool, std::make_unique<CacheEntries>(pool.LocationSlotCount(group_id_),
+                                                                        parents.count, parents.first))
                     .second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {

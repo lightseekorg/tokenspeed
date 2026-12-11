@@ -569,7 +569,12 @@ class CacheGroupRouter(AttentionBackend):
     def writeback_accepted_kv(self, accept_lengths):
         """Write accepted offloaded KV to Host and join before completion."""
         if self._offload_adapter is not None:
-            self._offload_adapter.engine.commit(accept_lengths)
+            self._offload_adapter.commit(accept_lengths)
+
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step offload tensors before kv_cache sleep."""
+        if self._offload_adapter is not None:
+            self._offload_adapter.clear_step_state()
 
     def invalidate_cache_residency(self, request_slots, *, stream):
         """Fence offloading streams and discard recycled slots' hot tags."""

@@ -662,6 +662,11 @@ class CacheLayout:
             page_count = independent.get(group_id, 1 + num_lcm_blocks * count)
             if type(page_count) is not int or page_count < 2:
                 raise ValueError(f"cache group {group_id!r} must have a live page")
+            if group_id in independent and page_count > _MAX_KERNEL_PAGE_ID:
+                raise ValueError(
+                    f"cache group {group_id!r}: independent page count exceeds "
+                    f"{_MAX_KERNEL_PAGE_ID}"
+                )
             if page_count - 1 > _MAX_KERNEL_PAGE_ID:
                 raise ValueError(
                     f"cache group {group_id!r}: kernel page id exceeds "

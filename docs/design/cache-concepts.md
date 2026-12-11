@@ -3665,9 +3665,13 @@ requests are masked before installing tags or writing KV.
 
 **Independent Host history.** With `independent_host_groups: true` in the
 Lite offload config, a completely offloaded `full_attention` group has a
-contiguous Host-only page ID space. Its budget covers page zero and OS-page
-rounding of each field's mapping. C++ admission checks each independent pool
-alongside the GPU LCM pool, including reclaimable prefix pages in each.
+contiguous Host-only page ID space (tracked in the C++ scheduler as an
+`l1_mapped_host_pool` separate from shared GPU LCM parents). Its budget covers
+page zero and OS-page rounding of each field's mapping; startup CUDA-graph
+probes validate the full budget and bind only the probe's working pages. C++
+admission, eviction, prefill watermarking, and victim selection track each
+L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
+scanning, and reject unsupported GDS or Host L2 combinations explicitly.
 The group's prefix location index starts at its own parent, not at the first
 shared parent.
 The normal scheduler tables and PD transfer manifests carry the pages of

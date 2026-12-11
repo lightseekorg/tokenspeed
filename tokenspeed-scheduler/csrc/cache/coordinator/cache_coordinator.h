@@ -386,15 +386,30 @@ public:
     std::int32_t NumFreeSnapshotLcmBlocks() const {
         return store_.SnapshotPool() == nullptr ? 0 : store_.SnapshotPool()->NumEmptyLcmBlocks();
     }
-    // Capacity views for scheduling code, counted in LCM parent blocks. The
-    // counts are opaque capacity units to the scheduler: all packing/geometry
-    // arithmetic stays behind these methods.
+    // Which physical pools lacked capacity on the most recent failed Admit /
+    // AdmitWith / Restore attempt (both false after a successful admission).
+    struct AdmissionShortfall {
+        bool shared{false};
+        bool l1_mapped_host{false};
+
+        bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
+    };
+    AdmissionShortfall LastAdmissionShortfall() const noexcept { return last_admission_shortfall_; }
+
+    // Capacity views for scheduling code. The counts are opaque capacity units
+    // to the scheduler: all packing/geometry arithmetic stays behind these
+    // methods.
     //
-    // Number of LCM blocks that become reclaimable after dropping the exact
-    // request-owned refs in tables. Used only to rank Retraction victims.
+    // Blocks that become reclaimable after dropping the exact request-owned
+    // refs in tables:
+    //   * shared_lcm_blocks: shared Device LCM parent blocks that become
+    //     empty or cache-only;
+    //   * l1_mapped_host_blocks: blocks across L1 mapped host groups that
+    //     become free or cache-only.
+    // Used only to rank Retraction victims.
     struct ReleasableCapacity {
         std::int32_t shared_lcm_blocks{0};
-        std::int64_t independent_pages{0};
+        std::int32_t l1_mapped_host_blocks{0};
     };
     ReleasableCapacity EstimateReleasableCapacity(std::span<const BlockTable> tables) const;
     // Empty parents plus parents whose every child is an unpinned cache entry.
@@ -407,10 +422,17 @@ public:
     // Distinct LCM blocks the request tables hold, counted by the tables'
     // own ParentRefs as they change, so reading it walks nothing.
     std::int32_t NumActiveLcmBlocks() const noexcept { return store_.ActiveParentGauge().Count(); }
+    // Distinct blocks held by live request tables in one L1 mapped host group,
+    // counted by the tables' own ParentRefs in O(1).
+    std::int32_t ActiveL1MappedHostBlocks(std::uint32_t group_id) const {
+        return store_.ActiveParentGauge().L1MappedHostCount(group_id);
+    }
     // The same count taken by walking the given per-request table sets:
     // the reference debug builds check NumActiveLcmBlocks against, and the
     // count for a subset of the requests.
     std::int32_t CountActiveLcmBlocks(std::span<const std::span<const BlockTable>> request_tables) const;
+    std::int32_t CountActiveL1MappedHostBlocks(std::uint32_t group_id,
+                                               std::span<const std::span<const BlockTable>> request_tables) const;
     // Free pages (group page units) this group could still place, counting its
     // partially filled parents and every empty parent.
     std::int32_t GroupAvailablePages(std::int32_t group_index) const;
@@ -744,6 +766,7 @@ private:
     // SetDeviceHitCollection.
     bool collects_device_hits_{false};
     std::vector<CacheKey> device_hits_;
+    AdmissionShortfall last_admission_shortfall_{};
 };
 
 // The prefix-match policy of one spec: full attention is prefix-closed with

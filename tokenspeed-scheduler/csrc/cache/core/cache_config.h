@@ -99,8 +99,9 @@ struct CacheGroupConfig {
     // the device; a decoded endpoint a retraction publishes is withheld from
     // peers until the runtime acknowledges it (cache::StateCommitDone).
     bool deferred_decode_state{false};
-    // Its live pages have their own capacity and use no shared LCM parents.
-    bool independent_pool{false};
+    // Its live blocks live in an L1 mapped host pool with their own capacity
+    // and use no shared LCM parents.
+    bool l1_mapped_host_pool{false};
 
     void Validate() const;
     // Validate() without the total_pages check: every field the capacity

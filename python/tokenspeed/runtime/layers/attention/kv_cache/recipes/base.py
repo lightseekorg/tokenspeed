@@ -213,16 +213,25 @@ class CacheRecipe(ABC):
                 if unit.fields != layout.fields:
                     raise ValueError("PP offload requires stage-local storage policies")
                 independent_counts = independent_offload_page_counts(layout, offload)
+                if probe_parents is not None and independent_counts:
+                    # Validate the full host budget above, then size the throwaway
+                    # probe arena to its fabricated batch instead of mapping and
+                    # registering the full serving Host pool twice at startup.
+                    probe_independent_pages = 1 + max(
+                        1,
+                        self.probe_batch_rows,
+                        self.scheduler_limits.max_resident_requests,
+                    )
+                    independent_counts = {
+                        group_id: min(pages, probe_independent_pages)
+                        for group_id, pages in independent_counts.items()
+                    }
                 local_limit, offload = compute_offload_capacity(
                     layout,
                     specs,
                     offload=offload,
                     device_budget_bytes=self.cache_budget_bytes - workspace_bytes,
-                    max_lcm_blocks=self._capped_parents(
-                        self.parent_id_limit(layout),
-                        parent_tokens=self._max_packing(layout)
-                        * layout.prefix_granularity,
-                    ),
+                    max_lcm_blocks=self.parent_id_limit(layout),
                     probe_lcm_blocks=probe_parents,
                     device=offload_device,
                     independent_group_page_counts=independent_counts,
@@ -242,7 +251,7 @@ class CacheRecipe(ABC):
         capacity = synchronize_capacity(local_limit, error)
         num_lcm_blocks = (
             self.select_num_lcm_blocks(layout, max_lcm_blocks=capacity)
-            if offload is None and self.probe_batch_rows is None
+            if self.probe_batch_rows is None
             else capacity
         )
         if not 1 <= num_lcm_blocks <= capacity:
@@ -534,6 +543,8 @@ class CacheRecipe(ABC):
         specs = {spec.group_id: spec for spec in self._group_specs}
         packing = dict(layout.group_packing)
         for field in layout.fields:
+            if field.group_id in self.independent_group_ids:
+                continue
             spec = specs[field.group_id]
             if not uses_atom_pages(spec, field.field_id):
                 continue

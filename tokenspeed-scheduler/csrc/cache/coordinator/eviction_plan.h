@@ -37,6 +37,12 @@ public:
     // A demand per group: blocks in named buckets, blocks in any bucket, and
     // same-bucket pairs whose bucket the fit chooses (ShadowOccupancy::Fits).
     bool Fits(std::span<const BlockPlacementDemand> block_demands) const { return shadow_.Fits(block_demands); }
+    std::int64_t SharedParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
+        return shadow_.SharedParentShortfall(block_demands);
+    }
+    std::int64_t L1MappedHostGroupShortfall(std::uint32_t group_id, const BlockPlacementDemand& demand) const {
+        return shadow_.L1MappedHostGroupShortfall(group_id, demand);
+    }
 
     void Remove(std::uint32_t group_id, CacheBlockLocation location) {
         shadow_.Remove(group_id, location);

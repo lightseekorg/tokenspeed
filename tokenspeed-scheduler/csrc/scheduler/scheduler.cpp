@@ -68,7 +68,9 @@ std::vector<std::int32_t> slotsPerParentByGroup(const SchedulerConfig& config) {
     std::vector<std::int32_t> slots_per_group;
     slots_per_group.reserve(config.cache_groups.size());
     for (const CacheGroupConfig& group : config.cache_groups) {
-        slots_per_group.push_back(group.independent_pool ? 1 : group.cache_blocks_per_lcm_block);
+        // Placeholder packing for L1 mapped host groups; CacheStore registers
+        // their actual block capacity via RegisterL1MappedHostGroup.
+        slots_per_group.push_back(group.l1_mapped_host_pool ? 1 : group.cache_blocks_per_lcm_block);
     }
     return slots_per_group;
 }
@@ -844,6 +846,45 @@ std::int32_t Scheduler::ActiveLcmBlocks() const {
     return active;
 }
 
+std::int32_t Scheduler::EffectiveActiveLcmBlocks() const {
+    const std::int32_t active = ActiveLcmBlocks();
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int32_t total = coordinator_.TotalLcmBlocks();
+    if (!pool.HasL1MappedHostGroups() || total <= 0) {
+        return active;
+    }
+    std::int32_t effective = active;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int64_t group_active = coordinator_.ActiveL1MappedHostBlocks(group_id);
+        if (group_total > 0 && group_active > 0) {
+            const std::int64_t scaled = (group_active * total + group_total - 1) / group_total;
+            effective = std::max(effective, static_cast<std::int32_t>(std::min<std::int64_t>(scaled, total)));
+        }
+    }
+    return effective;
+}
+
+std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
+    const std::int32_t empty = EmptyLcmBlocks();
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int32_t total = coordinator_.TotalLcmBlocks();
+    if (!pool.HasL1MappedHostGroups() || total <= 0) {
+        return empty;
+    }
+    std::int32_t effective_used = total - empty;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int64_t group_available = pool.NumAvailableSlots(group_id);
+        const std::int64_t group_used = std::max<std::int64_t>(0, group_total - group_available);
+        if (group_total > 0 && group_used > 0) {
+            const std::int64_t scaled = (group_used * total + group_total - 1) / group_total;
+            effective_used = std::max(effective_used, static_cast<std::int32_t>(std::min<std::int64_t>(scaled, total)));
+        }
+    }
+    return total - effective_used;
+}
+
 HostCacheStats Scheduler::GetHostCacheStats() const {
     auto policy_stats = coordinator_.GdsStats();
     policy_stats.checkpoint_planned = checkpoint_stats_->planned;
@@ -948,7 +989,34 @@ bool Scheduler::belowPrefillWatermark() const {
     const std::int32_t total_pages = coordinator_.TotalLcmBlocks();
     const float used_ratio =
         total_pages > 0 ? static_cast<float>(ActiveLcmBlocks()) / static_cast<float>(total_pages) : 0.0F;
-    return used_ratio <= kPrefillWatermark;
+    if (used_ratio > kPrefillWatermark) {
+        return false;
+    }
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    if (!pool.HasL1MappedHostGroups()) {
+        return true;
+    }
+#ifndef NDEBUG
+    std::vector<std::span<const BlockTable>> request_tables;
+    request_tables.reserve(requests_.size());
+    for (const auto& request : requests_) {
+        if (request->HoldsPages()) {
+            request_tables.emplace_back(request->BlockTablesRef());
+        }
+    }
+#endif
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int32_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int32_t active = coordinator_.ActiveL1MappedHostBlocks(group_id);
+#ifndef NDEBUG
+        _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables),
+                "the tables' active L1 mapped host block count drifted from their contents");
+#endif
+        if (group_total > 0 && static_cast<float>(active) / static_cast<float>(group_total) > kPrefillWatermark) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
@@ -1149,11 +1217,11 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         const bool restore = stuck.Is<fsm::Retracted>();
         const std::string detail = fmt::format(
             "no progress for {} consecutive plans with no other request holding pages: its {} needs Device pages "
-            "that {} (device LCM blocks active={}, empty={}, total={})",
+            "that {} (device LCM blocks active={}, empty={}, total={}{})",
             stalled_rounds_, restore ? "restore" : "admission",
             restore ? "eviction cannot free even when it claims no cached page"
                     : "neither eviction nor lone-request compaction can free",
-            ActiveLcmBlocks(), EmptyLcmBlocks(), coordinator_.TotalLcmBlocks());
+            ActiveLcmBlocks(), EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), l1MappedHostPoolSummary());
         spdlog::warn("[Scheduler] no-progress abort: request {} ({} tokens) -- {}; aborting it", stuck.Id(),
                      stuck.TokenSize(), detail);
         plan.aborts.push_back(SchedulerAbort{
@@ -1165,6 +1233,19 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         stalled_rounds_ = 0;
     }
     return plan;
+}
+
+std::string Scheduler::l1MappedHostPoolSummary() const {
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    if (!pool.HasL1MappedHostGroups()) {
+        return {};
+    }
+    std::string out;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        out += fmt::format(", l1_mapped_host {}={}/{}", cache_group_ids_[group_id], pool.NumAvailableSlots(group_id),
+                           pool.L1MappedHostBlockCount(group_id));
+    }
+    return out;
 }
 
 void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty) {
@@ -1187,11 +1268,11 @@ void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_e
         std::has_single_bit(static_cast<std::uint64_t>(stalled_rounds_))) {
         spdlog::warn(
             "[Scheduler] no work scheduled for {} consecutive rounds with {} live requests and nothing in flight "
-            "(waiting={}, prefilling={}, decoding={}; device LCM blocks active={}, empty={}, total={}); "
+            "(waiting={}, prefilling={}, decoding={}; device LCM blocks active={}, empty={}, total={}{}); "
             "they cannot progress until a request is aborted (on the fused role a lone request is aborted after {} "
             "such plans)",
             stalled_rounds_, num_live_requests, WaitingSize(), PrefillSize(), DecodingSize(), ActiveLcmBlocks(),
-            EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), kNoProgressAbortPlans);
+            EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), l1MappedHostPoolSummary(), kNoProgressAbortPlans);
     }
 }
 

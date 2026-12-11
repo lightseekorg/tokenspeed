@@ -75,8 +75,8 @@ public:
                 block_demand.blocks_by_bucket[b] += bucket_pinned[i][b];
             }
             block_demand.any_bucket_blocks += free_movers[i];
-            if (pool_.IsIndependentGroup(groups_[i].Id())) {
-                if (block_demand.TotalBlocks() > pool_.Packing(groups_[i].Id())) {
+            if (pool_.IsL1MappedHostGroup(groups_[i].Id())) {
+                if (block_demand.TotalBlocks() > pool_.L1MappedHostBlockCount(groups_[i].Id())) {
                     return std::numeric_limits<std::int64_t>::max();
                 }
                 continue;
@@ -253,7 +253,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         const PrefixCacheIndex& index = store.Groups()[i].Index();
         const BlockTable& table = *demands[i].table;
         bucket_pinned[i].assign(static_cast<std::size_t>(allocator.ShardCount()), 0);
-        const bool compacts = !store.DevicePool().IsIndependentGroup(allocator.Id()) &&
+        const bool compacts = !store.DevicePool().IsL1MappedHostGroup(allocator.Id()) &&
                               store.Geometry()[i].HasTokenSpan() && store.DevicePool().Packing(allocator.Id()) > 1;
         // The copy-in blocks the request holds, each with the block it serves
         // (Admit reserves them so): that block keeps its bucket as well.
@@ -356,7 +356,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
                     store.DevicePool(), state->group_keys[i], /*begin_block=*/0, state->per_group[i]);
                 probe_blocks.insert(probe_blocks.end(), state_blocks.begin(), state_blocks.end());
             }
-            if (store.DevicePool().IsIndependentGroup(allocator.Id())) {
+            if (store.DevicePool().IsL1MappedHostGroup(allocator.Id())) {
                 bucket_pinned[i][0] += static_cast<std::int64_t>(probe_blocks.size());
             }
             for (const CacheBlockLocation location : probe_blocks) {

@@ -170,28 +170,53 @@ public:
     BlockPool& operator=(const BlockPool&) = delete;
     ~BlockPool() noexcept { FatalCheck(NumOccupiedSlots() == 0, "BlockPool destroyed with live block references"); }
 
+    struct LocationParentRange {
+        std::int32_t first{1};
+        std::int32_t count{0};
+    };
+
     // Only the shared parents count toward GPU capacity.
     std::int32_t NumLcmBlocks() const noexcept { return num_lcm_blocks_; }
-    bool IsIndependentParent(std::int32_t id) const noexcept { return id > num_lcm_blocks_; }
-    bool HasIndependentGroups() const noexcept {
-        return lcm_blocks_.size() != static_cast<std::size_t>(num_lcm_blocks_);
+    bool IsL1MappedHostParent(std::int32_t id) const noexcept { return id > num_lcm_blocks_; }
+    bool HasL1MappedHostGroups() const noexcept { return !l1_mapped_host_groups_.empty(); }
+    bool IsL1MappedHostGroup(std::uint32_t group_id) const noexcept {
+        return placement(group_id).l1_mapped_host != nullptr;
     }
-    bool IsIndependentGroup(std::uint32_t group_id) const noexcept {
-        return placement(group_id).independent != nullptr;
-    }
-    std::int32_t FirstLocationParentId(std::uint32_t group_id) const noexcept {
+    std::span<const std::uint32_t> L1MappedHostGroups() const noexcept { return l1_mapped_host_groups_; }
+    std::int32_t L1MappedHostBlockCount(std::uint32_t group_id) const {
         const auto& group = placement(group_id);
-        return group.independent ? group.independent->location_parent : 1;
+        _assert(group.l1_mapped_host != nullptr, "group is not an L1 mapped host pool");
+        return group.l1_mapped_host->usable_blocks;
     }
-    std::int32_t LocationParentCount(std::uint32_t group_id) const noexcept {
-        return IsIndependentGroup(group_id) ? 1 : num_lcm_blocks_;
-    }
-    std::int32_t MaxLocationParentId(std::uint32_t group_id) const noexcept {
+    std::size_t L1MappedHostGroupIndex(std::uint32_t group_id) const {
         const auto& group = placement(group_id);
-        return group.independent ? group.independent->location_parent : num_lcm_blocks_;
+        _assert(group.l1_mapped_host != nullptr, "group is not an L1 mapped host pool");
+        return group.l1_mapped_host->group_index;
+    }
+    std::size_t L1MappedHostParentIndex(std::int32_t location_parent) const noexcept {
+        FatalCheck(IsL1MappedHostParent(location_parent), "location parent is not an L1 mapped host parent");
+        const auto idx = static_cast<std::size_t>(location_parent - num_lcm_blocks_ - 1);
+        FatalCheck(idx < l1_mapped_host_groups_.size(), "L1 mapped host location parent id out of range");
+        return idx;
+    }
+    std::int32_t LocationSlotCount(std::uint32_t group_id) const noexcept {
+        const auto& group = placement(group_id);
+        return group.l1_mapped_host ? group.l1_mapped_host->usable_blocks : group.packing;
+    }
+    LocationParentRange LocationParents(std::uint32_t group_id) const noexcept {
+        const auto& group = placement(group_id);
+        if (group.l1_mapped_host) [[unlikely]] {
+            return {.first = group.l1_mapped_host->location_parent, .count = 1};
+        }
+        return {.first = 1, .count = num_lcm_blocks_};
     }
     std::int32_t NumAvailableSlots(std::uint32_t group_id) const {
-        return static_cast<std::int32_t>(availableBlocks(group_id, Packing(group_id)));
+        const auto& group = placement(group_id);
+        const std::size_t available =
+            group.l1_mapped_host ? group.FreeSlots() : availableBlocks(group_id, group.packing);
+        _assert(available <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
+                "available slot count exceeds int32 range");
+        return static_cast<std::int32_t>(available);
     }
     std::int32_t NumEmptyLcmBlocks() const noexcept { return static_cast<std::int32_t>(free_parent_ids_.size()); }
 
@@ -205,12 +230,16 @@ public:
         return placement(group_id).free_slots_by_bucket;
     }
 
-    std::int32_t Packing(std::uint32_t group_id) const noexcept { return placement(group_id).packing; }
+    std::int32_t Packing(std::uint32_t group_id) const {
+        _assert(!IsL1MappedHostGroup(group_id), "L1 mapped host groups have no LCM packing");
+        return placement(group_id).packing;
+    }
 
     // Minimum occupied slots in a bound parent, or the packing when this
     // group has no bound parent. Full parents need not appear in the hole
     // indexes; every partial parent appears in at least one bucket's order.
-    std::int32_t MinimumParentOccupancy(std::uint32_t group_id) const noexcept {
+    std::int32_t MinimumParentOccupancy(std::uint32_t group_id) const {
+        _assert(!IsL1MappedHostGroup(group_id), "L1 mapped host groups have no shared parents");
         const GroupAvailability& group = placement(group_id);
         std::int32_t minimum = group.packing;
         for (const auto& parents : group.parents_by_bucket) {
@@ -222,15 +251,19 @@ public:
     }
 
     std::int32_t ResolveCacheBlockId(std::uint32_t group_id, CacheBlockLocation location) const {
-        const std::int32_t packing = Packing(group_id);
-        _assert(location.lcm_block_id > 0 && location.lcm_block_id <= MaxLocationParentId(group_id),
-                "LCM block id is outside the owning pool");
-        _assert(location.slot_index >= 0 && location.slot_index < packing, "cache block slot is out of range");
-        if (IsIndependentParent(location.lcm_block_id)) [[unlikely]] {
-            _assert(placement(group_id).independent && location.lcm_block_id == MaxLocationParentId(group_id),
-                    "independent location belongs to another group");
+        const auto& group = placement(group_id);
+        if (const auto& mapped = group.l1_mapped_host) [[unlikely]] {
+            _assert(location.lcm_block_id == mapped->location_parent,
+                    "L1 mapped host location belongs to another group");
+            _assert(location.slot_index >= 0 && location.slot_index < mapped->usable_blocks,
+                    "cache block slot is out of range");
             return location.slot_index + 1;
         }
+        _assert(!IsL1MappedHostParent(location.lcm_block_id), "shared group cannot resolve L1 mapped host parent");
+        _assert(location.lcm_block_id > 0 && location.lcm_block_id <= num_lcm_blocks_,
+                "LCM block id is outside the owning pool");
+        const std::int32_t packing = group.packing;
+        _assert(location.slot_index >= 0 && location.slot_index < packing, "cache block slot is out of range");
         const std::int64_t id =
             1 + (static_cast<std::int64_t>(location.lcm_block_id) - 1) * packing + location.slot_index;
         _assert(id <= std::numeric_limits<std::int32_t>::max(), "cache block id exceeds int32 range");
@@ -240,6 +273,7 @@ public:
     // Fix placement geometry before this group allocates any blocks. Repeated
     // registration is allowed only with the same geometry, including after free.
     void RegisterGroup(std::uint32_t group_id, std::int32_t packing, std::int32_t shard_count) {
+        _assert(!IsL1MappedHostGroup(group_id), "cannot register an L1 mapped host group as shared");
         _assert(packing > 0 && shard_count > 0 && packing % shard_count == 0,
                 "shard_count must be positive and divide parent packing");
         GroupAvailability& group = placement(group_id);
@@ -253,27 +287,33 @@ public:
         }
     }
 
-    // Use one location namespace per independent group so existing block
-    // references and prefix indexes can identify its pages. This record never
-    // enters the shared FIFO. Its slot s represents physical page s + 1.
-    void RegisterIndependentGroup(std::uint32_t group_id, std::int32_t pages) {
+    // Use one location namespace per L1 mapped host group so existing block
+    // references and prefix indexes can identify its blocks. L1 mapped host
+    // blocks live outside lcm_blocks_ and never enter the shared FIFO. Slot s
+    // represents physical block s + 1.
+    void RegisterL1MappedHostGroup(std::uint32_t group_id, std::int32_t usable_blocks) {
         GroupAvailability& group = placement(group_id);
-        _assert(pages > 0 && group.free_slots_by_bucket.empty(), "register an independent group once");
-        _assert(lcm_blocks_.size() < static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
-                "independent location parent id exceeds int32 range");
-        auto independent = std::make_unique<IndependentPages>();
-        independent->location_parent = static_cast<std::int32_t>(lcm_blocks_.size()) + 1;
-        // Returning a page from a reference destructor must never allocate.
-        independent->recycled.reserve(static_cast<std::size_t>(pages));
-        LcmBlock parent{.bound_group = group_id, .slots = pages};
-        if (pages > kInlineOccupancySlots) {
-            const auto words = (static_cast<std::size_t>(pages) + kInlineOccupancySlots - 1) / kInlineOccupancySlots;
-            allocateWideOccupancy(parent, words);
+        _assert(usable_blocks > 0 && !group.l1_mapped_host && group.parents_by_bucket.empty() &&
+                    group.free_slots_by_bucket.empty(),
+                "register an L1 mapped host group once");
+        _assert(l1_mapped_host_groups_.size() <
+                    static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() - num_lcm_blocks_),
+                "L1 mapped host location parent id exceeds int32 range");
+        auto mapped = std::make_unique<L1MappedHostSlots>();
+        mapped->group_index = l1_mapped_host_groups_.size();
+        mapped->location_parent = num_lcm_blocks_ + 1 + static_cast<std::int32_t>(mapped->group_index);
+        mapped->usable_blocks = usable_blocks;
+        // Returning a block from a reference destructor must never allocate.
+        mapped->recycled.reserve(static_cast<std::size_t>(usable_blocks));
+        if (usable_blocks > kInlineOccupancySlots) {
+            const auto words =
+                (static_cast<std::size_t>(usable_blocks) + kInlineOccupancySlots - 1) / kInlineOccupancySlots;
+            mapped->wide_occupied = std::make_unique<std::uint64_t[]>(words);
         }
-        group.free_slots_by_bucket.assign(1, pages);
-        lcm_blocks_.push_back(std::move(parent));
-        group.packing = pages;
-        group.independent = std::move(independent);
+        l1_mapped_host_groups_.reserve(l1_mapped_host_groups_.size() + 1);
+        group.free_slots_by_bucket.assign(1, usable_blocks);
+        l1_mapped_host_groups_.push_back(group_id);
+        group.l1_mapped_host = std::move(mapped);
     }
 
     CacheBlockRef AcquireBlock(std::uint32_t group_id) {
@@ -290,11 +330,17 @@ public:
 
     std::vector<CacheBlockRef> AcquireBlocks(std::uint32_t group_id, std::int32_t num,
                                              std::span<const std::int32_t> bucket_loads) {
-        const auto cache_blocks_per_lcm_block = placement(group_id).packing;
         if (num <= 0) {
             return {};
         }
-
+        if (IsL1MappedHostGroup(group_id)) [[unlikely]] {
+            _assert(bucket_loads.size() <= 1, "L1 mapped host blocks use a single bucket");
+            if (placement(group_id).FreeSlots() < static_cast<std::size_t>(num)) {
+                return {};
+            }
+            return acquireL1MappedHostBlocks(group_id, num);
+        }
+        const auto cache_blocks_per_lcm_block = placement(group_id).packing;
         if (bucket_loads.size() > 1) {
             _assert(placement(group_id).parents_by_bucket.size() == bucket_loads.size(),
                     "allocation loads must match the registered shard_count");
@@ -321,18 +367,18 @@ public:
     // the remaining buckets. Deterministic on every mirrored rank. With one
     // bucket this is ordinary placement with the shard count as a parameter.
     std::vector<CacheBlockRef> AcquireBlocksInBuckets(std::uint32_t group_id, std::span<const std::int32_t> buckets) {
-        const auto packing = placement(group_id).packing;
         if (buckets.empty()) {
             return {};
         }
-        if (IsIndependentGroup(group_id)) [[unlikely]] {
+        if (IsL1MappedHostGroup(group_id)) [[unlikely]] {
             _assert(std::ranges::all_of(buckets, [](std::int32_t bucket) { return bucket == 0; }),
-                    "independent pages use a single bucket");
+                    "L1 mapped host blocks use a single bucket");
             if (buckets.size() > placement(group_id).FreeSlots()) {
                 return {};
             }
-            return acquireIndependentBlocks(group_id, static_cast<std::int32_t>(buckets.size()));
+            return acquireL1MappedHostBlocks(group_id, static_cast<std::int32_t>(buckets.size()));
         }
+        const auto packing = placement(group_id).packing;
         GroupAvailability& group = prepareAvailability(group_id, packing);
         std::vector<std::int64_t> blocks_by_bucket(group.parents_by_bucket.size(), 0);
         for (const std::int32_t bucket : buckets) {
@@ -367,7 +413,8 @@ public:
     // order of nextLocation (most occupied parent first, then the FIFO) could
     // pick another parent or the block's own.
     CacheBlockRef AcquireBlockAt(std::uint32_t group_id, CacheBlockLocation location) {
-        _assert(!IsIndependentParent(location.lcm_block_id), "only shared LCM parents can be compacted");
+        _assert(!IsL1MappedHostGroup(group_id) && !IsL1MappedHostParent(location.lcm_block_id),
+                "only shared LCM parents can be compacted");
         const LcmBlock& parent = lcmBlock(location.lcm_block_id);
         _assert(parent.bound_group == group_id && location.slot_index >= 0 && location.slot_index < parent.slots &&
                     !parent.SlotOccupied(static_cast<std::size_t>(location.slot_index)),
@@ -376,10 +423,15 @@ public:
     }
 
     std::vector<CacheBlockRef> AcquireUpToBlocks(std::uint32_t group_id, std::int32_t max_num) {
-        const auto cache_blocks_per_lcm_block = placement(group_id).packing;
         if (max_num <= 0) {
             return {};
         }
+        if (IsL1MappedHostGroup(group_id)) [[unlikely]] {
+            const auto take =
+                static_cast<std::int32_t>(std::min(static_cast<std::size_t>(max_num), placement(group_id).FreeSlots()));
+            return take > 0 ? acquireL1MappedHostBlocks(group_id, take) : std::vector<CacheBlockRef>{};
+        }
+        const auto cache_blocks_per_lcm_block = placement(group_id).packing;
         const auto take = static_cast<std::int32_t>(
             std::min(static_cast<std::size_t>(max_num), availableBlocks(group_id, cache_blocks_per_lcm_block)));
         return take > 0 ? acquireAvailableBlocks(group_id, cache_blocks_per_lcm_block, take, {})
@@ -387,12 +439,24 @@ public:
     }
 
     std::optional<std::uint32_t> BoundGroup(std::int32_t lcm_block_id) const {
+        if (IsL1MappedHostParent(lcm_block_id)) [[unlikely]] {
+            return l1MappedHostGroupId(lcm_block_id);
+        }
         return lcmBlock(lcm_block_id).bound_group;
     }
     std::int32_t OccupiedCount(std::int32_t lcm_block_id) const {
+        if (IsL1MappedHostParent(lcm_block_id)) [[unlikely]] {
+            return static_cast<std::int32_t>(
+                placement(l1MappedHostGroupId(lcm_block_id)).l1_mapped_host->occupied_count);
+        }
         return static_cast<std::int32_t>(lcmBlock(lcm_block_id).occupied_count);
     }
     bool IsOccupied(CacheBlockLocation location) const {
+        if (IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
+            const L1MappedHostSlots& slots = *placement(l1MappedHostGroupId(location.lcm_block_id)).l1_mapped_host;
+            return location.slot_index >= 0 && location.slot_index < slots.usable_blocks &&
+                   slots.SlotOccupied(static_cast<std::size_t>(location.slot_index));
+        }
         const LcmBlock& lcm_block = lcmBlock(location.lcm_block_id);
         return location.slot_index >= 0 && location.slot_index < lcm_block.slots &&
                lcm_block.SlotOccupied(static_cast<std::size_t>(location.slot_index));
@@ -400,11 +464,15 @@ public:
     std::int64_t NumOccupiedSlots() const noexcept {
         std::int64_t count = 0;
         for (const LcmBlock& block : lcm_blocks_) {
-            count += static_cast<std::int32_t>(block.occupied_count);
+            count += static_cast<std::int64_t>(block.occupied_count);
+        }
+        for (const std::uint32_t group_id : l1_mapped_host_groups_) {
+            count += static_cast<std::int64_t>(placement(group_id).l1_mapped_host->occupied_count);
         }
         return count;
     }
     std::vector<CacheBlockLocation> OccupiedLocations(std::int32_t lcm_block_id) const {
+        _assert(!IsL1MappedHostParent(lcm_block_id), "L1 mapped host pools do not expose shared parent occupancy");
         const LcmBlock& lcm_block = lcmBlock(lcm_block_id);
         std::vector<CacheBlockLocation> locations;
         locations.reserve(lcm_block.occupied_count);
@@ -419,11 +487,37 @@ public:
     // A hint for a later Release(location): prefetches its LCM parent's
     // record, found by its ID alone. Parent records live as long as the pool.
     void PrefetchRelease(CacheBlockLocation location) const noexcept {
-        if (location.lcm_block_id <= 0 || static_cast<std::size_t>(location.lcm_block_id) > lcm_blocks_.size()) return;
+        if (location.lcm_block_id <= 0) return;
+        if (IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
+            const auto idx = static_cast<std::size_t>(location.lcm_block_id - num_lcm_blocks_ - 1);
+            if (idx >= l1_mapped_host_groups_.size()) return;
+            const auto& mapped = placement(l1_mapped_host_groups_[idx]).l1_mapped_host;
+            if (mapped) PrefetchObject(*mapped);
+            return;
+        }
+        if (static_cast<std::size_t>(location.lcm_block_id) > lcm_blocks_.size()) return;
         PrefetchObject(lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)]);
     }
 
     void Release(CacheBlockLocation location) noexcept {
+        if (IsL1MappedHostParent(location.lcm_block_id)) [[unlikely]] {
+            const std::size_t idx = L1MappedHostParentIndex(location.lcm_block_id);
+            GroupAvailability& group = placement(l1_mapped_host_groups_[idx]);
+            FatalCheck(group.l1_mapped_host != nullptr, "L1 mapped host group missing slot state");
+            L1MappedHostSlots& slots = *group.l1_mapped_host;
+            FatalCheck(location.slot_index >= 0 && location.slot_index < slots.usable_blocks,
+                       "CacheBlock location has invalid slot");
+            const std::size_t slot = static_cast<std::size_t>(location.slot_index);
+            FatalCheck(slots.SlotOccupied(slot) && slots.occupied_count > 0, "CacheBlock location is not occupied");
+            slots.SetSlotOccupied(slot, false);
+            --slots.occupied_count;
+            ++group.released.child_slots;
+            ++group.free_slots_by_bucket.front();
+            FatalCheck(slots.recycled.size() < static_cast<std::size_t>(slots.usable_blocks),
+                       "L1 mapped host recycle stack overflow");
+            slots.recycled.push_back(location.slot_index);
+            return;
+        }
         FatalCheck(location.lcm_block_id > 0 && static_cast<std::size_t>(location.lcm_block_id) <= lcm_blocks_.size(),
                    "CacheBlock location has invalid LCM block id");
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
@@ -433,14 +527,6 @@ public:
         FatalCheck(parent.SlotOccupied(slot) && parent.occupied_count > 0, "CacheBlock location is not occupied");
         FatalCheck(parent.bound_group.has_value(), "occupied LCM parent has no bound group");
         GroupAvailability& group = placement(*parent.bound_group);
-        if (IsIndependentParent(location.lcm_block_id)) [[unlikely]] {
-            parent.SetSlotOccupied(slot, false);
-            --parent.occupied_count;
-            ++group.released.child_slots;
-            ++group.free_slots_by_bucket.front();
-            group.independent->recycled.push_back(location.slot_index);
-            return;
-        }
         removeAvailability(group, parent, location.lcm_block_id);
         parent.SetSlotOccupied(slot, false);
         --parent.occupied_count;
@@ -469,11 +555,29 @@ public:
     }
 
 private:
+    static constexpr std::int32_t kInlineOccupancySlots = 64;
     using ParentOrder = std::pair<std::int32_t, std::int32_t>;  // -occupancy, parent ID
-    struct IndependentPages {
+    struct L1MappedHostSlots {
+        std::size_t group_index{0};
         std::int32_t location_parent{0};
-        std::int32_t next_unused_slot{0};
+        std::int32_t usable_blocks{0};
+        std::uint32_t occupied_count{0};
+        std::uint64_t inline_occupied{0};
+        std::unique_ptr<std::uint64_t[]> wide_occupied;
+        std::int32_t next_fresh{0};
         std::vector<std::int32_t> recycled;
+
+        bool SlotOccupied(std::size_t slot) const noexcept {
+            const std::uint64_t word =
+                usable_blocks <= kInlineOccupancySlots ? inline_occupied : wide_occupied[slot / kInlineOccupancySlots];
+            return ((word >> (slot % kInlineOccupancySlots)) & 1U) != 0;
+        }
+        void SetSlotOccupied(std::size_t slot, bool occupied) noexcept {
+            std::uint64_t& word =
+                usable_blocks <= kInlineOccupancySlots ? inline_occupied : wide_occupied[slot / kInlineOccupancySlots];
+            const std::uint64_t bit = std::uint64_t{1} << (slot % kInlineOccupancySlots);
+            word = occupied ? (word | bit) : (word & ~bit);
+        }
     };
     struct GroupAvailability {
         std::int32_t packing{0};
@@ -483,7 +587,7 @@ private:
         // the two cannot disagree.
         std::vector<std::int64_t> free_slots_by_bucket;
         std::vector<std::set<ParentOrder>> parents_by_bucket;
-        std::unique_ptr<IndependentPages> independent;
+        std::unique_ptr<L1MappedHostSlots> l1_mapped_host;
 
         std::size_t FreeSlots() const noexcept {
             std::int64_t total = 0;
@@ -493,7 +597,6 @@ private:
             return static_cast<std::size_t>(total);
         }
     };
-    static constexpr std::int32_t kInlineOccupancySlots = 64;
     struct LcmBlock {
         std::optional<std::uint32_t> bound_group;
         std::uint32_t occupied_count{0};
@@ -535,9 +638,9 @@ private:
 
     std::size_t availableBlocks(std::uint32_t group_id, std::int32_t packing) const {
         const auto& group = placement(group_id);
+        _assert(!group.l1_mapped_host, "L1 mapped host groups do not share LCM blocks");
         _assert(group.packing == packing, "cache group packing changed after construction");
-        return group.FreeSlots() +
-               (group.independent ? 0 : free_parent_ids_.size() * static_cast<std::size_t>(packing));
+        return group.FreeSlots() + free_parent_ids_.size() * static_cast<std::size_t>(packing);
     }
 
     static void removeAvailability(GroupAvailability& group, const LcmBlock& parent, std::int32_t id) {
@@ -687,9 +790,6 @@ private:
 
     std::vector<CacheBlockRef> acquireAvailableBlocks(std::uint32_t group_id, std::int32_t packing, std::int32_t count,
                                                       std::span<const std::int32_t> bucket_loads) {
-        if (IsIndependentGroup(group_id)) [[unlikely]] {
-            return acquireIndependentBlocks(group_id, count);
-        }
         const bool balanced = bucket_loads.size() > 1;
         GroupAvailability& group = prepareAvailability(group_id, packing);
         std::vector<std::int64_t> loads;
@@ -716,31 +816,24 @@ private:
         return out;
     }
 
-    std::vector<CacheBlockRef> acquireIndependentBlocks(std::uint32_t group_id, std::int32_t count) {
+    std::vector<CacheBlockRef> acquireL1MappedHostBlocks(std::uint32_t group_id, std::int32_t count) {
         GroupAvailability& group = placement(group_id);
-        IndependentPages& pages = *group.independent;
-        LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(pages.location_parent - 1)];
+        L1MappedHostSlots& slots = *group.l1_mapped_host;
         std::vector<CacheBlockRef> out;
         out.reserve(static_cast<std::size_t>(count));
         for (std::int32_t i = 0; i < count; ++i) {
-            const bool recycled = !pages.recycled.empty();
-            const std::int32_t slot = recycled ? pages.recycled.back() : pages.next_unused_slot;
-            FatalCheck(slot < parent.slots && !parent.SlotOccupied(static_cast<std::size_t>(slot)),
-                       "independent page must be free");
-            using Control = internal_cache_block_ref::CacheBlockControl;
-            if (allocation_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-                throw std::overflow_error("cache allocation generation exhausted");
-            }
-            void* storage = control_memory_.allocate(sizeof(Control), alignof(Control));
-            auto* control =
-                new (storage) Control(*this, CacheBlockLocation{pages.location_parent, slot}, ++allocation_generation_);
+            const bool recycled = !slots.recycled.empty();
+            const std::int32_t slot = recycled ? slots.recycled.back() : slots.next_fresh;
+            FatalCheck(slot >= 0 && slot < slots.usable_blocks && !slots.SlotOccupied(static_cast<std::size_t>(slot)),
+                       "L1 mapped host slot must be free");
+            auto* control = allocateBlockControl(CacheBlockLocation{slots.location_parent, slot});
             if (recycled) {
-                pages.recycled.pop_back();
+                slots.recycled.pop_back();
             } else {
-                ++pages.next_unused_slot;
+                ++slots.next_fresh;
             }
-            parent.SetSlotOccupied(static_cast<std::size_t>(slot), true);
-            ++parent.occupied_count;
+            slots.SetSlotOccupied(static_cast<std::size_t>(slot), true);
+            ++slots.occupied_count;
             --group.free_slots_by_bucket.front();
             out.emplace_back(CacheBlockRef{*control});
         }
@@ -752,26 +845,36 @@ private:
         return static_cast<std::size_t>(num_lcm_blocks);
     }
 
+    std::uint32_t l1MappedHostGroupId(std::int32_t lcm_block_id) const {
+        const auto idx = static_cast<std::size_t>(lcm_block_id - num_lcm_blocks_ - 1);
+        _assert(idx < l1_mapped_host_groups_.size(), "LCM block id out of range");
+        return l1_mapped_host_groups_[idx];
+    }
+
     const LcmBlock& lcmBlock(std::int32_t lcm_block_id) const {
         _assert(lcm_block_id > 0 && static_cast<std::size_t>(lcm_block_id) <= lcm_blocks_.size(),
                 "LCM block id out of range");
         return lcm_blocks_[static_cast<std::size_t>(lcm_block_id - 1)];
     }
 
+    internal_cache_block_ref::CacheBlockControl* allocateBlockControl(CacheBlockLocation location) {
+        using Control = internal_cache_block_ref::CacheBlockControl;
+        if (allocation_generation_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("cache allocation generation exhausted");
+        }
+        void* storage = control_memory_.allocate(sizeof(Control), alignof(Control));
+        return new (storage) Control(*this, location, ++allocation_generation_);
+    }
+
     CacheBlockRef createBlockRef(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
                                  AvailabilityBatch* batch = nullptr) {
-        using Control = internal_cache_block_ref::CacheBlockControl;
         if (slots_per_parent > kInlineOccupancySlots) [[unlikely]] {
             LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
             if (parent.wide_occupancy == nullptr) {
                 allocateWideOccupancy(parent, wide_occupancy_words_);
             }
         }
-        if (allocation_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error("cache allocation generation exhausted");
-        }
-        void* storage = control_memory_.allocate(sizeof(Control), alignof(Control));
-        auto* control = new (storage) Control(*this, location, ++allocation_generation_);
+        auto* control = allocateBlockControl(location);
         // Allocate a wide parent's occupancy words and the control before
         // mutating the pool, then commit the location before publishing its
         // RAII owner: CacheBlock destruction releases this location and
@@ -865,6 +968,9 @@ private:
     // Dense group IDs and immutable packing are configured at construction.
     // Bucket geometry is fixed by registration before the first allocation.
     std::vector<GroupAvailability> group_availability_;
+    // L1 mapped host group IDs in registration order; entry k owns location
+    // parent num_lcm_blocks_ + 1 + k.
+    std::vector<std::uint32_t> l1_mapped_host_groups_;
     // Words of a wide parent's occupancy bits; 0 when every packing fits inline.
     std::size_t wide_occupancy_words_{0};
 };

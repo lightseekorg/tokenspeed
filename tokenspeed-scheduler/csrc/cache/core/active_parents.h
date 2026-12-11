@@ -31,21 +31,61 @@
 
 namespace tokenspeed {
 
-// The Device LCM parents that request block tables hold, counted as the
-// tables change so the active-page gauge reads it without walking them. Each
-// slot of a table bound to it (BlockTable::CountActiveParentsIn) owns a
-// ParentRef to its block's parent; a parent is active while any ParentRef to
-// it lives, however many tables or slots share it. The coordinator owns it;
-// the BlockPool never sees it.
+// The Device LCM parents and L1 mapped host blocks that request block tables
+// hold, counted as the tables change so the active-block gauges read them
+// without walking tables. Each slot of a table bound to it
+// (BlockTable::CountActiveParentsIn) owns a ParentRef to its block's parent or
+// L1 mapped host slot; an entry is active while any ParentRef to it lives,
+// however many tables or slots share it. The coordinator owns it; the BlockPool
+// never sees it.
 class ActiveParents {
 public:
     explicit ActiveParents(const BlockPool& pool)
-        : pool_{&pool}, refs_(static_cast<std::size_t>(pool.NumLcmBlocks()) + 1, 0) {}
+        : pool_{&pool}, refs_(static_cast<std::size_t>(pool.NumLcmBlocks()) + 1, 0) {
+        SyncL1MappedHostGroups();
+    }
     ActiveParents(const ActiveParents&) = delete;
     ActiveParents& operator=(const ActiveParents&) = delete;
 
-    // Distinct parents with at least one live ParentRef.
+    // Sizes L1 mapped host refcount tables to match L1 mapped host groups
+    // registered on `pool_`. Must be called before any table holds an
+    // L1 mapped host block.
+    void SyncL1MappedHostGroups() {
+        const auto groups = pool_->L1MappedHostGroups();
+        if (l1_mapped_host_refs_.size() == groups.size()) {
+            return;
+        }
+        FatalCheck(l1_mapped_host_refs_.size() < groups.size(), "L1 mapped host groups cannot shrink");
+        const std::size_t prev = l1_mapped_host_refs_.size();
+        l1_mapped_host_refs_.resize(groups.size());
+        active_l1_mapped_host_.resize(groups.size(), 0);
+        for (std::size_t idx = prev; idx < groups.size(); ++idx) {
+            const std::int32_t capacity = pool_->L1MappedHostBlockCount(groups[idx]);
+            l1_mapped_host_refs_[idx].assign(static_cast<std::size_t>(capacity), 0);
+        }
+    }
+
+    // Distinct shared LCM parents with at least one live ParentRef.
     std::int32_t Count() const noexcept { return num_active_; }
+
+    // Distinct blocks held by live tables in one L1 mapped host group.
+    std::int32_t L1MappedHostCount(std::uint32_t group_id) const {
+        const std::size_t idx = pool_->L1MappedHostGroupIndex(group_id);
+        FatalCheck(idx < active_l1_mapped_host_.size(), "ActiveParents is missing an L1 mapped host group");
+        return active_l1_mapped_host_[idx];
+    }
+
+    bool AnyActive() const noexcept {
+        if (num_active_ != 0) {
+            return true;
+        }
+        for (const std::int32_t active : active_l1_mapped_host_) {
+            if (active != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
 private:
     friend class ParentRef;
@@ -56,46 +96,60 @@ private:
         return refs_[static_cast<std::size_t>(lcm_block_id)];
     }
 
+    std::uint32_t& l1MappedHostRefs(std::size_t group_index, std::int32_t slot_index) noexcept {
+        FatalCheck(group_index < l1_mapped_host_refs_.size(), "L1 mapped host group is outside the counted pool");
+        auto& slots = l1_mapped_host_refs_[group_index];
+        FatalCheck(slot_index >= 0 && static_cast<std::size_t>(slot_index) < slots.size(),
+                   "L1 mapped host slot is outside the counted pool");
+        return slots[static_cast<std::size_t>(slot_index)];
+    }
+
     // The pool whose parents are counted; a bound table holds its blocks only.
     const BlockPool* pool_;
-    // refs_[id]: live ParentRefs to LCM parent `id`.
+    // refs_[id]: live ParentRefs to shared LCM parent `id`.
     std::vector<std::uint32_t> refs_;
     std::int32_t num_active_{0};
+    // l1_mapped_host_refs_[idx][slot]: live ParentRefs to L1 mapped host `slot`.
+    std::vector<std::vector<std::uint32_t>> l1_mapped_host_refs_;
+    std::vector<std::int32_t> active_l1_mapped_host_;
 };
 
-// One table slot's share in its block's LCM parent: the parent counts as
-// active in `parents` while this lives. Empty for a null slot or an unbound
-// table.
+// One table slot's share in its block's LCM parent or L1 mapped host slot: the
+// parent or slot counts as active in `parents` while this lives. Empty for a
+// null slot or an unbound table.
 class ParentRef {
 public:
     ParentRef() noexcept = default;
     ParentRef(ActiveParents* parents, const CacheBlockRef& block) noexcept {
         if (parents != nullptr && block) {
             FatalCheck(&block->OwnerPool() == parents->pool_, "a bound table holds a block of another pool");
-            const std::int32_t id = block->Location().lcm_block_id;
-            if (parents->pool_->IsIndependentParent(id)) [[unlikely]] {
-                return;
-            }
             parents_ = parents;
-            lcm_block_id_ = id;
+            location_ = block->Location();
             retain();
         }
     }
-    ParentRef(const ParentRef& other) noexcept : parents_{other.parents_}, lcm_block_id_{other.lcm_block_id_} {
-        retain();
-    }
+    ParentRef(const ParentRef& other) noexcept : parents_{other.parents_}, location_{other.location_} { retain(); }
     ParentRef(ParentRef&& other) noexcept
-        : parents_{std::exchange(other.parents_, nullptr)}, lcm_block_id_{std::exchange(other.lcm_block_id_, 0)} {}
+        : parents_{std::exchange(other.parents_, nullptr)}, location_{std::exchange(other.location_, {})} {}
     ParentRef& operator=(ParentRef other) noexcept {
         std::swap(parents_, other.parents_);
-        std::swap(lcm_block_id_, other.lcm_block_id_);
+        std::swap(location_, other.location_);
         return *this;
     }
     ~ParentRef() {
         if (parents_ == nullptr) {
             return;
         }
-        std::uint32_t& count = parents_->refs(lcm_block_id_);
+        if (parents_->pool_->IsL1MappedHostParent(location_.lcm_block_id)) [[unlikely]] {
+            const std::size_t idx = parents_->pool_->L1MappedHostParentIndex(location_.lcm_block_id);
+            std::uint32_t& count = parents_->l1MappedHostRefs(idx, location_.slot_index);
+            FatalCheck(count > 0, "a ParentRef outlived its L1 mapped host slot's count");
+            if (--count == 0) {
+                --parents_->active_l1_mapped_host_[idx];
+            }
+            return;
+        }
+        std::uint32_t& count = parents_->refs(location_.lcm_block_id);
         FatalCheck(count > 0, "a ParentRef outlived its parent's count");
         if (--count == 0) {
             --parents_->num_active_;
@@ -104,13 +158,23 @@ public:
 
 private:
     void retain() noexcept {
-        if (parents_ != nullptr && parents_->refs(lcm_block_id_)++ == 0) {
+        if (parents_ == nullptr) {
+            return;
+        }
+        if (parents_->pool_->IsL1MappedHostParent(location_.lcm_block_id)) [[unlikely]] {
+            const std::size_t idx = parents_->pool_->L1MappedHostParentIndex(location_.lcm_block_id);
+            if (parents_->l1MappedHostRefs(idx, location_.slot_index)++ == 0) {
+                ++parents_->active_l1_mapped_host_[idx];
+            }
+            return;
+        }
+        if (parents_->refs(location_.lcm_block_id)++ == 0) {
             ++parents_->num_active_;
         }
     }
 
     ActiveParents* parents_{nullptr};
-    std::int32_t lcm_block_id_{0};
+    CacheBlockLocation location_{};
 };
 
 }  // namespace tokenspeed

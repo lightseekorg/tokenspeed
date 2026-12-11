@@ -682,32 +682,111 @@ impl Contract {
                 ));
             }
         }
-        let groups_by_id = plan
+        let groups_by_id: HashMap<String, usize> = plan
             .groups
             .iter()
             .enumerate()
             .map(|(index, group)| (group.group_id.clone(), index))
             .collect();
-        let specs_by_id = group_specs
+        let specs_by_id: HashMap<String, usize> = group_specs
             .iter()
             .enumerate()
             .map(|(index, spec)| (spec.group_id.clone(), index))
             .collect();
-        let planes_by_id = plan
+        let planes_by_id: HashMap<String, usize> = plan
             .planes
             .iter()
             .enumerate()
             .map(|(index, plane)| (plane.plane_id.clone(), index))
             .collect();
         let mut group_fields: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut fields_per_plane = vec![0usize; plan.planes.len()];
         for (index, field) in plan.fields.iter().enumerate() {
+            let Some(&plane_index) = planes_by_id.get(&field.plane_id) else {
+                return Err(LayoutError::new(format!(
+                    "unknown cache plane {:?}",
+                    field.plane_id
+                )));
+            };
             group_fields
                 .entry(field.group_id.clone())
                 .or_default()
                 .push(index);
+            fields_per_plane[plane_index] += 1;
         }
         for indexes in group_fields.values_mut() {
             indexes.sort_by(|&a, &b| plan.fields[a].field_id.cmp(&plan.fields[b].field_id));
+        }
+        for (plane_index, plane) in plan.planes.iter().enumerate() {
+            if plane.independent_size_bytes < 0 {
+                return Err(LayoutError::new(format!(
+                    "plane {:?}: independent_size_bytes must be non-negative",
+                    plane.plane_id
+                )));
+            }
+            if plane.independent_size_bytes > 0
+                && (plane.bytes_per_lcm_block != 0 || fields_per_plane[plane_index] != 1)
+            {
+                return Err(LayoutError::new(format!(
+                    "plane {:?}: independent planes must hold one field with bytes_per_lcm_block == 0",
+                    plane.plane_id
+                )));
+            }
+        }
+        for group in &plan.groups {
+            let spec = &group_specs[specs_by_id[&group.group_id]];
+            if group.independent {
+                if spec.attn_kind != "full_history" || spec.shard_count != 1 {
+                    return Err(LayoutError::new(format!(
+                        "independent cache group {:?} requires unsharded full_history",
+                        group.group_id
+                    )));
+                }
+                if !(2..(1_i64 << 31)).contains(&group.page_count) {
+                    return Err(LayoutError::new(format!(
+                        "independent cache group {:?} requires an int32 page count with a live page",
+                        group.group_id
+                    )));
+                }
+                if let Some(indexes) = group_fields.get(&group.group_id) {
+                    for &index in indexes {
+                        let field = &plan.fields[index];
+                        let plane_index = planes_by_id[&field.plane_id];
+                        let plane = &plan.planes[plane_index];
+                        let expected_bytes = group
+                            .page_count
+                            .checked_mul(field.page_stride_bytes)
+                            .ok_or_else(|| {
+                                LayoutError::new(format!(
+                                    "independent cache field {:?} byte size overflows i64",
+                                    field.field_id
+                                ))
+                            })?;
+                        if fields_per_plane[plane_index] != 1
+                            || field.field_offset_bytes != 0
+                            || field.page_stride_bytes != field.payload_bytes()
+                            || plane.bytes_per_lcm_block != 0
+                            || plane.independent_size_bytes != expected_bytes
+                        {
+                            return Err(LayoutError::new(format!(
+                                "independent cache group {:?} requires private contiguous field planes",
+                                group.group_id
+                            )));
+                        }
+                    }
+                }
+            } else if let Some(indexes) = group_fields.get(&group.group_id) {
+                for &index in indexes {
+                    let field = &plan.fields[index];
+                    let plane = &plan.planes[planes_by_id[&field.plane_id]];
+                    if plane.independent_size_bytes != 0 {
+                        return Err(LayoutError::new(format!(
+                            "non-independent cache group {:?} cannot use independent plane {:?}",
+                            group.group_id, plane.plane_id
+                        )));
+                    }
+                }
+            }
         }
         Ok(Self {
             plan,
@@ -971,8 +1050,9 @@ pub(crate) mod tests {
         let mut value: Value = serde_json::from_str(&wire()).unwrap();
         value["plan"]["groups"][0]["independent"] = true.into();
         value["plan"]["groups"][0]["page_count"] = 64.into();
+        value["plan"]["fields"][0]["page_stride_bytes"] = 16.into();
         value["plan"]["planes"][0]["bytes_per_lcm_block"] = 0.into();
-        value["plan"]["planes"][0]["independent_size_bytes"] = (64 * 32).into();
+        value["plan"]["planes"][0]["independent_size_bytes"] = (64 * 16).into();
         value["plan"]["planes"][0]["arena_offset_bytes"] = 512.into();
         let independent = Contract::from_wire(value.to_string().as_bytes()).unwrap();
 
@@ -986,11 +1066,50 @@ pub(crate) mod tests {
             independent
                 .field_page_byte_offset("layer.0.kv", 63)
                 .unwrap(),
-            512 + 63 * 32
+            512 + 63 * 16
         );
         assert!(independent
             .field_page_byte_offset("layer.0.kv", 64)
             .is_err());
+
+        let mutate_independent = |edit: fn(&mut Value)| {
+            let mut bad = value.clone();
+            edit(&mut bad);
+            Contract::from_wire(bad.to_string().as_bytes())
+        };
+        assert!(mutate_independent(|v| v["group_specs"][0]["shard_count"] = 2.into()).is_err());
+        assert!(mutate_independent(|v| v["plan"]["groups"][0]["page_count"] = 1.into()).is_err());
+        assert!(mutate_independent(|v| {
+            v["plan"]["groups"][0]["page_count"] = (1_i64 << 31).into();
+            v["plan"]["planes"][0]["independent_size_bytes"] = ((1_i64 << 31) * 16).into();
+        })
+        .is_err());
+        assert!(
+            mutate_independent(|v| v["plan"]["fields"][0]["field_offset_bytes"] = 8.into())
+                .is_err()
+        );
+        assert!(
+            mutate_independent(|v| v["plan"]["fields"][0]["page_stride_bytes"] = 32.into())
+                .is_err()
+        );
+        assert!(
+            mutate_independent(|v| v["plan"]["planes"][0]["bytes_per_lcm_block"] = 16.into())
+                .is_err()
+        );
+        assert!(mutate_independent(
+            |v| v["plan"]["planes"][0]["independent_size_bytes"] = 16.into()
+        )
+        .is_err());
+        assert!(mutate_independent(|v| {
+            v["plan"]["groups"][1]["independent"] = true.into();
+            v["plan"]["planes"][1]["bytes_per_lcm_block"] = 0.into();
+            v["plan"]["planes"][1]["independent_size_bytes"] = (16 * 16).into();
+            v["plan"]["fields"][1]["page_stride_bytes"] = 16.into();
+        })
+        .is_err());
+        assert!(
+            mutate_independent(|v| v["plan"]["groups"][0]["independent"] = false.into()).is_err()
+        );
     }
 
     #[test]

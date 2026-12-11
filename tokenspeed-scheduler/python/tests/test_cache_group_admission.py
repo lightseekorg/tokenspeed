@@ -405,3 +405,35 @@ def test_first_chunk_prepays_prompt_headroom_only_in_full_history_groups():
     assert scheduler.cache_group_available_pages("history") == 7
     assert scheduler.waiting_size() == 0
     assert scheduler.prefilling_size() == 1
+
+
+def test_l1_mapped_host_pool_config_binding():
+    host_group = CacheGroupConfig(
+        group_id="full_attention",
+        block_granularity=64,
+        total_pages=17,
+        attn_kind=AttnKind.Full,
+        l1_mapped_host_pool=True,
+    )
+    assert host_group.l1_mapped_host_pool is True
+    gpu_group = CacheGroupConfig(
+        group_id="dsa_index_k",
+        block_granularity=64,
+        total_pages=65,
+        attn_kind=AttnKind.Full,
+    )
+    assert gpu_group.l1_mapped_host_pool is False
+
+    cfg = _base_config(num_device_pages=65)
+    cfg.cache_groups = [host_group, gpu_group]
+    scheduler = Scheduler(cfg)
+    assert scheduler.cache_group_available_pages("full_attention") == 16
+    assert scheduler.cache_group_available_pages("dsa_index_k") == 64
+
+    bad_cfg = _base_config(num_device_pages=65)
+    bad_cfg.disable_l2_cache = False
+    bad_cfg.num_host_pages = 33
+    bad_cfg.host_group_packing = [1, 1]
+    bad_cfg.cache_groups = [host_group, gpu_group]
+    with pytest.raises(ValueError, match="l1_mapped_host_pool"):
+        Scheduler(bad_cfg)

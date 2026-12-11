@@ -29,8 +29,9 @@ namespace tokenspeed {
 
 void CacheGroupConfig::Validate() const {
     ValidateCapacityInputs();
-    if (independent_pool && total_pages < 2) {
-        throw std::invalid_argument("Cache group '" + group_id + "': an independent pool needs a null and a live page");
+    if (l1_mapped_host_pool && total_pages < 2) {
+        throw std::invalid_argument("Cache group '" + group_id +
+                                    "': an L1 mapped host pool needs a null and a live page");
     }
     if (total_pages < 1) {
         throw std::invalid_argument("Cache group '" + group_id + "': total_pages must include the null page");
@@ -44,8 +45,8 @@ void CacheGroupConfig::ValidateCapacityInputs() const {
     // Every remaining message names the group: a model mixes several of them,
     // and the offending one is the only actionable part of the diagnostic.
     const std::string where = "Cache group '" + group_id + "': ";
-    if (independent_pool && (attn_kind != AttnKind::kFull || shard_count != 1)) {
-        throw std::invalid_argument(where + "independent pools require an unsharded Full group");
+    if (l1_mapped_host_pool && (attn_kind != AttnKind::kFull || shard_count != 1)) {
+        throw std::invalid_argument(where + "L1 mapped host pools require an unsharded Full group");
     }
     if (attn_kind == AttnKind::kState) {
         if (block_granularity != 0) {

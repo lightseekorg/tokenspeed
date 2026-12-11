@@ -44,8 +44,10 @@ namespace tokenspeed {
 template <typename T>
 class SegmentedLocationIndex {
 public:
-    SegmentedLocationIndex(std::int32_t packing, std::int32_t parents, T empty, std::int32_t first_parent = 1)
-        : packing_{packing}, parents_{parents}, first_parent_{first_parent}, empty_{empty} {}
+    SegmentedLocationIndex(std::int32_t packing, std::int32_t parents, T empty, std::int32_t first_parent)
+        : packing_{packing}, parents_{parents}, first_parent_{first_parent}, empty_{empty} {
+        _assert(packing > 0 && parents >= 0 && first_parent > 0, "invalid segmented location index bounds");
+    }
 
     // Locations per LCM parent.
     std::int32_t Packing() const noexcept { return packing_; }

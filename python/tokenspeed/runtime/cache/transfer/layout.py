@@ -176,7 +176,6 @@ def layout_from_lcm_plan(
         A transfer layout over the selected view.
     """
 
-    planes = {plane.plane_id: plane for plane in plan.planes}
     known_field_ids = {field.field_id for field in plan.fields}
     if field_ids is None:
         field_ids = frozenset(known_field_ids)
@@ -212,16 +211,12 @@ def layout_from_lcm_plan(
     for group in ordered_groups:
         fields = []
         for field in fields_by_group[group.group_id]:
-            plane = planes[field.plane_id]
             fields.append(
                 CacheField(
                     field_id=field.field_id,
                     device_buffer_index=0,
-                    device_block_zero_offset_bytes=(
-                        plane.arena_offset_bytes
-                        + plane.bytes_per_lcm_block
-                        - field.page_stride_bytes
-                        + field.field_offset_bytes
+                    device_block_zero_offset_bytes=plan.field_page_byte_offset(
+                        field.field_id, 0
                     ),
                     block_stride_bytes=field.page_stride_bytes,
                     payload_bytes=field.payload_bytes,
@@ -332,8 +327,7 @@ def combine_cache_transfer_layouts(
         )
         if conflicts:
             raise ValueError(
-                "shared target/draft arena fields use conflicting layouts "
-                f"{conflicts}"
+                f"shared target/draft arena fields use conflicting layouts {conflicts}"
             )
     if any(
         field.device_buffer_index != 0
