@@ -274,6 +274,11 @@ class _Junction:
 
         Without ``mixed`` only the GEMM runs, as if the junction launch never came;
         ``before_mix`` runs on the producer stream between the GEMM and the launch.
+
+        Returns:
+            ``(residual, hidden, columns)``: the residual rows, the mix, and the
+            attention junction's column blocks (None for the MoE one), or None
+            without ``mixed``.
         """
         attention = self.kind == "attention"
         windows = (
@@ -345,9 +350,12 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
         got = junction.snapshot(junction.run(windowed=True, mixed=True))
         torch.cuda.synchronize()
         dist.barrier()
-        for name, a, b in zip(("residual", "mix", "columns"), got, expected):
+        for name, actual, expected_part in zip(
+            ("residual", "mix", "columns"), got, expected
+        ):
             _agree(
-                a is None or _same_bits(a, b), f"{name} of launch {launch} at {what}"
+                actual is None or _same_bits(actual, expected_part),
+                f"{name} of launch {launch} at {what}",
             )
     # Captured, the windows and the junction replay as they ran eagerly.
     graph = torch.cuda.CUDAGraph()
@@ -364,9 +372,12 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
         graph.replay()
         torch.cuda.synchronize()
         dist.barrier()
-        for name, a, b in zip(("residual", "mix", "columns"), outputs, expected):
+        for name, actual, expected_part in zip(
+            ("residual", "mix", "columns"), outputs, expected
+        ):
             _agree(
-                a is None or _same_bits(a, b), f"{name} of replay {replay} at {what}"
+                actual is None or _same_bits(actual, expected_part),
+                f"{name} of replay {replay} at {what}",
             )
 
 
@@ -383,9 +394,12 @@ def test_windows_whose_junction_never_ran_do_not_satisfy_the_next(group, kind):
     got = junction.snapshot(junction.run(windowed=True, mixed=True))
     torch.cuda.synchronize()
     dist.barrier()
-    for name, a, b in zip(("residual", "mix", "columns"), got, expected):
+    for name, actual, expected_part in zip(
+        ("residual", "mix", "columns"), got, expected
+    ):
         _agree(
-            a is None or _same_bits(a, b), f"{name} of {kind} after a skipped junction"
+            actual is None or _same_bits(actual, expected_part),
+            f"{name} of {kind} after a skipped junction",
         )
 
 
@@ -408,8 +422,13 @@ def test_the_launch_takes_the_windows_beside_the_producer_stream(group, kind):
     torch.cuda.synchronize()
     dist.barrier()
     _agree(bool(torch.isnan(junction.staged).all()), f"the spoiled {kind} partial")
-    for name, a, b in zip(("residual", "mix", "columns"), got, expected):
-        _agree(a is None or _same_bits(a, b), f"{name} of {kind} beside the producer")
+    for name, actual, expected_part in zip(
+        ("residual", "mix", "columns"), got, expected
+    ):
+        _agree(
+            actual is None or _same_bits(actual, expected_part),
+            f"{name} of {kind} beside the producer",
+        )
 
 
 @nvidia
@@ -433,8 +452,13 @@ def test_rounds_past_32_bits_and_past_a_wrap_wait_for_their_windows(
     torch.cuda.synchronize()
     dist.barrier()
     _agree(int(junction.ready[-1].item()) == next_round, f"the round after {seed}")
-    for name, a, b in zip(("residual", "mix", "columns"), got, expected):
-        _agree(a is None or _same_bits(a, b), f"{name} after round {seed}")
+    for name, actual, expected_part in zip(
+        ("residual", "mix", "columns"), got, expected
+    ):
+        _agree(
+            actual is None or _same_bits(actual, expected_part),
+            f"{name} after round {seed}",
+        )
 
 
 @nvidia
@@ -575,9 +599,11 @@ def _check_row_junction_survives_release() -> None:
             got = case.snapshot(case.run(windowed=True, mixed=True))
             torch.cuda.synchronize()
             dist.barrier()
-            for name, a, b in zip(("residual", "mix", "columns"), got, reference):
+            for name, actual, expected_part in zip(
+                ("residual", "mix", "columns"), got, reference
+            ):
                 _agree(
-                    a is None or _same_bits(a, b),
+                    actual is None or _same_bits(actual, expected_part),
                     f"{name} of {case.kind} after release {cycle}",
                 )
             del got
