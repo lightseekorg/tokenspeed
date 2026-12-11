@@ -112,8 +112,7 @@ const kimiK25Args = (name: string) => [
   "--port 8000"
 ];
 
-// One CUDA graph per decode batch size up to the sequence limit, so no decode
-// batch is padded.
+// Decode CUDA graph sizes for the MI355X TP4 command.
 const dsv41Mi355xGraphSizes = (sizes: number[]) => `--cudagraph-capture-sizes ${sizes.join(" ")}`;
 const dsv41Mi355xUpTo32 = Array.from({ length: 32 }, (_, i) => i + 1);
 
@@ -273,7 +272,7 @@ export const recipes: Recipe[] = [
             default: "off",
             on: {
               set: ["--synthetic-acceptance-length 3.51"],
-              note: "Generated text is not valid output; do not use this server for evaluation or production traffic."
+              note: "Generated text is not valid output. Do not use this server for evaluation or production traffic."
             }
           }
         ],
