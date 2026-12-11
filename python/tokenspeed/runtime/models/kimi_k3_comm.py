@@ -895,6 +895,8 @@ class K3AttnComm:
                 scatter_columns=True,
                 window_round=window_round,
             )
+        if window_round is not None:
+            raise ValueError("Only the row junction takes a windowed projection")
         if (
             partial.ndim != 2
             or not _IRIS_ATTN_SHARDED_PREFIX_MIN_TOKENS

@@ -189,6 +189,8 @@ def group():
     )
     dist.all_reduce(supported, op=dist.ReduceOp.MIN)
     if not supported.item():
+        if owns:
+            dist.destroy_process_group()
         pytest.skip("multimem is unavailable on some rank")
     assert multimem_prealloc(CAPACITY, (HIDDEN_SIZE,), world.group_name)
     saved_junction = K3AttnComm.row_junction
