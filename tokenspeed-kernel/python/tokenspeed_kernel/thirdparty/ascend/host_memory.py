@@ -159,8 +159,12 @@ def _run_host_register_probe(device: int) -> tuple[bool, str | None]:
                     f"aclrtHostUnregister failed during 1-page probe on NPU {device} "
                     f"(status={unreg_status}); quarantining probe page"
                 )
-            else:
-                registered = False
+                return (
+                    False,
+                    f"aclrtHostUnregister failed during 1-page probe on NPU {device} "
+                    f"(status={unreg_status})",
+                )
+            registered = False
             return (True, None)
     except OSError as exc:
         return (False, f"Host L2 probe failed on NPU {device}: {exc}")

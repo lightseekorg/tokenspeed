@@ -639,6 +639,177 @@ def test_ascend_host_register_probe_handles_510_hosts_and_fails_before_alloc(
             executor.shutdown()
 
 
+@pytest.mark.parametrize("host_alloc_mode", ["auto", "mmap_register"])
+@pytest.mark.parametrize("local_ok", [True, False])
+def test_ascend_host_register_probe_reduces_across_world_group(
+    host_alloc_mode, local_ok, monkeypatch
+):
+    import torch
+    from tokenspeed_kernel.thirdparty.ascend import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.disk import DIRECT_IO_ALIGNMENT
+    from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
+
+    module = _load_executor_module_without_triton(force_isolated=True)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        module,
+        "logger",
+        SimpleNamespace(
+            info=lambda *a, **kw: None,
+            warning=lambda msg, *a, **kw: warnings.append(str(msg)),
+            error=lambda *a, **kw: None,
+            debug=lambda *a, **kw: None,
+        ),
+    )
+    monkeypatch.setattr(module, "BlockOwnerTranslation", BlockOwnerTranslation)
+    monkeypatch.setattr(
+        module, "compute_host_lcm_block_bytes", compute_host_lcm_block_bytes
+    )
+    monkeypatch.setattr(
+        module,
+        "LayerwiseLoadTracker",
+        lambda _layers: SimpleNamespace(event_sets=[object()]),
+    )
+
+    storage_allocations: list[str] = []
+
+    class _TrackingHostCacheStorage(HostCacheStorage):
+        def __init__(self, *args, **kwargs):
+            storage_allocations.append(kwargs["host_alloc_mode"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(module, "HostCacheStorage", _TrackingHostCacheStorage)
+    monkeypatch.setattr(
+        host_memory,
+        "probe_ascend_host_register",
+        lambda device: (
+            (True, None) if local_ok else (False, f"simulated failure on NPU {device}")
+        ),
+    )
+
+    npu = SimpleNamespace(
+        device=lambda _index: nullcontext(),
+        stream=lambda _stream: nullcontext(),
+        synchronize=lambda _index=None: None,
+        current_stream=lambda: None,
+    )
+
+    class _Workspace:
+        prepare_backend = staticmethod(
+            lambda *args, **kwargs: SimpleNamespace(
+                uses_device_tables=False, layer_ready=False
+            )
+        )
+        bind_staging_buffer = staticmethod(lambda _staging: None)
+        load_block_transfers = staticmethod(
+            lambda blocks, *, geometry: (len(blocks), (0, len(blocks)))
+        )
+
+    class _Lane:
+        def __init__(self, memory_saver, **kwargs):
+            self.workspace = _Workspace()
+
+    monkeypatch.setattr(module, "HostTransferWorkspace", _Workspace)
+    monkeypatch.setattr(module, "HostTransferLane", _Lane)
+    monkeypatch.setattr(module, "device_module", npu)
+
+    def allocate_svm(nbytes, *, align, register_chunk_bytes, serialize, numa_node):
+        tensor = torch.empty(nbytes, dtype=torch.uint8)
+        tensor.is_pinned = lambda: True
+        return tensor
+
+    # Simulate a 2-rank world_cpu_group where the peer rank fails the probe (0)
+    # whenever this rank succeeds, and succeeds (1) whenever this rank fails.
+    peer_probe_supported = 0 if local_ok else 1
+    reduced_values: list[int] = []
+
+    def fake_min_over_ranks(value, cpu_group):
+        assert cpu_group == "fake-world-group"
+        reduced_values.append(value)
+        if len(reduced_values) == 1:
+            return min(value, peer_probe_supported)
+        return value
+
+    monkeypatch.setattr(module, "_min_over_ranks", fake_min_over_ranks)
+    monkeypatch.setattr(
+        module,
+        "_count_local_ranks_on_numa_node_over_group",
+        lambda _node_rank, _host_node, _group: None,
+    )
+    monkeypatch.setattr(
+        module, "validate_host_group_packing", lambda _packing, *, cpu_group: None
+    )
+
+    with monkeypatch.context() as device_stubs:
+        device_stubs.setattr(torch, "get_device_module", lambda _device: npu)
+        device_stubs.setattr(host_allocation, "allocate_host_buffer", allocate_svm)
+        field = SimpleNamespace(
+            field_id="field",
+            device_buffer_index=0,
+            device_block_zero_offset_bytes=0,
+            block_stride_bytes=DIRECT_IO_ALIGNMENT,
+            payload_bytes=DIRECT_IO_ALIGNMENT,
+        )
+        pool = _SyntheticPool(
+            SimpleNamespace(
+                num_lcm_blocks=4,
+                buffers=(SimpleNamespace(device=SimpleNamespace(type="npu", index=0)),),
+                groups=(
+                    SimpleNamespace(
+                        group_id="group", cache_blocks_per_lcm_block=1, fields=(field,)
+                    ),
+                ),
+                consumers=(("field",),),
+            )
+        )
+        kwargs = dict(
+            draft_pool=None,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            host_alloc_mode=host_alloc_mode,
+            defer_cann_register=False,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            block_alignment=DIRECT_IO_ALIGNMENT,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=2,
+            local_device_ids=(0, 1),
+            node_rank=0,
+            world_cpu_group="fake-world-group",
+            disk_backend="io_uring",
+        )
+        expected_detail = (
+            "another rank failed the 1-page probe"
+            if local_ok
+            else "simulated failure on NPU 0"
+        )
+        if host_alloc_mode == "mmap_register":
+            with pytest.raises(RuntimeError, match=expected_detail):
+                module.HostCacheExecutor(pool, **kwargs)
+            assert reduced_values == [int(local_ok)]
+            assert not storage_allocations
+            return
+
+        executor = module.HostCacheExecutor(pool, **kwargs)
+        try:
+            assert reduced_values[0] == int(local_ok)
+            assert executor.host_storage.host_alloc_mode == "svm"
+            assert storage_allocations == ["svm"]
+            assert any(
+                expected_detail in msg and "falling back to host_alloc_mode=svm" in msg
+                for msg in warnings
+            )
+        finally:
+            executor.shutdown()
+
+
 def test_warmup_restore_transfers_fences_and_quarantines_when_start_d2h_raises(
     monkeypatch,
 ):

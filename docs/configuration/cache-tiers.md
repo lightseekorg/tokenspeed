@@ -198,11 +198,12 @@ allocated and registered (overriding the `TOKENSPEED_HOST_ALLOC_MODE`
 environment variable):
 
 - `auto` (default): selects `mmap_register` on Ascend when the local Disk tier
-  uses `--disk-tier-io io_uring` and a startup 1-page `aclrtHostRegister`
-  runtime probe succeeds on anonymous `mmap` memory (covering both local CANN
-  registration and deferred AscendDirect registration); logs a warning and falls
-  back to `svm` when the host kernel or CANN driver rejects anonymous `mmap`
-  registration, and preserves the default PyTorch allocator off Ascend.
+  uses `--disk-tier-io io_uring` and a startup 1-page `aclrtHostRegister` /
+  `aclrtHostUnregister` runtime probe succeeds on every rank on anonymous `mmap`
+  memory (covering both local CANN registration and deferred AscendDirect
+  registration); logs a warning and uniformly falls back to `svm` when any
+  rank's host kernel or CANN driver fails the probe, and preserves the default
+  PyTorch allocator off Ascend.
 - `svm`: allocates Host L2 through PyTorch pinned memory (`torch.empty(..., pin_memory=True)`).
 - `mmap_register`: maps 2 MiB-aligned anonymous memory with `MADV_DONTFORK` and
   registers it in whole-parent CANN chunks (`aclrtHostRegister`) or hands off

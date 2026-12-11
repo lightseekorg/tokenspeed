@@ -498,7 +498,10 @@ _BASE = {
         'engine_index', 'rank', 'ngram_context_len', 'dp_rank', 'attn_tp_rank',
         'spec_num_steps',
     ), 0),
-    **dict.fromkeys(('eos_token_ids', 'memory_regions', 'cache_state_group_ids'), ()),
+    **dict.fromkeys((
+        'eos_token_ids', 'memory_regions', 'cache_state_group_ids',
+        'prefill_execution_time_new_tokens_buckets',
+    ), ()),
     'handshake_address': 'tcp://127.0.0.1:0', 'ready_response': b'\x80',
     'logprob_servability': SimpleNamespace(
         enable_output_logprobs=False, supports_prompt_logprobs=False,

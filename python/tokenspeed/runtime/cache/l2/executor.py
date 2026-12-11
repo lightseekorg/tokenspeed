@@ -619,19 +619,34 @@ class HostCacheExecutor:
                         torch.get_device_module("npu").current_device()
                     )
                 supported, reason = probe_ascend_host_register(ascend_device_index)
+                # Reduce probe support across all ranks before deciding or
+                # raising so a rank-local probe failure neither hangs peer ranks
+                # in later world_cpu_group collectives nor splits auto mode
+                # across ranks.
+                all_supported = bool(_min_over_ranks(int(supported), world_cpu_group))
                 if host_alloc_mode == "auto":
-                    if supported:
+                    if all_supported:
                         host_alloc_mode = "mmap_register"
                     else:
+                        detail = (
+                            reason
+                            if not supported
+                            else "another rank failed the 1-page probe"
+                        )
                         logger.warning(
                             f"Ascend anonymous mmap Host L2 registration probe failed "
-                            f"({reason}); falling back to host_alloc_mode=svm"
+                            f"({detail}); falling back to host_alloc_mode=svm"
                         )
                         host_alloc_mode = "svm"
-                elif not supported:
+                elif not all_supported:
+                    detail = (
+                        reason
+                        if not supported
+                        else "another rank failed the 1-page probe"
+                    )
                     raise RuntimeError(
                         f"host_alloc_mode=mmap_register is not supported on NPU "
-                        f"{ascend_device_index}: {reason}"
+                        f"{ascend_device_index}: {detail}"
                     )
         mapped_ascend = host_alloc_mode == "mmap_register"
         mapping_alignment = mmap.PAGESIZE

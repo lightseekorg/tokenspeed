@@ -245,7 +245,8 @@ class MooncakeStoreConfig:
 
         Matches Mooncake's ``TransferExecutorBase`` check: any present
         ``ASCEND_BUFFER_POOL`` value enables buffer-pool mode except the exact
-        string ``"0:0"``.
+        string ``"0:0"``. Keep in sync with
+        ``tokenspeed-engine/crates/ts-host/src/lib.rs::ascend_direct_buffer_pool_enabled``.
         """
         raw = os.environ.get("ASCEND_BUFFER_POOL")
         return raw is not None and raw != "0:0"

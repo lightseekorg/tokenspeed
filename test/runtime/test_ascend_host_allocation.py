@@ -196,7 +196,9 @@ def test_probe_ascend_host_register_success_rejection_cache_and_quarantine(
     assert not ok
     assert reason is not None and "libascendcl.so unavailable" in reason
 
-    # 4. Unregister failure after register success quarantines probe page without unmapping.
+    # 4. Unregister failure after register success quarantines probe page without
+    # unmapping and reports probe failure so callers do not use mmap_register on
+    # a driver whose unregister path is failing.
     host_memory.clear_host_register_probe_cache()
     leaked_addresses: list[int] = []
 
@@ -210,11 +212,19 @@ def test_probe_ascend_host_register_success_rejection_cache_and_quarantine(
 
     monkeypatch.setattr(host_memory, "_load_runtime", lambda: _UnregFailRuntime())
     with caplog.at_level("WARNING"):
-        assert host_memory.probe_ascend_host_register(2) == (True, None)
+        ok, reason = host_memory.probe_ascend_host_register(2)
+    assert not ok
+    assert reason is not None
+    assert "aclrtHostUnregister failed" in reason
+    assert "NPU 2" in reason
+    assert "status=42" in reason
     assert "quarantining probe page" in caplog.text
     assert len(leaked_addresses) == 1
     assert quarantined == [(leaked_addresses[0], mmap.PAGESIZE)]
     assert _mapping_flags(leaked_addresses[0])
+    # Cached failure does not re-probe or leak another page.
+    assert host_memory.probe_ascend_host_register(2) == (ok, reason)
+    assert len(leaked_addresses) == 1
     # Clean up test-only quarantined probe page.
     assert host_memory._libc.munmap(leaked_addresses[0], mmap.PAGESIZE) == 0
     quarantined.clear()

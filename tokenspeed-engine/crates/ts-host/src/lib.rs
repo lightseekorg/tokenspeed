@@ -155,7 +155,8 @@ pub(crate) fn is_ascend_direct_protocol(protocol: &str) -> bool {
 /// `ASCEND_BUFFER_POOL` value enables buffer-pool mode except the exact string
 /// `"0:0"`. In buffer-pool mode Mooncake copies through its internal buffer
 /// pool instead of calling `aclrtHostRegister` on external Host L2 mappings, so
-/// Host L2 must not defer CANN registration to it.
+/// Host L2 must not defer CANN registration to it. Keep in sync with
+/// `python/tokenspeed/runtime/cache/l3/config.py::MooncakeStoreConfig.ascend_direct_buffer_pool_enabled`.
 pub(crate) fn ascend_direct_buffer_pool_enabled() -> bool {
     std::env::var_os("ASCEND_BUFFER_POOL").is_some_and(|raw| raw != "0:0")
 }

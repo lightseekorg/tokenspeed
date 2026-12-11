@@ -361,7 +361,7 @@ def host_numa_node(
             return ascend_host_numa_node(device, use_thread_affinity=False)
         driver = _driver()
         return None if driver is None else driver.host_numa_node(device)
-    device_type = getattr(device, "type", None)
+    device_type = device.type
     if device_type == "cuda":
         driver = _driver()
         if driver is None:
