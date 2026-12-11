@@ -24,12 +24,16 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
+from tokenspeed_kernel.ops.attention.dsv41._inputs import (
+    IndexQueryInput,
+    PreparedIndexQuery,
+)
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
     _mxfp4_index_rows,
+    _rotate_interleaved,
     _ue8m0_word,
     write_global_slots,
 )
@@ -52,7 +56,7 @@ def _score_query_tile(queries: int, width: int, budget: int | None = None) -> in
 
 
 @triton.jit(
-    do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1"],
+    do_not_specialize=["Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0", "MAX_POS"],
 )
 def _pack_index_queries_padded(
     Q,
@@ -61,14 +65,21 @@ def _pack_index_queries_padded(
     S,
     F,
     Z,
+    POS,
+    CS,
     Q0,
     Q1,
     Q2,
     W0,
     W1,
+    P0,
+    CS0,
+    MAX_POS,
     HEADS: tl.constexpr,
     ZERO: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    ROPE: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     first = tl.program_id(1) * BLOCK_H
@@ -85,6 +96,17 @@ def _pack_index_queries_padded(
         live[:, None],
         0.0,
     ).to(tl.float32)
+    if ROPE:
+        # As index_query_rope_quant: RoPE on dims 64-127, rounded to BF16.
+        partner = tl.gather(x, tl.broadcast_to((d ^ 1)[None, :], (BLOCK_H, 128)), 1)
+        position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
+        rotary = (d >= 64)[None, :] & (position < MAX_POS)
+        pair = (d - 64) // 2
+        cosine = tl.load(CS + position * CS0 + pair[None, :], rotary, 1.0)
+        sine = tl.load(CS + position * CS0 + 32 + pair[None, :], rotary, 0.0)
+        odd = (d[None, :] & 1) != 0
+        rotated = _rotate_interleaved(x, partner, cosine, sine, odd)
+        x = tl.where((d >= 64)[None, :], rotated, x).to(tl.bfloat16).to(tl.float32)
     grouped = tl.reshape(x, (BLOCK_H, 4, 32))
     # Match cache_pack(index): multiplication by the rounded reciprocal of six.
     raw = tl.maximum(tl.max(tl.abs(grouped), 2), 6 * 2.0**-126) * (1.0 / 6.0)
@@ -97,13 +119,19 @@ def _pack_index_queries_padded(
     )
     tl.store(S + row, tl.where(live, word, 0))
     weight = tl.load(W + token * W0 + head * W1, live, 0.0).to(tl.float32)
+    if ROPE:
+        # The weight scale in FP32, rounded once to BF16.
+        weight = (weight * tl.full((), SCALE, tl.float32)).to(tl.bfloat16)
+        weight = weight.to(tl.float32)
     tl.store(F + row, weight)
 
 
-def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
+def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None, rope=None):
     """Write AMD's dense 32-head FP4 planes and FP32 weights without relayouts.
 
-    ``zero`` is None or an int32 [tokens] tensor to fill with zeros.
+    ``zero`` is None or an int32 [tokens] tensor to fill with zeros. ``rope`` is
+    None or the IndexQueryInput of pre-RoPE ``q``: the pack applies its RoPE and
+    weight scale first.
     """
     tokens, heads, _ = q.shape
     if not 1 <= heads <= 32:
@@ -112,6 +140,8 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
     scales = torch.empty((tokens, 32), dtype=torch.int32, device=q.device)
     folded = torch.empty((tokens, 32), dtype=torch.float32, device=q.device)
     if tokens:
+        positions = q if rope is None else rope.positions
+        cos_sin = q if rope is None else rope.cos_sin_cache
         _pack_index_queries_padded[(tokens, 8)](
             q,
             weights,
@@ -119,11 +149,18 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
             scales,
             folded,
             folded if zero is None else zero,
+            positions,
+            cos_sin,
             *q.stride(),
             *weights.stride(),
+            0 if rope is None else positions.stride(0),
+            0 if rope is None else cos_sin.stride(0),
+            0 if rope is None else cos_sin.shape[0],
             heads,
             zero is not None,
             4,
+            rope is not None,
+            1.0 if rope is None else float(rope.weight_scale),
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -196,8 +233,9 @@ def run_dsv41_csa2_index_topk(
 
     ``index_q`` is the BF16 index query ``[tokens, heads, 128]`` with
     ``weights`` its head weights ``[tokens, heads]`` (the projection's,
-    gathered across ``process_group`` and packed here), or a
-    PreparedIndexQuery: queries packed ahead as the scorer reads them (E2M1
+    gathered across ``process_group`` and packed here), an IndexQueryInput
+    (the same, before RoPE, with unscaled BF16 weights: the pack applies
+    both), or a PreparedIndexQuery: queries packed ahead as the scorer reads them (E2M1
     values ``[tokens, 32, 64]`` and UE8M0 exponent words ``[tokens, 32]``,
     as the decode monokernel's front writes them). A PreparedIndexQuery
     skips the gather and the pack, and its ``weights`` must be the FP32
@@ -213,6 +251,10 @@ def run_dsv41_csa2_index_topk(
     logits tiles and 256-query chunks instead of tiled_index_logit_rows.
     """
     del index_metadata
+    # An IndexQueryInput's RoPE and weight scale are applied by the query pack.
+    rope = index_q if isinstance(index_q, IndexQueryInput) else None
+    if rope is not None:
+        index_q = rope.values
     out = _index_topk_outputs(
         index_q,
         weights,
@@ -276,7 +318,7 @@ def run_dsv41_csa2_index_topk(
         # Pack every query once; the pack also zeroes unused block lengths.
         q, w, _shards = _index_gather_heads(index_q, weights, process_group)
         values, scales, folded = _pack_index_q(
-            q, w, None if make_blocks else block_lens
+            q, w, None if make_blocks else block_lens, rope
         )
     # Every tile has the same width, so one logits buffer serves them all; a
     # short final tile scores into its leading rows.

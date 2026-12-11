@@ -1547,6 +1547,19 @@ class DeepseekV41Indexer(nn.Module):
             )
         if q.is_cuda and (current_platform().is_cdna4 or current_platform().is_cdna5):
             rotary._prepare_cache(q.device)
+            if (
+                current_platform().is_cdna4
+                and self.n_local_heads == 32
+                and q.dtype == weights.dtype == torch.bfloat16
+                and self.head_dim == 128
+                and rotary.dim == 64
+            ):
+                # The scorer rotates and packs Q and scales the weights in one
+                # launch.
+                return (
+                    IndexQueryInput(q, positions, rotary.cos_sin_cache, self.scale),
+                    weights,
+                )
             return rope_weights_inplace(
                 q, positions, rotary.cos_sin_cache, weights, self.scale, None
             )
