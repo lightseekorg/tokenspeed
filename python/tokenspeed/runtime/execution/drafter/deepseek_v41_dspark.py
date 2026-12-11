@@ -267,10 +267,14 @@ class DeepseekV41DSpark(BaseDrafter):
         self.target_model: torch.nn.Module | None = None
         self.lm_head: torch.nn.Module | None = None
         self.tp_group: tuple[int, ...] | None = None
-        self.block_size = int(self.model.block_size)
         validate_block_widths(
-            "DSPARK", self.block_size, spec_num_steps, spec_num_tokens
+            "DSPARK",
+            self.model.block_size,
+            spec_num_steps,
+            spec_num_tokens,
+            allow_shorter=True,
         )
+        self.block_size = spec_num_steps
         self.target_layer_ids = list(self.model.target_layer_ids)
         self.hidden_width = len(self.target_layer_ids) * int(self.model.hidden_size)
         max_bs = int(self.input_buffers.max_bs)

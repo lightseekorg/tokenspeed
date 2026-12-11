@@ -314,6 +314,7 @@ class TestDeepseekV4Config:
             use_mega_moe=False,
             eplb_routing=None,
             static_dispatch=None,
+            mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
             n_shared_experts=1,
             shared_experts=shared_experts,
             stream_fork=stream_fork,
@@ -656,10 +657,13 @@ class TestDeepseekV4Config:
             assert (kwargs["topk_output"]) is not None
             return hidden_states + 1
 
+        routed_experts.plan = {"decode_low_latency_rows": None}
+
         moe = SimpleNamespace(
             use_mega_moe=True,
             eplb_routing=None,
             static_dispatch=None,
+            mapping=SimpleNamespace(attn=SimpleNamespace(has_dp=False)),
             config=SimpleNamespace(num_experts_per_tok=2, norm_topk_prob=True),
             n_shared_experts=1,
             shared_experts=shared_experts,
@@ -690,7 +694,7 @@ class TestDeepseekV4Config:
         moe = self._make_fake_mega_deepseek_v4_moe(
             hidden_states, input_ids, SharedExperts(), calls
         )
-        ctx = object()
+        ctx = SimpleNamespace(forward_mode=None)
 
         class FakeCommManager:
             def pre_dense_comm(self, states, actual_ctx):
@@ -718,7 +722,7 @@ class TestDeepseekV4Config:
         calls = []
         hidden_states = torch.ones(2, 3)
         input_ids = torch.arange(2)
-        ctx = object()
+        ctx = SimpleNamespace(forward_mode=None)
 
         class SharedExperts:
             tp_rank = 1
