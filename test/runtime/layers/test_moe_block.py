@@ -29,6 +29,7 @@ from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution import forward_step
 from tokenspeed.runtime.layers.activation import SiluAndMul
@@ -36,9 +37,11 @@ from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
+from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MLP, DeepseekV3MoE
+from tokenspeed.runtime.models.glm53_flash import Glm53FlashMoE
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -302,43 +305,9 @@ _GLM_DRAFT_AND_VERIFY_TOKENS = sorted(
 _GLM_FUSED_ROUTER_MAX_TOKENS = 32
 
 
-def _glm_moe(tp_size: int) -> DeepseekV3MoE:
-    """GLM-5.3's MoE on rank 0 of a ``tp_size`` group, built and post-load
-    processed as the server builds it (amd/GLM-5.3-Quark-MXFP4-AttnFP8)."""
-    e8m0 = {
-        "dtype": "fp4",
-        "qscheme": "per_group",
-        "ch_axis": -1,
-        "group_size": 32,
-        "scale_format": "e8m0",
-        "scale_calculation_mode": "even",
-    }
-    quant = Mxfp4Config.from_config(
-        {
-            "quant_method": "quark",
-            "global_quant_config": {
-                "input_tensors": {**e8m0, "is_dynamic": True},
-                "weight": {**e8m0, "is_dynamic": False},
-            },
-            "exclude": ["lm_head", "model.layers.3.mlp.gate"],
-            "export": {"pack_method": "reorder", "weight_format": "real_quantized"},
-        }
-    )
-    config = PretrainedConfig(
-        hidden_size=6144,
-        hidden_act="silu",
-        n_routed_experts=256,
-        n_shared_experts=1,
-        moe_intermediate_size=2048,
-        num_experts_per_tok=8,
-        topk_method="noaux_tc",
-        scoring_func="sigmoid",
-        n_group=1,
-        topk_group=1,
-        routed_scaling_factor=2.5,
-        norm_topk_prob=True,
-    )
-    mapping = Mapping(
+def _tp_mapping(tp_size: int) -> Mapping:
+    """Rank 0 of a ``tp_size`` attention-TP and MoE-TP (EP1) group."""
+    return Mapping(
         rank=0,
         world_size=tp_size,
         attn_tp_size=tp_size,
@@ -360,27 +329,88 @@ def _glm_moe(tp_size: int) -> DeepseekV3MoE:
         base_gpu_id=0,
         gpu_id_step=1,
     )
-    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-        block = DeepseekV3MoE(
-            config, mapping, quant, layer_index=3, prefix="model.layers.3.mlp"
-        )
+
+
+def _post_load(block: nn.Module) -> None:
+    """Random weights (E2M1 codes and E8M0 scales around 2**-6, E4M3 weights
+    with block scales around 0.01), post-load processed as the loader does:
+    each module's quant-method hook, then its own, the block before its
+    children."""
     generator = torch.Generator(device="cuda").manual_seed(0)
-    for param in block.parameters():
+    for name, param in block.named_parameters():
+        shape = param.shape
         if param.dtype == torch.uint8:
-            # E2M1 codes and E8M0 scales around 2**-6.
-            param.data.copy_(
-                torch.randint(
-                    118, 124, param.shape, device="cuda", generator=generator
-                ).to(torch.uint8)
+            values = torch.randint(118, 124, shape, device="cuda", generator=generator)
+        elif param.dtype == torch.float8_e4m3fn:
+            values = torch.randn(shape, device="cuda", generator=generator) * 0.5
+        elif name.endswith("scale_inv"):
+            values = (
+                torch.rand(shape, device="cuda", generator=generator) * 0.01 + 0.005
             )
         else:
-            param.data.normal_(0, 0.02, generator=generator)
-    # The loader's post-load pass visits the block before its children.
+            values = torch.randn(shape, device="cuda", generator=generator) * 0.02
+        param.data.copy_(values.to(param.dtype))
     for module in block.modules():
-        if module is block:
-            block.process_weights_after_loading(block)
-        elif getattr(module, "quant_method", None) is not None:
-            module.quant_method.process_weights_after_loading(module)
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            quant_method.process_weights_after_loading(module)
+        hook = getattr(module, "process_weights_after_loading", None)
+        if hook is not None:
+            hook(module)
+
+
+def _quark_dynamic_mxfp4() -> Mxfp4Config:
+    """The Quark export of a dynamic-MXFP4 (W4A4) MoE checkpoint such as
+    amd/GLM-5.3-Quark-MXFP4-AttnFP8 or amd/GLM-5.3-Flash-Quark-MXFP4, whose
+    layer-3 router stays unquantized."""
+    e8m0 = {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "ch_axis": -1,
+        "group_size": 32,
+        "scale_format": "e8m0",
+        "scale_calculation_mode": "even",
+    }
+    return Mxfp4Config.from_config(
+        {
+            "quant_method": "quark",
+            "global_quant_config": {
+                "input_tensors": {**e8m0, "is_dynamic": True},
+                "weight": {**e8m0, "is_dynamic": False},
+            },
+            "exclude": ["lm_head", "model.layers.3.mlp.gate"],
+            "export": {"pack_method": "reorder", "weight_format": "real_quantized"},
+        }
+    )
+
+
+def _glm_moe(tp_size: int) -> DeepseekV3MoE:
+    """GLM-5.3's MoE on rank 0 of a ``tp_size`` group, built and post-load
+    processed as the server builds it (amd/GLM-5.3-Quark-MXFP4-AttnFP8)."""
+    quant = _quark_dynamic_mxfp4()
+    config = PretrainedConfig(
+        hidden_size=6144,
+        hidden_act="silu",
+        n_routed_experts=256,
+        n_shared_experts=1,
+        moe_intermediate_size=2048,
+        num_experts_per_tok=8,
+        topk_method="noaux_tc",
+        scoring_func="sigmoid",
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=2.5,
+        norm_topk_prob=True,
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        block = DeepseekV3MoE(
+            config,
+            _tp_mapping(tp_size),
+            quant,
+            layer_index=3,
+            prefix="model.layers.3.mlp",
+        )
+    _post_load(block)
     return block
 
 
@@ -414,6 +444,96 @@ def test_glm_mtp_batches_take_the_a4w4_block(tp_size: int) -> None:
         )
         fused = block.fused_router_topk_output(x, prepared)
         assert (fused is not None) == fused_router, tokens
+
+
+def _glm53_flash_moe(tp_size: int, quant) -> tuple[Glm53FlashMoE, MoEBlock]:
+    """GLM-5.3-Flash's MoE on rank 0 of a ``tp_size`` group (288 experts of
+    2048 intermediate values, top 8, SwiGLU clamped at 10), built and
+    post-load processed as the server builds it, and the same layer with the
+    same weights as a block that fuses none of its steps."""
+    blocks = []
+    for fused in (True, False):
+        with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+            block = Glm53FlashMoE(
+                Glm53FlashTextConfig(),
+                _tp_mapping(tp_size),
+                quant,
+                layer_index=3,
+                prefix="model.layers.3.mlp",
+            )
+        if not fused:
+            block = MoEBlock(
+                block.gate, block.topk, block.experts, block.shared_experts, None, ()
+            )
+        _post_load(block)
+        blocks.append(block)
+    return blocks[0], blocks[1]
+
+
+# GLM-5.3-Flash MTP verify batches: K3 (4 tokens a request) at 1, 8 and 48
+# requests, K5 (6 tokens) at 4.
+_GLM53_FLASH_VERIFY_TOKENS = (4, 24, 32, 192)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the A4W4 MoE kernels are gfx950-only"
+)
+@pytest.mark.parametrize("tp_size", [4, 8])
+@torch.no_grad()
+def test_glm53_flash_mxfp4_runs_the_shared_expert_in_the_routed_launch(
+    tp_size: int,
+) -> None:
+    """amd/GLM-5.3-Flash-Quark-MXFP4's shared expert (512 intermediate values
+    a rank at TP4, 256 at TP8) runs inside the A4W4 routed launch with the
+    clamped SwiGLU, writing the block output into a caller's destination,
+    and matches the separate MXFP4 shared expert added to the routed output
+    up to the separate path's BF16 rounding of the SwiGLU."""
+    fused, separate = _glm53_flash_moe(tp_size, _quark_dynamic_mxfp4())
+    assert (
+        fused.experts.plan["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
+    )
+    assert fused.shared_expert_fused and not separate.shared_expert_fused
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for tokens in _GLM53_FLASH_VERIFY_TOKENS:
+        x = torch.randn(
+            tokens, 4096, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        expected = separate(x, tokens, tokens)
+        out = torch.full_like(expected, float("nan"))
+
+        actual = fused(x, tokens, tokens, out=out)
+
+        assert actual is out
+        torch.testing.assert_close(actual, expected, atol=3e-2, rtol=2e-2)
+        assert (actual == expected).float().mean().item() > 0.99, tokens
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the block-FP8 MoE kernels run on gfx950"
+)
+@torch.no_grad()
+def test_glm53_flash_fp8_keeps_the_separate_shared_expert() -> None:
+    """zai-org/GLM-5.3-Flash's block-FP8 shared expert stays outside the
+    routed launch, so the block computes what a block without fusions does
+    (up to the FP8 MoE kernel's own run-to-run accumulation order)."""
+    quant = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    fused, separate = _glm53_flash_moe(4, quant)
+    assert not fused.shared_expert_fused
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for tokens in _GLM53_FLASH_VERIFY_TOKENS:
+        x = torch.randn(
+            tokens, 4096, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        torch.testing.assert_close(
+            fused(x, tokens, tokens),
+            separate(x, tokens, tokens),
+            atol=2**-12,
+            rtol=2**-7,
+        )
 
 
 if __name__ == "__main__":

@@ -1161,7 +1161,13 @@ routed kernels read directly, and the scales get single-expert N16 banks on
 the layer's backend state. Every token then routes to it as one more expert,
 and the combine adds its BF16 output to the BF16 routed sum, so the shared
 expert's three dense kernels, its second stream and the residual addition
-leave the decode step.
+leave the decode step. DeepSeek-V3 and GLM-5.3-Flash blocks enable it; their
+MXFP4 checkpoints' shared experts have the routed experts' intermediate size
+(GLM-5.3-Flash: 512 values a rank at TP4, 256 at TP8) and SwiGLU clamp. The
+kernel also takes a destination for its combine (`supports_out`): a block
+with no separate shared expert to add hands it its own, such as the
+producer-direct memory a following all-reduce reads in place, instead of
+copying the routed output there.
 
 The shared expert takes part in the deferred finalize too: with
 `do_finalize=False` the per-route outputs gain one row per token after the

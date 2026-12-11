@@ -276,7 +276,8 @@ class MoEBlock(nn.Module):
         (``takes_group_fp8_rows``), or None. ``out``: optional contiguous
         ``[tokens, hidden]`` destination of the block output, such as
         producer-direct all-reduce memory; the routed and shared outputs are
-        summed into it."""
+        summed into it, or a routed launch that also runs the shared expert
+        writes it there (``MoELayer.supports_out``)."""
         num_tokens = hidden_states.shape[0]
         if shared_input_fp8 is not None and (
             self.shared_experts is None or self.shared_expert_fused
@@ -290,6 +291,16 @@ class MoEBlock(nn.Module):
             self.finalize_add_shared
             and self.experts.supports_deferred_cuda_finalize
             and not self.shared_expert_fused
+        )
+        # Without a separate shared expert to add, the routed launch's output
+        # is the block's: a kernel that takes a destination writes it there.
+        routed_out = (
+            out
+            if out is not None
+            and not deferred
+            and (self.shared_experts is None or self.shared_expert_fused)
+            and self.experts.supports_out
+            else None
         )
 
         # Warm the shared-expert branch serially on its capture stream, then
@@ -306,6 +317,7 @@ class MoEBlock(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not deferred,
                 routing_prepared=routing_prepared,
+                out=routed_out,
                 routing_staged=False,
             )
 
@@ -338,7 +350,7 @@ class MoEBlock(nn.Module):
             return torch.add(routed_output, shared_output, out=out)
         else:
             output = routed_output
-        if out is None:
+        if out is None or output is out:
             return output
         out.copy_(output)
         return out

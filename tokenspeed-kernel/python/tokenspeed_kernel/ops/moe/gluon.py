@@ -3169,6 +3169,7 @@ if platform.is_amd:
             "internal_activation_dtype": frozenset({"mxfp4"}),
             "supports_bias": frozenset({False}),
             "combine_order": frozenset({"rank"}),
+            "supports_out": frozenset({True}),
         },
         # Beats the portable Triton dynamic-MXFP4 path on gfx950.
         priority=Priority.SPECIALIZED,
@@ -3186,6 +3187,7 @@ if platform.is_amd:
         enable_pdl: bool = False,
         *,
         routing_prepared: object | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply SiLU experts with dynamic MXFP4 activations and MXFP4 weights.
 
@@ -3211,9 +3213,11 @@ if platform.is_amd:
                 these routes, already filled (MXFP4 tokens and the expert
                 grouping, by the fused gfx950 router); the prep launch is
                 then skipped. None runs it.
+            out: Contiguous BF16 ``[tokens, hidden]`` destination of the
+                finalized output, or None for a new tensor.
 
         Returns:
-            BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
+            BF16 output ``[tokens, hidden]`` (``out`` when given), or with ``do_finalize=False``
             ``(route_outputs [tokens * top_k, hidden], FP32 route weights,
             None)``; a shared expert fused by ``fuse_shared_expert`` adds its
             ``[tokens, hidden]`` rows after the routed ones.
@@ -3243,6 +3247,7 @@ if platform.is_amd:
             swiglu_limit=swiglu_limit,
             shared=_a4w4_shared_expert(w),
             prepared=_a4w4_prepared(routing_prepared),
+            out=out,
         )
 
     def _a4w4_prepared(routing_prepared: object | None) -> A4W4PreparedRouting | None:

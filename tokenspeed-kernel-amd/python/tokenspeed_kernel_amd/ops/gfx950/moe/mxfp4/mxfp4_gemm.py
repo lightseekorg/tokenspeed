@@ -2818,6 +2818,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     swiglu_limit: float,
     shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
     prepared: A4W4PreparedRouting | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Run the dynamic-MXFP4 A4W4 SiLU MoE on N16-bank weights.
 
@@ -2847,9 +2848,13 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             (``prepare_gluon_mxfp4_a4w4_moe_routing_gfx950``), filled by an
             earlier launch (a fused router, whose expert ids are all in
             ``[0, E)``), or None to run the prep launch.
+        out: Contiguous BF16 ``[M, H]`` destination of the finalized output
+            (``do_finalize`` only), such as producer-direct all-reduce
+            memory, or None for a new tensor.
 
     Returns:
-        With ``do_finalize``, the ``[M, H]`` BF16 output: each token's BF16
+        With ``do_finalize``, the ``[M, H]`` BF16 output (``out`` when
+        given): each token's BF16
         route outputs times their weights, summed in FP32 top-k slot order
         and rounded to BF16 once, plus the shared expert's BF16 output (in
         FP32, rounded again). Otherwise ``(route_outputs, route_weights,
@@ -2871,6 +2876,17 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         raise ValueError("A4W4 MoE weights do not match the activation width")
     if shared is not None:
         _check_shared_expert(shared, hidden, inter)
+    if out is not None and (
+        not do_finalize
+        or out.shape != (num_tokens, hidden)
+        or out.dtype != torch.bfloat16
+        or out.device != x.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "A4W4 MoE writes a finalized output only into a contiguous BF16 "
+            "[tokens, hidden] destination"
+        )
     device = x.device
     shape = _MoEShape(
         num_tokens=num_tokens,
@@ -2900,11 +2916,8 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     route_out = torch.empty(
         (shape.num_route_rows, n_chunk), dtype=x.dtype, device=device
     )
-    out = (
-        torch.empty((num_tokens, hidden), dtype=x.dtype, device=device)
-        if do_finalize
-        else None
-    )
+    if do_finalize and out is None:
+        out = torch.empty((num_tokens, hidden), dtype=x.dtype, device=device)
     if num_tokens == 0:
         return out if do_finalize else (route_out, topk_weights, None)
 

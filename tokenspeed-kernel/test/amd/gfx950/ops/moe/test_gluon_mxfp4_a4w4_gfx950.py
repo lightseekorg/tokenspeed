@@ -530,6 +530,62 @@ def test_row_strided_activations_match_contiguous() -> None:
     torch.testing.assert_close(strided, dense, atol=0, rtol=0)
 
 
+# A caller's destination, such as producer-direct all-reduce memory, takes the
+# finalized output in place: 5 rows combine from the decode stages, 1100 from
+# the block stages' column chunks.
+@pytest.mark.parametrize("m", [5, 1100])
+def test_writes_finalized_output_into_destination(m: int) -> None:
+    plan = _plan(None, inter=SHARED_INTER)
+    w = _weights(inter=SHARED_INTER)
+    moe_process_weights(plan, w)
+    x, topk_weights, topk_ids = _routes(m, seed=m)
+    expected = _launch(w, x, topk_weights, topk_ids, shared=_shared_expert(seed=11)[0])
+    assert plan["supports_out"]
+    assert plan["fuse_shared_expert"](plan, w, *_shared_expert(seed=11)[2])
+    out = torch.full_like(expected, float("nan"))
+
+    actual = moe_apply(
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
+        out=out,
+    )
+
+    assert actual is out
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+    def launch(do_finalize: bool, destination: torch.Tensor) -> None:
+        mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            x,
+            w.w13_weight,
+            w.w13_weight_scale,
+            w.w2_weight,
+            w.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+            do_finalize,
+            swiglu_limit=0.0,
+            shared=None,
+            prepared=None,
+            out=destination,
+        )
+
+    # Only a contiguous BF16 [tokens, hidden] destination of a finalized
+    # output is written.
+    transposed = torch.empty(
+        (out.shape[1], out.shape[0]), device="cuda", dtype=out.dtype
+    ).t()
+    for bad in (transposed, out[:, :512], out.float()):
+        with pytest.raises(ValueError, match="destination"):
+            launch(True, bad)
+    with pytest.raises(ValueError, match="destination"):
+        launch(False, out)
+
+
 def test_out_of_range_expert_contributes_zero() -> None:
     w = _weights()
     moe_process_weights(_plan(None), w)
