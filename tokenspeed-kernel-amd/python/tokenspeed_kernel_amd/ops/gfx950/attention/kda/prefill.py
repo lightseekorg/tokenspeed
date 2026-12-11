@@ -69,7 +69,7 @@ import itertools
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -217,13 +217,20 @@ def _conv_tile(
     row_layout: gl.constexpr = gl.SliceLayout(1, rows)
     band = gl.arange(0, NB, layout=gl.SliceLayout(1, row_layout))[:, None]
     col = gl.arange(0, D, layout=gl.SliceLayout(0, row_layout))[None, :]
-    taps_layout: gl.constexpr = gl.BlockedLayout([2, WIDTH], [64, 1], [1, NB], [1, 0])
-    tap_index = gl.arange(0, WIDTH, layout=gl.SliceLayout(0, taps_layout))[None, :]
+    TAP_COLUMNS: gl.constexpr = triton.next_power_of_2(WIDTH)
+    taps_layout: gl.constexpr = gl.BlockedLayout(
+        [2, TAP_COLUMNS], [64, 1], [1, NB], [1, 0]
+    )
+    tap_index = gl.arange(0, TAP_COLUMNS, layout=gl.SliceLayout(0, taps_layout))[
+        None, :
+    ]
     taps = gl.load(
         weight
         + (channel + gl.arange(0, D, layout=gl.SliceLayout(1, taps_layout)))[:, None]
         * weight_strides[0]
-        + tap_index * weight_strides[1]
+        + tap_index * weight_strides[1],
+        mask=tap_index < WIDTH,
+        other=0.0,
     ).to(gl.float32)
     tap = ()
     for j in gl.static_range(WIDTH):

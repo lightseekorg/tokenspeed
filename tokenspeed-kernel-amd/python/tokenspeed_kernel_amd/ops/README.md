@@ -3330,6 +3330,8 @@ state layout of the decode pool.
   convolution by rounding; windows are bit-identical.
   Full chunks after the first load their taps directly from the packed rows
   without masking. First and partial chunks use masked boundary loads.
+  Filter widths from two to five are supported. The weight load masks padded
+  columns for three- and five-tap filters.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
   initial and final states are FP32 `[N, H, V, K]`.
 - Every kernel reads the live bounds from `cu_seqlens` on device: each

@@ -212,6 +212,7 @@ def _conv_reference(
         ),
         pytest.param([1700, 1600], torch.bfloat16, 4, id="time_split"),
         pytest.param([128, 130], torch.bfloat16, 2, id="interior_two_taps"),
+        pytest.param([128, 130], torch.bfloat16, 3, id="interior_three_taps"),
         pytest.param([128, 130], torch.bfloat16, 5, id="interior_five_taps"),
     ],
 )
