@@ -227,7 +227,7 @@ def _recipe(
         if speculative
         else None
     )
-    return recipe_class(
+    recipe_args = dict(
         server_args=SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
@@ -239,7 +239,6 @@ def _recipe(
             mamba_ssm_dtype="float32",
             disaggregation_mode=role,
             enable_qsa_prefill_bf16_scratch=enabled,
-            qwen4_exp_flat_kv=False,
             chunked_prefill_size=chunk,
         ),
         model_config=SimpleNamespace(
@@ -259,6 +258,9 @@ def _recipe(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "0")
+        return recipe_class(**recipe_args)
 
 
 @pytest.mark.parametrize(

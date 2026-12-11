@@ -2600,22 +2600,16 @@ ratio limit through `max_padding_fraction`; the common packer still validates
 field geometry, strides and block-size limits, and the profiled byte budget
 still bounds capacity. Grouping, packing, and allocation are unchanged.
 
-Hybrid recurrent recipes keep their groups balanced instead: every group's page
-spans the whole parent, so a parent is fully used only when every group fills
-the same planes. Both recipes size a plane segment to one SSM state and give an
-attention layer's K and V a segment each, so state pages carry no attention
-planes, and deal state layers round-robin. Qwen3.5 keeps its attention layers
-in one KV group, the full-history group drafters write through, and deals its
-state layers into groups of as many SSM states as that group has segments; a
-draft layer of a target attention layer's K/V bytes fills state segments, any
-other pads the state groups (`recipes/qwen35.py`). Nemotron-H's Mamba2 runs
-are four or five layers long; its recipe splits the attention layers into two
-KV groups (`recipes/mamba2.py`).
-Qwen3.5's state groups leave segments free, so its conv windows pack into them
-and KV pages carry no padding; Nemotron-3 Super's state groups fill every
-segment, so its KV pages pad by their share of the conv planes, about 1.5%.
+Qwen3.5 and Qwen3.8 keep one full-history group for target and draft K/V.
+They distribute state layers round-robin across checkpoint groups. In the
+plane-based layout, each group holds as many SSM states as there are K/V
+fields in the target and byte-matching draft layers (`recipes/qwen35.py`).
+Nemotron-H's Mamba2 runs are four or five layers long, so its recipe splits
+the attention layers into two KV groups and balances their segment-based
+planes against the SSM states (`recipes/mamba2.py`). The convolution planes
+account for about 1.5% padding in Nemotron-3 Super's KV pages.
 
-Qwen4-Exp also reuses the attention planes for PLE and QSA groups. A parent
+The Qwen4-Exp plane-based recipe also reuses attention planes for PLE and QSA groups. A parent
 belongs to one cache group at a time, so these groups do not need separate
 planes reserved in every attention or recurrent-state parent. Compressed QSA
 keeps its exact page stride; PLE and recent QSA state consume the explicit
@@ -2628,24 +2622,32 @@ make one of the engine's pipeline stages hold more bytes: a stage allocates
 every plane its layers' fields touch, so a field on a plane that no other layer
 of its stage uses costs that stage the whole plane.
 
-By default, Qwen4-Exp cache fields share one FlatKV plane per pipeline stage
-(uniform per-view K/V heads, no MXFP8 KV). The complete cache plan gives each
-stage a plane containing only its fields, including independent draft fields
-on the last stage. All stages use the same group packing, block IDs, and
-agreed parent count. The packer computes field offsets, page strides, and
-plane size from the fields on each stage. Capacity uses the local plane size
-and the int32 address limits of all stages.
-All GDN layers form one state group, with each layer's SSM and convolution
-fields together.
+Qwen decoders use FlatKV by default and require uniform K/V head geometry
+within each compute view. The ordinary MHA recipe derives the target and
+draft layout from the target model. Each stage packs its own fields, including
+the independent draft fields on the last stage. All stages use the same group
+packing, block IDs, and agreed parent count. Capacity accounts for the local
+plane bytes and the int32 address limits of all stages. Qwen3 keeps the
+ordinary one-block packing for full-history and sliding-window groups.
+Qwen3.5 derives its GDN checkpoint groups from the target and draft layer
+counts so P/D peers with different attention TP sizes share the same groups.
+Qwen4-Exp combines all GDN layers in one state group with each layer's SSM
+and convolution fields together.
 Qwen3.8-Flash-Next has five groups: full attention, GDN state, PLE, compressed
-QSA and recent QSA. `--no-qwen4-exp-flat-kv` selects the ordinary layout,
-which retains its plane-based GDN grouping.
+QSA and recent QSA. Qwen4-Exp's plane-based layout uses the original GDN
+grouping.
 Each FP4 FlatKV head row packs its E2M1 payload followed by its E4M3 scales.
 The row has a single atom-page ID for the payload and scales. The plane-based
 layout uses token-major K scales and a `v_scale_interleaved` field with four
 consecutive V scale rows per group. The physical field layout determines the
 Host and L3 cache identity. The K/V byte totals include the FP4 scales in
 either layout, and the arena accounts for GDN state storage.
+
+Dense MXFP8 attention with 128-wide heads stores K/V on the shared plane and
+the interleaved scales on a separate scale plane on the same stage. The
+scale plane's per-block stride is smaller by the ratio of the K/V payload to
+its scales. The dense scale view and the K/V view therefore use the same atom
+page IDs. QSA sparse attention requires a K/V format its sparse reader supports.
 
 The recipe derives packing from the fields on each plane. On each stage
 with K/V, the largest local block rounded to a whole aligned K/V block
@@ -2657,12 +2659,11 @@ such as PLE in Qwen3.8-Flash-Next PP2, takes its count from that plane
 alone. A parent still belongs to one group at a time.
 
 The `flatkv_atoms` plane ID (with a stage suffix under PP) selects
-contiguous atom views for K/V and compressed QSA. Native byte-page layouts
-such as DeepSeek V4.1 keep their `flatkv` plane and explicit page strides.
-State, PLE and recent QSA retain raw
-scheduler IDs and explicit page strides. Other padded K/V fields, including
-sink-enabled SWA, retain page-indexed views with ordinary kernel-subpage
-translation. Padding alone never selects FlatKV.
+contiguous atom views for full-history K/V, paged MHA windows, and compressed
+QSA. State, PLE and recent QSA retain scheduler IDs and explicit strides.
+Native byte-page layouts such as DeepSeek V4.1 keep their `flatkv` plane and
+explicit page strides. Padded K/V on ordinary planes retains page-indexed views
+and ordinary kernel-subpage translation.
 
 For a full-history field page stride `S`, kernel page payload `B`, and
 scheduler block `b` containing kernel subpage `j`, the router emits atom page
@@ -2694,9 +2695,7 @@ limit on its selected full-KV rows. The binder checks that read limit for
 the QSA view.
 
 L3 compatibility follows the cache layout signature, including field strides,
-payloads and group packing. The FlatKV flag is not a separate KV-producer
-option, so toggling it on a model whose layout is unchanged preserves its L3
-namespace.
+payloads and group packing.
 
 A single plane removes plane-specific holes when a parent belongs to a
 smaller group. It does not compress useful KV data: when the ordinary layout

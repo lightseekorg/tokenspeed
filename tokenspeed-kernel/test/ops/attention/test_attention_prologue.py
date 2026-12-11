@@ -219,6 +219,58 @@ def test_triton_rounds_once(
     )
 
 
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [BF16, torch.float16])
+@pytest.mark.parametrize("return_kv", [False, True])
+def test_fused_norm_rope_is_batch_invariant(head_dim, dtype, return_kv):
+    """Q/K and cache bytes stay identical across both launch-tile boundaries."""
+    hq, hkv = 32, 8
+    inv_freq = 1.0 / (
+        1000000 ** (torch.arange(0, head_dim, 2, device="cuda").float() / head_dim)
+    )
+    angles = torch.arange(512, device="cuda").float()[:, None] * inv_freq[None, :]
+    table = torch.cat((angles.cos(), angles.sin()), dim=-1).contiguous()
+    positions = torch.arange(512, device="cuda") % 8 + 256
+    for seed in range(8):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        inputs = torch.randn(
+            512,
+            (hq + 2 * hkv) * head_dim,
+            device="cuda",
+            dtype=dtype,
+            generator=generator,
+        )
+        weights = [
+            torch.randn(head_dim, device="cuda", dtype=dtype, generator=generator) * 0.1
+            + 1
+            for _ in range(2)
+        ]
+        norm = HeadNorm(
+            *weights, 0.0, 1e-6, round_before_rope=False, batch_invariant=True
+        )
+        reference = None
+        for tokens in (8, 64, 72, 256, 512):
+            actual = run_gqa(
+                "triton",
+                inputs[:tokens],
+                hq,
+                hkv,
+                head_dim,
+                norm=norm,
+                rotary=Rotary(table, positions[:tokens], RopeStyle.NEOX, None),
+                fmt=KVCacheFormat.NATIVE,
+                return_kv=return_kv,
+                slots=torch.arange(tokens, device="cuda"),
+                total=tokens,
+            )
+            leading = [value[:8].clone() for value in actual]
+            if reference is None:
+                reference = leading
+            else:
+                for produced, expected in zip(leading, reference):
+                    assert bytes_equal(produced, expected), (seed, tokens)
+
+
 @pytest.mark.parametrize("solution", [None, "composite", "triton"])
 @pytest.mark.parametrize("tokens", [1, 17])
 def test_required_norm_rounding_matches_bf16_norm_then_rope(solution, tokens):
@@ -374,7 +426,9 @@ def test_a_zero_offset_keeps_negative_zero_weights(solution):
         q.clone(),
         k.clone(),
         v,
-        norm=HeadNorm(weight, weight, 0.0, 1e-6, round_before_rope=False),
+        norm=HeadNorm(
+            weight, weight, 0.0, 1e-6, round_before_rope=False, batch_invariant=False
+        ),
         rotary=None,
         cache=HeadKVCache(k_cache, v_cache, None, slots(tokens, 8, seed=61)),
         query_dtype=q.dtype,

@@ -227,17 +227,18 @@ def test_an_overlapped_decode_reserves_the_next_verify_window_too():
     assert _used_pages(scheduler) == 2 + 3 * 4
 
 
-@pytest.mark.parametrize("max_new_tokens", [0, 3])
+@pytest.mark.parametrize(
+    "max_new_tokens,total_pages,free_pages", [(0, 7, 0), (3, 11, 1), (4, 11, 0)]
+)
 def test_a_pool_sized_to_the_admission_limit_runs_the_first_decode(
-    max_new_tokens: int,
+    max_new_tokens: int, total_pages: int, free_pages: int
 ):
-    """Admission validates the prompt plus max(max_new_tokens, N): a budget
-    ending inside the verify window holds only that window, and an undeclared
-    one reserves no draft window, so either decodes in a pool of exactly that size."""
-    # Page 0 is the allocator's: six usable pages hold the prompt and one window.
-    scheduler = _speculative_scheduler(4, 0, max_new_tokens, total_pages=7)
+    """A declared budget pays for the full draft window at admission."""
+    # Page zero is reserved. A three-token budget caps the draft anchor at
+    # position 5, one position before the end of the verify window.
+    scheduler = _speculative_scheduler(4, 0, max_new_tokens, total_pages=total_pages)
     assert _request_ids_in_plan(scheduler.next_execution_plan()) == {"r"}
-    assert scheduler.cache_group_available_pages("swa") == 0
+    assert scheduler.cache_group_available_pages("swa") == free_pages
 
 
 def test_overlap_schedule_depth_defaults_to_zero_and_rejects_deeper_pipeline():

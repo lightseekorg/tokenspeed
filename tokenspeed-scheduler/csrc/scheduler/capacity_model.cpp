@@ -124,9 +124,15 @@ std::int64_t CapacityModel::copyInReserveBlocks(std::size_t group_index) const {
 }
 
 std::vector<std::int64_t> CapacityModel::SingleRequestGroupPages(std::int32_t token_limit) const {
+    return singleRequestGroupPages(token_limit, DraftWindowTokens(config_));
+}
+
+std::vector<std::int64_t> CapacityModel::singleRequestGroupPages(std::int32_t token_limit,
+                                                                 std::int64_t draft_window_tokens) const {
     _assert(token_limit >= 0, "single-request token limit must be non-negative");
     const std::int64_t decode_width = decodeWidth();
-    const std::int64_t protected_tokens = protectedTokens();
+    // Include the full final draft block, as in the concurrent bound.
+    const std::int64_t protected_tokens = protectedTokens() + (token_limit > 0 ? draft_window_tokens : 0);
     // The largest accepted prompt must still leave the first decode/MTP
     // reservation inside token_limit.
     const std::int64_t max_prompt_tokens =
@@ -272,11 +278,20 @@ std::int32_t CapacityModel::MaxRequestTokenLimit(const SchedulerConfig& config) 
 }
 
 std::int32_t CapacityModel::MaxSingleRequestTokens(std::int64_t usable_lcm_blocks) const {
+    return maxSingleRequestTokens(usable_lcm_blocks, DraftWindowTokens(config_));
+}
+
+std::int32_t CapacityModel::MaxUnbudgetedRequestTokens(std::int64_t usable_lcm_blocks) const {
+    return maxSingleRequestTokens(usable_lcm_blocks, 0);
+}
+
+std::int32_t CapacityModel::maxSingleRequestTokens(std::int64_t usable_lcm_blocks,
+                                                   std::int64_t draft_window_tokens) const {
     std::int64_t low = 0;
     std::int64_t high = MaxRequestTokenLimit(config_);
     while (low < high) {
         const std::int64_t candidate = low + (high - low + 1) / 2;
-        const auto pages = SingleRequestGroupPages(static_cast<std::int32_t>(candidate));
+        const auto pages = singleRequestGroupPages(static_cast<std::int32_t>(candidate), draft_window_tokens);
         bool independent_fits = true;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const auto& group = config_.cache_groups[i];
