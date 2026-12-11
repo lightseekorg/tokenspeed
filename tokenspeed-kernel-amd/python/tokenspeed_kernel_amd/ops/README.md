@@ -3557,6 +3557,11 @@ This avoids overwriting shared memory between those weight tiles. The final
 chunk masks missing columns. Weight scales still apply to each 128-column
 partial result in order, before the route weight and BF16 output rounding.
 
+For fully local eight-route batches of five to eight tokens at local
+intermediate size 512 and hidden size 4096, the small down projection reads
+route IDs in the MFMA layout and converts them for activation and output.
+The row count and padded route capacity remain runtime kernel arguments.
+
 ### gfx950 block-FP8 expert dequantization
 
 `gluon_fp8_block_dequantize` expands E4M3 experts `[E, N, K]` with one FP32

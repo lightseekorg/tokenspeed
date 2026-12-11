@@ -145,6 +145,7 @@ def _whole_call_kernels() -> tuple[object, ...]:
         (4, 1, 0, 512, "warp", False),
         (5, 1, 0, 512, "small", False),
         (8, 1, 0, 512, "small", False),
+        (9, 1, 0, 512, "small", False),
         # The first and the last EP4 rank both at two rows; elsewhere one.
         (1, 4, 3, 2048, "small", False),
         (2, 4, 0, 2048, "small", False),
@@ -353,6 +354,51 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
                         ),
                     )
             record_property(f"{label}_passed", True)
+
+
+def test_packed_stage2_reuses_warmed_row_groups(
+    record_property: Callable[[str, float], None],
+) -> None:
+    from test_gluon_fp8_packed_small import _assert_numerics, _fixture
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_small import (
+        gluon_fp8_packed_small_stage2_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+    from utils import assert_no_triton_compile
+
+    x, w13, w2, s13, s2, ids, weights = _fixture(10, 1, 0, False, 4096, 512)
+    expected, _ = fp8_block_scaled_moe_routes(
+        x,
+        w13,
+        w2,
+        s13,
+        s2,
+        ids,
+        weights,
+        first_expert=0,
+        limit=7.0,
+        quantized_activations=True,
+    )
+    module = _PackedModule(
+        pack_fp8_weight_n16k32(w13),
+        pack_fp8_weight_n16k32(w2),
+        s13,
+        s2,
+        0,
+        w13.shape[0],
+    )
+
+    def run(rows: int) -> torch.Tensor:
+        return _run_packed(x[:rows], module, weights[:rows], ids[:rows])
+
+    # Prewarm both branches. Rows and padding stay runtime values within them.
+    for rows in (5, 9):
+        run(rows)
+    with assert_no_triton_compile(gluon_fp8_packed_small_stage2_gfx950):
+        for rows in (6, 7, 8, 10):
+            _assert_numerics(run(rows), expected[:rows], record_property)
 
 
 def test_shared_activation_quantizer_row_count_does_not_recompile_gfx950() -> None:

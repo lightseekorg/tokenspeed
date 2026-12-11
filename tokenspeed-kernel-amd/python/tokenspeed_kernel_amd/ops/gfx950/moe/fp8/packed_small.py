@@ -693,6 +693,7 @@ def gluon_fp8_packed_small_stage2_gfx950(
     K: gl.constexpr,
     N: gl.constexpr,
     TOPK: gl.constexpr,
+    REUSE_ROUTE_IDS: gl.constexpr = False,
 ):
     BLOCK_M: gl.constexpr = 16
     BLOCK_N: gl.constexpr = 128
@@ -719,8 +720,13 @@ def gluon_fp8_packed_small_stage2_gfx950(
     shared_a: gl.constexpr = gl.SwizzledSharedLayout(16, 2, 8, [1, 0])
     a_smem = gl.allocate_shared_memory(gl.uint8, [BLOCK_M, CHUNK_K], shared_a)
 
-    rows_a = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, load_a))
-    ids_a = gl.load(sorted_ids_ptr + rows_a, rows_a < em, other=num_tokens)
+    if REUSE_ROUTE_IDS:
+        rows_m = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
+        ids_m = gl.load(sorted_ids_ptr + rows_m, rows_m < em, other=num_tokens)
+        ids_a = gl.convert_layout(ids_m, gl.SliceLayout(1, load_a))
+    else:
+        rows_a = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, load_a))
+        ids_a = gl.load(sorted_ids_ptr + rows_a, rows_a < em, other=num_tokens)
     tokens_a = ids_a & 0xFFFFFF
     slots_a = ids_a >> 24
     valid_a = tokens_a < num_tokens
@@ -732,8 +738,9 @@ def gluon_fp8_packed_small_stage2_gfx950(
     packed_offsets = gl.multiple_of(packed_offsets, 16)
     weight_base = gl.multiple_of(w_ptr + expert.to(gl.int64) * (N * K), 16)
 
-    rows_m = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
-    ids_m = gl.load(sorted_ids_ptr + rows_m, rows_m < em, other=num_tokens)
+    if not REUSE_ROUTE_IDS:
+        rows_m = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
+        ids_m = gl.load(sorted_ids_ptr + rows_m, rows_m < em, other=num_tokens)
     tokens_m = ids_m & 0xFFFFFF
     slots_m = ids_m >> 24
     valid_m = tokens_m < num_tokens
@@ -799,9 +806,14 @@ def gluon_fp8_packed_small_stage2_gfx950(
     value = acc * route_weight[:, None]
     out_layout: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [1, 4], [1, 0])
     value = gl.convert_layout(value, out_layout).to(gl.bfloat16)
-    out_rows = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, out_layout))
-    out_ids = gl.load(sorted_ids_ptr + out_rows, out_rows < em, other=num_tokens)
-    out_tokens = out_ids & 0xFFFFFF
+    if REUSE_ROUTE_IDS:
+        out_tokens = gl.convert_layout(tokens_m, gl.SliceLayout(1, out_layout))
+    else:
+        out_rows = pid_m * BLOCK_M + gl.arange(
+            0, BLOCK_M, gl.SliceLayout(1, out_layout)
+        )
+        out_ids = gl.load(sorted_ids_ptr + out_rows, out_rows < em, other=num_tokens)
+        out_tokens = out_ids & 0xFFFFFF
     out_cols = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, out_layout))
     gl.amd.cdna4.buffer_atomic_add(
         out_ptr,

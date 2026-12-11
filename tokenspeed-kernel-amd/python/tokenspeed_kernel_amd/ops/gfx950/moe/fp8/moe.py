@@ -288,7 +288,16 @@ def launch_gluon_fp8_packed_moe_gfx950(
         )
 
         stage2 = gluon_fp8_packed_small_stage2_gfx950
-        stage2_options = {}
+        # Reuse the MFMA-owned IDs on the small fully local GLM-5.3 tiles.
+        stage2_options = {
+            "REUSE_ROUTE_IDS": (
+                5 <= num_tokens <= 8
+                and intermediate_size == 512
+                and hidden_size == 4096
+                and topk == 8
+                and num_experts == num_experts_total
+            ),
+        }
     stage2[(triton.cdiv(em, block_m) * (hidden_size // 128),)](
         inter_fp8.view(torch.uint8),
         inter_scales,
