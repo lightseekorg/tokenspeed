@@ -2139,7 +2139,9 @@ The persistent radix kernel for long homogeneous rows takes its group count
 per row and its row-metadata alignment at run time. Startup warmup
 (`warm_variants`) compiles the scorer tiles, the sampled kernel when the top-k
 allows it and every one-workgroup prefill plan at both residencies, and the
-persistent kernel, so serving batches compile none of them.
+persistent kernel, so serving batches compile none of them. The logical top-k
+(`gluon_dsa_logical_topk_gfx950`) takes the same `warm_variants`; KPool
+prefill selection passes it under kernel warmup.
 
 ### gfx950 DCP candidate merge
 
