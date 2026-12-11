@@ -123,7 +123,9 @@ def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
     )
 
 
-# Every pair of top-k, block selection (none or 17 blocks) and head count.
+# Every pair of top-k, block selection (none or 17 blocks) and head count, and
+# a top-k below the block count: on gfx950 the rows are then selected within the
+# selected blocks (24 blocks, 192 of the 256 columns).
 @pytest.mark.parametrize(
     ("topk", "candidate_topk", "heads"),
     [
@@ -131,6 +133,7 @@ def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
         pytest.param(65, 0, 8, id="65-0-8"),
         pytest.param(512, 0, 1, id="512-0-1"),
         pytest.param(512, 17, 8, id="512-17-8"),
+        pytest.param(16, 24, 8, id="16-24-8"),
     ],
 )
 def test_index_topk_full_and_reindex_gluon(
