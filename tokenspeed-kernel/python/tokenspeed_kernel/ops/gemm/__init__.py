@@ -114,6 +114,7 @@ __all__ = [
     "mv",
     "MV_FP8_WEIGHT_MAX_M",
     "mv_fp8_weight",
+    "mv_fp8_weight_supported",
     "mv_rmsnorm",
     "mv_rmsnorm_supported",
     "mv_rmsnorm_gated_sigmoid",
@@ -2454,6 +2455,49 @@ def mv_fp8_weight(
         traits={"m": m, "n": n, "k": k},
     )
     return kernel(x, weight, weight_scale, out)
+
+
+def mv_fp8_weight_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Return whether a dedicated kernel serves :func:`mv_fp8_weight` for
+    ``x``'s rows in one launch.
+
+    Past ``MV_FP8_WEIGHT_MAX_M`` rows the operation re-reads the weight for
+    every chunk of rows: on gfx950 the ``[M, 5120] x [5120, 248320]`` head
+    projection took 342 us at 32 rows and 572 us at 33, against 482-485 us for
+    the BF16 GEMM. Platforms without a dedicated kernel run the portable Torch
+    reference, which upcasts the weight in chunks. A caller that also holds a
+    16-bit copy of the weight projects through the FP8 one only where this
+    holds. Under a kernel override it never holds, as for :func:`mv_rmsnorm`.
+
+    Args:
+        x: ``[M, K]`` 16-bit activations.
+        weight: ``[N, K]`` ``float8_e4m3fn`` weight.
+
+    Returns:
+        ``True`` when 1 to ``MV_FP8_WEIGHT_MAX_M`` rows select a kernel
+        registered at ``Priority.SPECIALIZED`` or above.
+    """
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or weight.ndim != 2
+        or weight.dtype != torch.float8_e4m3fn
+        or weight.shape[1] != x.shape[1]
+        or not 1 <= x.shape[0] <= MV_FP8_WEIGHT_MAX_M
+        or resolve_kernel_override("gemm", "mv_fp8_weight", None) is not None
+    ):
+        return False
+    m, k = x.shape
+    kernel = select_kernel(
+        "gemm",
+        "mv_fp8_weight",
+        mv_fp8_weight_signature(x.dtype),
+        traits={"m": m, "n": weight.shape[0], "k": k},
+    )
+    return (
+        KernelRegistry.get().get_by_name(kernel.name).priority >= Priority.SPECIALIZED
+    )
 
 
 def _select_mv_weightless_rmsnorm_gated_sigmoid(

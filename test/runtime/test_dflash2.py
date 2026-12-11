@@ -391,17 +391,30 @@ def test_candidate_unary_logits_are_promoted_to_fp32() -> None:
     )
 
 
-def _fp8_head_drafter(fp8_source, lm_head, *, vocab, softcap, scale, top_k, rows):
+def _fp8_head_drafter(
+    fp8_source,
+    lm_head,
+    *,
+    vocab,
+    softcap,
+    scale,
+    top_k,
+    rows,
+    fp8=True,
+    tp_rank=0,
+    tp_size=1,
+):
     """A wired DFlash2 drafter scoring through ``lm_head`` for a target whose
-    head is ``fp8_source``, its draft holding the fp8_weight_only copy of that
-    head (single-rank heads)."""
+    head is ``fp8_source``. With ``fp8`` the draft is built with
+    fp8_weight_only and holds the FP8 copy of that head; ``tp_rank`` of
+    ``tp_size`` places the heads' vocabulary shard."""
     from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
         Fp8WeightOnlyConfig,
     )
 
     draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
     torch.nn.Module.__init__(draft)
-    draft.quant_config = Fp8WeightOnlyConfig()
+    draft.quant_config = Fp8WeightOnlyConfig() if fp8 else None
     draft.fp8_head = None
     target = torch.nn.Module()
     target.lm_head = fp8_source
@@ -420,8 +433,8 @@ def _fp8_head_drafter(fp8_source, lm_head, *, vocab, softcap, scale, top_k, rows
     drafter.input_buffers = SimpleNamespace(max_bs=1)
     drafter.lm_head = lm_head
     drafter.logits_processor = SimpleNamespace(
-        tp_rank=0, tp_size=1, tp_group=None, skip_all_gather=False, attn_tp_size=1,
-        dp_lm_head_tp=False,
+        tp_rank=tp_rank, tp_size=tp_size, tp_group=tuple(range(tp_size)),
+        skip_all_gather=False, attn_tp_size=1, dp_lm_head_tp=False,
     )  # fmt: skip
     with mock.patch("tokenspeed.runtime.execution.drafter.dflash2.DFlash.wire_target"):
         drafter.wire_target(SimpleNamespace(lm_head=fp8_source))
@@ -461,19 +474,34 @@ def _assert_candidates_match(candidate_ids, unary_logits, reference, top_k):
     )
 
 
+_SUPPORTED = "tokenspeed.runtime.execution.drafter.dflash2.mv_fp8_weight_supported"
+
+
+def _served_by_a_dedicated_fp8_gemv(hidden, weight):
+    """The dedicated FP8 GEMV where this platform has one (gfx950); elsewhere a
+    stand-in for it, so the copy's projection is checked on every platform
+    (the portable reference then computes it)."""
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.ops.gemm import mv_fp8_weight_supported
+
+    if mv_fp8_weight_supported(hidden, weight):
+        return nullcontext()
+    return mock.patch(_SUPPORTED, return_value=True)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 GEMV runs on the GPU")
-@pytest.mark.parametrize("rows", [7, 40], ids=["one_gemv", "row_chunks"])
 @pytest.mark.parametrize("vocab", [320, 300], ids=["unpadded", "padded"])
 @pytest.mark.parametrize("softcap", [0.0, 1.0], ids=["no_softcap", "softcap"])
 def test_replicated_candidates_project_through_the_fp8_head_copy(
-    rows: int, vocab: int, softcap: float
+    vocab: int, softcap: float
 ) -> None:
     """Without the vocabulary-parallel top-k (one rank), a draft built with
-    fp8_weight_only scores its candidates through its FP8 head copy, scaled
-    and softcapped like the 16-bit head's logits. Past 32 rows the FP8 GEMV
-    runs in row chunks. At one rank the padded vocabulary only checks that the
-    copy covers the head: its padding columns are sliced off either way."""
-    hidden_size, top_k, scale = 64, 4, 1.25
+    fp8_weight_only scores the rows a dedicated FP8 GEMV serves through its
+    FP8 head copy, scaled and softcapped like the 16-bit head's logits. At one
+    rank the padded vocabulary only checks that the copy covers the head: its
+    padding columns are sliced off either way."""
+    hidden_size, top_k, scale, rows = 64, 4, 1.25, 7
     gen = torch.Generator(device="cuda").manual_seed(3)
     head = _random_head(vocab, hidden_size, gen)
     drafter = _fp8_head_drafter(
@@ -486,7 +514,8 @@ def test_replicated_candidates_project_through_the_fp8_head_copy(
         head.weight.zero_()
     hidden = torch.randn(rows, hidden_size, device="cuda", generator=gen).bfloat16()
 
-    candidate_ids, unary_logits = drafter._compute_candidates(hidden)
+    with _served_by_a_dedicated_fp8_gemv(hidden, weight):
+        candidate_ids, unary_logits = drafter._compute_candidates(hidden)
 
     # FP32 reference over the dequantized copy, scaled then softcapped.
     logits = (
@@ -533,6 +562,117 @@ def test_a_head_with_added_tokens_keeps_the_16bit_projection() -> None:
     candidate_ids, unary_logits = drafter._compute_candidates(hidden)
 
     logits = (hidden.float() @ head.weight[:vocab].float().T) * scale
+    _assert_candidates_match(candidate_ids, unary_logits, logits, top_k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 GEMV runs on the GPU")
+@pytest.mark.parametrize(
+    "rows,supported",
+    [(40, None), (7, False)],
+    ids=["past_one_launch", "no_shape_tuned_kernel"],
+)
+def test_rows_no_shape_tuned_fp8_gemv_serves_keep_the_16bit_projection(
+    rows: int, supported: bool | None
+) -> None:
+    """Rows past one FP8 GEMV launch (any platform), and rows no dedicated FP8
+    GEMV serves (a platform without one), score through the 16-bit head even
+    with the copy held. The copy is zeroed, so scoring through it would fail
+    the match."""
+    hidden_size, top_k, scale, vocab = 64, 4, 1.25, 320
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    head = _random_head(vocab, hidden_size, gen)
+    drafter = _fp8_head_drafter(
+        head, head, vocab=vocab, softcap=0.0, scale=scale, top_k=top_k, rows=rows
+    )
+    assert drafter.candidates_use_fp8_head
+    with torch.no_grad():
+        drafter.model.fp8_head[1].zero_()
+    hidden = torch.randn(rows, hidden_size, device="cuda", generator=gen).bfloat16()
+
+    if supported is None:
+        candidate_ids, unary_logits = drafter._compute_candidates(hidden)
+    else:
+        with mock.patch(_SUPPORTED, return_value=supported):
+            candidate_ids, unary_logits = drafter._compute_candidates(hidden)
+
+    logits = (hidden.float() @ head.weight.float().T) * scale
+    _assert_candidates_match(candidate_ids, unary_logits, logits, top_k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 GEMV runs on the GPU")
+def test_a_draft_without_fp8_weight_only_scores_through_the_16bit_head() -> None:
+    """Without fp8_weight_only the draft holds no copy, so the 16-bit head
+    scores the candidates."""
+    hidden_size, top_k, scale, vocab = 64, 4, 1.25, 320
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    head = _random_head(vocab, hidden_size, gen)
+    drafter = _fp8_head_drafter(
+        head, head, vocab=vocab, softcap=0.0, scale=scale, top_k=top_k, rows=7,
+        fp8=False,
+    )  # fmt: skip
+    assert drafter.model.fp8_head is None
+    assert not drafter.candidates_use_fp8_head
+    hidden = torch.randn(7, hidden_size, device="cuda", generator=gen).bfloat16()
+
+    candidate_ids, unary_logits = drafter._compute_candidates(hidden)
+
+    logits = (hidden.float() @ head.weight.float().T) * scale
+    _assert_candidates_match(candidate_ids, unary_logits, logits, top_k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 GEMV runs on the GPU")
+def test_a_padded_two_way_shard_gathers_the_fp8_logits_at_the_16bit_width() -> None:
+    """Two ranks with a padded vocabulary turn the vocabulary-parallel top-k
+    off, so the processor all-gathers each rank's FP8 logits. This is the last
+    rank, whose shard holds the padding: its logits must come back at the
+    16-bit head's padded width, the width every rank gathers, for the
+    vocabulary to land at its token ids. A hand-computed peer stands in for
+    rank 0 behind an all-gather that, like the collective, takes equal-width
+    shards in rank order."""
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    hidden_size, top_k, scale, vocab, rows = 64, 4, 1.25, 300, 7
+    gen = torch.Generator(device="cuda").manual_seed(15)
+    whole = (torch.randn(vocab, hidden_size, device="cuda", generator=gen) * 0.05).to(
+        torch.bfloat16
+    )
+    head = ParallelLMHead(
+        vocab, hidden_size, params_dtype=torch.bfloat16, tp_rank=1, tp_size=2,
+        tp_group=(0, 1),
+    ).cuda()  # fmt: skip
+    shard = head.shard_indices
+    start, real = int(shard.org_vocab_start_index), int(shard.num_org_elements)
+    width = int(head.weight.shape[0])
+    assert start + real == vocab and real < width
+    with torch.no_grad():
+        head.weight.zero_()
+        head.weight[:real].copy_(whole[start:])
+    drafter = _fp8_head_drafter(
+        head, head, vocab=vocab, softcap=0.0, scale=scale, top_k=top_k, rows=rows,
+        tp_rank=1, tp_size=2,
+    )  # fmt: skip
+    assert drafter.candidates_use_fp8_head
+    weight, weight_scale = drafter.model.fp8_head
+    hidden = torch.randn(rows, hidden_size, device="cuda", generator=gen).bfloat16()
+    # Each rank scales its own shard before the gather.
+    peer = (hidden.float() @ whole[:start].float().T * scale).to(torch.bfloat16)
+    assert peer.shape[1] == width
+
+    def gather(processor, logits, lm_head, *, require_full_vocab):
+        assert logits.shape[1] == peer.shape[1], "unequal shards in the gather"
+        return torch.cat([peer, logits], dim=1)
+
+    with (
+        _served_by_a_dedicated_fp8_gemv(hidden, weight),
+        mock.patch.object(
+            LogitsProcessor, "_gather_vocab_logits", autospec=True, side_effect=gather
+        ),
+    ):
+        candidate_ids, unary_logits = drafter._compute_candidates(hidden)
+
+    copy = hidden.float() @ (weight.float() * weight_scale.float()[:, None]).T
+    logits = torch.cat([peer.float(), copy * scale], dim=1)
     _assert_candidates_match(candidate_ids, unary_logits, logits, top_k)
 
 
