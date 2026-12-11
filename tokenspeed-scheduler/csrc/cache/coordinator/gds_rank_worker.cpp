@@ -164,15 +164,31 @@ struct GdsRankWorker::MirrorState {
     double host_watermark{0.0};
 
     explicit MirrorState(const GdsRankConfig& config) : cfg{config} {
+        _assert(cfg.group_is_state.size() == cfg.num_groups, "GdsRankConfig::group_is_state size mismatch");
+        _assert(cfg.group_is_prefix_closed.size() == cfg.num_groups,
+                "GdsRankConfig::group_is_prefix_closed size mismatch");
+        _assert(cfg.group_is_sliding.size() == cfg.num_groups, "GdsRankConfig::group_is_sliding size mismatch");
+        _assert(cfg.group_is_replayable.size() == cfg.num_groups, "GdsRankConfig::group_is_replayable size mismatch");
+        _assert(cfg.group_sliding_window.size() == cfg.num_groups, "GdsRankConfig::group_sliding_window size mismatch");
+        _assert(cfg.group_sink_blocks.size() == cfg.num_groups, "GdsRankConfig::group_sink_blocks size mismatch");
+        _assert(cfg.group_blocks_per_boundary.size() == cfg.num_groups,
+                "GdsRankConfig::group_blocks_per_boundary size mismatch");
+        _assert(cfg.group_block_granularity.size() == cfg.num_groups,
+                "GdsRankConfig::group_block_granularity size mismatch");
+        _assert(cfg.device_group_weights.size() == cfg.num_groups, "GdsRankConfig::device_group_weights size mismatch");
+        if (cfg.has_host_tier) {
+            _assert(cfg.host_group_weights.size() == cfg.num_groups, "GdsRankConfig::host_group_weights size mismatch");
+            _assert(cfg.host_group_packing.size() == cfg.num_groups, "GdsRankConfig::host_group_packing size mismatch");
+        }
         bnodes.emplace_back();  // sentinel 0
         ckpts.emplace_back();   // sentinel 0
         for (std::size_t g = 0; g < cfg.num_groups; ++g) {
             if (cfg.group_is_prefix_closed[g]) {
                 closed_blocks_per_page += cfg.group_blocks_per_boundary[g];
             }
-            if (g < cfg.group_is_sliding.size() && cfg.group_is_sliding[g] &&
-                (g >= cfg.group_is_replayable.size() || !cfg.group_is_replayable[g]) &&
-                g < cfg.group_sliding_window.size() && cfg.group_sliding_window[g] > 0) {
+            if (cfg.group_is_sliding[g] && !cfg.group_is_replayable[g]) {
+                _assert(cfg.group_sliding_window[g] > 0,
+                        "non-replayable sliding-window group requires positive sliding_window");
                 active_swa_groups.push_back(static_cast<std::uint32_t>(g));
             }
         }
@@ -190,7 +206,7 @@ struct GdsRankWorker::MirrorState {
         for (std::size_t g = 0; g < cfg.num_groups; ++g) {
             if (!cfg.group_is_prefix_closed[g]) continue;
             const std::int32_t bg = cfg.group_block_granularity[g];
-            total += (tail_tokens + bg - 1) / bg;
+            total += CeilDiv(tail_tokens, bg);
         }
         return total;
     }
@@ -847,7 +863,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
         swa_sink_last_missing_disk.assign(num_swa, std::vector<std::int32_t>(nb, -1));
         for (std::size_t s = 0; s < num_swa; ++s) {
             const std::uint32_t g = m.active_swa_groups[s];
-            const std::int32_t sink_blocks = g < cfg.group_sink_blocks.size() ? cfg.group_sink_blocks[g] : 0;
+            const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
             swa_sink_first_missing_dev[s].assign(nb, sink_blocks);
         }
     }
@@ -912,8 +928,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                         const std::uint32_t g = m.active_swa_groups[s];
                         const std::int32_t grain = cfg.group_block_granularity[g];
                         const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
-                        const std::int32_t sink_blocks =
-                            g < cfg.group_sink_blocks.size() ? cfg.group_sink_blocks[g] : 0;
+                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
                         const std::int32_t base_block = page_start / grain;
 
                         std::int32_t last_dev = (p == kInvalidId) ? -1 : swa_last_missing_dev[s][p];
@@ -1021,8 +1036,8 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                 const std::int32_t grain = cfg.group_block_granularity[g];
                 const std::int32_t per_page = cfg.group_blocks_per_boundary[g];
                 const std::int32_t W = cfg.group_sliding_window[g];
-                const std::int32_t sink_blocks = g < cfg.group_sink_blocks.size() ? cfg.group_sink_blocks[g] : 0;
-                const std::int32_t past_end = (tokens + grain - 1) / grain;
+                const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+                const std::int32_t past_end = CeilDiv(tokens, grain);
                 const std::int32_t first_row = std::max(0, tokens - W + 1);
                 const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
                 const std::int32_t win_end = past_end;
@@ -1074,7 +1089,7 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                     const std::int32_t grain = cfg.group_block_granularity[g];
                     const std::int32_t W = cfg.group_sliding_window[g];
                     const std::int32_t first_off = std::max(0, tail - W + 1) / grain;
-                    const std::int32_t end_off = (tail + grain - 1) / grain;
+                    const std::int32_t end_off = CeilDiv(tail, grain);
                     for (std::int32_t off = first_off; off < end_off; ++off) {
                         if ((m.blockMask(c.bnode_id, g, off) & tier_mask) == 0) return false;
                     }
@@ -1105,9 +1120,8 @@ std::shared_ptr<const GdsRankSnapshot> GdsRankWorker::buildSnapshot(std::uint64_
                         const std::uint32_t g = m.active_swa_groups[s];
                         const std::int32_t grain = cfg.group_block_granularity[g];
                         const std::int32_t W = cfg.group_sliding_window[g];
-                        const std::int32_t sink_blocks =
-                            g < cfg.group_sink_blocks.size() ? cfg.group_sink_blocks[g] : 0;
-                        const std::int32_t past_end = (tokens + grain - 1) / grain;
+                        const std::int32_t sink_blocks = cfg.group_sink_blocks[g];
+                        const std::int32_t past_end = CeilDiv(tokens, grain);
                         const std::int32_t first_row = std::max(0, tokens - W + 1);
                         const std::int32_t win_first = (first_row >= tokens) ? past_end : (first_row / grain);
                         const std::int32_t win_end = past_end;

@@ -1004,5 +1004,76 @@ TEST(GdsAsyncRankerTest, ParentDevicePagesWriteBackAfterChildMovedToHostInEarlie
     EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
 }
 
+TEST(GdsAsyncRankerTest, SlidingWindowSinkBlockRouteAvailabilityAndHostUsage) {
+    // 1 Full KV group (group 0) + 1 non-replayable SWA group with attention sink (group 1,
+    // window = 2 pages = 8 tokens, sink_tokens = 4 -> KeptHeadBlocks() == 1 at page 0)
+    // + 1 State group (group 2).
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage},
+        {.attn_kind = AttnKind::kSlidingWindow,
+         .sliding_window = 2 * kPage,
+         .sink_tokens = kPage,
+         .cache_blocks_per_lcm_block = 1,
+         .block_granularity = kPage},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    BlockPool device{64, {1, 1, 1}};
+    BlockPool host{64, {1, 1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+
+    // Publish 4-page chain (16 tokens): active SWA window covers pages 2-3, sink covers page 0 (below win_first).
+    const auto chain = TestChain::Make(200, 4);
+    PublishChain(cache, chain);
+    for (const auto& h : chain.hashes) {
+        for (std::uint32_t g : {0u, 1u}) {
+            auto blk = host.AcquireBlock(g);
+            cache.Host().CacheHostBlock(blk, CacheKey{.group_id = g, .content_hash = ContentHash{h}}, std::nullopt);
+        }
+    }
+    {
+        auto blk = host.AcquireBlock(2);
+        cache.Host().CacheHostBlock(blk, CacheKey{.group_id = 2, .content_hash = chain.Hash()}, std::nullopt);
+    }
+
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    // Case A: Evict the SWA sink block (group 1, page 0, strictly below win_first) from Device ONLY.
+    // The trailing window (pages 2-3), Full KV, and State remain on Device, while page 0 is still on Host.
+    // swa_sink_first_missing_dev must lower split to 0, clearing device_ready while keeping available == true!
+    const auto swa_dev_sink =
+        store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = ContentHash{chain.hashes[0]}});
+    ASSERT_TRUE(swa_dev_sink.has_value());
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *swa_dev_sink));
+
+    auto snap_a = store.GdsRanker()->SyncAndSnapshot();
+    ASSERT_TRUE(snap_a);
+    const auto meta_a = snap_a->ckpt_meta.find(chain.Hash());
+    ASSERT_NE(meta_a, snap_a->ckpt_meta.end());
+    EXPECT_FALSE(meta_a->second.device_ready);
+    EXPECT_TRUE(meta_a->second.available);
+    const bool in_host_ranked_a = std::any_of(snap_a->host_ranked.begin(), snap_a->host_ranked.end(),
+                                              [&](const GdsRankedUnit& u) { return u.hash == chain.Hash(); });
+    EXPECT_TRUE(in_host_ranked_a);
+    const bool sink_marked_unused = std::any_of(
+        snap_a->host_unused.begin(), snap_a->host_unused.end(), [&](const GdsRankSnapshot::HostUnusedEntry& e) {
+            return e.hash == ContentHash{chain.hashes[0]} && e.group_id == GdsRankSnapshot::kAllGroups;
+        });
+    EXPECT_FALSE(sink_marked_unused);
+
+    // Case B: Now also evict the SWA sink block (group 1, page 0) from Host -> swa_sink_last_missing_ram must
+    // mark the route unavailable and omit the checkpoint from host_ranked!
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(
+        cache, CacheKey{.group_id = 1, .content_hash = ContentHash{chain.hashes[0]}}));
+    auto snap_b = store.GdsRanker()->SyncAndSnapshot();
+    ASSERT_TRUE(snap_b);
+    const auto meta_b = snap_b->ckpt_meta.find(chain.Hash());
+    ASSERT_NE(meta_b, snap_b->ckpt_meta.end());
+    EXPECT_FALSE(meta_b->second.device_ready);
+    EXPECT_FALSE(meta_b->second.available);
+    const bool in_host_ranked_b = std::any_of(snap_b->host_ranked.begin(), snap_b->host_ranked.end(),
+                                              [&](const GdsRankedUnit& u) { return u.hash == chain.Hash(); });
+    EXPECT_FALSE(in_host_ranked_b);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
