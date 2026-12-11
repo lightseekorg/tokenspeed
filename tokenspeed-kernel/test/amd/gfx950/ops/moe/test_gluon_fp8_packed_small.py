@@ -191,6 +191,8 @@ _SMALL_CASES = [
     # Down-projection activation chunks: masked tail and repeated LDS reuse.
     (16, 1, 0, False, 1024, 256),
     (16, 1, 0, False, 1024, 768),
+    # Two scale prefetches before the paired drain and a 256-column down tail.
+    (17, 1, 0, True, 1536, 768),
     (63, 1, 0, False, 1024, 1024),
     # Verify batches through 64 rows; each expert spans several 16-row blocks.
     (63, 1, 0, False, 4096, 512),

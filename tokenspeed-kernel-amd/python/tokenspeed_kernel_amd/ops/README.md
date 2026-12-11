@@ -3622,6 +3622,11 @@ compute units. The device-side padded route count identifies sparse routing
 and active tile count; the launcher supplies the device's CU count. Underfilled,
 dense, and larger batches advance columns within each expert tile.
 
+The paired gate/up pipeline loads four consecutive K128 activation scales
+and gate/up weight scales at a time for two K256 tiles. It applies each scale
+in the original accumulation order. The two-tile-only and split schedules keep
+loading two scales per K256 tile.
+
 The packed-large gate/up projection loads neighboring activation and weight
 scales together. It copies activation tiles directly into two alternating LDS
 buffers and overlaps each copy with weight loads and matrix instructions.

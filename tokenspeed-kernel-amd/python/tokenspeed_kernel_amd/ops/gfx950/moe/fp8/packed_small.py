@@ -136,6 +136,64 @@ def _stage1_accumulate_k128(
 
 
 @gluon.jit
+def _stage1_load_two_tile_scales(
+    x_scale_ptr,
+    w_scale_ptr,
+    tokens_m,
+    valid_m,
+    scale_base,
+    pid_n,
+    tile,
+    SCALE_STRIDE: gl.constexpr,
+    I: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    MFMA: gl.constexpr,
+):
+    scale: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [1, 4], [0, 1])
+    row: gl.constexpr = gl.SliceLayout(1, MFMA)
+    tokens = gl.convert_layout(tokens_m, gl.SliceLayout(1, scale))
+    valid = gl.convert_layout(valid_m, gl.SliceLayout(1, scale))
+    k_group = gl.arange(0, 4, gl.SliceLayout(0, scale)) + 2 * tile
+    a = gl.amd.cdna3.buffer_load(
+        x_scale_ptr,
+        tokens[:, None] * SCALE_STRIDE + k_group[None, :],
+        valid[:, None],
+        other=0.0,
+    )
+    gate = gl.amd.cdna3.buffer_load(
+        w_scale_ptr,
+        scale_base + pid_n * SCALE_STRIDE + k_group,
+        cache=".cg",
+    )
+    up = gl.amd.cdna3.buffer_load(
+        w_scale_ptr,
+        scale_base + (I // BLOCK_N + pid_n) * SCALE_STRIDE + k_group,
+        cache=".cg",
+    )
+    # Group each pair of K128 products by its original K256 tile.
+    g_e, g_o = gl.split((a * gate[None, :]).reshape([16, 2, 2]))
+    u_e, u_o = gl.split((a * up[None, :]).reshape([16, 2, 2]))
+    g0, g2 = gl.split(g_e)
+    g1, g3 = gl.split(g_o)
+    u0, u2 = gl.split(u_e)
+    u1, u3 = gl.split(u_o)
+    return (
+        (
+            gl.convert_layout(g0, row),
+            gl.convert_layout(g1, row),
+            gl.convert_layout(u0, row),
+            gl.convert_layout(u1, row),
+        ),
+        (
+            gl.convert_layout(g2, row),
+            gl.convert_layout(g3, row),
+            gl.convert_layout(u2, row),
+            gl.convert_layout(u3, row),
+        ),
+    )
+
+
+@gluon.jit
 def _stage1_load_scale_pair(
     x_scale_ptr,
     w_scale_ptr,
@@ -255,6 +313,7 @@ def gluon_fp8_packed_small_stage1_gfx950(
     BLOCK_K: gl.constexpr = 256
     PAIRED: gl.constexpr = SPLIT_COUNT == 1
     TILES: gl.constexpr = K // (BLOCK_K * SPLIT_COUNT)
+    LOAD_TWO_TILE_SCALES: gl.constexpr = PAIRED and TILES >= 4
     gl.static_assert(
         SPLIT_COUNT == 1 or SPLIT_COUNT == 2 or SPLIT_COUNT == 4 or SPLIT_COUNT == 8
     )
@@ -328,46 +387,63 @@ def gluon_fp8_packed_small_stage1_gfx950(
     scale_stride: gl.constexpr = K // 128
     scale_base = expert * (2 * I // BLOCK_N) * scale_stride
     gl.static_assert(K >= 512 and K % 512 == 0)
-    (
-        gate_scale_cur0,
-        gate_scale_cur1,
-        up_scale_cur0,
-        up_scale_cur1,
-    ) = _stage1_load_scale_pair(
-        x_scale_ptr,
-        w_scale_ptr,
-        scale_tokens,
-        scale_valid,
-        scale_base,
-        pid_n,
-        first_tile,
-        scale_stride,
-        I,
-        BLOCK_N,
-        scale_layout,
-        mfma,
-        PAIRED,
-    )
-    (
-        gate_scale_next0,
-        gate_scale_next1,
-        up_scale_next0,
-        up_scale_next1,
-    ) = _stage1_load_scale_pair(
-        x_scale_ptr,
-        w_scale_ptr,
-        scale_tokens,
-        scale_valid,
-        scale_base,
-        pid_n,
-        first_tile + 1,
-        scale_stride,
-        I,
-        BLOCK_N,
-        scale_layout,
-        mfma,
-        PAIRED,
-    )
+    if LOAD_TWO_TILE_SCALES:
+        current, following = _stage1_load_two_tile_scales(
+            x_scale_ptr,
+            w_scale_ptr,
+            tokens_m,
+            valid_m,
+            scale_base,
+            pid_n,
+            first_tile,
+            scale_stride,
+            I,
+            BLOCK_N,
+            mfma,
+        )
+        gate_scale_cur0, gate_scale_cur1, up_scale_cur0, up_scale_cur1 = current
+        gate_scale_next0, gate_scale_next1, up_scale_next0, up_scale_next1 = following
+    else:
+        (
+            gate_scale_cur0,
+            gate_scale_cur1,
+            up_scale_cur0,
+            up_scale_cur1,
+        ) = _stage1_load_scale_pair(
+            x_scale_ptr,
+            w_scale_ptr,
+            scale_tokens,
+            scale_valid,
+            scale_base,
+            pid_n,
+            first_tile,
+            scale_stride,
+            I,
+            BLOCK_N,
+            scale_layout,
+            mfma,
+            PAIRED,
+        )
+        (
+            gate_scale_next0,
+            gate_scale_next1,
+            up_scale_next0,
+            up_scale_next1,
+        ) = _stage1_load_scale_pair(
+            x_scale_ptr,
+            w_scale_ptr,
+            scale_tokens,
+            scale_valid,
+            scale_base,
+            pid_n,
+            first_tile + 1,
+            scale_stride,
+            I,
+            BLOCK_N,
+            scale_layout,
+            mfma,
+            PAIRED,
+        )
     a_rows = safe_tokens_a[:, None] * K
     a_first = _small_load_activation(
         x_ptr, a_rows, ka[None, :], first_tile * BLOCK_K, not PAIRED
@@ -397,27 +473,27 @@ def gluon_fp8_packed_small_stage1_gfx950(
             a_after = _small_load_activation(
                 x_ptr, a_rows, ka[None, :], (tile + 2) * BLOCK_K, not PAIRED
             )
-            if PAIRED:
+            if LOAD_TWO_TILE_SCALES:
+                if half == 0:
+                    after_scales = _stage1_load_two_tile_scales(
+                        x_scale_ptr,
+                        w_scale_ptr,
+                        tokens_m,
+                        valid_m,
+                        scale_base,
+                        pid_n,
+                        tile + 2,
+                        scale_stride,
+                        I,
+                        BLOCK_N,
+                        mfma,
+                    )
                 (
                     gate_scale_after0,
                     gate_scale_after1,
                     up_scale_after0,
                     up_scale_after1,
-                ) = _stage1_load_scale_pair(
-                    x_scale_ptr,
-                    w_scale_ptr,
-                    scale_tokens,
-                    scale_valid,
-                    scale_base,
-                    pid_n,
-                    tile + 2,
-                    scale_stride,
-                    I,
-                    BLOCK_N,
-                    scale_layout,
-                    mfma,
-                    PAIRED,
-                )
+                ) = after_scales[half]
             gate_acc, up_acc = _stage1_accumulate_k128(
                 a_dot_cur0,
                 gate_cur0,
@@ -478,7 +554,7 @@ def gluon_fp8_packed_small_stage1_gfx950(
             )
             gate_scale_cur0, gate_scale_cur1 = gate_scale_next0, gate_scale_next1
             up_scale_cur0, up_scale_cur1 = up_scale_next0, up_scale_next1
-            if not PAIRED:
+            if not LOAD_TWO_TILE_SCALES:
                 (
                     gate_scale_after0,
                     gate_scale_after1,
