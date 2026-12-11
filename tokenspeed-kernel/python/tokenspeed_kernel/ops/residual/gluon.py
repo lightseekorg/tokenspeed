@@ -502,18 +502,48 @@ if current_platform().is_amd:
         "hc_mult": frozenset({4}),
     }
 
-    def _shifted_post_pre_norm_gfx950(args, quantize):
-        tokens, hidden = args[0].shape
+    def _shifted_post_pre_norm_gfx950(
+        hidden_states,
+        residual,
+        pre,
+        post,
+        comb,
+        weight_terms,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+        quantize,
+    ):
+        tokens, hidden = hidden_states.shape
         # Declined batches and shapes fall back to the unfused path.
         if (
             tokens < SHIFTED_MIN_TOKENS
             or hidden == 0
             or hidden % 128
-            or args[5].shape != (2, 24, 4 * hidden)
-            or not args[5].is_contiguous()
+            or weight_terms.shape != (2, 24, 4 * hidden)
+            or not weight_terms.is_contiguous()
         ):
             return None
-        return launch_gluon_mhc_shifted_post_pre_norm_gfx950(*args, quantize)
+        return launch_gluon_mhc_shifted_post_pre_norm_gfx950(
+            hidden_states,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            quantize,
+        )
 
     @register_kernel(
         "residual",
@@ -525,13 +555,63 @@ if current_platform().is_amd:
         traits=_SHIFTED_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_shifted_post_pre_norm_gfx950(*args):
+    def gluon_mhc_shifted_post_pre_norm_gfx950(
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        weight_terms: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, ...] | None:
         """Fuse the hc=4 post, shifted input RMSNorm and next mixes.
 
         Returns None below SHIFTED_MIN_TOKENS rows, where the unfused path is
         faster.
+
+        Args:
+            hidden_states: BF16 sublayer output ``[T, H]``.
+            residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
+            pre: FP32 previous pre-mix ``[T, 4]``.
+            post: FP32 sublayer output mix ``[T, 4]``.
+            comb: FP32 residual mix ``[T, 4, 4]``.
+            weight_terms: BF16 weight terms ``[2, 24, 4 * H]`` from
+                ``prepare_mhc_shifted_weight``.
+            scale: FP32 next pre/post/combination scales ``[3]``.
+            base: FP32 next mixing biases ``[24]``.
+            rms_eps: Epsilon of the next mixes' RMS normalization.
+            hc_eps: Epsilon of the pre-mix and Sinkhorn normalization.
+            sinkhorn_iters: Positive number of Sinkhorn iterations.
+            norm_weight: BF16 input RMSNorm weight ``[H]``.
+            norm_eps: Input RMSNorm epsilon.
+
+        Returns:
+            The tuple of the new BF16 residual ``[T, 4, H]``, the BF16 normalized
+            input ``[T, H]``, and the FP32 next pre ``[T, 4]``, post ``[T, 4]``
+            and combination ``[T, 4, 4]``, or None as above.
         """
-        return _shifted_post_pre_norm_gfx950(args, False)
+        return _shifted_post_pre_norm_gfx950(
+            hidden_states,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            False,
+        )
 
     @register_kernel(
         "residual",
@@ -543,12 +623,62 @@ if current_platform().is_amd:
         traits=_SHIFTED_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950(*args):
+    def gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950(
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        weight_terms: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, ...] | None:
         """The shifted boundary, also returning group-32 E4M3 codes and scales.
 
         Returns None below SHIFTED_MIN_TOKENS rows.
+
+        Args:
+            hidden_states: BF16 sublayer output ``[T, H]``.
+            residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
+            pre: FP32 previous pre-mix ``[T, 4]``.
+            post: FP32 sublayer output mix ``[T, 4]``.
+            comb: FP32 residual mix ``[T, 4, 4]``.
+            weight_terms: BF16 weight terms ``[2, 24, 4 * H]`` from
+                ``prepare_mhc_shifted_weight``.
+            scale: FP32 next pre/post/combination scales ``[3]``.
+            base: FP32 next mixing biases ``[24]``.
+            rms_eps: Epsilon of the next mixes' RMS normalization.
+            hc_eps: Epsilon of the pre-mix and Sinkhorn normalization.
+            sinkhorn_iters: Positive number of Sinkhorn iterations.
+            norm_weight: BF16 input RMSNorm weight ``[H]``.
+            norm_eps: Input RMSNorm epsilon.
+
+        Returns:
+            The seven-element tuple of the five outputs of
+            ``gluon_mhc_shifted_post_pre_norm_gfx950``, then the E4M3 codes
+            ``[T, H]`` and the uint8 UE8M0 scales ``[T, H // 32]``, or None as above.
         """
-        return _shifted_post_pre_norm_gfx950(args, True)
+        return _shifted_post_pre_norm_gfx950(
+            hidden_states,
+            residual,
+            pre,
+            post,
+            comb,
+            weight_terms,
+            scale,
+            base,
+            rms_eps,
+            hc_eps,
+            sinkhorn_iters,
+            norm_weight,
+            norm_eps,
+            True,
+        )
 
     @register_kernel(
         "residual",

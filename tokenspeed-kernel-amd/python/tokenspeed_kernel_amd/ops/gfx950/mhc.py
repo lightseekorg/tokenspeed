@@ -1996,9 +1996,11 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
             scales ``[T, H // 32]`` of the normalized input.
 
     Returns:
-        New BF16 residual ``[T, 4, H]``, BF16 normalized input ``[T, H]``,
-        FP32 next pre ``[T, 4]``, post ``[T, 4]`` and combination
-        ``[T, 4, 4]``, then the codes and scales when ``quantize`` is set.
+        One tuple. Its first five elements are the new BF16 residual
+        ``[T, 4, H]``, the BF16 normalized input ``[T, H]``, and the FP32 next
+        pre ``[T, 4]``, post ``[T, 4]`` and combination ``[T, 4, 4]``. When
+        ``quantize`` is set, it has seven elements: the E4M3 codes
+        ``[T, H]`` and the uint8 UE8M0 scales ``[T, H // 32]`` follow.
     """
     tokens, hc_mult, hidden_size = residual.shape
     if hc_mult != 4 or hidden_size % (2 * _SHIFTED_BLOCK_K):
