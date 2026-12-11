@@ -1044,9 +1044,11 @@ def test_deep_gemm_sharded_index_candidates_global_windows(device, degree):
 
 @pytest.mark.parametrize("page", [16, 64])
 def test_dsa_compact_index_pages_mixed_rows_graph_replay(device, page):
-    """Decode's full-width compaction matches the reference for one batch of
-    very different rows, on eager calls with new lengths and on a captured
-    graph replaying them: each row's bound is read on the device."""
+    """Decode's full-width compaction matches the reference on mixed rows.
+
+    One batch of very different rows is checked on eager calls with new lengths
+    and on a captured graph replaying them: each row's bound is read on the device.
+    """
     from tokenspeed_kernel.ops.attention.dsa._triton import index_candidates
     from utils import assert_no_triton_compile
 
