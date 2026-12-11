@@ -7843,7 +7843,6 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
             self.softmax_order_bar_1.arrive_and_wait()
         else:
             self.softmax_order_bar_0.arrive_and_wait()
-        # cute.nvgpu.cfence()
 
         # Serial inheritance: peer's prev-tile metadata IS the GLOBAL running
         # state right before THIS tile in serial tile order (pingpong serializes
@@ -7995,12 +7994,10 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
                 tidx,
                 p_cor_producer_state,
             )
-        # cute.nvgpu.cfence()
         if cutlass.const_expr(is_second_compute_warp):
             self.softmax_order_bar_0.arrive()  # g1 → g0
         else:
             self.softmax_order_bar_1.arrive()  # g0 → g1
-        # cute.nvgpu.cfence()
 
         mma_s_consumer_state.advance()
 
