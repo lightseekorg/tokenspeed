@@ -380,18 +380,25 @@ def _store_chunk(
 
 
 @gluon.jit
-def _inverse_rope(values, dims, rows, rope_row, dim_base, ROPE_DIM: gl.constexpr):
+def _rope_tables(rope_row, dims, ROPE_DIM: gl.constexpr):
+    """Inverse cos/sin of head dims [n] from the token's table row rope_row.
+
+    Dims below the RoPE tail read pair 0, in bounds, so no load is masked;
+    _inverse_rope keeps them unrotated.
+    """
+    start: gl.constexpr = 512 - ROPE_DIM
+    pair = gl.where(dims >= start, (dims - start) // 2, 0)
+    return gl.load(rope_row + pair), gl.load(rope_row + ROPE_DIM // 2 + pair)
+
+
+@gluon.jit
+def _inverse_rope(values, dims, rows, cosine, sine, dim_base, ROPE_DIM: gl.constexpr):
     """Rotate the interleaved RoPE tail of BF16 [rows, dims] output tiles.
 
     dims are absolute head dims; dim_base localizes the gather to the tile.
-    Only the last ROPE_DIM of 512 rotate. rope_row points at the token's
-    inverse cos/sin table row.
+    Only the last ROPE_DIM of 512 rotate, by the _rope_tables of dims.
     """
-    start: gl.constexpr = 512 - ROPE_DIM
-    rope = dims >= start
-    pair = gl.where(rope, (dims - start) // 2, 0)
-    cosine = gl.load(rope_row + pair, mask=rope, other=1.0)
-    sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)
+    rope = dims >= 512 - ROPE_DIM
     value = values.to(gl.float32)
     partner = gl.gather(
         value, ((dims - dim_base) ^ 1)[None, :] + rows[:, None] * 0, axis=1
@@ -793,9 +800,9 @@ def gluon_dsv41_selected_attention_gfx950(
             _store_chunk(acc2, scale, 2, rows, valid_heads, rope_row, ROPE_DIM, mfma)
             _store_chunk(acc3, scale, 3, rows, valid_heads, rope_row, ROPE_DIM, mfma)
         else:
-            # Partial maxima are stored in natural-log units.
+            # Partial maxima are stored in base-2 units.
             stats = part_stats + (part_row * num_heads + score_heads) * 2
-            gl.store(stats, max_value / log2e, mask=valid_heads)
+            gl.store(stats, max_value, mask=valid_heads)
             gl.store(stats + 1, denominator, mask=valid_heads)
             one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
             rows = part_acc + (part_row * num_heads + score_heads[:, None]) * HEAD_DIM
@@ -820,14 +827,18 @@ def _merge_splits(
     WIDTH: gl.constexpr,
     LAYOUT: gl.constexpr,
 ):
-    """(total weight, weighted sum [BLOCK_H, DIM_BLOCK]) of up to WIDTH splits."""
+    """(total weight, weighted sum [BLOCK_H, DIM_BLOCK]) of up to WIDTH splits.
+
+    Maxima and the sink are in base-2 units. Splits past num_splits re-read
+    the last split with zero weight, so no load is masked (a masked load is a
+    branch per split).
+    """
     stat_layout: gl.constexpr = gl.SliceLayout(2, LAYOUT)
     splits = gl.arange(0, WIDTH, layout=gl.SliceLayout(1, stat_layout))
-    valid = (splits < num_splits)[:, None] & (heads < num_heads)[None, :]
-    rows = token_idx * num_splits + splits
+    rows = token_idx * num_splits + gl.minimum(splits, num_splits - 1)
     stats = part_stats + (rows[:, None].to(tl.int64) * num_heads + heads[None, :]) * 2
-    split_max = gl.load(stats, mask=valid, other=-float("inf"))
-    split_sum = gl.load(stats + 1, mask=valid, other=0.0)
+    split_max = gl.load(stats)
+    split_sum = gl.load(stats + 1)
     split_dims = dim_base + gl.arange(
         0, DIM_BLOCK, layout=gl.SliceLayout(0, gl.SliceLayout(1, LAYOUT))
     )
@@ -835,14 +846,13 @@ def _merge_splits(
         part_acc
         + (rows[:, None, None].to(tl.int64) * num_heads + heads[None, :, None])
         * HEAD_DIM
-        + split_dims[None, None, :],
-        mask=valid[:, :, None],
-        other=0.0,
+        + split_dims[None, None, :]
     ).to(gl.float32)
+    split_max = gl.where((splits < num_splits)[:, None], split_max, -float("inf"))
     frame = gl.maximum(gl.max(split_max, axis=0), sink)
     frame = gl.where(frame > -float("inf"), frame, 0.0)
-    weight = gl.exp(split_max - frame[None, :])
-    total = gl.exp(sink - frame) + gl.sum(split_sum * weight, axis=0)
+    weight = gl.exp2(split_max - frame[None, :])
+    total = gl.exp2(sink - frame) + gl.sum(split_sum * weight, axis=0)
     merged = gl.sum(values * weight[:, :, None], axis=0)
     return total, merged
 
@@ -870,8 +880,9 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     adding the sink once.
 
     All splits merge in one pass, so their loads are in flight together; the
-    pass is the narrowest of MAX_SPLITS, MAX_SPLITS / 2 and MAX_SPLITS / 4
-    splits that holds them, picked at run time (no per-batch constexpr).
+    pass is the narrowest of MAX_SPLITS, MAX_SPLITS / 2, MAX_SPLITS / 4 and
+    MAX_SPLITS / 8 splits that holds them, picked at run time (no per-batch
+    constexpr).
     """
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 4], [1, 64 // (DIM_BLOCK // 4), DIM_BLOCK // 4], [1, 4, 1], [2, 1, 0]
@@ -881,14 +892,27 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     token_idx = gl.program_id(axis=0)
     group_idx = gl.program_id(axis=1)
     dim_base = gl.program_id(axis=2) * DIM_BLOCK
-    heads = group_idx * BLOCK_H + gl.arange(
-        0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)
+    # Heads past num_heads read the last head; only the store is masked.
+    heads = gl.minimum(
+        group_idx * BLOCK_H
+        + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(0, stat_layout)),
+        num_heads - 1,
     )
-    sink = gl.load(attn_sink + heads, mask=heads < num_heads, other=0.0).to(gl.float32)
+    log2e: gl.constexpr = 1.4426950408889634
+    sink = gl.load(attn_sink + heads).to(gl.float32) * log2e
     out_heads = group_idx * BLOCK_H + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
     )
     dims = dim_base + gl.arange(0, DIM_BLOCK, layout=gl.SliceLayout(0, out_layout))
+    if ROPE_DIM > 0:
+        # Issued before the partial loads, so the merge covers their latency.
+        cosine, sine = _rope_tables(
+            rope_cos_sin
+            + gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
+            * stride_rope,
+            dims,
+            ROPE_DIM,
+        )
     if num_splits > MAX_SPLITS // 2:
         total, merged = _merge_splits(
             part_stats,
@@ -919,7 +943,7 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             MAX_SPLITS // 2,
             layout,
         )
-    else:
+    elif num_splits > MAX_SPLITS // 8:
         total, merged = _merge_splits(
             part_stats,
             part_acc,
@@ -934,19 +958,29 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
             MAX_SPLITS // 4,
             layout,
         )
+    else:
+        total, merged = _merge_splits(
+            part_stats,
+            part_acc,
+            token_idx,
+            num_splits,
+            heads,
+            num_heads,
+            sink,
+            dim_base,
+            HEAD_DIM,
+            DIM_BLOCK,
+            MAX_SPLITS // 8,
+            layout,
+        )
     scale = gl.convert_layout(
         gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
     )
     result = (merged * scale[:, None]).to(gl.bfloat16)
     if ROPE_DIM > 0:
         if dim_base + DIM_BLOCK > HEAD_DIM - ROPE_DIM:
-            rope_row = (
-                rope_cos_sin
-                + gl.maximum(gl.load(rope_positions + token_idx), 0).to(tl.int64)
-                * stride_rope
-            )
             result = _inverse_rope(
-                result, dims, out_heads, rope_row, dim_base, ROPE_DIM
+                result, dims, out_heads, cosine, sine, dim_base, ROPE_DIM
             )
     gl.store(
         out
