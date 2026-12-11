@@ -414,6 +414,12 @@ fn start_endpoint(
                             if let Err(error) = net.versioned(&to, &reply) {
                                 tracing::warn!(to, %error, "peer layout reply not sent");
                             }
+                        } else {
+                            tracing::debug!(
+                                bytes = payload.len(),
+                                version = payload.get(1),
+                                "dropped unrecognized or cross-version peer layout request"
+                            );
                         }
                         continue;
                     }
@@ -430,6 +436,13 @@ fn start_endpoint(
                                     queue.push_back((Instant::now(), message));
                                     versioned_wake.notify();
                                 }
+                            } else {
+                                tracing::debug!(
+                                    kind = ?kind,
+                                    bytes = payload.len(),
+                                    version = payload.get(1),
+                                    "dropped unrecognized or cross-version peer v1 frame"
+                                );
                             }
                         }
                         continue;

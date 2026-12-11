@@ -39,6 +39,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
+from tokenspeed.runtime.models import kimi_k3
 from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
@@ -150,7 +151,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         # enum; only is_standard() is consulted on this path.
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
         gate=router,
-        topk=lambda hs, logits, output_format=None: (
+        topk=lambda hs, logits, output_format=None, num_token_non_padded=None: (
             torch.zeros(num_tokens, 1),
             torch.zeros(num_tokens, 1),
         ),
@@ -160,7 +161,9 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         _routed_latent_inputs=lambda *args, **kwargs: None,
         packed_input_projection_weight=None,
         shared_experts=lambda hs, down_out=None: hs,
-        routed_expert_down_proj=lambda hs: (hs, None),
+        routed_expert_down_proj=mock.Mock(
+            side_effect=lambda hs: (hs, None), gathers_columns=lambda num_tokens: False
+        ),
         experts=SimpleNamespace(supports_out=True, supports_defer_topk_reduce=True),
         _routed_experts=lambda *a, **k: hidden,
     )
@@ -243,6 +246,72 @@ def test_one_rank_moe_adds_the_residual_after_the_join():
     ]
 
 
+@pytest.mark.parametrize("wide", [False, True])
+def test_column_router_projects_on_main_and_gathers_on_the_branch(wide):
+    rows = kimi_k3._COLUMN_ROUTER_MIN_TOKENS - (0 if wide else 1)
+    fork = _SpyFork()
+    moe = _make_moe(fork, num_tokens=rows)
+    group = tuple(range(8))
+    block = torch.zeros(rows, 2)
+    used = []
+
+    def project_columns(hs, rank, ranks):
+        fork.router_at.append((fork.inside_scope, fork.inside_branch))
+        assert (rank, ranks) == (3, 8)
+        used.append("columns")
+        return block
+
+    def gather_columns(logits, column_group):
+        assert fork.inside_scope and fork.inside_branch
+        assert logits is block and column_group is group
+        fork.events.append("gather_logits")
+        return torch.zeros(rows, 16)
+
+    replicated = moe.gate
+    moe.gate = mock.Mock(
+        side_effect=lambda hs: used.append("replicated") or replicated(hs),
+        project_columns=project_columns,
+        gather_columns=gather_columns,
+    )
+    moe.routed_expert_down_proj = mock.Mock(
+        side_effect=lambda hs: (hs, None),
+        gathers_columns=lambda num_tokens: True,
+        column_group=group,
+        shard_rank=3,
+        shard_size=8,
+    )
+    with (
+        mock.patch(
+            "tokenspeed.runtime.models.kimi_k3.get_is_cuda_graph_phase",
+            return_value=True,
+        ),
+        mock.patch(
+            "tokenspeed.runtime.models.kimi_k3.get_is_capture_mode", return_value=True
+        ),
+    ):
+        KimiLinearMoE.forward(
+            moe,
+            torch.zeros(rows, 4),
+            torch.zeros(rows, 4),
+            num_global_tokens=rows,
+            max_num_tokens_per_gpu=rows,
+            prefix_is_sharded=False,
+        )
+    # Narrower chunks keep the replicated router; wide ones gather on the branch.
+    assert used == ["columns" if wide else "replicated"]
+    assert fork.router_at == [(False, False)]
+    assert fork.events == [
+        "fork",
+        *(["gather_logits"] if wide else []),
+        "routes",
+        "inject_residual",
+        "join_routes",
+        "routed_ar_fusion",
+        "join",
+        "up_proj_inject_ar",
+    ]
+
+
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_moe_passes_projection_payload_to_experts(prequantized):
     hidden = torch.zeros(8, 4)
@@ -251,7 +320,10 @@ def test_moe_passes_projection_payload_to_experts(prequantized):
         if prequantized
         else hidden
     )
-    projection = mock.Mock(spec=["__call__"], return_value=(payload, None))
+    projection = mock.Mock(
+        spec=["__call__", "gathers_columns"], return_value=(payload, None)
+    )
+    projection.gathers_columns.return_value = False
     moe = _make_moe(_SpyFork(), num_tokens=8)
     moe.routed_expert_down_proj = projection
     moe._routed_experts = mock.Mock(return_value=hidden)
@@ -334,7 +406,8 @@ def _make_amd_moe(fork, *, routed, shared, projection, norm, mapping):
         (512, True, 8, 1, False, "auto", True, True, 1),
         (848, True, 8, 1, False, "auto", True, True, 1),
         (8192, True, 8, 1, False, "auto", True, True, 1),
-        (8200, True, 8, 1, False, "auto", True, False, 1),
+        (16384, True, 8, 1, False, "auto", True, True, 1),
+        (16392, True, 8, 1, False, "auto", True, False, 1),
         (8192, False, 8, 1, False, "auto", True, False, 1),
         (8192, True, 1, 8, False, "auto", True, False, 1),
         (8192, True, 8, 1, True, "auto", True, False, 1),

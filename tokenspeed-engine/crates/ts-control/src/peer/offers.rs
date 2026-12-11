@@ -304,14 +304,18 @@ impl Offers {
         // its Device/Host prefix instead of returning a full miss.
         let mut answer = query_answer(&event, can_push_disk);
         let grain = layout.contract.plan.prefix_granularity as i32;
-        if answer.pages.len() > MAX_MANIFEST_ROWS && grain > 0 && answer.num_tokens > grain {
+        if answer.pages.len() > MAX_MANIFEST_ROWS && grain > 0 && answer.num_tokens >= grain {
             // Cap the offered checkpoint to the longest valid prefix whose
             // manifest fits within MAX_MANIFEST_ROWS so the encoded Offer and
             // replica proposal report always round-trip cleanly through
             // v1::Message::decode without halting the control loop.
             let mut best = None;
             let mut lo = 1i32;
-            let mut hi = (answer.num_tokens / grain).saturating_sub(1);
+            let mut hi = if answer.num_tokens % grain != 0 {
+                answer.num_tokens / grain
+            } else {
+                (answer.num_tokens / grain).saturating_sub(1)
+            };
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2;
                 let bound = mid.saturating_mul(grain);
@@ -377,6 +381,18 @@ impl Offers {
         event.num_tokens = end;
         event.max_tokens = end;
         event.pages = answer.pages;
+        let pages = event.pages.clone();
+        // Use precomputed total bytes per (group, tier) across all source members
+        // as a conservative upper bound without re-scanning field geometry.
+        // Validate before consuming `self.next` so miss paths never leave a gap
+        // in the issued offer sequence.
+        let Some(bytes) = pages.iter().try_fold(0u64, |total, page| {
+            let page_bytes = layout.page_bytes(page.group_id, page.tier)?;
+            Some(total.saturating_add(page_bytes))
+        }) else {
+            tracing::warn!("peer offer referenced out-of-range group_id; answering as miss");
+            return miss();
+        };
         // Only the leader issues, with no skipped sequence numbers. The local
         // collective distributes this same record before any PIN can acquire it.
         let id = self.next;
@@ -384,12 +400,6 @@ impl Offers {
             return miss();
         };
         self.next = next;
-        let pages = event.pages.clone();
-        // Use precomputed total bytes per (group, tier) across all source members
-        // as a conservative upper bound without re-scanning field geometry.
-        let bytes = pages.iter().fold(0u64, |total, page| {
-            total.saturating_add(layout.page_bytes(page.group_id, page.tier))
-        });
         let offer = Offer {
             id,
             end,
@@ -1007,8 +1017,9 @@ mod verification {
             regions: vec![(0x10000, 0x100000)],
         };
         let layout = Replica::register([5; 32], &contract, &[member.encode(0)], true).unwrap();
-        assert_eq!(layout.page_bytes(0, PeerTier::Device), 64);
-        assert_eq!(layout.page_bytes(1, PeerTier::Host), 64);
+        assert_eq!(layout.page_bytes(0, PeerTier::Device), Some(64));
+        assert_eq!(layout.page_bytes(1, PeerTier::Host), Some(64));
+        assert_eq!(layout.page_bytes(99, PeerTier::Host), None);
 
         let gen = |name: &str| Generation {
             name: name.into(),
@@ -1078,7 +1089,46 @@ mod verification {
 
         let mut offers = Offers::new(Arc::new(DevicePinGate::default()));
 
-        // Case 1: Exactly 65,536 rows -> offered in full and round-trips cleanly.
+        // Case 0: Out-of-range group_id answers as a miss without consuming an
+        // offer id, so close() still classifies id=1 as Unknown (not Gone) and
+        // the next valid offer receives id=1.
+        let (key_bad, lookup_bad) = make_lookup(0, 1);
+        let reply_bad = offers.lookup_with(
+            &key_bad,
+            &local,
+            &layout,
+            false,
+            &lookup_bad,
+            1_000_000,
+            |candidate, _| PeerAnswerView {
+                lease: candidate.lease.clone(),
+                kind: ts_scheduler::PeerAnswerKind::Lookup,
+                num_tokens: candidate.max_tokens,
+                held: false,
+                pages: vec![PeerPageView {
+                    group_id: 99,
+                    slot: 0,
+                    tier: PeerTier::Host,
+                    block_id: 1,
+                    slot_gen: 0,
+                }],
+            },
+        );
+        assert!(matches!(reply_bad, Message::Offered(_, None)));
+        let (ack_bad, vote_bad) =
+            offers.close(&key_bad, 1, Disposition::Abort, &DummyPusher, 1_000_000);
+        assert!(vote_bad.is_none());
+        assert_eq!(
+            ack_bad,
+            Some(Message::Ack(
+                key_bad,
+                1,
+                Disposition::Abort,
+                Closure::Unknown
+            ))
+        );
+
+        // Case 1: Exactly 65,536 rows -> offered in full with id=1 and round-trips cleanly.
         let (key_exact, lookup_exact) = make_lookup(1, MAX_MANIFEST_ROWS / 2);
         let reply_exact = offers.lookup_with(
             &key_exact,
@@ -1093,6 +1143,7 @@ mod verification {
         assert_eq!(decoded_exact, reply_exact);
         match decoded_exact {
             Message::Offered(_, Some((offer, _, pages))) => {
+                assert_eq!(offer.id, 1);
                 assert_eq!(pages.len(), MAX_MANIFEST_ROWS);
                 assert_eq!(offer.end, (MAX_MANIFEST_ROWS / 2 * 16) as i32);
             }

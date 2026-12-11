@@ -103,14 +103,24 @@ the same offset it occupies in the Host pool.
 ### Storage and I/O
 
 Each cache-owning rank owns one preallocated file on local NVMe, opened with
-`O_DIRECT`. There is no metadata file: the scheduler's index is the only
-record, and a restart starts from an empty index. With the Disk tier on, the
-Host layout rounds every group's block and the parent up to 4 KiB, the
-direct-I/O alignment.
+`O_DIRECT | O_NOFOLLOW` under a non-blocking exclusive `flock` (preventing
+concurrent ranks or stale processes from sharing a backing file) after an
+upper-bound free-block precheck on the locked descriptor via `fstatvfs`
+(`f_bfree`, leaving reserved-block permission enforcement to `fallocate`). There
+is no metadata file: the scheduler's index is the only record, and a restart
+reuses the file (preserving any larger pre-existing allocation) and ignores what
+is in it. With the Disk tier on, the Host layout rounds every group's block and
+the parent up to 4 KiB, the direct-I/O alignment.
 
 The engine host's Rust executor (`ts-disk`) moves aligned ranges between the
-file and registered memory. With either backend, it can split a range at
-memory piece boundaries or at the configured `max_io_bytes` limit. Both
+file and registered memory. With either backend, it coalesces contiguous
+`(file_offset, address)` spans across consecutive whole `Io`s within a
+registered piece (splitting any failed coalesced read back into per-row
+requests so exact per-row fault attribution is preserved) and splits oversized
+requests at memory piece boundaries or at the direction's request cap
+(`max_io_bytes` for writes, and `min(max_io_bytes, 1 MiB)` by default or
+`TOKENSPEED_DISK_READ_MAX_IO_BYTES` for reads so single-stream reads keep
+multiple NVMe flash dies active). Both
 backends reject an empty piece table, more than 16,384 pieces, or any piece
 with an unmapped address or a hole in its mapping. The backend is chosen
 explicitly.
@@ -137,13 +147,22 @@ returns `EFAULT` on a CPU-accessible range (for example, device-pinned memory
 or a mid-piece VMA boundary), the backend checks VMA coverage and permissions
 via `/proc/self/maps` (with `msync` fallback), switches the piece to bounce
 I/O, and retries from the completed offset. Bounce transfers copy through
-kernel `pread`/`pwrite` on the backing `memfd`, so inaccessible caller ranges
-propagate `IoError::Os(EFAULT)` without `SIGSEGV`.
+kernel `pread`/`pwrite` on the backing `memfd` (offloaded on `io_uring` to a
+bounded NUMA-local worker pool, configurable via
+`TOKENSPEED_DISK_BOUNCE_WORKERS`), so inaccessible caller ranges propagate
+`IoError::Os(EFAULT)` without `SIGSEGV`.
 
-Reads go ahead of writes; on `io_uring`, read SQEs are tagged best-effort
-priority 0 (`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7
-(lowest best-effort level, avoiding idle-class starvation under BFQ or
-mq-deadline). Writes pass a token bucket set to the configured byte budget,
+Reads go ahead of writes; while reads are queued or in flight, dispatch favors
+reads 16:1 by bytes and admits at most one 1 MiB write slice in flight to the
+kernel at a time (including retried writes and bounce-prepared writes waiting
+for SQE submission, with async bounce-write preparing slots capped to half the
+ring), resuming full `max_io_bytes` chunks up to `write_queue_depth` once reads
+drain. On `io_uring`, read SQEs are tagged best-effort priority 0
+(`IOPRIO_CLASS_BE`, level 0) and write SQEs best-effort priority 7 (lowest
+best-effort level, avoiding idle-class starvation under BFQ or mq-deadline),
+falling back transparently if the kernel rejects `ioprio` (disabling `ioprio`
+only after an untagged retry moves past `EINVAL`/`EOPNOTSUPP`). Writes pass a
+token bucket set to the configured byte budget,
 which protects the drive's endurance, and take at most a bounded share of the
 requests in flight. A job reports once, after every request it issued retired;
 neither backend can stop a request the kernel already has, so a job's blocks

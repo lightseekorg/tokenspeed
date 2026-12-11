@@ -1412,11 +1412,12 @@ def _copy_staging_host(
     host_offsets: Sequence[int],
     sizes: Sequence[int],
     *,
-    ascend_stream: tuple[int, int] | None,
+    device: torch.device,
+    stream,
 ) -> None:
     if not sizes:
         return
-    if ascend_stream is not None:
+    if device.type == "npu":
         from tokenspeed_kernel.thirdparty.ascend.memcpy import (
             ascend_memcpy_batch_async,
         )
@@ -1429,7 +1430,10 @@ def _copy_staging_host(
         else:
             dst_addrs = [staging_base + offset for offset in staging_offsets]
             src_addrs = [host_base + offset for offset in host_offsets]
-        device_id, stream_ptr = ascend_stream
+        # Drain torch_npu's host task queue before each direct libascendcl
+        # batch copy so FIFO order with the surrounding Triton staging kernel
+        # holds across chunks regardless of torch_npu launch queuing.
+        device_id, stream_ptr = _ascend_stream_and_device(device, stream)
         ascend_memcpy_batch_async(
             dst_addrs=dst_addrs,
             src_addrs=src_addrs,
@@ -1501,17 +1505,12 @@ def _transfer_staged_dma(
         group_slice.staged_block_bytes for group_slice in active_slices
     )
     staging = workspace.staging_buffer().acquire(max_block_bytes, device)
-    # Only the initial handoff needs to drain Torch's task queue. Inside
-    # the loop, Triton launches and ACL copies submit to the same native
-    # stream, and Python only builds metadata for those launches.
-    ascend_stream = None
     host_chunk_bytes = None
     if device.type == "npu":
         from tokenspeed_kernel.thirdparty.ascend.host_memory import (
             host_registration_chunk_bytes,
         )
 
-        ascend_stream = _ascend_stream_and_device(device, stream)
         host_chunk_bytes = host_registration_chunk_bytes(host_buffer)
     staging_bytes = staging.numel()
     stage_direction = 0 if direction == "d2h" else 1
@@ -1608,7 +1607,8 @@ def _transfer_staged_dma(
                     staging_offsets,
                     host_offsets,
                     sizes,
-                    ascend_stream=ascend_stream,
+                    device=device,
+                    stream=stream,
                 )
             else:
                 _copy_staging_host(
@@ -1618,7 +1618,8 @@ def _transfer_staged_dma(
                     staging_offsets,
                     host_offsets,
                     sizes,
-                    ascend_stream=ascend_stream,
+                    device=device,
+                    stream=stream,
                 )
                 _stage_cache_blocks_triton(
                     workspace._address_table,

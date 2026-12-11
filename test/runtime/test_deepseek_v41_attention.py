@@ -209,7 +209,7 @@ def test_indexer_fused_forward_and_key(monkeypatch, tokens, compress_ratio):
     expected = _reference_packed_indexer(
         indexer, rotary, x, qr, latent, positions, slots
     )
-    q, weights = indexer(x, qr, None, positions, rotary)
+    q, weights = indexer(x, qr, None, positions, rotary, precomputed_weights=None)
     key = indexer.key(latent, positions, rotary)
     assert isinstance(q, dsv41.IndexQueryInput)
     assert isinstance(key, dsv41.IndexKeyInput)
@@ -231,7 +231,7 @@ def test_indexer_fused_graph_refreshes_inputs_and_positions(monkeypatch):
     cache = torch.full((1, 64, 68), 0xA7, device="cuda", dtype=torch.uint8)
 
     def run():
-        q, weights = indexer(x, qr, None, positions, rotary)
+        q, weights = indexer(x, qr, None, positions, rotary, precomputed_weights=None)
         key = indexer.key(latent, positions, rotary)
         return _consume_indexer_inputs(q, weights, key, positions, slots, cache)
 
@@ -270,7 +270,7 @@ def test_indexer_cpu_and_small_geometry_keep_portable_path(
     indexer, rotary = _make_indexer(monkeypatch, device, head_dim, heads, 1)
     x, qr, latent, positions = _indexer_inputs(3, device)
     expected = _reference_indexer(indexer, rotary, x, qr, latent, positions)
-    q, weights = indexer(x, qr, None, positions, rotary)
+    q, weights = indexer(x, qr, None, positions, rotary, precomputed_weights=None)
     key = indexer.key(latent, positions, rotary)
     _assert_indexer_outputs((q, weights, key), expected)
 
@@ -890,3 +890,157 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
         expected.float().norm().clamp_min(1e-12)
     )
     assert relative_rms < 1e-3, relative_rms.item()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("layer_id", [0, 24])
+def test_standalone_query_refreshes_scales_without_a_joint_projection(layer_id):
+    config = _config()
+    config.q_lora_rank = 128
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            layer_id,
+            20,
+            v41_mxfp8_config(_quant()),
+            f"layers.{layer_id}.attn",
+            aux_stream=None,
+        )
+    # Layer 0 has no indexer. Layer 24's index projection is still unprepared.
+    main = attn.wq_b
+    method = main.quant_method
+    latent = torch.ones((3, config.q_lora_rank), dtype=torch.bfloat16, device="npu")
+    with torch.no_grad():
+        main.weight.copy_(torch.ones(main.weight.shape).to(torch.float8_e4m3fn))
+        main.weight_scale_inv.fill_(127)
+        method.prepare_weight_scales(main)
+        scales = method.projection_weight_scales
+        assert scales.stride() == (1, main.weight.shape[0])
+        attn.prepare_joint_query()
+        assert attn.joint_q_weight is None and attn.joint_q_scales is None
+        for exponent in (125, 128):
+            main.weight_scale_inv.data = torch.full_like(
+                main.weight_scale_inv, exponent
+            )
+            method.prepare_weight_scales(main)
+            assert method.projection_weight_scales.data_ptr() == scales.data_ptr()
+            projected, _ = main(latent, block_scale=None, output_dtype=None)
+            expected = torch.full_like(
+                projected, config.q_lora_rank * 2 ** (exponent - 127)
+            )
+            torch.testing.assert_close(projected.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_joint_query_matches_independent_projections_after_weight_reload():
+    from tokenspeed_kernel.ops.gemm import quantize_grouped_fp8_projection_input
+
+    config = _config()
+    config.q_lora_rank = 128
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            24,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.24.attn",
+            aux_stream=None,
+        )
+    layers = (attn.wq_b, attn.indexer.wq_b)
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    with torch.no_grad():
+        for layer in layers:
+            layer.weight.copy_(
+                torch.randn(layer.weight.shape, generator=gen).to(torch.float8_e4m3fn)
+            )
+            layer.weight_scale_inv.fill_(126)
+            layer.quant_method.prepare_weight_scales(layer)
+        attn.prepare_joint_query()
+        weight_ptr = attn.joint_q_weight.data_ptr()
+        scale_ptr = attn.joint_q_scales.data_ptr()
+        for exponent in (127, 125):
+            # Simulate a loader replacing canonical storage on a later update.
+            layers[0].weight_scale_inv.fill_(exponent + 1)
+            layers[1].weight_scale_inv.data = torch.full_like(
+                layers[1].weight_scale_inv, exponent
+            )
+            for layer in layers:
+                layer.quant_method.prepare_weight_scales(layer)
+            attn.prepare_joint_query()
+            assert attn.joint_q_weight.data_ptr() == weight_ptr
+            assert attn.joint_q_scales.data_ptr() == scale_ptr
+            for rows in (0, 1, 37):
+                latent = (
+                    torch.randn((rows, config.q_lora_rank), generator=gen)
+                    .bfloat16()
+                    .npu()
+                )
+                main, index = attn._project_joint_query(latent)
+                codes, scale = quantize_grouped_fp8_projection_input(
+                    latent.unsqueeze(1)
+                )
+                prequantized = attn._project_joint_query(
+                    codes.squeeze(1), scale.squeeze(1).view(torch.uint8)
+                )
+                for got, expected in zip(prequantized, (main, index), strict=True):
+                    torch.testing.assert_close(
+                        got.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
+                for layer, combined in zip(layers, (main, index), strict=True):
+                    expected, _ = layer(latent, block_scale=None, output_dtype=None)
+                    torch.testing.assert_close(
+                        combined.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
+
+        # A rebuilt indexer with a different method cannot reuse a captured joint GEMM.
+        layers[1].quant_method = UnquantizedLinearMethod()
+        with pytest.raises(ValueError, match="joint Q projection layout changed"):
+            attn.prepare_joint_query()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_joint_compressor_matches_separate_bf16_projections():
+    config = _config()
+    config.q_lora_rank = 128
+    config.index_n_heads = 32
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    gen = torch.Generator(device="cpu").manual_seed(20)
+    with torch.no_grad():
+        for layer in (attn.wq_b, attn.indexer.wq_b):
+            layer.weight_scale_inv.fill_(127)
+            layer.quant_method.prepare_weight_scales(layer)
+        attn.prepare_joint_query()
+        layers = (attn.compressor.wkv_wgate, attn.indexer.weights_proj)
+        weights = [
+            torch.randn(layer.weight.shape, generator=gen).bfloat16()
+            for layer in layers
+        ]
+        for layer, weight in zip(layers, weights, strict=True):
+            layer.weight.copy_(weight)
+        attn.prepare_joint_compressor()
+        for rows in (0, 1, 37, 512):
+            x = torch.randn((rows, config.hidden_size), generator=gen).bfloat16()
+            content_gate, index_weight = attn._project_joint_compressor(x.npu())
+            torch.testing.assert_close(
+                content_gate.cpu(),
+                x.float() @ weights[0].float().T,
+                rtol=2e-5,
+                atol=2e-5,
+            )
+            torch.testing.assert_close(
+                index_weight.cpu(),
+                (x.float() @ weights[1].float().T).bfloat16(),
+                rtol=0,
+                atol=0,
+            )

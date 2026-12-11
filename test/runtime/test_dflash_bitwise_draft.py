@@ -253,6 +253,12 @@ class _WritePool:
     def get_value_buffer(self, layer_id):
         return self.v[layer_id]
 
+    def kv_write_target(self, layer_id, slots, write_mask):
+        from tokenspeed_kernel.ops.attention.prologue import HeadKVCache
+
+        assert write_mask is None
+        return HeadKVCache(self.k[layer_id], self.v[layer_id], None, slots)
+
     def set_kv_buffer(self, layer, loc, cache_k, cache_v):
         from tokenspeed_kernel.ops.kvcache.triton import store_kv_cache
 

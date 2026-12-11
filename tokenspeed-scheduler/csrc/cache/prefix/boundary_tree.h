@@ -591,16 +591,15 @@ private:
                 node.state_entries_[hold.tier_] += hold.state_ ? delta : 0;
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
-                if (((hold.tier_ != kDevice && (hold.closed_ || config_.has_disk_tier)) ||
-                     (hold.state_ && config_.has_disk_tier)) &&
-                    lower_tier_entries_observer_) {
+                if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
                 break;
             case Hold::Kind::kPendingStore:
                 node.pending_stores_ += delta;
                 node.pending_checkpoint_stores_ += hold.state_ ? delta : 0;
-                if (config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0) &&
+                if (((config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0)) ||
+                     node.OnHost() != was_on_host) &&
                     lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }

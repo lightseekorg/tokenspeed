@@ -28,6 +28,8 @@ from tokenspeed_kernel.ops.moe._cute_dsl import k3_decode_support
 MIB = 1 << 20
 # The experts kernel's table rows (``moe.experts.PREFETCH_ROWS``).
 ROWS = 8
+# Every row count the chain can bind.
+SERVED = tuple(range(1, k3_decode_support.MAX_ROWS + 1))
 
 
 def _bytes(n):
@@ -96,12 +98,12 @@ def test_next_attention_launches_group_row_counts_by_cap_and_carveout(monkeypatc
 
 def test_the_served_row_counts_take_one_next_attention_prefetch_each():
     """No row count gets both the in-kernel table and a side-stream launch."""
-    groups = prefetch.next_attention_groups(k3_decode_support.BATCHES)
+    groups = prefetch.next_attention_groups(SERVED)
     launched = [b for batches in groups.values() for b in batches]
-    ahead = prefetch.experts_ahead_caps(k3_decode_support.BATCHES)
+    ahead = prefetch.experts_ahead_caps(SERVED)
     assert len(launched) == len(set(launched))
     assert not set(launched) & set(ahead)
-    assert set(launched) | set(ahead) <= set(k3_decode_support.BATCHES)
+    assert set(launched) | set(ahead) <= set(SERVED)
 
 
 def test_attention_prefetches_keep_the_served_row_counts_they_turn_on(monkeypatch):
@@ -110,8 +112,25 @@ def test_attention_prefetches_keep_the_served_row_counts_they_turn_on(monkeypatc
     monkeypatch.setitem(prefetch.ATTENTION_MOE, "mla", "8:1")
     served = (1, 3, 5, 6, 8, 16)
     assert prefetch.oproj_down_batches(served) == (3, 5, 8)
-    assert prefetch.attention_moe_batches(False, served) == (5, 6, 8)
-    assert prefetch.attention_moe_batches(True, served) == (8,)
+    assert prefetch.attention_moe_batches(False, served, {}) == (5, 6, 8)
+    assert prefetch.attention_moe_batches(True, served, {}) == (8,)
+
+
+def test_an_attention_prefetch_whose_free_sms_hold_it_is_dropped(monkeypatch):
+    """No prefetch runs where the core and producer leave room for all of it.
+
+    The producer then loads its weights beside the core while the prefetch would
+    run, so the prefetch only takes HBM bandwidth from those loads. Where the free
+    SMs fall short of the prefetch's grid, or are unknown, the prefetch stays.
+    """
+    monkeypatch.setitem(prefetch.ATTENTION_MOE, "kda", "5-8:1")
+    monkeypatch.setitem(prefetch.ATTENTION_MOE, "mla", "8:1")
+    grid = prefetch.ATTENTION_MOE_GRID
+    free = {5: grid - 1, 6: grid, 8: grid + 20, 16: grid}
+    served = (5, 6, 7, 8, 16)
+    assert prefetch.attention_moe_batches(False, served, free) == (5, 7)
+    assert prefetch.attention_moe_batches(True, served, free) == ()
+    assert prefetch.attention_moe_batches(True, served, {}) == (8,)
 
 
 def test_the_front_weight_is_prefetched_once_per_served_row_count():
@@ -121,8 +140,8 @@ def test_the_front_weight_is_prefetched_once_per_served_row_count():
     o-projection while the attention core runs; a second prefetch of it after
     the o-projection exit only adds traffic beside the front GEMM.
     """
-    served = k3_decode_support.BATCHES
-    kda = set(prefetch.attention_moe_batches(False, served))
-    mla = set(prefetch.attention_moe_batches(True, served))
+    served = SERVED
+    kda = set(prefetch.attention_moe_batches(False, served, {}))
+    mla = set(prefetch.attention_moe_batches(True, served, {}))
     assert kda & mla
     assert not kda & mla & set(prefetch.oproj_down_batches(served))

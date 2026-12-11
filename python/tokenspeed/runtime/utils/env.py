@@ -430,6 +430,7 @@ class Envs:
     # "uniform" routes each token to a fixed random set of experts, so dummy
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
+    TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.
@@ -440,7 +441,8 @@ class Envs:
     TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
-    # Qwen4-Exp QSA
+    # Qwen cache
+    TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
     TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)

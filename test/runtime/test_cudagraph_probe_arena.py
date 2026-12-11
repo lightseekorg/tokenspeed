@@ -173,6 +173,7 @@ def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
     reason="requires an NVIDIA GPU",
 )
 def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
+    from dataclasses import replace
     from test.runtime.test_cache_setup import _mla_config
 
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -183,6 +184,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         OrdinaryRecipe,
     )
 
+    attn_config = replace(_mla_config(), device=f"cuda:{torch.cuda.current_device()}")
     recipe = OrdinaryRecipe(
         family="mla",
         server_args=SimpleNamespace(
@@ -195,7 +197,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         model_config=SimpleNamespace(
             num_attention_layers=2, hf_config=SimpleNamespace()
         ),
-        attn_config=_mla_config(),
+        attn_config=attn_config,
         draft_model_config=None,
         draft_attn_config=None,
         cache_budget_bytes=0,
@@ -218,7 +220,7 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
     setup = recipe.setup()
     arena = CacheArena(
         setup.spec.memory_plan,
-        "cuda",
+        attn_config.device,
         cache_group_specs=setup.spec.cache_group_specs,
         storage_plan=setup.spec.storage_plan,
     )
@@ -247,12 +249,11 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
     assert serving.spec.storage_plan.device_budget_bytes < recipe.cache_budget_bytes
     serving_arena = CacheArena(
         serving.spec.memory_plan,
-        "cuda",
+        attn_config.device,
         cache_group_specs=serving.spec.cache_group_specs,
         storage_plan=serving.spec.storage_plan,
     )
     assert serving_arena.compute_field("layer.0.latent_kv").shape[0] == rows
-    from dataclasses import replace
 
     recipe.attn_config = replace(recipe.attn_config, context_len=131072)
     longer = recipe.setup()
@@ -491,7 +492,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         )
 
     target = SimpleNamespace(
-        model=SimpleNamespace(),
+        model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda _tokens: None,
     )

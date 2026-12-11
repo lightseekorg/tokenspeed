@@ -27,9 +27,13 @@ from types import ModuleType
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
+from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedRoPEPositions
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _PAGED_FORMATS,
-    _copy_attention_heads,
+)
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    _copy_attention_heads as _triton_copy_attention_heads,
 )
 from tokenspeed_kernel.ops.attention.mla.cuda import flash_mla_sparse_fwd
 from tokenspeed_kernel.platform import (
@@ -41,8 +45,22 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _FLASH_MLA_API: ModuleType | None = None
-if current_platform().is_hopper_plus and has_optional_package("flash_mla"):
+if (
+    current_platform().is_hopper_plus or current_platform().is_ascend_950
+) and has_optional_package("flash_mla"):
     import flash_mla.flash_mla_interface as _FLASH_MLA_API
+
+if current_platform().is_ascend_950 and has_optional_package("flash_mla"):
+    register_kernel(
+        "attention",
+        "dsv41_selected_attention",
+        name="ascend_flashmla_dsv41_selected_attention",
+        solution="flashmla",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        traits={"flashmla_eligible": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ImportRef(__name__, "selected_attention"))
 
 _FUSED_DECODE_CAPABILITY = CapabilityRequirement(
     min_arch_version=ArchVersion(10, 0),
@@ -50,11 +68,26 @@ _FUSED_DECODE_CAPABILITY = CapabilityRequirement(
     vendors=frozenset({"nvidia"}),
 )
 _FUSED_FLASH_MLA_API: ModuleType | None = None
-if _FUSED_DECODE_CAPABILITY.satisfied_by(current_platform()):
+if (
+    _FUSED_DECODE_CAPABILITY.satisfied_by(current_platform())
+    or current_platform().is_ascend_950
+):
     try:
         from flash_mla import fused_norm_rope_attn_rope_cast as _FUSED_FLASH_MLA_API
     except ImportError:
         pass
+
+
+if current_platform().is_ascend_950 and _FUSED_FLASH_MLA_API is not None:
+    register_kernel(
+        "attention",
+        "dsv41_selected_attention_fp8",
+        name="ascend_flashmla_selected_attention_fp8",
+        solution="flashmla",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        priority=Priority.SPECIALIZED,
+    )(ImportRef(__name__, "flashmla_selected_attention_fp8"))
 
 
 def flash_mla_api() -> ModuleType:
@@ -73,7 +106,9 @@ def is_flash_mla_v41_available() -> bool:
 
 def is_flash_mla_fused_decode_available() -> bool:
     """Return whether the native fused decode API is available on this target."""
-    return _FUSED_FLASH_MLA_API is not None
+    return _FUSED_FLASH_MLA_API is not None and _FUSED_DECODE_CAPABILITY.satisfied_by(
+        current_platform()
+    )
 
 
 def new_flashmla_schedule() -> object:
@@ -81,16 +116,27 @@ def new_flashmla_schedule() -> object:
     return flash_mla_api().get_mla_metadata()[0]
 
 
-def _native_query(q, sink):
+def _copy_attention_heads(dst, src, sink, sink_out):
+    if dst.device.type == "cuda":
+        return _triton_copy_attention_heads(dst, src, sink, sink_out)
+    heads = min(dst.size(1), src.size(1))
+    dst[:, :heads].copy_(src[:, :heads])
+    dst[:, heads:].zero_()
+    if sink_out is not None:
+        sink_out[: sink.numel()].copy_(sink)
+        sink_out[sink.numel() :].fill_(-torch.inf)
+
+
+def _native_query(q, sink, *, strided_tokens):
     if q.ndim != 3 or q.shape[-1] != 512 or q.dtype != torch.bfloat16:
         raise ValueError("V4.1 query must be BF16 [tokens, heads, 512]")
     heads = q.shape[1]
     if not 1 <= heads <= 128:
         raise ValueError("FlashMLA V4.1 requires 1..128 query heads")
     padded = 64 if heads <= 64 else 128
-    if sink is None:
+    if sink is None and padded != heads:
         return F.pad(q, (0, 0, 0, padded - heads)).contiguous(), None
-    if (
+    if sink is not None and (
         sink.shape not in ((heads,), (padded,))
         or sink.dtype != torch.float32
         or sink.device != q.device
@@ -99,7 +145,11 @@ def _native_query(q, sink):
             "attention sink must be FP32 [query heads] on the query device"
         )
     if padded == heads:
-        return q.contiguous(), sink.contiguous()
+        # Fused prefill reads q.stride(0). Joint main/index projections
+        # share each token's row while the main heads themselves are dense.
+        if not strided_tokens or q.stride()[1:] != (512, 1) or q.stride(0) >= 2**31:
+            q = q.contiguous()
+        return q, None if sink is None else sink.contiguous()
     q_native = torch.empty((q.shape[0], padded, 512), dtype=q.dtype, device=q.device)
     sink_native = (
         sink.contiguous()
@@ -267,28 +317,47 @@ def flashmla_selected_attention_fp8(
     global_lens: torch.Tensor | None,
     attn_sink: torch.Tensor | None,
     softmax_scale: float,
-    positions: torch.Tensor,
+    positions: torch.Tensor | PreparedRoPEPositions,
     cos_sin_cache: torch.Tensor,
     num_groups: int,
     prefill_kv: torch.Tensor | None,
     prefill_indices: torch.Tensor | None,
+    *,
+    positions_nonnegative: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rotate permuted BF16 Q [T,H,512], attend selected cache rows, and inverse-RoPE O.
+    """Rotate BF16 Q, attend selected cache rows, and inverse-RoPE FP8 output.
 
     SWA and optional global cache inputs are page-planar fields with physical
-    slots [T,capacity] and lengths [T]. Alternatively, pass a BF16 workspace
-    [rows,1,512] and its indices [T,capacity] with all paged inputs set to None.
-    The optional FP32 sink has shape [H]. Positions [T] index the FP32
-    [max_positions,64] cosine/sine table, with negative padding positions using
-    row zero. Empty selections produce zero.
+    slots [T, capacity] and lengths [T]; a BF16 workspace [rows, 1, 512] and
+    its indices [T, capacity] may replace them. Empty selections produce zero.
 
     The caller supplies bounded metadata: nonnegative slots address their
     cache field, lengths are within the selection capacity, and nonnegative
     positions are within the RoPE table. Paged fields include a readable null
-    page. These are the runtime producers' invariants, not device-side scans.
+    page.
 
-    Return E4M3 output [T,groups,H/groups*512] in the permuted O layout and
-    int32 packed per-32 scales [T,groups,H/groups*4] for the grouped projection.
+    Args:
+        q: Permuted BF16 [T, H, 512] query tensor.
+        swa_cache: Page-planar SWA cache, or None with ``prefill_kv``.
+        swa_slots: Physical SWA slots [T, capacity], or None with workspace.
+        swa_lens: SWA selection lengths [T], or None with workspace.
+        global_cache: Optional page-planar global cache, or None.
+        global_slots: Optional physical global slots [T, capacity], or None.
+        global_lens: Optional global selection lengths [T], or None.
+        attn_sink: Optional FP32 [H] attention sink logits.
+        softmax_scale: Attention softmax scale factor.
+        positions: Integer [T] positions into ``cos_sin_cache``.
+        cos_sin_cache: FP32 [max_positions, 64] cosine/sine table.
+        num_groups: Output head group count (8 heads per group).
+        prefill_kv: Optional BF16 [rows, 1, 512] workspace replacing cache.
+        prefill_indices: Integer [T, capacity] workspace indices.
+        positions_nonnegative: True when ``positions`` is already contiguous
+            int32 with nonnegative entries; otherwise clamped to zero first.
+
+    Returns:
+        Tuple of E4M3 output ``[T, groups, H / groups * 512]`` in the
+        permuted layout and int32 packed UE8M0 per-32 scales
+        ``[T, groups, H / groups * 4]`` for the grouped projection.
     """
     if _FUSED_FLASH_MLA_API is None:
         raise ImportError("Fused decode requires the native FlashMLA fused API")
@@ -299,6 +368,11 @@ def flashmla_selected_attention_fp8(
         raise ValueError(
             "Fused decode requires 64 or 128 heads with 8 heads per output group"
         )
+    prepared_positions = isinstance(positions, PreparedRoPEPositions)
+    if prepared_positions:
+        positions = positions.values
+        if positions.dtype != torch.int32 or not positions.is_contiguous():
+            raise ValueError("Prepared RoPE positions must be contiguous int32")
     paged_inputs = (
         swa_cache,
         swa_slots,
@@ -325,6 +399,10 @@ def flashmla_selected_attention_fp8(
         torch.int64,
     ):
         raise ValueError("Fused decode positions must be integer [tokens]")
+    if positions_nonnegative and (
+        positions.dtype != torch.int32 or not positions.is_contiguous()
+    ):
+        raise ValueError("positions_nonnegative requires contiguous int32 positions")
     if (
         cos_sin_cache.ndim != 2
         or cos_sin_cache.shape[0] == 0
@@ -333,7 +411,9 @@ def flashmla_selected_attention_fp8(
     ):
         raise ValueError("Fused decode RoPE table must be FP32 [max_positions,64]")
 
-    q, attn_sink = _native_query(q, attn_sink)
+    q, attn_sink = _native_query(
+        q, attn_sink, strided_tokens=prefill_kv is not None and q.device.type == "npu"
+    )
     if prefill_kv is not None:
         if any(tensor is not None for tensor in paged_inputs):
             raise ValueError("workspace attention does not take paged inputs")
@@ -350,6 +430,10 @@ def flashmla_selected_attention_fp8(
         ):
             raise ValueError("workspace indices must be integer [tokens, capacity]")
     else:
+        if q.device.type == "npu":
+            raise ValueError(
+                "Ascend fused attention requires the BF16 prefill workspace"
+            )
         if swa_cache is None:
             raise ValueError("paged attention requires a SWA cache")
         if (global_cache is None) != (global_slots is None) or (
@@ -365,16 +449,18 @@ def flashmla_selected_attention_fp8(
             extra_cache = _paged(global_cache, "global", 256)
             extra_indices, extra_lengths = _slots(global_slots, global_lens, tokens)
     if tokens == 0:
-        width = heads // num_groups * 512
-        return (
-            q.new_empty((0, num_groups, width), dtype=torch.float8_e4m3fn),
-            q.new_empty((0, num_groups, width // 128), dtype=torch.int32),
-        )
+        from tokenspeed_kernel.ops.attention.dsv41 import allocate_fp8_output
+
+        return allocate_fp8_output(q.device, num_groups, 0, zeroed=False)
 
     common = dict(
         enable_q_norm=False,
         rms_norm_eps=0.0,
-        token_positions=positions.clamp_min(0).to(torch.int32).contiguous(),
+        token_positions=(
+            positions
+            if positions_nonnegative or prepared_positions
+            else positions.clamp_min(0).to(torch.int32).contiguous()
+        ),
         is_rope_neox_style=False,
         rope_dim=64,
         cos_sin_cache=cos_sin_cache.contiguous(),
@@ -478,6 +564,29 @@ def selected_attention(
         raise ValueError("out must match query shape and dtype")
     if q.shape[0] == 0:
         return q if out is None else out
+    if q.device.type == "npu" and not prefill:
+        # The native paged ABI on Ascend interleaves values and scales per
+        # token. TokenSpeed stores them in separate planes within each page.
+        # Gather just the selected rows and feed native sparse BF16 attention.
+        from tokenspeed_kernel.ops.attention.dsv41.triton import (
+            _paged_selected_attention,
+        )
+
+        return _paged_selected_attention(
+            q,
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            global_cache,
+            global_slots,
+            global_lens,
+            None if attn_sink is None else attn_sink[: q.shape[1]],
+            softmax_scale,
+            out,
+            query_chunk_size,
+            lse,
+            _flashmla_compact_tile,
+        )
     api = flash_mla_api()
     if prefill:
         if prefill_kv.dtype != torch.bfloat16 or prefill_kv.shape[-1] != 512:
@@ -505,7 +614,9 @@ def selected_attention(
         for start in range(0, q.shape[0], query_chunk_size):
             end = min(start + query_chunk_size, q.shape[0])
             if query_buffer is None:
-                q_native, sink_native = _native_query(q[start:end], attn_sink)
+                q_native, sink_native = _native_query(
+                    q[start:end], attn_sink, strided_tokens=False
+                )
                 if q_native.shape[1] != q.shape[1]:
                     query_buffer = q_native
             else:
@@ -524,6 +635,14 @@ def selected_attention(
             )
             if lse is not None:
                 lse[start:end].copy_(tile_lse[:, : q.shape[1]])
+                if q.device.type == "npu":
+                    # Ascend FlashMLA returns +inf for an empty selection.
+                    # Use log(0) so this rank contributes zero attention mass.
+                    tile_indices = indices[start:end]
+                    valid = (
+                        (tile_indices >= 0) & (tile_indices < prefill_kv.size(0))
+                    ).any(dim=1)
+                    lse[start:end].masked_fill_(~valid[:, None], -torch.inf)
             if destination is None:
                 return result[:, : q.shape[1], :]
             _copy_attention_heads(
@@ -534,7 +653,7 @@ def selected_attention(
             del result, q_native
         return destination
     else:
-        q_native, sink_native = _native_query(q, attn_sink)
+        q_native, sink_native = _native_query(q, attn_sink, strided_tokens=False)
         if schedule is None:
             raise ValueError("native decode requires a caller-owned schedule")
         if (global_cache is None) != (global_slots is None) or (
@@ -650,3 +769,23 @@ if (
             out.copy_(result)
             return out
         return result
+
+
+def _flashmla_compact_tile(q, kv, indices, attn_sink, softmax_scale, out, lse):
+    selected_attention(
+        q,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        attn_sink,
+        softmax_scale,
+        out,
+        q.size(0),
+        None,
+        kv.reshape(-1, 1, 512),
+        indices,
+        lse=lse,
+    )

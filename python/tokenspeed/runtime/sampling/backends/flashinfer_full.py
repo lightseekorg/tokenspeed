@@ -474,11 +474,12 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
         use_draft_prob = sampling_info.draft_probs is not None
         draft_probs = (
-            self._gather_draft_probs(
+            self._prepare_draft_probs(
                 sampling_info.draft_probs,
                 sampling_info.req_pool_indices,
                 bs,
                 num_tokens_per_req,
+                batch_order=True,
             )
             if use_draft_prob
             else None

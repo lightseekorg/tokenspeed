@@ -5333,6 +5333,7 @@ def _moe_apply_unquant_trtllm() -> object:
         torch.nn.Module(),
         router_logits,
         do_finalize=False,
+        routing_staged=False,
     )
 
 
@@ -5390,7 +5391,9 @@ def _moe_apply_unquant_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_fp8_cutlass() -> object:
@@ -5417,7 +5420,9 @@ def _moe_apply_fp8_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_plan(
@@ -5458,7 +5463,9 @@ def _moe_apply_mxfp4_plan(
 def _moe_apply_mxfp4_invoke(plan: dict) -> object:
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_cutlass_w4a16() -> object:
@@ -5685,7 +5692,9 @@ def _moe_apply_fp8_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_nvfp4_trtllm() -> object:
@@ -5718,6 +5727,7 @@ def _moe_apply_nvfp4_trtllm() -> object:
         torch.nn.Module(),
         router_logits,
         do_finalize=False,
+        routing_staged=False,
     )
 
 
@@ -5745,7 +5755,9 @@ def _moe_apply_nvfp4_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_nvfp4_trtllm_routed() -> object:
@@ -5783,6 +5795,7 @@ def _moe_apply_nvfp4_trtllm_routed() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5814,7 +5827,9 @@ def _moe_apply_nvfp4_trtllm_unconstrained_routing() -> object:
     assert plan["support_routing"] is True
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_unquant_trtllm_routed() -> object:
@@ -5852,6 +5867,7 @@ def _moe_apply_unquant_trtllm_routed() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5882,7 +5898,9 @@ def _moe_apply_nvfp4_deepep_cutedsl() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_fp8_deepep_deep_gemm() -> object:
@@ -5923,6 +5941,7 @@ def _moe_apply_fp8_deepep_deep_gemm() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5950,7 +5969,9 @@ def _moe_apply_mxfp4_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_triton() -> object:
@@ -5987,6 +6008,7 @@ def _moe_apply_mxfp4_triton() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6019,6 +6041,7 @@ def _moe_apply_fp8_block(ispp: int, apply: str, preprocessor: str | None) -> obj
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6056,6 +6079,7 @@ def _moe_apply_unquant_triton() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6082,7 +6106,9 @@ def _moe_apply_mxfp4_gluon() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxint4_trtllm() -> object:
@@ -6108,7 +6134,9 @@ def _moe_apply_mxint4_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_dynamic_tp() -> object:
@@ -6139,6 +6167,7 @@ def _moe_apply_mxfp4_dynamic_tp() -> object:
         x,
         torch.nn.Module(),
         router_logits,
+        routing_staged=False,
     )
 
 
@@ -7438,9 +7467,9 @@ _CASES = [
         )
     ],
     # DeepSeek V4.1 MXFP8 projections on gfx950: the weight-streaming decode
-    # kernel through 256 rows (ahead of the skinny kernel's 64-row range),
-    # the large-tile kernel beyond, and from 64 rows on for 2**26-element
-    # weights.
+    # kernel through 256 rows (ahead of the skinny kernel's 64-row range), or
+    # 512 for shapes with a 512-row config, the large-tile kernel beyond, and
+    # from 64 rows on for 2**26-element weights.
     *[
         _case(
             _is_cdna4,
@@ -7457,7 +7486,10 @@ _CASES = [
             (65, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (192, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (256, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
-            (257, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (512, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (513, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (256, 2048, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (257, 2048, 2048, "gluon_mm_mxfp8_gfx950"),
             (65, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
             (256, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
         )
@@ -9031,3 +9063,181 @@ def test_fa3_declares_sinks_from_the_installed_signature(
         Platform.override(real_platform)
         KernelRegistry._instance = real_registry
         importlib.reload(_attention_flash_attn)
+
+
+def test_dense_format_signature_and_fast_selection_override(
+    h100_platform: PlatformInfo,
+) -> None:
+    """Verifies cached dense signatures, fast selection overrides, and plans."""
+    from tokenspeed_kernel.ops.gemm import (
+        fp8_projection,
+        plan_fp8_projection,
+        prepare_fp8_projection,
+    )
+    from tokenspeed_kernel.ops.quantization import (
+        plan_rmsnorm_quantize_fp8_group32,
+        rmsnorm_quantize_fp8_group32,
+        silu_and_mul_quantize_fp8_group128,
+    )
+    from tokenspeed_kernel.registry import KernelSpec
+    from tokenspeed_kernel.selection import kernel_override
+    from tokenspeed_kernel.signature import dense_format_signature
+
+    sig = dense_format_signature(("a", "b"), (torch.bfloat16, torch.float8_e4m3fn))
+    assert sig == format_signature(
+        a=dense_tensor_format(torch.bfloat16),
+        b=dense_tensor_format(torch.float8_e4m3fn),
+    )
+
+    real_platform = Platform.get()
+    real_registry = KernelRegistry.get()
+    try:
+        Platform.override(h100_platform)
+        KernelRegistry.reset()
+        registry = KernelRegistry.get()
+        leaf_hi = lambda *_a, **_kw: "hi"  # noqa: E731
+        leaf_lo = lambda *_a, **_kw: "lo"  # noqa: E731
+        spec_hi = KernelSpec(
+            name="hi",
+            family="unit_fast",
+            mode="fast_mode",
+            solution="hi",
+            priority=Priority.PERFORMANT,
+            format_signatures=frozenset({sig}),
+            traits={"mode": frozenset({"a", "b"})},
+        )
+        spec_lo = KernelSpec(
+            name="lo",
+            family="unit_fast",
+            mode="fast_mode",
+            solution="lo",
+            priority=Priority.PORTABLE,
+            format_signatures=frozenset({sig}),
+            traits={"mode": frozenset({"a", "b"})},
+        )
+        registry.register(spec_hi, leaf_hi)
+        registry.register(spec_lo, leaf_lo)
+        registry.clear_cache()
+
+        assert (
+            select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+            == "hi"
+        )
+        # Hot cache hit still returns the priority choice.
+        assert (
+            select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+            == "hi"
+        )
+        with kernel_override("unit_fast", "fast_mode", "lo"):
+            assert (
+                select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+                == "lo"
+            )
+        assert (
+            select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+            == "hi"
+        )
+        # Multi-trait fallback matches non-1-trait fast key too.
+        spec_multi = KernelSpec(
+            name="m_hi",
+            family="unit_fast_multi",
+            mode="fast_mode",
+            solution="m_hi",
+            priority=Priority.PERFORMANT,
+            format_signatures=frozenset({sig}),
+            traits={"mode": frozenset({"a"}), "flag": frozenset({False, True})},
+        )
+        registry.register(spec_multi, leaf_hi)
+        registry.clear_cache()
+        assert (
+            select_kernel(
+                "unit_fast_multi",
+                "fast_mode",
+                sig,
+                traits={"mode": "a", "flag": True},
+            ).name
+            == "m_hi"
+        )
+        assert (
+            select_kernel(
+                "unit_fast_multi",
+                "fast_mode",
+                sig,
+                traits={"mode": "a", "flag": True},
+            ).name
+            == "m_hi"
+        )
+        # Quantization dispatcher uses the cached dense signature for group-128.
+        sig_x = dense_format_signature(("x",), (torch.bfloat16,))
+
+        def _stub_g128(
+            x: torch.Tensor, limit: float | None
+        ) -> tuple[torch.Tensor, float | None]:
+            return x, limit
+
+        registry.register(
+            KernelSpec(
+                name="stub_silu_g128",
+                family="quantization",
+                mode="silu_and_mul_fp8_group128",
+                solution="stub",
+                priority=Priority.PERFORMANT,
+                format_signatures=frozenset({sig_x}),
+            ),
+            _stub_g128,
+        )
+        registry.clear_cache()
+        dummy_x = torch.empty((2, 256), dtype=torch.bfloat16)
+        got_x, got_limit = silu_and_mul_quantize_fp8_group128(dummy_x, 10.0)
+        assert got_x is dummy_x and got_limit == 10.0
+    finally:
+        Platform.override(real_platform)
+        KernelRegistry._instance = real_registry
+
+    if not torch.cuda.is_available():
+        return
+    try:
+        x = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
+        norm_w = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+        q_plan = plan_rmsnorm_quantize_fp8_group32(x.dtype, solution=None)
+        expected_norm, expected_q, expected_s = rmsnorm_quantize_fp8_group32(
+            x,
+            norm_w,
+            1e-6,
+            scale_layout="packed",
+            return_normalized=True,
+            override=None,
+            solution=None,
+        )
+        got_norm, got_q, got_s = rmsnorm_quantize_fp8_group32(
+            x,
+            norm_w,
+            1e-6,
+            scale_layout="packed",
+            return_normalized=True,
+            override=None,
+            solution=None,
+            plan=q_plan,
+        )
+        torch.testing.assert_close(got_norm, expected_norm, rtol=0, atol=0)
+        assert torch.equal(got_q.view(torch.uint8), expected_q.view(torch.uint8))
+        assert torch.equal(got_s, expected_s)
+
+        w_q = torch.ones(64, 128, device="cuda", dtype=torch.float8_e4m3fn)
+        w_s = torch.full((64, 4), 127, device="cuda", dtype=torch.uint8)
+        prepared_w_s = prepare_fp8_projection(w_q, w_s)
+        if prepared_w_s is None:
+            pytest.skip("Current GPU lacks fp8_projection kernel")
+        proj_plan = plan_fp8_projection(
+            mode="fp8_projection",
+            output_dim=w_q.shape[0],
+            input_dim=w_q.shape[1],
+            device=x.device,
+        )
+        expected_out = fp8_projection(expected_q, expected_s, w_q, prepared_w_s, None)
+        got_out = fp8_projection(
+            expected_q, expected_s, w_q, prepared_w_s, None, plan=proj_plan
+        )
+        torch.testing.assert_close(got_out, expected_out, rtol=0, atol=0)
+    except kernel_NoKernelFoundError:
+        pytest.skip("Current GPU lacks MXFP8 projection/rmsnorm kernel")

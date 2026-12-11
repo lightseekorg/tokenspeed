@@ -88,8 +88,9 @@ class UnloadedExperts(nn.Module):
         do_finalize,
         out=None,
         defer_topk_reduce=False,
+        routing_staged,
     ):
-        assert out is None and not defer_topk_reduce
+        assert out is None and not defer_topk_reduce and not routing_staged
         factor = (
             topk_output.topk_weights.float()
             * (1.0 + topk_output.topk_ids.float() / self.num_experts)
@@ -211,6 +212,7 @@ def test_attention_dp_front_preserves_routing_and_output(monkeypatch, rows):
                 num_global_tokens=2 * rows,
                 max_num_tokens_per_gpu=rows,
                 do_finalize=True,
+                routing_staged=False,
             )
             if layer.routed_expert_norm is not None:
                 routed = layer.routed_expert_norm(routed)
@@ -287,6 +289,7 @@ def test_attention_dp_front_and_shared_work_finish_before_their_consumers(monkey
             num_global_tokens=2 * rows,
             max_num_tokens_per_gpu=rows,
             do_finalize=True,
+            routing_staged=False,
         )
         if layer.routed_expert_norm is not None:
             routed = layer.routed_expert_norm(routed)

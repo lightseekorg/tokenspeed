@@ -27,17 +27,27 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar
 
+from tokenspeed.runtime.distributed.pp_stage import pp_target_cache_windows
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.layers.attention.configs.base import (
     SoftmaxAttnConfig,
 )
+from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import (
     configured_token_limit,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.flat_kv import pack_flat_kv
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
+    pipeline_cache_ownership,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     CacheLayout,
+    cache_field_layer_id,
     pack,
+    uses_atom_pages,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge import (
     SchedulerLimits,
@@ -151,13 +161,7 @@ class CacheRecipe(ABC):
         )
 
         groups = self.groups()
-        layout = pack(
-            groups,
-            prefix_granularity=self.prefix_granularity,
-            cache_blocks_per_lcm_block=self.packing(groups),
-            alignment=self.alignment,
-            max_padding_fraction=self.max_padding_fraction,
-        )
+        layout = self.pack_groups(groups)
         self.check_layout(layout)
         if type(self).num_lcm_blocks is not CacheRecipe.num_lcm_blocks:
             raise TypeError(
@@ -192,6 +196,7 @@ class CacheRecipe(ABC):
                 * (policy.hot_tokens + policy.reserved_tokens),
             )
         )
+        offload_device = None if offload is None else self.attn_config.device
         unit = layout.bind(1).narrow_to_layers(*resident_cache_window)
         workspace_bytes = self.workspace_bytes()
         local_limit, error = 0, None
@@ -213,6 +218,7 @@ class CacheRecipe(ABC):
                         * layout.prefix_granularity,
                     ),
                     probe_lcm_blocks=probe_parents,
+                    device=offload_device,
                 )
             elif probe_parents is not None:
                 local_limit = probe_parents
@@ -235,9 +241,14 @@ class CacheRecipe(ABC):
         if not 1 <= num_lcm_blocks <= capacity:
             raise ValueError("recipe capacity must fit the agreed parent limit")
         memory_plan = layout.bind(num_lcm_blocks)
-        storage_plan = plan_cache_storage(memory_plan, specs, offload=offload)
+        storage_plan = plan_cache_storage(
+            memory_plan, specs, offload=offload, device=offload_device
+        )
         resident_storage = plan_cache_storage(
-            memory_plan.narrow_to_layers(*resident_cache_window), specs, offload=offload
+            memory_plan.narrow_to_layers(*resident_cache_window),
+            specs,
+            offload=offload,
+            device=offload_device,
         )
         if (
             self.probe_batch_rows is None
@@ -340,6 +351,32 @@ class CacheRecipe(ABC):
             return 0
         return self.draft_model_config.num_attention_layers
 
+    @cached_property
+    def draft_window_tokens(self) -> int | None:
+        """The window a block draft whose every layer slides retains, or None
+        when the draft joins the full-attention group.
+
+        Such a draft owns a sliding-window group: its layers read nothing
+        older than the window, so the group keeps that window rather than the
+        whole history. KVP leaves it unsharded: PD cannot transfer a GQA
+        draft's K/V head rows out of a page-sharded group, and MLA DCP decode
+        reads no sliding window, so an MLA draft whose layers all slide is
+        configured without KVP (``MLAConfig.generate``), as every GQA draft is.
+        """
+        config = self.draft_attn_config
+        softmax = config.component(SoftmaxAttnConfig) if self.num_draft_layers else None
+        if (
+            not isinstance(softmax, (MHAConfig, MLAConfig))
+            or isinstance(softmax, DSAConfig)
+            or not config.draft_block_decode
+        ):
+            return None
+        from tokenspeed.runtime.models.dflash import get_dflash_window_tokens
+
+        return get_dflash_window_tokens(
+            self.draft_model_config.hf_config, self.num_draft_layers
+        )
+
     @property
     def layer_kv_head_counts(self) -> tuple[int, ...] | None:
         """Per-layer KV head count, when a family's layers differ."""
@@ -426,6 +463,44 @@ class CacheRecipe(ABC):
         """
         return None
 
+    @property
+    def uses_flat_kv(self) -> bool:
+        """Whether this recipe packs its groups in the shared FlatKV layout."""
+        return False
+
+    @cached_property
+    def _stage_cache_windows(self) -> tuple[tuple[int, int], ...]:
+        num_target_layers = len(self.layer_types) - self.num_draft_layers
+        owners = pipeline_cache_ownership(
+            num_target_layers,
+            self.num_draft_layers,
+            pp_target_cache_windows(
+                self.server_args.mapping, self.model_config, num_target_layers
+            ),
+        )
+        return tuple(owner.resident_cache_window for owner in owners)
+
+    def pack_groups(self, groups: Sequence[CacheGroupDeclaration]) -> CacheLayout:
+        """Apply the recipe's physical layout to its declared cache groups."""
+        packing = self.packing(groups)
+        if self.uses_flat_kv:
+            return pack_flat_kv(
+                groups,
+                stage_cache_windows=(
+                    self._stage_cache_windows if self.server_args.mapping.has_pp else ()
+                ),
+                prefix_granularity=self.prefix_granularity,
+                alignment=self.alignment,
+                packing=packing,
+            )
+        return pack(
+            groups,
+            prefix_granularity=self.prefix_granularity,
+            cache_blocks_per_lcm_block=packing,
+            alignment=self.alignment,
+            max_padding_fraction=self.max_padding_fraction,
+        )
+
     # ------------------------------------------------------------------
     # Seams: capacity
     # ------------------------------------------------------------------
@@ -442,9 +517,39 @@ class CacheRecipe(ABC):
         )
 
     def parent_id_limit(self, layout: CacheLayout) -> int:
-        """Keep both physical and sharded virtual CacheBlock IDs in int32."""
+        """Keep scheduler block IDs and translated kernel page IDs in int32."""
         # The null parent's virtual slots also occupy IDs in this range.
-        return 2**31 // self._max_packing(layout) - 1
+        limit = 2**31 // self._max_packing(layout) - 1
+        if not self.uses_flat_kv:
+            return limit
+        specs = {spec.group_id: spec for spec in self._group_specs}
+        packing = dict(layout.group_packing)
+        for field in layout.fields:
+            spec = specs[field.group_id]
+            if not uses_atom_pages(spec, field.field_id):
+                continue
+            layer_id = cache_field_layer_id(field.field_id)
+            page_size = self._flat_kv_kernel_page_size(spec, layer_id)
+            subpages = spec.block_granularity // page_size
+            atom_pages = field.page_stride_bytes // field.payload_bytes * subpages
+            limit = min(
+                limit,
+                ((1 << 31) - subpages)
+                // (packing[field.group_id] * spec.shard_count * atom_pages),
+            )
+        return limit
+
+    def _flat_kv_kernel_page_size(self, spec: CacheGroupSpec, layer_id: int) -> int:
+        from tokenspeed.runtime.layers.attention.backends.paged.mha import (
+            MHAAttnBackend,
+        )
+
+        config = (
+            self.attn_config
+            if layer_id < self.num_target_layers
+            else self.draft_attn_config
+        )
+        return MHAAttnBackend.resolve_kernel_page_size(config, spec.block_granularity)
 
     def select_num_lcm_blocks(self, layout: CacheLayout, *, max_lcm_blocks: int) -> int:
         """Apply model/token constraints to an already agreed memory limit."""

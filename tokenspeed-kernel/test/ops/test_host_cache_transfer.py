@@ -1814,7 +1814,7 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
 
 
 @pytest.mark.parametrize("chunk_bytes", [None, 64, 0])
-def test_staged_dma_coalesces_contiguous_extents_on_one_native_stream(
+def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(
     monkeypatch, chunk_bytes
 ):
     from tokenspeed_kernel.thirdparty.ascend import host_memory, memcpy
@@ -1833,6 +1833,9 @@ def test_staged_dma_coalesces_contiguous_extents_on_one_native_stream(
     workspace = module.HostTransferWorkspace()
     staging = torch.empty(64, dtype=torch.uint8)
     workspace.bind_staging_buffer(SimpleNamespace(acquire=lambda size, device: staging))
+    # Blocks 1->host 2 (offset 32..64) and 2->host 3 (offset 64..96) share chunk 1
+    # and are contiguous in both staging and host; block 3->host 5 (offset 128..160)
+    # runs in chunk 2.
     count, _ = workspace.load_block_transfers(
         ((0, 1, 2), (0, 2, 3), (0, 3, 5)), geometry=geometry
     )
@@ -1881,7 +1884,7 @@ def test_staged_dma_coalesces_contiguous_extents_on_one_native_stream(
     expected_device = device.clone()
     expected_device[96:] = 0xCC
 
-    def transfer(direction):
+    def transfer(direction, num_blocks):
         module._transfer_staged_dma(
             direction,
             buffers,
@@ -1890,22 +1893,49 @@ def test_staged_dma_coalesces_contiguous_extents_on_one_native_stream(
             workspace,
             block_rows,
             "stream",
-            num_blocks=count,
+            num_blocks=num_blocks,
             geometry_offset=0,
             num_geometry_rows=1,
             grid_cap=4,
         )
 
-    transfer("d2h")
+    transfer("d2h", count)
     assert torch.equal(host, expected_host)
     device.fill_(0xCC)
-    transfer("h2d")
+    transfer("h2d", count)
     assert torch.equal(device, expected_device)
-    assert stream_drains == [(npu, "stream"), (npu, "stream")]
+    assert stream_drains == [(npu, "stream")] * 4
     contiguous = (64,) if chunk_bytes is None else (32, 32)
     assert native_batches == [
         ("d2h", contiguous, 3, 71),
         ("d2h", (32,), 3, 71),
         ("h2d", contiguous, 3, 71),
         ("h2d", (32,), 3, 71),
+    ]
+
+    # Non-contiguous host targets in the same staging chunk must NOT coalesce.
+    native_batches.clear()
+    stream_drains.clear()
+    host.fill_(0xEE)
+    device.copy_(torch.arange(128, dtype=torch.uint8))
+    count_gap, _ = workspace.load_block_transfers(
+        ((0, 1, 1), (0, 2, 4)), geometry=geometry
+    )
+    block_rows, _ = workspace.commit_block_transfers(
+        count_gap, torch.device("cpu"), non_blocking=False
+    )
+    transfer("d2h", count_gap)
+    expected_gap_host = torch.full((192,), 0xEE, dtype=torch.uint8)
+    expected_gap_host[0:32] = device[0:32]
+    expected_gap_host[96:128] = device[32:64]
+    assert torch.equal(host, expected_gap_host)
+    device.fill_(0xAA)
+    transfer("h2d", count_gap)
+    expected_gap_device = torch.full((128,), 0xAA, dtype=torch.uint8)
+    expected_gap_device[0:64] = torch.arange(64, dtype=torch.uint8)
+    assert torch.equal(device, expected_gap_device)
+    assert stream_drains == [(npu, "stream"), (npu, "stream")]
+    assert native_batches == [
+        ("d2h", (32, 32), 3, 71),
+        ("h2d", (32, 32), 3, 71),
     ]

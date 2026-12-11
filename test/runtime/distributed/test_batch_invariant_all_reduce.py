@@ -70,6 +70,7 @@ def worker_main(rank: int, world_size: int, port: int, attn_tp: int) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
+    from tokenspeed_kernel.ops.communication.iris import iris_all_reduce_max_bytes
     from tokenspeed_kernel.platform import current_platform
 
     from tokenspeed.runtime.distributed.comm_backend import get_global_backend
@@ -154,8 +155,13 @@ def worker_main(rank: int, world_size: int, port: int, attn_tp: int) -> None:
             all_reduce(moved, group)
             assert torch.equal(moved[shift:], full[: rows - shift]), shift
 
-        # Rows past one Iris gather launch gather on NCCL: the same fold's bits.
-        many = 1024
+        # Rows past one Iris gather launch, the producer buffer an unprepared
+        # group gets, gather on NCCL: the same fold's bits.
+        capacity = max(
+            iris_all_reduce_max_bytes(len(group)),
+            backend.iris.producer_direct_max_bytes,
+        )
+        many = rows + capacity // (2 * HIDDEN * len(group))
         large = ill_conditioned_payload(group.index(rank), len(group), many, device)
         if current_platform().is_amd:
             assert backend.iris.gathers_in_one_launch(large[:rows], group)

@@ -1403,6 +1403,10 @@ class DeviceHandle:
             UpdateWeightsFromDistributedReqInput,
             UpdateWeightsFromMooncakeReqInput,
         )
+        from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
+        from tokenspeed.runtime.models.base.weight_update import (
+            complete_weight_update_names,
+        )
 
         if type(req) not in (
             UpdateWeightFromDiskReqInput,
@@ -1425,9 +1429,23 @@ class DeviceHandle:
                     "Peer expert weights are immutable for this model; "
                     "restart to change the checkpoint",
                 )
+        if (
+            type(req) is UpdateWeightsFromMooncakeReqInput
+            and self._executor.model_runner.model_update is None
+        ):
+            return False, MODEL_UPDATER_REQUIRED
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
+        if (
+            type(req) is UpdateWeightFromDiskReqInput
+            and self._rebuild_peer_geometry is not None
+            and self._executor.model_runner.server_args.model_update_config is not None
+        ):
+            return (
+                False,
+                "Remappable peers configured with Model Updater require a WeightStore load",
+            )
         if (
             state.policy == "discard"
             and type(req) is not UpdateWeightsFromMooncakeReqInput
@@ -1436,7 +1454,23 @@ class DeviceHandle:
             return False, "Discard policy requires a complete Model Updater SDK update"
         try:
             state.check_update()
-        except RuntimeError as exc:
+            if type(req) is UpdateWeightFromDiskReqInput:
+                self._executor.model_runner.check_disk_reloadable(req.model_path)
+            if (
+                state.policy == "cpu_backup"
+                and self._rebuild_peer_geometry is not None
+                and type(req) is not UpdateWeightsFromDistributedReqInput
+            ):
+                # Peer identity can advance only after a complete replacement.
+                # Refuse an unsupported model while the old weights and KV are valid.
+                models = (
+                    self._mooncake_update_models()
+                    if type(req) is UpdateWeightsFromMooncakeReqInput
+                    else [self._executor.model_runner.model]
+                )
+                for model in models:
+                    complete_weight_update_names(model)
+        except Exception as exc:
             return False, str(exc)
         return True, "ready for weight update"
 
@@ -1554,6 +1588,13 @@ class DeviceHandle:
         """Apply the replica-wide result before KV wake or another forward."""
         if self._weight_memory is not None:
             self._weight_memory.commit_update(success)
+        if success and self._rebuild_peer_geometry is not None:
+            runner = self._executor.model_runner
+            if runner.server_args.model_update_config is not None:
+                runner.peer_checkpoint_id = None
+            else:
+                # Enter the forward group only after the Host agreed the load succeeded.
+                runner.agree_peer_checkpoint_id()
 
     def _mooncake_update_models(self) -> list:
         """The modules a Mooncake update streams into, target first.
@@ -2038,6 +2079,7 @@ def build_device_side(
     # import execution types — a module-level import would cycle.
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
+        prepare_broadcast,
         prepare_quantized_allreduce,
         prepare_word_max,
         reserve_quantized_allreduce,
@@ -2071,8 +2113,13 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
+    from tokenspeed.runtime.layers.logits_processor import prepare_logits_exchanges
     from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
+    from tokenspeed.runtime.sampling.backends.base import (
+        padded_sampling_rows,
+        verify_outputs_words,
+    )
 
     target, draft = create_model_runner(
         server_args, model_config, draft_model_config, gpu_id, global_rank
@@ -2115,6 +2162,12 @@ def build_device_side(
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
+        # Persistent head exchange buffers must reduce the KV allocation budget.
+        for runner in (target, draft):
+            if runner is not None:
+                prepare_logits_exchanges(
+                    runner.model, max_tokens=max_batch_size * decode_input_tokens
+                )
         prepare_prefix_history_transport(
             server_args,
             model_config,
@@ -2181,6 +2234,38 @@ def build_device_side(
             max_batch_size * decode_input_tokens,
             backend=None,
         )
+        # The sampler's packed verify outputs leave attention-TP rank 0 in one hop.
+        if (
+            len(server_args.mapping.attn.tp_group) > 1
+            and not server_args.disable_sampling_tp_sync
+        ):
+            words = verify_outputs_words(
+                padded_sampling_rows(
+                    max_batch_size, len(server_args.mapping.attn.tp_group)
+                ),
+                decode_input_tokens,
+            )
+            timeout_s = (
+                server_args.distributed_timeout_seconds
+                if server_args.distributed_timeout_seconds is not None
+                else DistributedConfig.distributed_timeout_seconds
+            )
+            pack_bytes = 4 * words
+            # The capacity is a whole number of 16-byte LL units.
+            cap_bytes = -(-pack_bytes // 16) * 16
+            one_hop = prepare_broadcast(
+                server_args.mapping.attn.tp_group,
+                cap_bytes,
+                # In-kernel waits end before the process groups' timeout.
+                int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9),
+                backend=None,
+            )
+            if global_rank == server_args.mapping.attn.tp_group[0]:
+                logger.info(
+                    f"Attention TP group {server_args.mapping.attn.tp_group} "
+                    f"broadcasts {pack_bytes} B of sampler outputs "
+                    f"{'in one hop' if one_hop else 'through its collective'}"
+                )
     if communication_first:
         prepare_multimodal()
 
@@ -2580,21 +2665,33 @@ def build_device_side(
         from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
         state_abi = attention.peer_state_abi
+        model_namespace = server_args.served_model_name
         if server_args.enable_memory_saver:
-            if not state_abi:
-                raise ValueError(
-                    "Peer memory saver requires a versioned cache state ABI"
-                )
-            # Dynamic peers require positive retirement evidence from both
-            # ends. Static peers can release early or use an expiry bound.
-            state_abi = {**state_abi, "requires_explicit_peer_read_retirement": True}
+            from tokenspeed.runtime.cache.peer import remappable_peer_state_abi
+
+            model_namespace = model_namespace or server_args.model
+            state_abi = remappable_peer_state_abi(
+                state_abi,
+                ordinary_layout=(
+                    peer_deployment_id if attention.ordinary_target_only else None
+                ),
+                target_config=model_config.hf_config,
+                draft_config=(
+                    draft_model_config.hf_config
+                    if draft_model_config is not None
+                    else None
+                ),
+            )
 
         def identity_for_version(version: str) -> bytes:
+            abi = state_abi
+            if target.peer_checkpoint_id is not None:
+                abi = {**abi, "target_checkpoint": target.peer_checkpoint_id}
             return peer_semantic_id(
-                server_args.served_model_name,
+                model_namespace,
                 model_config.revision,
                 version,
-                state_abi,
+                abi,
                 paired_weights=draft_model_config is not None,
             )
 
@@ -2621,8 +2718,23 @@ def build_device_side(
             ]
             semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
             schema = CacheTransferSchema()
+        peer_specs = tuple(arena.cache_group_specs)
+        if (
+            server_args.enable_memory_saver
+            and server_args.disaggregation_mode == "null"
+        ):
+            from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+                apply_pd_transfer_policies,
+            )
+
+            peer_specs = tuple(
+                default if spec.transfer_policy is None else spec
+                for spec, default in zip(
+                    peer_specs, apply_pd_transfer_policies(peer_specs)
+                )
+            )
         transfer_contract = CacheTransferContract(
-            arena.plan, tuple(arena.cache_group_specs), schema
+            arena.plan, peer_specs, schema
         ).to_wire_bytes()
 
         def describe_peer_geometry(digest: bytes) -> PeerGeometry:

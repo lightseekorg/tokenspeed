@@ -684,6 +684,8 @@ struct Metrics {
     /// The L3 metrics' extra labels: the attention-TP rank and the role.
     tp_rank: i64,
     engine_role: String,
+    /// Sorted positive `new_tokens` upper bounds for prefill execution time buckets.
+    prefill_execution_time_new_tokens_buckets: Vec<u64>,
 }
 
 impl Metrics {
@@ -707,6 +709,9 @@ impl Metrics {
             },
             tp_rank: config.getattr("attn_tp_rank")?.extract()?,
             engine_role: config.getattr("engine_role")?.extract()?,
+            prefill_execution_time_new_tokens_buckets: config
+                .getattr("prefill_execution_time_new_tokens_buckets")?
+                .extract()?,
         })
     }
 
@@ -1219,7 +1224,15 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let metrics = exporter
         .as_ref()
         .filter(|_| config.metrics.engine)
-        .map(|exporter| EngineMetrics::new(exporter, &config.metrics.labels));
+        .map(|exporter| {
+            EngineMetrics::new(exporter, &config.metrics.labels)
+                .with_prefill_execution_time_new_tokens_buckets(
+                    config
+                        .metrics
+                        .prefill_execution_time_new_tokens_buckets
+                        .clone(),
+                )
+        });
     let trace = config
         .trace
         .as_ref()

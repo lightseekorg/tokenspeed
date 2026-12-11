@@ -10,8 +10,11 @@ mempool address stability -- without touching the model or the hot path.
 import contextlib
 import dataclasses
 import os
+import queue
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -34,6 +37,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
     break_point,
     current_forward_ctx,
     current_valid_rows,
+    eager_padded_forward,
     is_breakable_capture_active,
     scrub_padding_tail,
     slice_to_real_tokens,
@@ -953,6 +957,101 @@ class TestBreakPointAndAmbientCtx:
         torch.testing.assert_close(captured, expected, rtol=1e-4, atol=1e-4)
 
 
+class TestEagerPaddedForward:
+    """An eager forward over padded rows, under the padded-replay contract (no GPU)."""
+
+    def test_breaks_see_the_real_rows_and_land_at_the_padded_ones(self):
+        seen = []
+
+        @break_point
+        def attention(x):
+            seen.append((current_valid_rows(), x.shape[0]))
+            (real,) = slice_to_real_tokens(current_valid_rows(), x)
+            return real * 2
+
+        x = torch.arange(8.0).view(8, 1)
+        assert current_valid_rows() is None
+        with eager_padded_forward(5, 8):
+            out = attention(x)
+        assert current_valid_rows() is None
+        assert seen == [(5, 8)]
+        torch.testing.assert_close(out[:5], x[:5] * 2)
+        torch.testing.assert_close(out[5:], torch.zeros(3, 1))
+
+    def test_padded_outputs_get_their_tail_zeroed(self):
+        @break_point
+        def attention(x):
+            return x + 1
+
+        with eager_padded_forward(6, 8):
+            out = attention(torch.ones(8, 2))
+        torch.testing.assert_close(out[:6], torch.full((6, 2), 2.0))
+        torch.testing.assert_close(out[6:], torch.zeros(2, 2))
+
+    def test_only_the_outermost_break_lands(self):
+        """Nested breaks are plain calls, as inside a replayed break."""
+        inner_rows = []
+
+        @break_point
+        def inner(x):
+            return x[: current_valid_rows()] + 1
+
+        @break_point
+        def outer(x):
+            y = inner(x)
+            inner_rows.append(y.shape[0])
+            return y
+
+        with eager_padded_forward(3, 4):
+            out = outer(torch.zeros(4, 1))
+        assert inner_rows == [3]
+        torch.testing.assert_close(out, torch.tensor([[1.0], [1.0], [1.0], [0.0]]))
+
+    def test_tuple_outputs_land_leaf_by_leaf(self):
+        @break_point
+        def attention(x):
+            real = x[: current_valid_rows()]
+            return (real * 2, None), real.sum(), x.new_ones(3, 1)
+
+        with eager_padded_forward(2, 4):
+            (doubled, missing), total, other = attention(torch.ones(4, 1))
+        torch.testing.assert_close(doubled, torch.tensor([[2.0], [2.0], [0.0], [0.0]]))
+        assert missing is None
+        # Scalars and leaves of other row counts pass through unchanged.
+        torch.testing.assert_close(total, torch.tensor(2.0))
+        torch.testing.assert_close(other, torch.ones(3, 1))
+
+    def test_rejects_rows_outside_the_padding_and_nesting(self):
+        for valid_rows in (0, 9):
+            with pytest.raises(ValueError, match="outside"):
+                with eager_padded_forward(valid_rows, 8):
+                    pass
+        with eager_padded_forward(4, 8):
+            with pytest.raises(RuntimeError, match="cannot nest"):
+                with eager_padded_forward(4, 8):
+                    pass
+            assert current_valid_rows() == 4
+
+    def test_a_failed_forward_leaves_breaks_direct_calls(self):
+        @break_point
+        def failing(x):
+            raise RuntimeError("break failed")
+
+        @break_point
+        def identity(x):
+            return x
+
+        with pytest.raises(RuntimeError, match="break failed"):
+            with eager_padded_forward(2, 4):
+                failing(torch.zeros(4, 1))
+        assert current_valid_rows() is None
+        x = torch.ones(3, 1)
+        assert identity(x) is x
+        with eager_padded_forward(2, 4):
+            landed = identity(torch.ones(2, 1))
+        torch.testing.assert_close(landed, torch.tensor([[1.0], [1.0], [0.0], [0.0]]))
+
+
 class TestPrefillTokenBuckets:
     """Pure-function tests for the prefill-graph token-bucket schedule (no GPU)."""
 
@@ -1312,6 +1411,134 @@ def test_breakable_graph_storage_growth_survives_memory_release(case):
             # Their process-global BLAS workspace has no graph-buffer owner.
             env={**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":0:0"},
         )
+
+
+@break_point
+def _halve(x: torch.Tensor) -> torch.Tensor:
+    """Returns half of ``x`` across an eager break point."""
+    return x * 0.5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capture_survives_event_queries_on_another_thread():
+    """Keep breakable capture valid while another thread queries CUDA events.
+
+    Mirrors the pinned Host allocator's background thread
+    (``pinned_use_background_threads``) polling CUDA events during capture.
+    """
+    x = torch.randn(64, 32, device="cuda")
+    out = torch.empty_like(x)
+
+    def forward():
+        out.copy_(_halve(x + 1.0) - 2.0)
+
+    forward()
+    event = torch.cuda.Event()
+    event.record()
+    torch.cuda.synchronize()
+    stop = threading.Event()
+    poller_queried = threading.Event()
+    poller_errors: queue.Queue[Exception] = queue.Queue()
+
+    def poll():
+        try:
+            event.query()
+            poller_queried.set()
+            while not stop.is_set():
+                event.query()
+        except Exception as exc:
+            poller_errors.put(exc)
+            poller_queried.set()
+
+    def check_poller_error():
+        try:
+            exc = poller_errors.get_nowait()
+        except queue.Empty:
+            return
+        raise exc
+
+    poller = threading.Thread(target=poll, daemon=True)
+    poller.start()
+    try:
+        assert poller_queried.wait(timeout=5.0)
+        check_poller_error()
+        cap = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
+        with cap:
+            for _ in range(8):
+                forward()
+                # Hold each segment open while the poller queries.
+                time.sleep(0.002)
+    finally:
+        stop.set()
+        poller.join(timeout=5.0)
+    assert not poller.is_alive()
+    check_poller_error()
+    assert cap.num_segments > 1
+    x.normal_()
+    expected = (x + 1.0) * 0.5 - 2.0
+    out.zero_()
+    cap.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mn_major_handoff_shares_storage_across_widest_first_buckets():
+    """Widest-first MN-major buckets share one handoff slot and replay exact."""
+    pool = torch.cuda.graph_pool_handle()
+    handoff_storage = {}
+    cols = 8
+    max_n = 64
+    x_buf = torch.zeros((max_n, cols), dtype=torch.bfloat16, device="cuda")
+    s_buf = torch.zeros((cols, max_n), dtype=torch.int32, device="cuda")
+    out_buf = torch.zeros((max_n, cols), dtype=torch.float32, device="cuda")
+
+    @break_point
+    def produce_mn_major(x, s_raw):
+        rows = current_valid_rows()
+        n = x.shape[0] if rows is None else rows
+        stride_n = -(-n // 4) * 4
+        # Build an MN-major (1, align4(n)) view as an output leaf of the break.
+        scales = s_raw[:, :stride_n].as_strided((n, cols), (1, stride_n)).clone()
+        return x[:n] * 2.0, scales
+
+    def forward(n):
+        stride_n = -(-n // 4) * 4
+        x_scaled, scales = produce_mn_major(x_buf[:n], s_buf[:, :stride_n])
+        y = x_scaled.float() + scales.contiguous().float()
+        out_buf[:n].copy_(y)
+        return out_buf[:n]
+
+    caps = []
+    # Capture widest-first (64, 32, 17 -> MN-major strides 64, 32, 20).
+    for n in (64, 32, 17):
+        x_buf[:n].normal_()
+        s_buf[:, :n].random_(1, 20)
+        for _ in range(2):
+            forward(n)
+        torch.cuda.synchronize()
+        cap = BreakableCapture(
+            pool=pool,
+            handoff_storage=handoff_storage,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda"),
+        )
+        with cap:
+            forward(n)
+        torch.cuda.synchronize()
+        caps.append((n, cap))
+
+    # One shared slot per output leaf across all three bucket widths.
+    assert len(handoff_storage) == 2
+    for n, cap in caps:
+        x_buf.normal_()
+        s_buf.random_(1, 20)
+        expected = forward(n).clone()
+        out_buf.zero_()
+        cap.replay(valid_rows=n)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_buf[:n], expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "eval"
 PERF_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "perf"
-STAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "run-ci-task-matrix.yml"
+RUN_ARC_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "run-arc" / "action.yml"
 HF_HOME_ASSIGNMENT = "HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache"
 FORK_PR_EXPRESSION = (
     "${{ github.event_name == 'pull_request' && "
@@ -110,10 +110,12 @@ def test_model_configs_reuse_shared_downloads(path):
 
 
 def test_fork_pr_context_is_exposed_to_ci_tasks():
-    workflow = yaml.safe_load(STAGE_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    assert (
-        workflow["jobs"]["test"]["env"]["TOKENSPEED_CI_FORK_PR"] == FORK_PR_EXPRESSION
+    action = yaml.safe_load(RUN_ARC_ACTION_PATH.read_text(encoding="utf-8"))
+    setup = next(
+        step for step in action["runs"]["steps"] if step["name"] == "Set work directory"
     )
+    assert setup["env"]["FORK_PR"] == FORK_PR_EXPRESSION
+    assert 'echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"' in setup["run"]
 
 
 def test_evalscope_configs_use_expected_dataset_sources():
@@ -338,6 +340,9 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
         assert "--disable-kvstore" in server_tokens
         assert "--trust-remote-code" in server_tokens
+        # Both gates exercise the split prefill graph (encoder and decoder
+        # graphs around the eager narrowing layer).
+        assert "--disable-prefill-graph" not in server_tokens
         assert flag_value(eval_tokens, "--model") == model
         assert flag_value(eval_tokens, "--datasets") == "gsm8k"
         assert flag_value(eval_tokens, "--eval-batch-size") == "32"
@@ -348,14 +353,9 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         if label == "b200-4gpu":
             assert "--enable-expert-parallel" in server_tokens
             assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
-            # The NVIDIA gate exercises the split prefill graph (encoder and
-            # decoder graphs around the eager narrowing layer).
-            assert "--disable-prefill-graph" not in server_tokens
         else:
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
-            # Not yet exercised on AMD; keep that gate on eager prefill.
-            assert "--disable-prefill-graph" in server_tokens
 
 
 KIMI_K31_AMD_RECIPE_CONFIGS = (
@@ -456,7 +456,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [32.0, 11750]}
+            assert task["perf_reference"] == {32: [38.0, 13900]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task

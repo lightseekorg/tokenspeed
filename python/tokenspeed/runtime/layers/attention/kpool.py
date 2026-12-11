@@ -78,17 +78,26 @@ class KPoolPrefillPlan:
     max_num_pools: int
 
 
-# Fewer prefill rows: the selection's time is mostly per scoring window, not
-# per row, so a rank selecting a quarter of the rows saves less than the
-# all-gather of their pool ids costs (MI355X TP4, Gluon prefill selection;
-# docs/design/cache-concepts.md, "Splitting a KPool selection").
-_PREFILL_ROW_SPLIT_MIN_ROWS = 1024
+# A prefill round splits its rows once the selection's work, rows times the
+# batch's max_num_pools (the window every row's selection spans), reaches
+# this many (row, pool) pairs. Each rank then selects only its share of the
+# rows, but the split adds a fixed cost per layer (the all-gather of the pool
+# ids, the re-ordering and extra launches) that only a large enough
+# selection repays. Measured on the current selection kernels; re-measure
+# when they change (docs/design/cache-concepts.md, "Splitting a KPool
+# selection").
+_PREFILL_SPLIT_MIN_ROW_POOLS = 1 << 24
 
 
-# Fewer decode rows: a rank scoring a quarter of every row's pages saves less
-# than the candidate all-gather and merge cost. One MTP verify request (4 rows)
-# already saves a quarter of its selection (MI355X TP4, 150K-300K context).
-_DECODE_SPLIT_MIN_ROWS = 4
+# A decode round splits its rows' pages once it has this many rows. Each rank
+# then scores only its share of every row's pages, a saving that grows with
+# the rows and their histories, but the split adds a fixed cost per layer
+# (the candidate selection, the all-gather and the merge). A captured graph
+# sees only its row count, not the histories, so the gate is a row count
+# chosen for typical serving histories. Measured on the current selection
+# kernels; re-measure when they change (docs/design/cache-concepts.md,
+# "Splitting a KPool selection").
+_DECODE_SPLIT_MIN_ROWS = 96
 
 
 @dataclass(frozen=True)
@@ -123,7 +132,7 @@ def splits_prefill_rows(
     return (
         tp_size > 1
         and max_num_pools > topk_pools
-        and num_rows >= _PREFILL_ROW_SPLIT_MIN_ROWS
+        and num_rows * max_num_pools >= _PREFILL_SPLIT_MIN_ROW_POOLS
     )
 
 

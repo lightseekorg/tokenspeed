@@ -19,8 +19,11 @@
 # SOFTWARE.
 
 import os
+import random
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from threading import Timer
 from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple
 from unittest.mock import Mock, patch
@@ -28,6 +31,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.platform import current_platform
@@ -36,6 +40,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
+    V41_INDEXER_MAX_QUERY_CHUNK,
     DeepseekV41AttentionBackend,
     V41CompressorPlan,
     V41PrefillSpan,
@@ -106,6 +111,7 @@ def _config(device):
         index_sources=sources,
         candidate_source=20,
         index_topk=4,
+        index_n_heads=32,
         candidate_topk=2,
         candidate_block_size=8,
         max_query_tokens=514,
@@ -157,6 +163,7 @@ def _recipe(device):
                 candidate_source_layer=20,
                 head_dim=512,
                 index_head_dim=128,
+                index_n_heads=32,
                 sliding_window=128,
             ),
         ),
@@ -192,6 +199,7 @@ def _pool(recipe, device, *, enable_memory_saver=False):
         cache_group_specs=tuple(s for s, _ in recipe.groups()),
         token_capacity=1024,
         enable_memory_saver=enable_memory_saver,
+        backup_device_kv=False,
     )
     return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
 
@@ -307,7 +315,9 @@ def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
     )
     attended = []
 
-    def fused_attention(q, cache, *args, out=None):
+    def fused_attention(q, cache, *args, positions_nonnegative, out=None):
+        # Decode positions carry negative graph padding the kernel clamps.
+        assert positions_nonnegative is False
         # Read the SWA field the way attention would: after the write.
         attended.append((cache.clone(), args[0], args[1]))
         return (q, q) if out is None else out
@@ -686,6 +696,203 @@ def test_replay_span_truncates_swa_prefix_and_validates_lengths():
     ):
         with pytest.raises(ValueError, match="replay/prompt"):
             _extend(backend, tables, lengths, prefixes, replays, prompts)
+
+
+@pytest.mark.parametrize("shard_rank", [None, 3])
+def test_batched_prefill_swa_indices_respect_each_requests_visible_prefix(shard_rank):
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    backend = _backend("cpu", 2)
+    # Both requests start at position 127. The first continues from its own
+    # cached prefix; the second rebuilds the window from its first replay row.
+    lengths = [3, 129]
+    shard = (
+        None
+        if shard_rank is None
+        else QueryShardPlan.from_forward(
+            total_tokens=sum(lengths),
+            input_lengths=lengths,
+            size=4,
+            rank=shard_rank,
+            device="cpu",
+        )
+    )
+    meta = _extend(
+        backend,
+        _tables("cpu"),
+        lengths,
+        [127, 127],
+        [0, 128],
+        [130, 256],
+        query_shard=shard,
+    )
+    plan = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    # The complete replay window begins with padding and slides past row 0
+    # at the last query. Sharded queries must address the same KV rows.
+    replay_keys = torch.cat(
+        (
+            torch.full((127,), -1, dtype=torch.int32),
+            torch.arange(129, dtype=torch.int32),
+        )
+    )
+    keys = [torch.arange(130, dtype=torch.int32), replay_keys]
+    query_rows = torch.arange(sum(lengths)) if shard is None else shard.local_row_ids
+    assert [request.request for request in plan.requests] == [0, 1]
+    batch = backend._prefill_layout(plan, -1, ForwardMode.EXTEND).batches[0]
+    start = 0
+    for request, available in zip(plan.requests, keys, strict=True):
+        owned = query_rows[meta.request_indices[query_rows] == request.request]
+        expected = available.unfold(0, 128, 1)[meta.positions[owned] - 127]
+        if owned.numel():
+            actual = batch.swa_indices[request.rows]
+            expected = torch.where(expected >= 0, expected + start, expected)
+            torch.testing.assert_close(actual, expected)
+            start += request.prefix_slots.numel() + lengths[request.request]
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires the Ascend memory saver and an exclusively assigned NPU",
+)
+def test_prefill_swa_workspace_rows_survive_weight_release():
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("torch_npu_memory_saver")
+    torch.npu.set_device(0)
+    device = "npu"
+    recipe = _recipe(device)
+    pool = _pool(recipe, device, enable_memory_saver=True)
+    config = recipe.attn_config
+    backend = DeepseekV41AttentionBackend(config, config.component(DeepseekV41Config))
+    backend.set_cache_pool(pool)
+    tables = _tables(device)
+    saver = pool.arena.memory_saver_adapter
+    for count in (2, 129):
+        meta = _extend(backend, tables, [1, count], [0, 2], [0, 0], [1, 2 + count])
+        plan = backend._swa_query_plan(
+            meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+        )
+        layout = backend._prefill_layout(plan, 2, ForwardMode.EXTEND)
+        batch = layout.batches[0]
+        # Direct prefix reads and the gathered workspace must populate the same rows.
+        direct = torch.full((batch.kv_rows,), -1, dtype=torch.int64)
+        for slots, start, stop in batch.prefix_spans:
+            direct[start:stop] = slots.cpu()
+        gathered = torch.full_like(direct, -1)
+        gathered[batch.swa_offset + batch.prefix_target.cpu()] = (
+            plan.prefix_slots.cpu()[batch.prefix_source.cpu()].to(torch.int64)
+        )
+        torch.testing.assert_close(direct, gathered)
+        views = [
+            batch.swa_indices,
+            batch.history_spans,
+            batch.history_base,
+            batch.prefix_source,
+            batch.prefix_target,
+            batch.current_source,
+            batch.current_target,
+        ]
+        snapshots = [(view, view.data_ptr(), view.cpu()) for view in views]
+        try:
+            for _ in range(2):
+                saver.pause("weights")
+                for _, address, _ in snapshots:
+                    (block,) = (
+                        block
+                        for block in saver.stats()["blocks"]
+                        if 0 <= address - int(block["ptr"], 16) < block["aligned_bytes"]
+                    )
+                    assert block["backup_valid"] and not block["physical_live"]
+                saver.resume("weights")
+                for view, address, expected in snapshots:
+                    assert view.data_ptr() == address
+                    torch.testing.assert_close(view.cpu(), expected, atol=0, rtol=0)
+        finally:
+            saver.resume()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM",
+)
+def test_cuda_prefill_workspace_survives_lazy_growth_and_weight_release():
+    import subprocess
+    from pathlib import Path
+
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_deepseek_v41_cache import _check_cuda_workspace_release; _check_cuda_workspace_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=180,
+        )
+
+
+def _check_cuda_workspace_release():
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    recipe = _recipe("cuda")
+    pool = _pool(recipe, "cuda", enable_memory_saver=True)
+    with saver.named_region("attention_state"):
+        backend = DeepseekV41AttentionBackend(
+            recipe.attn_config, recipe.attn_config.component(DeepseekV41Config)
+        )
+        backend.set_cache_pool(pool)
+        tables = _tables("cuda")
+    for count in (2, 129):
+        # The executor builds the forward metadata in its named attention region;
+        # the plan and workspace themselves grow later in an ordinary forward.
+        with saver.named_region("attention_state"):
+            meta = _extend(backend, tables, [1, count], [0, 2], [0, 0], [1, 2 + count])
+        plan = backend._swa_query_plan(
+            meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+        )
+        batch = backend._prefill_layout(plan, 2, ForwardMode.EXTEND).batches[0]
+        # Contiguous row maps are Python slices. Only tensor maps have
+        # storage to release, alongside the workspace and index tensors.
+        workspace = backend._prefill_kv[: batch.kv_rows]
+        workspace.fill_(count)
+        views = [workspace, batch.swa_indices, batch.history_base]
+        for rows in (
+            plan.prefix_slots,
+            plan.clamped_positions_i32,
+            batch.history_spans,
+            batch.query_rows,
+            batch.prefix_source,
+            batch.prefix_target,
+            batch.current_source,
+            batch.current_target,
+        ):
+            if isinstance(rows, torch.Tensor):
+                views.append(rows)
+        views.extend(slots for slots, _, _ in batch.prefix_spans)
+        snapshots = [(view, view.data_ptr(), view.cpu()) for view in views]
+        for _ in range(2):
+            torch.cuda.synchronize()
+            saver.pause("weights")
+            try:
+                torch.cuda.empty_cache()
+                ordinary_bytes = sum(
+                    segment["total_size"]
+                    for segment in torch.cuda.memory_snapshot()
+                    if segment["device"] == torch.cuda.current_device()
+                    and tuple(segment["segment_pool_id"]) == (0, 0)
+                )
+                assert ordinary_bytes == 0
+            finally:
+                saver.resume("weights")
+            for view, address, expected in snapshots:
+                assert view.data_ptr() == address
+                torch.testing.assert_close(view.cpu(), expected, atol=0, rtol=0)
 
 
 def test_write_global_masks_rows_below_the_replay_floor(monkeypatch):
@@ -2215,6 +2422,32 @@ def _assert_global_page_contents(
     )
 
 
+@triton.jit
+def _wait_for_host_release(flag):
+    while tl.load(flag, volatile=True) == 0:
+        pass
+
+
+@contextmanager
+def _hold_load_stream(stream):
+    """Keep the stream pending until the host has submitted or observed replay."""
+    # Mapped host memory lets the host release even a stalled device stream.
+    flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    with torch.cuda.stream(stream):
+        _wait_for_host_release[(1,)](flag, num_warps=1)
+    # A replay that incorrectly blocks on the held load must fail and drain.
+    watchdog = Timer(30, flag.fill_, args=(1,))
+    watchdog.start()
+    try:
+        yield
+        assert flag.item() == 0, "replay blocked on the held load stream"
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        flag.fill_(1)
+        stream.synchronize()
+
+
 def _assert_replay_wait_scope(
     harness: _V41ReplayHarness,
     replay_ids: torch.Tensor,
@@ -2244,26 +2477,29 @@ def _assert_replay_wait_scope(
     load_stream.wait_stream(torch.cuda.current_stream())
     replay_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(load_stream):
-        for layer in range(harness.pool.layer_num):
-            if layer == harness.pool.layer_num - 1:
-                torch.cuda._sleep(400_000_000)
-            events.layer_done_events[layer].record()
-    late_done = events.layer_done_events[-1]
+        for event in events.layer_done_events[:-1]:
+            event.record()
+    late_done = torch.cuda.Event(enable_timing=True)
+    events.layer_done_events[-1] = late_done
+    replay_done = torch.cuda.Event(enable_timing=True)
     tracker.set_consumers(load)
-    replay_done = torch.cuda.Event()
-    with torch.cuda.stream(replay_stream), maybe_inference_mode():
-        result = harness.owner.replay(
-            harness.ctx,
-            replay_ids,
-            buckets=(bucket, None),
-        )
-        replay_done.record(replay_stream)
+    with _hold_load_stream(load_stream):
+        late_done.record(load_stream)
+        with torch.cuda.stream(replay_stream), maybe_inference_mode():
+            result = harness.owner.replay(
+                harness.ctx,
+                replay_ids,
+                buckets=(bucket, None),
+            )
+            replay_done.record(replay_stream)
+        if per_layer:
+            # Replay only reads ready layers and must finish with the gate closed.
+            replay_done.synchronize()
+            assert not late_done.query()
     replay_done.synchronize()
-    if per_layer:
-        assert not late_done.query()
-    else:
-        assert late_done.query()
-    torch.cuda.synchronize()
+    if not per_layer:
+        # Both timestamps are recorded on the device, independent of host polling.
+        assert late_done.elapsed_time(replay_done) >= 0
     assert torch.equal(result, expected_result)
 
 
@@ -2348,19 +2584,17 @@ def test_prefill_graph_replay_writes_loaded_global_page_after_host_load(
             owner.capture(None, entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
 
         pool.arena.zero_blocks({R1: np.asarray([page])})
-        with torch.cuda.stream(harness.executor.load_stream):
-            torch.cuda._sleep(200_000_000)
-        handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
         replay_ids = torch.ones(bucket, dtype=torch.int64, device="cuda")
         expected_result = harness.inner_model.embed_tokens(replay_ids) * 2
-        with maybe_inference_mode():
-            result = owner.replay(
-                harness.ctx,
-                replay_ids,
-                buckets=(bucket, None),
-            )
-
-        assert not harness.executor.load_stream.query()
+        with _hold_load_stream(harness.executor.load_stream):
+            handle.execute(ts.ExecutionPlan(), None, cache_ops=[ops.replay_load])
+            with maybe_inference_mode():
+                result = owner.replay(
+                    harness.ctx,
+                    replay_ids,
+                    buckets=(bucket, None),
+                )
+            assert not harness.executor.load_stream.query()
         torch.cuda.synchronize()
         assert [int(ack.op_id) for ack in handle.poll_cache_results()] == [
             int(op_id) for op_id in ops.replay_load.op_ids
@@ -3233,7 +3467,111 @@ def test_gpu_replayed_rows_attend_from_the_window_start_only():
     torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_same_ratio_owners_share_prefill_addresses():
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [3], [128], [0], _final([3], [128]))
+    plan = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+    )
+    layout = backend._prefill_layout(plan, 2, ForwardMode.EXTEND)
+    other = backend._prefill_layout(plan, 8, ForwardMode.EXTEND)
+    first, second = layout.batches[0], other.batches[0]
+    assert first.swa_indices.data_ptr() == second.swa_indices.data_ptr()
+    # One request has 65 global rows, 127 SWA prefix rows and three new rows.
+    for batch in (first, second):
+        swa_rows = torch.arange(batch.swa_offset, batch.kv_rows)
+        assert swa_rows[batch.current_target].tolist() == [192, 193, 194]
+    assert second.history_rows == 65
+    assert (
+        backend._prefill_layout(plan, 20, ForwardMode.EXTEND).batches[0].history_rows
+        == 131
+    )
+
+
+_PREFILL_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(
+            not torch.cuda.is_available(), reason="requires a GPU"
+        ),
+    ),
+    pytest.param(
+        "npu",
+        marks=pytest.mark.skipif(
+            not current_platform().is_ascend_950, reason="requires Ascend 950"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("device", _PREFILL_DEVICES)
+def test_prefill_workspace_addresses_across_ratios_and_batch_splits(device):
+    backend = _backend(device, 2)
+    # Ratio 2 and SWA-only fit both requests; ratio 1 splits them.
+    backend._prefill_kv_rows = 50
+    counts, prefixes = [3, 4], [8, 16]
+    meta = _extend(backend, _tables(device), counts, prefixes, [0, 0], [11, 20])
+    plan = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+    )
+    for owner, ratio, groups in (
+        (-1, 0, ((0, 1),)),
+        (2, 2, ((0, 1),)),
+        (20, 1, ((0,), (1,))),
+    ):
+        layout = backend._prefill_layout(plan, owner, ForwardMode.EXTEND)
+        assert len(layout.batches) == len(groups)
+        for batch, requests in zip(layout.batches, groups, strict=True):
+            swa_offset = (
+                sum((counts[r] + prefixes[r]) // ratio for r in requests)
+                if ratio
+                else 0
+            )
+            assert batch.history_rows == swa_offset
+            # Construct the expected workspace directly from the two requests.
+            # A request's row value encodes its identity and absolute position.
+            workspace = [-1] * swa_offset + [
+                1000 * r + pos
+                for r in requests
+                for pos in range(prefixes[r] + counts[r])
+            ]
+            all_prefix = [1000 * r + pos for r in (0, 1) for pos in range(prefixes[r])]
+            all_current = [
+                1000 * r + p
+                for r in (0, 1)
+                for p in range(prefixes[r], prefixes[r] + counts[r])
+            ]
+            device_workspace = torch.full(
+                (batch.kv_rows, 8), -1, dtype=torch.int32, device=device
+            )
+            for values, sources, targets in (
+                (all_prefix, batch.prefix_source, batch.prefix_target),
+                (all_current, batch.current_source, batch.current_target),
+            ):
+                rows = torch.tensor(values, dtype=torch.int32, device=device)
+                batch.copy_swa_rows(
+                    device_workspace, rows[:, None].repeat(1, 8), sources, targets
+                )
+            assert device_workspace.cpu().tolist() == [[v] * 8 for v in workspace]
+            history_base, query = 0, 0
+            for r in requests:
+                for p in range(prefixes[r], prefixes[r] + counts[r]):
+                    actual = [
+                        workspace[batch.swa_offset + x] if x >= 0 else -1
+                        for x in batch.swa_indices[query].tolist()
+                    ]
+                    assert actual == [-1] * (127 - p) + list(
+                        range(1000 * r, 1000 * r + p + 1)
+                    )
+                    assert batch.history_base[query].item() == history_base
+                    query += 1
+                if ratio:
+                    history_base += (counts[r] + prefixes[r]) // ratio
+
+
+@pytest.mark.parametrize("device", _PREFILL_DEVICES)
 def test_prefill_plan_reuses_addresses_and_refresh_rechecks_pages(device):
     backend = _backend(device, 2)
     tables = _tables(device)
@@ -3268,7 +3606,7 @@ def test_prefill_plan_reuses_addresses_and_refresh_rechecks_pages(device):
     assert not backend._swa_plans
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", _PREFILL_DEVICES)
 def test_prefill_plan_distinguishes_reordered_subset_and_checks_dependencies(device):
     backend = _backend(device, 2)
     tables = _tables(device)
@@ -4893,23 +5231,26 @@ def test_gpu_early_index_geometry_replays_like_in_layer_builds(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "mode,layer,total,history,head_group,expected",
+    "mode,layer,total,history,head_group,cdna4,expected",
     [
-        (ForwardMode.EXTEND, 2, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 8, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 14, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 2, 4095, 65536, None, False),
-        (ForwardMode.EXTEND, 2, 8192, 4096, None, False),
-        (ForwardMode.EXTEND, 3, 8192, 65536, None, False),
-        (ForwardMode.EXTEND, 20, 8192, 65536, None, False),
-        (ForwardMode.EXTEND, 24, 8192, 65536, None, False),
-        (ForwardMode.DECODE, 2, 8192, 65536, None, False),
-        (ForwardMode.MIXED, 2, 8192, 65536, None, False),
-        (ForwardMode.EXTEND, 2, 8192, 65536, object(), False),
+        (ForwardMode.EXTEND, 2, 8192, 65536, None, False, True),
+        (ForwardMode.EXTEND, 8, 8192, 65536, None, False, True),
+        (ForwardMode.EXTEND, 14, 8192, 65536, None, False, True),
+        (ForwardMode.EXTEND, 2, 4095, 65536, None, False, False),
+        (ForwardMode.EXTEND, 2, 4096, 65536, None, False, True),
+        (ForwardMode.EXTEND, 2, 255, 65536, None, True, False),
+        (ForwardMode.EXTEND, 2, 256, 65536, None, True, True),
+        (ForwardMode.EXTEND, 2, 8192, 4096, None, False, False),
+        (ForwardMode.EXTEND, 3, 8192, 65536, None, False, False),
+        (ForwardMode.EXTEND, 20, 8192, 65536, None, False, False),
+        (ForwardMode.EXTEND, 24, 8192, 65536, None, False, False),
+        (ForwardMode.DECODE, 2, 8192, 65536, None, False, False),
+        (ForwardMode.MIXED, 2, 8192, 65536, None, False, False),
+        (ForwardMode.EXTEND, 2, 8192, 65536, object(), False, False),
     ],
 )
 def test_indexer_projection_plan_preserves_execution_boundaries(
-    mode, layer, total, history, head_group, expected
+    mode, layer, total, history, head_group, cdna4, expected
 ):
     backend = _backend("cpu", 2)
     backend.spec = replace(
@@ -4918,11 +5259,17 @@ def test_indexer_projection_plan_preserves_execution_boundaries(
     # The planner uses host metadata only; no CUDA runtime is needed here.
     positions = SimpleNamespace(is_cuda=True, numel=lambda: total)
     spans = (SimpleNamespace(prefix=history * 2 - total, count=total),)
-    with patch.object(backend, "_window", return_value=(None, spans)):
+    with (
+        patch.object(backend, "_window", return_value=(None, spans)),
+        patch(
+            "tokenspeed_kernel.platform.current_platform",
+            return_value=SimpleNamespace(is_cdna4=cdna4),
+        ),
+    ):
         plan = backend.plan_indexer_queries(layer, positions, None, mode, head_group)
     assert (plan is not None) == expected
     if expected:
-        assert plan.local_rows == 1024
+        assert plan.local_rows == total // 8
         assert plan.local_slice == slice(3, total, 8)
 
 
@@ -5528,6 +5875,62 @@ def test_model_qcp_prefill_config(kvp_size):
         DeepseekV41Config.generate(args, model, False)
 
 
+def test_model_qcp_workspace_shards_per_query_buffers():
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    recipe = _recipe("cpu")
+    recipe.server_args.disaggregation_mode = "prefill"
+    spec = recipe.attn_config.component(DeepseekV41Config)
+    # Full 64-head V4.1 QCP8 prefill shape (context=270k, chunk=32768).
+    base_spec = replace(
+        spec,
+        num_attention_heads=64,
+        attn_tp_size=1,
+        max_query_tokens=32768,
+        candidate_topk=2048,
+        candidate_block_size=8,
+    )
+    base_config = replace(
+        recipe.attn_config,
+        device="cuda",
+        context_len=270_000,
+        max_bs=128,
+        max_resident_requests=128,
+        components=(base_spec,),
+    )
+    recipe.attn_config = replace(base_config, qcp_size=1)
+    qcp1_bytes = recipe.workspace_bytes()
+    recipe.attn_config = replace(base_config, qcp_size=8)
+    qcp8_bytes = recipe.workspace_bytes()
+    # Sharding per-local-query buffers over QCP8 reclaims > 5 GiB/rank.
+    assert qcp1_bytes - qcp8_bytes > 5 << 30
+
+    # Multi-request zigzag remainder skew: 127 x 257 = 32,639 <= 32,768 gives
+    # rank 0 4,191 rows (> ceil(32768 / 8) = 4,096). Both 64- and 128-head
+    # configs are unpadded, so only real_output + native_attention scale with
+    # num_attention_heads; dividing the delta recovers recipe's local_queries.
+    lengths = [257] * 127
+    plan = QueryShardPlan.from_forward(
+        total_tokens=sum(lengths),
+        input_lengths=lengths,
+        size=8,
+        rank=0,
+        device="cpu",
+    )
+    max_local_rows = max(plan.row_counts)
+    assert max_local_rows == 4191
+    recipe.attn_config = replace(
+        base_config,
+        qcp_size=8,
+        components=(replace(base_spec, num_attention_heads=128),),
+    )
+    qcp8_128h_bytes = recipe.workspace_bytes()
+    per_row_delta = 2 * 64 * 512 * 2
+    assert (qcp8_128h_bytes - qcp8_bytes) % per_row_delta == 0
+    reserved_local_rows = (qcp8_128h_bytes - qcp8_bytes) // per_row_delta
+    assert reserved_local_rows >= max_local_rows
+
+
 def test_v41_rejects_attention_head_tp():
     # V4.1 has no head/token exchange: sharding its heads over ranks that hold
     # different rows (here the query shards) would mix rows in o_proj.
@@ -5777,3 +6180,1009 @@ def test_v41_read_range_ignores_global_groups_outside_the_layer_view():
     backend.validate_cache_pool(view)
     with pytest.raises(ValueError, match="V4.1 v41.global_r2 attention read slot"):
         backend.validate_cache_pool(pool)
+
+
+def _reference_swa_plan_sort(backend, positions, spans, forward_mode):
+    """Per-request sort/searchsorted reference for canonical SWA query plans."""
+    plans = []
+    for span in spans:
+        if not span.count:
+            continue
+        rows = slice(span.offset, span.offset + span.count)
+        current_positions = positions[rows]
+        prefix_positions = torch.arange(
+            span.swa_prefix_begin, span.prefix, device=backend.device
+        )
+        prefix_slots = backend.cache_slots(
+            SWA,
+            prefix_positions,
+            torch.full_like(prefix_positions, span.request),
+            forward_mode,
+        )
+        keys, order = torch.cat((prefix_positions, current_positions)).sort()
+        wanted = current_positions[:, None] - torch.arange(
+            127, -1, -1, device=backend.device
+        )
+        lookup = torch.searchsorted(keys, wanted.contiguous()).clamp_max(
+            keys.numel() - 1
+        )
+        indices = (
+            order[lookup]
+            .masked_fill((wanted < 0) | (keys[lookup] != wanted), -1)
+            .to(torch.int32)
+        )
+        plans.append(
+            (span.request, rows, span.prefix + span.count - 1, prefix_slots, indices)
+        )
+    return plans
+
+
+class _ReferenceBatch(NamedTuple):
+    """Per-request arange reference of one V41PrefillBatch."""
+
+    kv_rows: int
+    history_rows: int
+    query_rows: torch.Tensor
+    prefix_source: torch.Tensor
+    prefix_target: torch.Tensor
+    current_source: torch.Tensor
+    current_target: torch.Tensor
+    swa_indices: torch.Tensor
+    history_base: torch.Tensor
+    history_slots: torch.Tensor | None
+
+
+def _reference_prefill_batches(backend, ref_plans, owner, forward_mode):
+    """Per-request arange reference for _prefill_layout's batches."""
+    ratio = backend.spec.compress_ratios[owner] if owner >= 0 else 0
+    groups, pending, used_rows, prefix_offset = [], [], 0, 0
+    for request, rows, last, prefix_slots, local_swa in ref_plans:
+        history = (last + 1) // ratio if owner >= 0 else 0
+        need = history + prefix_slots.numel() + rows.stop - rows.start
+        if pending and used_rows + need > backend._prefill_kv_rows:
+            groups.append(pending)
+            pending, used_rows = [], 0
+        pending.append((request, rows, last, prefix_slots, local_swa, prefix_offset))
+        used_rows += need
+        prefix_offset += prefix_slots.numel()
+    if pending:
+        groups.append(pending)
+
+    batches = []
+    empty = torch.empty(0, dtype=torch.int64)
+    for entries in groups:
+        histories = [
+            (last + 1) // ratio if owner >= 0 else 0 for _, _, last, _, _, _ in entries
+        ]
+        history_start, swa_start = 0, sum(histories)
+        parts = {name: [] for name in _ReferenceBatch._fields[2:]}
+        for (request, rows, last, prefix_slots, local_swa, offset), history in zip(
+            entries, histories, strict=True
+        ):
+            if owner >= 0:
+                history_positions = torch.arange(history) * ratio
+                parts["history_slots"].append(
+                    backend.cache_slots(
+                        backend._owner_group(owner),
+                        history_positions,
+                        torch.full_like(history_positions, request),
+                        forward_mode,
+                    )
+                )
+            prefix_count = prefix_slots.numel()
+            current = torch.arange(rows.start, rows.stop)
+            swa_count = prefix_count + current.numel()
+            parts["query_rows"].append(current)
+            parts["prefix_source"].append(torch.arange(offset, offset + prefix_count))
+            parts["prefix_target"].append(
+                torch.arange(swa_start, swa_start + prefix_count)
+            )
+            parts["current_source"].append(current)
+            parts["current_target"].append(
+                torch.arange(swa_start + prefix_count, swa_start + swa_count)
+            )
+            parts["swa_indices"].append(
+                torch.where(local_swa >= 0, local_swa + swa_start, local_swa)
+            )
+            parts["history_base"].append(
+                torch.full((current.numel(),), history_start, dtype=torch.int32)
+            )
+            swa_start += swa_count
+            history_start += history
+        batches.append(
+            _ReferenceBatch(
+                swa_start,
+                sum(histories),
+                *(
+                    torch.cat(parts[name]) if parts[name] else empty
+                    for name in _ReferenceBatch._fields[2:-1]
+                ),
+                torch.cat(parts["history_slots"]) if owner >= 0 else None,
+            )
+        )
+    return batches
+
+
+def _workspace_rows(kv_rows, prefix_rows, current_rows, batch):
+    """Apply a batch's prefix and step-row copy maps to distinct row values."""
+    workspace = torch.full((kv_rows,), -1, dtype=torch.int64)
+    prefixes = torch.arange(10_000, 10_000 + prefix_rows, dtype=torch.int64)
+    current = torch.arange(20_000, 20_000 + current_rows, dtype=torch.int64)
+    if batch.prefix_target is not None:
+        workspace[batch.prefix_target] = prefixes[batch.prefix_source]
+    if batch.current_target is not None:
+        workspace[batch.current_target] = current[batch.current_source]
+    return workspace
+
+
+def _multi_request_tables(device, num_reqs):
+    """Page tables with unique positive IDs per group, request and column."""
+    tables = {}
+    for index, (gid, width) in enumerate(v41_table_widths(512, 0).items()):
+        base = 1 + index * 1000
+        tables[gid] = torch.arange(
+            base, base + num_reqs * width, dtype=torch.int32, device=device
+        ).view(num_reqs, width)
+    return tables
+
+
+def _random_prefill_spans(rng, seed, num_extends, budget):
+    """Random extend spans mixing fresh, replay, partial and full prefixes."""
+    lengths, prefixes, replays, prompt_lens = [], [], [], []
+    for index in range(num_extends):
+        max_len = min(140, budget - (num_extends - index - 1))
+        kind = (seed + index) % 5
+        if kind == 0:  # Fresh prompt: no old SWA prefix.
+            prefix, replay = 0, 0
+            count = rng.randint(1, max_len)
+        elif kind == 1:  # Replay: the window starts at the prefix.
+            prefix = rng.choice([1, 37, 64, 127, 128, 192])
+            count = rng.randint(1, min(max_len, 512 - prefix))
+            replay = rng.randint(1, count)
+        elif kind == 2:  # Partial old prefix, fewer than 127 keys.
+            prefix, replay = rng.randint(1, 126), 0
+            count = rng.randint(1, min(max_len, 512 - prefix))
+        elif kind == 3:  # Full 127-key old prefix.
+            prefix, replay = rng.randint(127, 360), 0
+            count = rng.randint(1, min(max_len, 512 - prefix))
+        else:  # Boundary prefixes, with or without replay.
+            prefix = rng.choice([0, 1, 63, 64, 126, 127, 128, 129, 255])
+            count = rng.randint(1, min(max_len, 512 - prefix))
+            replay = rng.choice([0, min(count, 64)])
+        budget -= count
+        complete = rng.random() < 0.6
+        lengths.append(count)
+        prefixes.append(prefix)
+        replays.append(replay)
+        prompt_lens.append(
+            prefix + count
+            if complete
+            else min(512, prefix + count + rng.randint(1, 64))
+        )
+    return lengths, prefixes, replays, prompt_lens
+
+
+def _assert_layouts_match_reference(backend, plan, ref_plans, positions, mode):
+    """Every owner kind and workspace budget packs like the reference."""
+    budget = backend._prefill_kv_rows
+    for owner in (-1, 2, 20):
+        ratio = backend.spec.compress_ratios[owner] if owner >= 0 else 0
+        budgets = [budget]
+        if len(ref_plans) > 1:
+            # The largest single request: forces one batch per request.
+            budgets.append(
+                max(
+                    ((last + 1) // ratio if owner >= 0 else 0)
+                    + prefix_slots.numel()
+                    + rows.stop
+                    - rows.start
+                    for _, rows, last, prefix_slots, _ in ref_plans
+                )
+            )
+        for kv_rows in budgets:
+            backend._prefill_kv_rows = kv_rows
+            backend._prefill_layouts.clear()
+            layout = backend._prefill_layout(plan, owner, mode)
+            reference = _reference_prefill_batches(backend, ref_plans, owner, mode)
+            assert len(layout.batches) == len(reference)
+            for batch, history_slots, expected in zip(
+                layout.batches, layout.history_slots, reference, strict=True
+            ):
+                assert batch.kv_rows == expected.kv_rows, (owner, kv_rows)
+                assert batch.history_rows == expected.history_rows
+                assert torch.equal(batch.swa_indices, expected.swa_indices)
+                assert torch.equal(batch.history_base, expected.history_base)
+                assert torch.equal(
+                    backend._prefill_rows(batch.query_rows), expected.query_rows
+                )
+                if expected.history_slots is None:
+                    assert history_slots is None
+                else:
+                    assert torch.equal(history_slots, expected.history_slots)
+                prefix_rows = plan.prefix_slots.numel()
+                assert torch.equal(
+                    _workspace_rows(
+                        batch.kv_rows, prefix_rows, positions.numel(), batch
+                    ),
+                    _workspace_rows(
+                        expected.kv_rows, prefix_rows, positions.numel(), expected
+                    ),
+                )
+    backend._prefill_kv_rows = budget
+    backend._prefill_layouts.clear()
+
+
+def test_canonical_swa_plan_and_prefill_batch_match_sort_reference():
+    """Vectorized SWA plans and prefill batches match per-request references.
+
+    Random batches mix fresh, replayed, partial-prefix and full-prefix spans in
+    EXTEND and MIXED windows and the CED decoder view. Plans must match a
+    sort/searchsorted reference, including the batched old-prefix slots, and
+    layouts must pack like per-request aranges for SWA-only, ratio-2 and
+    ratio-1 owners under the full workspace and one request per batch.
+    """
+    backend = _verify_backend("cpu", 6, 1)
+    tables = _multi_request_tables("cpu", 6)
+    for seed in range(24):
+        rng = random.Random(2026 + seed)
+        num_extends = rng.randint(1, 4)
+        num_decodes = rng.randint(1, 2) if seed % 3 == 0 else 0
+        bs = num_extends + num_decodes
+        mode = ForwardMode.MIXED if num_decodes else ForwardMode.EXTEND
+        lengths, prefixes, replays, prompt_lens = _random_prefill_spans(
+            rng, seed, num_extends, 512 - num_decodes
+        )
+        decode_seq_lens = [rng.randint(2, 200) for _ in range(num_decodes)]
+        request_rows = list(range(bs))
+        rng.shuffle(request_rows)
+        counts = torch.tensor(lengths, dtype=torch.int32)
+        prefix_lens = torch.tensor(prefixes, dtype=torch.int32)
+        backend.init_forward_metadata(
+            bs,
+            num_extends,
+            torch.tensor(request_rows, dtype=torch.int64),
+            torch.tensor(
+                [p + c for p, c in zip(prefixes, lengths, strict=True)]
+                + decode_seq_lens,
+                dtype=torch.int32,
+            ),
+            mode,
+            block_tables=tables,
+            block_tables_cpu=tables,
+            extend_seq_lens=counts,
+            extend_seq_lens_cpu=counts,
+            extend_prefix_lens=prefix_lens,
+            extend_prefix_lens_cpu=prefix_lens,
+            extend_replay_lens_cpu=torch.tensor(replays, dtype=torch.int32),
+            extend_prompt_lens_cpu=torch.tensor(prompt_lens, dtype=torch.int32),
+            extend_with_prefix=any(prefixes),
+            query_shard=None,
+        )
+        meta = backend.query_metadata(mode)
+        views = [(meta.positions, meta.request_indices, mode, backend._prefill_spans)]
+        decoder = backend.decoder_view()
+        if decoder.prefill is not None and decoder.prefill.positions.numel():
+            views.append(
+                (
+                    decoder.prefill.positions,
+                    decoder.prefill.request_indices,
+                    ForwardMode.EXTEND,
+                    decoder.spans,
+                )
+            )
+        for positions, requests, view_mode, spans in views:
+            plan = backend._swa_query_plan(
+                positions, requests, view_mode, query_shard=None
+            )
+            reference = _reference_swa_plan_sort(backend, positions, spans, view_mode)
+            assert len(plan.requests) == len(reference)
+            for actual, (request, rows, last, prefix_slots, indices) in zip(
+                plan.requests, reference, strict=True
+            ):
+                assert (actual.request, actual.rows) == (request, rows)
+                assert actual.last_position == last
+                assert torch.equal(actual.prefix_slots, prefix_slots)
+                assert torch.equal(actual.swa_indices, indices)
+            assert torch.equal(
+                plan.prefix_slots,
+                (
+                    torch.cat([p[3] for p in reference])
+                    if reference
+                    else torch.empty(0, dtype=torch.int64)
+                ),
+            )
+            assert torch.equal(
+                plan.clamped_positions_i32, positions.clamp_min(0).to(torch.int32)
+            )
+            _assert_layouts_match_reference(
+                backend, plan, reference, positions, view_mode
+            )
+
+
+def test_canonical_swa_plan_batches_prefix_cache_slots(monkeypatch):
+    """Skip empty SWA prefix lookups and batch mixed prefixes in one call."""
+    backend = _backend("cpu", 4)
+    tables = _multi_request_tables("cpu", 4)
+    cache_slots = backend.cache_slots
+    calls = []
+
+    def tracked_cache_slots(group_id, positions, request_indices, forward_mode):
+        calls.append((group_id, positions.numel()))
+        return cache_slots(group_id, positions, request_indices, forward_mode)
+
+    monkeypatch.setattr(backend, "cache_slots", tracked_cache_slots)
+
+    # Replay-only spans have no old SWA prefix, so planning skips cache_slots.
+    replay_meta = _extend(backend, tables, [16, 12], [128, 64], [16, 8], [144, 76])
+    calls.clear()
+    replay_plan = backend._swa_query_plan(
+        replay_meta.positions,
+        replay_meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+    assert calls == []
+    assert replay_plan.prefix_slots.numel() == 0
+
+    # Fresh, replay, partial and full prefixes resolve in one batched lookup.
+    mixed_meta = _extend(
+        backend,
+        tables,
+        [8, 16, 10, 12],
+        [0, 128, 40, 200],
+        [0, 16, 0, 0],
+        [8, 144, 50, 212],
+    )
+    calls.clear()
+    mixed_plan = backend._swa_query_plan(
+        mixed_meta.positions,
+        mixed_meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+    assert calls == [(SWA, 40 + 127)]
+    assert [req.prefix_slots.numel() for req in mixed_plan.requests] == [0, 0, 40, 127]
+    expected = torch.cat(
+        [
+            entry[3]
+            for entry in _reference_swa_plan_sort(
+                backend,
+                mixed_meta.positions,
+                backend._prefill_spans,
+                ForwardMode.EXTEND,
+            )
+        ]
+    )
+    assert torch.equal(mixed_plan.prefix_slots, expected)
+
+
+def _install_cpu_v41_prefill_kernels(monkeypatch):
+    """Deterministic CPU stand-ins for the GPU-only V4.1 prefill kernels."""
+
+    def pack(rows, fmt, out):
+        dst = (
+            torch.empty((rows.shape[0], 1024), dtype=torch.uint8)
+            if out is None
+            else out
+        )
+        dst.copy_(rows.contiguous().view(torch.uint8))
+        return dst
+
+    def unpack(packed, fmt, out):
+        values = packed.contiguous().view(torch.bfloat16)
+        if out is None:
+            return values.clone()
+        return out.copy_(values)
+
+    def scatter(rows, cache, slots, fmt):
+        live = slots >= 0
+        index = slots[live].long()
+        # The first 16 BF16 values fit every field's row bytes.
+        cache[index // 64, index % 64, :32] = (
+            rows[live, :16].contiguous().view(torch.uint8)
+        )
+
+    def gather(cache, slots, fmt, out):
+        dst = (
+            torch.zeros((*slots.shape, 512), dtype=torch.bfloat16)
+            if out is None
+            else out
+        )
+        dst.zero_()
+        live = slots >= 0
+        if live.any():
+            index = slots[live].long()
+            dst[live, :16] = (
+                cache[index // 64, index % 64, :32].contiguous().view(torch.bfloat16)
+            )
+        return dst
+
+    def prefill_indices(
+        swa_indices, logical_rows, global_slots, rows, history_base, *, swa_offset
+    ):
+        swa_indices = torch.where(swa_indices >= 0, swa_indices + swa_offset, -1)
+        selected = logical_rows[rows]
+        valid = (selected >= 0) & (global_slots[rows] >= 0)
+        shifted = torch.where(valid, selected + history_base[:, None], -1)
+        return torch.cat((swa_indices, shifted.to(torch.int32)), dim=1)
+
+    def attention(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        out,
+        query_chunk,
+        schedule,
+        prefill_kv,
+        prefill_indices,
+        *,
+        lse,
+    ):
+        # Each query's output is the mean of the workspace rows it selects.
+        kv = prefill_kv[:, 0, :]
+        result = torch.zeros_like(q) if out is None else out
+        for row in range(q.shape[0]):
+            index = prefill_indices[row]
+            index = index[index >= 0].long()
+            result[row] = (
+                kv[index].float().mean(dim=0).to(q.dtype) if index.numel() else 0
+            )
+        return result
+
+    monkeypatch.setattr(dsv41, "cache_pack", pack)
+    monkeypatch.setattr(dsv41, "cache_unpack", unpack)
+    monkeypatch.setattr(dsv41, "cache_scatter", scatter)
+    monkeypatch.setattr(dsv41, "cache_gather", gather)
+    monkeypatch.setattr(dsv41, "prefill_indices", prefill_indices)
+    monkeypatch.setattr(dsv41, "selected_attention", attention)
+    return gather, prefill_indices
+
+
+def _prefill_layer(backend, meta, layer_id, q, swa, **overrides):
+    """Run one BF16 prefill layer through forward_v41 on CPU."""
+    kwargs = dict(
+        layer_id=layer_id,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.EXTEND,
+        index_q=None,
+        index_weights=None,
+        attn_sink=torch.zeros(q.shape[1], dtype=torch.float32),
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        fused_decode_groups=None,
+        key_rows=None,
+    )
+    kwargs.update(overrides)
+    return backend.forward_v41(q, swa, **kwargs)
+
+
+def test_prefill_layout_shares_ratio_isolates_owner_workspace_and_reuses_indices(
+    monkeypatch,
+):
+    """Owners of one ratio share a layout but never reuse workspace histories.
+
+    Owners 2 and 8 (both ratio 2) hold different global KV. Their layers use
+    one prefill layout; owner 8 still gathers its own histories, and each
+    owner's Reuse layer reuses the workspace histories and attention indices
+    of its source until the forward's index scratch is released.
+    """
+    gather, prefill_indices = _install_cpu_v41_prefill_kernels(monkeypatch)
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [72, 70], [64, 64], [64, 64], [136, 134])
+    n = meta.positions.numel()
+    for owner, value in ((2, 1.5), (8, -2.5)):
+        for request in range(2):
+            positions = torch.arange(0, 140, 2, dtype=torch.int64)
+            dsv41.cache_scatter(
+                torch.full((70, 512), value, dtype=torch.bfloat16),
+                backend.cache_pool.global_kv(owner),
+                backend.cache_slots(
+                    R2,
+                    positions,
+                    torch.full_like(positions, request),
+                    ForwardMode.EXTEND,
+                ),
+                backend.global_format,
+            )
+    gathered, built = [], []
+
+    def tracked_gather(cache, slots, fmt, out):
+        gathered.append(cache.data_ptr())
+        return gather(cache, slots, fmt, out)
+
+    def tracked_indices(*args, swa_offset):
+        built.append(args)
+        return prefill_indices(*args, swa_offset=swa_offset)
+
+    def select_first_two_rows(*args):
+        rows, lengths, blocks, block_lengths = args[12]
+        rows.fill_(-1)
+        rows[:, :2] = torch.tensor([0, 1], dtype=rows.dtype)
+        lengths.fill_(2)
+        blocks.fill_(-1)
+        block_lengths.zero_()
+
+    monkeypatch.setattr(dsv41, "cache_gather", tracked_gather)
+    monkeypatch.setattr(dsv41, "prefill_indices", tracked_indices)
+    monkeypatch.setattr(dsv41, "index_topk", select_first_two_rows)
+    q = torch.ones((n, 2, 512), dtype=torch.bfloat16)
+    swa = torch.zeros((n, 512), dtype=torch.bfloat16)
+    index = dict(
+        index_q=torch.ones((n, 2, 128), dtype=torch.bfloat16),
+        index_weights=torch.ones((n, 2), dtype=torch.bfloat16),
+    )
+
+    backend.begin_indexer_forward()
+    # Replayed prefixes have no old SWA keys: only owner 2's histories gather.
+    out_2 = _prefill_layer(backend, meta, 2, q, swa, **index)
+    assert gathered == [backend.cache_pool.global_kv(2).data_ptr()]
+    assert len(built) == 1
+    out_3 = _prefill_layer(backend, meta, 3, q, swa)
+    assert len(gathered) == 1 and len(built) == 1
+    torch.testing.assert_close(out_3, out_2, rtol=0, atol=0)
+
+    plan = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+    )
+    layout = backend._prefill_layouts[(id(plan), 2)]
+    out_8 = _prefill_layer(backend, meta, 8, q, swa, **index)
+    assert len(backend._prefill_layouts) == 1
+    assert backend._prefill_layouts[(id(plan), 2)] is layout
+    assert gathered[1:] == [backend.cache_pool.global_kv(8).data_ptr()]
+    assert len(built) == 2
+    assert out_2[..., :16].mean() > 0 > out_8[..., :16].mean()
+    out_9 = _prefill_layer(backend, meta, 9, q, swa)
+    assert len(gathered) == 2 and len(built) == 2
+    torch.testing.assert_close(out_9, out_8, rtol=0, atol=0)
+
+    assert backend._prefill_indices
+    backend.end_indexer_forward()
+    assert not backend._prefill_indices
+
+
+def test_direct_swa_prefill_matches_copied_workspace(monkeypatch):
+    """Step rows written straight into the workspace match copied ones."""
+    _install_cpu_v41_prefill_kernels(monkeypatch)
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [6, 5], [0, 0], [0, 0], [6, 5])
+    n = meta.positions.numel()
+    torch.manual_seed(17)
+    q = torch.randn((n, 2, 512), dtype=torch.bfloat16)
+    swa = torch.randn((n, 512), dtype=torch.bfloat16)
+    direct = _prefill_layer(backend, meta, 0, q, swa)
+    # A 7-row workspace splits the requests, so step rows are copied.
+    budget = backend._prefill_kv_rows
+    backend._prefill_kv_rows = 7
+    backend._prefill_layouts.clear()
+    try:
+        copied = _prefill_layer(backend, meta, 0, q, swa)
+    finally:
+        backend._prefill_kv_rows = budget
+        backend._prefill_layouts.clear()
+    torch.testing.assert_close(direct, copied, rtol=0, atol=0)
+
+
+def test_selection_geometry_multi_member_matches_per_member():
+    """A merged index window repeats each member's page row for its rows."""
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [5, 7], [128, 64], [0, 0], [133, 71])
+    source_table = meta.block_tables[R2]
+    table = source_table[:, :4]
+    spans = backend._prefill_spans
+    geometry = backend._selection_geometry(
+        meta.positions,
+        meta.request_indices,
+        source_table,
+        table,
+        2,
+        0,
+        12,
+        ((spans[0], 5), (spans[0], 0), (spans[1], 7)),
+        ForwardMode.EXTEND,
+    )
+    assert geometry.kernel_metadata.history_rows == (5, 7)
+    width = max(1, max((s.prefix + s.count) // 2 + 63 for s in spans) // 64)
+    rows = table[:, :width].masked_fill(table[:, :width] <= 0, -1)
+    expected = torch.cat((rows[0:1].expand(5, -1), rows[1:2].expand(7, -1)))
+    assert torch.equal(geometry.table, expected)
+
+
+def test_fused_prefill_reads_plan_clamped_positions(monkeypatch):
+    """Fused prefill layers read the plan's contiguous int32 positions."""
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    meta = _extend(backend, tables, [4, 3], [0, 0], [0, 0], [4, 3])
+    n = meta.positions.numel()
+    seen = []
+
+    def swa_rope_scatter(
+        values,
+        positions,
+        rope,
+        cache,
+        slots,
+        fmt,
+        out,
+        norm_weight,
+        norm_eps,
+        *,
+        out_rows,
+    ):
+        if out_rows is None:
+            out.copy_(values)
+        else:
+            source, target = out_rows
+            out[target] = values[source]
+
+    def fused(q, *args, positions_nonnegative):
+        positions, num_groups = args[8], args[10]
+        seen.append((positions, positions_nonnegative))
+        width = q.shape[1] * q.shape[2] // num_groups
+        return (
+            torch.zeros((q.shape[0], num_groups, width), dtype=torch.float8_e4m3fn),
+            torch.zeros((q.shape[0], num_groups, width // 128), dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(dsv41, "swa_rope_scatter", swa_rope_scatter)
+    monkeypatch.setattr(dsv41, "selected_attention_fp8", fused)
+    q = torch.zeros((n, 64, 512), dtype=torch.bfloat16)
+    swa = torch.zeros((n, 512), dtype=torch.bfloat16)
+    for layer_id in (0, 1):
+        _prefill_layer(
+            backend,
+            meta,
+            layer_id,
+            q,
+            swa,
+            swa_rope_cache=torch.zeros((256, 64), dtype=torch.float32),
+            fused_decode_groups=8,
+        )
+    assert [nonnegative for _, nonnegative in seen] == [True, True]
+    first, second = (positions for positions, _ in seen)
+    assert first.dtype == torch.int32 and first.is_contiguous()
+    assert first.data_ptr() == second.data_ptr()
+    assert torch.equal(first, meta.positions.clamp_min(0).to(torch.int32))
+
+
+def test_select_global_and_prepare_decode_cap_indexer_query_chunk_at_8192(
+    monkeypatch,
+):
+    """Caps indexer query chunks at 8192 in extend and decode."""
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    seen_chunks = []
+
+    def spy_topk(
+        q,
+        weights,
+        cache,
+        table,
+        visible,
+        candidates,
+        topk,
+        candidate_topk,
+        block_size,
+        query_chunk,
+        score_chunk,
+        group,
+        out,
+        solution,
+        index_metadata,
+        *,
+        slots=None,
+    ):
+        del q, weights, cache, table, visible, candidates
+        del (
+            topk,
+            candidate_topk,
+            block_size,
+            score_chunk,
+            group,
+            solution,
+            index_metadata,
+        )
+        seen_chunks.append(query_chunk)
+        for tensor in out[:2]:
+            tensor.zero_()
+        out[2].zero_()
+        out[3].zero_()
+        if slots is not None:
+            slots.out.fill_(-1)
+        return out
+
+    monkeypatch.setattr(dsv41, "index_topk", spy_topk)
+    recipe = _recipe("cpu")
+    recipe.server_args.chunked_prefill_size = 16_384
+    spec = replace(
+        recipe.attn_config.component(DeepseekV41Config),
+        max_query_tokens=16_384,
+        candidate_topk=4,
+    )
+    recipe.attn_config = replace(
+        recipe.attn_config,
+        context_len=16_384,
+        max_bs=1,
+        max_resident_requests=1,
+        components=(spec,),
+    )
+    pool = _pool(recipe, "cpu")
+    backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)
+    backend.set_cache_pool(pool)
+    widths = v41_table_widths(16_384, 0)
+    tables = {
+        gid: torch.ones((1, width), dtype=torch.int32) for gid, width in widths.items()
+    }
+    for tokens, expected_chunk in (
+        (9_000, V41_INDEXER_MAX_QUERY_CHUNK),
+        (5_000, 5_000),
+    ):
+        seen_chunks.clear()
+        meta = _extend(backend, tables, [tokens], [64], [0], [64 + tokens])
+        q = torch.zeros(tokens, 2, 128, dtype=torch.bfloat16)
+        weights = torch.ones(tokens, 2, dtype=torch.bfloat16)
+        # Candidate source layer (layer 20, dense Full) and Reindex (layer 24).
+        backend.select_global(
+            20,
+            q,
+            weights,
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            None,
+            query_shard=None,
+        )
+        backend.select_global(
+            24,
+            q,
+            weights,
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            None,
+            query_shard=None,
+        )
+        assert seen_chunks == [expected_chunk, expected_chunk]
+
+    # Decode selection and preparation both cap query chunks at 8192.
+    meta = _extend(backend, tables, [9_000], [64], [0], [9_064])
+    backend.forward_decode_metadata = meta
+    seen_chunks.clear()
+    backend.select_global(
+        20,
+        torch.zeros(9_000, 2, 128, dtype=torch.bfloat16),
+        torch.ones(9_000, 2, dtype=torch.bfloat16),
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.DECODE,
+        None,
+        query_shard=None,
+    )
+    assert seen_chunks == [V41_INDEXER_MAX_QUERY_CHUNK]
+
+    decode_chunks = []
+    monkeypatch.setattr(
+        dsv41,
+        "prepare_index_topk",
+        lambda *_args: decode_chunks.append(_args[8]),
+    )
+    backend.begin_indexer_forward()
+    backend._prepare_decode_index(2, ForwardMode.DECODE, None, 32)
+    assert decode_chunks == [V41_INDEXER_MAX_QUERY_CHUNK]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_prefill_kernel_warmup_writes_no_cache_bytes():
+    """Prefill warmup leaves all cache arena bytes untouched.
+
+    The warmup gathers invalid slots and scores zeroed scratch pages, including
+    for a spec without global KV owners.
+    """
+    backend = _backend("cuda", 2)
+    arena = backend.cache_pool.arena.buffer
+    arena.fill_(0x5A)
+    backend.warmup_prefill_kernels()
+    recipe = _recipe("cuda")
+    swa_only = DeepseekV41AttentionBackend(
+        recipe.attn_config,
+        replace(backend.spec, kv_owners=(-1,) * len(backend.spec.kv_owners)),
+    )
+    swa_only.set_cache_pool(backend.cache_pool)
+    swa_only.warmup_prefill_kernels()
+    torch.cuda.synchronize()
+    assert not arena.ne(0x5A).any()
+
+
+def _run_swa_prefill_layer0(
+    backend,
+    q,
+    swa,
+    meta,
+    *,
+    swa_rope_cache,
+    swa_norm_weight,
+    swa_norm_eps,
+):
+    """Run layer-0 SWA prefill forward_v41 for direct vs. indirect parity."""
+    return backend.forward_v41(
+        q,
+        swa,
+        layer_id=0,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.EXTEND,
+        index_q=None,
+        index_weights=None,
+        attn_sink=torch.zeros(2, device="cuda", dtype=torch.float32),
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=swa_rope_cache,
+        swa_norm_weight=swa_norm_weight,
+        swa_norm_eps=swa_norm_eps,
+        fused_decode_groups=None,
+        key_rows=None,
+    )
+
+
+# Exactly representable in BF16 and far outside the quantized key range, so a
+# workspace row still holding it was not written by the forward.
+_PREFILL_WORKSPACE_SENTINEL = 2.0**14
+
+
+def _sorted_rows(rows):
+    raw = rows.contiguous().view(torch.uint8).reshape(rows.shape[0], -1).cpu()
+    return sorted(row.numpy().tobytes() for row in raw)
+
+
+def _assert_prefill_workspace_holds(backend, expected):
+    """Assert the forward wrote exactly ``expected`` key rows, in any order.
+
+    The caller fills the workspace with the sentinel before the forward.
+    """
+    workspace = backend._prefill_kv
+    written = workspace[workspace.ne(_PREFILL_WORKSPACE_SENTINEL).any(dim=1)]
+    assert written.shape[0] == expected.shape[0]
+    assert _sorted_rows(written) == _sorted_rows(expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_prefill_direct_prefix_and_current_match_indirect_gathering():
+    """Single-batch prefix/current direct writes match indirect gather."""
+    backend = _backend("cuda", 2)
+    tables = _tables("cuda")
+    torch.manual_seed(71)
+    fmt = backend.swa_format
+
+    def stored(rows):
+        # Keys as the cache stores and attention reads them.
+        return dsv41.cache_unpack(dsv41.cache_pack(rows, fmt, None), fmt, None)
+
+    # First populate caches with initial chunk [9, 5] (no prefixes).
+    init_meta = _extend(backend, tables, [9, 5], [0, 0], [0, 0], [17, 11])
+    q_init = torch.randn(14, 2, 512, device="cuda", dtype=torch.bfloat16)
+    swa_init = torch.randn(14, 512, device="cuda", dtype=torch.bfloat16)
+    _run_swa_prefill_layer0(
+        backend,
+        q_init,
+        swa_init,
+        init_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
+
+    # Continue both requests with prefixes [9, 5] and new lengths [8, 6].
+    cont_meta = _extend(backend, tables, [8, 6], [9, 5], [0, 0], _final([8, 6], [9, 5]))
+    q_cont = torch.randn(14, 2, 512, device="cuda", dtype=torch.bfloat16)
+    swa_cont = torch.randn(14, 512, device="cuda", dtype=torch.bfloat16)
+    stored_init, stored_cont = stored(swa_init), stored(swa_cont)
+
+    # Compare the single-batch direct prefix gather against a forced
+    # multi-batch indirect gather.
+    saved_swa = backend.cache_pool.swa(0).clone()
+    orig_rows = backend._prefill_kv_rows
+    assert orig_rows >= 28
+    backend._prefill_layouts.clear()
+    backend._prefill_kv.fill_(_PREFILL_WORKSPACE_SENTINEL)
+    direct_out = _run_swa_prefill_layer0(
+        backend,
+        q_cont,
+        swa_cont,
+        cont_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
+    # The workspace holds every request's old prefix keys, read from the cache
+    # before this step's rows were scattered, plus this step's keys.
+    _assert_prefill_workspace_holds(backend, torch.cat((stored_init, stored_cont)))
+
+    backend.cache_pool.swa(0).copy_(saved_swa)
+    backend._prefill_layouts.clear()
+    backend._prefill_kv_rows = 20  # Forces 2 batches -> generic indirect gather.
+    indirect_out = _run_swa_prefill_layer0(
+        backend,
+        q_cont,
+        swa_cont,
+        cont_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
+    torch.testing.assert_close(direct_out, indirect_out, rtol=0, atol=0)
+
+    # A single-request continuation reads its prefix and writes its current
+    # keys straight into the workspace.
+    backend.cache_pool.swa(0).copy_(saved_swa)
+    backend._prefill_layouts.clear()
+    backend._prefill_kv_rows = orig_rows
+    single_meta = _extend(backend, tables, [8], [9], [0], [17])
+    backend._prefill_kv.fill_(_PREFILL_WORKSPACE_SENTINEL)
+    direct_single = _run_swa_prefill_layer0(
+        backend,
+        q_cont[:8],
+        swa_cont[:8],
+        single_meta,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+    )
+    _assert_prefill_workspace_holds(
+        backend, torch.cat((stored_init[:9], stored_cont[:8]))
+    )
+    torch.testing.assert_close(direct_single, indirect_out[:8], rtol=0, atol=0)
+
+    # Also cover swa_rope_scatter(..., direct_current_slice) with direct prefix.
+    rope_cache = torch.cat(
+        (torch.ones(64, 32, device="cuda"), torch.zeros(64, 32, device="cuda")), dim=1
+    )
+    norm_weight = torch.ones(512, device="cuda", dtype=torch.bfloat16)
+    backend.cache_pool.swa(0).copy_(saved_swa)
+    backend._prefill_layouts.clear()
+    backend._prefill_kv_rows = orig_rows
+    direct_rope_out = _run_swa_prefill_layer0(
+        backend,
+        q_cont[:8],
+        swa_cont[:8],
+        single_meta,
+        swa_rope_cache=rope_cache,
+        swa_norm_weight=norm_weight,
+        swa_norm_eps=1e-6,
+    )
+    direct_rope_swa = backend.cache_pool.swa(0).clone()
+
+    backend.cache_pool.swa(0).copy_(saved_swa)
+    backend._prefill_layouts.clear()
+    backend._prefill_kv_rows = (
+        18  # Two-request batch forces multi-batch indirect gather.
+    )
+    indirect_rope_meta = _extend(
+        backend, tables, [8, 1], [9, 1], [0, 0], _final([8, 1], [9, 1])
+    )
+    indirect_rope_out = _run_swa_prefill_layer0(
+        backend,
+        torch.cat((q_cont[:8], q_cont[8:9]), dim=0),
+        torch.cat((swa_cont[:8], swa_cont[8:9]), dim=0),
+        indirect_rope_meta,
+        swa_rope_cache=rope_cache,
+        swa_norm_weight=norm_weight,
+        swa_norm_eps=1e-6,
+    )
+    torch.testing.assert_close(direct_rope_out, indirect_rope_out[:8], rtol=0, atol=0)
+    torch.testing.assert_close(
+        backend.cache_pool.swa(0)[1:5], direct_rope_swa[1:5], rtol=0, atol=0
+    )
+    torch.testing.assert_close(direct_rope_swa[:1], saved_swa[:1], rtol=0, atol=0)
+    torch.testing.assert_close(direct_rope_swa[5:], saved_swa[5:], rtol=0, atol=0)

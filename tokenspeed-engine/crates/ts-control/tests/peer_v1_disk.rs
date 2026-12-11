@@ -58,6 +58,13 @@ use ts_scheduler::{
     ForwardEventKind, PeerEventKind, PeerFetchView, PeerPageView, PeerTier, RequestSpec, Scheduler,
 };
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 const PAGE: i32 = 4;
 const BLOCK_BYTES: usize = 4096;
 const STATE_GLOBAL_HEADS: usize = 8;
@@ -1799,17 +1806,6 @@ impl PagePusher for ToggleDiskPusher {
         self.can_serve.load(Ordering::Acquire) && self.inner.can_serve_disk()
     }
 
-    fn activate_offer(
-        &self,
-        incarnation: u64,
-        epoch: u64,
-        offer_id: u64,
-        pages: &[ts_scheduler::PeerPageView],
-    ) {
-        self.inner
-            .activate_offer(incarnation, epoch, offer_id, pages);
-    }
-
     fn activate_offer_for(
         &self,
         incarnation: u64,
@@ -1926,7 +1922,7 @@ fn disk_pin_uses_the_reported_replica_capability_on_every_rank() {
 }
 
 fn read_prom_gauge_state(dir: &std::path::Path, state_label: &str) -> Option<f64> {
-    let path = dir.join(format!("gauge_livemax_{}.db", std::process::id()));
+    let path = prometheus_test::unique_process_file(dir, "gauge_livemax");
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 8 {
         return None;

@@ -379,22 +379,26 @@ plans, so every plan starts with fresh tables and occupancy state. No array
 proportional to a sparse Host pool's theoretical slot count is initialized for
 planning.
 
-Emptying parents is where eviction gets expensive. A demand an uncached group
-(a replayable window) cannot place in its holes needs empty parents, and a
-parent of a cached group empties only once the walk reaches its newest entry:
-when placement has mixed access epochs inside parents, that is most of the
-cache, and `Minimize` hands nearly all of it back. In a model without State
-groups, each cached group's Device index therefore keeps, per LCM parent, its
-entry count and newest access epoch (`PrefixCacheIndex::ParentEntries`), and
-the planner first builds the walk's
-selection through the demand's first fit from those parents
-(`AdmissionPlanner::candidatesThroughParentFit`), leaving out the cached
-entries that only add holes no group still needs. This is not a second
-policy: it selects and keeps exactly what the walk would, in the same order,
-and it applies only where that holds by construction -- without segment
-eviction, without State groups, and when the holes the cached groups lack
-come from entries older than the fit. Anywhere else the walk runs.
-`test_parent_fit_eviction.cpp` holds the two to the same plans.
+Emptying parents is where eviction gets expensive. A demand that needs empty
+parents (an uncached replayable window, a State group, or cross-group
+reallocation on Host) cannot finish until some parent loses its last occupant,
+and a parent of a cached group empties only once the walk reaches its newest
+entry: when placement has mixed access epochs inside parents, that is most of
+the cache, and `Minimize` hands nearly all of it back. Each non-State cached
+group's Device and Host indexes therefore keep, per LCM parent, its entry count
+and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
+(`AdmissionPlanner::candidatesThroughParentFit`) and single-shot Host placement
+(`TierEvictionPlanner::FitWhole`) build the walk's selection through the
+demand's first fit via `PlanParentFitEviction`: merging non-State
+`EmptiableParents`, a State-only checkpoint-aging traversal (preserving
+`StaysAged` and Host boundary sibling expansion) with request reclaims, and
+lazy per-group hole cursors only for non-State groups that still need holes,
+leaving out non-emptying entries of groups whose holes already suffice. This is
+not a second policy: it selects and keeps exactly what the walk would, in the
+same order, and falls back to the walk where its prerequisites do not hold
+(segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
+Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
+the same plans on both Device and Host.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -843,7 +847,7 @@ the live block, and clears both fields. Eager execution and CUDA graphs share
 the refreshed page bank and execution-slot routing (`bind_execution_slots`),
 with null slot `0` and padding slot `max_bs + 1` kept at `(0, 0)`.
 
-Each layer has room for `--kda-history-capacity` records per slot, 16 by
+Each layer has room for `--linear-attn-history-capacity` records per slot, 16 by
 default; it must be at least the effective verify width, so a window wider
 than 16 requires setting it. A verify reads at most the capacity minus its
 width in accepted records. A smaller capacity shrinks the execution-slot
@@ -891,7 +895,7 @@ Records and rings never enter a retraction image and are untouched by PD
 landings, request-row rebinds, or restores.
 
 Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
-`3 * heads * head_dim` elements, independent of `--kda-history-capacity`), and
+`3 * heads * head_dim` elements, independent of the history capacity), and
 `retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
 `kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
 `prepared_round_state` are budgeted by verify batch size; prefill-only engines
@@ -2575,7 +2579,8 @@ physical allocation as before, without changing that capacity. A stage with
 fewer planes can leave memory unused because another stage limits the shared
 capacity. Fixed workspaces are charged once; they do not shrink automatically
 with the number of local layers. Offload retains its host-history and fixed
-hot-pool constraints and requires a complete field policy.
+hot-pool constraints and requires a complete field policy. PP budgets offload
+hash workspace using the device on which the stage allocates its arena.
 
 The agreement callback is supplied by the runtime, keeping recipe tests free
 of process-group dependencies. A local budget error is collected before any
@@ -2595,22 +2600,16 @@ ratio limit through `max_padding_fraction`; the common packer still validates
 field geometry, strides and block-size limits, and the profiled byte budget
 still bounds capacity. Grouping, packing, and allocation are unchanged.
 
-Hybrid recurrent recipes keep their groups balanced instead: every group's page
-spans the whole parent, so a parent is fully used only when every group fills
-the same planes. Both recipes size a plane segment to one SSM state and give an
-attention layer's K and V a segment each, so state pages carry no attention
-planes, and deal state layers round-robin. Qwen3.5 keeps its attention layers
-in one KV group, the full-history group drafters write through, and deals its
-state layers into groups of as many SSM states as that group has segments; a
-draft layer of a target attention layer's K/V bytes fills state segments, any
-other pads the state groups (`recipes/qwen35.py`). Nemotron-H's Mamba2 runs
-are four or five layers long; its recipe splits the attention layers into two
-KV groups (`recipes/mamba2.py`).
-Qwen3.5's state groups leave segments free, so its conv windows pack into them
-and KV pages carry no padding; Nemotron-3 Super's state groups fill every
-segment, so its KV pages pad by their share of the conv planes, about 1.5%.
+Qwen3.5 and Qwen3.8 keep one full-history group for target and draft K/V.
+They distribute state layers round-robin across checkpoint groups. In the
+plane-based layout, each group holds as many SSM states as there are K/V
+fields in the target and byte-matching draft layers (`recipes/qwen35.py`).
+Nemotron-H's Mamba2 runs are four or five layers long, so its recipe splits
+the attention layers into two KV groups and balances their segment-based
+planes against the SSM states (`recipes/mamba2.py`). The convolution planes
+account for about 1.5% padding in Nemotron-3 Super's KV pages.
 
-Qwen4-Exp also reuses the attention planes for PLE and QSA groups. A parent
+The Qwen4-Exp plane-based recipe also reuses attention planes for PLE and QSA groups. A parent
 belongs to one cache group at a time, so these groups do not need separate
 planes reserved in every attention or recurrent-state parent. Compressed QSA
 keeps its exact page stride; PLE and recent QSA state consume the explicit
@@ -2623,24 +2622,32 @@ make one of the engine's pipeline stages hold more bytes: a stage allocates
 every plane its layers' fields touch, so a field on a plane that no other layer
 of its stage uses costs that stage the whole plane.
 
-By default, Qwen4-Exp cache fields share one FlatKV plane per pipeline stage
-(uniform per-view K/V heads, no MXFP8 KV). The complete cache plan gives each
-stage a plane containing only its fields, including independent draft fields
-on the last stage. All stages use the same group packing, block IDs, and
-agreed parent count. The packer computes field offsets, page strides, and
-plane size from the fields on each stage. Capacity uses the local plane size
-and the int32 address limits of all stages.
-All GDN layers form one state group, with each layer's SSM and convolution
-fields together.
+Qwen decoders use FlatKV by default and require uniform K/V head geometry
+within each compute view. The ordinary MHA recipe derives the target and
+draft layout from the target model. Each stage packs its own fields, including
+the independent draft fields on the last stage. All stages use the same group
+packing, block IDs, and agreed parent count. Capacity accounts for the local
+plane bytes and the int32 address limits of all stages. Qwen3 keeps the
+ordinary one-block packing for full-history and sliding-window groups.
+Qwen3.5 derives its GDN checkpoint groups from the target and draft layer
+counts so P/D peers with different attention TP sizes share the same groups.
+Qwen4-Exp combines all GDN layers in one state group with each layer's SSM
+and convolution fields together.
 Qwen3.8-Flash-Next has five groups: full attention, GDN state, PLE, compressed
-QSA and recent QSA. `--no-qwen4-exp-flat-kv` selects the ordinary layout,
-which retains its plane-based GDN grouping.
+QSA and recent QSA. Qwen4-Exp's plane-based layout uses the original GDN
+grouping.
 Each FP4 FlatKV head row packs its E2M1 payload followed by its E4M3 scales.
 The row has a single atom-page ID for the payload and scales. The plane-based
 layout uses token-major K scales and a `v_scale_interleaved` field with four
 consecutive V scale rows per group. The physical field layout determines the
 Host and L3 cache identity. The K/V byte totals include the FP4 scales in
 either layout, and the arena accounts for GDN state storage.
+
+Dense MXFP8 attention with 128-wide heads stores K/V on the shared plane and
+the interleaved scales on a separate scale plane on the same stage. The
+scale plane's per-block stride is smaller by the ratio of the K/V payload to
+its scales. The dense scale view and the K/V view therefore use the same atom
+page IDs. QSA sparse attention requires a K/V format its sparse reader supports.
 
 The recipe derives packing from the fields on each plane. On each stage
 with K/V, the largest local block rounded to a whole aligned K/V block
@@ -2652,12 +2659,11 @@ such as PLE in Qwen3.8-Flash-Next PP2, takes its count from that plane
 alone. A parent still belongs to one group at a time.
 
 The `flatkv_atoms` plane ID (with a stage suffix under PP) selects
-contiguous atom views for K/V and compressed QSA. Native byte-page layouts
-such as DeepSeek V4.1 keep their `flatkv` plane and explicit page strides.
-State, PLE and recent QSA retain raw
-scheduler IDs and explicit page strides. Other padded K/V fields, including
-sink-enabled SWA, retain page-indexed views with ordinary kernel-subpage
-translation. Padding alone never selects FlatKV.
+contiguous atom views for full-history K/V, paged MHA windows, and compressed
+QSA. State, PLE and recent QSA retain scheduler IDs and explicit strides.
+Native byte-page layouts such as DeepSeek V4.1 keep their `flatkv` plane and
+explicit page strides. Padded K/V on ordinary planes retains page-indexed views
+and ordinary kernel-subpage translation.
 
 For a full-history field page stride `S`, kernel page payload `B`, and
 scheduler block `b` containing kernel subpage `j`, the router emits atom page
@@ -2689,9 +2695,7 @@ limit on its selected full-KV rows. The binder checks that read limit for
 the QSA view.
 
 L3 compatibility follows the cache layout signature, including field strides,
-payloads and group packing. The FlatKV flag is not a separate KV-producer
-option, so toggling it on a model whose layout is unchanged preserves its L3
-namespace.
+payloads and group packing.
 
 A single plane removes plane-specific holes when a parent belongs to a
 smaller group. It does not compress useful KV data: when the ordinary layout
@@ -3316,7 +3320,13 @@ parameter; a group of one rank selects every row whole.
   every rank, and each rank expands them to FlatKV slots
   (`kpool_expand_pools`). The selection treats rows independently under the
   batch's `max_num_pools`, so a row selects what the whole batch selects
-  for it.
+  for it. The split saves each rank the other ranks' rows and adds a fixed
+  cost (the all-gather, the re-ordering and extra launches), so its
+  gate weighs the selection's work, the rows times the batch's
+  `max_num_pools` (the window every row's selection spans), rather than
+  either alone: a short chunk over a long prefix splits, as does a long
+  chunk with no prefix (`_PREFILL_SPLIT_MIN_ROW_POOLS`). The plan's host
+  lengths decide it, equal on every rank.
 * **Decode splits each row's pages.** A decode round has too few rows
   (requests times the verify width) to share, over long histories. Rank `r`
   scores every row's index pages `r, r + P, ...` and keeps their best
@@ -3326,6 +3336,10 @@ parameter; a group of one rank selects every row whole.
   rank expands (`kpool_decode_expand_pools`). A rank scores a pool as the
   whole-row scorer does, so the merge selects the whole row's pools. The row count is static per captured graph, so whether a round
   splits, and its collective, are fixed per graph and equal on every rank.
+  The split adds a fixed cost (the candidate selection, all-gather and
+  merge) that only the saved page reads of long enough histories repay; a
+  graph cannot see the histories, so the row gate is a compromise over the
+  history lengths served (`_DECODE_SPLIT_MIN_ROWS`).
 * **Exactness.** Either split selects the set of pools the replicated
   selection does, except pools whose FP32 scores tie a row's
   `topk_pools`-th within rounding. The gfx950 scorers round a row's scores
@@ -3581,7 +3595,9 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
   *Storage vs. visibility*). Backends index their learned geometry by the
   bound id with no fallback (`CacheGroupGeometry.granularity_of` raises on
   unknown ids). Block drafters with attention layers use either target-owned full history
-  or a draft-owned sliding group checked by `check_block_drafter_storage`;
+  or a draft-owned sliding group checked by `check_block_drafter_storage`.
+  The ordinary and Kimi-K3 recipes give a block draft whose every layer
+  slides its own window group through `CacheRecipe.draft_window_tokens`.
   V4.1's same-checkpoint DSpark uses the target SWA group's extra fields. ✓
 * Capacity has three shapes and no more, and one place to read the scheduler's
   concurrency (see *The cache pipeline* above). ✓

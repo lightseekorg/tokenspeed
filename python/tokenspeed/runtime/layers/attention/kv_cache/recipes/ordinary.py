@@ -35,6 +35,9 @@ from functools import cached_property
 import torch
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.configs.qwen3_5_config import QWEN3_5_ARCHITECTURES
+from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     SoftmaxAttnConfig,
 )
@@ -55,18 +58,34 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     scatter_stored_dtype_name,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+    DRAFT_SLIDING_ATTENTION,
     FULL_ATTENTION,
     MXFP8_KV_SCALE_TILE_TOKENS,
+    SLIDING_ATTENTION,
     CacheGroupDeclaration,
     SlidingWindowTokens,
     layer_attn_kind_windows,
     layer_group_ids,
 )
+from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.hf_transformers_utils import model_loader_architectures
 
 # The identity grain when no kernel needs a wider page: a flexible kernel runs
 # at the block span, and 64 tokens is the page of the fixed-page MHA, MLA and
 # DSA kernels (kernel_page_sizes.py).
 _MIN_PREFIX_GRANULARITY = 64
+
+_QWEN3_MHA_ARCHITECTURES = frozenset(
+    {
+        "Qwen3ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "Qwen3ASRForConditionalGeneration",
+        "Qwen3OmniMoeForConditionalGeneration",
+    }
+)
+_QWEN_MHA_ARCHITECTURES = (
+    _QWEN3_MHA_ARCHITECTURES | QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
+)
 
 
 class OrdinaryRecipe(CacheRecipe):
@@ -80,6 +99,28 @@ class OrdinaryRecipe(CacheRecipe):
     def __init__(self, *, family, **kwargs) -> None:
         super().__init__(**kwargs)
         self.family = family
+        self._uses_flat_kv: bool = False
+        # Standalone cache plans can carry only the target's layer geometry.
+        model = self.model_config
+        if family == "mha" and isinstance(model, ModelConfig):
+            profile = model.model_profile
+            # A plugin profile supplies its hybrid family facts. Only Qwen3
+            # MHA architectures get the Qwen layout default with a profile.
+            qwen_architectures = (
+                _QWEN_MHA_ARCHITECTURES if profile is None else _QWEN3_MHA_ARCHITECTURES
+            )
+            self._uses_flat_kv = (
+                (profile is None or profile.cache_family is None)
+                and not qwen_architectures.isdisjoint(
+                    model_loader_architectures(model.hf_config)
+                )
+                and envs.TOKENSPEED_QWEN_FLAT_KV.get()
+            )
+
+    @property
+    @override
+    def uses_flat_kv(self) -> bool:
+        return self._uses_flat_kv
 
     # ---- layer vocabulary ----
 
@@ -88,6 +129,8 @@ class OrdinaryRecipe(CacheRecipe):
         ids = _config_group_ids(self.attn_config, self.num_target_layers)
         if self.draft_attn_config is None:
             return ids
+        if self.draft_window_tokens is not None:
+            return ids + (DRAFT_SLIDING_ATTENTION,) * self.num_draft_layers
         return ids + _config_group_ids(self.draft_attn_config, self.num_draft_layers)
 
     @cached_property
@@ -105,6 +148,8 @@ class OrdinaryRecipe(CacheRecipe):
             target = (FULL_ATTENTION,) * self.num_target_layers
         if self.draft_attn_config is None:
             return target
+        if self.draft_window_tokens is not None:
+            return target + (SLIDING_ATTENTION,) * self.num_draft_layers
         draft = tuple(
             self.draft_attn_config.component(SoftmaxAttnConfig).cache_layer_types
         )
@@ -120,13 +165,24 @@ class OrdinaryRecipe(CacheRecipe):
         concatenated: each draft layer takes the window given by its own layer
         type and the draft config. A single target window is returned
         unchanged and, as before, also applies to sliding draft layers. Block
-        drafters mark their layers full-history, so in neither case does a
-        draft window change how many tokens the cache keeps.
+        drafters mark their layers full-history, except a block draft whose
+        every layer slides: it keeps :attr:`draft_window_tokens` in a group of
+        its own.
         """
         target = self.attn_config.component(SoftmaxAttnConfig).sliding_window_tokens
+        num_target = self.num_target_layers
+        if self.draft_window_tokens is not None:
+            return (
+                tuple(
+                    window
+                    for _, window in layer_attn_kind_windows(
+                        self.layer_types[:num_target], target
+                    )
+                )
+                + (self.draft_window_tokens,) * self.num_draft_layers
+            )
         if self.draft_attn_config is None or not isinstance(target, Sequence):
             return target
-        num_target = self.num_target_layers
         draft_spec = self.draft_attn_config.component(SoftmaxAttnConfig)
         # Without one layer type per draft layer, the draft layers default to
         # full-history and have no window.
@@ -149,8 +205,16 @@ class OrdinaryRecipe(CacheRecipe):
         groups = super().groups()
         if self.family not in ("mla", "dsa") or self.attn_config.kvp_size == 1:
             return groups
+        # A draft window group stays unsharded (see draft_window_tokens).
         return tuple(
-            (replace(spec, shard_count=self.attn_config.kvp_size), fields)
+            (
+                (
+                    spec
+                    if spec.group_id == DRAFT_SLIDING_ATTENTION
+                    else replace(spec, shard_count=self.attn_config.kvp_size)
+                ),
+                fields,
+            )
             for spec, fields in groups
         )
 
@@ -259,12 +323,20 @@ class OrdinaryRecipe(CacheRecipe):
         else:
             config = self.draft_attn_config
             local_layer_id = layer_id - self.num_target_layers
-        return _config_layer_fields(
+        fields = _config_layer_fields(
             config,
             prefix_granularity=self.prefix_granularity,
             layer_id=layer_id,
             local_layer_id=local_layer_id,
             occurrence=occurrence,
+        )
+        if group_id != DRAFT_SLIDING_ATTENTION:
+            return fields
+        # Groups share a plane by occurrence, and a plane gives one page
+        # stride per group. A draft window page differs in size from the
+        # target pages at the same occurrence, so it gets planes of its own.
+        return tuple(
+            replace(field, plane_id=f"draft.{field.plane_id}") for field in fields
         )
 
     # ---- capacity: logical token caps after resident storage sizing ----
@@ -277,7 +349,7 @@ class OrdinaryRecipe(CacheRecipe):
         # The KVP shard count, not layout packing: a layout that packs more
         # than one CacheBlock per parent without sharding must keep the
         # unsharded floor semantics of _capped_parents.
-        shard_count = self._shard_counts[FULL_ATTENTION]
+        shard_count = max(self._shard_counts.values())
         if shard_count > 1:
             logical_pages = self.token_limit // parent_tokens
             if logical_pages < 1:

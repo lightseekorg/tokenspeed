@@ -1080,3 +1080,189 @@ fn push_endpoint_drop_drains_active_outgoing_cancel_before_closing_sockets() {
     let outcome = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!matches!(outcome, PushOutcome::Unknown(_)));
 }
+
+#[test]
+fn pack_slots_gather_mixed_runs_fence_unknown_and_fall_back_when_exhausted() {
+    let block = pattern(0x55aa_1122, ALIGNMENT);
+    let slot_bytes = ALIGNMENT;
+    let mut ring = Memory::map(3 * slot_bytes).unwrap();
+    // Populate slot 0 with the block pattern so gather_write_spans can copy from it.
+    ring.write_at(0, &block);
+    // 2 read slots (0, 1) + 1 pack slot (index 2) inside the 3-slot ring.
+    let pack_slots = Slots::new(1, 1, vec![2], Duration::from_secs(1));
+    let src_base = ring.address() as u64;
+
+    // (a) Mixed contiguous run + fragmented destination-contiguous run + singleton:
+    //   - dest 0..512   from src 0..512   (singleton, stays zero-copy)
+    //   - dest 1024..1280 from src 2048..2304 } destination-contiguous fragmented run
+    //   - dest 1280..1536 from src 512..768   } -> packed into pack_slot as 1024..1536
+    //   - dest 2048..2560 from src 1024..1536 (singleton, stays zero-copy)
+    let mut spans = Spans {
+        sources: vec![src_base, src_base + 2048, src_base + 512, src_base + 1024],
+        destinations: vec![0, 1024, 1280, 2048],
+        lengths: vec![512, 256, 256, 512],
+        host_bytes: 0,
+    };
+    let guard = gather_write_spans(&ring, &pack_slots, slot_bytes, &mut spans)
+        .expect("pack slot should be acquired for fragmented run");
+    assert_eq!(spans.lengths, vec![512, 512, 512]);
+    assert_eq!(spans.destinations, vec![0, 1024, 2048]);
+    assert_eq!(spans.sources[0], src_base);
+    assert_eq!(spans.sources[1], (ring.address() + 2 * slot_bytes) as u64);
+    assert_eq!(spans.sources[2], src_base + 1024);
+
+    // Verify exact packed bytes from the pack slot match source order.
+    let mut packed = vec![0u8; 512];
+    ring.read_at(spans.sources[1] as usize - ring.address(), &mut packed);
+    assert_eq!(&packed[..256], &block[2048..2304]);
+    assert_eq!(&packed[256..512], &block[512..768]);
+
+    // (c) Exhausted pack slots: while `guard` holds the only pack slot, a second
+    // gather call must cleanly fall back to unpacked spans without modifying them.
+    let mut fallback_spans = Spans {
+        sources: vec![src_base + 2048, src_base + 512],
+        destinations: vec![1024, 1280],
+        lengths: vec![256, 256],
+        host_bytes: 0,
+    };
+    assert!(
+        gather_write_spans(&ring, &pack_slots, slot_bytes, &mut fallback_spans).is_none(),
+        "exhausted pack_slots must fall back to unpacked spans"
+    );
+    assert_eq!(fallback_spans.lengths, vec![256, 256]);
+    assert_eq!(
+        fallback_spans.sources,
+        vec![src_base + 2048, src_base + 512]
+    );
+
+    // Exceeding slot_bytes must also fall back to unpacked spans even when a slot is free.
+    drop(guard);
+    let mut oversized_spans = Spans {
+        sources: vec![src_base + 2048, src_base],
+        destinations: vec![0, (slot_bytes as u64) - 256],
+        lengths: vec![(slot_bytes as u64) - 256, 512],
+        host_bytes: 0,
+    };
+    assert!(
+        gather_write_spans(&ring, &pack_slots, slot_bytes, &mut oversized_spans).is_none(),
+        "packed run exceeding slot_bytes must fall back to unpacked spans"
+    );
+    assert_eq!(oversized_spans.lengths.len(), 2);
+
+    // (b) End-to-end PushSource with pack_slots = 1: on WriteResult::Unknown, the pack
+    // slot must stay fenced until the retirement bound before returning to the pool.
+    struct UnknownCapturingWriter {
+        observed_spans: Mutex<Vec<Vec<u64>>>,
+    }
+    impl PageWriter for UnknownCapturingWriter {
+        fn write(&self, _session: &str, spans: &Spans) -> Result<(), String> {
+            self.observed_spans.lock().push(spans.lengths.clone());
+            Err("unretired write failure".into())
+        }
+        fn write_with_retirement(&self, session: &str, spans: &Spans) -> Result<(), WriteFailure> {
+            self.write(session, spans).map_err(|reason| WriteFailure {
+                reason,
+                retired: false,
+            })
+        }
+    }
+
+    let (_dir2, mut source2, _ring2) = fixture(&block, 3, 1, 2);
+    source2.pack_slots = 1;
+    let writer = Arc::new(UnknownCapturingWriter {
+        observed_spans: Mutex::new(Vec::new()),
+    });
+    source2.writer = writer.clone();
+    let retirement_bound = Duration::from_millis(80);
+    let holder = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", TEST_OFFER.0).unwrap();
+    holder.serve_bounded(source2, retirement_bound).unwrap();
+    holder.activate_offer(
+        TEST_OFFER.0,
+        TEST_OFFER.1,
+        TEST_OFFER.2,
+        &[PeerPageView {
+            group_id: 0,
+            tier: PeerTier::Disk,
+            block_id: 1,
+            slot: 1,
+            slot_gen: GEN,
+        }],
+    );
+    let reader = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", 2).unwrap();
+    let sealed = AtomicBool::new(false);
+    let outcome = reader.push_many(
+        vec![PushTarget {
+            endpoint: holder.name().to_owned(),
+            session: "reader".into(),
+            holder_incarnation: TEST_OFFER.0,
+            holder_epoch: TEST_OFFER.1,
+            offer_id: TEST_OFFER.2,
+            items: vec![PushItem {
+                slot_gen: GEN,
+                group: 0,
+                block: 1,
+                spans: vec![
+                    PushSpan {
+                        offset: 2048,
+                        address: 1024,
+                        length: 256,
+                    },
+                    PushSpan {
+                        offset: 512,
+                        address: 1280,
+                        length: 256,
+                    },
+                ],
+            }],
+        }],
+        Duration::from_secs(5),
+        Instant::now() + Duration::from_secs(5),
+        &sealed,
+    );
+    assert!(matches!(outcome, PushOutcome::Unknown(_)));
+    // The two destination-contiguous fragmented spans must have been packed into one 512B span.
+    assert_eq!(writer.observed_spans.lock().as_slice(), &[vec![512]]);
+    // Immediately after Unknown write, the pack slot itself must be fenced (0 of 1 free).
+    assert_eq!(
+        holder.push_pack_slot_counts(),
+        Some((0, 1)),
+        "pack slot should remain fenced immediately after Unknown write"
+    );
+    thread::sleep(retirement_bound + Duration::from_millis(40));
+    assert_eq!(
+        holder.push_pack_slot_counts(),
+        Some((1, 1)),
+        "fenced pack slot should return once retirement_bound elapses"
+    );
+}
+
+#[test]
+fn cancel_epoch_before_first_offer_returns_unknown_instead_of_cancelled() {
+    let block = pattern(0x1357_2468, ALIGNMENT);
+    let (_dir, source, _ring) = fixture(&block, 2, 1, 2);
+    // Restarted holder has bound and started serving, but has NOT activated any offer yet
+    // (`HolderState::incarnation == 0`). A stale CancelEpoch from a prior incarnation must
+    // fail closed with Message::Unknown rather than certifying retirement.
+    let restarted = PushEndpoint::bind("127.0.0.1", 0, "127.0.0.1", 2).unwrap();
+    restarted
+        .serve_bounded(source, Duration::from_secs(1))
+        .unwrap();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let mock = Sockets::start_at("127.0.0.1", 0, reply_tx).unwrap();
+    let reply_addr = format!("127.0.0.1:{}", mock.port());
+    send(
+        &mock,
+        restarted.name(),
+        &Message::CancelEpoch {
+            job: 42,
+            reply_to: reply_addr,
+            incarnation: 1,
+        },
+    );
+    let reply = Message::decode(&reply_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert_eq!(
+        reply,
+        Some(Message::Unknown { job: 42 }),
+        "unactivated restarted holder must fail closed on CancelEpoch"
+    );
+}

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 from dataclasses import dataclass
 
 import torch
@@ -22,6 +21,7 @@ from tokenspeed_kernel.ops.quantization.triton import (
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
 from tokenspeed_kernel.warmup import kernel_launcher
 
 
@@ -604,11 +604,23 @@ def gated_residual_combine_norm(
     groups_first = (
         4096 <= rows <= 65535
         and groups == 4
-        and group_size == 2560
         and residual.dtype in (torch.bfloat16, torch.float16)
         and (
-            (platform.is_nvidia and platform.arch_version == ArchVersion(10, 7))
-            or (platform.is_amd and platform.arch_version == ArchVersion(9, 5))
+            (
+                platform.is_nvidia
+                and group_size in (2048, 2560)
+                and platform.arch_version
+                in (
+                    ArchVersion(10, 0),
+                    ArchVersion(10, 3),
+                    ArchVersion(10, 7),
+                )
+            )
+            or (
+                platform.is_amd
+                and group_size == 2560
+                and platform.arch_version == ArchVersion(9, 5)
+            )
         )
     )
     # Reuse each row's block output without exceeding CUDA's grid-y limit.
@@ -1553,14 +1565,6 @@ def _row_block(cols: int) -> int:
     return chunk if chunk >= 1024 else triton.next_power_of_2(cols)
 
 
-# fp4_quantize switches its recipe when one of these is exactly "1" at launch; the NVFP4 copy follows the default.
-_FP4_RECIPE_ENV = (
-    "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
-    "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
-    "FLASHINFER_NVFP4_4OVER6",
-)
-
-
 def _nvfp4_copy_possible(n_cols: int) -> bool:
     # Blackwell's E2M1 conversions, and a row the NVFP4 stores, which are unmasked, cover in whole chunks.
     return (
@@ -1577,9 +1581,7 @@ def nvfp4_copy_supported(n_cols: int) -> bool:
     or a multiple of 1024 (walked in whole power-of-two chunks, 5120 = 5 x 1024),
     and reproduces ``fp4_quantize``'s default recipe bit for bit.
     """
-    return _nvfp4_copy_possible(n_cols) and not any(
-        os.environ.get(name) == "1" for name in _FP4_RECIPE_ENV
-    )
+    return _nvfp4_copy_possible(n_cols) and uses_default_nvfp4_recipe()
 
 
 def add_rmsnorm(

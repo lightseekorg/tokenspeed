@@ -706,6 +706,12 @@ class ForwardStepRunner:
                 plan.setdefault(variant, []).append(bs)
         return plan
 
+    def capture_query_sizes(self) -> Iterator[int]:
+        """Yield physical target row counts, including packed verify variants."""
+        for variant, sizes in self.capture_plan.items():
+            for bs in sizes:
+                yield self._split_query_variant(variant, bs)[1]
+
     def capture_ladders(self, entries: int | None) -> dict[str, CapturedLadder]:
         """Each variant's batch sizes off the plan, and the positions ``entries`` samples.
 
@@ -1631,7 +1637,9 @@ class ForwardStepRunner:
                 )
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
-            if self.device == "npu":
+            if self.device == "npu" and getattr(
+                self.attn_backend, "requires_npu_graph_update", True
+            ):
                 _update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req

@@ -394,6 +394,12 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
             DeepseekV41AttentionBackend=type(backend),
             is_breakable_capture_active=lambda: False,
         )
+        _splits_prefill_attention = load_symbol(
+            path,
+            "_splits_prefill_attention",
+            owner=owner,
+            is_breakable_capture_active=lambda: False,
+        )
         _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
         _attention = load_symbol(
             path,
@@ -562,7 +568,9 @@ def test_idle_graph_grammar_adds_an_identity_batch():
 def test_drafter_future_inputs_keep_original_request_rows():
     from contextlib import nullcontext
 
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.types import ForwardLogprobs
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
     forward = load_symbol(
         RUNTIME + "execution/model_executor.py",
@@ -585,10 +593,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         capturable_grammar=None,
         dspark_context_producer=None,
         forward_step=SimpleNamespace(draft_overlap=None),
-        attn_backend=SimpleNamespace(
-            prepare_cache_batch=lambda *args, **kwargs: None,
-            writeback_accepted_kv=lambda *args: None,
-        ),
+        attn_backend=CachePoolBinding(),
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
             prepare_target_forward=lambda ctx: None,
@@ -616,6 +621,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         _record_draft_final_cache_step=lambda num_extends: None,
     )
     ctx = SimpleNamespace(
+        forward_mode=ForwardMode.MIXED,
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
@@ -684,6 +690,7 @@ def test_layout_and_decoder_metadata_agree_on_current_prefill_target(
         _prepared_swa_writes={},
         _decode_schedules={},
         _index_geometry={},
+        _prefill_indices={},
         sparse_topk={},
         _check_tables=lambda *args: None,
         _upload_int64=lambda values: torch.tensor(values, dtype=torch.int64),
@@ -691,6 +698,10 @@ def test_layout_and_decoder_metadata_agree_on_current_prefill_target(
         _refresh_decode_window=lambda meta: None,
         cache_slots=lambda group, positions, *args: torch.zeros_like(positions),
     )
+    paged = load_symbol(
+        path, "_uses_paged_prefill_history", owner="DeepseekV41AttentionBackend"
+    )
+    backend._uses_paged_prefill_history = lambda *args: paged(backend, *args)
     backend._build_decoder_view = lambda *args: build(backend, *args)
     e = len(counts)
     bs = e + decodes
@@ -732,21 +743,31 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
 ):
     from typing import NamedTuple
 
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
     path = RUNTIME + "layers/attention/backends/specific/deepseek_v41.py"
-    bindings = {"V41_SWA_GROUP_ID": "swa"}
+    bindings = {"V41_SWA_GROUP_ID": "swa", "V41_WINDOW_SIZE": 128}
     for name in (
         "V41Metadata",
         "V41PrefillSpan",
         "V41DecoderView",
         "V41PrefillRequestPlan",
         "V41SWAQueryPlan",
+        "V41SWAWorkspaceRows",
     ):
         bindings[name] = load_symbol(
             path, name, NamedTuple=NamedTuple, dataclass=dataclasses.dataclass
         )
     methods = {
         name: load_symbol(path, name, owner="DeepseekV41AttentionBackend", **bindings)
-        for name in ("_build_decoder_view", "_window", "_swa_query_plan")
+        for name in (
+            "_build_decoder_view",
+            "_window",
+            "_swa_query_plan",
+            "_canonical_workspace_rows",
+        )
     }
     positions = torch.cat(
         (torch.arange(prefix, prefix + count), torch.arange(decode_rows))
@@ -775,6 +796,12 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
     )
     backend = SimpleNamespace(
         device="cpu",
+        spec=SimpleNamespace(compress_ratios=(0, 1, 2)),
+        cache_pool=SimpleNamespace(
+            arena=SimpleNamespace(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cpu")
+            )
+        ),
         forward_prefill_metadata=prefill,
         _prefill_spans=(
             bindings["V41PrefillSpan"](0, 0, prefix, count, max(0, prefix - 127)),
@@ -787,7 +814,15 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
     )
     backend._window = lambda *args: methods["_window"](backend, *args)
     mode = object()
-    view = methods["_build_decoder_view"](backend, metadata, [True], 128, mode)
+    view = methods["_build_decoder_view"](
+        backend,
+        metadata,
+        [True],
+        [min(count, 128)],
+        count <= 128 and prefix == 0,
+        None,
+        mode,
+    )
     backend._decoder_view = view
     plan = methods["_swa_query_plan"](
         backend,
@@ -799,7 +834,18 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
     request = plan.requests[0]
     # Even an unchanged row set must not inherit the encoder's older SWA keys.
     assert request.prefix_slots.numel() == 0
-    indices = request.swa_indices
+    batch = methods["_canonical_workspace_rows"](
+        backend,
+        [(request, 0, request.rows, 0)],
+        plan.request_indices,
+        plan.positions,
+        paged_global=True,
+    )
+    for ratio in (1, 2):
+        assert batch.history_spans[ratio].tolist() == [
+            [0, 0, (prefix + count) // ratio]
+        ]
+    indices = batch.swa_indices
     assert indices[0][indices[0] >= 0].tolist() == [0]
     assert indices[-1][indices[-1] >= 0].tolist() == list(range(min(count, 128)))
     if decode_rows:
@@ -845,6 +891,8 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
         _graph_debug=False,
         _expert_load_rows=None,
+        moe_source_rows=(),
+        runtime_states=None,
         _mega_moe_live_requests=live_requests,
         device="cuda",
         config=SimpleNamespace(spec_draft_tree=False),

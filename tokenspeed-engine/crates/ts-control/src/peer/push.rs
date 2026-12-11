@@ -265,25 +265,15 @@ pub trait PagePusher: Send + Sync {
 
     /// Authorize holder-side Disk pushes tagged with `(incarnation, epoch, offer_id)`
     /// once the offer's blocks are pinned on this member.
-    fn activate_offer(
+    /// Authorize pushes for the negotiated submission window.
+    fn activate_offer_for(
         &self,
         _incarnation: u64,
         _epoch: u64,
         _offer_id: u64,
         _pages: &[PeerPageView],
-    ) {
-    }
-
-    /// Authorize pushes for the negotiated submission window.
-    fn activate_offer_for(
-        &self,
-        incarnation: u64,
-        epoch: u64,
-        offer_id: u64,
-        pages: &[PeerPageView],
         _submit_window: Duration,
     ) {
-        self.activate_offer(incarnation, epoch, offer_id, pages);
     }
 
     /// Revoke authorization for `(incarnation, epoch, offer_id)` and signal any
@@ -2076,9 +2066,12 @@ impl HolderState {
             }
             let executor_unhealthy = self.source.executor.broken()
                 || (self.source.executor.degraded() && next < plans.len());
-            if stopped() || executor_unhealthy {
+            if stopped() || !healthy || executor_unhealthy {
                 if executor_unhealthy {
                     healthy = false;
+                }
+                if !healthy {
+                    job.cancelled.store(true, Ordering::Release);
                 }
                 reads.clear();
                 ready.clear();
@@ -2092,7 +2085,9 @@ impl HolderState {
                 completions.try_recv()
             };
             match completion {
-                Ok(event @ Event::Read(_, true)) if writes >= write_depth && !stopped() => {
+                Ok(event @ Event::Read(_, true))
+                    if writes >= write_depth && healthy && !stopped() =>
+                {
                     ready.push_back(event);
                 }
                 Ok(Event::Read(index, read)) => {
@@ -2101,6 +2096,11 @@ impl HolderState {
                     };
                     healthy &= read;
                     if !healthy || stopped() {
+                        if !healthy {
+                            job.cancelled.store(true, Ordering::Release);
+                            reads.clear();
+                            ready.clear();
+                        }
                         continue;
                     }
                     let batches = std::mem::take(&mut plans[index].batches)
@@ -2109,6 +2109,9 @@ impl HolderState {
                         .collect::<Option<Vec<_>>>();
                     let Some(batches) = batches else {
                         healthy = false;
+                        job.cancelled.store(true, Ordering::Release);
+                        reads.clear();
+                        ready.clear();
                         continue;
                     };
                     let writer = self.source.writer.clone();
@@ -2704,7 +2707,7 @@ impl PushEndpoint {
                                         Some(h) => {
                                             let current =
                                                 h.state.incarnation.load(Ordering::Acquire);
-                                            if current == 0 || current == incarnation {
+                                            if current != 0 && current == incarnation {
                                                 h.cancel(&sockets, key);
                                             } else {
                                                 send(
@@ -3034,6 +3037,14 @@ impl PushEndpoint {
         Some((free, holder.state.slots.total))
     }
 
+    /// `(free, total)` pack-slot counts on the active holder, if serving.
+    #[cfg(test)]
+    pub fn push_pack_slot_counts(&self) -> Option<(usize, usize)> {
+        let holder = self.holder.lock().clone()?;
+        let free = holder.state.pack_slots.free_count();
+        Some((free, holder.state.pack_slots.total))
+    }
+
     /// Number of currently registered active push jobs on the holder.
     #[cfg(test)]
     pub fn active_push_jobs(&self) -> usize {
@@ -3072,10 +3083,6 @@ impl Drop for PushEndpoint {
 }
 
 impl PagePusher for PushEndpoint {
-    fn activate_offer(&self, incarnation: u64, epoch: u64, offer_id: u64, pages: &[PeerPageView]) {
-        PushEndpoint::activate_offer(self, incarnation, epoch, offer_id, pages);
-    }
-
     fn activate_offer_for(
         &self,
         incarnation: u64,

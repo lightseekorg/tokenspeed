@@ -168,6 +168,7 @@ impl ActiveTracker {
             id,
             tracker: Arc::clone(self),
             _reader: reader,
+            resolved: false,
         }
     }
 
@@ -221,10 +222,20 @@ struct ActiveJob {
     id: u64,
     tracker: Arc<ActiveTracker>,
     _reader: Arc<dyn PageReader>,
+    resolved: bool,
+}
+
+impl ActiveJob {
+    fn finish(mut self) {
+        self.resolved = true;
+    }
 }
 
 impl Drop for ActiveJob {
     fn drop(&mut self) {
+        if !self.resolved {
+            self.tracker.note_unknown();
+        }
         let mut state = self.tracker.state.lock();
         state.sealed.remove(&self.id);
         state.count -= 1;
@@ -245,6 +256,8 @@ struct MemberJob {
     sealed: Arc<AtomicBool>,
     cancelling: Arc<AtomicBool>,
     done: mpsc::Sender<ReadRetirement>,
+    #[cfg(test)]
+    clock: Option<Arc<Mutex<Instant>>>,
 }
 
 fn run_member_reads(
@@ -252,17 +265,20 @@ fn run_member_reads(
     submit_until: Instant,
     sealed: &AtomicBool,
     reader: &dyn PageReader,
+    now: &dyn Fn() -> Instant,
 ) -> ReadRetirement {
     for (session, spans, observation) in batches {
-        if sealed.load(Ordering::SeqCst) || Instant::now() >= submit_until {
+        if sealed.load(Ordering::SeqCst) || now() >= submit_until {
             return ReadRetirement::Aborted;
         }
         if !spans.is_empty() {
             let start = Instant::now();
             let mut result = Ok(());
+            let mut aborted = false;
             for offset in (0..spans.lengths.len()).step_by(MAX_WINDOW_ROWS) {
-                if sealed.load(Ordering::SeqCst) || Instant::now() >= submit_until {
-                    return ReadRetirement::Aborted;
+                if sealed.load(Ordering::SeqCst) || now() >= submit_until {
+                    aborted = true;
+                    break;
                 }
                 let end = spans.lengths.len().min(offset + MAX_WINDOW_ROWS);
                 let window = if offset == 0 && end == spans.lengths.len() {
@@ -276,13 +292,27 @@ fn run_member_reads(
                         host_bytes: 0,
                     }
                 };
-                result = reader.read(&session, window);
+                result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    reader.read(&session, window)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err("peer read panicked".to_owned()),
+                };
                 if result.is_err() {
                     break;
                 }
             }
             if let Some(observation) = observation {
-                observation.finish(start, start.elapsed(), spans.host_bytes, 0, result.is_ok());
+                observation.finish(
+                    start,
+                    start.elapsed(),
+                    spans.host_bytes,
+                    0,
+                    !aborted && result.is_ok(),
+                );
+            }
+            if aborted {
+                return ReadRetirement::Aborted;
             }
             if let Err(error) = result {
                 sealed.store(true, Ordering::SeqCst);
@@ -362,15 +392,17 @@ impl CombineState {
             let read = self.read.take().unwrap();
             let push = self.push.take().unwrap();
             let combined = combine_retirements(read, push, &self.sealed);
-            if matches!(combined, ReadRetirement::Unknown(_)) {
-                if let Some(active) = &self.active {
+            let mut active = self.active.take();
+            if let Some(active) = active.as_mut() {
+                if matches!(combined, ReadRetirement::Unknown(_)) {
                     active.tracker.note_unknown();
                 }
+                active.resolved = true;
             }
             if let Some(done) = self.done.take() {
                 let _ = done.send(combined);
             }
-            return self.active.take();
+            return active;
         }
         None
     }
@@ -400,10 +432,16 @@ impl MemberJob {
             sealed,
             cancelling,
             done,
+            #[cfg(test)]
+            clock,
         } = self;
+        #[cfg(test)]
+        let now = || clock.as_ref().map_or_else(Instant::now, |c| *c.lock());
+        #[cfg(not(test))]
+        let now = Instant::now;
         if pushes.is_empty() {
             let result = if !batches.is_empty() {
-                run_member_reads(batches, submit_until, &sealed, reader)
+                run_member_reads(batches, submit_until, &sealed, reader, &now)
             } else if sealed.load(Ordering::SeqCst) {
                 ReadRetirement::Aborted
             } else {
@@ -413,7 +451,7 @@ impl MemberJob {
                 active.tracker.note_unknown();
             }
             let _ = done.send(result);
-            drop(active);
+            active.finish();
             return;
         }
         // Start Disk pushes non-blockingly so this read worker can run local
@@ -450,7 +488,7 @@ impl MemberJob {
             }),
         );
         if has_reads {
-            let read_ret = run_member_reads(batches, submit_until, &sealed, reader);
+            let read_ret = run_member_reads(batches, submit_until, &sealed, reader, &now);
             let finished = {
                 let mut state = combine.lock();
                 state.read = Some(read_ret);
@@ -470,6 +508,8 @@ pub struct Reads {
     workers: Vec<thread::JoinHandle<()>>,
     /// Owners whose address may already be cached by the current native engine.
     session_owners: Mutex<HashMap<String, Generation>>,
+    #[cfg(test)]
+    clock: Option<Arc<Mutex<Instant>>>,
 }
 
 impl Reads {
@@ -495,6 +535,8 @@ impl Reads {
             jobs: Some(jobs),
             workers: Vec::with_capacity(concurrency.get()),
             session_owners: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            clock: None,
         };
         for index in 0..concurrency.get() {
             let (reader, pusher, incoming) = (reader.clone(), pusher.clone(), incoming.clone());
@@ -505,7 +547,13 @@ impl Reads {
                     let Ok(job) = incoming.lock().recv() else {
                         return;
                     };
-                    job.run(reader.as_ref(), pusher.as_ref());
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.run(reader.as_ref(), pusher.as_ref());
+                    }))
+                    .is_err()
+                    {
+                        tracing::error!("peer read worker caught panic");
+                    }
                 })?;
             reads.workers.push(worker);
         }
@@ -579,9 +627,12 @@ impl Reads {
         let push_bytes = pushes.iter().try_fold(0u64, |total, target| {
             total.checked_add(target.bytes().ok()?)
         })?;
-        total_bytes = total_bytes.checked_add(push_bytes)?;
-        let transfer_budget = transfer_timeout(total_bytes, push_budget);
-        let submit_until = submit_until.min(Instant::now().checked_add(transfer_budget)?);
+        let _ = total_bytes.checked_add(push_bytes)?;
+        let push_budget = if push_budget.is_zero() {
+            Duration::ZERO
+        } else {
+            transfer_timeout(push_bytes, push_budget)
+        };
         let push_observation = if pushes.is_empty() {
             None
         } else {
@@ -592,11 +643,7 @@ impl Reads {
             .send(MemberJob {
                 active: self.active.start(sealed.clone(), self.reader.clone()),
                 submit_until,
-                push_budget: if push_budget.is_zero() {
-                    Duration::ZERO
-                } else {
-                    transfer_budget
-                },
+                push_budget,
                 push_bytes,
                 batches,
                 pushes,
@@ -604,6 +651,8 @@ impl Reads {
                 sealed: sealed.clone(),
                 cancelling: cancelling.clone(),
                 done,
+                #[cfg(test)]
+                clock: self.clock.clone(),
             })
             .ok()?;
         Some(MemberRead {
@@ -1550,5 +1599,245 @@ mod tests {
         );
         // Neither the second batch nor the queued job should have started.
         assert!(started_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn queued_read_outlasting_push_timeout_completes_within_negotiated_window() {
+        struct GatedReader {
+            started: mpsc::Sender<String>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl PageReader for GatedReader {
+            fn read(&self, session: &str, _: &Spans) -> Result<(), String> {
+                let _ = self.started.send(session.to_owned());
+                if session == "blocker" {
+                    let _ = self.release.lock().recv_timeout(Duration::from_secs(5));
+                }
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader = Arc::new(GatedReader {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        });
+        let mut reads = Reads::start(
+            reader,
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let base = Instant::now();
+        let clock = Arc::new(Mutex::new(base));
+        reads.clock = Some(clock.clone());
+        let negotiated_until = base + Duration::from_secs(30);
+        let expired_until = base + Duration::from_secs(10);
+        // Tiny push_budget must NOT truncate the negotiated submit_until window
+        // (even past the old transfer_timeout floor of 2s + ceil(bytes / 256MiB)
+        // and the default 10s push_timeout_s).
+        let tiny_push_budget = Duration::from_millis(20);
+        let first = reads
+            .submit_member_observed(
+                vec![("blocker".into(), spans(16))],
+                Vec::new(),
+                tiny_push_budget,
+                negotiated_until,
+                None,
+            )
+            .unwrap();
+        let queued = reads
+            .submit_member_observed(
+                vec![("queued_after_push_budget".into(), spans(32))],
+                Vec::new(),
+                tiny_push_budget,
+                negotiated_until,
+                None,
+            )
+            .unwrap();
+        let expired = reads
+            .submit_member_observed(
+                vec![("expired_past_negotiated".into(), spans(32))],
+                Vec::new(),
+                tiny_push_budget,
+                expired_until,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "blocker"
+        );
+        // Advance the test clock by 15s while queued: well past both
+        // tiny_push_budget and the 3s transfer_timeout floor, still inside
+        // negotiated_until (30s), and past expired_until (10s).
+        *clock.lock() = base + Duration::from_secs(15);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            first.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Complete
+        );
+        assert_eq!(
+            queued.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Complete
+        );
+        assert_eq!(
+            expired.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Aborted
+        );
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "queued_after_push_budget"
+        );
+        assert!(started_rx.try_recv().is_err());
+        assert!(reads.shutdown(Instant::now() + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn panicking_page_reader_marks_unknown_quarantines_on_shutdown_and_keeps_worker_alive() {
+        struct PanickingOnceReader {
+            quarantined: AtomicBool,
+            ok_reads: std::sync::atomic::AtomicUsize,
+        }
+        impl PageReader for PanickingOnceReader {
+            fn quarantine(&self) {
+                self.quarantined.store(true, Ordering::SeqCst);
+            }
+            fn read(&self, session: &str, _: &Spans) -> Result<(), String> {
+                if session == "panic" {
+                    panic!("simulated FFI read panic");
+                }
+                self.ok_reads.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let reader = Arc::new(PanickingOnceReader {
+            quarantined: AtomicBool::new(false),
+            ok_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut reads = Reads::start(
+            reader.clone(),
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let bad = reads
+            .submit_member(vec![("panic".into(), spans(16))])
+            .unwrap();
+        assert!(matches!(
+            bad.result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ReadRetirement::Unknown(ref msg) if msg.contains("panicked")
+        ));
+        // The single read worker must still be alive to serve subsequent reads.
+        let followup = reads.submit_member(vec![("ok".into(), spans(16))]).unwrap();
+        assert_eq!(
+            followup
+                .result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            ReadRetirement::Complete
+        );
+        assert_eq!(reader.ok_reads.load(Ordering::SeqCst), 1);
+        // Unknown retirement from the panicked read must quarantine on shutdown.
+        let clean = reads.shutdown(Instant::now() + Duration::from_secs(1));
+        assert!(!clean);
+        assert!(reader.quarantined.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mid_batch_abort_records_failed_read_observation() {
+        struct SealAfterFirstWindowReader {
+            calls: std::sync::atomic::AtomicUsize,
+            seal_ready: Mutex<mpsc::Receiver<Arc<AtomicBool>>>,
+        }
+        impl PageReader for SealAfterFirstWindowReader {
+            fn read(&self, _session: &str, _spans: &Spans) -> Result<(), String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let flag = self
+                        .seal_ready
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let prom_dir = tempfile::tempdir().unwrap();
+        let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+            prometheus_dir: Some(prom_dir.path().to_path_buf()),
+            relay_endpoint: None,
+        })
+        .unwrap();
+        let metrics = Arc::new(ts_metrics::PeerMetrics::new(
+            &exporter,
+            &ts_metrics::EngineLabels {
+                model_name: "test".into(),
+                app_key: String::new(),
+                dp_rank: 0,
+            },
+        ));
+        let (seal_tx, seal_rx) = mpsc::channel();
+        let reader = Arc::new(SealAfterFirstWindowReader {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            seal_ready: Mutex::new(seal_rx),
+        });
+        let mut reads = Reads::start(
+            reader.clone(),
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        // Construct > MAX_WINDOW_ROWS spans so run_member_reads executes two windows.
+        let rows = MAX_WINDOW_ROWS + 4;
+        let big = Spans {
+            sources: (0..rows).map(|i| (i as u64) * 64).collect(),
+            destinations: (0..rows).map(|i| (i as u64) * 64).collect(),
+            lengths: vec![64; rows],
+            host_bytes: (rows * 64) as u64,
+        };
+        let member = reads
+            .submit_member_observed(
+                vec![("multi-window".into(), big)],
+                Vec::new(),
+                Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(30),
+                Some((&metrics, "holder-0", 0)),
+            )
+            .unwrap();
+        seal_tx.send(member.sealed.clone()).unwrap();
+        let outcome = member.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(outcome, ReadRetirement::Aborted);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+        assert!(reads.shutdown(Instant::now() + Duration::from_secs(2)));
+        let rust_root = prom_dir.path().join("rust");
+        let mut saw_failed_read_metric = false;
+        for subdir in std::fs::read_dir(&rust_root).unwrap() {
+            for entry in std::fs::read_dir(subdir.unwrap().path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("histogram_"))
+                {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.contains("\"read\"") && text.contains("\"error\"") {
+                        saw_failed_read_metric = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_failed_read_metric,
+            "expected failed physical read histogram sample after mid-batch abort"
+        );
     }
 }

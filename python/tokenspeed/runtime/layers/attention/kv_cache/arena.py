@@ -26,9 +26,12 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 import torch
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
+from tokenspeed_kernel import host_memory
+from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields, zero_page_fields
+from tokenspeed_kernel.ops.metadata import uses_packed_prefill_metadata
 
+from tokenspeed.runtime.cache.host_allocation import pages_on_node
 from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
@@ -36,6 +39,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheMemoryPlan,
     is_flat_kv_plane,
+    is_mxfp8_scale_field,
+    uses_atom_pages,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
@@ -193,6 +198,7 @@ class CacheArena:
             plan,
             cache_group_specs,
             offload=self.storage_plan.offload,
+            device=device,
         )
         if self.storage_plan != expected_storage:
             raise ValueError("cache physical binding does not match its memory plan")
@@ -202,6 +208,18 @@ class CacheArena:
         # Only device regions live in the memory saver's pool; pinned Host
         # regions (sparse offload history) are ordinary Host allocations and
         # stay mapped across sleep. An invalidated image clears both on wake.
+        host_node = None
+        if any(r.placement == "host" for r in self.storage_plan.regions):
+            target = torch.device(device)
+            if target.type == "cuda":
+                device_index = (
+                    target.index
+                    if target.index is not None
+                    else torch.cuda.current_device()
+                )
+                # Bind Host KV pages to the GPU's local NUMA node so high-miss
+                # PCIe gathers do not traverse QPI/UPI links.
+                host_node = host_memory.host_numa_node(device_index)
         with self.memory_saver_adapter.kv_cache_region(
             device=device,
             has_device_regions=any(
@@ -211,12 +229,13 @@ class CacheArena:
         ):
             for region in self.storage_plan.regions:
                 host = region.placement == "host"
-                self.regions[region.region_id] = torch.zeros(
-                    region.size_bytes,
-                    dtype=torch.uint8,
-                    device="cpu" if host else device,
-                    pin_memory=host,
-                )
+                with pages_on_node(host_node if host else None):
+                    self.regions[region.region_id] = torch.zeros(
+                        region.size_bytes,
+                        dtype=torch.uint8,
+                        device="cpu" if host else device,
+                        pin_memory=host,
+                    )
         self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
         self._fields: dict[str, torch.Tensor] = {
             field.field_id: self._bind(field) for field in plan.fields
@@ -345,15 +364,17 @@ class CacheArena:
             and field.field_id in self.offload_config.field_ids
         ):
             token_rows = spec.rows_per_page
+        is_mxfp8_scale = is_mxfp8_scale_field(field)
         if (
             is_flat_kv_plane(field.plane_id)
-            and spec.attn_kind == "full_history"
-            and field.shape[0] == spec.rows_per_page
+            and uses_atom_pages(spec, field.field_id)
+            and (field.shape[0] == spec.rows_per_page or is_mxfp8_scale)
         ):
-            # History readers use translated atom-page IDs. State and recent
-            # windows retain scheduler IDs and their explicit physical stride.
-            row_bytes = field.payload_bytes // field.shape[0]
-            if field.page_stride_bytes % row_bytes:
+            # Interleaved scale pages use the same atom IDs as K/V and retain
+            # the scale tile axes inside each page.
+            if not is_mxfp8_scale and field.page_stride_bytes % (
+                field.payload_bytes // field.shape[0]
+            ):
                 raise ValueError(
                     f"cache field {field.field_id!r} stride does not cover "
                     "a whole number of atom rows"
@@ -370,7 +391,7 @@ class CacheArena:
                 (span_bytes // field.payload_bytes, *field.shape),
                 (field.payload_bytes // field.element_size, *reversed(element_strides)),
             )
-            if field.shape[0] != token_rows:
+            if is_mxfp8_scale or field.shape[0] != token_rows:
                 return pages
         elif (
             spec.attn_kind == "state"
@@ -534,6 +555,21 @@ class CacheArena:
             ]
             for region_id, ranges in self.storage_plan.split_ranges(segments).items():
                 zero_byte_ranges(self.regions[region_id], ranges, device=self.device)
+            return
+        # Ascend consumes one packed descriptor across groups on the clearing
+        # stream. The field pointers belong to this arena for its lifetime.
+        if uses_packed_prefill_metadata(self.buffer.device):
+            zero_page_groups(
+                self.buffer,
+                [
+                    (
+                        ids,
+                        self._zero_field_tables[gid][1],
+                        self._zero_field_tables[gid][2],
+                    )
+                    for gid, ids in zip(groups, arrays, strict=True)
+                ],
+            )
             return
         pages, spans = self._upload_block_ids(arrays, columns=1)
         for group_id, start, ids in zip(groups, spans, arrays, strict=True):
