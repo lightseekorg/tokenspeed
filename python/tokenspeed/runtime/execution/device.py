@@ -2099,6 +2099,7 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.dcp.comm import (
         gather_group_value_weight,
         prepare_decode_exchange,
+        streams_group_value_projection,
         takes_group_value_weight,
     )
     from tokenspeed.runtime.layers.attention.registry import (
@@ -2195,10 +2196,12 @@ def build_device_side(
                 float_words=bool(dsa_attentions),
             )
             if takes_group_value_weight(kvp_group):
+                streams = streams_group_value_projection(kvp_group)
                 for attention, weight in value_attentions:
                     attention.group_value_weight = gather_group_value_weight(
                         weight, kvp_group, None
                     )
+                    attention.group_value_streams = streams
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups

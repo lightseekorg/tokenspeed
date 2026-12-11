@@ -154,6 +154,24 @@ per rank, CUDA graphs of back-to-back calls, in microseconds per call.
 The LL all-to-all takes up to 64 rows (its 1 MiB per-rank cap); larger
 batches take NCCL.
 
+### Projection first (`DcpValueTail.project_partials`)
+
+Given every rank's `w_vc` heads (`ValueProjection.group_weight`, gathered
+before capture), `project_partials` projects each gathered head's partial
+through its head's `W_UV` first: one batched GEMM over every gathered head,
+FP32 accumulation, BF16 out. The mailbox then carries 128-wide values in the
+first 128 columns of each slot instead of 512-wide latents, a quarter of the
+bytes, and `dcp_value_merge` merges them with the same weights, sentinels,
+parities and rounds as the latent merge, rounds once to BF16 and applies the
+sigmoid gate. Every call kind shares the one mailbox and its call count.
+
+The result is not bit-identical to merging first: each source's values are
+rounded to BF16 before the merge instead of the merged latent. Against an
+FP64 merge and projection of the same BF16 partials (eight ranks, 8 to 2,048
+rows) the cosine is 0.999996, as merging first, and the maximum error
+0.57-0.76% of the output's maximum, against 0.47-0.66% merging first: within
+the 2^-7 bound of the gfx950 tail below.
+
 ### gfx950: projection first (`create_gluon_dcp_value_tail`)
 
 On gfx950 the KVP8 tail (`GluonDcpValueTail`) projects every rank's partials

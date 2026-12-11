@@ -536,7 +536,10 @@ class GlmDsaSparseAttentionMixin:
     ``group_value_weight`` (default None) holds every KVP rank's
     ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
     before graph capture where the group's decode value tail projects before
-    it merges.
+    it merges. ``group_value_streams`` (default off) is set with it where that
+    tail serves any row count (``streams_group_value_projection``): decode
+    then hands it the value projection with or without an owned top-k, and
+    the sparse prefill projects through it.
     """
 
     index_query_fp8: bool = False
@@ -546,6 +549,7 @@ class GlmDsaSparseAttentionMixin:
     index_k_write_quantizes_query: bool = False
     index_k_write_rotates: bool = False
     group_value_weight: torch.Tensor | None = None
+    group_value_streams: bool = False
 
     def _scorer_index_query(
         self,
@@ -2352,6 +2356,25 @@ class GlmDsaSparseAttentionMixin:
                 out_cache_loc,
                 cache_num_tokens=cache_num_tokens,
             )
+        # The KVP group's value tail projects every source before it merges.
+        if self.group_value_streams and not self.head_tp_exchanges(ctx):
+            return ctx.attn_backend.forward_sparse_prefill(
+                q=Q,
+                layer=self.attn_mqa,
+                token_to_kv_pool=ctx.token_to_kv_pool,
+                kv_seq_lens=prefill_topk.kv_seq_lens,
+                topk_slots=prefill_topk.topk_slots,
+                topk_lens=prefill_topk.topk_lens,
+                max_seq_len=prefill_topk.max_seq_len,
+                value_projection=ValueProjection(
+                    weight=self.owned_decode_value_weight(),
+                    gate=output_gate,
+                    out=output,
+                    group_weight=self.group_value_weight,
+                    fp8_out=None if output_fp8 is None else output_fp8.codes,
+                    fp8_scales_out=None if output_fp8 is None else output_fp8.scales,
+                ),
+            )
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
         return self.sparse_prefill_attn_v_proj(
@@ -2420,6 +2443,8 @@ class GlmDsaSparseAttentionMixin:
         value_weight = self.owned_decode_value_weight()
         if value_weight is not None and not (
             topk_owned
+            # The KVP group's value tail projects every source before it merges.
+            or self.group_value_streams
             or (
                 topk_indices is not None
                 and ctx.attn_backend.projects_decode_values(
