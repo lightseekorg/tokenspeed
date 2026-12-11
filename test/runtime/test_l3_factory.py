@@ -177,7 +177,7 @@ def test_live_peer_identity_without_checkpoint_shards(construction):
 
 def test_settings_place_the_shared_host_pool(construction):
     args, model, storage, factory_kwargs = construction
-    settings = l3_settings(args, model, None, **factory_kwargs)
+    settings = l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
     assert settings.host_buffer == storage.host_buffer.data_ptr()
     assert settings.host_buffer_bytes == 64
     assert settings.groups == ((1, 4, 1),)
@@ -187,9 +187,25 @@ def test_settings_place_the_shared_host_pool(construction):
     assert settings.runtime.scheduler.max_host_blocks <= storage.num_host_lcm_blocks
 
 
+def test_settings_prefetch_whole_prompts_for_state_layouts(construction):
+    args, model, _, factory_kwargs = construction
+    plain = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    ).runtime.scheduler
+    state = l3_settings(
+        args, model, None, state_checkpoints=True, **factory_kwargs
+    ).runtime.scheduler
+    assert plain.max_prefetch_tokens == 8192
+    assert state.max_prefetch_tokens == max(
+        model.context_len, plain.min_prefetch_tokens
+    )
+
+
 def test_settings_start_an_executor_over_the_shared_host_pool(construction):
     args, model, storage, factory_kwargs = construction
-    executor = L3Executor(l3_settings(args, model, None, **factory_kwargs))
+    executor = L3Executor(
+        l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
+    )
     # The pinned pool starts uninitialized.
     host = storage.host_buffer
     host.zero_()
@@ -209,7 +225,9 @@ def test_settings_start_an_executor_over_the_shared_host_pool(construction):
 
 def test_settings_freeze_namespace_inputs_before_weight_version_switch(construction):
     args, model, _, factory_kwargs = construction
-    executor = L3Executor(l3_settings(args, model, None, **factory_kwargs))
+    executor = L3Executor(
+        l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
+    )
     try:
         original = executor.key_prefix()
         executor.set_weight_version("v2")
@@ -223,7 +241,9 @@ def test_settings_freeze_namespace_inputs_before_weight_version_switch(construct
         )
         executor.set_weight_version("v2")
         assert executor.key_prefix() == expected
-        changed = L3Executor(l3_settings(args, model, None, **factory_kwargs))
+        changed = L3Executor(
+            l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
+        )
         try:
             changed.set_weight_version("v2")
             assert changed.key_prefix() != expected
@@ -237,13 +257,15 @@ def test_settings_separate_yarn_frequency_devices(construction):
     args, model, _, factory_kwargs = construction
     args.yarn_ramp_mask_device = "cpu"
     args.yarn_frequency_device = "cpu"
-    cpu = l3_settings(args, model, None, **factory_kwargs)
+    cpu = l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
     args.yarn_frequency_device = "cuda"
-    cuda = l3_settings(args, model, None, **factory_kwargs)
+    cuda = l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
     assert cpu.deployment_id != cuda.deployment_id
     args.yarn_frequency_device = "cpu"
     assert (
-        l3_settings(args, model, None, **factory_kwargs).deployment_id
+        l3_settings(
+            args, model, None, **factory_kwargs, state_checkpoints=False
+        ).deployment_id
         == cpu.deployment_id
     )
 
@@ -255,8 +277,12 @@ def test_settings_include_the_draft_checkpoint_identity(construction, tmp_path):
     draft = ModelConfig(
         str(path), server_args=args, model_override_args="{}", dtype="bfloat16"
     )
-    target_only = l3_settings(args, model, None, **factory_kwargs)
-    with_draft = l3_settings(args, model, draft, **factory_kwargs)
+    target_only = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    )
+    with_draft = l3_settings(
+        args, model, draft, **factory_kwargs, state_checkpoints=False
+    )
     assert not target_only.has_draft and with_draft.has_draft
     assert target_only.deployment_id != with_draft.deployment_id
 
@@ -268,9 +294,11 @@ def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
     assert "enable_qsa_prefill_bf16_scratch" not in _kv_producer_options(
         args, draft_dtype="", plugin_runtime_config=False
     )
-    without = l3_settings(args, model, None, **factory_kwargs)
+    without = l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
     args.enable_qsa_prefill_bf16_scratch = True
-    with_scratch = l3_settings(args, model, None, **factory_kwargs)
+    with_scratch = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    )
     # Large prefill calls attend through another kernel.
     assert with_scratch.deployment_id != without.deployment_id
 
@@ -288,9 +316,11 @@ def test_settings_separate_plugin_execution_options(construction):
         fixture_arithmetic: str = "native"
 
     args, model, _, factory_kwargs = construction
-    original = l3_settings(args, model, None, **factory_kwargs)
+    original = l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
     model.runtime_config = Options()
-    default_policy = l3_settings(args, model, None, **factory_kwargs)
+    default_policy = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    )
     assert default_policy.deployment_id != original.deployment_id
     with recording() as registration:
         register_extra_server_args("l3_fixture", Options, validate=None)
@@ -299,8 +329,12 @@ def test_settings_separate_plugin_execution_options(construction):
         precise = replace(args, extra_server_args={"fixture_arithmetic": "bitwise"})
         native.mapping.rank = args.mapping.rank
         precise.mapping.rank = args.mapping.rank
-        left = l3_settings(native, model, None, **factory_kwargs)
-        right = l3_settings(precise, model, None, **factory_kwargs)
+        left = l3_settings(
+            native, model, None, **factory_kwargs, state_checkpoints=False
+        )
+        right = l3_settings(
+            precise, model, None, **factory_kwargs, state_checkpoints=False
+        )
         assert left.deployment_id != right.deployment_id
         snapshot = _kv_producer_options(
             native, draft_dtype="", plugin_runtime_config=True
@@ -314,9 +348,13 @@ def test_settings_separate_plugin_execution_options(construction):
 
 def test_settings_ignore_flat_kv_flag_for_an_unchanged_layout(construction):
     args, model, _, factory_kwargs = construction
-    with_flat_kv = l3_settings(args, model, None, **factory_kwargs)
+    with_flat_kv = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    )
     args.qwen4_exp_flat_kv = False
-    without_flat_kv = l3_settings(args, model, None, **factory_kwargs)
+    without_flat_kv = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    )
     assert with_flat_kv.deployment_id == without_flat_kv.deployment_id
 
 
@@ -383,7 +421,7 @@ def test_settings_refuse_head_partitioned_payload_on_cyclic_owners(construction)
         factory_kwargs["host_cache"], ownership=ownership
     )
     with pytest.raises(ValueError, match="layer.0.k is head-partitioned"):
-        l3_settings(args, model, None, **factory_kwargs)
+        l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
 
 
 def test_settings_validate_limits_against_actual_host_capacity(construction):
@@ -392,27 +430,44 @@ def test_settings_validate_limits_against_actual_host_capacity(construction):
         {"async": {"max_host_blocks": storage.num_host_lcm_blocks + 1}}
     )
     with pytest.raises(ValueError, match="exceeds the Host pool's blocks"):
-        l3_settings(args, model, None, **factory_kwargs)
+        l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
 
 
 def test_unconfigured_storage_needs_neither_host_memory_nor_checkpoint_io(construction):
     args, model, _, _ = construction
     args.kvstore_storage_backend = None
     Path(model.model_path, "model.safetensors").unlink()
-    assert l3_settings(args, model, None, host_cache=None, world_cpu_group=None) is None
+    assert (
+        l3_settings(
+            args,
+            model,
+            None,
+            host_cache=None,
+            world_cpu_group=None,
+            state_checkpoints=False,
+        )
+        is None
+    )
 
 
 def test_configured_storage_requires_host_memory(construction):
     args, model, _, _ = construction
     with pytest.raises(ValueError, match="requires a Host L2 allocation"):
-        l3_settings(args, model, None, host_cache=None, world_cpu_group=None)
+        l3_settings(
+            args,
+            model,
+            None,
+            host_cache=None,
+            world_cpu_group=None,
+            state_checkpoints=False,
+        )
 
 
 def test_an_unknown_store_is_refused(construction):
     args, model, _, factory_kwargs = construction
     args.kvstore_storage_backend = "nfs"
     with pytest.raises(ValueError, match="unsupported KVStore storage backend"):
-        l3_settings(args, model, None, **factory_kwargs)
+        l3_settings(args, model, None, **factory_kwargs, state_checkpoints=False)
 
 
 def test_mooncake_settings_take_this_ranks_segment_share(construction, monkeypatch):
@@ -426,7 +481,9 @@ def test_mooncake_settings_take_this_ranks_segment_share(construction, monkeypat
             "tenant_id": "tenant-a",
         }
     )
-    mooncake = l3_settings(args, model, None, **factory_kwargs).mooncake
+    mooncake = l3_settings(
+        args, model, None, **factory_kwargs, state_checkpoints=False
+    ).mooncake
     assert mooncake.library == "/opt/libmooncake_store.so"
     assert mooncake.master_server_address == "127.0.0.1:50051"
     assert mooncake.global_segment_size == 2 * 1024**3
@@ -448,10 +505,14 @@ def test_settings_resolve_draft_eagle_layers_and_explicit_override(
     )
     args.speculative_algorithm = "EAGLE3"
     args.eagle3_layers_to_capture = None
-    automatic = l3_settings(args, model, draft, **factory_kwargs)
+    automatic = l3_settings(
+        args, model, draft, **factory_kwargs, state_checkpoints=False
+    )
     args.eagle3_layers_to_capture = [0]
-    explicit = l3_settings(args, model, draft, **factory_kwargs)
+    explicit = l3_settings(
+        args, model, draft, **factory_kwargs, state_checkpoints=False
+    )
     args.eagle3_layers_to_capture = [1]
-    changed = l3_settings(args, model, draft, **factory_kwargs)
+    changed = l3_settings(args, model, draft, **factory_kwargs, state_checkpoints=False)
     assert automatic.deployment_id == explicit.deployment_id
     assert changed.deployment_id != automatic.deployment_id

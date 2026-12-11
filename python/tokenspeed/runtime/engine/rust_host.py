@@ -1759,6 +1759,7 @@ class HostBootstrap:
                 model_config,
                 draft_model_config,
                 host_cache=device.host_cache,
+                state_checkpoints=bool(device.specs.cache_state_group_ids),
                 world_cpu_group=(
                     pg_manager.get_process_group("gloo", mapping.world_group)
                     if mapping.world_size > 1
