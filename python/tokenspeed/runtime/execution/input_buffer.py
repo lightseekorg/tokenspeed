@@ -79,6 +79,8 @@ class InputBuffers:
         self.state_write_padding_pool_index = state_write_padding_pool_index
         self.max_bs = max_bs
         self.all_extends_mid_chunk = False
+        # The last staged batch's request pool rows, on the host.
+        self.req_pool_indices_host: tuple[int, ...] = ()
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -493,6 +495,7 @@ class InputBuffers:
         # Request metadata still casts C++ vectors to lists on each read.
         # Cache repeated reads, especially inside the per-row all() below.
         req_pool_indices = forward_op.request_pool_indices
+        self.req_pool_indices_host = tuple(req_pool_indices)
         input_lengths = forward_op.input_lengths
 
         # CPU-side fast path: when the scheduler always emits a decode_input_ids

@@ -212,6 +212,9 @@ class EagleHarness(Eagle4):
         # What _round["live_rows"] and ["sampled"] hold (written on change).
         self._live_rows = 0
         self._live_sampled = False
+        # The request pool rows of the last round opened, whose verify_num
+        # the policy publishes (the rows' trees of earlier rounds keep theirs).
+        self._round_slots: frozenset[int] = frozenset()
         # Recorded behind each depth the host launches (index 0: before depth 1).
         self._depth_done: list[torch.cuda.Event] = []
         # Runs a depth's decision beside its forward, which reads none of its outputs.
@@ -678,6 +681,7 @@ class EagleHarness(Eagle4):
         flag (on change)."""
         if graph_bs is not None:
             self._check_round_graphs(bs, graph_bs)
+        self._round_slots = frozenset(self.input_buffers.req_pool_indices_host[:bs])
         measurement = self.measurement
         if measurement is not None:
             if num_extends > 0:
@@ -805,10 +809,16 @@ class EagleHarness(Eagle4):
     ) -> int:
         """The verify graph's rows: the narrowest capacity holding the
         round's ``verify_num``, which its finalize (run by ``complete_round``,
-        before this) mirrors to the host."""
+        before this) mirrors to the host. The mirror holds the last round's
+        alone: a request that round did not draft for (another request's
+        prefill ran it) verifies its older tree at the full window."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         if len(capacities) == 1:
             return capacities[0]
+        if not self._round_slots.issuperset(
+            self.input_buffers.req_pool_indices_host[:actual_bs]
+        ):
+            return capacities[-1]
         verify_num = self._wait_verify_num()
         width = next(c for c in capacities if c >= verify_num)
         if self._round_stats is not None:
