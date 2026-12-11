@@ -131,4 +131,43 @@ def growing_stream_scratch(
     return buffer[:numel]
 
 
-__all__ = ["growing_stream_scratch", "set_scratch_region", "stream_scratch"]
+def device_constant(
+    key: tuple[Hashable, ...],
+    device: torch.device,
+    allocate: Callable[[], torch.Tensor],
+) -> torch.Tensor:
+    """Return the device's constant buffer for ``key``, such as a zero row.
+
+    A constant is never written after ``allocate()`` fills it, so every stream
+    and graph shares one buffer per device. A launch under graph capture
+    reuses it when an earlier eager launch made it: a fresh buffer would add
+    its fill to every graph replay. Only a capture that comes first gets an
+    uncached buffer from the graph's pool.
+
+    Args:
+        key: What distinguishes the buffer besides the device.
+        device: Device of the launch.
+        allocate: Allocates and fills a new buffer on ``device``.
+
+    Returns:
+        The cached buffer, allocated inside the registered region on the first
+        eager use.
+    """
+    device_index = torch.cuda.current_device() if device.index is None else device.index
+    full_key = (device_index, "constant", *key)
+    buffer = _buffers.get(full_key)
+    if buffer is None:
+        if torch.cuda.is_current_stream_capturing():
+            return allocate()
+        with _REGION():
+            buffer = allocate()
+        _buffers[full_key] = buffer
+    return buffer
+
+
+__all__ = [
+    "device_constant",
+    "growing_stream_scratch",
+    "set_scratch_region",
+    "stream_scratch",
+]

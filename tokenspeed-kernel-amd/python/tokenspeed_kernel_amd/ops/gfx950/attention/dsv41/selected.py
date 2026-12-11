@@ -1317,7 +1317,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         part_stats = sink
         part_acc = out
     # Invalid selected rows read these zeros instead of their slot.
-    zero_row = _scratch.stream_scratch(
+    zero_row = _scratch.device_constant(
         ("dsv41_zero_row",),
         q.device,
         lambda: torch.zeros(1024, dtype=torch.uint8, device=q.device),
