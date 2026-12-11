@@ -240,8 +240,10 @@ Set `local_hostname` to this node's reachable address. For RDMA, validate
 connectivity between all clients and providers and set `device_name` when a
 specific HCA is required. `device_name` applies to every rank on the node. To
 give each rank the NICs nearest its GPU, set `device_names` instead: a list
-indexed by local GPU, as in the [shared L2 pool](#shared-l2-pool-configuration), for example
-`["rdma0", "rdma1", ...]`. Each rank then registers its share of Host memory
+indexed by local GPU, as in the [shared L2 pool](#shared-l2-pool-configuration),
+with one entry for each local GPU index. On a two-GPU node,
+`["rdma0", "rdma1"]` gives GPU 0 `rdma0` and GPU 1 `rdma1`. Each rank then
+registers its share of Host memory
 on its own NICs only, rather than every rank registering on every NIC. Set one
 or the other, not both. The default protocol is `tcp`; choose `rdma`
 explicitly. Without JSON connection settings, the client reads

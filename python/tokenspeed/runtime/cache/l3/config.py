@@ -247,14 +247,16 @@ class MooncakeStoreConfig:
                 "MOONCAKE_CLIENT in the environment"
             )
         device_names = extra_config.get("device_names", [])
-        if not isinstance(device_names, list) or not all(
-            isinstance(name, str) and name for name in device_names
+        if "device_names" in extra_config and (
+            not isinstance(device_names, list)
+            or not device_names
+            or not all(isinstance(name, str) and name for name in device_names)
         ):
             raise ValueError(
-                "Mooncake Store device_names must be a list of non-empty "
-                "strings, one per local GPU index"
+                "Mooncake Store device_names must be a non-empty list of "
+                "non-empty strings, one per local GPU index"
             )
-        if device_names and "device_name" in extra_config:
+        if "device_names" in extra_config and "device_name" in extra_config:
             raise ValueError(
                 "Mooncake Store takes device_name or device_names, not both"
             )

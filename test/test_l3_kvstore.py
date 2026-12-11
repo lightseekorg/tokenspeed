@@ -1675,7 +1675,8 @@ class TestMooncakeConfigTest:
             device(names, 8)
         with pytest.raises(ValueError, match="not both"):
             device({"device_name": "rdma0", **names}, 0)
-        for bad in ("rdma0", [""], [0]):
+        # An explicit empty list is an error, not a fallback to every NIC.
+        for bad in ("rdma0", [], [""], [0]):
             with pytest.raises(ValueError, match="list of non-empty strings"):
                 device({"device_names": bad}, 0)
 
