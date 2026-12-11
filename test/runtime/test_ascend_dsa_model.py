@@ -22,18 +22,33 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 import torch
 from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.dsa.ascend import AscendDSAAttention
+from tokenspeed.runtime.utils.env import global_server_args_dict
+
+register_cuda_ci(est_time=8, suite="runtime-1gpu")
 
 
 def make_attention(
-    *, nope, separate, independent, prefill_enabled=False, scale_q=False
+    *,
+    nope,
+    separate,
+    independent,
+    prefill_enabled=False,
+    scale_q=False,
+    attention_type=AscendDSAAttention,
+    mapping=None,
+    num_heads=2,
+    **phase_options,
 ):
     config = PretrainedConfig(
         rms_norm_eps=1e-6,
@@ -48,11 +63,11 @@ def make_attention(
         index_init_tokens=0,
         index_local_tokens=0,
     )
-    return AscendDSAAttention(
+    return attention_type(
         config=config,
-        mapping=Mapping(rank=0),
+        mapping=Mapping(rank=0) if mapping is None else mapping,
         hidden_size=8,
-        num_heads=2,
+        num_heads=num_heads,
         qk_nope_head_dim=4,
         qk_rope_head_dim=4,
         v_head_dim=4,
@@ -61,7 +76,110 @@ def make_attention(
         layer_id=0,
         lora_norm_eps=1e-6,
         prefill_enabled=prefill_enabled,
+        **phase_options,
     )
+
+
+class LocalHeadShardedAttention(AscendDSAAttention):
+    supports_local_decode_head_shards = True
+
+
+@pytest.mark.parametrize(
+    "role,decode_options",
+    [
+        ("null", {}),
+        ("null", {"decode_enabled": True}),
+        ("decode", {}),
+        ("decode", {"decode_enabled": True}),
+    ],
+)
+def test_local_decode_loads_one_attention_head_shard_per_tp_rank(
+    monkeypatch, role, decode_options
+):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
+    options = dict(nope=True, separate=True, independent=True, num_heads=64)
+    reference = make_attention(**options)
+    generator = torch.Generator().manual_seed(17)
+    weights = [
+        torch.randn(proj.weight.shape, dtype=proj.weight.dtype, generator=generator)
+        for proj in (reference.q_b_proj, reference.kv_b_proj, reference.o_proj)
+    ]
+    for rank in range(8):
+        mapping = Mapping(rank=rank + 8, world_size=32, attn_tp_size=8)
+        layer = make_attention(
+            attention_type=LocalHeadShardedAttention,
+            mapping=mapping,
+            prefill_enabled=role != "decode",
+            **options,
+            **decode_options,
+        )
+        projections = (layer.q_b_proj, layer.kv_b_proj, layer.o_proj)
+        for proj, weight, dim in zip(projections, weights, (0, 0, 1), strict=True):
+            proj.weight.weight_loader(proj.weight, weight)
+            torch.testing.assert_close(
+                proj.weight, weight.chunk(8, dim)[rank], rtol=0, atol=0
+            )
+        assert layer.indexer.wq_b.weight.shape == reference.indexer.wq_b.weight.shape
+        if role == "decode":
+            layer.process_weights_after_loading()
+            assert layer.decode_enabled and layer._prefill_weights is None
+
+
+@pytest.mark.parametrize("decode_options", [{}, {"decode_enabled": False}])
+def test_local_prefill_only_uses_complete_weights(monkeypatch, decode_options):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "prefill")
+    layer = make_attention(
+        nope=True,
+        separate=True,
+        independent=True,
+        attention_type=LocalHeadShardedAttention,
+        mapping=Mapping(rank=15, world_size=32, attn_tp_size=8),
+        num_heads=64,
+        prefill_enabled=True,
+        **decode_options,
+    )
+    assert layer.num_local_heads == 64
+    layer.process_weights_after_loading()
+    qb, kc, vc, output = layer._prefill_weights
+    assert qb is layer.q_b_proj.weight and output is layer.o_proj.weight
+    assert kc is layer.w_kc and vc is layer.w_vc
+    assert not layer.decode_enabled
+
+
+def test_legacy_kvp1_prefill_worker_accepts_empty_idle_forward(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "prefill")
+    layer = make_attention(
+        nope=True,
+        separate=True,
+        independent=True,
+        mapping=Mapping(rank=7, world_size=8, attn_tp_size=8),
+        num_heads=64,
+        prefill_enabled=True,
+    )
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=0,
+        num_extends=0,
+        input_num_tokens=0,
+        forward_mode=ForwardMode.IDLE,
+        output_layout=ForwardOutputLayout(0, 0, 0, 1),
+    )
+    hidden = torch.empty(0, layer.hidden_size, dtype=torch.bfloat16)
+    torch.testing.assert_close(layer(None, hidden, ctx, None), hidden)
+    assert layer.decode_enabled
+
+
+def test_local_decode_keeps_full_projections_without_sharded_backend(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "null")
+    mapping = Mapping(rank=7, world_size=32, attn_tp_size=8)
+    options = dict(nope=True, separate=True, independent=True, num_heads=64)
+    unified = make_attention(mapping=mapping, prefill_enabled=True, **options)
+    reference = make_attention(prefill_enabled=True, **options)
+    assert unified.decode_enabled
+    assert unified.q_b_proj.weight.shape == reference.q_b_proj.weight.shape
+    with pytest.raises(ValueError, match="Local DSA Decode requires TP1/KVP1"):
+        make_attention(mapping=mapping, prefill_enabled=False, **options)
 
 
 def test_rotary_model_rejected_at_initialization():
@@ -140,8 +258,6 @@ def test_failed_native_initialization_releases_its_window(monkeypatch):
 def test_prefill_weight_preparation_follows_model_opt_in(
     monkeypatch, role, prefill_enabled
 ):
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
     monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
     attention = make_attention(
         nope=True, separate=True, independent=True, prefill_enabled=prefill_enabled
@@ -574,8 +690,6 @@ def test_native_dsa_role_projection_layouts(
 ):
     config = make_attention(nope=True, separate=True, independent=True).config
     # Omitting decode_enabled exercises plugins using the original constructor.
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
     options = {} if decode is None else {"decode_enabled": decode}
     if kvp > 1 and prefill and decode is None:
         monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "null")
@@ -619,7 +733,12 @@ def test_native_dsa_role_projection_layouts(
     assert attention.decode_enabled is can_decode
 
 
-def test_unified_dsa_prefill_views_preserve_decode_shards(monkeypatch):
+@pytest.mark.parametrize(
+    "attention_type,kvp", [(AscendDSAAttention, 2), (LocalHeadShardedAttention, 1)]
+)
+def test_unified_dsa_prefill_views_preserve_decode_shards(
+    monkeypatch, attention_type, kvp
+):
     from tokenspeed.runtime.layers.attention.dsa import ascend
 
     # Only communication is simulated. Rank one's shard has twice the
@@ -630,9 +749,9 @@ def test_unified_dsa_prefill_views_preserve_decode_shards(monkeypatch):
 
     monkeypatch.setattr(ascend, "all_gather", gather)
     config = make_attention(nope=True, separate=True, independent=True).config
-    attention = AscendDSAAttention(
+    attention = attention_type(
         config=config,
-        mapping=Mapping(rank=0, world_size=2, attn_tp_size=2, attn_kvp_size=2),
+        mapping=Mapping(rank=0, world_size=2, attn_tp_size=2, attn_kvp_size=kvp),
         hidden_size=8,
         num_heads=4,
         qk_nope_head_dim=4,

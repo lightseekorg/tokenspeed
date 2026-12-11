@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen3_5_config import QWEN3_5_ARCHITECTURES
 from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -66,6 +67,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.base import (
 from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    OrdinaryRecipe,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
@@ -143,6 +147,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -294,15 +299,7 @@ def _resolve_backend(name: str):
     return entry
 
 
-_HYBRID_GDN_ARCHITECTURES = {
-    "Qwen3_5MoeForConditionalGeneration",
-    "Qwen3_5MoeForConditionalGenerationNextN",
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen3_5ForConditionalGenerationNextN",
-    "Qwen3_5MoeForCausalLM",
-    "Qwen3_5MoeForCausalLMNextN",
-    *QWEN4_ARCHITECTURES,
-}
+_HYBRID_GDN_ARCHITECTURES = QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
     "NemotronHForCausalLM",
@@ -1749,6 +1746,8 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=draft_model_config is None
+        and type(recipe) is OrdinaryRecipe,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),

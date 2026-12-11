@@ -80,10 +80,6 @@ namespace {
 
 constexpr std::int32_t kMaxPeerDiskWaitPlans = 4;
 
-std::int64_t Deadline(std::int64_t now_us, std::int64_t lifetime_us) {
-    return now_us + std::min(lifetime_us, std::numeric_limits<std::int64_t>::max() - now_us);
-}
-
 }  // namespace
 
 Scheduler::PeerStats Scheduler::GetPeerStats() const {
@@ -230,7 +226,7 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 looking->admission.storage_hold->lease.IssuedBy(*peer_host_landings_)) {
                 if (*landed > 0) {
                     looking->admission.storage_hold->deadline_us =
-                        Deadline(peer_now_us_, config_.peer_config->host_ready_timeout_us);
+                        PeerDeadline(peer_now_us_, config_.peer_config->host_ready_timeout_us);
                     if (saved_base) {
                         looking->admission.storage_base_hold = std::move(saved_base);
                     }
@@ -246,7 +242,7 @@ void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
                 std::optional<fsm::StorageReadyHold> base;
                 if (*landed > 0) base = std::exchange(request->AdmissionResourcesPtr()->storage_hold, std::nullopt);
                 request->Apply(fsm::FinishPrefetchEvent{
-                    *landed > 0 ? std::optional{Deadline(peer_now_us_, config_.peer_config->host_ready_timeout_us)}
+                    *landed > 0 ? std::optional{PeerDeadline(peer_now_us_, config_.peer_config->host_ready_timeout_us)}
                                 : std::nullopt});
                 if (base) request->AdmissionResourcesPtr()->storage_base_hold = std::move(base);
             }
@@ -306,8 +302,17 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
         peer_host_landings_->ContainsRequest(grant->lookup.request_id))
         return std::nullopt;
     const auto grain = config_.prefix_granularity;
-    const auto hashes = std::span(grant->lookup.prefix_hashes).first(num_tokens / grain);
-    const auto tokens = std::span(grant->lookup.tokens).first(num_tokens);
+    const auto num_prefix_pages = static_cast<std::size_t>(num_tokens / grain);
+    const auto token_count = static_cast<std::size_t>(num_tokens);
+    if (num_prefix_pages > grant->lookup.prefix_hashes.size() || token_count > grant->lookup.tokens.size()) {
+        spdlog::warn(
+            "ReservePeerHost: declining out-of-range peer offer (lease={}, num_tokens={}, prefix_pages={}, "
+            "lookup_hashes={}, lookup_tokens={})",
+            lease.id, num_tokens, num_prefix_pages, grant->lookup.prefix_hashes.size(), grant->lookup.tokens.size());
+        return std::nullopt;
+    }
+    const auto hashes = std::span(grant->lookup.prefix_hashes).first(num_prefix_pages);
+    const auto tokens = std::span(grant->lookup.tokens).first(token_count);
     std::optional<TailPublication> tail;
     if (auto count = num_tokens % grain) {
         const ContentHash prior = hashes.empty() ? ContentHash{} : ContentHash{hashes.back()};
@@ -464,7 +469,7 @@ void Scheduler::preparePeer(Request& request) {
     }
     PeerLeaseId lease{.reader = limits.name, .id = ++next_peer_lease_};
     peer_lookups_.push_back(PeerLookupRequest{.request_id = request.Id(),
-                                              .deadline_us = Deadline(peer_now_us_, limits.lookup_timeout_us),
+                                              .deadline_us = PeerDeadline(peer_now_us_, limits.lookup_timeout_us),
                                               .lease = lease,
                                               .holder = holder,
                                               .prefix_hashes = {hashes.begin(), hashes.end()},
@@ -474,7 +479,7 @@ void Scheduler::preparePeer(Request& request) {
     spdlog::debug("[Peer] rid={} lookup {} to {} local_tokens={} bound_tokens={}", request.Id(), lease.id, holder,
                   local, max_tokens);
     const bool grant_host = async_host_peer_;
-    request.Apply(fsm::StartPeerLookupEvent{lease, Deadline(peer_now_us_, limits.lookup_timeout_us)});
+    request.Apply(fsm::StartPeerLookupEvent{lease, PeerDeadline(peer_now_us_, limits.lookup_timeout_us)});
     if (grant_host) {
         const auto shared = request.SharedPrefixTokens();
         auto grant = std::make_shared<fsm::PeerHostGrant>();

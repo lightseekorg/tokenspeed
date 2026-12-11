@@ -248,6 +248,7 @@ def test_cpu_backup_preserves_legacy_kv_before_weight_resume_order():
         (None, None, False, True),
         ("cpu_backup", None, False, True),
         ("cpu_backup", "retain", True, True),
+        ("discard", None, False, False),
         ("discard", "retain", False, False),
         ("discard", "retain", True, True),
         ("discard", "refresh", False, False),
@@ -265,7 +266,7 @@ def test_backup_policy_distinguishes_frozen_draft(
 
 def test_discard_does_not_guess_an_absent_draft_policy():
     with pytest.raises(ValueError, match="explicit draft"):
-        backup_weights(policy="discard", is_draft=False, draft_policy=None)
+        backup_weights(policy="discard", is_draft=True, draft_policy=None)
 
 
 def test_replica_failure_invalidates_a_locally_successful_update():

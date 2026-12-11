@@ -23,13 +23,14 @@
 #include <array>
 #include <cstdint>
 #include <cstddef>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
 #include <variant>
 #include <vector>
+
+#include "cache/prefix/flat_pointer_index.h"
 
 namespace tokenspeed {
 
@@ -84,7 +85,10 @@ public:
     void Reserve(std::size_t events, std::size_t hashes, std::size_t tokens);
     void Store(std::span<const std::uint64_t> hashes, std::optional<std::uint64_t> parent,
                std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium);
+    void StoreSingle(std::uint64_t hash, std::optional<std::uint64_t> parent, std::span<const std::int32_t> tokens,
+                     std::int32_t block_size, KvEventMedium medium);
     void Remove(std::span<const std::uint64_t> hashes, KvEventMedium medium);
+    void RemoveSingle(std::uint64_t hash, KvEventMedium medium);
     // Compatibility at the Python/diagnostic boundary; the engine consumes
     // the columns directly. All event forms, including multi-hash events,
     // retain the existing wire representation.
@@ -130,8 +134,8 @@ public:
     KvEventPrefixView() = default;
     KvEventPrefixView(const KvEventPrefixView&) = delete;
     KvEventPrefixView& operator=(const KvEventPrefixView&) = delete;
-    KvEventPrefixView(KvEventPrefixView&&) = default;
-    KvEventPrefixView& operator=(KvEventPrefixView&&) = default;
+    KvEventPrefixView(KvEventPrefixView&& other);
+    KvEventPrefixView& operator=(KvEventPrefixView&& other);
 
     // One ordering point: removals leaf-first, stores parent-first. Mutations
     // may arrive in any order, including children before missing parents.
@@ -152,44 +156,65 @@ private:
         std::uint64_t hash{0};
         // Set while the boundary is resident on any medium.
         KvEventDescriptorRef descriptor;
-        std::array<bool, kNumKvEventMedia> resident{};
-        std::optional<std::uint64_t> parent;
         Node* parent_ptr{nullptr};
-        std::unordered_set<std::uint64_t> children;
-        std::int32_t depth{0};
-        std::int32_t was_depth{0};
-        bool registered{false};
-        std::array<bool, kNumKvEventMedia> visible{};
-        std::array<bool, kNumKvEventMedia> was_visible{};
-        std::uint64_t updated_round{0};
-        std::uint64_t visited_round{0};
+        Node* first_child{nullptr};
+        Node* prev_sibling{nullptr};
+        Node* next_sibling{nullptr};
+        Node* next_free{nullptr};
         // Per-round intrusive singly-linked list of mutated children under this
         // node when both parent and child mutate in the same batch.
-        std::uint64_t updated_child_round{0};
         Node* first_updated_child{nullptr};
         Node* next_updated_sibling{nullptr};
+        std::uint64_t parent_hash{0};
+        std::uint64_t updated_round{0};
+        std::uint64_t visited_round{0};
+        std::uint64_t updated_child_round{0};
+        std::int32_t depth{0};
+        std::int32_t was_depth{0};
+        std::uint8_t resident_mask{0};
+        std::uint8_t visible_mask{0};
+        std::uint8_t was_visible_mask{0};
+        bool registered{false};
+        bool has_parent{false};
     };
-    struct RemovedEntry {
+    struct NodeHashOf {
+        std::uint64_t operator()(const Node* node) const noexcept { return node->hash; }
+    };
+    struct HashU64 {
+        std::size_t operator()(std::uint64_t key) const noexcept {
+            key ^= key >> 33;
+            key *= 0xff51afd7ed558ccdull;
+            key ^= key >> 33;
+            return static_cast<std::size_t>(key);
+        }
+    };
+    struct PendingEvent {
         std::int32_t depth{0};
         std::uint8_t medium{0};
         std::uint64_t hash{0};
+        const KvEventDescriptor* descriptor{nullptr};
     };
-    struct StoredEntry {
-        std::int32_t depth{0};
-        std::uint8_t medium{0};
-        std::uint64_t hash{0};
-        const Node* node{nullptr};
-    };
-    void Prune(std::uint64_t hash);
-    std::unordered_map<std::uint64_t, Node> nodes_;
+
+    Node* findOrCreateNode(std::uint64_t hash);
+    static void linkChild(Node* parent, Node* child) noexcept;
+    static void unlinkChild(Node* parent, Node* child) noexcept;
+    void prune(std::uint64_t hash);
+    void sortPending(std::vector<PendingEvent>& events, bool descending);
+
+    // Declared before `nodes_` so the index is destroyed before its nodes.
+    std::deque<Node> node_storage_;
+    Node* free_nodes_{nullptr};
+    FlatPointerIndex<Node*, std::uint64_t, NodeHashOf, HashU64> nodes_{nullptr};
     std::uint64_t round_{0};
     // Reused scratch buffers avoid per-round hash tables and heap allocations.
     std::vector<std::uint64_t> removed_candidates_;
     std::vector<Node*> updated_order_;
     std::vector<Node*> pending_;
     std::vector<Node*> visited_;
-    std::vector<RemovedEntry> removed_;
-    std::vector<StoredEntry> stored_;
+    std::vector<PendingEvent> removed_;
+    std::vector<PendingEvent> stored_;
+    std::vector<PendingEvent> bucket_scratch_;
+    std::vector<std::size_t> bucket_counts_;
 };
 
 std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash);

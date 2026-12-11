@@ -90,16 +90,6 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
                              config.short_prefill_aging);
 }
 
-CacheKey eventKey(const CacheKey& key) {
-    // External events describe one scheduler-level boundary. Fold every
-    // group/child offset behind that boundary into the same accounting key.
-    return CacheKey{
-        .namespace_id = key.namespace_id,
-        .group_id = 0,
-        .content_hash = key.content_hash,
-    };
-}
-
 }  // namespace
 
 Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
@@ -142,16 +132,28 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     for (const CacheGroupConfig& group : config_.cache_groups) {
         cache_group_ids_.push_back(group.group_id);
     }
-    max_single_request_tokens_ = CapacityModel{config_}.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
+    const CapacityModel capacity{config_};
+    max_single_request_tokens_ = capacity.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
+    max_unbudgeted_request_tokens_ = capacity.MaxUnbudgetedRequestTokens(coordinator_.TotalLcmBlocks());
 
     if (config_.enable_kv_cache_events) {
         coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
-            const CacheKey boundary = eventKey(key);
-            // A Host block can arrive for a boundary no publication here ever
-            // described (an L3 read): without its tokens there is no event.
-            if (mutation == CacheMutation::kLowerTierResidency && !kv_event_boundaries_.contains(boundary)) {
+            _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
+            KvEventBoundary* boundary = kv_event_boundaries_.Find(key.content_hash);
+            // A Host or Disk block can arrive for a boundary no publication here
+            // ever described (for example, an L3 read): without its tokens there
+            // is no event yet, so track the undescribed lower-tier boundary until
+            // an admitting prompt supplies its tokens or its lower-tier residency
+            // disappears.
+            if (mutation == CacheMutation::kLowerTierResidency && boundary == nullptr) {
+                if (coordinator_.HasLowerTierBoundary(key.content_hash)) {
+                    kv_event_undescribed_lower_tier_.insert(key.content_hash);
+                } else {
+                    kv_event_undescribed_lower_tier_.erase(key.content_hash);
+                }
                 return;
             }
+            FatalCheck(boundary != nullptr, "cache mutation on a KV event boundary with no token descriptor");
             markKvEventBoundaryForReconcile(boundary);
         });
     }
@@ -208,36 +210,44 @@ KvEventBatch Scheduler::DrainKvEventBatch() {
     ProfileSpan profile_span{"Scheduler::DrainKvEventBatch"};
     if (!config_.enable_kv_cache_events) return {};
     for (const auto& hash : coordinator_.RefreshBoundaryRoutes(!disk_transfers_ || !disk_transfers_->Disabled())) {
-        const CacheKey boundary{.content_hash = hash};
-        if (kv_event_boundaries_.contains(boundary)) markKvEventBoundaryForReconcile(boundary);
+        if (KvEventBoundary* boundary = kv_event_boundaries_.Find(hash)) {
+            markKvEventBoundaryForReconcile(boundary);
+        }
     }
+    if (kv_event_boundaries_to_reconcile_.empty()) {
+        return {};
+    }
+    kv_event_mutations_.clear();
+    kv_event_mutations_.reserve(kv_event_boundaries_to_reconcile_.size());
     // Sample final residency once per boundary after the round's mutations.
-    std::vector<KvEventMutation> mutations;
-    mutations.reserve(kv_event_boundaries_to_reconcile_.size());
-    for (const auto& boundary : kv_event_boundaries_to_reconcile_) {
-        const auto it = kv_event_boundaries_.find(boundary);
-        FatalCheck(it != kv_event_boundaries_.end(), "KV event boundary lost its token descriptor");
-        const auto descriptor_tokens = it->second.stored->token_ids.size();
+    // Projection owns the only sort; its input need not put parents before children.
+    for (KvEventBoundary* event_boundary : kv_event_boundaries_to_reconcile_) {
+        event_boundary->needs_reconcile = false;
+        const auto descriptor_tokens = event_boundary->stored->token_ids.size();
         const auto tail_tokens = descriptor_tokens < static_cast<std::size_t>(config_.prefix_granularity)
                                      ? static_cast<std::int32_t>(descriptor_tokens)
                                      : 0;
-        const auto status = coordinator_.BoundaryEventStatusFor(boundary, tail_tokens);
-        KvEventBoundary& event_boundary = it->second;
-        event_boundary.needs_reconcile = false;
+        const CacheKey boundary_key{.content_hash = event_boundary->content_hash};
+        const auto status = coordinator_.BoundaryEventStatusFor(boundary_key, tail_tokens);
         const std::array<bool, kNumKvEventMedia> publishable{status.device_publishable, status.host_publishable,
                                                              status.disk_publishable};
-        if (publishable != event_boundary.published) {
+        if (publishable != event_boundary->published) {
             const bool anywhere = status.device_publishable || status.host_publishable || status.disk_publishable;
-            mutations.push_back({.block_hash = event_boundary.stored->block_hash,
-                                 .stored = anywhere ? event_boundary.stored : KvEventDescriptorRef{},
-                                 .resident = publishable});
+            kv_event_mutations_.push_back({.block_hash = event_boundary->stored->block_hash,
+                                           .stored = anywhere ? event_boundary->stored : KvEventDescriptorRef{},
+                                           .resident = publishable});
         }
-        event_boundary.published = publishable;
-        if (!status.retains_descriptor) kv_event_boundaries_.erase(it);
+        event_boundary->published = publishable;
+        if (!status.retains_descriptor) {
+            kv_event_boundaries_.ExtractObject(event_boundary->content_hash, *event_boundary);
+            releaseBoundarySlot(event_boundary);
+        }
     }
-    // Cache keys own no payload; retain the allocation for the next round.
     kv_event_boundaries_to_reconcile_.clear();
-    return kv_event_prefix_view_.ApplyMutations(mutations);
+    KvEventBatch batch = kv_event_prefix_view_.ApplyMutations(kv_event_mutations_);
+    // Release descriptor shared_ptrs so evicted descriptors are not kept alive until the next drain.
+    kv_event_mutations_.clear();
+    return batch;
 }
 
 bool Scheduler::ClearL1Cache() {
@@ -338,6 +348,7 @@ bool Scheduler::ClearCacheRetainingStorage() {
     CancelStorageForClear();
     if (storage_transfers_) storage_transfers_->RetainForClear();
     coordinator_.ClearCacheRetainingStorage();
+    kv_event_undescribed_lower_tier_.clear();
     ++plan_calls_;
     spdlog::info("[Scheduler] flush completed with old storage references retained; remaining L3 capacity available");
     return true;
@@ -379,7 +390,10 @@ bool Scheduler::clearCache(bool include_host) {
         return false;
     }
     ++plan_calls_;
-    if (include_host && storage_transfers_) storage_transfers_->ClearMetadata();
+    if (include_host) {
+        kv_event_undescribed_lower_tier_.clear();
+        if (storage_transfers_) storage_transfers_->ClearMetadata();
+    }
     spdlog::info("[Scheduler] flush {}cache completed", include_host ? "" : "L1 ");
     return true;
 }
@@ -392,30 +406,83 @@ void Scheduler::registerKvEventPrefixPages(Request& request, std::span<const std
     _assert(first_page >= 0 && first_page <= past_end_page &&
                 static_cast<std::size_t>(past_end_page) <= prefix_hashes.size(),
             "KV event page range is invalid");
-    const std::vector<std::span<const std::int32_t>> token_pages = request.PrefixPages(first_page, past_end_page);
-    const std::span<const std::uint64_t> block_hashes = request.KvEventBlockHashes(prefix_hashes.size());
+    if (first_page == past_end_page) {
+        return;
+    }
+    const auto begin = static_cast<std::size_t>(first_page);
+    const auto end = static_cast<std::size_t>(past_end_page);
+    kv_event_boundaries_.Reserve(kv_event_boundaries_.size() + (end - begin));
 
-    for (std::size_t i = static_cast<std::size_t>(first_page); i < static_cast<std::size_t>(past_end_page); ++i) {
-        const std::span<const std::int32_t> tokens = token_pages[i - static_cast<std::size_t>(first_page)];
-        CacheKey key{.content_hash = ContentHash{prefix_hashes[i]}};
-        const std::optional<std::uint64_t> parent_hash =
-            i == 0 ? std::nullopt : std::optional<std::uint64_t>{block_hashes[i - 1]};
-        auto it = kv_event_boundaries_.find(key);
-        if (it == kv_event_boundaries_.end()) {
+    std::optional<std::uint64_t> prev_hash;
+    bool have_prev_hash = (begin == 0);
+    if (begin > 0) {
+        if (auto cached = request.CachedKvEventBlockHash(begin - 1)) {
+            prev_hash = *cached;
+            have_prev_hash = true;
+        } else if (const KvEventBoundary* prev_boundary =
+                       kv_event_boundaries_.Find(ContentHash{prefix_hashes[begin - 1]})) {
+            FatalCheck(prev_boundary->depth == first_page - 1,
+                       "one cache content hash mapped to different KV event blocks");
+            prev_hash = prev_boundary->stored->block_hash;
+            have_prev_hash = true;
+            request.RememberKvEventBlockHash(begin - 1, *prev_hash);
+        }
+    }
+
+    for (std::size_t i = begin; i < end; ++i) {
+        const ContentHash content_hash{prefix_hashes[i]};
+        const auto [boundary, inserted] = kv_event_boundaries_.FindOrInsert(content_hash, [&]() -> KvEventBoundary* {
+            if (!have_prev_hash) {
+                prev_hash = request.KvEventBlockHashes(i).back();
+                have_prev_hash = true;
+            }
+            const std::span<const std::int32_t> tokens = request.TokenSlice(
+                static_cast<std::int32_t>(i) * config_.prefix_granularity, config_.prefix_granularity);
+            const std::uint64_t block_hash = HashKvBlock(tokens, prev_hash);
             auto descriptor = std::make_shared<const KvEventDescriptor>(
-                KvEventDescriptor{.block_hash = block_hashes[i],
-                                  .parent_block_hash = parent_hash,
+                KvEventDescriptor{.block_hash = block_hash,
+                                  .parent_block_hash = prev_hash,
                                   .token_ids = std::vector<std::int32_t>(tokens.begin(), tokens.end()),
                                   .block_size = config_.prefix_granularity});
-            it = kv_event_boundaries_
-                     .emplace(key,
-                              KvEventBoundary{.stored = std::move(descriptor), .depth = static_cast<std::int32_t>(i)})
-                     .first;
-        }
-        FatalCheck(it->second.stored->block_hash == block_hashes[i] && it->second.depth == static_cast<std::int32_t>(i),
+            return acquireBoundarySlot(content_hash, std::move(descriptor), static_cast<std::int32_t>(i));
+        });
+        // Deliberate fast path (skipping FNV-1a rehashing on already-registered
+        // boundaries): verify chain depth and parent block hash rather than
+        // recomputing the block hash over page tokens, relying on cache
+        // content-hash uniqueness.
+        FatalCheck(boundary->depth == static_cast<std::int32_t>(i) &&
+                       (!have_prev_hash || boundary->stored->parent_block_hash == prev_hash),
                    "one cache content hash mapped to different KV event blocks");
-        // The next drain drops the descriptor if the publication never lands.
-        markKvEventBoundaryForReconcile(key);
+        prev_hash = boundary->stored->block_hash;
+        have_prev_hash = true;
+        request.RememberKvEventBlockHash(i, *prev_hash);
+        if (inserted) {
+            if (!kv_event_undescribed_lower_tier_.empty()) {
+                kv_event_undescribed_lower_tier_.erase(content_hash);
+            }
+            // The next drain drops the descriptor if the publication never lands.
+            markKvEventBoundaryForReconcile(boundary);
+        }
+    }
+}
+
+void Scheduler::registerUndescribedLowerTierKvEventPages(Request& request, std::span<const std::string> prefix_hashes) {
+    if (!config_.enable_kv_cache_events || kv_event_undescribed_lower_tier_.empty() || prefix_hashes.empty()) {
+        return;
+    }
+    std::size_t i = 0;
+    while (i < prefix_hashes.size()) {
+        if (!kv_event_undescribed_lower_tier_.contains(ContentHash{prefix_hashes[i]})) {
+            ++i;
+            continue;
+        }
+        const std::size_t run_start = i;
+        ++i;
+        while (i < prefix_hashes.size() && kv_event_undescribed_lower_tier_.contains(ContentHash{prefix_hashes[i]})) {
+            ++i;
+        }
+        registerKvEventPrefixPages(request, prefix_hashes, static_cast<std::int32_t>(run_start),
+                                   static_cast<std::int32_t>(i));
     }
 }
 
@@ -452,12 +519,12 @@ std::vector<std::int32_t> Scheduler::kvEventTailsOf(const RetractionImage& image
             }
             // A published slot's boundary is on the Device, so it has its
             // descriptor; one with fewer tokens than a page is a tail's.
-            const auto it = kv_event_boundaries_.find(eventKey(slot.key));
-            FatalCheck(it != kv_event_boundaries_.end(), "an imaged published slot has no KV event descriptor");
-            const auto tail_tokens = static_cast<std::int32_t>(it->second.stored->token_ids.size());
-            const std::int32_t boundary = it->second.depth * config_.prefix_granularity + tail_tokens;
-            if (tail_tokens < config_.prefix_granularity && std::ranges::find(tails, boundary) == tails.end()) {
-                tails.push_back(boundary);
+            const KvEventBoundary* boundary = kv_event_boundaries_.Find(slot.key.content_hash);
+            FatalCheck(boundary != nullptr, "an imaged published slot has no KV event descriptor");
+            const auto tail_tokens = static_cast<std::int32_t>(boundary->stored->token_ids.size());
+            const std::int32_t boundary_pos = boundary->depth * config_.prefix_granularity + tail_tokens;
+            if (tail_tokens < config_.prefix_granularity && std::ranges::find(tails, boundary_pos) == tails.end()) {
+                tails.push_back(boundary_pos);
             }
         }
     }
@@ -466,6 +533,9 @@ std::vector<std::int32_t> Scheduler::kvEventTailsOf(const RetractionImage& image
 
 void Scheduler::registerKvEventRestore(Request& request, std::span<const std::string> prefix_hashes,
                                        std::span<const std::int32_t> tails) {
+    if (!config_.enable_kv_cache_events) {
+        return;
+    }
     registerKvEventPrefixPages(request, prefix_hashes, 0, static_cast<std::int32_t>(prefix_hashes.size()));
     for (const std::int32_t boundary : tails) {
         const auto full_pages = static_cast<std::size_t>(boundary / config_.prefix_granularity);
@@ -484,35 +554,78 @@ void Scheduler::registerKvEventTail(Request& request, std::span<const std::strin
         return;
     }
     const auto full_pages = static_cast<std::int32_t>(prefix_hashes.size());
-    const std::span<const std::uint64_t> block_hashes = request.KvEventBlockHashes(prefix_hashes.size());
-    const std::optional<std::uint64_t> parent_hash =
-        full_pages == 0 ? std::nullopt : std::optional<std::uint64_t>{block_hashes[full_pages - 1]};
-    const std::span<const std::int32_t> tail_tokens =
-        request.TokenSlice(full_pages * config_.prefix_granularity, tail.tail_tokens);
-    const CacheKey key{.content_hash = tail.hash};
-    const auto hash = HashKvBlock(tail_tokens, parent_hash);
-    auto it = kv_event_boundaries_.find(key);
-    if (it == kv_event_boundaries_.end()) {
+    std::optional<std::uint64_t> parent_hash;
+    bool have_parent_hash = (full_pages == 0);
+    if (full_pages > 0) {
+        const auto parent_page = static_cast<std::size_t>(full_pages - 1);
+        if (auto cached = request.CachedKvEventBlockHash(parent_page)) {
+            parent_hash = *cached;
+            have_parent_hash = true;
+        } else if (const KvEventBoundary* prev_boundary =
+                       kv_event_boundaries_.Find(ContentHash{prefix_hashes[parent_page]})) {
+            FatalCheck(prev_boundary->depth == full_pages - 1,
+                       "one cache content hash mapped to different KV event blocks");
+            parent_hash = prev_boundary->stored->block_hash;
+            have_parent_hash = true;
+            request.RememberKvEventBlockHash(parent_page, *parent_hash);
+        }
+    }
+    const auto [boundary, inserted] = kv_event_boundaries_.FindOrInsert(tail.hash, [&]() -> KvEventBoundary* {
+        if (!have_parent_hash) {
+            parent_hash = request.KvEventBlockHashes(static_cast<std::size_t>(full_pages)).back();
+            have_parent_hash = true;
+        }
+        const std::span<const std::int32_t> tail_tokens =
+            request.TokenSlice(full_pages * config_.prefix_granularity, tail.tail_tokens);
+        const auto hash = HashKvBlock(tail_tokens, parent_hash);
         auto descriptor = std::make_shared<const KvEventDescriptor>(
             KvEventDescriptor{.block_hash = hash,
                               .parent_block_hash = parent_hash,
                               .token_ids = std::vector<std::int32_t>(tail_tokens.begin(), tail_tokens.end()),
                               .block_size = config_.prefix_granularity});
-        it = kv_event_boundaries_.emplace(key, KvEventBoundary{.stored = std::move(descriptor), .depth = full_pages})
-                 .first;
-    }
-    FatalCheck(it->second.stored->block_hash == hash && it->second.depth == full_pages,
+        return acquireBoundarySlot(tail.hash, std::move(descriptor), full_pages);
+    });
+    // Deliberate fast path (skipping FNV-1a rehashing on already-registered
+    // tail boundaries): verify chain depth, tail length, and parent block hash
+    // rather than recomputing the block hash over tail tokens, relying on cache
+    // content-hash uniqueness.
+    FatalCheck(boundary->depth == full_pages &&
+                   boundary->stored->token_ids.size() == static_cast<std::size_t>(tail.tail_tokens) &&
+                   (!have_parent_hash || boundary->stored->parent_block_hash == parent_hash),
                "one cache content hash mapped to different KV event blocks");
-    markKvEventBoundaryForReconcile(key);
+    if (inserted) {
+        if (!kv_event_undescribed_lower_tier_.empty()) {
+            kv_event_undescribed_lower_tier_.erase(tail.hash);
+        }
+        markKvEventBoundaryForReconcile(boundary);
+    }
 }
 
-void Scheduler::markKvEventBoundaryForReconcile(const CacheKey& boundary) {
-    // Descriptors are erased only by DrainKvEvents, so every cache mutation of
-    // a registered boundary finds one here.
-    const auto it = kv_event_boundaries_.find(boundary);
-    FatalCheck(it != kv_event_boundaries_.end(), "cache mutation on a KV event boundary with no token descriptor");
-    if (!it->second.needs_reconcile) {
-        it->second.needs_reconcile = true;
+Scheduler::KvEventBoundary* Scheduler::acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored,
+                                                           std::int32_t depth) {
+    KvEventBoundary* slot = nullptr;
+    if (free_kv_event_boundaries_ != nullptr) {
+        slot = free_kv_event_boundaries_;
+        free_kv_event_boundaries_ = free_kv_event_boundaries_->next_free;
+        *slot = KvEventBoundary{};
+    } else {
+        slot = &kv_event_boundary_storage_.emplace_back();
+    }
+    slot->content_hash = content_hash;
+    slot->stored = std::move(stored);
+    slot->depth = depth;
+    return slot;
+}
+
+void Scheduler::releaseBoundarySlot(KvEventBoundary* boundary) {
+    boundary->stored.reset();
+    boundary->next_free = free_kv_event_boundaries_;
+    free_kv_event_boundaries_ = boundary;
+}
+
+void Scheduler::markKvEventBoundaryForReconcile(KvEventBoundary* boundary) {
+    if (!boundary->needs_reconcile) {
+        boundary->needs_reconcile = true;
         kv_event_boundaries_to_reconcile_.push_back(boundary);
     }
 }
@@ -569,9 +682,11 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
                                         std::to_string(max_token_limit) +
                                         ", the int32 token range less its decode and rounding headroom");
         }
-        if (token_limit > max_single_request_tokens_) {
+        const std::int32_t cache_limit =
+            spec.max_new_tokens > 0 ? max_single_request_tokens_ : max_unbudgeted_request_tokens_;
+        if (token_limit > cache_limit) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
-                                        " exceeds cache capacity " + std::to_string(max_single_request_tokens_));
+                                        " exceeds cache capacity " + std::to_string(cache_limit));
         }
         pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }

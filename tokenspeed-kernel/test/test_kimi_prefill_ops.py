@@ -97,6 +97,37 @@ def test_kimi3_router_projection_auto_splits_on_token_count() -> None:
     assert solution_for(kimi3_module._ROUTER_CUDA_MAX_TOKENS + 1) == "cublas"
 
 
+@pytest.mark.parametrize("width", [112, 56, 100])
+def test_kimi3_router_projection_sends_expert_blocks_to_cublas(width: int) -> None:
+    """A column-split rank's block of the router takes the tensor-core GEMM past M=4."""
+    hidden_states = torch.randn(1, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
+    weight = torch.randn(width, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
+    platform = SimpleNamespace(is_cdna4=False, is_cdna5=False, is_hopper_plus=True)
+
+    def takes_cublas(m: int) -> bool:
+        x = hidden_states.expand(m, -1).contiguous()
+        with (
+            mock.patch.object(kimi3_module.Platform, "get", return_value=platform),
+            mock.patch.object(
+                kimi3_module, "_mm_out_dtype_supported", return_value=True
+            ),
+            mock.patch.object(
+                type(x), "is_cuda", new_callable=mock.PropertyMock
+            ) as is_cuda,
+            mock.patch.object(torch, "mm", return_value=torch.empty(0)) as mm,
+        ):
+            is_cuda.return_value = True
+            try:
+                kimi3_router_projection(x, weight)
+            except Exception:
+                pass  # the mocked/CPU terminal paths need not succeed
+            return mm.called
+
+    divides = kimi3_module.KIMI3_ROUTER_SIZE % width == 0
+    assert not takes_cublas(kimi3_module._ROUTER_CUDA_MAX_TOKENS)
+    assert takes_cublas(kimi3_module._ROUTER_CUDA_MAX_TOKENS + 1) is divides
+
+
 def test_kimi3_router_projection_cublas_requires_out_dtype_support() -> None:
     hidden_states = torch.randn(8, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
     weight = torch.randn(

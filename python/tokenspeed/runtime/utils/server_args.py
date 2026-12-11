@@ -815,8 +815,6 @@ class ServerArgs:
     # of their pages, reserved from the KV cache budget; see the flag's help.
     enable_qsa_prefill_bf16_scratch: bool = False
     enable_ple_hot_cache: bool = False
-    # Pack Qwen4-Exp target and draft cache fields into one physical plane.
-    qwen4_exp_flat_kv: bool = True
     sampling_backend: str | None = None
     # Random stream of the non-greedy rows of the FlashInfer sampling backends:
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
@@ -3177,28 +3175,31 @@ class ServerArgs:
             missing = [
                 requirement
                 for supported, requirement in (
-                    (self.device == "npu", "Ascend"),
                     (
-                        self.disaggregation_mode in ("prefill", "decode"),
-                        "a Prefill or Decode worker",
+                        self.disaggregation_mode in ("null", "prefill", "decode"),
+                        "a unified, Prefill or Decode worker",
                     ),
                     (
                         self.mapping.attn.tp_size == self.mapping.attn.kvp_size == 1,
                         "one member per replica (attention TP1/KVP1)",
                     ),
                     (
-                        self.weight_memory_policy == "discard",
-                        "--weight-memory-policy discard",
+                        self.speculative_algorithm in (None, "DFLASH"),
+                        "target-only or DFlash cache layout",
                     ),
-                    (self.model_update_config is not None, "--model-update-config"),
-                    (self.speculative_algorithm == "DFLASH", "DFlash speculation"),
                     (
-                        self.model_update_draft_weights == "retain",
-                        "--model-update-draft-weights retain",
+                        self.speculative_algorithm is None
+                        or self.model_update_draft_weights != "refresh",
+                        "retained draft weights",
                     ),
                     (
                         weight_version not in ("", "default"),
                         "an explicit --weight-version",
+                    ),
+                    (
+                        self.model_update_config is not None
+                        or self.load_format != "dummy",
+                        "checkpoint-backed target weights",
                     ),
                     (
                         self.disk_tier_paths is None and self.shared_l2_config is None,
@@ -3504,7 +3505,10 @@ class ServerArgs:
                     raise ValueError(
                         "Weight discard requires memory saver and Model Updater configuration"
                     )
-                if self.model_update_draft_weights not in ("retain", "refresh"):
+                if (
+                    self.peer_prefix_port is None
+                    or self.speculative_algorithm is not None
+                ) and self.model_update_draft_weights not in ("retain", "refresh"):
                     raise ValueError(
                         "Weight discard requires an explicit draft update policy"
                     )
@@ -3542,9 +3546,10 @@ class ServerArgs:
         """Require the Model Updater SDK flags together, or none of them.
 
         The config alone cannot select the SDK module, the engine type, or
-        the draft policy, so those three are mandatory with it and
-        meaningless without it.
+        the policy for an installed draft. Target-only peers do
+        not load or restore a draft.
         """
+        peer_saver = self.enable_memory_saver and self.peer_prefix_port is not None
         companions = {
             "--model-update-sdk-module": self.model_update_sdk_module,
             "--model-update-engine-type": self.model_update_engine_type,
@@ -3552,9 +3557,11 @@ class ServerArgs:
         }
         if self.model_update_config is None:
             if (
-                self.device == "npu"
-                and self.enable_memory_saver
-                and self.weight_memory_policy == "discard"
+                self.enable_memory_saver
+                and (
+                    self.peer_prefix_port is not None
+                    or self.weight_memory_policy == "discard"
+                )
                 and self.model_update_draft_weights == "retain"
             ):
                 companions.pop("--model-update-draft-weights")
@@ -3562,6 +3569,12 @@ class ServerArgs:
             if given:
                 raise ValueError(f"{', '.join(given)} require --model-update-config")
             return
+        if (
+            peer_saver
+            and self.speculative_algorithm is None
+            and self.model_update_draft_weights is None
+        ):
+            companions.pop("--model-update-draft-weights")
         missing = [flag for flag, value in companions.items() if value is None]
         if missing:
             raise ValueError(f"--model-update-config requires {', '.join(missing)}")
@@ -3571,7 +3584,7 @@ class ServerArgs:
             raise ValueError("--model-update-config must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("--model-update-config must be a JSON object")
-        if self.model_update_draft_weights not in ("retain", "refresh"):
+        if self.model_update_draft_weights not in (None, "retain", "refresh"):
             raise ValueError(
                 "--model-update-draft-weights must be 'retain' or 'refresh'"
             )
@@ -4391,8 +4404,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_cache_dtype,
             choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
-            help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
-            'rows (fp16 activations convert on write). "fp8" is an alias for '
+            help='Data type for attention KV storage. "auto" defaults to BF16 and '
+            'selects FP8 E4M3 when the checkpoint declares FP8 KV. "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
@@ -5554,17 +5567,6 @@ class ServerArgs:
             "Requires PLE offloading and a supported table format and CUDA kernel. "
             "Small lookups and CUDA graphs use regular host gather. "
             "TOKENSPEED_PLE_HOST_CACHE_SLOTS must be a power of two greater than one.",
-        )
-        parser.add_argument(
-            "--qwen4-exp-flat-kv",
-            action=argparse.BooleanOptionalAction,
-            dest="qwen4_exp_flat_kv",
-            default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
-            "one plane per pipeline stage by default. Full-history block IDs "
-            "translate to contiguous atom pages. State and recent windows use "
-            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
-            "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(
             "--sampling-backend",

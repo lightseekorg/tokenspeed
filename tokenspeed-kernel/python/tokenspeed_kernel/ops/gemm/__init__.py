@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
 from tokenspeed_kernel.ops.gemm._flashinfer.fp8_quant import (
     flashinfer_fp8_blockscale_quantize_prepacked,
 )
+from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import on_hipblaslt_replay_change
 from tokenspeed_kernel.ops.gemm._triton.bf16x3 import (
     BF16X3_MIN_M,
     split_fp32_weight_bf16x3,
@@ -2391,6 +2392,11 @@ def _select_mv(
         ):
             return reg.get_impl(spec.name)
     return torch_decode_gemv
+
+
+# Some mv choices depend on which GEMMs replay a tuned BLAS solution
+# (gluon._gemv_a16w16_filter): choose again once that changes.
+on_hipblaslt_replay_change(_select_mv.cache_clear)
 
 
 def _use_mv(
@@ -4751,8 +4757,10 @@ def kimi3_router_projection(
 
     Args:
         hidden_states: BF16 activation shaped ``[M, 7168]``.
-        weight: BF16 router weight shaped ``[896, 7168]``.
-        out: Optional contiguous FP32 output buffer shaped ``[M, 896]``.
+        weight: BF16 router weight shaped ``[896, 7168]``, or a contiguous
+            block of its expert rows (a column-split rank's share), which the
+            ``"cublas"`` path serves above ``M = 4``.
+        out: Optional contiguous FP32 output buffer shaped ``[M, N]``.
         solution: ``"auto"`` selects a specialized CDNA4 or Hopper kernel
             when eligible and otherwise falls back to Torch. On NVIDIA the
             vendored CuTe ``"ll_bf16"`` kernels serve ``M <= 32`` when CuTe
@@ -4764,7 +4772,7 @@ def kimi3_router_projection(
             while the tensor-core GEMM stays flat (~7.3us), crossing between
             M=4 and M=8.
     Returns:
-        FP32 router logits shaped ``[M, 896]``.
+        FP32 router logits shaped ``[M, N]``.
     """
     m, output_width, input_width = _validate_fallback_projection(
         hidden_states,
@@ -4783,15 +4791,17 @@ def kimi3_router_projection(
         "torch",
     }:
         raise ValueError(f"unknown Kimi K3 router solution {solution!r}")
-    specialized = (
+    # A contiguous block of the router's experts, as a column-split rank projects.
+    block = (
         hidden_states.is_cuda
         and hidden_states.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
         and weight.is_contiguous()
         and input_width == KIMI3_HIDDEN_SIZE
-        and output_width == KIMI3_ROUTER_SIZE
+        and KIMI3_ROUTER_SIZE % output_width == 0
     )
+    specialized = block and output_width == KIMI3_ROUTER_SIZE
     if solution == "auto":
         platform = Platform.get()
         if platform.is_cdna4 and specialized and m == 1:
@@ -4817,16 +4827,23 @@ def kimi3_router_projection(
                 solution = "cublas"
             else:
                 solution = "cuda"
+        elif (
+            platform.is_hopper_plus
+            and block
+            and m > _ROUTER_CUDA_MAX_TOKENS
+            and _mm_out_dtype_supported()
+        ):
+            solution = "cublas"
         else:
             solution = "torch"
     if solution == "ll_bf16":
         return cute_dsl_ll_bf16_router(hidden_states, weight, out)
     if solution == "cublas":
-        if not specialized or not _mm_out_dtype_supported():
+        if not block or not _mm_out_dtype_supported():
             raise ValueError(
                 "Kimi K3 router cublas path requires contiguous BF16 "
-                "[M, 7168] input, [896, 7168] weight, and torch.mm out_dtype "
-                "support (torch >= 2.8)"
+                "[M, 7168] input, a [896 / n, 7168] weight block, and torch.mm "
+                "out_dtype support (torch >= 2.8)"
             )
         # cublasLt BF16xBF16 with FP32 accumulate AND FP32 store: same output
         # semantics as the CUDA kernel, flat ~7.3us across M on B300.

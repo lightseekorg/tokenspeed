@@ -29,12 +29,14 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_recent_write,
     qwen4_exp_qsa_selected_slots,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     break_point,
+    current_forward_ctx,
     current_valid_rows,
     slice_to_real_tokens,
 )
@@ -53,6 +55,10 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     qsa_forward_layout,
 )
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
+    DeferredQSASlots,
+    slots_for_attention,
+)
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -60,6 +66,31 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import envs
 
 _DRAFT_INVALID_POSITION = torch.iinfo(torch.int64).min
+
+
+def _can_defer_slots(
+    ctx: ForwardContext, q: torch.Tensor, *, is_draft: bool, share_topk: bool
+) -> bool:
+    """Allow deferred expansion only for pure eager target prefill.
+
+    is_draft identifies a draft indexer, and share_topk reserves the selection
+    for reuse by a draft step. Both paths require physical slots up front.
+    """
+    # Breaks execute Python again on replay, including for an exact-size bucket.
+    # active_forward spans both capture and replay. They retain Tensor handoffs.
+    return (
+        ctx.forward_mode.is_extend()
+        and ctx.num_extends == ctx.bs
+        and not is_draft
+        and not share_topk
+        and ctx.draft_narrowing is None
+        and ctx.query_shard is None
+        and current_forward_ctx() is None
+        and BreakableCapture.current() is None
+        and current_valid_rows() is None
+        and not is_warming_up()
+        and not (q.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
 
 
 class QSAIndexer(nn.Module):
@@ -322,10 +353,11 @@ class QSAIndexer(nn.Module):
         full_page_size: int,
         complete_blocks: torch.Tensor,
         queries_per_request: int | None,
+        defer_slots: bool,
         live_page_counts: tuple[int, ...] | None,
         backend,
     ) -> QSASelection:
-        """Keep logical QSA blocks alongside their physical full-cache slots."""
+        """Select logical QSA blocks and prepare their physical slots for attention."""
 
         output_width = self.token_topk + self.compress_ratio - 1
         if q.shape[0] == 0:
@@ -369,7 +401,7 @@ class QSAIndexer(nn.Module):
             override=None,
             enable_pdl=enable_pdl,
         )
-        selected_slots = qwen4_exp_qsa_selected_slots(
+        selected_slots = slots_for_attention(
             selected_blocks,
             complete_blocks,
             logical_positions,
@@ -379,6 +411,8 @@ class QSAIndexer(nn.Module):
             self.compress_ratio,
             self.token_topk,
             enable_pdl=enable_pdl,
+            defer_slots=defer_slots,
+            expand=qwen4_exp_qsa_selected_slots,
         )
         return QSASelection(selected_slots, selected_blocks, self.compress_ratio)
 
@@ -458,8 +492,8 @@ class QSAIndexer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
-        """Top-k physical cache slots for this layer, one eager graph break.
+    ) -> torch.Tensor | DeferredQSASlots:
+        """Top-k sparse cache slots for this layer, one eager graph break.
 
         Everything here is per-request: the logical layout comes from the live
         query lengths, the compressed / recent writes address this forward's
@@ -487,7 +521,7 @@ class QSAIndexer(nn.Module):
         token_k: torch.Tensor,
         positions: torch.Tensor,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | DeferredQSASlots:
         """Write index keys and select slots from already projected rows.
 
         The caller owns projection and stream ordering. Prefill continues to
@@ -499,7 +533,8 @@ class QSAIndexer(nn.Module):
         if pool.layerwise_load_tracker is not None:
             pool.layerwise_load_tracker.wait_for_layer(self.layer_id)
         _, compressed, _ = self.cache_fields(pool)
-        backend = qwen4_exp_backend(ctx.attn_backend).indexer_backend
+        root = qwen4_exp_backend(ctx.attn_backend)
+        backend = root.indexer_backend
         if backend is None:
             raise RuntimeError("QSA requires an indexer backend")
         verify_bs = ctx.bs - ctx.num_extends
@@ -593,6 +628,13 @@ class QSAIndexer(nn.Module):
             full_page_size=layout.full_kernel_page_size,
             complete_blocks=complete_blocks,
             queries_per_request=layout.queries_per_request,
+            defer_slots=root.uses_logical_qsa_prefill
+            and _can_defer_slots(
+                ctx,
+                q,
+                is_draft=backend.is_draft,
+                share_topk=self.share_topk_for_mtp_iteration,
+            ),
             live_page_counts=live_page_counts,
             backend=backend,
         )

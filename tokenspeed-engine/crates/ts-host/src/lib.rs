@@ -950,13 +950,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                                 &metrics.labels.app_key,
                             ))
                         });
-                let peers = pd::start(
-                    py,
-                    bootstrap.getattr("transfer_peer")?,
-                    bootstrap.getattr("epd_receive")?,
-                    outbox.get(),
-                    transfer_metrics,
-                )?;
+                let peers = pd::start(py, &bootstrap, outbox.get(), transfer_metrics)?;
                 let role = peers.role;
                 let mut config = HostConfig::from_python(
                     &python_config,
@@ -1185,6 +1179,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let mut peer = peer_sharing
         .map(|settings| {
+            let cache_owner = Arc::new(Python::attach(|py| bootstrap.clone_ref(py)));
             peer::start(
                 settings,
                 &mut ranks.mesh,
@@ -1193,6 +1188,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 peer_outbox.get(),
                 disk.as_ref(),
                 config.controls.replica_memory_transitions,
+                cache_owner,
             )
         })
         .transpose()
@@ -1272,6 +1268,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
+            if ts_mooncake::teardown_failed() {
+                tracing::warn!(
+                    "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+                );
+            }
             if let Err(close_error) = call("close") {
                 tracing::error!(%close_error, "rank cleanup also failed");
             }
@@ -1281,6 +1282,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
+        if ts_mooncake::teardown_failed() {
+            tracing::warn!(
+                "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+            );
+        }
         call("close")
     })
 }
@@ -1362,6 +1368,7 @@ fn cache_event_protocol() -> String {
 /// The rank's native control loop and its single scheduler implementation.
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
+    module.add("epd_http_rvq_v1", true)?;
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
     module.add_function(wrap_pyfunction!(

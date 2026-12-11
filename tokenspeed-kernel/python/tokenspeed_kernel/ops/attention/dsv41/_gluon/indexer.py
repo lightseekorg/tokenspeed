@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
@@ -193,6 +194,16 @@ def run_dsv41_csa2_index_topk(
 ):
     """Gather, score, and select CSA2 rows with shape-bounded, graph-safe scratch.
 
+    ``index_q`` is the BF16 index query ``[tokens, heads, 128]`` with
+    ``weights`` its head weights ``[tokens, heads]`` (the projection's,
+    gathered across ``process_group`` and packed here), or a
+    PreparedIndexQuery: queries packed ahead as the scorer reads them (E2M1
+    values ``[tokens, 32, 64]`` and UE8M0 exponent words ``[tokens, 32]``,
+    as the decode monokernel's front writes them). A PreparedIndexQuery
+    skips the gather and the pack, and its ``weights`` must be the FP32
+    head weights ``[tokens, 32]`` already scaled and folded as the pack
+    would produce them for those queries.
+
     ``launch_logits`` scores a tile of packed queries into FP32 logits and
     writes every column the selections read (-inf where nothing is scored);
     ``select_rows`` has the ``select_rows_torch`` contract and
@@ -254,9 +265,19 @@ def run_dsv41_csa2_index_topk(
         budget = _LOGITS_BUDGET_BYTES
         query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
-    # Pack every query once; the pack also zeroes unused block lengths.
-    q, w, _shards = _index_gather_heads(index_q, weights, process_group)
-    values, scales, folded = _pack_index_q(q, w, None if make_blocks else block_lens)
+    if isinstance(index_q, PreparedIndexQuery):
+        # The caller packed every query, with FP32 scaled head weights.
+        if weights.dtype != torch.float32:
+            raise ValueError("Prepared index queries need FP32 head weights")
+        values, scales, folded = index_q.data, index_q.scales, weights
+        if not make_blocks:
+            block_lens.zero_()
+    else:
+        # Pack every query once; the pack also zeroes unused block lengths.
+        q, w, _shards = _index_gather_heads(index_q, weights, process_group)
+        values, scales, folded = _pack_index_q(
+            q, w, None if make_blocks else block_lens
+        )
     # Every tile has the same width, so one logits buffer serves them all; a
     # short final tile scores into its leading rows.
     width = need

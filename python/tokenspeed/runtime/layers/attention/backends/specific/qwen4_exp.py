@@ -71,6 +71,7 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend = attention_backend
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
+        self.uses_logical_qsa_prefill = False
 
     @classmethod
     def from_cache_view(
@@ -225,7 +226,9 @@ class Qwen4ExpBackend(AttentionBackend):
                 "the QSA BF16 prefill scratch needs one QSA attention leaf, "
                 f"found {len(leaves)}"
             )
-        return leaves[0].preallocate_bf16_scratch(plan)
+        allocated = leaves[0].preallocate_bf16_scratch(plan)
+        self.uses_logical_qsa_prefill = plan.reads_fp8_cache
+        return allocated
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         for backend in self.child_backends():

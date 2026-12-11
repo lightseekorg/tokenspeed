@@ -2161,6 +2161,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
     DType* uniform_samples_for_final_sampling,
     DType* target_probs,
     DType* draft_probs,
+    const int32_t* draft_pool_indices,
     uint32_t batch_size,
     uint32_t num_draft_tokens,
     uint32_t d,  // vocab_size
@@ -2175,16 +2176,20 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
 
   uint32_t num_accepted_tokens = 0;
   uint32_t num_speculative_steps = num_draft_tokens - 1;
-  uint32_t cur_prob_offset = bx * num_draft_tokens * d;
+  const uint64_t target_base = uint64_t(bx) * num_draft_tokens * d;
+  uint64_t cur_prob_offset = target_base;
   // For final sampling
   uint32_t pos = num_draft_tokens - 1;
-  uint32_t cur_index = bx * num_draft_tokens;
+  uint64_t cur_index = uint64_t(bx) * num_draft_tokens;
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
 
-  DType coin = uniform_samples[bx * num_draft_tokens];
+  // Slot indirection changes only addresses, preserving the existing FP32 scan.
+  const uint64_t draft_base =
+      uint64_t(draft_pool_indices ? draft_pool_indices[bx] : bx) * num_draft_tokens * d;
+  DType coin = uniform_samples[uint64_t(bx) * num_draft_tokens];
   // The first token is always accepted.
   accept_index[cur_index] = cur_index;
 
@@ -2198,23 +2203,23 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
 
   for (uint32_t i = 1; i < num_draft_tokens; i++) {
     // Get drafted next token.
-    IdType draft_id = candidates[bx * num_draft_tokens + i];
+    IdType draft_id = candidates[uint64_t(bx) * num_draft_tokens + i];
     // Get target prob of next token.
     DType target_prob = target_probs[cur_prob_offset + draft_id];
 
     if constexpr (USE_DRAFT_PROB) {
-      DType draft_prob = draft_probs[cur_prob_offset + draft_id];
+      DType draft_prob = draft_probs[draft_base + cur_prob_offset - target_base + draft_id];
       if (draft_prob > reject_draft_prob_threshold) {
         // Sentinel row: no recorded proposal for this slot, always reject.
         pos = i - 1;
         break;
       } else if (coin * draft_prob < target_prob) {
-        predicts[bx * num_draft_tokens + i - 1] = draft_id;
-        coin = uniform_samples[bx * num_draft_tokens + i];
-        cur_prob_offset = (bx * num_draft_tokens + i) * d;
+        predicts[uint64_t(bx) * num_draft_tokens + i - 1] = draft_id;
+        coin = uniform_samples[uint64_t(bx) * num_draft_tokens + i];
+        cur_prob_offset = (uint64_t(bx) * num_draft_tokens + i) * d;
         num_accepted_tokens++;
         cur_index++;
-        accept_index[bx * num_draft_tokens + i] = cur_index;
+        accept_index[uint64_t(bx) * num_draft_tokens + i] = cur_index;
       } else {
         pos = i - 1;
         break;
@@ -2225,13 +2230,13 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
       // is a uniform random number in [0, 1).
       if (target_prob >= threshold_single || coin <= target_prob / threshold_acc) {
         // accept the draft models output
-        predicts[bx * num_draft_tokens + i - 1] = draft_id;
+        predicts[uint64_t(bx) * num_draft_tokens + i - 1] = draft_id;
         // get next coin and next token's prob offset
-        coin = uniform_samples[bx * num_draft_tokens + i];
-        cur_prob_offset = (bx * num_draft_tokens + i) * d;
+        coin = uniform_samples[uint64_t(bx) * num_draft_tokens + i];
+        cur_prob_offset = (uint64_t(bx) * num_draft_tokens + i) * d;
         num_accepted_tokens++;
         cur_index++;
-        accept_index[bx * num_draft_tokens + i] = cur_index;
+        accept_index[uint64_t(bx) * num_draft_tokens + i] = cur_index;
       } else {
         // Track the rejected token in a register instead of writing through
         // GMEM. The final-sample loop applies the same effect by injecting
@@ -2264,7 +2269,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
       q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (use_draft_probs) {
         // there is no draft_probs for the bonus token
-        p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
     if constexpr (USE_DRAFT_PROB) {
@@ -2313,7 +2318,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
       q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (use_draft_probs) {
         // there is no draft_probs for the bonus token
-        p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
     if constexpr (USE_DRAFT_PROB) {
@@ -2349,7 +2354,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   __syncthreads();
 
   // set the first rejected token
-  predicts[bx * num_draft_tokens + pos] = temp_storage.sampled_id;
+  predicts[uint64_t(bx) * num_draft_tokens + pos] = temp_storage.sampled_id;
 
   if constexpr (!USE_DRAFT_PROB) {
     // Preserve the observable line-2181 effect for callers that provide a real
@@ -2379,6 +2384,7 @@ cudaError_t ChainSpeculativeSamplingTargetOnly(
     DType* uniform_samples_for_final_sampling,
     DType* target_probs,
     DType* draft_probs,
+    const int32_t* draft_pool_indices,
     uint32_t batch_size,
     uint32_t num_draft_tokens,
     uint32_t d,
@@ -2427,6 +2433,7 @@ cudaError_t ChainSpeculativeSamplingTargetOnly(
               uniform_samples_for_final_sampling,
               target_probs,
               draft_probs,
+              draft_pool_indices,
               batch_size,
               num_draft_tokens,
               d,
