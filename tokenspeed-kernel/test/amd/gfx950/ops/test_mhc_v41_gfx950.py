@@ -232,8 +232,10 @@ def _shifted_args(tokens: int, seed: int, hidden: int = 5120) -> tuple:
 
 def _within_one_ulp(actual, expected) -> None:
     bound = expected.float().abs() * 2**-7 + 1e-6
-    assert ((actual.float() - expected.float()).abs() <= bound).all()
-    assert (actual != expected).float().mean().item() < 1e-3
+    excess = (actual.float() - expected.float()).abs() > bound
+    differing = (actual != expected).float().mean().item()
+    assert not excess.any(), (excess.sum().item(), differing)
+    assert differing < 1e-3, differing
 
 
 # Rows from the kernel's minimum, a tail of neither 32 nor 4, a split count
@@ -261,19 +263,21 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
     new_residual = mhc.launch_gluon_mhc_post_gfx950(
         hidden_states, residual, post.unsqueeze(-1), comb
     )
-    expected_mixes = mhc.launch_gluon_mhc_mixes_gfx950(
-        new_residual, weight, scale, base, RMS_EPS, HC_EPS, SINKHORN_ITERS
-    )
-    expected_input, codes, scales = mhc.launch_gluon_mhc_apply_pre_gfx950(
-        new_residual, pre, norm_weight, RMS_EPS, True
-    )
+    assert len(plain) == 5 and len(quantized) == 7
     for outputs in (plain, quantized):
         _within_one_ulp(outputs[0], new_residual)
+        # The rest follows the fused kernel's own residual, so a one-ulp
+        # difference of the residual does not carry into the references.
+        expected_mixes = mhc.launch_gluon_mhc_mixes_gfx950(
+            outputs[0], weight, scale, base, RMS_EPS, HC_EPS, SINKHORN_ITERS
+        )
+        expected_input, codes, scales = mhc.launch_gluon_mhc_apply_pre_gfx950(
+            outputs[0], pre, norm_weight, RMS_EPS, True
+        )
         _within_one_ulp(outputs[1], expected_input)
         # Two BF16 weight terms keep 16 significant bits of the mixer.
         for actual, expected in zip(outputs[2:5], expected_mixes, strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-    assert len(plain) == 5 and len(quantized) == 7
     assert (
         quantized[5].view(torch.uint8) != codes.view(torch.uint8)
     ).float().mean() < 1e-3
