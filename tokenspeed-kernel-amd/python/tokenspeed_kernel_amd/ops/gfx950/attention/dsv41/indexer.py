@@ -2426,6 +2426,7 @@ def _select_top_digit_pass(
     width,
     take,
     hist_smem,
+    copies_smem,
     ones,
     d,
     SHIFT: gl.constexpr,
@@ -2436,9 +2437,16 @@ def _select_top_digit_pass(
     VEC: gl.constexpr,
     CACHE: gl.constexpr,
     floor,
+    COPIES: gl.constexpr,
 ):
     """Histogram the top key digit of the live columns; return the pivot digit."""
-    hist_smem.store(gl.zeros([BINS], gl.int32, layout=LBIN))
+    # COPIES interleaved histograms (bin b, copy c at b * COPIES + c), a lane
+    # adding to copy lane % COPIES: lanes hitting one bin spread over as many
+    # addresses and LDS banks.
+    LC: gl.constexpr = gl.BlockedLayout(
+        [BINS * COPIES // (64 * L.warps_per_cta[0])], [64], [L.warps_per_cta[0]], [0]
+    )
+    copies_smem.store(gl.zeros([BINS * COPIES], gl.int32, layout=LC))
     gl.barrier()
     # _SELECT_UNROLL vectors of 4 columns a lane: their loads are in flight
     # together before the first is histogrammed.
@@ -2446,15 +2454,18 @@ def _select_top_digit_pass(
     STEP: gl.constexpr = BLOCK * _SELECT_UNROLL
     ones = gl.full([STEP], 1, gl.int32, layout=LU)
     lane = gl.arange(0, STEP, layout=LU)
+    copy = (lane // (4 * _SELECT_UNROLL)) % COPIES
     # Keys are added unmasked: -inf (and NaN) keys, and those below the floor
     # as -inf, all land in digits below SINK, which are cleared before the
-    # pivot is chosen. Whole steps need no
-    # column bound; the last partial step reads -inf past the width.
+    # pivot is chosen. Whole steps need no column bound; the last partial step
+    # reads -inf past the width.
     full = width // STEP * STEP
     for c0 in range(0, full, STEP):
         values = _select_load(row, c0 + lane, None, None, CACHE)
         key = _select_order_key(gl.where(values >= floor, values, -float("inf")))
-        hist_smem.atomic_scatter_add(ones, (key >> SHIFT).to(gl.int32), axis=0)
+        copies_smem.atomic_scatter_add(
+            ones, (key >> SHIFT).to(gl.int32) * COPIES + copy, axis=0
+        )
     if full < width:
         col = full + lane
         # Masking whole 4-column groups keeps the load vectorized when the row
@@ -2463,12 +2474,15 @@ def _select_top_digit_pass(
         values = _select_values(row, col, group < width, floor, CACHE)
         values = gl.where(col < width, values, -float("inf"))
         key = _select_order_key(values)
-        hist_smem.atomic_scatter_add(ones, (key >> SHIFT).to(gl.int32), axis=0)
+        copies_smem.atomic_scatter_add(
+            ones, (key >> SHIFT).to(gl.int32) * COPIES + copy, axis=0
+        )
     gl.barrier()
     # The order key of -inf is 0x007FFFFF: digits below SINK hold only -inf
     # and NaN keys.
     SINK: gl.constexpr = (0x007FFFFF >> SHIFT) + 1
-    hist = gl.where(d < SINK, 0, hist_smem.load(LBIN))
+    hist = gl.sum(gl.reshape(copies_smem.load(LC), [BINS, COPIES]), 1)
+    hist = gl.where(d < SINK, 0, gl.convert_layout(hist, LBIN))
     remaining = gl.minimum(take, gl.sum(hist, 0))
     at_or_above = gl.cumsum(hist, 0, reverse=True)
     pick = gl.maximum(gl.sum((at_or_above >= remaining).to(gl.int32), 0) - 1, 0)
@@ -2700,11 +2714,17 @@ def select_program(
     hist_smem = gl.allocate_shared_memory(gl.int32, [BINS], SL)
     ones = gl.full([BLOCK], 1, gl.int32, layout=L)
     d = gl.arange(0, BINS, layout=LBIN)
+    SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
+    col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
+    # The collect's key regions hold the first pass's histogram copies.
+    COPIES: gl.constexpr = NUM_WARPS * REGION // BINS
     pivot, above, remaining, pivot_size = _select_top_digit_pass(
         row,
         width,
         take,
         hist_smem,
+        key_smem.reinterpret(gl.int32, [BINS * COPIES], SL),
         ones,
         d,
         TOP,
@@ -2715,6 +2735,7 @@ def select_program(
         VEC,
         CACHE,
         floor,
+        COPIES,
     )
     count = above + remaining
     FLAT: gl.constexpr = NUM_WARPS * REGION
@@ -2760,10 +2781,7 @@ def select_program(
     LI: gl.constexpr = gl.BlockedLayout(
         [1, REGION // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
     )
-    SL2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     CAPACITY: gl.constexpr = REGION - 1
-    key_smem = gl.allocate_shared_memory(gl.uint32, [NUM_WARPS, REGION], SL2)
-    col_smem = gl.allocate_shared_memory(gl.int32, [NUM_WARPS, REGION], SL2)
     col_smem.store(gl.full([NUM_WARPS, REGION], -1, gl.int32, layout=LI))
     gl.barrier()
     seg = gl.cdiv(width, NUM_WARPS * SEGMENT) * SEGMENT
