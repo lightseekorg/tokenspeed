@@ -25,40 +25,6 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform
 
 
-@triton.jit
-def _compact(
-    Table,
-    Requests,
-    Causal,
-    Pages,
-    Positions,
-    Lengths,
-    # Table and logits geometry follows the batch; runtime so every batch
-    # shape shares one binary.
-    ROWS,
-    COLS,
-    STRIDE,
-    PAGE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    # 64-bit row offsets: row * stride overflows int32 on a 1M-wide decode table.
-    row = tl.program_id(0).to(tl.int64)
-    req = tl.load(Requests + row)
-    length = tl.load(Causal + row)
-    col = tl.arange(0, BLOCK)
-    page = tl.load(
-        Table + req.to(tl.int64) * STRIDE + col,
-        mask=(req >= 0) & (req < ROWS) & (col < COLS),
-        other=-1,
-    )
-    valid = (page > 0) & (col * PAGE < length)
-    index = tl.cumsum(valid.to(tl.int32)) - 1
-    tl.store(Pages + row * COLS + index, page, mask=valid)
-    tl.store(Positions + row * COLS + index, col, mask=valid)
-    count = tl.sum(tl.where(valid, tl.minimum(PAGE, length - col * PAGE), 0))
-    tl.store(Lengths + row, count)
-
-
 @triton.jit(do_not_specialize=["ROWS", "COLS", "STRIDE", "OUT_COLS"])
 def _compact_bounded(
     Table,
@@ -254,52 +220,36 @@ def compact_index_pages(
     With ``columns`` the outputs are ``[rows, columns]`` instead of the
     table's width: a row keeps its first ``columns`` pages, its length counts
     only their tokens, and ``overflow`` (an optional ``[rows]`` int32 output)
-    receives the number of pages it left out, zero when they all fit. One
-    binary serves every table and output width. Without ``columns`` (decode's
-    static width) the full-width kernel runs.
+    receives the number of pages it left out, zero when they all fit. Without
+    ``columns`` (decode's static width) the outputs keep the table's width.
+    Either way a row reads only the table columns its causal length reaches,
+    and one binary serves every table and output width.
     """
-    if columns is not None:
-        if columns <= 0:
-            raise ValueError(f"compact index pages need columns > 0, got {columns}")
-        rows = requests.numel()
-        pages = torch.zeros((rows, columns), device=table.device, dtype=torch.int32)
-        positions = torch.zeros_like(pages)
-        lengths = torch.empty((rows, 1), device=table.device, dtype=torch.int32)
-        if overflow is not None and (
-            overflow.shape != (rows,)
-            or overflow.dtype != torch.int32
-            or not overflow.is_contiguous()
-        ):
-            raise ValueError("overflow must be a contiguous [rows] int32 tensor")
-        _launch_compact_bounded(
-            table,
-            requests,
-            causal_lens,
-            page_size,
-            pages,
-            positions,
-            lengths,
-            overflow,
-        )
-        return pages, positions, lengths
-    if overflow is not None:
-        raise ValueError("only pages compacted to columns can overflow")
-    shape = (requests.numel(), table.shape[1])
-    pages = torch.zeros(shape, device=table.device, dtype=torch.int32)
+    if columns is None:
+        if overflow is not None:
+            raise ValueError("only pages compacted to columns can overflow")
+        columns = table.shape[1]
+    elif columns <= 0:
+        raise ValueError(f"compact index pages need columns > 0, got {columns}")
+    rows = requests.numel()
+    pages = torch.zeros((rows, columns), device=table.device, dtype=torch.int32)
     positions = torch.zeros_like(pages)
-    lengths = torch.empty((requests.numel(), 1), device=table.device, dtype=torch.int32)
-    _compact[(requests.numel(),)](
+    lengths = torch.empty((rows, 1), device=table.device, dtype=torch.int32)
+    if overflow is not None and (
+        overflow.shape != (rows,)
+        or overflow.dtype != torch.int32
+        or not overflow.is_contiguous()
+    ):
+        raise ValueError("overflow must be a contiguous [rows] int32 tensor")
+    _launch_compact_bounded(
         table,
         requests,
         causal_lens,
+        page_size,
         pages,
         positions,
         lengths,
-        table.shape[0],
-        table.shape[1],
-        table.stride(0),
-        page_size,
-        triton.next_power_of_2(table.shape[1]),
+        overflow,
     )
     return pages, positions, lengths
 
