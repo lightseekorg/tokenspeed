@@ -1504,6 +1504,10 @@ mod tests {
             job.result.recv_timeout(Duration::from_secs(5)).unwrap(),
             ReadRetirement::Unknown(_)
         ));
+        // The result can arrive before the worker drops its active-job guard.
+        assert!(reads
+            .active
+            .wait_idle(Instant::now() + Duration::from_secs(5)));
         assert!(reads.idle());
         let start = Instant::now();
         assert!(!reads.shutdown(Instant::now() + Duration::from_millis(50)));
