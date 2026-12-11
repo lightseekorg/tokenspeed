@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -42,6 +43,7 @@
 
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/gds_tiered.h"
+#include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/tier/disk_manager.h"
@@ -5413,6 +5415,354 @@ TEST(DiskTierTest, LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries) {
         }
         EXPECT_TRUE(repaired) << "dirty ancestor in tail of straddling epoch must not be skipped on resume";
     }
+}
+
+TEST(DiskTierTest, AcquireHostLandingLargeDiskCleanPoolBenchmark) {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 16, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 16, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 16, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 16, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    // 250 older dirty 10-page prompts (10,000 Full KV + 250 State) +
+    // 1,100 newer Disk-clean 12-page prompts (52,800 Full KV + 1,100 State).
+    constexpr int kDirtyPrompts = 250;
+    constexpr int kCleanPrompts = 1100;
+    const std::int32_t host_parents =
+        4 * ((kDirtyPrompts * 10 + kCleanPrompts * 12 + 15) / 16) + kDirtyPrompts + kCleanPrompts + 4;
+    const std::int32_t disk_parents = 4 * ((kCleanPrompts * 12 + 15) / 16) + kCleanPrompts + 16;
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 256;
+    limits.max_write_host_blocks = 256;
+    limits.max_blocks_per_operation = 64;
+    DiskTierCache cache(specs, disk_parents, limits, host_parents);
+
+    for (int i = 0; i < kDirtyPrompts; ++i) {
+        cache.OnHostOnly(Prompt(10, 10000 + i));
+    }
+    for (int i = 0; i < kCleanPrompts; ++i) {
+        const auto keys = cache.OnHostOnly(Prompt(12, 20000 + i));
+        CopyToDisk(cache, keys);
+    }
+    std::int32_t filler = 30000;
+    while (cache.host.NumEmptyLcmBlocks() > 0) {
+        cache.OnHostOnly(Prompt(1, filler++));
+    }
+    ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+
+    // Prepare 64-block landing demand (16 blocks per Full KV group).
+    std::vector<std::uint32_t> groups;
+    std::vector<std::int32_t> buckets;
+    groups.reserve(64);
+    buckets.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        groups.push_back(static_cast<std::uint32_t>(i % 4));
+        buckets.push_back(0);
+    }
+    auto demand = EmptyBlockDemands(cache.coordinator.Store());
+    for (std::size_t i = 0; i < groups.size(); ++i) ++demand[groups[i]].blocks_by_bucket[buckets[i]];
+
+    constexpr int kIters = 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+        TierEvictionPlanner planner{cache.coordinator.Store(), cache.coordinator.History(), cache.host,
+                                    CacheTier::kHost};
+        ASSERT_TRUE(planner.FitWhole(demand));
+        planner.Minimize(demand);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double avg_plan_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
+
+    const auto t2 = std::chrono::steady_clock::now();
+    auto landed = cache.coordinator.Host().AcquireHostLanding(groups, buckets);
+    const auto t3 = std::chrono::steady_clock::now();
+    const double landing_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    EXPECT_EQ(landed.stats.allocated, 64u);
+    std::fprintf(stderr,
+                 "[BENCH] AcquireHostLanding (53.9K Disk-clean + 10.2K older dirty): "
+                 "FitWhole+Minimize avg=%.3f ms, AcquireHostLanding=%.3f ms\n",
+                 avg_plan_ms, landing_ms);
+    EXPECT_LT(avg_plan_ms, 5.0) << "streaming HostCopyCursor FitWhole must stay demand-bounded (<5ms CI bound)";
+}
+
+TEST(DiskTierTest, CleanReserveStatusDeepHybridChainsBenchmark) {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    // 500 distinct deep 64-page branches = 32,000 BoundaryTree nodes,
+    // 128,000 Full KV blocks + 500 State blocks.
+    constexpr int kBranches = 500;
+    constexpr int kPagesPerBranch = 64;
+    const std::int32_t kv_parents_per_group = (kBranches * kPagesPerBranch + 31) / 32;
+    const std::int32_t host_parents = 4 * kv_parents_per_group + kBranches + 8;
+    const std::int32_t disk_parents = 4 * kv_parents_per_group + kBranches + 16;
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 512;
+    limits.max_write_host_blocks = 512;
+    limits.max_blocks_per_operation = 64;
+    DiskTierCache cache(specs, disk_parents, limits, host_parents);
+    cache.coordinator.SetCheckpointDemotion(true);
+
+    for (int i = 0; i < kBranches; ++i) {
+        const auto keys = cache.OnHostOnly(Prompt(kPagesPerBranch, 50000 + i));
+        if (i < kBranches / 2) {
+            CopyToDisk(cache, keys);
+        } else if (i < (kBranches * 3) / 4) {
+            // Demote State checkpoint without Disk copy.
+            const CacheKey& skey = keys.back();
+            cache.coordinator.Store().Groups()[skey.group_id].Index().Demote(cache.host, skey, /*epoch=*/0, 0);
+        }
+    }
+    std::int32_t filler = 60000;
+    while (cache.host.NumEmptyLcmBlocks() > 0) {
+        cache.OnHostOnly(Prompt(1, filler++));
+    }
+    ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+
+    const std::int32_t target_parents = host_parents / 2;
+    constexpr int kIters = 10;
+    bool meets = false;
+    // Warm the reusable arena once before timing steady-state per-tick cost.
+    ASSERT_TRUE(cache.coordinator.Host().CleanReserveStatus(target_parents).meets_target);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+        const auto report = cache.coordinator.Host().CleanReserveStatus(target_parents);
+        meets = report.meets_target;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
+    EXPECT_TRUE(meets);
+    std::fprintf(stderr,
+                 "[BENCH] CleanReserveStatus (500 x 64-page branches, 32K nodes, 128.5K Host blocks, target=%d): "
+                 "avg=%.3f ms\n",
+                 target_parents, avg_ms);
+}
+
+TEST(DiskTierTest, HostCopyCursorMatchesEagerReferenceAcrossAllStages) {
+    // Verify streaming HostCopyCursor produces 100% identical victim ordering
+    // to the eager full-pool scan across all 4 stages:
+    //   1. Dead Host entries
+    //   2. Device-covered multi-State duplicates
+    //   3. Device-covered Host KV duplicates
+    //   4. Disk-clean copies (including multi-State differing sibling epochs,
+    //      partial-Disk multi-State rejection, and pinned-sibling exclusion)
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 32;
+    limits.max_write_host_blocks = 32;
+    limits.max_blocks_per_operation = 16;
+    DiskTierCache cache(specs, /*disk_parents=*/32, limits, /*host_parents=*/64);
+
+    // Older dirty prompt (must NOT appear in Disk-clean stage).
+    cache.OnHostOnly(Prompt(2, 100));
+
+    // Dead Host KV entry (evicting one State cascades to both State siblings,
+    // leaving KV with no checkpoint in its subtree).
+    const auto dead_keys = cache.OnHostOnly(Prompt(1, 101));
+    ASSERT_EQ(dead_keys.size(), 3u);
+    cache.EvictFromHost(std::span{dead_keys}.subspan(1, 1));
+
+    // Device + Host duplicate prompt (State in Stage 2, Full KV in Stage 3).
+    const Prompt dev_dup(2, 102);
+    auto dev_tables = cache.OnDevice(dev_dup);
+    cache.coordinator.Free(dev_tables);
+    const auto dev_dup_keys = cache.DeviceKeys(dev_dup);
+    for (const CacheKey& k : dev_dup_keys) {
+        CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(k.group_id, 0);
+        ASSERT_TRUE(blk);
+        cache.coordinator.Host().CacheHostBlock(blk, k, std::nullopt);
+    }
+
+    // Multi-State Disk-clean prompt with differing sibling epochs:
+    // State group 1 at older epoch, State group 2 touched to a strictly newer epoch.
+    const auto multi_ep_keys = cache.OnHostOnly(Prompt(1, 103));
+    ASSERT_EQ(multi_ep_keys.size(), 3u);
+    CopyToDisk(cache, multi_ep_keys);
+    cache.coordinator.Host().TouchHostKeys(std::span{multi_ep_keys}.subspan(2, 1));
+
+    // Multi-State prompt where only State group 1 is on Disk and State group 2
+    // is unpinned Host-only -> neither State sibling may be emitted as Disk-clean.
+    const auto partial_disk_keys = cache.OnHostOnly(Prompt(1, 104));
+    CopyToDisk(cache, std::span{partial_disk_keys}.first(2));
+
+    // Multi-State prompt where State group 1 is on Disk and State group 2 is
+    // PINNED on Host (not on Disk) -> State group 1 IS emitted alone.
+    const auto pinned_sib_keys = cache.OnHostOnly(Prompt(1, 105));
+    CopyToDisk(cache, std::span{pinned_sib_keys}.first(2));
+    CacheBlockRef sib_pin = cache.coordinator.Store().Groups()[2].Index().Find(cache.host, pinned_sib_keys[2]);
+    ASSERT_TRUE(sib_pin);
+
+    // Additional Disk-clean prompt at a newer epoch.
+    const auto clean_newer = cache.OnHostOnly(Prompt(2, 106));
+    CopyToDisk(cache, clean_newer);
+
+    // Independent eager reference matching original HostCopiesBeforeDirty.
+    const CacheStore& store = cache.coordinator.Store();
+    const BlockPool& host = *store.HostPool();
+    const BlockPool& disk = *store.DiskPool();
+    const auto eager_older = [](const HostCopyVictim& a, const HostCopyVictim& b) {
+        return std::tuple{a.epoch, a.members.front().first, a.members.front().second.lcm_block_id,
+                          a.members.front().second.slot_index} < std::tuple{b.epoch, b.members.front().first,
+                                                                            b.members.front().second.lcm_block_id,
+                                                                            b.members.front().second.slot_index};
+    };
+    const auto eager_disk_clean = [&]() {
+        std::vector<HostCopyVictim> out;
+        std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> seen;
+        for (const auto& group : store.Groups()) {
+            group.Index().ForEachEntry(host, [&](const CacheKey& key, const auto& entry) {
+                if (entry.pinned || seen.contains(entry.location) || !group.Index().Contains(disk, key)) return;
+                HostCopyVictim copy{entry.metadata.eviction.last_access_epoch, {{group.Id(), entry.location}}};
+                bool clean = true;
+                if (store.GroupIsState(group.Id())) {
+                    store.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
+                        if (g == group.Id() || !store.GroupIsState(g)) return;
+                        const auto other = store.Groups()[g].Index().Inspect(host, sibling);
+                        if (!other || other->pinned) return;
+                        if (!store.Groups()[g].Index().Contains(disk, sibling)) clean = false;
+                        copy.members.emplace_back(static_cast<std::uint32_t>(g), other->location);
+                        copy.epoch = std::max(copy.epoch, other->metadata.eviction.last_access_epoch);
+                    });
+                }
+                if (!clean) return;
+                for (const auto& [g, loc] : copy.members) seen.insert(loc);
+                out.push_back(std::move(copy));
+            });
+        }
+        std::ranges::sort(out, eager_older);
+        return out;
+    };
+    const auto eager_all = [&]() {
+        struct Boundary {
+            const BoundaryTree::Node* node;
+            bool gap;
+        };
+        std::vector<Boundary> pending;
+        for (auto* root = store.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling) {
+            pending.push_back({root, false});
+        }
+        std::unordered_set<const BoundaryTree::Node*> dead;
+        while (!pending.empty()) {
+            const auto [node, ancestor_gap] = pending.back();
+            pending.pop_back();
+            const bool gap =
+                ancestor_gap || (node->PendingHostStores() == 0 &&
+                                 ((store.HasPrefixClosedGroups() && !node->HasClosedEntries()) ||
+                                  (node->tail_tokens > 0 && !store.Boundaries().Tails().Contains(node->hash))));
+            if (node->PendingHostStores() == 0 &&
+                (gap || (store.NumStateGroups() > 0 && !node->HasCheckpointBoundaryInSubtree()))) {
+                dead.insert(node);
+            }
+            for (auto* child = node->first_child; child != nullptr; child = child->next_sibling) {
+                pending.push_back({child, gap});
+            }
+        }
+        std::vector<HostCopyVictim> result;
+        std::vector<HostCopyVictim> device_states;
+        std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> seen;
+        for (const auto& group : store.Groups()) {
+            group.Index().ForEachEntry(host, [&](const CacheKey& key, const auto& entry) {
+                if (entry.pinned || seen.contains(entry.location) || key.namespace_id != kDefaultCacheNamespaceId)
+                    return;
+                const auto* node = store.Boundaries().Find(key.content_hash);
+                const bool is_dead = node != nullptr && dead.contains(node);
+                if (!is_dead && (!store.GroupIsState(group.Id()) || !group.Index().Contains(store.DevicePool(), key)))
+                    return;
+                HostCopyVictim copy{entry.metadata.eviction.last_access_epoch, {{group.Id(), entry.location}}};
+                bool covered = true;
+                if (store.GroupIsState(group.Id())) {
+                    store.ForEachBoundaryKey(key, 0, [&](std::size_t g, const CacheKey& sibling) {
+                        if (g == group.Id() || !store.GroupIsState(g)) return;
+                        const auto other = store.Groups()[g].Index().Inspect(host, sibling);
+                        if (!other || other->pinned) return;
+                        covered =
+                            covered && (is_dead || store.Groups()[g].Index().Contains(store.DevicePool(), sibling));
+                        copy.members.emplace_back(static_cast<std::uint32_t>(g), other->location);
+                        copy.epoch = std::max(copy.epoch, other->metadata.eviction.last_access_epoch);
+                    });
+                }
+                if (!covered) return;
+                for (const auto& [g, loc] : copy.members) seen.insert(loc);
+                (is_dead ? result : device_states).push_back(std::move(copy));
+            });
+        }
+        std::ranges::sort(result, eager_older);
+        std::ranges::sort(device_states, eager_older);
+        for (auto& copy : device_states) result.push_back(std::move(copy));
+        VisitHostKvDuplicateCandidates(store, [&](const HostKvDuplicateCandidate& copy) {
+            if (seen.insert(copy.location).second) result.push_back({0, {{copy.group_id, copy.location}}});
+            return true;
+        });
+        for (auto& copy : eager_disk_clean()) {
+            std::erase_if(copy.members, [&](const auto& member) { return seen.contains(member.second); });
+            if (!copy.members.empty()) result.push_back(std::move(copy));
+        }
+        return result;
+    };
+
+    const auto got_all = HostCopiesBeforeDirty(store);
+    const auto exp_all = eager_all();
+    ASSERT_EQ(got_all.size(), exp_all.size());
+    for (std::size_t i = 0; i < exp_all.size(); ++i) {
+        EXPECT_EQ(got_all[i].epoch, exp_all[i].epoch) << "victim index " << i;
+        EXPECT_EQ(got_all[i].members, exp_all[i].members) << "victim index " << i;
+    }
+
+    const auto got_disk = DiskCleanHostCopies(store);
+    const auto exp_disk = eager_disk_clean();
+    ASSERT_EQ(got_disk.size(), exp_disk.size());
+    for (std::size_t i = 0; i < exp_disk.size(); ++i) {
+        EXPECT_EQ(got_disk[i].epoch, exp_disk[i].epoch) << "disk-clean index " << i;
+        EXPECT_EQ(got_disk[i].members, exp_disk[i].members) << "disk-clean index " << i;
+    }
+}
+
+TEST(DiskTierTest, CleanReserveStatusTracksHostPinsAndDiskInvalidationInO1) {
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 8;
+    limits.max_write_host_blocks = 8;
+    limits.max_blocks_per_operation = 8;
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/16, limits, /*host_parents=*/3);
+
+    // 2-page prompt fills all 3 Host parents (2 Full KV + 1 State) and is copied to Disk.
+    const auto keys = cache.OnHostOnly(Prompt(2, 700));
+    ASSERT_EQ(keys.size(), 3u);  // P0.KV, P1.KV, P1.State
+    CopyToDisk(cache, keys);
+    ASSERT_EQ(cache.host.NumEmptyLcmBlocks(), 0);
+    EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
+
+    // Pinning ancestor P0.KV via Find() makes P0's parent dirty (stopping climb
+    // below P0 so P1.KV and P1.State remain independently clean: 2/3 parents).
+    {
+        CacheBlockRef pin = cache.coordinator.Store().Groups()[0].Index().Find(cache.host, keys[0]);
+        ASSERT_TRUE(pin);
+        EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
+        EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/2).meets_target);
+    }
+    // Dropping `pin` fires host_pin_observer and restores clean reserve immediately.
+    EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
+
+    // Pinning leaf P1.KV via AcquireCleaningSource() blocks P0's subtree as
+    // well as P1.KV and P1.State (0/3 clean parents).
+    {
+        auto src = cache.coordinator.Store().Groups()[0].Index().AcquireCleaningSource(cache.host, keys[1]);
+        ASSERT_TRUE(src);
+        EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
+    }
+    EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
+
+    // Bulk Disk invalidation clears disk_common_by_parent and DiskHostPairs().
+    cache.coordinator.Disk().InvalidateAll();
+    EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
 }
 
 }  // namespace

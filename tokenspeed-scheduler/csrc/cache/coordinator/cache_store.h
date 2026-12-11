@@ -283,6 +283,12 @@ public:
     // group, including State; replayable groups publish no entries.
     enum class BoundaryResidency { kNone, kPartial, kComplete };
     BoundaryResidency DeviceBoundaryResidency(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // O(1) equivalent of `DeviceBoundaryResidency(...) == kComplete` when the
+    // caller already holds `node`.
+    bool DeviceBoundaryComplete(const BoundaryTree::Node& node) const {
+        const std::int32_t cached = node.Entries(BoundaryTree::kDevice);
+        return cached > 0 && cached == NumBoundaryKeys(node.tail_tokens);
+    }
     // The pool of a tier.
     template <CacheTier Tier>
     const BlockPool& TierPool() const {
