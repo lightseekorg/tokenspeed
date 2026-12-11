@@ -450,6 +450,52 @@ def test_kda_prefill_stores_state_checkpoints(lengths, every, slow_decay) -> Non
     assert row == checkpoints.states.shape[0]
 
 
+@pytest.mark.skipif(
+    not is_cdna4(), reason="gfx950 uses full-width time-group summaries"
+)
+def test_kda_prefill_wide_summary_with_partial_chunks_matches_head_slices() -> None:
+    # The TP4-shaped capacity groups value and transfer rows in one summary
+    # block. Two-head slices use separate blocks for those rows. Each sequence
+    # has a partial last chunk and the second sequence follows the first in memory.
+    heads, every = 16, 1024
+    lengths = [8177, 15]
+    inputs = _inputs(lengths, heads, seed=67, slow_decay=False)
+    checkpoints = _checkpoint_plan(lengths, every, heads, torch.float32)
+    output, state = launch_kda_prefill(
+        **inputs,
+        lower_bound=-5.0,
+        capacity=_prefill.PrefillCapacity(sum(lengths), len(lengths)),
+        checkpoints=checkpoints,
+    )
+
+    expected_outputs, expected_states, expected_checkpoints = [], [], []
+    for start in range(0, heads, 2):
+        end = start + 2
+        part = dict(inputs)
+        for name in ("q", "k", "v", "g_raw", "beta_logits"):
+            part[name] = inputs[name][:, :, start:end]
+        for name in ("A_log", "dt_bias"):
+            part[name] = inputs[name][start:end]
+        part["initial_state"] = inputs["initial_state"][:, start:end]
+        slices = _checkpoint_plan(lengths, every, 2, torch.float32)
+        out, final_state = launch_kda_prefill(
+            **part, lower_bound=-5.0, capacity=None, checkpoints=slices
+        )
+        expected_outputs.append(out)
+        expected_states.append(final_state)
+        expected_checkpoints.append(slices.states)
+
+    torch.testing.assert_close(
+        output.float(), torch.cat(expected_outputs, dim=2).float(), atol=2e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        state, torch.cat(expected_states, dim=1), atol=4e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        checkpoints.states, torch.cat(expected_checkpoints, dim=1), atol=4e-3, rtol=2e-2
+    )
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 stores in-scan checkpoints")
 def test_kda_prefill_checkpoint_rows_past_int32_offsets() -> None:
     # Row r of head h starts at element (r * H + h) * V * K: past 2**31 from

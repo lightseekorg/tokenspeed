@@ -3350,6 +3350,9 @@ state layout of the decode pool.
   `[rows, H, V, K]` FP32 or BF16 buffer: the in-forward State checkpoints,
   without a second scan. A time-split walk stores from the group that walks
   the chunk. The returned output and final state are unchanged.
+- gfx950 stages transposed gated keys in chunk-major memory, with zero
+  values in a partial chunk past its live tokens. The time-group summary
+  stages U only for value rows and supplies zeros for its transfer rows.
 - Token, sequence, chunk, time-group and checkpoint counts are runtime
   values. Row blocks and warp counts come from a fixed menu.
 
