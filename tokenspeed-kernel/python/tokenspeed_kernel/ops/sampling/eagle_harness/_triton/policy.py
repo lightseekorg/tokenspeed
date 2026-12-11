@@ -818,7 +818,8 @@ def _policy_select_verify_kernel(
     The scores are those of ``t = top_scores[:bs, :verify_count]`` (fp32,
     unit column stride, at most ``RANK_MAX_ROWS`` rows and
     ``RANK_MAX_COLS`` columns): the prefix sums of its column means, or of
-    ``t`` flattened row-major for a flat round. Fixed summation order:
+    ``t`` flattened row-major for a flat round (``rows * cols <= 2048``, the
+    scan tile; a flat round is a single request's). Fixed summation order:
 
     * column means: torch's (ROCm) mean(dim=0) order, spelled out on
       ``triton_eagle_harness_policy_select_verify``: four accumulators per
