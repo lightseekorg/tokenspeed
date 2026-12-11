@@ -1114,7 +1114,13 @@ def _case_dsa_cute_dsl_deep_select():
 
     def run(scores):
         return deep_select.deepselect_topk(
-            scores, ends, topk, capacity=512, cluster_size=1
+            scores,
+            ends,
+            topk,
+            capacity=512,
+            cluster_size=1,
+            sorted_index=False,
+            return_values=True,
         )
 
     return real, run
@@ -1131,7 +1137,13 @@ def _case_dsa_cute_dsl_deep_select_cluster():
 
     def run(scores):
         return deep_select.deepselect_topk(
-            scores, ends, topk, capacity=512, cluster_size=2
+            scores,
+            ends,
+            topk,
+            capacity=512,
+            cluster_size=2,
+            sorted_index=False,
+            return_values=True,
         )
 
     return real, run

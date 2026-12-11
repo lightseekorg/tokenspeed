@@ -91,7 +91,13 @@ def test_underfilled_init_keeps_lower_scoring_candidates(
         scores[0, end - end % 2048 : end] = 2
     ends = torch.tensor([end], dtype=torch.int32, device="cuda")
     indices, values = compact_selector.deepselect_topk(
-        scores, ends, 2048, capacity=2048, cluster_size=1
+        scores,
+        ends,
+        2048,
+        capacity=2048,
+        cluster_size=1,
+        sorted_index=False,
+        return_values=True,
     )
     torch.cuda.synchronize()
     _check_row(scores[0], end, 2048, indices[0], values[0])
@@ -110,6 +116,8 @@ def test_underfilled_init_replays_with_new_ends(compact_selector):
             2048,
             capacity=2048,
             cluster_size=1,
+            sorted_index=False,
+            return_values=True,
             indices=indices,
             values=values,
         )
