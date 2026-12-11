@@ -61,7 +61,8 @@ following settings:
 - **Decode graphs**: with the 32-sequence limit, `--cudagraph-capture-sizes`
   captures one CUDA graph for each batch size from 1 to 32, so no decode batch
   is padded to a larger graph. The 64-request option adds only the 48 and 64
-  graphs, so batches of 33-63 requests are padded to the next of these.
+  graphs. Batches of 33-47 requests are padded to 48, and batches of 49-63
+  requests are padded to 64.
 - **Prefill-decode interval**: after a round that runs a prefill chunk,
   `--prefill-decode-interval` sets how many decode rounds run before the next
   prefill chunk. A longer interval gives running requests more tokens per
