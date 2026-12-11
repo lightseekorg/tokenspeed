@@ -79,8 +79,14 @@ class Mxfp4DownKernel:
         num_ab_stage: Stages of the operand ring (weights, their scales, FC1 rows).
         num_acc_stage: FP32 TMEM accumulators (``min(4, 448 // tile_n)``).
         mma_tiler: The (128, tile_n, 128) M x N x K tile of one stage.
+        cta_group: ``tcgen05.CtaGroup.ONE``: each CTA issues its own MMAs.
+        acc_dtype: ``Float32``, the TMEM accumulator type.
         epi_warps, mma_warp, tma_warp, threads: Warps 0-3 store, warp 4 issues
             MMAs, warp 5 loads; 192 threads per CTA.
+        tmem_alloc_barrier: Named barrier 1 over the epilogue and MMA warps
+            (160 threads), the TMEM allocator's barrier for retrieving the
+            allocated address.
+        epi_barrier: Named barrier 2 over the four epilogue warps (128 threads).
         sfb_rows_per_lane: FC1 scale rows each MMA-warp lane fills per stage.
         num_acc_tmem_cols, num_tmem_alloc_cols: TMEM columns of the
             accumulators and of the whole allocation (512).
