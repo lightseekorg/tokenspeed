@@ -890,6 +890,8 @@ _GROUP_TILE = gl.constexpr(64)
 _GROUP_HEADS = gl.constexpr(32)
 _GROUP_STAGES = gl.constexpr(2)
 _GROUP_SLOTS = {}
+_CAND_STAGES = gl.constexpr(3)
+_CAND_SLOTS = {}
 # A key's two lane-group head sums in one lane, key L in lane L.
 _GROUP_OUT = gl.constexpr(gl.BlockedLayout([2, 1], [1, 64], [1, 1], [0, 1]))
 # [lane group, n-tile, key]: lane 32 n + i, both lane groups in registers.
@@ -1860,39 +1862,83 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
 
 
 @gluon.jit
-def _candidate_ids(candidates, tile, end, layout: gl.constexpr):
-    columns = tile * _GROUP_TILE + gl.arange(0, _GROUP_TILE, layout=layout)
-    return gl.load(candidates + columns // 8, mask=tile < end, other=-1)
+def _pick3(k: gl.constexpr, a, b, c):
+    if k == 0:
+        return a
+    elif k == 1:
+        return b
+    else:
+        return c
 
 
 @gluon.jit
-def _candidate_rows(block, table_row, num_pages, vis, table_width, page_stride_bytes,layout: gl.constexpr):  # fmt: skip
-    columns = gl.arange(0, _GROUP_TILE, layout=layout)
-    logical = block.to(gl.int64) * 8 + columns % 8
-    live = (block >= 0) & (logical < vis)
-    page = gl.load(
-        table_row + gl.minimum(gl.maximum(logical // 64, 0), table_width - 1),
-        mask=live,
-        other=-1,
-    ).to(gl.int64)
-    live = live & (page >= 0) & (page < num_pages)
-    base = gl.where(live, page * page_stride_bytes, 0)
-    return base, gl.where(live, logical % 64, 0), live
+def _cand_blocks(cand_row, tile, end, rows):
+    # The block id of each LDS row of the tile (row R: block (R % 16) // 2). A
+    # tile past the CTA's run reads the last one again; it is never stored.
+    return gl.load(cand_row + gl.minimum(tile, end - 1) * 8 + (rows % 16) // 2)
 
 
 @gluon.jit
-def _candidate_keys(cache, base, row, dot_b: gl.constexpr, b_scale: gl.constexpr):
-    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(1, dot_b))[:, None]
-    key = gl.load(cache + (base + row * _PACKED_DIM)[None, :] + dims)
-    scale_base = gl.convert_layout(base, gl.SliceLayout(1, b_scale))
-    scale_row = gl.convert_layout(row, gl.SliceLayout(1, b_scale))
-    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, b_scale))[None, :]
-    key_scales = gl.load(
-        cache
-        + (scale_base + _GROUP_TILE * _PACKED_DIM + scale_row * _SCALE_DIM)[:, None]
-        + groups
+def _cand_lookup(table_row, table_width, vis, block, rows):
+    # LDS row R's page id and in-page row: key 2 (R // 16) + R % 2 of its
+    # block, or -1 if the block is invalid (it reads table entry 0) or the key
+    # is past the row's visible end.
+    ok = (block >= 0) & (block // 8 < table_width)
+    page = gl.load(table_row + gl.where(ok, block // 8, 0))
+    key = 2 * (rows // 16) + rows % 2
+    return page, gl.where(ok & (block * 8 + key < vis), (block % 8) * 8 + key, -1)
+
+
+@gluon.jit
+def _cand_base(page, within, num_pages, page_stride_bytes, row_bytes, plane_bytes):
+    # Byte offset of a key row; an invalid block or page reads page 0.
+    ok = (within >= 0) & (page >= 0) & (page < num_pages)
+    base = gl.where(ok, page, 0).to(gl.int64) * page_stride_bytes + plane_bytes
+    return base + gl.maximum(within, 0) * row_bytes, ok
+
+
+@gluon.jit
+def _cand_issue(cache, value_page, value_within, scale_page, scale_within, num_pages, page_stride_bytes, values, scales, value_layout: gl.constexpr, scale_layout: gl.constexpr):  # fmt: skip
+    # The tile's 64 key rows into an LDS stage. LDS row R holds the tile's key
+    # 8 ((R % 16) // 2) + 2 (R // 16) + R % 2: a lane's four 16-byte value
+    # copies then all read one block. Returns which scale rows are valid.
+    dims = gl.arange(0, _PACKED_DIM, layout=gl.SliceLayout(0, value_layout))[None, :]
+    value_base, _ = _cand_base(
+        value_page, value_within, num_pages, page_stride_bytes, _PACKED_DIM, 0
     )
-    return key, key_scales
+    cdna4_async_copy.global_load_to_shared(values, cache + value_base[:, None] + dims)
+    groups = gl.arange(0, _SCALE_DIM, layout=gl.SliceLayout(0, scale_layout))[None, :]
+    scale_base, ok = _cand_base(
+        scale_page, scale_within, num_pages, page_stride_bytes, _SCALE_DIM,
+        _GROUP_TILE * _PACKED_DIM,
+    )  # fmt: skip
+    cdna4_async_copy.global_load_to_shared(scales, cache + scale_base[:, None] + groups)
+    cdna4_async_copy.commit_group()
+    return ok
+
+
+@gluon.jit
+def _cand_score(stage_values, stage_scales, qa, sa, qb, sb, w, mfma: gl.constexpr, dot_b: gl.constexpr, b_item: gl.constexpr):  # fmt: skip
+    # The tile's 64 logits (lane L: key L): n-tile 1's MFMAs under n-tile 0's
+    # head sum.
+    half: gl.constexpr = _GROUP_TILE // 2
+    k00 = stage_values.slice(0, half, dim=0).slice(0, _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+    ks00 = stage_scales.slice(0, half, dim=0).slice(0, _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+    k01 = stage_values.slice(0, half, dim=0).slice(_PACKED_DIM // 2, _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+    ks01 = stage_scales.slice(0, half, dim=0).slice(_SCALE_DIM // 2, _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+    k10 = stage_values.slice(half, half, dim=0).slice(0, _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+    ks10 = stage_scales.slice(half, half, dim=0).slice(0, _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+    k11 = stage_values.slice(half, half, dim=0).slice(_PACKED_DIM // 2, _PACKED_DIM // 2, dim=1).permute([1, 0]).load(dot_b)  # fmt: skip
+    ks11 = stage_scales.slice(half, half, dim=0).slice(_SCALE_DIM // 2, _SCALE_DIM // 2, dim=1).load(b_item)  # fmt: skip
+    zero = gl.zeros([_GROUP_HEADS, half], dtype=gl.float32, layout=mfma)
+    acc = _group_mma(qb, sb, k01, ks01, _group_mma(qa, sa, k00, ks00, zero))
+    acc, s_a = _group_step(acc, w, qa, sa, qb, sb, k10, ks10, k11, ks11, mfma)
+    gl.amd.hint.sched_barrier()
+    s_b = _group_second_half(acc, w, _group_first_half(acc, w))
+    x = gl.convert_layout(gl.permute(gl.join(s_a, s_b), [0, 2, 1]), _GROUP_JOIN)
+    return gl.convert_layout(
+        gl.reshape(gl.sum(x, axis=0), [_GROUP_TILE]), gl.SliceLayout(0, _GROUP_OUT)
+    )
 
 
 @gluon.jit(do_not_specialize=("rows", "table_stride", "cand_stride", "num_pages"))
@@ -1915,76 +1961,155 @@ def gluon_dsv41_index_candidates_gfx950(
     tiles,
     tiles_per_cta,
 ):
+    # One query row a CTA over a run of its candidate tiles (8 blocks of 8 keys).
+    # Keys are copied to LDS two tiles ahead; a tile's page ids are read two
+    # tiles before its copy and its block ids two tiles before that, so the
+    # in-order vmcnt has passed them when they are used.
     row = gl.program_id(0)
     start = gl.program_id(1) * tiles_per_cta
     end = gl.minimum(start + tiles_per_cta, tiles)
-    if start >= end:
-        return
     layouts: gl.constexpr = _group_layouts()
     mfma: gl.constexpr = layouts[0]
     dot_a: gl.constexpr = layouts[1]
     dot_b: gl.constexpr = layouts[2]
-    a_scale: gl.constexpr = layouts[3]
-    b_scale: gl.constexpr = layouts[4]
-    col: gl.constexpr = gl.SliceLayout(0, dot_b)
-    vis = gl.minimum(
-        gl.maximum(gl.load(visible + row).to(gl.int64), 0), table_width * 64
+    a_half: gl.constexpr = layouts[5]
+    b_item: gl.constexpr = layouts[7]
+    vis = gl.minimum(gl.maximum(gl.load(visible + row), 0), table_width * 64)
+    w = _group_weight(weights, row, mfma)
+    qa, sa = _group_row_half(q, q_scales, row, 0, dot_a, a_half)
+    qb, sb = _group_row_half(q, q_scales, row, 1, dot_a, a_half)
+    lanes = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, _GROUP_OUT))
+    value_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, 1], [1, 0])
+    scale_layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [1, 1], [1, 0])
+    ring_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    # Three stages, each its own allocation (shapes are powers of two).
+    values_0 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _PACKED_DIM], ring_layout
     )
-    query, query_scale, weight = _group_row(
-        q, q_scales, weights, row, mfma, dot_a, a_scale
+    values_1 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _PACKED_DIM], ring_layout
+    )
+    values_2 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _PACKED_DIM], ring_layout
+    )
+    scales_0 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _SCALE_DIM], ring_layout
+    )
+    scales_1 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _SCALE_DIM], ring_layout
+    )
+    scales_2 = gl.allocate_shared_memory(
+        gl.uint8, [_GROUP_TILE, _SCALE_DIM], ring_layout
     )
     table_row = page_table + row.to(gl.int64) * table_stride
     cand_row = candidates + row.to(gl.int64) * cand_stride
     out_row = logits + row.to(gl.int64) * logits_stride
-    columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, mfma))
-    block_0 = _candidate_ids(cand_row, start, end, col)
-    base_0, row_0, live_0 = _candidate_rows(
-        block_0, table_row, num_pages, vis, table_width, page_stride_bytes, col
-    )
-    key, key_scales = _candidate_keys(index_k_cache, base_0, row_0, dot_b, b_scale)
-    block_1 = _candidate_ids(cand_row, start + 1, end, col)
-    base_1, row_1, live_1 = _candidate_rows(
-        block_1, table_row, num_pages, vis, table_width, page_stride_bytes, col
-    )
-    block_2 = _candidate_ids(cand_row, start + 2, end, col)
-    for tile in range(start, end):
-        block_3 = _candidate_ids(cand_row, tile + 3, end, col)
-        base_2, row_2, live_2 = _candidate_rows(
-            block_2, table_row, num_pages, vis, table_width, page_stride_bytes, col
-        )
-        next_key, next_scales = _candidate_keys(
-            index_k_cache, base_1, row_1, dot_b, b_scale
-        )
-        heads = gl.amd.cdna4.mfma_scaled(
-            a=query, a_scale=query_scale, a_format="e2m1",
-            b=key, b_scale=key_scales, b_format="e2m1",
-            acc=gl.zeros([_GROUP_HEADS, _GROUP_TILE], dtype=gl.float32, layout=mfma),
+    count = end - start
+    if count > 0:
+        # Value rows (v) and scale rows (s; also the output lanes) of a tile:
+        # block ids b, page ids p, in-page rows r, logical rows g. Every loaded
+        # value is used exactly one pass (three stages) after its load, so the
+        # unrolled loop never moves a register a load still writes: blocks are
+        # read three tiles before their page ids, page ids three before the
+        # copy, and the copy two before the scores.
+        vr = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, value_layout))
+        sr = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(1, scale_layout))
+        # The prologue's loads in the loop's order (block ids, page ids, copies):
+        # the loop's waits are the tighter of its own and the prologue's.
+        bv5 = _cand_blocks(cand_row, start + 5, end, vr)
+        bs5 = _cand_blocks(cand_row, start + 5, end, sr)
+        bv6 = _cand_blocks(cand_row, start + 6, end, vr)
+        bs6 = _cand_blocks(cand_row, start + 6, end, sr)
+        bv7 = _cand_blocks(cand_row, start + 7, end, vr)
+        bs7 = _cand_blocks(cand_row, start + 7, end, sr)
+        gl.amd.hint.sched_barrier()
+        pv0, rv0 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start, end, vr), vr)  # fmt: skip
+        ps0, rs0 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start, end, sr), sr)  # fmt: skip
+        pv1, rv1 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 1, end, vr), vr)  # fmt: skip
+        ps1, rs1 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 1, end, sr), sr)  # fmt: skip
+        pv2, rv2 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 2, end, vr), vr)  # fmt: skip
+        ps2, rs2 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 2, end, sr), sr)  # fmt: skip
+        pv3, rv3 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 3, end, vr), vr)  # fmt: skip
+        ps3, rs3 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 3, end, sr), sr)  # fmt: skip
+        pv4, rv4 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 4, end, vr), vr)  # fmt: skip
+        ps4, rs4 = _cand_lookup(table_row, table_width, vis, _cand_blocks(cand_row, start + 4, end, sr), sr)  # fmt: skip
+        ok0 = _cand_issue(
+            index_k_cache, pv0, rv0, ps0, rs0, num_pages, page_stride_bytes,
+            values_0, scales_0, value_layout, scale_layout,
         )  # fmt: skip
-        scores = _group_wsum(heads, weight)
-        gl.amd.cdna4.buffer_store(
-            stored_value=gl.where(
-                gl.convert_layout(live_0, gl.SliceLayout(0, mfma)),
-                scores,
-                -float("inf"),
-            ),
-            ptr=out_row,
-            offsets=tile * _GROUP_TILE + columns,
-        )
-        key = next_key
-        key_scales = next_scales
-        live_0 = live_1
-        base_1 = base_2
-        row_1 = row_2
-        live_1 = live_2
-        block_2 = block_3
+        live0 = ok0
+        ok1 = _cand_issue(
+            index_k_cache, pv1, rv1, ps1, rs1, num_pages, page_stride_bytes,
+            values_1, scales_1, value_layout, scale_layout,
+        )  # fmt: skip
+        live1 = ok1
+        # Output lane L holds the logit of the tile's key 8 ((L % 16) // 2) +
+        # 2 (L // 16) + L % 2.
+        key = 8 * ((lanes % 16) // 2) + 2 * (lanes // 16) + lanes % 2
+        # Slots by stage instead of a rotation: stage k issues the copy off page
+        # slot k, refills it from block slot k, and refills that, so every loaded
+        # register is read one pass after its load and never moved.
+        for base in range(0, count, _CAND_STAGES):
+            # Every stage runs (no branch to merge in-flight registers at); a
+            # stage past the run stores nothing.
+            for stage in gl.static_range(_CAND_STAGES):
+                i = base + stage
+                if stage == 0:
+                    pv, rv, ps, rs, bv, bs = pv2, rv2, ps2, rs2, bv5, bs5
+                elif stage == 1:
+                    pv, rv, ps, rs, bv, bs = pv3, rv3, ps3, rs3, bv6, bs6
+                else:
+                    pv, rv, ps, rs, bv, bs = pv4, rv4, ps4, rs4, bv7, bs7
+                ok2 = _cand_issue(
+                    index_k_cache, pv, rv, ps, rs, num_pages, page_stride_bytes,
+                    _pick3((stage + 2) % _CAND_STAGES, values_0, values_1, values_2),
+                    _pick3((stage + 2) % _CAND_STAGES, scales_0, scales_1, scales_2),
+                    value_layout, scale_layout,
+                )  # fmt: skip
+                live2 = ok2
+                gl.amd.hint.sched_barrier()
+                pv, rv = _cand_lookup(table_row, table_width, vis, bv, vr)
+                ps, rs = _cand_lookup(table_row, table_width, vis, bs, sr)
+                gl.amd.hint.sched_barrier()
+                bv = _cand_blocks(cand_row, start + i + 8, end, vr)
+                bs = _cand_blocks(cand_row, start + i + 8, end, sr)
+                gl.amd.hint.sched_barrier()
+                if stage == 0:
+                    pv2, rv2, ps2, rs2, bv5, bs5 = pv, rv, ps, rs, bv, bs
+                elif stage == 1:
+                    pv3, rv3, ps3, rs3, bv6, bs6 = pv, rv, ps, rs, bv, bs
+                else:
+                    pv4, rv4, ps4, rs4, bv7, bs7 = pv, rv, ps, rs, bv, bs
+                cdna4_async_copy.wait_group(_CAND_STAGES - 1)
+                scores = _cand_score(
+                    _pick3(stage, values_0, values_1, values_2),
+                    _pick3(stage, scales_0, scales_1, scales_2),
+                    qa, sa, qb, sb, w, mfma, dot_b, b_item,
+                )  # fmt: skip
+                gl.amd.cdna4.buffer_store(
+                    stored_value=gl.where(
+                        gl.convert_layout(live0, lanes.type.layout),
+                        scores,
+                        -float("inf"),
+                    ),
+                    ptr=out_row,
+                    offsets=(start + i) * _GROUP_TILE + key,
+                    mask=(i < count) & (key >= 0),
+                )
+                live0 = live1
+                live1 = live2
+        cdna4_async_copy.wait_group(0)
 
 
 def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, logits):
     rows, width = logits.shape
-    tiles = triton.cdiv(width, 64)
-    splits = max(1, min(tiles, triton.cdiv(4096, rows)))
-    per = triton.cdiv(tiles, splits)
-    gluon_dsv41_index_candidates_gfx950[(rows, triton.cdiv(tiles, per))](
+    tiles = width // 64
+    device = logits.device
+    slots = _CAND_SLOTS.get(device, 3 * 4 * _cu_count(device))
+    splits = max(1, min(tiles, triton.cdiv(slots, rows)))
+    # A CTA runs whole passes of the three-stage loop.
+    per = triton.cdiv(triton.cdiv(tiles, splits), 3) * 3
+    kernel = gluon_dsv41_index_candidates_gfx950[(rows, triton.cdiv(tiles, per))](
         values,
         scales.view(torch.uint8),
         w,
@@ -2006,6 +2131,11 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
     )
+    if device not in _CAND_SLOTS:
+        # Resident waves a CU: by registers (512 a SIMD lane) and by LDS (160 KB).
+        waves = 4 * (512 // max(8, triton.cdiv(kernel.n_regs, 8) * 8))
+        waves = min(waves, 160 * 1024 // max(1, kernel.metadata.shared))
+        _CAND_SLOTS[device] = waves * _cu_count(device)
 
 
 def dsv41_index_logits_gfx950(
