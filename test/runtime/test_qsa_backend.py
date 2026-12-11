@@ -33,6 +33,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel.ops.attention.qsa import resolve_ppu_qsa_backend
 from tokenspeed_kernel.platform import ArchVersion
 
 from tokenspeed.runtime.configs.model_config import AttentionArch
@@ -72,6 +73,34 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
+
+
+@pytest.mark.parametrize(
+    "choice,dtype,name",
+    [
+        ("auto", torch.float8_e4m3fn, None),
+        ("tilelang", torch.float8_e4m3fn, "ppu_tilelang_sparse_qsa"),
+        ("fa3", torch.float8_e4m3fn, "ppu_flash_attention_qsa_fp8"),
+        ("fa3", torch.bfloat16, "ppu_flash_attention_qsa_bf16"),
+    ],
+)
+def test_qsa_backend_option(choice, dtype, name, monkeypatch):
+    import argparse
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    args = parser.parse_args(["--model-path", "unused", "--qsa-backend", choice])
+    env = "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION"
+    monkeypatch.delenv(env, raising=False)
+    assert resolve_ppu_qsa_backend(args.qsa_backend, dtype) == name
+    monkeypatch.setenv(env, "triton_qsa_sparse_attention")
+    if name is not None:
+        with pytest.raises(ValueError, match="conflicts"):
+            resolve_ppu_qsa_backend(args.qsa_backend, dtype)
+    else:
+        assert resolve_ppu_qsa_backend(args.qsa_backend, dtype) is None
 
 
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
@@ -130,6 +159,7 @@ def _qsa_config(*, max_bs: int, is_draft: bool, device: str) -> AttnConfig:
         components=(
             spec,
             QSAConfig(
+                backend="auto",
                 index_n_heads=4,
                 index_head_dim=128,
                 block_topk=512,

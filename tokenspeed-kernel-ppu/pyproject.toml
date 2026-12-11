@@ -9,7 +9,7 @@ description = "TokenSpeed kernels for T-HEAD PPU."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 dependencies = ["filelock"]
 
 [project.urls]
@@ -21,3 +21,4 @@ where = ["python"]
 
 [tool.setuptools.package-data]
 "tokenspeed_kernel_ppu.ops.attention.qsa" = ["native/*.cu", "native/*.cuh"]
+"tokenspeed_kernel_ppu.ops.attention.qsa.tilelang" = ["LICENSE"]

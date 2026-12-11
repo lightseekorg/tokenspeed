@@ -526,6 +526,7 @@ class ServerArgs:
     trust_remote_code: bool = False
     dtype: str = "auto"
     kv_cache_dtype: str = "auto"
+    qsa_backend: str = "auto"
     kv_cache_quant_method: str = "none"
     quantization: str | None = None
     quantization_param_path: nullable_str = None
@@ -3490,6 +3491,8 @@ class ServerArgs:
         import math
         import mmap
 
+        if self.qsa_backend != "auto" and not current_platform().is_ppu:
+            raise ValueError("Explicit --qsa-backend requires PPU")
         chunk_gib = self.kvstore_host_register_chunk_size
         if self.release_snapshot_on_sleep and (
             not self.retracting_role
@@ -4720,6 +4723,13 @@ class ServerArgs:
             '"nvfp4" stores packed E2M1 payloads with one E4M3 scale per 16 '
             "head_dim elements and requires Qwen4-Exp QSA attention. FlatKV "
             "stores the scales inline. The plane-based layout uses separate scales.",
+        )
+        parser.add_argument(
+            "--qsa-backend",
+            choices=("auto", "fa3", "tilelang"),
+            default=ServerArgs.qsa_backend,
+            help="PPU sparse attention implementation. Auto uses the kernel registry. "
+            "This option does not affect index scoring or block selection.",
         )
         parser.add_argument(
             "--kv-cache-quant-method",

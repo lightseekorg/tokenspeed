@@ -1,0 +1,6 @@
+The TileLang sparse attention kernels in
+tokenspeed_kernel_ppu/ops/attention/qsa/tilelang are adapted from SGLang.
+
+Copyright 2023-2024 SGLang Team
+Licensed under the Apache License, Version 2.0.
+See tokenspeed_kernel_ppu/ops/attention/qsa/tilelang/LICENSE for the full text.

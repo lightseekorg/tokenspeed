@@ -5,6 +5,59 @@ full-cache slots, and attends to those slots. The block selector takes an
 explicit `auto`, `stream`, or `logits` path. Backend selection and overrides
 preserve the requested path.
 
+## PPU sparse attention
+
+`--qsa-backend auto|fa3|tilelang` selects the attention kernel for both
+target and draft. Index precision and block selection are independent.
+An explicit choice must match any
+`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION` override.
+Unsupported layouts and build errors then surface directly.
+
+### FlashAttention
+
+The SDK provider supports 256-wide heads, 1–32 query heads per KV head,
+and BF16 or FP8 E4M3 caches. It accepts strided KV storage with a contiguous
+head dimension and 16-byte aligned base addresses and outer strides.
+It discards non-positive slots and returns zero for a row with no valid key.
+FP8 caches use scalar descales and unit-scale E4M3 queries. A compatible
+GQA prologue rounds Q through BF16 before storing E4M3, preserving the
+same bytes as a separate reader-side conversion.
+
+For small BF16 batches, splitting long sparse rows across more blocks
+increases parallelism. This can change softmax rounding while preserving
+the selected slots.
+
+### TileLang
+
+Automatic dispatch prefers TileLang for eligible unit-scale FP8 layouts.
+It uses FlashAttention for other layouts or if a TileLang kernel fails
+to build. Device execution errors propagate.
+
+Decode warmup uses the same selector and launch configurations as serving.
+It links each selected attention and preparation pair once per device while
+the compiled attention remains cached.
+
+Queries in a group share KV reads only within a request. A visibility mask
+preserves each query's causal tail and repeated slots.
+
+For larger FP8 verify batches, TileLang can group a request's queries
+to reuse overlapping KV reads. Grouping can change softmax rounding.
+The last split resets its counter for reuse on the same stream. Each
+captured graph owns its counters.
+
+### PPU block scoring and selection
+
+On PPU 1.5, the FP8 E4M3 logits kernel handles uniform runs of at least
+three queries per request with four 128-wide query heads, one key head and
+a page size divisible by 32. Each warp loads 32 keys once for up to four
+queries from the same request. Selection uses each row's own valid length.
+Shorter and ragged runs retain Triton scoring.
+
+The vectorized top-512 selector bins contiguous FP32 logits by their high
+bits and resolves the cutoff bin with the original FP32 scores. Strided
+inputs and large cutoff bins use exact selection over the valid columns.
+NaNs rank above finite scores. Ties can return different valid block IDs.
+
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native

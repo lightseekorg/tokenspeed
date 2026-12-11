@@ -2002,6 +2002,9 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
     monkeypatch: pytest.MonkeyPatch, cache_dtype: torch.dtype, mxfp8: bool
 ) -> None:
     backend = object.__new__(QSAAttnBackend)
+    backend._qsa_kernel_override = qsa_backend_module.resolve_ppu_qsa_backend(
+        "fa3", cache_dtype
+    )
     backend._metadata_capacity_rows = 32
     backend.is_mxfp8 = mxfp8
     k_cache = torch.empty((32, 1, 8), dtype=cache_dtype)
@@ -2037,6 +2040,11 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
     ((key_cache, value_cache, kwargs),) = calls
     assert key_cache is k_cache and value_cache is v_cache
     assert kwargs["metadata_capacity_rows"] == 32
+    assert kwargs["override"] == (
+        "ppu_flash_attention_qsa_fp8"
+        if cache_dtype == torch.float8_e4m3fn
+        else "ppu_flash_attention_qsa_bf16"
+    )
     unit = 1.0 if cache_dtype == torch.float8_e4m3fn else None
     assert kwargs["k_scale"] == unit and kwargs["v_scale"] == unit
 
