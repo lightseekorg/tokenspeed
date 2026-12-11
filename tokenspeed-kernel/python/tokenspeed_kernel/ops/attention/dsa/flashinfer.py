@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel.ops.attention.dsa._triton.lse import mask_empty_lse_rows
 from tokenspeed_kernel.ops.tuning import untuned
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -390,10 +391,8 @@ def _flashinfer_trtllm_dsa_impl(
         result = result[:, :num_heads]
     if lse is not None:
         # Rows with no local slots get LSE -inf, so DCP combines ignore their output.
-        lse = (
-            lse.reshape(num_tokens, kernel_heads)[:, :num_heads]
-            .masked_fill((seq_lens == 0)[:, None], -float("inf"))
-            .contiguous()
+        lse = mask_empty_lse_rows(
+            lse.reshape(num_tokens, kernel_heads), seq_lens, num_heads
         )
     if out is not None:
         if num_heads != kernel_heads:

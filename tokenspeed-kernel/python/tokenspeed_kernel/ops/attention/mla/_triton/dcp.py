@@ -567,3 +567,60 @@ def combine_dcp_attention_partials(
             enable_fp_fusion=False,
         )
     return output
+
+
+_ROW_BLOCK = 1024
+
+
+@triton.jit(
+    do_not_specialize=["tokens", "rank_stride"],
+    do_not_specialize_on_alignment=["src"],
+)
+def _token_major_rows_kernel(
+    src,
+    rank_stride,
+    out,
+    tokens,
+    WIDTH: tl.constexpr,
+    RANKS: tl.constexpr,
+    ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    rank = (col // WIDTH).to(tl.int64)
+    value = tl.load(
+        src + rank * rank_stride + token * WIDTH + col % WIDTH,
+        col < RANKS * WIDTH,
+        other=0,
+    )
+    tl.store(out + token * ROW + col, value, col < ROW)
+
+
+def token_major_rows(src: torch.Tensor, row: int) -> torch.Tensor:
+    """Lay every rank's rows side by side per token, zeros after, in one launch.
+
+    Args:
+        src: ``[ranks, tokens, width]`` rows, each rank's contiguous, at any
+            rank stride (a gather's rank planes).
+        row: Width of an output row, at least ``ranks * width``.
+
+    Returns:
+        A new contiguous ``[tokens, row]`` tensor of ``src``'s dtype: rank
+        ``r``'s row ``t`` at ``[t, r * width : (r + 1) * width]``, zeros after
+        ``ranks * width``.
+    """
+    ranks, tokens, width = src.shape
+    out = src.new_empty((tokens, row))
+    if tokens:
+        _token_major_rows_kernel[(tokens, triton.cdiv(row, _ROW_BLOCK))](
+            src,
+            src.stride(0),
+            out,
+            tokens,
+            WIDTH=width,
+            RANKS=ranks,
+            ROW=row,
+            BLOCK=_ROW_BLOCK,
+        )
+    return out
