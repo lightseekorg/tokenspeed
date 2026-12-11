@@ -543,7 +543,7 @@ each request's `query_group_size` rows consecutive;
 count among them, and the owned decode top-k (`select_owned_dsa_topk`) falls
 back to `dsa_index_candidates` where it refuses.
 
-On SM100-SM103 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
+On SM100-SM107 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
 KVP mode after the shared query quantization (`compile_candidates`):
 
 - The scorer scores every request whose last row sees more than `topk` keys
