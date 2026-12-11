@@ -1446,7 +1446,8 @@ def _mhc_shifted_tile(
         STORE_CACHE: Cache modifier of the residual stores.
 
     Returns:
-        The updated ``acc``, ``squares`` and ``collapse_squares``. The new
+        A tuple (acc, squares, collapse_squares) of the updated projection
+        accumulator and the two updated per-lane sums of squares. The new
         residual and the collapse are stored as a side effect.
     """
     # One K tile: post-mapping, BF16 stores, collapse, squared sums, and the
