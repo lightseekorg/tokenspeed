@@ -24,16 +24,13 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsv41._inputs import (
-    IndexQueryInput,
-    PreparedIndexQuery,
-)
+from tokenspeed_kernel.ops.attention.dsv41 import _inputs
+from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
     _index_topk_outputs,
     _mxfp4_index_rows,
-    _rotate_interleaved,
     _ue8m0_word,
     write_global_slots,
 )
@@ -105,7 +102,7 @@ def _pack_index_queries_padded(
         cosine = tl.load(CS + position * CS0 + pair[None, :], rotary, 1.0)
         sine = tl.load(CS + position * CS0 + 32 + pair[None, :], rotary, 0.0)
         odd = (d[None, :] & 1) != 0
-        rotated = _rotate_interleaved(x, partner, cosine, sine, odd)
+        rotated = dsv41_triton._rotate_interleaved(x, partner, cosine, sine, odd)
         x = tl.where((d >= 64)[None, :], rotated, x).to(tl.bfloat16).to(tl.float32)
     grouped = tl.reshape(x, (BLOCK_H, 4, 32))
     # Match cache_pack(index): multiplication by the rounded reciprocal of six.
@@ -182,7 +179,7 @@ def _gather_block_logits(
     visible,
     lens,
     out,
-    live,
+    live_widths,
     logits_stride,
     blocks_stride,
     out_stride,
@@ -204,7 +201,7 @@ def _gather_block_logits(
         visible: Visible key count of each row, [queries].
         lens: Selected blocks of each row, [queries].
         out: FP32 destination, [queries, num_blocks * 8], fully overwritten.
-        live: Int32 destination, [queries]; row q receives the columns that
+        live_widths: Int32 destination, [queries]; row q receives the columns that
             can be finite, 8 for each of its lens[q] selected blocks.
         logits_stride, blocks_stride, out_stride: Row strides, in elements.
         num_blocks: Block slots of a row.
@@ -214,7 +211,7 @@ def _gather_block_logits(
     query = tl.program_id(0).to(tl.int64)
     if tl.program_id(1) == 0:
         selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
-        tl.store(live + query, selected * 8)
+        tl.store(live_widths + query, selected * 8)
     slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
     in_range = slots < num_blocks
     block = tl.load(blocks + query * blocks_stride + slots, mask=in_range, other=-1).to(
@@ -336,7 +333,7 @@ def run_dsv41_csa2_index_topk(
     ):
         request_ids = index_metadata.source.tensors[2]
     # An IndexQueryInput's RoPE and weight scale are applied by the query pack.
-    rope = index_q if isinstance(index_q, IndexQueryInput) else None
+    rope = index_q if isinstance(index_q, _inputs.IndexQueryInput) else None
     if rope is not None:
         index_q = rope.values
     out = _index_topk_outputs(
@@ -391,7 +388,7 @@ def run_dsv41_csa2_index_topk(
         budget = _LOGITS_BUDGET_BYTES
         query_chunk_size = min(query_chunk_size, _QUERY_CHUNK_CAP)
     make_blocks = bool(candidate_topk)
-    if isinstance(index_q, PreparedIndexQuery):
+    if isinstance(index_q, _inputs.PreparedIndexQuery):
         # The caller packed every query, with FP32 scaled head weights.
         if weights.dtype != torch.float32:
             raise ValueError("Prepared index queries need FP32 head weights")
@@ -496,7 +493,7 @@ def run_dsv41_csa2_index_topk(
                     dtype=torch.float32,
                     device=logits.device,
                 )
-                live = torch.empty(
+                live_widths = torch.empty(
                     query_end - query_begin, dtype=torch.int32, device=logits.device
                 )
                 _gather_block_logits[
@@ -507,7 +504,7 @@ def run_dsv41_csa2_index_topk(
                     tile_visible,
                     block_lens[output_begin:output_end],
                     compact,
-                    live,
+                    live_widths,
                     logits.stride(0),
                     blocks.stride(0),
                     compact.stride(0),
@@ -519,7 +516,7 @@ def run_dsv41_csa2_index_topk(
                 select_rows(
                     compact,
                     blocks,
-                    live,
+                    live_widths,
                     int(topk),
                     row_out[output_begin:output_end],
                     row_lens[output_begin:output_end],

@@ -1521,8 +1521,10 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
     groups = triton.cdiv(rows, _GROUP_ROWS)
     tiles = triton.cdiv(width, 64)
     splits = max(1, min(tiles, triton.cdiv(_group_slots(logits.device), groups)))
-    per = triton.cdiv(tiles, splits)
-    kernel = gluon_dsv41_index_grouped_gfx950[(groups, triton.cdiv(tiles, per))](
+    tiles_per_cta = triton.cdiv(tiles, splits)
+    kernel = gluon_dsv41_index_grouped_gfx950[
+        (groups, triton.cdiv(tiles, tiles_per_cta))
+    ](
         values,
         scales.view(torch.uint8),
         w,
@@ -1538,7 +1540,7 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         int(cache_2d.stride(0)),
         int(cache_2d.shape[0]),
         width,
-        per,
+        tiles_per_cta,
         num_warps=1,
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
@@ -1865,10 +1867,12 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
     # A CTA runs whole passes of the three-stage loop. With work for two rounds
     # of runs of three passes, runs are capped there: short CTAs keep every CU
     # busy to the end.
-    per = triton.cdiv(triton.cdiv(tiles, splits), 3) * 3
+    tiles_per_cta = triton.cdiv(triton.cdiv(tiles, splits), 3) * 3
     if rows * tiles >= 2 * 9 * slots:
-        per = min(per, 9)
-    kernel = gluon_dsv41_index_candidates_gfx950[(rows, triton.cdiv(tiles, per))](
+        tiles_per_cta = min(tiles_per_cta, 9)
+    kernel = gluon_dsv41_index_candidates_gfx950[
+        (rows, triton.cdiv(tiles, tiles_per_cta))
+    ](
         values,
         scales.view(torch.uint8),
         w,
@@ -1885,7 +1889,7 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         int(cache_2d.stride(0)),
         int(cache_2d.shape[0]),
         tiles,
-        per,
+        tiles_per_cta,
         num_warps=1,
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
