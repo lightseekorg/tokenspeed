@@ -67,6 +67,9 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StreamError {
+    /// An engine output could not be decoded; pending replies cannot be trusted.
+    #[error("invalid engine output: {0}")]
+    Protocol(String),
     /// This client explicitly cancelled the stream. Engine resource
     /// retirement may still be in progress.
     #[error("the request was cancelled by this client")]

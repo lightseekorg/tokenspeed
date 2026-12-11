@@ -470,7 +470,7 @@ impl Shared {
         Ok(())
     }
 
-    fn dispatch(&self, batch: BatchTokenIDOutSlim) {
+    fn dispatch(&self, batch: BatchTokenIDOutSlim) -> std::result::Result<(), ts_wire::Error> {
         let slot = batch
             .engine_index
             .checked_sub(i64::from(self.first_engine_index))
@@ -495,13 +495,7 @@ impl Shared {
             ),
         }
 
-        let mut rows = match OutputChunk::from_batch(batch) {
-            Ok(rows) => rows,
-            Err(error) => {
-                warn!(%error, "dropping a malformed output batch");
-                return;
-            }
-        };
+        let mut rows = OutputChunk::from_batch(batch)?;
         // Keep discarded and unconsumed rows outside the map guard's
         // lifetime, including on unwind. Cancelled rows can own large arrays.
         let mut discarded = Vec::new();
@@ -532,6 +526,7 @@ impl Shared {
             }
         }
         drop(requests);
+        Ok(())
     }
 
     fn dispatch_control(&self, output: ControlOutput) {
@@ -1061,7 +1056,13 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
             }
         };
         match EngineOutput::from_frames(&message.into_vec()) {
-            Ok(EngineOutput::Batch(batch)) => shared.dispatch(*batch),
+            Ok(EngineOutput::Batch(batch)) => {
+                if let Err(error) = shared.dispatch(*batch) {
+                    warn!(%error, "invalid output batch closes the client");
+                    shared.close(StreamError::Protocol(error.to_string()));
+                    return;
+                }
+            }
             Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
             // This client sends no control calls.
             Ok(EngineOutput::ControlReply(reply)) => {
@@ -1075,7 +1076,11 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
                 shared.close(StreamError::EngineDead);
                 return;
             }
-            Err(error) => warn!(%error, "dropping a malformed output message"),
+            Err(error) => {
+                warn!(%error, "invalid engine output; closing the client");
+                shared.close(StreamError::Protocol(error.to_string()));
+                return;
+            }
         }
     }
 }
