@@ -228,7 +228,14 @@ std::vector<CacheKey> StorageTransferManager::RecordQueryHits(std::uint64_t id) 
     Ticket& ticket = operations_.at(id);
     std::vector<CacheKey> keys;
     for (std::size_t i = 0; i < ticket.success.size(); ++i) {
-        if (!ticket.success[i] || IsNegative(ticket.keys[i])) continue;
+        if (!ticket.success[i]) {
+            // The store does not hold the key (or could not say so): stop
+            // treating it as backed up, so a later write-back puts it again.
+            // Its slot in published_order_ ages out with the queue.
+            published_.erase(ticket.keys[i]);
+            continue;
+        }
+        if (IsNegative(ticket.keys[i])) continue;
         keys.push_back(ticket.keys[i]);
         query_hit_tokens_ += std::exchange(ticket.key_tokens[i], 0);
     }

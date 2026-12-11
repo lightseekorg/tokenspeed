@@ -8760,7 +8760,7 @@ protected:
         return puts;
     }
 
-    std::set<std::string> PutHashes(std::span<const StoragePutOperation> puts) {
+    static std::set<std::string> PutHashes(std::span<const StoragePutOperation> puts) {
         std::set<std::string> hashes;
         for (const auto& put : puts) {
             for (const auto& key : put.keys) hashes.insert(key.content_hash.ToString());
@@ -8804,11 +8804,20 @@ TEST_F(L3WriteBackSuite, WhatTheDeviceEvictsIsBackedUpOnceItsSegmentPublishes) {
     EXPECT_EQ(put_hashes.size(), puts.front().keys.size()) << "one PUT per evicted page";
 }
 
+TEST_F(L3WriteBackSuite, ExactPrefixReceiptsAreUnsupported) {
+    // A cached prompt reaches L3 only when the Device evicts it, so a router
+    // must not wait for a receipt.
+    EXPECT_FALSE(scheduler_->SharedPrefixStorageEnabled());
+    const RequestSpec prompt = Spec("prompt", /*num_pages=*/2, /*start=*/1);
+    EXPECT_EQ(
+        scheduler_->GetSharedPrefixPublication(prompt.tokens, static_cast<std::int32_t>(prompt.tokens.size())).status,
+        "unsupported");
+}
+
 TEST_F(L3WriteBackSuite, AnL3ReadRestoresAndIsNotBackedUpAgainWhenEvicted) {
     // No forward yet: the prompt waits for its L3 query.
     Tick(1, /*allow_forward=*/false);
     const RequestSpec hit = Spec("hit", /*num_pages=*/3, /*start=*/1);
-    const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(hit.tokens);
     Submit(hit);
     const std::vector<StorageQueryOperation> queries = StorageOpsOfKind<StorageQueryOperation>(PlanOnce());
     ASSERT_EQ(queries.size(), 1u);

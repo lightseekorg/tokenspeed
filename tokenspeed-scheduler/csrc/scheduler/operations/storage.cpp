@@ -67,7 +67,10 @@ bool Scheduler::SharedPrefixStorageEnabled() const {
         std::ranges::any_of(config_.cache_groups,
                             [](const auto& group) { return group.attn_kind == AttnKind::kState; }))
         return false;
-    return storage_transfers_ && coordinator_.Host().HasPool() && config_.role != Role::kD &&
+    // Exact-prefix receipts need what is cached on the Device to stream to
+    // Host and L3. Under write-back a cached prompt reaches L3 only when the
+    // Device evicts it, so a router waiting for its receipt would time out.
+    return storage_transfers_ && coordinator_.Host().HasPool() && config_.StreamsDeviceCacheToHost() &&
            !config_.disable_prefix_cache && storage_transfers_->Config().max_operations >= 2 &&
            storage_transfers_->Config().max_host_blocks >= 2;
 }

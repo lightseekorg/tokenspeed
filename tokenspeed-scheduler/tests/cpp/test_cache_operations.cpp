@@ -1714,6 +1714,27 @@ TEST_F(AsyncStorageTransactionTest, AllFailedQueryIsCompleteAndDuplicateResultsS
     EXPECT_EQ(storage.NumOperations(), 0u);
 }
 
+TEST_F(AsyncStorageTransactionTest, AQueryMissForgetsThatAKeyWasPublished) {
+    const auto keys = coordinator.Store().ExpandPrefixKeys(hashes);
+    StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), keys);
+    ASSERT_TRUE(read);
+    storage.TakeCommands();
+    storage.Complete(cache::StorageDone{read.OperationId(), {1, 1, 1}, true, {0, 0, 0}});
+    read.reset();
+    for (const auto& key : keys) EXPECT_TRUE(storage.WasPublished(key));
+
+    // The store has since dropped the first object: a query misses it.
+    StorageLease query = storage.StartQuery(std::vector<CacheKey>(keys.begin(), keys.end()), {2, 2, 2});
+    ASSERT_TRUE(query);
+    storage.TakeCommands();
+    storage.Complete(cache::StorageDone{query.OperationId(), {0, 1, 1}, true, {0, 0, 0}});
+    EXPECT_EQ(storage.RecordQueryHits(query.OperationId()).size(), 2u);
+    query.reset();
+    EXPECT_FALSE(storage.WasPublished(keys[0])) << "a write-back may back it up again";
+    EXPECT_TRUE(storage.WasPublished(keys[1]));
+    EXPECT_TRUE(storage.WasPublished(keys[2]));
+}
+
 TEST_F(AsyncStorageTransactionTest, RejectedReadDoesNotPoisonObjectsAndCanRetry) {
     StorageLease read = storage.StartRead(StoragePrompt(hashes, 2), coordinator.Store().ExpandPrefixKeys(hashes));
     storage.TakeCommands();
