@@ -867,19 +867,37 @@ def gluon_dsv41_selected_attention_gfx950(
             denominator += gl.exp2(sink * log2e - max_value)
             scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
             base = out + token_idx.to(tl.int64) * stride_o_t
-            rows = (score_heads * stride_o_h).to(gl.int32)[:, None]
+            row_offsets = (score_heads * stride_o_h).to(gl.int32)[:, None]
             _store_chunk(
-                acc0, scale, 0, base, rows, valid_heads, None, None, ROPE_DIM, mfma
+                acc0,
+                scale,
+                0,
+                base,
+                row_offsets,
+                valid_heads,
+                None,
+                None,
+                ROPE_DIM,
+                mfma,
             )
             _store_chunk(
-                acc1, scale, 1, base, rows, valid_heads, None, None, ROPE_DIM, mfma
+                acc1,
+                scale,
+                1,
+                base,
+                row_offsets,
+                valid_heads,
+                None,
+                None,
+                ROPE_DIM,
+                mfma,
             )
             _store_chunk(
                 acc2,
                 scale,
                 2,
                 base,
-                rows,
+                row_offsets,
                 valid_heads,
                 rope_cos2,
                 rope_sin2,
@@ -891,7 +909,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 scale,
                 3,
                 base,
-                rows,
+                row_offsets,
                 valid_heads,
                 rope_cos3,
                 rope_sin3,
@@ -911,11 +929,19 @@ def gluon_dsv41_selected_attention_gfx950(
             )
             one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
             base = part_acc + part_base * HEAD_DIM
-            rows = score_heads[:, None] * HEAD_DIM
-            _store_chunk(acc0, one, 0, base, rows, valid_heads, None, None, 0, mfma)
-            _store_chunk(acc1, one, 1, base, rows, valid_heads, None, None, 0, mfma)
-            _store_chunk(acc2, one, 2, base, rows, valid_heads, None, None, 0, mfma)
-            _store_chunk(acc3, one, 3, base, rows, valid_heads, None, None, 0, mfma)
+            row_offsets = score_heads[:, None] * HEAD_DIM
+            _store_chunk(
+                acc0, one, 0, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
+            _store_chunk(
+                acc1, one, 1, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
+            _store_chunk(
+                acc2, one, 2, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
+            _store_chunk(
+                acc3, one, 3, base, row_offsets, valid_heads, None, None, 0, mfma
+            )
 
 
 @gluon.jit
