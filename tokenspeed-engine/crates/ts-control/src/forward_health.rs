@@ -29,7 +29,7 @@ use ts_wire::{SamplingParams, TokenizedGenerateReqInput};
 
 use crate::{
     codec::{Reader, Writer},
-    health::{Health, HealthEpoch, ProbeIntent},
+    health::{Health, HealthEpoch, ProbeIntent, ProbeMode},
     ingress::{self, Admission, Admitted, IngressLimits},
     output::Role,
     relay::RelayError,
@@ -41,6 +41,7 @@ use crate::{
 pub(crate) enum Command {
     Start { id: u64, epoch: HealthEpoch },
     Cancel { id: u64 },
+    Liveness { id: u64, epoch: HealthEpoch },
 }
 
 pub(crate) fn encode(command: Option<Command>) -> Vec<u8> {
@@ -49,6 +50,11 @@ pub(crate) fn encode(command: Option<Command>) -> Vec<u8> {
         None => out.u8(0),
         Some(Command::Start { id, epoch }) => {
             out.u8(1);
+            out.u64(id);
+            out.u64(epoch);
+        }
+        Some(Command::Liveness { id, epoch }) => {
+            out.u8(3);
             out.u64(id);
             out.u64(epoch);
         }
@@ -69,6 +75,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Command>, RelayError> {
             epoch: reader.u64()?,
         })),
         2 => Some(Some(Command::Cancel { id: reader.u64()? })),
+        3 => Some(Some(Command::Liveness {
+            id: reader.u64()?,
+            epoch: reader.u64()?,
+        })),
         _ => None,
     })()
     .ok_or(RelayError::Truncated)?;
@@ -91,10 +101,19 @@ pub(crate) struct Probe {
     compute_observed: bool,
 }
 
+/// One synchronized idle round, with no scheduler admission or release fence.
+pub(crate) struct Liveness {
+    pub id: u64,
+    pub epoch: HealthEpoch,
+    pub completed: bool,
+    pub cancelled: bool,
+}
+
 /// One active probe per replica. Only the frontend owner holds an intent.
 pub(crate) struct ForwardHealth {
     pub health: Arc<Health>,
     pub active: Option<Probe>,
+    pub liveness: Option<Liveness>,
     intent: Option<ProbeIntent>,
     rank: usize,
     role: Role,
@@ -102,9 +121,15 @@ pub(crate) struct ForwardHealth {
 
 impl ForwardHealth {
     pub fn new(health: Arc<Health>, rank: usize, role: Role) -> Self {
+        health.set_probe_mode(if role == Role::Decode {
+            ProbeMode::Liveness
+        } else {
+            ProbeMode::Compute
+        });
         Self {
             health,
             active: None,
+            liveness: None,
             intent: None,
             rank,
             role,
@@ -113,13 +138,22 @@ impl ForwardHealth {
 
     /// Called only by the frontend owner, before the replica's normal relay.
     pub fn command(&mut self, business_in_flight: bool) -> Option<Command> {
-        if let Some(probe) = &self.active {
-            if !probe.cancelled
+        if let Some((id, cancelled)) = self
+            .active
+            .as_ref()
+            .map(|probe| (probe.id, probe.cancelled))
+            .or_else(|| {
+                self.liveness
+                    .as_ref()
+                    .map(|probe| (probe.id, probe.cancelled))
+            })
+        {
+            if !cancelled
                 && self
                     .intent
                     .is_some_and(|intent| self.health.probe_expired(intent))
             {
-                return Some(Command::Cancel { id: probe.id });
+                return Some(Command::Cancel { id });
             }
             return None;
         }
@@ -128,10 +162,40 @@ impl ForwardHealth {
         }
         let intent = self.health.claim_probe()?;
         self.intent = Some(intent);
-        Some(Command::Start {
-            id: intent.id,
-            epoch: intent.epoch,
+        let ProbeIntent { id, epoch, .. } = intent;
+        Some(if self.role == Role::Decode {
+            Command::Liveness { id, epoch }
+        } else {
+            Command::Start { id, epoch }
         })
+    }
+
+    pub fn begin_liveness(&mut self, id: u64, epoch: HealthEpoch) {
+        debug_assert!(self.active.is_none() && self.liveness.is_none());
+        self.liveness = Some(Liveness {
+            id,
+            epoch,
+            completed: false,
+            cancelled: false,
+        });
+    }
+
+    pub fn pending_liveness(&self) -> bool {
+        self.liveness
+            .as_ref()
+            .is_some_and(|probe| !probe.completed && !probe.cancelled)
+    }
+
+    pub fn complete_liveness(&mut self, completed_at: Instant) {
+        let probe = self
+            .liveness
+            .as_mut()
+            .expect("idle forward has a local intent");
+        probe.completed = true;
+        if let Some(intent) = self.intent {
+            self.health
+                .note_probe_compute_finished_at(intent, completed_at);
+        }
     }
 
     pub fn begin(&mut self, id: u64, epoch: HealthEpoch) {
@@ -195,9 +259,11 @@ impl ForwardHealth {
     /// A claim only owns resources. An unstarted request needs fresh permission
     /// in every scheduling round until the scheduler actually selects it.
     pub fn needs_start_permission(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|probe| probe.admission != 0 && !probe.cancelled && !probe.started)
+        self.pending_liveness()
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|probe| probe.admission != 0 && !probe.cancelled && !probe.started)
     }
 
     /// Called by the owner after every replica member reached the pre-plan
@@ -320,7 +386,7 @@ impl ForwardHealth {
         let completed = match self.role {
             Role::Plain => probe.prefill_completed && probe.decode_completed,
             Role::Prefill => probe.prefill_completed,
-            Role::Decode => probe.decode_completed,
+            Role::Decode => unreachable!("D liveness has no request rows"),
         };
         if completed && !probe.failed && !probe.compute_observed {
             probe.compute_observed = true;
@@ -350,13 +416,20 @@ impl ForwardHealth {
         if !all_retired {
             return;
         }
+        if let Some(probe) = self.liveness.take() {
+            if let Some(intent) = self.intent.take() {
+                self.health
+                    .retire_probe(intent, probe.completed && !probe.cancelled && !any_failed);
+            }
+            return;
+        }
         let Some(probe) = self.active.take() else {
             return;
         };
         let completed = match role {
             Role::Plain => probe.prefill_completed && probe.decode_completed,
             Role::Prefill => probe.prefill_completed,
-            Role::Decode => probe.decode_completed,
+            Role::Decode => unreachable!("D liveness has no request rows"),
         };
         let success = completed && !probe.failed && !any_failed;
         tracing::info!(rank = self.rank, role = ?self.role, probe_id = probe.id,
@@ -383,7 +456,7 @@ mod tests {
             let health = health.clone();
             async move { health.check_forward().await }
         });
-        let mut coordinator = ForwardHealth::new(health.clone(), 0, Role::Decode);
+        let mut coordinator = ForwardHealth::new(health.clone(), 0, Role::Prefill);
         let command = tokio::time::timeout(Duration::from_millis(200), async {
             loop {
                 if let Some(command) = coordinator.command(false) {
@@ -410,10 +483,10 @@ mod tests {
             RequestOrigin::Probe { id, epoch },
             true,
             false,
-            true,
+            false,
             completed_at,
         );
-        coordinator.finish(true, false, Role::Decode);
+        coordinator.finish(true, false, Role::Prefill);
         assert!(
             Instant::now() < deadline,
             "retirement must still be within the original check budget"

@@ -161,18 +161,10 @@ void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const Request
 }
 
 void submit_local_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec, LocalProbePlan plan) {
-    tokenspeed::LocalProbePlan local_plan;
-    switch (plan) {
-        case LocalProbePlan::Prefill:
-            local_plan = tokenspeed::LocalProbePlan::kPrefill;
-            break;
-        case LocalProbePlan::Decode:
-            local_plan = tokenspeed::LocalProbePlan::kDecode;
-            break;
-        default:
-            throw std::invalid_argument("invalid local probe plan");
+    if (plan != LocalProbePlan::Prefill) {
+        throw std::invalid_argument("invalid local probe plan");
     }
-    scheduler.SubmitLocalProbe(request_spec(spec), local_plan);
+    scheduler.SubmitLocalProbe(request_spec(spec), tokenspeed::LocalProbePlan::kPrefill);
 }
 
 namespace {
@@ -582,6 +574,14 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     snapshot.capacity_token_step = token_step;
     for (auto blocks : scheduler.AdmissionCapacityCurve(token_step)) snapshot.capacity_blocks.push_back(blocks);
     return snapshot;
+}
+
+std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.BusinessWaitingSize();
+}
+
+std::size_t business_running_size(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.BusinessRunningSize();
 }
 
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
@@ -996,12 +996,6 @@ rust::Vec<ForwardBatchView> optional_batch(const std::optional<tokenspeed::Forwa
 }
 
 }  // namespace
-
-rust::Vec<std::int32_t> plan_local_decode_initializations(const tokenspeed::ExecutionPlan& plan) {
-    rust::Vec<std::int32_t> out;
-    for (const auto slot : plan.local_decode_initializations) out.push_back(slot);
-    return out;
-}
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan) {
     rust::Vec<ForwardBatchView> out;

@@ -712,7 +712,6 @@ class DeviceHandle:
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
         remote_prefill = execution_plan.remote_prefill
-        local_decode_initializations = execution_plan.local_decode_initializations
         if (
             cache_ops
             or copies
@@ -721,7 +720,6 @@ class DeviceHandle:
             or fence is not None
             or retirement_id is not None
             or remote_prefill is not None
-            or local_decode_initializations
         ):
             # The round's tasks besides its forward run behind a pending
             # draft round.
@@ -806,9 +804,6 @@ class DeviceHandle:
             # pages this plan admitted (and may be zeroing). The slots are
             # prepared here; the pull follows the round's forward below.
             self._prepare_remote_prefill_slots(remote_prefill)
-
-        if local_decode_initializations:
-            executor.initialize_local_decode_slots(local_decode_initializations)
 
         if planned is not None:
             self._fence_l2_before_forward()
@@ -994,6 +989,15 @@ class DeviceHandle:
         self.settle()
         self._fence_l2_before_forward()
         self._executor.execute_idle_forward(dp_metadata)
+
+    def synchronize_idle_forward(self) -> None:
+        """Prove device progress after this replica's dispatched idle forward."""
+        executor = self._executor
+        stream = executor.execution_stream
+        with executor.device_module.stream(stream):
+            # Even an idle peer of a busy DP may have no local kernels.
+            torch.empty((), dtype=torch.int32, device=executor.device).fill_(1)
+        stream.synchronize()
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
         """Prepare a remote-prefill stream's slots, ahead of the round's

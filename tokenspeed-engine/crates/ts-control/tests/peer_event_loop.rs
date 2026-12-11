@@ -462,6 +462,10 @@ impl DataPlane for HookedDevice {
     fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
         Ok(())
     }
+    fn complete_idle_forward(&mut self) -> Result<std::time::Instant, DataPlaneError> {
+        Ok(std::time::Instant::now())
+    }
+
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {
         Ok(())
     }

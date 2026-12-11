@@ -123,6 +123,9 @@ enum Op {
         spec_candidates: Option<(i32, Vec<i32>)>,
         cache_slot: Option<i32>,
     },
+    CompleteIdleForward {
+        reply: mpsc::SyncSender<Result<Instant, String>>,
+    },
     IdleForward {
         dp: DpRound,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -200,6 +203,7 @@ impl Op {
             Op::Release(..) => "Op::Release",
             Op::Land { .. } => "Op::Land",
             Op::IdleForward { .. } => "Op::IdleForward",
+            Op::CompleteIdleForward { .. } => "Op::CompleteIdleForward",
             Op::CheckWeightUpdate { .. } => "Op::CheckWeightUpdate",
             Op::UpdateWeights { .. } => "Op::UpdateWeights",
             Op::CommitWeightUpdate { .. } => "Op::CommitWeightUpdate",
@@ -594,6 +598,10 @@ impl DataPlane for PythonDataPlane {
         })
     }
 
+    fn complete_idle_forward(&mut self) -> Result<Instant, DataPlaneError> {
+        self.ask(|reply| Op::CompleteIdleForward { reply })
+    }
+
     fn idle_forward(&mut self, dp: &DpRound) -> Result<(), DataPlaneError> {
         let _span = profile::span("DataPlane::idle_forward");
         let dp = dp.clone();
@@ -818,6 +826,9 @@ fn forward_loop(
                 | Op::ApplyExpertPlacement { reply, .. } => {
                     let _ = reply.send(Err(failure));
                 }
+                Op::CompleteIdleForward { reply } => {
+                    let _ = reply.send(Err(failure));
+                }
                 Op::CheckWeightUpdate { reply, .. }
                 | Op::CheckMemoryTransition { reply, .. }
                 | Op::UpdateWeights { reply, .. }
@@ -941,6 +952,7 @@ fn run(
                     dp.batch_sizes,
                     dp.num_extends,
                     dp.idle_forward,
+                    dp.liveness_probe,
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
@@ -1001,6 +1013,14 @@ fn run(
             plane
                 .call_method1("land", (spec_candidates, cache_slot))
                 .map_err(python)?;
+        }
+        Op::CompleteIdleForward { reply } => {
+            let completed = plane
+                .call_method0("complete_idle_forward")
+                .and_then(|result| Ok(result.extract::<Py<CompletionStamp>>()?))
+                .map(|stamp| stamp.borrow(py).completed_at)
+                .map_err(python);
+            answer(reply, completed)?;
         }
         Op::IdleForward { dp, reply } => {
             let ran = plane

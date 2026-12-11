@@ -376,6 +376,11 @@ impl Mesh {
         self.rank
     }
 
+    /// Number of ranks in the rendezvous, including this rank.
+    pub fn world_size(&self) -> usize {
+        self.peers.len()
+    }
+
     fn next_tag(&mut self, kind: u8, group: &Group) -> Tag {
         let sequence = self.sequences.entry(group.id).or_insert(0);
         *sequence += 1;

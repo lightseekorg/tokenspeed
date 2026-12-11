@@ -119,13 +119,11 @@ mod ffi {
         max_cached_prefix_tokens: i32,
     }
 
-    /// Preparation for an internal request that executes locally on a PD worker.
+    /// Preparation for an internal request that executes on a P worker.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum LocalProbePlan {
         /// Run the ordinary prefill path and retire locally.
         Prefill,
-        /// Admit empty history and consume one seed in ordinary decode/verify.
-        Decode,
     }
 
     /// The kind of a [`ForwardEvent`].
@@ -1146,6 +1144,8 @@ mod ffi {
             max_prefix_tokens: i32,
         ) -> Result<SharedPrefixPublication>;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
+        fn business_waiting_size(scheduler: &Scheduler) -> usize;
+        fn business_running_size(scheduler: &Scheduler) -> usize;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
@@ -1197,7 +1197,6 @@ mod ffi {
         ) -> Result<Vec<SharedL2ProxyBlockView>>;
 
         fn plan_forward_batches(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
-        fn plan_local_decode_initializations(plan: &ExecutionPlan) -> Vec<i32>;
         fn plan_completed_prompts(plan: &ExecutionPlan) -> Vec<String>;
         fn plan_needs_device(plan: &ExecutionPlan) -> bool;
         fn plan_has_pages_to_copy(plan: &ExecutionPlan) -> bool;
@@ -1445,7 +1444,7 @@ impl Scheduler {
         ffi::submit_requests(self.pinned(), specs)
     }
 
-    /// Submit a local PD probe through its dedicated preparation entry.
+    /// Submit a local probe on the P worker through its dedicated preparation entry.
     /// Ordinary request specs cannot select this origin.
     pub fn submit_local_probe(
         &mut self,
@@ -1678,6 +1677,17 @@ impl Scheduler {
     pub fn sizes(&self) -> SchedulerSizes {
         let _span = profile::span("Scheduler::sizes");
         ffi::sizes(self.get())
+    }
+
+    /// Waiting scheduler requests, excluding locally submitted P probes.
+    pub fn business_waiting_size(&self) -> usize {
+        ffi::business_waiting_size(self.get())
+    }
+
+    /// Running scheduler requests, excluding locally submitted P probes.
+    /// A P request waiting for its Decode destination is still running here.
+    pub fn business_running_size(&self) -> usize {
+        ffi::business_running_size(self.get())
     }
 
     /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
@@ -2133,11 +2143,6 @@ pub struct ExecutionPlan(cxx::UniquePtr<ffi::ExecutionPlan>);
 unsafe impl Send for ExecutionPlan {}
 
 impl ExecutionPlan {
-    /// Fresh local D slots to initialize after cache zero/copy, before forward.
-    pub fn local_decode_initializations(&self) -> Vec<i32> {
-        ffi::plan_local_decode_initializations(&self.0)
-    }
-
     /// The model batches, in plan order.
     pub fn forward_batches(&self) -> Vec<ForwardBatchView> {
         let _span = profile::span("ExecutionPlan::forward_batches");

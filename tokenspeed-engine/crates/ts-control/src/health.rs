@@ -82,7 +82,15 @@ struct Check {
     result: watch::Sender<Option<bool>>,
 }
 
+/// Which evidence an idle probe can supply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeMode {
+    Compute,
+    Liveness,
+}
+
 struct State {
+    mode: ProbeMode,
     snapshot: HealthSnapshot,
     /// Queue drain and heartbeats cannot clear a previously observed fault.
     fault_at: Option<Instant>,
@@ -109,6 +117,7 @@ impl Health {
         Self {
             timeout,
             state: Mutex::new(State {
+                mode: ProbeMode::Compute,
                 snapshot: HealthSnapshot {
                     lifecycle: HealthLifecycle::Starting,
                     epoch: 0,
@@ -122,6 +131,22 @@ impl Health {
                 check: None,
             }),
         }
+    }
+
+    /// Attached before the rank enters serving.
+    pub(crate) fn set_probe_mode(&self, mode: ProbeMode) {
+        self.state().mode = mode;
+    }
+
+    /// Each replica member validates its own progress clock. Only the owner
+    /// checks the caller's deadline.
+    pub(crate) fn liveness_available(&self, epoch: HealthEpoch) -> bool {
+        let mut state = self.state();
+        let now = Instant::now();
+        self.observe_deadlines(&mut state, now);
+        state.snapshot.epoch == epoch
+            && self.progress_current(&state, now)
+            && Self::recovered(&state)
     }
 
     /// Keeps headroom for the loop to publish its heartbeat while idle.
@@ -270,7 +295,9 @@ impl Health {
             let now = Instant::now();
             self.observe_deadlines(&mut state, now);
             self.expire(&mut state, now);
-            if !self.progress_current(&state, now) {
+            if !self.progress_current(&state, now)
+                || (state.mode == ProbeMode::Liveness && !Self::recovered(&state))
+            {
                 return false;
             }
             if let Some(check) = state.check.as_ref().filter(|check| {
@@ -343,7 +370,10 @@ impl Health {
         let now = Instant::now();
         self.observe_deadlines(&mut state, now);
         self.expire(&mut state, now);
-        if !self.progress_current(&state, now) || state.snapshot.no_progress_since.is_some() {
+        if !self.progress_current(&state, now)
+            || state.snapshot.no_progress_since.is_some()
+            || (state.mode == ProbeMode::Liveness && !Self::recovered(&state))
+        {
             return None;
         }
         let check = state.check.as_mut()?;
@@ -428,14 +458,20 @@ impl Health {
             && now < intent.deadline
             && check.result.borrow().is_none()
             && self.progress_current(&state, now)
-            && state.fault_at.is_none_or(|fault| computed > fault);
-        if success {
+            && match state.mode {
+                ProbeMode::Compute => state.fault_at.is_none_or(|fault| computed > fault),
+                ProbeMode::Liveness => check.compute_finished.is_some() && Self::recovered(&state),
+            };
+        if success && state.mode == ProbeMode::Compute {
             state.recovery_success = Some(
                 state
                     .recovery_success
                     .map_or(computed, |last| last.max(computed)),
             );
-        } else if state.snapshot.epoch == intent.epoch && check.result.borrow().is_none() {
+        } else if !success
+            && state.snapshot.epoch == intent.epoch
+            && check.result.borrow().is_none()
+        {
             Self::fault(&mut state, now);
         }
         check.result.send_replace(Some(success));
@@ -467,6 +503,9 @@ impl Health {
 
     fn fault(state: &mut State, at: Instant) {
         state.fault_at = Some(state.fault_at.map_or(at, |old| old.max(at)));
+        if state.mode == ProbeMode::Liveness {
+            Self::invalidate_check(state);
+        }
     }
 
     fn observe_deadlines(&self, state: &mut State, now: Instant) {
@@ -797,6 +836,81 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         panic!("health check did not publish a probe intent");
+    }
+
+    #[tokio::test]
+    async fn synchronized_liveness_leaves_business_and_recovery_evidence_unchanged() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        for _ in 0..2 {
+            let mut check = Box::pin(health.check_forward());
+            poll_pending(check.as_mut()).await;
+            let intent = health.claim_probe().unwrap();
+            health.note_probe_compute_finished_at(intent, Instant::now());
+            health.retire_probe(intent, true);
+            assert!(check.await);
+            assert_eq!(health.state().recovery_success, None);
+            assert_eq!(health.snapshot().last_business_success, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn liveness_fault_invalidates_joiners_and_requires_later_business() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        let mut second = Box::pin(health.check_forward());
+        poll_pending(second.as_mut()).await;
+        health.observe_work(Instant::now() - TIMEOUT * 2, true);
+        health.observe_work(Instant::now(), false);
+        assert!(!first.await);
+        assert!(!second.await);
+        health.note_probe_compute_finished_at(intent, Instant::now());
+        health.retire_probe(intent, true);
+        assert!(!health.check_forward().await);
+        assert!(health.state().check.is_none());
+        health.begin_maintenance();
+        let epoch = health.mark_serving(Instant::now());
+        assert!(!health.check_forward().await);
+        health.record_business_success(epoch, Instant::now());
+        assert!(health.check_forward().await);
+        // Age the business cache while keeping the loop current.
+        let business = health.state().recovery_success;
+        health.state().snapshot.last_business_success = Some(Instant::now() - TIMEOUT);
+        let mut next = Box::pin(health.check_forward());
+        poll_pending(next.as_mut()).await;
+        let replacement = health.claim_probe().unwrap();
+        health.note_probe_compute_finished_at(replacement, Instant::now());
+        health.retire_probe(replacement, true);
+        assert!(next.await);
+        assert_eq!(health.state().recovery_success, business);
+    }
+
+    #[tokio::test]
+    async fn liveness_requires_a_native_completion_and_current_generation() {
+        for failure in ["missing_stamp", "epoch", "fatal"] {
+            let health = active_health(TIMEOUT);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let mut check = Box::pin(health.check_forward());
+            poll_pending(check.as_mut()).await;
+            let intent = health.claim_probe().unwrap();
+            match failure {
+                "epoch" => {
+                    health.begin_maintenance();
+                    health.mark_serving(Instant::now());
+                }
+                "fatal" => health.mark_fatal(),
+                _ => {}
+            }
+            if failure != "missing_stamp" {
+                health.note_probe_compute_finished_at(intent, Instant::now());
+            }
+            health.retire_probe(intent, true);
+            assert!(!check.await, "{failure}");
+            assert_eq!(health.state().recovery_success, None);
+        }
     }
 
     #[tokio::test]

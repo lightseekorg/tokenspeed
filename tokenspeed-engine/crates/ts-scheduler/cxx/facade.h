@@ -116,6 +116,8 @@ SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& s
                                                   rust::Slice<const std::int32_t> input_ids,
                                                   std::int32_t max_prefix_tokens);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
+std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler);
+std::size_t business_running_size(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);
@@ -162,7 +164,6 @@ rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& sch
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler, rust::Slice<const SharedL2AnswerView> answers);
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan);
-rust::Vec<std::int32_t> plan_local_decode_initializations(const tokenspeed::ExecutionPlan& plan);
 rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& plan);
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan);
 bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan);

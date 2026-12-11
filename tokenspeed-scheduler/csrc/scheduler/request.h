@@ -49,7 +49,6 @@ public:
     Request(const RequestSpec& spec, std::int32_t prefix_granularity, LocalProbePlan plan);
 
     bool IsLocalPrefillProbe() const { return local_probe_plan_ == LocalProbePlan::kPrefill; }
-    bool IsLocalDecodeProbe() const { return local_probe_plan_ == LocalProbePlan::kDecode; }
 
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};
@@ -175,15 +174,13 @@ public:
         // saw, so the retraction exemption is judged against that budget and
         // not today's remainder.
         if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent> ||
-                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleRestoreEvent> ||
-                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleLocalDecodeEvent>) {
+                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleRestoreEvent>) {
             generated_tokens_at_admission_ = GeneratedTokens();
         }
         state_ = std::visit(
             [&event](auto&& state) -> fsm::State { return fsm::ToState(std::forward<Event>(event)(std::move(state))); },
             std::move(state_));
-        if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent> ||
-                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleLocalDecodeEvent>) {
+        if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent>) {
             forwardResources("first admission").req_pool_index.BindOwner(id_, admission_id_);
         }
     }

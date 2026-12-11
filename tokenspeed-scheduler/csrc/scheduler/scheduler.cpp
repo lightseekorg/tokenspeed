@@ -90,6 +90,16 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
                              config.short_prefill_aging);
 }
 
+bool isWaitingRequest(const Request& request) {
+    return request.IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
+           !request.AwaitsBootstrap();
+}
+
+bool isRunningRequest(const Request& request) {
+    return request.IsAnyOf<fsm::Prefilling, fsm::PrefillAwaitingResult, fsm::PrefillAwaitingDestination,
+                           fsm::PrefillDone, fsm::Decoding>();
+}
+
 }  // namespace
 
 Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
@@ -643,15 +653,11 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
 }
 
 void Scheduler::SubmitLocalProbe(const RequestSpec& spec, LocalProbePlan plan) {
-    if ((plan == LocalProbePlan::kPrefill && config_.role != Role::kP) ||
-        (plan == LocalProbePlan::kDecode && config_.role != Role::kD)) {
-        throw std::invalid_argument("local probe plan does not match scheduler role");
-    }
-    if (plan != LocalProbePlan::kPrefill && plan != LocalProbePlan::kDecode) {
+    if (plan != LocalProbePlan::kPrefill) {
         throw std::invalid_argument("invalid local probe plan");
     }
-    if (plan == LocalProbePlan::kDecode && spec.tokens.size() != 1) {
-        throw std::invalid_argument("a local decode probe requires exactly one seed token");
+    if (config_.role != Role::kP) {
+        throw std::invalid_argument("local probe plan does not match scheduler role");
     }
     submitRequests({spec}, plan);
 }
@@ -756,9 +762,13 @@ std::size_t Scheduler::BootstrappingSize() const {
 }
 
 std::size_t Scheduler::WaitingSize() const {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        requests_, [](const std::unique_ptr<Request>& request) { return isWaitingRequest(*request); }));
+}
+
+std::size_t Scheduler::BusinessWaitingSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
-               !request->AwaitsBootstrap();
+        return isWaitingRequest(*request) && !request->IsLocalPrefillProbe();
     }));
 }
 
@@ -802,9 +812,13 @@ std::size_t Scheduler::PrefillSize() const {
 }
 
 std::size_t Scheduler::RunningSize() const {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        requests_, [](const std::unique_ptr<Request>& request) { return isRunningRequest(*request); }));
+}
+
+std::size_t Scheduler::BusinessRunningSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Prefilling, fsm::PrefillAwaitingResult, fsm::PrefillAwaitingDestination,
-                                fsm::PrefillDone, fsm::Decoding>();
+        return isRunningRequest(*request) && !request->IsLocalPrefillProbe();
     }));
 }
 

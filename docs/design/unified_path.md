@@ -48,20 +48,24 @@ Adaptive DSpark confidence and verification feedback use the same admission
 identity, so a reused public RID cannot retain the previous admission’s
 predictions. Retraction preserves confidence for the restored admission.
 
-A D-local probe starts with one explicit seed token at position zero and no
-accepted history. The scheduler grants its ordinary request row, decode permit
-and cache pages and emits the request row once in
-ExecutionPlan.local_decode_initializations. After page copies and zeroing,
-before its first ordinary decode or verify, the device initializes only those
-request rows: zero valid cache lengths, reset runtime stop/candidate flags and
-proposal sentinels, and reseed token-derived history. Target and distinct
-draft backends discard old residency, request workspace and pending recurrent
-replay; Inkling clears remote hydration but keeps its ring, whose reads before
-position zero are masked. MTP clears its cross-round stash because its first
-decode reads it before writing it. Separate execution slots retain the normal
-fresh-slot reset. Sampling and admission-keyed drafter state keep their normal
-preparation. No remote-ready signal, global warmup or second forward path is
-involved.
+A D liveness check enters the existing idle forward with zero live requests
+and zero local tokens. When every rank is idle and padding is enabled,
+every participant selects the smallest positive decode bucket captured for
+the default sampler. This gives peers the same replay even when their last
+business batches used different sampler variants. The runner
+fills dummy inputs, supplies placeholder block tables for every cache group
+and queues a dummy grammar batch for the graph. The captured sampler and
+drafter collectives run with reserved slots and pages. No live request owns
+these rows. When a peer has a real batch, its ordinary DP graph or eager
+shape determines the idle forward.
+
+Disabling padding or lacking the default graph selects eager execution.
+After the target and draft zero-row forwards, every participant reduces
+one device scalar on the existing multi-rank device groups within the
+globally idle round. Each member completing a local probe writes a device
+scalar on its execution stream after the idle forward and synchronizes that
+stream. The same completion runs when another DP has real work. This path needs no
+request admission, slot initialization or request retirement fence.
 
 A retraction keeps the admission identity. A sampler snapshot records whether
 that admission prepared the slot: an image taken before the first local

@@ -96,7 +96,7 @@ bool OthersHoldPages(std::span<const std::unique_ptr<Request>> requests, const R
 }
 
 bool PdTransferInFlight(Role role, const Request& request) {
-    if (request.IsLocalPrefillProbe() || request.IsLocalDecodeProbe()) return false;
+    if (request.IsLocalPrefillProbe()) return false;
     switch (role) {
         case Role::kD:
             return request.IsAnyOf<fsm::RemotePrefilling, fsm::PdTransferring>();

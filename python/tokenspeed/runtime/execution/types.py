@@ -50,6 +50,8 @@ class DpForwardMetadata:
     all_decode_or_idle: bool
     all_extend: bool
     need_idle_forward: bool
+    liveness_probe: bool = False
+    liveness_groups: tuple[tuple[int, ...], ...] = ()
 
     @classmethod
     def from_ranks(
@@ -59,6 +61,8 @@ class DpForwardMetadata:
         global_batch_size: list[int],
         global_num_extends: list[int],
         need_idle_forward: bool,
+        liveness_probe: bool = False,
+        liveness_groups: tuple[tuple[int, ...], ...] = (),
     ) -> DpForwardMetadata:
         """The metadata from every rank's batch, in rank order.
 
@@ -67,7 +71,9 @@ class DpForwardMetadata:
             global_batch_size: Requests in each rank's batch; 0 for a rank
                 without model work.
             global_num_extends: Prefill rows in each rank's batch.
-            need_idle_forward: This rank has no batch while another has one.
+            need_idle_forward: This rank must participate without a local batch.
+            liveness_probe: All ranks are idle and participating in a liveness probe.
+            liveness_groups: Shared device groups taking part in an eager probe.
         """
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
@@ -94,6 +100,8 @@ class DpForwardMetadata:
                 mode == int(ForwardMode.EXTEND) for mode in global_forward_mode
             ),
             need_idle_forward=need_idle_forward,
+            liveness_probe=liveness_probe,
+            liveness_groups=liveness_groups,
         )
 
 

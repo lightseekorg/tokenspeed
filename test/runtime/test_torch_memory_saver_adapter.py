@@ -28,7 +28,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
-from unittest.mock import sentinel
+from unittest.mock import patch, sentinel
 
 import numpy as np
 import pytest
@@ -3011,6 +3011,90 @@ def test_dspark_adaptive_budget_buffers_survive_sleep_with_zero_ordinary_bytes()
             check=True,
             timeout=90,
         )
+
+
+def _check_idle_liveness_release_on_cuda() -> None:
+    from test.runtime.test_dp_local_cuda_graph import _runner
+
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.types import DpForwardMetadata
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("runtime_states"):
+        state = torch.zeros(1, device="cuda", dtype=torch.int32)
+    pointer = state.data_ptr()
+    stream = torch.cuda.Stream()
+    runner = _runner(local=False, capture_bs=[4], disable_padding=True)
+    runner.dp_size = 2
+    executor = SimpleNamespace(
+        device="cuda",
+        device_module=torch.cuda,
+        execution_stream=stream,
+        default_stream=torch.cuda.current_stream(),
+        input_buffers=SimpleNamespace(req_pool_indices_buf=state),
+        runtime_states=SimpleNamespace(valid_cache_lengths=None, vocab_size=8),
+        attn_backend=None,
+        token_to_kv_pool=None,
+        forward_step=runner,
+        model_runner=SimpleNamespace(forward=lambda *args, **kwargs: None),
+        _model_input_kwargs=lambda *args: {},
+        drafter=None,
+    )
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    ranks = (0, 1)
+    metadata = DpForwardMetadata.from_ranks(
+        global_num_tokens=[0, 0],
+        global_batch_size=[0, 0],
+        global_num_extends=[0, 0],
+        need_idle_forward=True,
+        liveness_probe=True,
+        liveness_groups=(ranks,),
+    )
+    device_group = object()
+
+    def reduce(marker, *, group):
+        # Stand in for the second GPU. Consume the real transient allocation
+        # on its execution stream and retain its value across release.
+        assert group is device_group
+        assert torch.cuda.current_stream() == stream
+        assert marker.is_cuda and marker.numel() == 1
+        state.add_(marker)
+
+    def probe():
+        ModelExecutor.execute_idle_forward(executor, metadata)
+        handle.synchronize_idle_forward()
+        assert stream.query()
+
+    with (
+        patch.object(
+            process_group_manager,
+            "get_device_process_group",
+            {ranks: device_group}.__getitem__,
+        ),
+        patch.object(torch.distributed, "all_reduce", reduce),
+    ):
+        for cycle in range(1, 4):
+            probe()
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            assert state.data_ptr() == pointer
+            assert state.item() == 2 * cycle - 1
+            probe()
+            assert state.item() == 2 * cycle
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_idle_liveness_release_resume_leaves_zero_ordinary_bytes():
+    _run_with_cuda_memory_saver(_check_idle_liveness_release_on_cuda)
 
 
 def _check_empty_slot_retirement_on_cuda() -> None:

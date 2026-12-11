@@ -1,13 +1,13 @@
 <?xml version='1.0' encoding='utf-8'?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1660" viewBox="0 0 1600 1660" role="img" aria-labelledby="title desc" font-family="Helvetica, Arial, sans-serif">
   <title id="title">DP-scoped forward health: evidence, idle probes and gateway aggregation</title>
-  <desc id="desc">The gateway adapter requires all expected DPs to pass. Each DP maintains independent health evidence, checks business progress, and runs a real local probe when idle without fresh evidence. P, D and combined probes share ordinary scheduling and all-member retirement. Deadlines run independently of the control loop; failures cannot recover from queue drain alone.</desc>
+  <desc id="desc">The gateway adapter requires all expected DPs to pass. Each DP tracks business progress independently. Plain and P use compute probes that can clear a progress fault. D synchronizes an idle forward across its replica members. An unresolved D fault requires a later business success or a process restart. The first caller sets the deadline.</desc>
   <rect x="0" y="0" width="1600" height="1660" rx="0" fill="#f4f7fb" stroke="#f4f7fb" stroke-width="1.4" />
   <text x="48" y="60" font-size="37" fill="#14263f" font-weight="700" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="48" dy="0">DP-scoped forward health</tspan>
   </text>
   <text x="48" y="99" font-size="21" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="48" dy="0">Business progress when active. Real model execution when idle.</tspan>
+    <tspan x="48" dy="0">Business progress when active. Compute or device liveness when idle.</tspan>
   </text>
   <rect x="1290" y="40" width="262" height="30" rx="15" fill="#e7edfb" stroke="#e7edfb" stroke-width="1.4" />
   <text x="1421.0" y="61" font-size="14" fill="#355cbd" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
@@ -121,11 +121,11 @@
   </text>
   <rect x="72" y="869" width="408" height="119" rx="12" fill="#fff9ed" stroke="#ecd6a2" stroke-width="1.4" />
   <text x="96" y="902" font-size="19" fill="#835b19" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">A drained queue is not recovery</tspan>
+    <tspan x="96" dy="0">Recovery after a progress fault</tspan>
   </text>
   <text x="96" y="932" font-size="17" fill="#7e6b47" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">After a fault: require new successful</tspan>
-    <tspan x="96" dy="25">compute; heartbeat alone is insufficient.</tspan>
+    <tspan x="96" dy="0">Plain / P: business or compute probe</tspan>
+    <tspan x="96" dy="25">D: business success or process restart</tspan>
   </text>
   <path d="M 480 745 L 514 745" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
   <rect x="526" y="644" width="1002" height="344" rx="12" fill="#ffffff" stroke="#dbe3ef" stroke-width="1.4" />
@@ -161,7 +161,7 @@
   </text>
   <line x1="550" y1="872" x2="1504" y2="872" stroke="#dbe3ef" stroke-width="1" />
   <text x="550" y="907" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="550" dy="0">Idle · no fresh evidence / recovery needed</tspan>
+    <tspan x="550" dy="0">Idle · stale evidence (D requires no unresolved fault)</tspan>
   </text>
   <rect x="1258" y="883" width="246" height="34" rx="8" fill="#fff3d8" stroke="#fff3d8" stroke-width="1.4" />
   <text x="1381" y="906" font-size="17" fill="#8b641d" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
@@ -176,7 +176,7 @@
     <tspan x="88" dy="0">03</tspan>
   </text>
   <text x="118" y="1091" font-size="23" fill="#14263f" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="118" dy="0">Idle probe through the ordinary execution path</tspan>
+    <tspan x="118" dy="0">Idle probes by role</tspan>
   </text>
   <text x="1528" y="1090" font-size="16" fill="#67788e" font-weight="400" text-anchor="end" font-family="Helvetica, Arial, sans-serif">
     <tspan x="1528" dy="0">No separate mock model · no PD KV transfer required</tspan>
@@ -197,7 +197,7 @@
   </text>
   <rect x="1008" y="1110" width="520" height="84" rx="12" fill="#edf2fc" stroke="#cbd9ee" stroke-width="1.4" />
   <text x="1028" y="1142" font-size="20" fill="#173862" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="1028" dy="0">Ordinary scheduler + data plane</tspan>
+    <tspan x="1028" dy="0">Round planning and device execution</tspan>
   </text>
   <text x="1028" y="1171" font-size="16" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="1028" dy="0">All required ranks join normal planning</tspan>
@@ -219,11 +219,11 @@
   <path d="M 789.0 1216 L 789.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
   <rect x="558" y="1234" width="462" height="120" rx="12" fill="#eaf6f2" stroke="#bfdfd1" stroke-width="1.4" />
   <text x="580" y="1268" font-size="21" fill="#247457" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="580" dy="0">D · local decode / verify</tspan>
+    <tspan x="580" dy="0">D · idle forward and stream sync</tspan>
   </text>
   <text x="580" y="1301" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="580" dy="0">Allocate slots / pages; zero-history seed</tspan>
-    <tspan x="580" dy="27">Initialize state; execute real decode</tspan>
+    <tspan x="580" dy="0">Padded graph or eager device all-reduce</tspan>
+    <tspan x="580" dy="27">Join collectives without a request or KV allocation</tspan>
   </text>
   <line x1="789.0" y1="1354" x2="789.0" y2="1372" stroke="#7c91ad" stroke-width="1" />
   <path d="M 1286.0 1216 L 1286.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
@@ -240,10 +240,10 @@
   <path d="M 800 1372 L 800 1390" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
   <rect x="72" y="1390" width="1456" height="72" rx="12" fill="#f7faff" stroke="#cbd9ee" stroke-width="1.4" />
   <text x="96" y="1419" font-size="13" fill="#52649a" font-weight="700" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">VALID COMPUTE + COMPLETE RETIREMENT</tspan>
+    <tspan x="96" dy="0">ALL REPLICA MEMBERS MUST CONFIRM</tspan>
   </text>
   <text x="96" y="1445" font-size="18" fill="#253c60" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">Every replica member: request released · no remaining output / scheduler / dispatched rows · FIFO release fence complete</tspan>
+    <tspan x="96" dy="0">Plain / P release the request and complete the FIFO fence. D synchronizes the idle forward on every TP/PP member.</tspan>
   </text>
   <path d="M 528 1462 L 528 1482" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
   <rect x="72" y="1482" width="914" height="64" rx="12" fill="#e3f5ed" stroke="#bfdfd1" stroke-width="1.4" />
@@ -261,7 +261,7 @@
     <tspan x="1026" dy="0">Keep claimed ownership until safe retirement.</tspan>
   </text>
   <text x="48" y="1614" font-size="17" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="48" dy="0">Detection scope: DP-level compute availability. No per-request watchdog, output-quality validation or end-to-end PD transport validation.</tspan>
+    <tspan x="48" dy="0">Coverage includes local business progress, Plain / P model computation and D device liveness. End-to-end PD transport is outside this check.</tspan>
   </text>
   <text x="48" y="1642" font-size="16" fill="#7b899d" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="48" dy="0">Shared collectives may couple DP execution. Independent health evidence does not guarantee independent forward progress.</tspan>

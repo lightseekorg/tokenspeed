@@ -289,6 +289,10 @@ impl DataPlane for InstantDevice {
         unreachable!("no PD in the benchmark")
     }
 
+    fn complete_idle_forward(&mut self) -> Result<std::time::Instant, DataPlaneError> {
+        Ok(std::time::Instant::now())
+    }
+
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {
         unreachable!("no attention DP in the benchmark")
     }

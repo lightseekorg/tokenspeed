@@ -1117,7 +1117,7 @@ impl OutputProcessor {
                 state.abort("AbortReq from client", false, None);
             }
         }
-        if self.role == Role::Decode && !state.origin.is_probe() {
+        if self.role == Role::Decode {
             // The prompt was computed on the prefill node.
             state.computed_length = state.prompt_len;
         }
@@ -2747,37 +2747,6 @@ mod tests {
         assert_eq!(metrics.request_seconds.len(), 1);
         assert_eq!(metrics.prefill_execution_samples.len(), 1);
         assert_eq!(metrics.prefill_execution_samples[0].1, 3);
-    }
-
-    #[test]
-    fn local_decode_probe_starts_at_zero_computed_history() {
-        use crate::request::RequestOrigin;
-        let mut p = OutputProcessor::new(
-            None,
-            1,
-            None,
-            Role::Decode,
-            false,
-            NO_FINISH_LOG,
-            true,
-            None,
-        );
-        let mut probe = RequestState::new(vec![0], 1, BTreeSet::new(), true, None, false);
-        probe.origin = RequestOrigin::Probe {
-            id: 1,
-            epoch: 1_u64,
-        };
-        register_state(&mut p, "probe".to_owned(), probe);
-        register(&mut p, "business", 3, 1, &[]);
-        assert_eq!(p.state("probe").unwrap().computed_length, 0);
-        assert_eq!(p.state("business").unwrap().computed_length, 3);
-        let committed = p
-            .commit(&batch(&[("probe", 1, 0, 1)], 0), None, &result(&[7], &[1]))
-            .unwrap();
-        assert_eq!(committed.successful_rows.len(), 1);
-        assert_eq!(committed.released, ["probe"]);
-        assert!(committed.outputs.is_empty());
-        assert_eq!(p.take_request_metrics().completion_tokens, 0);
     }
 
     #[test]

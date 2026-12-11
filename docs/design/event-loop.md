@@ -1987,64 +1987,82 @@ the backend receives that slot's readiness hook before its first decode.
 
 ## Serving health
 
-Serving health combines lifecycle, control-loop progress, local business
-compute and a replica-local forward check. Each DP owns its own evidence;
-the gateway requires every expected DP to pass. Starting, maintenance and
-Fatal states override all timestamps. A Fatal failure remains unavailable.
+Each DP owns its serving state, control heartbeat and business evidence. The
+gateway requires every expected DP to pass. Starting, maintenance and Fatal
+states take precedence. TOKENSPEED_HEALTH_TIMEOUT_MS sets one timeout for
+business evidence, busy progress, the control heartbeat and the entire idle
+check. The default is 10000 milliseconds.
 
-TOKENSPEED_HEALTH_TIMEOUT_MS configures one duration for business evidence
-freshness, busy no-progress age, control-loop age and the complete probe
-budget. The default is 10000 milliseconds. At the limit, busy work is
-unhealthy; an idle DP with expired or missing evidence requires a real
-probe, including admission, compute and complete retirement within that
-same duration.
+The first locally runnable business request starts the busy budget. A
+result awaiting completion still counts as work after removal from the
+in-flight queue. Only valid business completions, including middle prefill
+chunks, renew the budget. New arrivals, internal probes, cancelled or
+already-finished rows, numerically invalid results and DP padding cannot
+renew the budget.
+Remote-only PD waits and asynchronous grammar compilation leave a replica
+eligible for an idle check. Scheduler capacity pressure on a real local
+admission counts as busy. On P, business_work counts waiting requests by
+their scheduler state and excludes local prefill probes. A completed
+business prompt holding its row for transfer and a queued probe together
+leave the timer idle. A real request queued for local compute starts it.
 
-Business with local work must keep completing valid forwards within the
-configured timeout. The idle-to-busy transition starts its first budget;
-new arrivals and health queries never extend it. Work awaiting local
-admission counts, including a forward already removed from the in-flight
-queue while completion blocks. A remote-only PD wait is not local work.
-An admission held only by asynchronous grammar compilation is also not
-local work: once business evidence expires, health still requires a real
-probe. When compilation finishes, local admission starts the ordinary
-busy budget. Scheduler capacity pressure is not exempt from that budget.
+With no unresolved fault, fresh business evidence answers a check without
+extra compute. An idle replica with stale or missing evidence uses its
+role's probe.
 
-Fresh business evidence answers a check without adding work. An idle
-replica without fresh evidence admits a small internal request through its
-ordinary scheduler and data plane. P executes a local prefill without a
-transfer. D allocates local pages and slots, initializes a zero-history
-seed and performs a real decode or verify. A combined engine completes
-both prefill and decode, producing at least two tokens. P uses enough new
-query rows for every query shard and disables prefix reuse for the probe.
-These paths test local model execution, not PD transport.
+- **Plain and P** submit real internal requests. Plain runs ordinary prefill
+  and decode to produce at least two tokens. P runs chunked prefill with
+  prefix reuse disabled and enough new query rows for every query shard.
+  Both validate the forward results, including numerical errors reported
+  by nan_guard. A successful compute probe after an observed fault can
+  supply recovery evidence. Only business admissions renew business time.
+- **D** checks device liveness only while its previous faults are resolved.
+  The owner relays a liveness intent and its epoch to every TP/PP member.
+  This intent owns no request ID, output entry, scheduler row, decode permit
+  or KV pages. An unresolved fault makes the check return false immediately.
+  A later valid business commit with a completion time after the fault, or
+  a process restart, permits subsequent liveness checks.
 
-Business, startup and probe admissions have explicit internal provenance.
-Only valid rows from a current-generation business admission renew business
-time; internal probes never do. Cancellation, already-finished rows,
-numerical corruption, startup and DP padding do not qualify. Middle
-prefill chunks do. A failure followed by an empty queue is not recovery:
-the DP needs new successful compute after that failure, from business or a
-probe. Heartbeats alone cannot remove that requirement.
+In the attention-DP round, ranks gather their token counts, pending
+liveness flags and ability to participate. If every rank has zero tokens
+and can participate, one pending intent makes every rank run an idle
+forward. Without an attention-DP round, the replica supplies zero counts
+for every global rank so TP and MoE consumers can index their own rows.
+With graph padding enabled, every rank replays the smallest captured
+default decode bucket using reserved slots and dummy pages. Disabling
+padding or lacking that graph selects eager execution. After the zero-row
+target and draft forwards, every participant issues a one-element device
+all-reduce on each shared accelerator process group wholly inside the
+round. Groups run once in global rank-tuple order. An independently
+scheduled DP can probe only groups within its own replica.
 
-A maintenance round trip does not clear an observed fault. Rejected and
-no-op management requests preserve the serving generation and busy
-deadline. Attention-DP peers remain in maintenance until every rank's
-memory is resident, even when the local memory resume has completed.
-Queued memory or weight requests enter maintenance only after
-validation admits a real transition; an ongoing cache clear keeps that
-state while it yields. The native synchronization helper calls results.sync
-once and captures a process-local monotonic completion time immediately on
-success, before Python result formatting or native buffer extraction.
-CompletedForward retains that time through the commit queue and scheduling
-lock acquisition. Missing or invalid native stamps fail explicitly; a
-later delivery time never substitutes for completion time. Pipeline peers
-adopt the result with their own local completion time, without transmitting
-monotonic clocks across processes. Same-generation business, recovery and
-busy-progress times only move forward. Retirement reports accompany the
-replica relay only while a probe is active on every replica member.
-Business evidence retains its compute completion time; answering a pending
-check with success also requires its original deadline and current health
-conditions to hold at publication under the health state lock.
+When another DP has business tokens, the idle rank uses that batch's
+collective sequence and shape. A replica with its own batch runs the
+business forward.
+
+After dispatch, each member with a pending local intent writes a device
+scalar on the idle forward's execution stream, then synchronizes that
+stream on the same forward thread. This also proves device progress on
+a mixed DP round where the empty model path launches no local kernels.
+The native helper takes a process-local monotonic completion stamp as soon
+as synchronization succeeds. The replica relay requires completion
+from every TP/PP member and rejects any member failure. Each owner retires
+its own intent. D liveness success neither updates recovery evidence nor
+renews business time. A failed or expired check records a fault. Device and
+collective errors follow the normal Fatal path.
+
+For business and Plain/P compute forwards, the native helper synchronizes
+the result before Python formats it or Rust extracts its buffers.
+CompletedForward carries the original completion time through the commit
+queue and scheduling lock. A missing or invalid stamp fails the operation.
+Pipeline peers use their own local completion times. Same-generation
+business, recovery and busy-progress times only move forward.
+
+Rejected and no-op management requests preserve the serving generation and
+busy deadline. Memory and weight requests enter maintenance when validation
+admits a real transition. A cache clear keeps that state while it yields.
+Attention-DP peers remain in maintenance until every rank's memory is
+resident.
 
 The frontend I/O runtime handles check_health and typed CheckHealth
 asynchronously, so a blocked scheduling loop cannot block the deadline or
@@ -2068,19 +2086,19 @@ busy budget. Without that independent evidence, callers remain unavailable
 until the held work retires; they cannot start a replacement early. Original
 callers retain their check's terminal result.
 
-A probe retires only after every replica member confirms normal request
-release, absence from output and scheduler state, no dispatched rows and a
-completed FIFO release fence. Probe release uses a fence even when the
-model otherwise does not require replay retirement. A late completion
-cannot turn an expired check into success or validate a newer generation.
-Private routing keys remain reserved through retirement; frontend input
-cannot cancel or impersonate internal probe provenance.
+For Plain and P, every replica member must confirm normal request release,
+absence from output and scheduler state, no dispatched rows and completion
+of the FIFO release fence. The private routing key stays reserved until
+retirement. D requires all-member synchronization and carries no request
+release or retirement fence. When publishing success, the owner rechecks
+the original deadline, epoch, lifecycle and current progress under the
+health state lock. An intervening unresolved fault also rejects a D
+liveness result. Late completion cannot change an expired caller's result.
 
 Pause, memory release, reload and weight operations invalidate evidence
-before potentially blocking work. Completed restoration starts a new
-serving generation, which needs its own compute evidence. See
-[server configuration](../configuration/server.md#serving-health) for
-budgets and the separate SMG dependency boundary.
+before potentially blocking work. Restoration starts a new serving
+generation and preserves any unresolved fault. The timeout and gateway
+contract are described in the [serving health configuration](../configuration/observability.md#serving-health).
 
 ## Startup process ownership
 

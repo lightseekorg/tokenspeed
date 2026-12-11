@@ -44,7 +44,7 @@ namespace tokenspeed {
 
 void Scheduler::handleEvent(const pd::BootstrappedEvent& event) {
     Request* request = findRequest(event.request_id);
-    if (request != nullptr && !request->IsLocalPrefillProbe() && !request->IsLocalDecodeProbe() &&
+    if (request != nullptr && !request->IsLocalPrefillProbe() &&
         request->IsAnyOf<fsm::Bootstrapping, fsm::Prefetching>()) {
         request->Apply(fsm::BootstrappedEvent{});
     }

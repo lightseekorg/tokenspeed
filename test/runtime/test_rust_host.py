@@ -403,7 +403,10 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         )
         monkeypatch.setattr(
             "tokenspeed.runtime.engine.rust_host.pg_manager",
-            SimpleNamespace(get_process_group=lambda *a, **k: None),
+            SimpleNamespace(
+                get_process_group=lambda *a, **k: None,
+                liveness_groups=lambda participants: (),
+            ),
         )
 
 
@@ -1215,7 +1218,11 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+    handle: DeviceHandle,
+    *,
+    defer_recurrent_state=False,
+    epd_publisher=None,
+    liveness_groups=(),
 ) -> HostDataPlane:
     """A text-only, aggregated rank's data plane over ``handle``."""
     server_args = ServerArgs(model="x")
@@ -1235,6 +1242,7 @@ def _data_plane(
         max_encoder_tokens=None,
         attn_tp_cpu_group=None,
         epd_publisher=epd_publisher,
+        liveness_groups=liveness_groups,
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
@@ -1433,7 +1441,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     pending = plane.execute(
         _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], False),
+        ([3, 0], [1, 0], [1, 0], False, False),
         None,
         None,
         (None, 0),
@@ -1460,7 +1468,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert (
         plane.execute(
             _plan_with_one_request("r1"),
-            ([0, 6], [0, 2], [0, 0], True),
+            ([0, 6], [0, 2], [0, 0], True, False),
             None,
             None,
             None,
@@ -1691,3 +1699,64 @@ def test_reused_external_id_binds_the_new_admissions_stops(executor):
         scheduler.next_execution_plan()
         assert scheduler.request_token_size("reused") == -1
         plane.release(["reused"])
+
+
+@pytest.mark.parametrize("all_idle", [True, False])
+@pytest.mark.parametrize("ascend", [False, True])
+def test_liveness_stamp_waits_for_its_one_idle_forward(executor, all_idle, ascend):
+    from unittest.mock import Mock
+
+    from tokenspeed_engine._host import CompletionStamp
+
+    from tokenspeed.runtime.execution.ascend_memory_saver_device import (
+        AscendMemorySaverDeviceHandle,
+    )
+
+    class ActiveAscendPools:
+        """Stand in for the NPU allocator's resident weight and cache pools."""
+
+        def assert_active(self):
+            pass
+
+        def assert_cache_active(self):
+            pass
+
+    executor.model_runner = Mock(memory_saver_adapter=ActiveAscendPools())
+    handle_cls = AscendMemorySaverDeviceHandle if ascend else DeviceHandle
+    plane = _data_plane(
+        handle_cls(executor, fence_l2_transfers_before_forward=False),
+        liveness_groups=((0, 1),),
+    )
+    executor.execution_stream = _LandedCopy()
+    executor.device_module = Mock()
+    executor.device_module.stream.return_value = nullcontext()
+    dp = (
+        ([0, 0], [0, 0], [0, 0], True, True)
+        if all_idle
+        else ([0, 6], [0, 2], [0, 0], True, False)
+    )
+    plan = _scheduler(max_batch_size=4).next_execution_plan()
+    assert plane.execute(plan, dp, None, None, None, None) is None
+    assert executor.execution_stream.waits == 0
+    stamp = plane.complete_idle_forward()
+    assert isinstance(stamp, CompletionStamp)
+    assert executor.execution_stream.waits == 1
+    (metadata,) = executor.idle_forwards
+    assert metadata.liveness_probe is all_idle
+    assert metadata.liveness_groups == (((0, 1),) if all_idle else ())
+    assert metadata.global_num_tokens == dp[0]
+    assert executor.forwards == []
+
+
+def test_idle_completion_propagates_device_sync_failure(executor):
+    from unittest.mock import Mock
+
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    executor.execution_stream = Mock()
+    executor.device_module = Mock()
+    executor.device_module.stream.return_value = nullcontext()
+    executor.execution_stream.synchronize.side_effect = RuntimeError(
+        "device sync failed"
+    )
+    with pytest.raises(RuntimeError, match="device sync failed"):
+        plane.complete_idle_forward()

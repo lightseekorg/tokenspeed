@@ -99,37 +99,43 @@ ControlReplySlim.success. Typed CheckHealthReqInput returns
 CheckHealthReqOutput.success, preserving rid and http_worker_ipc. The
 transport handles these asynchronously on its independent I/O runtime.
 
-A serving DP requires a recent control heartbeat. Pending local business
-must also keep making valid forward progress within its timeout. Busy
-work is healthy before that limit and unhealthy once it reaches the
-limit; an internal probe cannot override it. Timing starts when an idle
-DP receives business work and resets only on valid business forward
-progress. New arrivals do not reset that budget, and earlier idle time
-does not count against the first new business forward.
-Waiting only for asynchronous grammar compilation does not start a local
-compute budget or exempt the DP from checking: stale business evidence
-still triggers a real probe. Ready local work uses the normal busy budget.
-Forward progress uses the native time captured immediately after successful
-result synchronization; delayed result delivery cannot refresh that time.
+A serving DP needs a recent control heartbeat. When local business work
+arrives, the DP has one timeout interval to complete a valid forward. Each
+valid business completion starts the next interval. New arrivals and health
+queries leave the deadline in place. Timing uses the native timestamp taken
+immediately after result synchronization. Work waiting solely for remote PD
+transfer or asynchronous grammar compilation leaves the DP eligible for an
+idle check. On P, an internal probe queued behind completed prompts waiting
+for transfer does not start the business progress timer.
 
-Fresh business success answers without extra compute. When a DP has no
-local business work and no fresh business success, a health call submits
-one replica-local forward probe through the ordinary scheduler. Concurrent
-calls share it. P runs local prefill, D runs real decode with local seed
-KV, and a combined engine completes prefill and decode. No PD transfer is
-required. Probe success does not refresh business success time, so later
-idle calls verify computation again rather than keeping business evidence
-artificially fresh.
+With no unresolved fault, fresh business success answers a check without
+extra compute. When business evidence is stale or missing and the replica
+has no local business work, concurrent callers share one check. The role
+determines what the check runs and how the replica recovers after a fault.
 
-Once missing progress has made a DP unavailable, queue drain and a fresh
-heartbeat cannot alone recover it. Successful compute after the failure is
-required. A timed-out claimed probe owns its resources until every replica
-member has retired them and completed its release fence; later calls
-cannot start a replacement early. New callers may nevertheless use independent
-healthy business evidence while an old terminal probe finishes retiring. Original
-probe callers keep their failed result. Startup, maintenance and Fatal still
-override compute. Restoring a lifecycle starts new-generation evidence;
-Fatal cannot be cleared by a successful probe.
+| Role | Idle check | Recovery after a fault while serving |
+| --- | --- | --- |
+| Plain (combined) | An ordinary generation request runs prefill and decode. | A successful business forward or a successful compute probe after the fault. |
+| P (prefill) | A local request runs chunked prefill across every query shard. It needs no PD transfer. | Same as Plain. |
+| D (decode) | All replica members run a zero-request idle forward, participate in the model's collectives and synchronize their execution streams. | Checks return false immediately while the fault is unresolved. A later successful business forward restores eligibility. Restarting the process starts a new health history. |
+
+D can run this check even when remote prefills hold every request row. In
+an all-idle round with graph padding enabled, every rank replays the
+smallest captured default decode graph on dummy rows and pages. Disabling
+padding or lacking that graph selects eager execution. After the zero-row
+forward, all participants reduce one device scalar on each shared device
+group within the round. When another attention-DP rank has work, D uses
+only the collectives of the idle forward already participating in that round. In each case, the probing member writes a
+device scalar on the execution stream before synchronization. This also
+checks the device when a zero-row forward submits no kernels. Success
+neither advances business time nor clears a fault.
+
+Queue drain and a heartbeat alone cannot resolve a progress fault. Probe
+success answers only the pending check and never refreshes business time.
+A timed-out check keeps its terminal result. Later callers may use fresh
+business evidence while previously claimed work retires. Startup and
+maintenance suspend serving health, and a Fatal device or collective error
+requires a process restart.
 
 TOKENSPEED_HEALTH_TIMEOUT_MS is the single setting for business success
 freshness, busy no-progress age, control heartbeat age and the total shared
@@ -143,10 +149,11 @@ export TOKENSPEED_HEALTH_TIMEOUT_MS=20000
 ```
 
 At the configured limit, busy work without valid forward progress is
-unhealthy. An idle DP with equally old or missing business evidence runs
-a real forward probe whose admission, compute and complete retirement must
-all fit within that same timeout. There is no separate freshness setting.
-Choose the value for the longest normal prefill chunk and scheduler delay.
+unhealthy. The first idle caller's deadline covers the entire check,
+including all-member completion. For Plain and P it also covers scheduler
+admission and request release. Choose the timeout for the longest normal
+prefill chunk and scheduler delay.
+
 The gateway request deadline must allow the engine probe budget and
 transport overhead.
 

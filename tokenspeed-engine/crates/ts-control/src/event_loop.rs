@@ -357,6 +357,10 @@ pub trait DataPlane {
     /// batch; returns once it ran.
     fn idle_forward(&mut self, dp: &DpRound) -> Result<(), DataPlaneError>;
 
+    /// Synchronize the execution stream after an already-dispatched idle
+    /// forward and return the native clock sampled at the synchronization.
+    fn complete_idle_forward(&mut self) -> Result<Instant, DataPlaneError>;
+
     /// Check a weight load's local prerequisites without touching weights
     /// or their validity. Returns whether this rank can load and why not.
     /// Every rank must agree before any rank enters a loader.
@@ -493,6 +497,9 @@ pub struct DpRound {
     /// This rank has no batch while another has: it runs an idle forward so
     /// the model's collectives see every rank.
     pub idle_forward: bool,
+    /// All ranks have zero real tokens and at least one replica requested
+    /// liveness. The device may replay its smallest captured decode batch.
+    pub liveness_probe: bool,
 }
 
 /// The ranks a loop agrees with every round.
@@ -1010,8 +1017,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.ranks.mesh.rank(),
             self.outputs.role(),
         ));
-        self.replay_retirements
-            .get_or_insert_with(ReplayRetirements::default);
+        if self.outputs.role() != crate::output::Role::Decode {
+            self.replay_retirements
+                .get_or_insert_with(ReplayRetirements::default);
+        }
         self.health = Some(health);
     }
 
@@ -1073,7 +1082,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if self.outputs.role() == crate::output::Role::Decode {
             sizes.waiting > 0 || sizes.running > 0
         } else {
-            sizes.waiting > 0
+            // A local P probe can queue behind completed prompts that still
+            // hold rows for transfer. It owes no business completion.
+            self.scheduler.business_waiting_size() > 0
                 || self.outputs.unfinished_business_prompts()
                     > sizes.bootstrapping + self.staged.len() + compiling_business
         }
@@ -1195,7 +1206,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             ));
         };
         match command {
+            HealthCommand::Liveness { id, epoch } => {
+                health.begin_liveness(id, epoch);
+                Ok(None)
+            }
             HealthCommand::Cancel { id } => {
+                if let Some(probe) = health.liveness.as_mut().filter(|probe| probe.id == id) {
+                    probe.cancelled = true;
+                    return Ok(None);
+                }
                 let Some(probe) = health.active.as_mut().filter(|probe| probe.id == id) else {
                     return Ok(None);
                 };
@@ -1264,9 +1283,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     crate::output::Role::Prefill => self
                         .scheduler
                         .submit_local_probe(&admission.spec, LocalProbePlan::Prefill),
-                    crate::output::Role::Decode => self
-                        .scheduler
-                        .submit_local_probe(&admission.spec, LocalProbePlan::Decode),
+                    crate::output::Role::Decode => unreachable!("D uses an idle forward"),
                 };
                 if let Err(error) = submitted {
                     health.active.as_mut().expect("started above").failed = true;
@@ -1305,17 +1322,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let id = health
             .active
             .as_ref()
-            .expect("a pending probe has an admission")
-            .id;
+            .map(|probe| probe.id)
+            .or_else(|| health.liveness.as_ref().map(|probe| probe.id))
+            .expect("a pending probe has an id");
+        let member_ready = health
+            .liveness
+            .as_ref()
+            .is_none_or(|probe| health.health.liveness_available(probe.epoch));
         let replica = &self.ranks.replica;
-        if replica.size() > 1 {
+        let members_ready = if replica.size() > 1 {
             // Probe-only readiness, before the owner's monotonic decision: a
             // slow follower must not inherit a permit chosen while it was still
             // preparing its admission, gate, storage, or shared-L2 work.
-            self.ranks.mesh.all_gather(replica, &[])?;
-        }
+            self.ranks
+                .mesh
+                .all_gather(replica, &[u8::from(member_ready)])?
+                .iter()
+                .all(|row| row.as_slice() == [1])
+        } else {
+            member_ready
+        };
         let owner = self.owns_frontend();
         let permitted = owner
+            && members_ready
             && self
                 .forward_health
                 .as_ref()
@@ -1344,7 +1373,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// Scheduler ownership, old rows and forward-queue release all have to
     /// retire. The normal replica relay intersects this observation.
     fn health_retirement_status(&self) -> Option<(bool, bool)> {
-        let probe = self.forward_health.as_ref()?.active.as_ref()?;
+        let health = self.forward_health.as_ref()?;
+        if let Some(probe) = &health.liveness {
+            return Some((
+                probe.completed || probe.cancelled,
+                probe.cancelled || !health.health.liveness_available(probe.epoch),
+            ));
+        }
+        let probe = health.active.as_ref()?;
         if probe.admission == 0 {
             return Some((probe.released, true));
         }
@@ -1369,7 +1405,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let completed = match self.outputs.role() {
             crate::output::Role::Plain => probe.prefill_completed && probe.decode_completed,
             crate::output::Role::Prefill => probe.prefill_completed,
-            crate::output::Role::Decode => probe.decode_completed,
+            crate::output::Role::Decode => unreachable!("D liveness has no request rows"),
         };
         Some((ready, probe.failed || !completed))
     }
@@ -1402,7 +1438,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             && self
                 .forward_health
                 .as_ref()
-                .is_none_or(|health| health.active.is_none())
+                .is_none_or(|health| health.active.is_none() && health.liveness.is_none())
             && self.requests_idle()
             && !self.scheduler.storage_progress_pending()
     }
@@ -1758,7 +1794,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             let copies_clear = self.copies_confirmed_at.is_none();
             let mut forwarded = false;
-            if let Some(dp) = self.dp_round(None, &mut stop, copies_clear)? {
+            if let Some(dp) = self.dp_round(None, &mut stop, copies_clear, false)? {
                 if dp.idle_forward && memory_resident {
                     if !copies_clear {
                         self.data_plane.idle_forward(&dp)?;
@@ -1925,7 +1961,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.commit_down_to(0, events, outputs, released)?;
             events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
             self.record_scheduler_metrics(None, &[], 0);
-            let dp = self.dp_round(None, stop, false)?;
+            let dp = self.dp_round(None, stop, false, false)?;
             let forwarded = dp.as_ref().is_some_and(|dp| dp.idle_forward);
             if let Some(dp) = dp.filter(|dp| dp.idle_forward) {
                 if self.copies_confirmed_at.is_none() {
@@ -2034,7 +2070,22 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         {
             self.observe_business_work();
         }
-        let dp = self.dp_round(forward.as_ref(), stop, dp_unlock)?;
+        // Every participant votes on probe-only device work, including ranks
+        // without a local intent. A serving rank may pad despite a prior fault.
+        let allow_liveness = self.outputs.role() == crate::output::Role::Decode
+            && !self.stopping
+            && !self.startup_origin
+            && !self.health_maintenance()
+            && self
+                .health
+                .as_ref()
+                .is_some_and(|health| health.snapshot().lifecycle == HealthLifecycle::Serving);
+        let pending_liveness = allow_liveness
+            && self
+                .forward_health
+                .as_ref()
+                .is_some_and(ForwardHealth::pending_liveness);
+        let dp = self.dp_round(forward.as_ref(), stop, dp_unlock, allow_liveness)?;
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
             forward = None;
@@ -2130,6 +2181,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.data_plane.execute(plan, &dispatch)?
             };
+            if idle_forward && pending_liveness && !*stop {
+                let data_plane = &mut self.data_plane;
+                let completed_at = if copies_clear {
+                    ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                        data_plane.complete_idle_forward()
+                    })?
+                } else {
+                    data_plane.complete_idle_forward()?
+                };
+                self.forward_health
+                    .as_mut()
+                    .expect("local liveness intent")
+                    .complete_liveness(completed_at);
+            }
             if let Some(pending) = executed {
                 // The batch itself waits for its commit: nothing below reads it.
                 let batch = forward.take().expect("a pending forward has a batch");
@@ -4701,6 +4766,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         forward: Option<&ForwardBatchView>,
         stop: &mut bool,
         allow_unlock: bool,
+        allow_liveness: bool,
     ) -> Result<Option<DpRound>, LoopError> {
         let (num_tokens, batch_size, num_extends) = match forward {
             Some(batch) => {
@@ -4728,11 +4794,26 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             (false, false)
         };
+        let wants_liveness = allow_liveness
+            && self
+                .forward_health
+                .as_ref()
+                .is_some_and(ForwardHealth::pending_liveness);
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
             self.note_prefill_round(num_extends, batch_size);
-            return Ok(None);
+            return Ok(
+                (wants_liveness && num_tokens == 0 && !*stop).then(|| DpRound {
+                    // Device consumers index these by global rank even when the
+                    // replica schedules independently and performs no DP gather.
+                    num_tokens: vec![0; self.ranks.mesh.world_size()],
+                    batch_sizes: vec![0; self.ranks.mesh.world_size()],
+                    num_extends: vec![0; self.ranks.mesh.world_size()],
+                    idle_forward: true,
+                    liveness_probe: true,
+                }),
+            );
         };
         let _span = profile::span("EventLoop::dp_round");
         let row = [
@@ -4742,6 +4823,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(*stop),
             i64::from(wants_prefill),
             i64::from(has_decode_work),
+            i64::from(wants_liveness),
+            i64::from(allow_liveness),
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4763,6 +4846,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.begin_health_maintenance();
         }
         let any_work = rows.iter().any(|row| row[0] > 0);
+        // Frozen, cancelling, or stopping ranks still pad real batches when
+        // resident. A probe-only collective requires every device to participate.
+        let liveness_probe = !*stop
+            && !any_work
+            && rows.iter().any(|row| row[6] != 0)
+            && rows.iter().all(|row| row[7] != 0);
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
@@ -4777,7 +4866,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             num_tokens: rows.iter().map(|row| row[0]).collect(),
             batch_sizes: rows.iter().map(|row| row[1]).collect(),
             num_extends: rows.iter().map(|row| row[2]).collect(),
-            idle_forward: num_tokens == 0 && any_work,
+            idle_forward: num_tokens == 0 && (any_work || liveness_probe),
+            liveness_probe,
         }))
     }
 

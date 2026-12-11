@@ -328,6 +328,9 @@ public:
     // Decode destination), and decodes. RemotePrefilling (waiting for the
     // peer's KV), waiting and retracted requests are not running.
     std::size_t RunningSize() const;
+    // Same waiting and running states, excluding locally submitted P probes.
+    std::size_t BusinessWaitingSize() const;
+    std::size_t BusinessRunningSize() const;
     // Physical resources include in-flight cleanup, even after its request
     // leaves the runnable FSM states. D-role decode permits include restore tickets.
     std::int32_t AllocatedRequestSlots() const { return TotalRequestSlots() - FreeRequestSlots(); }
@@ -514,8 +517,6 @@ private:
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
                                                              std::int64_t kv_token_limit, std::int32_t yield_tokens);
     void submitRequests(const std::vector<RequestSpec>& request_specs, std::optional<LocalProbePlan> local_probe_plan);
-    std::optional<DecodeOperation> scheduleLocalDecodeProbe(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                            Request& request);
 
     std::optional<fsm::ScheduleDecodeEvent> scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                            Request* request);

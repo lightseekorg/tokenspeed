@@ -2656,9 +2656,8 @@ class ModelExecutor:
     def execute_idle_forward(self, dp_metadata: DpForwardMetadata):
         """Run a zero-token forward so this rank participates in NCCL collectives.
 
-        Called by the control plane when this DP rank has no work but other
-        ranks do. The MoE all-to-all is a collective that requires ALL
-        ranks to participate.
+        Called when another DP rank has work or an idle D replica probes its
+        device. All ranks must participate in the same collective sequence.
         """
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
@@ -2675,6 +2674,7 @@ class ModelExecutor:
                 global_bs=dp_metadata.global_batch_size,
                 global_num_decodes=dp_metadata.global_num_decodes,
                 all_decode_or_idle=dp_metadata.all_decode_or_idle,
+                liveness_probe=dp_metadata.liveness_probe,
             )
             sampling_info = SamplingBatchInfo(
                 req_pool_indices=self.input_buffers.req_pool_indices_buf[:0],
@@ -2813,6 +2813,15 @@ class ModelExecutor:
                         **draft_kwargs,
                     )
                 self.drafter.finish_idle_forward(ctx)
+
+            if ctx.liveness_probe and dp_metadata.liveness_groups:
+                # Some models skip every collective for zero rows. The same
+                # execution stream must join each group's device reduction.
+                marker = torch.ones(1, dtype=torch.int32, device=self.device)
+                for group in dp_metadata.liveness_groups:
+                    torch.distributed.all_reduce(
+                        marker, group=pg_manager.get_device_process_group(group)
+                    )
 
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob
@@ -3060,37 +3069,6 @@ class ModelExecutor:
                 rows, stream=self.execution_stream
             )
         return rows
-
-    def initialize_local_decode_slots(
-        self, request_pool_indices: Sequence[int]
-    ) -> None:
-        """Prepare newly admitted zero-history slots before their first decode.
-
-        The scheduler owns their cache pages and emits these slots once, in
-        the same plan as its first ordinary decode or verify. Reset only the
-        new admissions: no prompt ran locally or arrived from a peer to
-        initialize the runtime, recurrent replay, or drafter working rows.
-        """
-        if not request_pool_indices:
-            return
-        rows = self._write_valid_cache_lengths(
-            request_pool_indices, [0] * len(request_pool_indices)
-        )
-        self.attn_backend.reset_request_workspace(rows, stream=self.execution_stream)
-        self.attn_backend.initialize_local_decode_slots(
-            rows, stream=self.execution_stream
-        )
-        draft_backend = self.draft_attn_backend
-        if draft_backend is not None and draft_backend is not self.attn_backend:
-            draft_backend.invalidate_cache_residency(rows, stream=self.execution_stream)
-            draft_backend.reset_request_workspace(rows, stream=self.execution_stream)
-            draft_backend.initialize_local_decode_slots(
-                rows, stream=self.execution_stream
-            )
-        if self.drafter is not None:
-            self.drafter.initialize_local_decode_slots(
-                rows, stream=self.execution_stream
-            )
 
     def execute_forward_op(
         self,

@@ -252,6 +252,7 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         starting=False,
         defer_recurrent_state=False,
         replica_memory_transitions=saver.requires_replica_memory_transitions,
+        liveness_groups=process_group_manager.liveness_groups(ranks),
     )
     executor.capture_graphs(entries=None, observer=None)
     torch.testing.assert_close(executor.replay(), expected, rtol=0, atol=0)

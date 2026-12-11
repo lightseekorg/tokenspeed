@@ -62,11 +62,12 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
+from types import SimpleNamespace
 
 import msgspec
 import torch
 import torch.distributed as dist
-from tokenspeed_engine._host import synchronize_forward_result
+from tokenspeed_engine._host import CompletionStamp, synchronize_forward_result
 from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
@@ -874,8 +875,10 @@ class HostDataPlane:
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
+        liveness_groups: tuple[tuple[int, ...], ...],
     ) -> None:
         self._device = handle
+        self._liveness_groups = liveness_groups
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
         self._draft_layer_offset = draft_layer_offset
@@ -999,7 +1002,7 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: tuple[list[int], list[int], list[int], bool] | None,
+        dp: tuple[list[int], list[int], list[int], bool, bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
@@ -1010,9 +1013,9 @@ class HostDataPlane:
 
         Args:
             plan: The round's plan.
-            dp: With attention DP, every rank's batch: tokens, requests and
-                prefill rows each, and whether this rank runs an idle forward
-                in place of its batch. None without attention DP.
+            dp: Per-rank tokens, requests and prefill rows, whether this rank
+                runs an idle forward, and whether all ranks are idle for liveness.
+                A single D rank also receives this metadata when probing.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
             grammar_advance: With a grammar row in the batch, whether each
@@ -1030,12 +1033,14 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, idle_forward = dp
+            num_tokens, batch_sizes, num_extends, idle_forward, liveness_probe = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
                 need_idle_forward=idle_forward,
+                liveness_probe=liveness_probe,
+                liveness_groups=self._liveness_groups if liveness_probe else (),
             )
         forward_ops = plan.forward
         planned = None
@@ -1148,6 +1153,12 @@ class HostDataPlane:
             ForwardMode.from_num_extends(
                 planned.forward_op.num_extends(), len(planned.forward_op.request_ids)
             ),
+        )
+
+    def complete_idle_forward(self) -> CompletionStamp:
+        """Stamp the dispatched idle round on the host's forward thread."""
+        return synchronize_forward_result(
+            SimpleNamespace(sync=self._device.synchronize_idle_forward)
         )
 
     def complete(self, dispatched: _Dispatched) -> tuple:
@@ -2152,6 +2163,9 @@ class HostBootstrap:
                     epd_receive.publisher if epd_receive is not None else None
                 ),
                 replica_memory_transitions=replica_memory_transitions,
+                liveness_groups=pg_manager.liveness_groups(
+                    self.config.dp_ranks or self.config.replica_ranks
+                ),
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=server_args.enable_deferred_gdn_state,

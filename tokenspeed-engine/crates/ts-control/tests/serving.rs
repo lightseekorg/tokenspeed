@@ -401,6 +401,10 @@ struct FakeDevice {
     acknowledged: Arc<Mutex<Vec<(usize, CacheEventKind, u32)>>>,
     /// Idle forwards run for attention-DP peers.
     idle_forwards: Arc<Mutex<usize>>,
+    idle_liveness_graphs: Arc<AtomicUsize>,
+    idle_metadata_widths: Arc<Mutex<Option<[usize; 3]>>>,
+    idle_synchronizations: Arc<AtomicUsize>,
+    fail_idle_sync: bool,
     /// A pipeline stage before the last: it samples nothing meaningful.
     placeholder_stage: bool,
     /// Every forward's n-gram windows: (position, window) per row.
@@ -1088,9 +1092,18 @@ impl DataPlane for FakeDevice {
                     .zip(seeds.tokens.iter().cloned()),
             );
         }
-        if dispatch.dp.is_some_and(|dp| dp.idle_forward) {
+        if let Some(dp) = dispatch.dp.filter(|dp| dp.idle_forward) {
             assert!(forward.is_none(), "an idle forward replaces the batch");
             *self.idle_forwards.lock().unwrap() += 1;
+            if dp.liveness_probe {
+                assert!(dp.num_tokens.iter().all(|n| *n == 0));
+                *self.idle_metadata_widths.lock().unwrap() = Some([
+                    dp.num_tokens.len(),
+                    dp.batch_sizes.len(),
+                    dp.num_extends.len(),
+                ]);
+                self.idle_liveness_graphs.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             assert!(
                 plan.needs_device() || dispatch.retirement_id.is_some(),
@@ -1299,6 +1312,17 @@ impl DataPlane for FakeDevice {
             .unwrap()
             .push((spec_candidates, cache_slot));
         Ok(())
+    }
+
+    fn complete_idle_forward(&mut self) -> Result<Instant, DataPlaneError> {
+        if self.fail_idle_sync {
+            return Err(DataPlaneError("injected idle stream error".to_owned()));
+        }
+        if let Some(gate) = &self.forward_gate {
+            gate.pass();
+        }
+        self.idle_synchronizations.fetch_add(1, Ordering::Relaxed);
+        Ok(Instant::now())
     }
 
     fn idle_forward(&mut self, _dp: &DpRound) -> Result<(), DataPlaneError> {
@@ -1889,6 +1913,9 @@ struct Rank {
     /// The rank's cache acknowledgments: poll, kind, op id.
     acknowledged: Arc<Mutex<Vec<(usize, CacheEventKind, u32)>>>,
     idle_forwards: Arc<Mutex<usize>>,
+    idle_liveness_graphs: Arc<AtomicUsize>,
+    idle_metadata_widths: Arc<Mutex<Option<[usize; 3]>>>,
+    idle_synchronizations: Arc<AtomicUsize>,
     ngram: Arc<Mutex<Vec<NgramRow>>>,
     history: Arc<Mutex<Vec<HistorySeed>>>,
     /// L3: the queries and gets the rank's store ran.
@@ -2108,6 +2135,8 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    /// Independent replicas share a process mesh but have no DP round group.
+    independent_dp: bool,
     probe_prefill_tokens: Option<usize>,
     max_scheduled_tokens: Option<usize>,
     health_timeout: Option<Duration>,
@@ -2453,7 +2482,8 @@ fn run_rank<F: Frontend>(
     config.kv_events = kv_events_active;
     setup.enable_kv_cache_events = kv_events_active;
     let replica = Group::new(1, (tp_first..tp_first + tp_size).collect(), rank).unwrap();
-    let dp = (num_engines > 1).then(|| Group::new(0, (0..world).collect(), rank).unwrap());
+    let dp = (num_engines > 1 && !setup.independent_dp)
+        .then(|| Group::new(0, (0..world).collect(), rank).unwrap());
     let role = setup.pd.as_ref().map_or(Role::Plain, |pd| pd.role);
     let kv_shard_count = match layout {
         Layout::TpKvp(_, shards) => shards,
@@ -2790,6 +2820,9 @@ async fn start_ranks_with(
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
                 idle_forwards: device.idle_forwards.clone(),
+                idle_liveness_graphs: device.idle_liveness_graphs.clone(),
+                idle_metadata_widths: device.idle_metadata_widths.clone(),
+                idle_synchronizations: device.idle_synchronizations.clone(),
                 ngram: device.ngram.clone(),
                 history: device.history.clone(),
                 storage_queries: store
@@ -3746,12 +3779,19 @@ async fn forward_health_probes_each_role_without_pd_rooms_or_transfers() {
         .await;
         assert_eq!(check_health(&engine).await, [true], "{role:?}");
         let released = engine.released();
-        assert_eq!(released.len(), 1, "{role:?}");
-        assert_eq!(
-            released[0].1,
-            if role == Role::Plain { 2 } else { 1 },
-            "{role:?}"
-        );
+        if role == Role::Decode {
+            assert!(released.is_empty());
+            assert_eq!(engine.idle_forwards(0), 1);
+            assert_eq!(
+                engine.ranks[0]
+                    .idle_synchronizations
+                    .load(Ordering::Relaxed),
+                1
+            );
+        } else {
+            assert_eq!(released.len(), 1, "{role:?}");
+            assert_eq!(released[0].1, if role == Role::Plain { 2 } else { 1 });
+        }
         assert!(wire.lock().unwrap().rooms.is_empty(), "{role:?}");
         assert!(
             engine.ranks[0].landed.lock().unwrap().is_empty(),
@@ -4063,7 +4103,7 @@ async fn forward_health_stalled_rank_times_out_and_keeps_probe_until_retirement(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hundred_health_callers_share_one_decode_and_replica_retirement() {
+async fn a_hundred_health_callers_share_one_synchronized_decode_idle_round() {
     for hold_until_timeout in [false, true] {
         let budget = Duration::from_secs(2);
         let engine = start_ranks_with(
@@ -4072,7 +4112,7 @@ async fn a_hundred_health_callers_share_one_decode_and_replica_retirement() {
             Tiers::DeviceOnly,
             Setup {
                 health_timeout: Some(budget),
-                held_replay_retirement_rank: Some(1),
+                held_forward_rank: Some(1),
                 pd: Some(Pd {
                     role: Role::Decode,
                     wire: Arc::default(),
@@ -4103,12 +4143,12 @@ async fn a_hundred_health_callers_share_one_decode_and_replica_retirement() {
             }
             let mut caller = Box::pin(health.check_forward());
             // Poll each caller through registration before registering the
-            // next. The closed follower fence keeps all 100 checks in flight.
+            // next. The blocked follower synchronization keeps all 100 checks in flight.
             tokio::select! {
                 biased;
                 result = &mut caller => {
                     let snapshot = health.snapshot();
-                    panic!("caller {index} bypassed the held fence: {result}; hold_until_timeout={hold_until_timeout}; lifecycle={:?}; loop_age={:?}; snapshot={snapshot:?}",
+                    panic!("caller {index} bypassed the held synchronization: {result}; hold_until_timeout={hold_until_timeout}; lifecycle={:?}; loop_age={:?}; snapshot={snapshot:?}",
                         snapshot.lifecycle, Instant::now().saturating_duration_since(snapshot.last_loop_progress));
                 },
                 () = std::future::ready(()) => {}
@@ -4117,16 +4157,16 @@ async fn a_hundred_health_callers_share_one_decode_and_replica_retirement() {
         }
         // Include the creator among the callers that stop waiting.
         drop(callers.drain(..25));
+        let sync = engine.ranks[1].forward_gate.as_ref().unwrap();
         tokio::time::timeout_at(started + budget, async {
-            while engine.released_on(1).is_empty() {
+            while !sync.entered.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .expect("the probe must reach its held FIFO release");
-        let fence = engine.ranks[1].replay_retirement_gate.as_ref().unwrap();
+        .expect("the follower must reach the held execution stream synchronization");
         if !hold_until_timeout {
-            fence.open();
+            sync.open();
         }
         // This bound falls between the original deadline and the deadline
         // a late caller would have received if joining renewed the budget.
@@ -4141,29 +4181,21 @@ async fn a_hundred_health_callers_share_one_decode_and_replica_retirement() {
             assert!(tokio::time::Instant::now() >= started + budget);
             assert_eq!(check_health(&engine).await, [false]);
         }
-        engine.settle().await;
-        let original = engine.released_on(0);
-        assert_eq!(original.len(), 1);
-        let rid = &original[0].0;
-        for (rank, member) in engine.ranks.iter().enumerate() {
-            assert_eq!(engine.released_on(rank), original, "rank {rank}");
-            let plans = member.plans.lock().unwrap();
-            let rows: Vec<_> = plans.iter().flat_map(|(_, rids, _)| rids).collect();
-            assert_eq!(rows, [rid], "rank {rank} must execute exactly one D row");
-        }
+        sync.open();
+        admission_on_every_rank(&engine).await;
         if hold_until_timeout {
-            fence.open();
-            tokio::time::timeout(Duration::from_secs(4), async {
-                while check_health(&engine).await != [true] {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("a new check can succeed after the timed-out probe retires");
-            engine.settle().await;
-            for rank in 0..engine.ranks.len() {
-                assert_eq!(engine.released_on(rank).len(), 2);
-            }
+            assert_eq!(check_health(&engine).await, [false]);
+        }
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            assert_eq!(engine.idle_forwards(rank), 1);
+            assert_eq!(member.idle_synchronizations.load(Ordering::Relaxed), 1);
+            assert!(engine.released_on(rank).is_empty());
+            assert!(member
+                .plans
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, rows, _)| rows.is_empty()));
         }
         for capacity in admission_on_every_rank(&engine).await {
             assert_eq!(capacity.free_slots, capacity.total_slots);
@@ -4293,45 +4325,45 @@ async fn forward_health_expired_admission_never_dispatches_the_old_probe() {
     }
 }
 
+struct FirstCheckFrontend {
+    inner: ScriptedFrontend,
+    first_check: Option<(Arc<Health>, tokio::runtime::Handle)>,
+}
+
+impl Frontend for FirstCheckFrontend {
+    fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        if let Some((health, runtime)) = self.first_check.take() {
+            // run_rank entered Serving before the first receive. Poll the
+            // native entry once so this exact round owns its probe, then
+            // cancel only the caller, leaving the original timer alive.
+            runtime.block_on(async {
+                let check = health.check_forward();
+                tokio::pin!(check);
+                tokio::select! {
+                    biased;
+                    result = &mut check => panic!("idle check bypassed its probe: {result}"),
+                    () = std::future::ready(()) => {}
+                }
+            });
+        }
+        self.inner.receive(wait)
+    }
+
+    fn closed(&self) -> bool {
+        self.inner.closed()
+    }
+
+    fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
+        self.inner.send(outputs, load);
+    }
+
+    fn reply(&mut self, output: ControlOutput) {
+        self.inner.reply(output);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forward_health_expired_probe_propagates_expert_recording_failure() {
-    struct FirstCheckFrontend {
-        inner: ScriptedFrontend,
-        first_check: Option<(Arc<Health>, tokio::runtime::Handle)>,
-    }
-
-    impl Frontend for FirstCheckFrontend {
-        fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
-            if let Some((health, runtime)) = self.first_check.take() {
-                // run_rank entered Serving before the first receive. Poll the
-                // native entry once so this exact round owns its probe, then
-                // cancel only the caller, leaving the original timer alive.
-                runtime.block_on(async {
-                    let check = health.check_forward();
-                    tokio::pin!(check);
-                    tokio::select! {
-                        biased;
-                        result = &mut check => panic!("idle check bypassed its probe: {result}"),
-                        () = std::future::ready(()) => {}
-                    }
-                });
-            }
-            self.inner.receive(wait)
-        }
-
-        fn closed(&self) -> bool {
-            self.inner.closed()
-        }
-
-        fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
-            self.inner.send(outputs, load);
-        }
-
-        fn reply(&mut self, output: ControlOutput) {
-            self.inner.reply(output);
-        }
-    }
-
     fn windowed(size: usize, rank: usize) -> EplbConfig {
         EplbConfig {
             window_size: 1,
@@ -9773,7 +9805,7 @@ async fn an_idle_loop_consumes_late_storage_retirement_without_new_ingress() {
     let scheduler = handle.lock().unwrap().clone().unwrap();
     let before = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(scheduler) = scheduler.try_lock() {
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
                 break scheduler.storage_stats();
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -9797,7 +9829,7 @@ async fn an_idle_loop_consumes_late_storage_retirement_without_new_ingress() {
     .expect("the released native PUT did not return");
     let receipt = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(scheduler) = scheduler.try_lock() {
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
                 let stats = scheduler.storage_stats();
                 if stats.retained_operations == 0 && stats.held_blocks == 0 {
                     assert_eq!(stats.retained_host_blocks, 0);
@@ -9898,7 +9930,7 @@ async fn an_old_blocked_write_worker_does_not_close_new_generation_read_pressure
     let scheduler = handle.lock().unwrap().clone().unwrap();
     let stats = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(scheduler) = scheduler.try_lock() {
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
                 let stats = scheduler.storage_stats();
                 if stats.operations == stats.retained_operations {
                     break stats;
@@ -14507,4 +14539,479 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
             ..Subsystems::default()
         },
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_stream_sync_error_marks_the_replica_fatal() {
+    let (mut setup, _) = remote_wait_setup(Role::Decode, Duration::from_secs(3));
+    let health = Arc::new(Health::new(Duration::from_secs(3), Instant::now()));
+    setup.health = vec![health.clone()];
+    let (mut listeners, addresses) = mesh_listeners(1);
+    let mut device = fake_device(Layout::Single, 0, &setup);
+    device.fail_idle_sync = true;
+    let runtime = tokio::runtime::Handle::current();
+    let first_check = Some((health.clone(), runtime));
+    let result = tokio::task::spawn_blocking(move || {
+        let spec = RankSpec {
+            rank: 0,
+            layout: Layout::Single,
+            tiers: Tiers::DeviceOnly,
+            config: loop_config(0, false, &setup),
+            setup,
+            mesh_listener: listeners.pop().unwrap(),
+            addresses,
+            scheduler_observer: None,
+            kv_events_progress: None,
+        };
+        run_rank(
+            spec,
+            device,
+            None,
+            || FirstCheckFrontend {
+                inner: ScriptedFrontend {
+                    input: None,
+                    script: vec![Vec::new(); 2].into(),
+                    react: no_reaction,
+                    reacted: Vec::new(),
+                    replies: Arc::default(),
+                    finished: Arc::default(),
+                    outputs: Arc::default(),
+                },
+                first_check,
+            },
+            &AtomicBool::new(false),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(LoopError::DataPlane(DataPlaneError(message)))
+        if message == "injected idle stream error")
+    );
+    assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Fatal);
+    assert!(!health.check_forward().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_without_dp_rounds_preserves_world_metadata_width() {
+    for layout in [
+        Layout::Tp(2),
+        Layout::Pp(2),
+        Layout::Dp(2),
+        Layout::TpDp { tp: 2, dp: 2 },
+    ] {
+        let (mut setup, _) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
+        setup.independent_dp = true;
+        let engine = start_ranks_with(layout, 0, Tiers::DeviceOnly, setup).await;
+        let (world, members, replicas) = layout.sizes();
+        for replica in 0..replicas {
+            let first = replica * members;
+            assert!(
+                engine.ranks[first]
+                    .health
+                    .as_ref()
+                    .unwrap()
+                    .check_forward()
+                    .await
+            );
+            for (rank, member) in engine.ranks.iter().enumerate().skip(first).take(members) {
+                assert_eq!(
+                    *member.idle_metadata_widths.lock().unwrap(),
+                    Some([world; 3]),
+                    "{layout:?}, global rank {rank}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_on_peer_never_launches_idle_work_on_fatal_rank() {
+    let (setup, _) = remote_wait_setup(Role::Decode, Duration::from_millis(500));
+    let engine = start_ranks_with(Layout::Dp(2), 0, Tiers::DeviceOnly, setup).await;
+    engine.ranks[1].health.as_ref().unwrap().mark_fatal();
+    assert!(
+        !engine.ranks[0]
+            .health
+            .as_ref()
+            .unwrap()
+            .check_forward()
+            .await
+    );
+    admission_on_every_rank(&engine).await;
+    for rank in 0..2 {
+        assert_eq!(engine.idle_forwards(rank), 0, "rank {rank}");
+        assert_eq!(
+            engine.ranks[rank]
+                .idle_synchronizations
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_includes_all_dp_tensor_and_pipeline_members() {
+    for layout in [
+        Layout::Single,
+        Layout::Dp(2),
+        Layout::TpDp { tp: 2, dp: 2 },
+        Layout::Pp(2),
+    ] {
+        let (setup, _) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
+        let engine = start_ranks_with(layout, 0, Tiers::DeviceOnly, setup).await;
+        let (_, members, replicas) = layout.sizes();
+        for replica in 0..replicas {
+            let owner = replica * members;
+            assert!(
+                engine.ranks[owner]
+                    .health
+                    .as_ref()
+                    .unwrap()
+                    .check_forward()
+                    .await
+            );
+            admission_on_every_rank(&engine).await;
+            for (rank, member) in engine.ranks.iter().enumerate() {
+                assert_eq!(
+                    engine.idle_forwards(rank),
+                    replica + 1,
+                    "{layout:?}, rank {rank}"
+                );
+                assert_eq!(
+                    member.idle_liveness_graphs.load(Ordering::Relaxed),
+                    replica + 1
+                );
+                assert_eq!(
+                    member.idle_synchronizations.load(Ordering::Relaxed),
+                    usize::from(rank / members <= replica),
+                    "{layout:?}, rank {rank}"
+                );
+                assert!(engine.released_on(rank).is_empty());
+                assert!(member
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, rows, _)| rows.is_empty()));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_syncs_ordinary_padding_when_a_dp_peer_has_real_tokens() {
+    let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(3));
+    setup.held_forward_rank = Some(1);
+    let engine = start_ranks_with(Layout::Dp(2), 0, Tiers::DeviceOnly, setup).await;
+    {
+        let mut wire = wire.lock().unwrap();
+        let room = wire.rooms.entry(10).or_default();
+        room.sent = Some(1000);
+        room.sent_by.push(0);
+    }
+    let mut request = disaggregated("real-decode", 10, 6, 32);
+    request.data_parallel_rank = Some(1);
+    let stream = engine.client.generate(request).await.unwrap();
+    let gate = engine.ranks[1].forward_gate.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !gate.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("DP 1 must start its real decode");
+    let mut check = Box::pin(engine.ranks[0].health.as_ref().unwrap().check_forward());
+    tokio::select! {
+        biased;
+        result = &mut check => panic!("idle rank answered before synchronization: {result}"),
+        () = std::future::ready(()) => {}
+    }
+    gate.open();
+    assert!(check.await);
+    assert_eq!(tokens(&collect(stream).await).len(), 32);
+    assert_eq!(
+        engine.ranks[0]
+            .idle_synchronizations
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        engine.ranks[1]
+            .idle_synchronizations
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        engine.ranks[0].idle_liveness_graphs.load(Ordering::Relaxed),
+        0
+    );
+    assert!(engine.released_on(0).is_empty());
+}
+
+/// Route a real decode to one DP, with its bootstrap token ready on the wire.
+fn ready_dp_decode(
+    wire: &Mutex<Wire>,
+    rid: &str,
+    room_id: u64,
+    dp_rank: i64,
+    max_new_tokens: i64,
+) -> TokenizedGenerateReqInput {
+    let mut wire = wire.lock().unwrap();
+    let room = wire.rooms.entry(room_id).or_default();
+    room.sent = Some(1000);
+    room.sent_by.push(0);
+    let mut request = disaggregated(rid, room_id, 6, max_new_tokens);
+    request.data_parallel_rank = Some(dp_rank);
+    request
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_idle_decode_syncs_padding_during_sustained_dp_peer_business() {
+    let timeout = Duration::from_millis(750);
+    let (setup, wire) = remote_wait_setup(Role::Decode, timeout);
+    let engine = start_ranks_with(Layout::Dp(2), 0, Tiers::DeviceOnly, setup).await;
+    let busy = &engine.ranks[0];
+    let idle = &engine.ranks[1];
+    let busy_health = busy.health.as_ref().unwrap();
+    let idle_health = idle.health.as_ref().unwrap();
+
+    let seed = ready_dp_decode(&wire, "seed-idle-rank", 21, 1, 3);
+    assert_eq!(tokens(&run(&engine.client, seed).await).len(), 3);
+    admission_on_every_rank(&engine).await;
+    let seed_commit = idle_health.snapshot().last_business_success.unwrap();
+
+    let request = ready_dp_decode(&wire, "sustained-decode", 22, 0, 3072);
+    let _stream = engine.client.generate(request).await.unwrap();
+    // Observe actual commits spanning two health windows. Elapsed wall time
+    // alone would also pass if the busy rank had stalled.
+    let before_probe = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut first_commit = None;
+        loop {
+            if let Some(commit) = busy_health.snapshot().last_business_success {
+                let first = *first_commit.get_or_insert(commit);
+                if commit.duration_since(first) >= timeout * 2 {
+                    break commit;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("DP 0 must keep committing real decode tokens");
+    assert!(before_probe.duration_since(seed_commit) >= timeout * 2);
+    assert!(busy_health.snapshot().no_progress_since.is_some());
+    assert!(idle_health.snapshot().no_progress_since.is_none());
+    assert!(!idle_health.check(Instant::now()));
+    assert!(engine.idle_forwards(1) > 1);
+    let padding_before = engine.idle_forwards(1);
+
+    assert_eq!(check_health(&engine).await, [true, true]);
+    admission_on_every_rank(&engine).await;
+    assert!(busy_health.snapshot().last_business_success.unwrap() > before_probe);
+    assert_eq!(
+        idle_health.snapshot().last_business_success,
+        Some(seed_commit)
+    );
+    assert!(engine.idle_forwards(1) > padding_before);
+    assert_eq!(idle.idle_synchronizations.load(Ordering::Relaxed), 1);
+    assert_eq!(busy.idle_synchronizations.load(Ordering::Relaxed), 0);
+    for member in &engine.ranks {
+        assert_eq!(member.idle_liveness_graphs.load(Ordering::Relaxed), 0);
+    }
+    assert!(engine.client.abort("sustained-decode").await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_idle_decode_peer_joins_all_idle_liveness_without_syncing() {
+    let (setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(5));
+    let engine = start_ranks_with(Layout::Dp(2), 0, Tiers::DeviceOnly, setup).await;
+    let seed = ready_dp_decode(&wire, "recent-business", 23, 0, 3);
+    assert_eq!(tokens(&run(&engine.client, seed).await).len(), 3);
+    admission_on_every_rank(&engine).await;
+
+    let fresh = &engine.ranks[0];
+    let checking = &engine.ranks[1];
+    let fresh_health = fresh.health.as_ref().unwrap();
+    let checking_health = checking.health.as_ref().unwrap();
+    let evidence = fresh_health.snapshot();
+    assert!(evidence.last_business_success.is_some());
+    assert!(evidence.no_progress_since.is_none());
+    assert!(fresh_health.check(Instant::now()));
+    assert!(checking_health.snapshot().last_business_success.is_none());
+    let idle_before = [engine.idle_forwards(0), engine.idle_forwards(1)];
+
+    // Both transports receive the check. DP 0 can answer from its real
+    // commit. DP 1 alone owns the synchronized probe in the shared round.
+    assert_eq!(check_health(&engine).await, [true, true]);
+    admission_on_every_rank(&engine).await;
+    for (rank, rounds) in idle_before.into_iter().enumerate() {
+        assert_eq!(engine.idle_forwards(rank), rounds + 1);
+        assert_eq!(
+            engine.ranks[rank]
+                .idle_liveness_graphs
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+    assert_eq!(fresh.idle_synchronizations.load(Ordering::Relaxed), 0);
+    assert_eq!(checking.idle_synchronizations.load(Ordering::Relaxed), 1);
+    let after = fresh_health.snapshot();
+    assert_eq!(after.last_business_success, evidence.last_business_success);
+    assert_eq!(after.no_progress_since, evidence.no_progress_since);
+    assert_eq!(after.epoch, evidence.epoch);
+    assert_eq!(after.lifecycle, evidence.lifecycle);
+    assert!(checking_health.snapshot().last_business_success.is_none());
+}
+
+/// Keep every physical request row in a remote-only PD wait.
+async fn fill_remote_wait_rows(engine: &Engine, role: Role) -> Vec<RequestStream> {
+    let capacity = admission_on_every_rank(engine).await[0].total_slots;
+    let mut streams = Vec::new();
+    for room in 0..capacity {
+        streams.push(
+            engine
+                .client
+                .generate(disaggregated(&format!("waiting-{room}"), room as u64, 6, 4))
+                .await
+                .unwrap(),
+        );
+    }
+    let scheduler = engine.ranks[0].scheduler.lock().unwrap().clone().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            admission_on_every_rank(engine).await;
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
+                let sizes = scheduler.sizes();
+                let waiting = match role {
+                    Role::Decode => sizes.remote_prefilling,
+                    Role::Prefill => sizes.running,
+                    Role::Plain => unreachable!(),
+                };
+                if waiting == capacity as usize
+                    && sizes.allocated_request_slots == waiting
+                    && engine.ranks[0]
+                        .health
+                        .as_ref()
+                        .unwrap()
+                        .snapshot()
+                        .no_progress_since
+                        .is_none()
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("all request rows must be waiting on the other PD role");
+    streams
+}
+
+fn remote_wait_setup(role: Role, timeout: Duration) -> (Setup, Arc<Mutex<Wire>>) {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Default::default()
+    }));
+    (
+        Setup {
+            health_timeout: Some(timeout),
+            pd: Some(Pd {
+                role,
+                wire: wire.clone(),
+            }),
+            deferred_allocation: role == Role::Prefill,
+            ..Default::default()
+        },
+        wire,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_with_all_rows_remote_prefilling() {
+    let (setup, _) = remote_wait_setup(Role::Decode, Duration::from_secs(1));
+    let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly, setup).await;
+    let _streams = fill_remote_wait_rows(&engine, Role::Decode).await;
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(engine.idle_forwards(0), 1);
+    assert!(engine.released().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_cannot_recover_a_drained_business_stall() {
+    let timeout = Duration::from_millis(400);
+    let (setup, wire) = remote_wait_setup(Role::Decode, timeout);
+    let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly, setup).await;
+    let _streams = fill_remote_wait_rows(&engine, Role::Decode).await;
+    let _blocked = engine
+        .client
+        .generate(disaggregated("waiting-for-row", 99, 6, 4))
+        .await
+        .unwrap();
+    let health = engine.ranks[0].health.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while health.snapshot().no_progress_since.is_none() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    assert!(engine.client.abort("waiting-for-row").await.unwrap());
+    assert!(engine.client.abort("waiting-1").await.unwrap());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.released().len() < 2 || health.snapshot().no_progress_since.is_some() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(check_health(&engine).await, [false]);
+    assert_eq!(engine.idle_forwards(0), 0);
+    {
+        let mut wire = wire.lock().unwrap();
+        let room = wire.rooms.get_mut(&0).unwrap();
+        room.sent = Some(1000);
+        room.sent_by.push(0);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while health.snapshot().last_business_success.is_none() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the real D row must commit");
+    assert_eq!(check_health(&engine).await, [true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_prefill_probe_leaves_remote_wait_business_budget_idle() {
+    let timeout = Duration::from_secs(1);
+    let (mut setup, wire) = remote_wait_setup(Role::Prefill, timeout);
+    setup.held_probe_admission_rank = Some(0);
+    let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly, setup).await;
+    let _streams = fill_remote_wait_rows(&engine, Role::Prefill).await;
+    let health = engine.ranks[0].health.as_ref().unwrap();
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    let check = tokio::spawn({
+        let health = health.clone();
+        async move { health.check_forward().await }
+    });
+    let gate = engine.ranks[0].probe_admission_gate.as_ref().unwrap();
+    tokio::time::timeout(timeout, async {
+        while !gate.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("P must admit a real compute probe");
+    gate.open();
+    admission_on_every_rank(&engine).await;
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().no_progress_since.is_none());
+    assert!(!check.is_finished());
+    wire.lock().unwrap().rooms.get_mut(&0).unwrap().preallocated = Some(1);
+    assert!(check.await.unwrap());
 }

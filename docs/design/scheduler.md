@@ -77,26 +77,24 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
 
 ## Local forward probes on PD workers
 
-Client RequestSpec carries no internal origin. SubmitLocalProbe accepts an
-explicit local preparation plan on the matching P or D role; the resulting
-request shares ordinary scheduling, forward batches and resource ownership.
+Only the P role admits a PD health probe through SubmitLocalProbe. The
+internal prefill plan uses ordinary chunk scheduling and request ownership.
+No bootstrap or remote decode destination is required. Its final chunk
+waits in PrefillAwaitingResult until the local output processor returns
+ExtendResult followed by Finish. Cancellation drains in-flight forwards
+before retirement releases the pages and request row.
 
-A P probe prefills through the existing chunk path without bootstrap or a
-remote decode destination. Its final result waits in PrefillAwaitingResult;
-the local output processor returns ExtendResult followed by Finish. It never
-enters remote_decode or holds a PD transfer pin. Cancellation drains in-flight
-forwards before ordinary retirement releases its pages and request row.
+The scheduler's business waiting and running counts filter local prefill
+probes by their actual request state. The P event loop uses the business
+waiting count when deciding whether a local forward is due. Completed
+business prompts holding rows for transfer and a queued prefill probe alone
+therefore leave the business progress timer idle. Public load counters
+continue to describe all waiting and running requests.
 
-A D probe submits one seed token with no computed history. Its first admission
-asks the ordinary cache coordinator for DenseGrowth equal to the configured
-decode input width and a rotating State slot, acquires an ordinary request row
-and decode permit, and enters Decoding. The seed overrides the first ordinary
-decode/verify input. The plan's CPU-only local_decode_initializations lists
-the fresh request rows once, so the runtime initializes empty-history request
-state after page copies and zeroing and before forward. The decode permit
-still selects the separate execution slot. No extra decode is scheduled while
-the first result is in flight; retirement and cancellation keep the usual
-in-flight guards. Probes use ordinary cache publication and release.
+Plain uses ordinary request submission for its compute probe. D checks
+liveness with a zero-request idle forward coordinated by the event loop.
+It can run even when remote prefills occupy every request row. Its intent
+requires no scheduler admission, decode permit or KV allocation.
 
 <a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk
