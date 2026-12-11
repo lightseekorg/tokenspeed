@@ -493,6 +493,8 @@ class ModelExecutorConfig:
     # with coin * q(x) < p(x) (see --enable-speculative-sampling). Selects
     # the verify rule, so it is explicit.
     enable_speculative_sampling: bool
+    # Explicitly propagated even when speculative decoding is disabled.
+    enable_adaptive_verify: bool
     # Query context parallelism (mapping.attn.qcp_size / qcp_rank): an extend
     # forward's rows are split over the attention TP group and this executor
     # computes shard ``query_shard_rank``; size 1 means every rank computes
@@ -653,6 +655,7 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
+            enable_adaptive_verify=server_args.enable_adaptive_verify,
             enable_speculative_sampling=(
                 server_args.enable_speculative_sampling
                 and server_args.disaggregation_mode != "prefill"

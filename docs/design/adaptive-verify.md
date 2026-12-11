@@ -21,7 +21,9 @@ after publication inside the graph. Expert-load recording requires rank-local
 routing or equal attention TP and MoE TP-EP sizes. Other layouts are rejected
 at startup: device CSR publication has no peer masks or reduce-scatter shard
 offsets, and must not add cross-rank mask collectives inside the graph.
-Draft storage retains native width.
+Draft storage retains native width. The executor configuration explicitly carries
+`enable_adaptive_verify` from the server arguments to graph owners, including
+ordinary non-speculative startup where it is false.
 
 ## Causal allocation and online calibration
 

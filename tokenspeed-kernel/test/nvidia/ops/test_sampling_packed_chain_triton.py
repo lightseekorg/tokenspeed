@@ -28,6 +28,7 @@ from utils import assert_no_triton_compile
 @pytest.mark.parametrize("vocab", [512, 151936])
 @pytest.mark.parametrize("missing_q", [False, True])
 def test_packed_native_row_decisions_and_graph_replay(route, vocab, missing_q):
+    from tokenspeed_kernel.ops.sampling.triton import packed_rejection, packed_topk_topp
     from tokenspeed_kernel.ops.sampling.triton.packed_chain import (
         _packed_chain_from_row_decisions,
         packed_chain_from_row_decisions,
@@ -101,6 +102,8 @@ def test_packed_native_row_decisions_and_graph_replay(route, vocab, missing_q):
         kernels = (
             _rejection_no_filter_stage1_kernel,
             _rejection_no_filter_stage2_kernel,
+            packed_rejection._rejection_no_filter_stage1_kernel,
+            packed_rejection._rejection_no_filter_stage2_kernel,
         )
     else:
         n = ((vocab + 1023) // 1024) * 128
@@ -109,6 +112,8 @@ def test_packed_native_row_decisions_and_graph_replay(route, vocab, missing_q):
         kernels = (
             _top_k_top_p_candidates_stage1_kernel,
             _top_k_top_p_gumbel_stage2_kernel,
+            packed_topk_topp._top_k_top_p_candidates_stage1_kernel,
+            packed_topk_topp._top_k_top_p_gumbel_stage2_kernel,
         )
 
     def verify(logits, table, accept, token, *, packed_layout):
@@ -116,7 +121,12 @@ def test_packed_native_row_decisions_and_graph_replay(route, vocab, missing_q):
         if packed_layout:
             kwargs.update(row_owners=owners, query_start_loc=indptr)
         if route == "no_filter":
-            verify_rows_no_filter_from_pools(
+            verify_rows = (
+                packed_rejection.verify_rows_no_filter_from_pools
+                if packed_layout
+                else verify_rows_no_filter_from_pools
+            )
+            verify_rows(
                 logits,
                 slots,
                 temperature,
@@ -134,7 +144,12 @@ def test_packed_native_row_decisions_and_graph_replay(route, vocab, missing_q):
                 **kwargs,
             )
         else:
-            verify_rows_top_k_top_p_from_pools(
+            verify_rows = (
+                packed_topk_topp.verify_rows_top_k_top_p_from_pools
+                if packed_layout
+                else verify_rows_top_k_top_p_from_pools
+            )
+            verify_rows(
                 logits,
                 slots,
                 temperature,
@@ -303,3 +318,41 @@ def test_proposal_statistics_selected_tokens_without_recompile():
     # Changing batch/slot count does not specialize a new kernel.
     with assert_no_triton_compile(_proposal_row_maxima):
         proposal_row_maxima(q, slots[:1], tokens[:1])
+
+
+@pytest.mark.parametrize("route", ["no_filter", "top_k_top_p"])
+def test_native_and_packed_row_wrapper_arguments(route):
+    from inspect import signature
+
+    from tokenspeed_kernel.ops.sampling.triton import (
+        packed_rejection,
+        packed_topk_topp,
+        rejection,
+        topk_topp,
+    )
+
+    native, packed = (
+        (
+            rejection.verify_rows_no_filter_from_pools,
+            packed_rejection.verify_rows_no_filter_from_pools,
+        )
+        if route == "no_filter"
+        else (
+            topk_topp.verify_rows_top_k_top_p_from_pools,
+            packed_topk_topp.verify_rows_top_k_top_p_from_pools,
+        )
+    )
+    # Bind the complete native call, then add CSR arguments only for packed.
+    native_signature = signature(native)
+    arguments = {
+        name: None
+        for name, parameter in native_signature.parameters.items()
+        if parameter.default is parameter.empty
+    }
+    native_signature.bind(**arguments)
+    owners, starts = object(), object()
+    bound = signature(packed).bind(
+        **arguments, row_owners=owners, query_start_loc=starts
+    )
+    assert bound.arguments["row_owners"] is owners
+    assert bound.arguments["query_start_loc"] is starts

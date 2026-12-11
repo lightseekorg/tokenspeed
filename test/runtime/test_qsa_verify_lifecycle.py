@@ -164,7 +164,10 @@ def _runner(
     wrapper._padded_bs = lambda bs, ctx: 4
     wrapper._prepare_decode_metadata = lambda *args, **kwargs: events.append("metadata")
     wrapper._init_forward_metadata = lambda *args, **kwargs: events.append("metadata")
-    wrapper._cuda_graph_key = lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs)
+    wrapper._cuda_graph_key = lambda bs, *, verify_layout: (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        bs,
+    )
     wrapper._prepare_request_token_history_graph_inputs = lambda **kwargs: None
     wrapper._expert_load_rows = None
     wrapper._mega_moe_live_requests = None
@@ -492,6 +495,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
+        enable_adaptive_verify=False,
         enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,

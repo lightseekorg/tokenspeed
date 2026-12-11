@@ -830,6 +830,7 @@ def test_executor_input_capacity_covers_decode_capture(
         vocab_size=VOCAB_SIZE,
         output_length=width,
         enable_nan_detection=False,
+        enable_adaptive_verify=False,
         enable_speculative_sampling=False,
         state_checkpoint_in_forward=False,
         enforce_eager=False,

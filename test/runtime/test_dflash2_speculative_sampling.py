@@ -263,6 +263,7 @@ def test_base_dflash_refuses_a_verifier_that_reads_no_dense_q():
     # verifier reads only DFlash2's sparse q, so only the loaded checkpoint
     # (hence the drafter) can tell this pairing is wrong.
     drafter = DFlash.__new__(DFlash)
+    drafter._adaptive_enabled = False
     drafter.runtime_states = RuntimeStates(
         req_pool_size=POOL,
         input_vocab_size=VOCAB,
@@ -457,6 +458,7 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     """A DFlash2 with the fields bind_sampling_backend reads, as its
     constructor leaves them (no draft model here)."""
     drafter = DFlash2.__new__(DFlash2)
+    drafter._adaptive_enabled = False
     drafter.runtime_states = states
     drafter.spec_num_tokens = N
     drafter.selector_top_k = K
@@ -543,6 +545,7 @@ def _executor_config(spec_algo: str) -> ModelExecutorConfig:
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=N,
+        enable_adaptive_verify=False,
         enable_speculative_sampling=True,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
@@ -591,6 +594,7 @@ def test_dspark_keeps_the_dense_q_and_the_shared_sampler():
     executor.drafter = None
 
     drafter = DSpark.__new__(DSpark)
+    drafter._adaptive_enabled = False
     drafter._shares_dp_head = False
     drafter._head_max_bs = MAX_BS
     BaseDrafter.__init__(
@@ -664,6 +668,7 @@ def test_executor_records_a_base_dflash_q_over_whole_rows_under_a_sharded_target
         device="cpu",
     )
     drafter = DFlash.__new__(DFlash)
+    drafter._adaptive_enabled = False
     BaseDrafter.__init__(
         drafter,
         spec_num_tokens=N,
