@@ -124,8 +124,9 @@ start at the one-shot window and serve larger shapes once model-level
 preparation widens the shared workspace. Other fan-ins and dtypes, and any
 shape the workspace rejects, fall back to NCCL (inside the trtllm backend for
 armed groups; the Iris all-reduce tier serves AMD only, where no trtllm
-workspace exists). Single-node token all-gather/reduce-scatter runs on the
-Triton RSAG backend and uses NCCL across nodes. Logits all-gather and
+workspace exists). On NVIDIA and AMD, token all-gather/reduce-scatter uses
+the Triton RSAG backend within a node and NCCL across nodes. PPU uses PCCL.
+Logits all-gather and
 distributed argmax use the same cross-node fallback. Layouts such as attention
 DP with dense TP or MoE EP spanning nodes need this fallback.
 

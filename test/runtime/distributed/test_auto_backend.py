@@ -714,9 +714,11 @@ def test_iris_all_reduce_needs_iris_kernels(backend, monkeypatch, arch, reaches)
 
 @pytest.fixture
 def routing(backend, monkeypatch):
-    """The fixture backend with a controllable multicast verdict; ``mapping``
-    None makes every group node-local."""
+    """The fixture backend with a controllable multicast verdict."""
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
+    monkeypatch.setattr(
+        AutoBackend, "_multicast_reachable", staticmethod(lambda group: True)
+    )
     return backend
 
 
@@ -787,11 +789,21 @@ def test_gathers_follow_multicast_reachability_whatever_the_envelope(
     assert routing.route(collective, ROWS, GROUP) is Route.NCCL
 
 
-def test_auto_routes_keep_the_performance_defaults(routing, monkeypatch):
+@pytest.mark.parametrize(
+    ("vendor", "local_route"),
+    [("nvidia", Route.MULTIMEM), ("amd", Route.MULTIMEM), ("thead", Route.NCCL)],
+)
+def test_auto_routes_keep_the_performance_defaults(
+    backend, monkeypatch, vendor, local_route
+):
     _switches(monkeypatch, force=False, invariant=False)
-    assert routing.route(Collective.ALL_REDUCE, ROWS, GROUP) is Route.TIERED
-    assert routing.route(Collective.REDUCE_SCATTER, ROWS, GROUP) is Route.NCCL
-    assert routing.route(Collective.TOKEN_REDUCE_SCATTER, ROWS, GROUP) is Route.MULTIMEM
+    monkeypatch.setitem(global_server_args_dict, "mapping", None)
+    platform = replace(current_platform(), vendor=vendor)
+    monkeypatch.setattr(auto_module, "current_platform", lambda: platform)
+    assert backend.route(Collective.ALL_REDUCE, ROWS, GROUP) is Route.TIERED
+    assert backend.route(Collective.REDUCE_SCATTER, ROWS, GROUP) is Route.NCCL
+    assert backend.route(Collective.TOKEN_REDUCE_SCATTER, ROWS, GROUP) is local_route
+    assert backend.route(Collective.ALL_GATHER, ROWS, GROUP) is local_route
 
 
 def test_all_gather_takes_the_workspace_exchange_where_it_serves(routing, monkeypatch):
