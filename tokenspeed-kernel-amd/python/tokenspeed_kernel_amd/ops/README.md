@@ -2269,7 +2269,7 @@ streams in, spread over the wave's lanes (one `(t, i)` pair per lane at a token
 bucket of 8, only the inner index of each product in registers), and the rest
 is O(V T^2) per head. Keeping whole T x T x T products in every lane took
 400-510 registers at T = 8, spilling to AGPRs and dropping to one wave per
-SIMD; the T = 8 verify was 1.4-2.9x slower. The sequential form
+SIMD; the T = 8 verify was 1.4-3x slower. The sequential form
 needed about 16 vector FLOPs per state entry for T = 4 and was VALU bound.
 
 All activation loads are issued before the state loads and the algebra's

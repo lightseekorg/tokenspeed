@@ -34,7 +34,9 @@ GDN_DECODE_MTP_STEPS_INDEXED = 1
 # Row ``n * T + t`` of a dense ``step_states`` buffer.
 GDN_DECODE_MTP_STEPS_DENSE = 2
 
-# Tokens of one launch: the WY form solves all of them at once.
+# Tokens of one launch: the WY form solves all of them at once. The kernel's
+# T x T lane layouts assume token buckets of at most 8 (one (t, i) pair per
+# lane) and assert it, so raising this needs new layouts.
 GDN_DECODE_MTP_MAX_TOKENS = 8
 # Head dims the launcher accepts; the registrations declare the same sets so
 # selection routes other shapes to another solution.
@@ -358,7 +360,9 @@ def gluon_gdn_decode_mtp_gfx950(
     # an FP32 head), and its products keep only the inner index in registers:
     # per-lane work and registers grow with T, not T^3 (at T = 8 a whole
     # T x T x T product per lane overflowed the VGPRs into AGPRs and halved
-    # occupancy).
+    # occupancy). The lane layouts below hold at most one pair per lane only
+    # while TB * TB <= 64 (GDN_DECODE_MTP_MAX_TOKENS).
+    gl.static_assert(TB <= 8, "the T x T lane layouts need a token bucket <= 8")
     pairs: gl.constexpr = gl.BlockedLayout(
         [1, 1], [TB, 64 // TB], [NUM_WARPS, 1], [1, 0]
     )

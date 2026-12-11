@@ -165,9 +165,11 @@ def test_decode_step_bf16_pool_far_rows():
     assert torch.equal(pool[reads[live].long()], read_rows)
 
 
-def test_verify_reads_committed_pool_and_stages_scratch():
-    """The runtime's verify: read committed rows in place, write T scratch rows."""
-    batch, tokens = 16, 4
+@pytest.mark.parametrize("tokens", [4, 8])
+def test_verify_reads_committed_pool_and_stages_scratch(tokens):
+    """The runtime's verify: read committed rows in place, write T scratch rows
+    (T = 8 runs one (t, i) pair per lane over the FP32 pool's four waves)."""
+    batch = 16
     q, k, v, a, b, A_log, dt_bias = _packed_inputs(batch, tokens)
     pool = torch.randn(40, HV, D, D, device=DEVICE) * 0.05
     committed = pool.clone()
@@ -185,11 +187,14 @@ def test_verify_reads_committed_pool_and_stages_scratch():
               pending_replay=None,
           )  # fmt: skip
     expected, states = _reference(q, k, v, a, b, A_log, dt_bias, pool[reads.long()])
-    torch.testing.assert_close(out.double(), expected, rtol=2e-2, atol=1e-2)
+    # BF16 output rounding is 2^-9 relative; the FP32 math stays far below it.
+    torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-5)
     for t in range(tokens):
         torch.testing.assert_close(
             scratch[rows[:, t].long()].double(), states[t], rtol=1e-4, atol=2e-5
         )
+    # Only the T step rows are written: each request's leading row stays zero.
+    assert not scratch[:: tokens + 1].any()
     assert torch.equal(pool, committed)
 
 
@@ -265,10 +270,11 @@ def test_output_only_verify_reads_pool(tokens, pool_dtype):
     assert torch.equal(pool, committed)
 
 
-def test_output_only_verify_without_qk_l2norm_fp32_pool():
-    """T = 8 verify of an FP32 pool with the q/k L2 norm off: the unit key
-    and query scales of the T x T algebra must match an fp64 recurrence of the
-    raw rows."""
+@pytest.mark.parametrize("pool_dtype", [torch.bfloat16, torch.float32])
+def test_output_only_verify_without_qk_l2norm(pool_dtype):
+    """T = 8 verify with the q/k L2 norm off, on the BF16 pool's one-wave and
+    the FP32 pool's four-wave layout: the unit key and query scales of the
+    T x T algebra must match an fp64 recurrence of the raw rows."""
     batch, tokens = 3, 8
     q, k, v, a, b, A_log, dt_bias = _packed_inputs(
         batch, tokens, seed=21, heads=H_TP1, value_heads=HV_TP1
@@ -276,7 +282,9 @@ def test_output_only_verify_without_qk_l2norm_fp32_pool():
     # Unit-norm-sized rows keep the delta rule stable without the L2 norm.
     q, k = (q.float() * D**-0.5).bfloat16(), (k.float() * D**-0.5).bfloat16()
     gen = torch.Generator(device=DEVICE).manual_seed(22)
-    pool = torch.randn(4, HV_TP1, D, D, device=DEVICE, generator=gen) * 0.3
+    pool = (torch.randn(4, HV_TP1, D, D, device=DEVICE, generator=gen) * 0.3).to(
+        pool_dtype
+    )
     reads = torch.tensor([2, 0, 3], device=DEVICE, dtype=torch.int32)
     out = gdn_decode_mtp(
         q=q, k=k, v=v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
