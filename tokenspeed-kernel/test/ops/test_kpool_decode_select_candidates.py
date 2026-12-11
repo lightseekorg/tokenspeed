@@ -276,3 +276,84 @@ def test_parts_and_batches_share_one_binary() -> None:
     ):
         select(12, 3, 4)
         select(16, 1, 2)
+
+
+def test_mixed_batch_decode_rows_expand_from_any_row() -> None:
+    """A mixed batch's decode rows follow its extend rows: they expand into
+    the forward's top-k workspaces, and read the context lengths and page
+    table, from the first decode request on. Every offset expands the slots
+    a batch of its own does, with the binaries of the first."""
+    from tokenspeed_kernel.ops.attention.kpool._triton import expand
+
+    batch = _batch(seed=5)
+    rows = batch["q"].shape[0]
+    records = [
+        torch.stack((pools, scores.view(torch.int32)), dim=-1)
+        for pools, scores in (
+            kpool_decode_select_candidates(
+                batch["q"],
+                batch["cache"],
+                batch["weights"],
+                batch["seq_lens"],
+                batch["index_table"],
+                part=0,
+                num_parts=1,
+                pool_size=_POOL,
+                page_size=_PAGE,
+                topk_pools=_TOPK_POOLS,
+                softmax_scale=_SCALE,
+                q_len_per_req=_Q_LEN,
+                apply_relu=True,
+                max_seq_len=_MAX_SEQ_LEN,
+            ),
+        )
+    ]
+    pool_ids, _ = dsa_merge_candidates(
+        torch.stack(records), topk=_TOPK_POOLS, solution=None
+    )
+
+    def expand_at(extend_requests: int, extend_rows: int):
+        seq_lens = torch.cat(
+            (
+                torch.full((extend_requests,), 5, dtype=torch.int32, device="cuda"),
+                batch["seq_lens"],
+            )
+        )
+        kv_table = torch.cat(
+            (
+                torch.zeros(
+                    (extend_requests, batch["kv_table"].shape[1]),
+                    dtype=torch.int32,
+                    device="cuda",
+                ),
+                batch["kv_table"],
+            )
+        )
+        width = _TOPK_POOLS * _POOL + _POOL - 1
+        slots = torch.empty(
+            (extend_rows + rows, width), dtype=torch.int32, device="cuda"
+        )
+        lens = torch.empty(extend_rows + rows, dtype=torch.int32, device="cuda")
+        kpool_decode_expand_pools(
+            pool_ids,
+            seq_lens[extend_requests:],
+            kv_table[extend_requests:],
+            q_len_per_req=_Q_LEN,
+            pool_size=_POOL,
+            kv_page_size=_KV_PAGE,
+            append_tail=True,
+            out=slots[extend_rows:],
+            lens_out=lens[extend_rows:],
+        )
+        return slots[extend_rows:], lens[extend_rows:]
+
+    want = expand_at(0, 0)
+    with assert_no_triton_compile(
+        kpool_triton._kpool_decode_metadata_kernel, expand._kpool_expand_slots_kernel
+    ):
+        for extend_requests, extend_rows in ((1, 1001), (2, 333), (3, 7)):
+            got = expand_at(extend_requests, extend_rows)
+            assert torch.equal(got[1], want[1])
+            for row in range(rows):
+                count = int(want[1][row])
+                assert torch.equal(got[0][row, :count], want[0][row, :count])

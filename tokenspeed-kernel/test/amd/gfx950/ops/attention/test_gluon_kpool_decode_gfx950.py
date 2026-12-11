@@ -727,6 +727,47 @@ def test_selection_does_not_recompile_across_batches() -> None:
         invoke([5000 + 97 * r for r in range(48)], 4)
 
 
+def test_mixed_batch_rows_select_into_workspace_slices() -> None:
+    """A mixed batch's decode rows select into the forward's top-k
+    workspaces from its first decode row on, whose odd row width leaves the
+    slices unaligned; every offset selects the reference's pools with the
+    first offset's binaries."""
+    table_width = 300
+    max_seq_len = table_width * _KV_PAGE
+    inputs = _selection_inputs([5000, 900, 3001], 4, 7, table_width)
+    tokens = inputs["q"].shape[0]
+    width = _TOPK * _POOL + _POOL - 1
+
+    def select_at(offset):
+        out = torch.full(
+            (offset + tokens, width), -7, device=_DEVICE, dtype=torch.int32
+        )
+        lens_out = torch.full((offset + tokens,), -7, device=_DEVICE, dtype=torch.int32)
+        kpool_decode_topk(
+            inputs["q"],
+            inputs["plane"],
+            inputs["weights"],
+            inputs["seq_lens"],
+            inputs["table"],
+            inputs["table"],
+            pool_size=_POOL,
+            page_size=_PAGE,
+            kv_page_size=_KV_PAGE,
+            topk_pools=_TOPK,
+            softmax_scale=_SCALE,
+            q_len_per_req=4,
+            max_seq_len=max_seq_len,
+            out=out[offset:],
+            lens_out=lens_out[offset:],
+        )
+        return out[offset:], lens_out[offset:]
+
+    _assert_matches_reference(inputs, 4, select_at(0))
+    with assert_no_triton_compile(*_topk_kernels()):
+        for offset in (1, 2, 3, 1001):
+            _assert_matches_reference(inputs, 4, select_at(offset))
+
+
 def test_warmup_covers_every_query_row_bucket() -> None:
     from tokenspeed_kernel.ops.tuning import kernel_warmup
 

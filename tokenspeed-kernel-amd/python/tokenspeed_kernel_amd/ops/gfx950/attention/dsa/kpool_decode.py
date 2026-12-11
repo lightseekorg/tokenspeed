@@ -550,9 +550,11 @@ def gluon_kpool_decode_topk_gfx950(
         position = part_end
 
 
+# A mixed batch's decode rows write slices of the forward's top-k workspaces
+# at its first decode row; rows of the odd-width output are unaligned anyway.
 @gluon.jit(
     do_not_specialize=("block_table_stride", "block_table_cols", "q_len_per_req"),
-    do_not_specialize_on_alignment=("seq_lens", "block_table"),
+    do_not_specialize_on_alignment=("out", "lens_out", "seq_lens", "block_table"),
 )
 def gluon_kpool_decode_topk_expand_gfx950(
     out,

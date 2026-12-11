@@ -26,8 +26,12 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 
 
+# A mixed batch's decode rows are slices of the forward's page table and
+# top-k workspaces at its first decode row; rows of the odd-width output are
+# unaligned anyway.
 @triton.jit(
     do_not_specialize=["block_table_stride", "block_table_cols"],
+    do_not_specialize_on_alignment=["out", "lens", "block_table"],
 )
 def _kpool_expand_slots_kernel(
     out,
