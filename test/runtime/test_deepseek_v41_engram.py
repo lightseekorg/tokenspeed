@@ -1314,6 +1314,38 @@ def test_engram_host_table_server_arg():
         parser.parse_args(["--model", "x", "--engram-host-table-alloc", "thp"])
 
 
+@pytest.mark.parametrize("nodes,devices_per_node", [(1, 8), (2, 4), (8, 8)])
+def test_ascend_engram_group_spans_engine_ranks(nodes, devices_per_node):
+    pytest.importorskip("torch_npu")
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    world = nodes * devices_per_node
+    args = dict(
+        model="x",
+        device="npu",
+        disable_prefill_graph=True,
+        disable_pdl=True,
+        nnodes=nodes,
+        node_rank=0,
+        world_size=world,
+        nprocs_per_node=devices_per_node,
+        attn_tp_size=1,
+        data_parallel_size=world,
+    )
+    full = ServerArgs(**args, engram_group_size=world)
+    full.mapping.rank = world - 1
+    assert full.mapping.world_group == tuple(range(world))
+    with pytest.raises(ValueError, match="all engine ranks"):
+        ServerArgs(**args, engram_group_size=world // 2)
+    with pytest.raises(ValueError, match="immutable"):
+        ServerArgs(
+            **args,
+            engram_group_size=world,
+            enable_memory_saver=True,
+            weight_memory_policy="cpu_backup",
+        )
+
+
 def test_engram_group_server_args_take_tcp_stores_and_runai_streamer():
     """Groups accept tcp:// stores and runai_streamer; bad values fail early."""
     from tokenspeed.runtime.utils.server_args import ServerArgs

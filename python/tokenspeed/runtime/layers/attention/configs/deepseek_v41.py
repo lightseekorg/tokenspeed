@@ -32,6 +32,7 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_CACHE_FORMATS,
     v41_layer_mapping,
+    v41_prefill_kv_workspace_rows,
 )
 
 
@@ -46,6 +47,7 @@ def is_deepseek_v41_config(hf_config) -> bool:
 
 @dataclass(kw_only=True)
 class DeepseekV41Config(SoftmaxAttnConfig):
+    disaggregation_mode: str
     compress_ratios: tuple[int, ...]
     kv_owners: tuple[int, ...]
     index_sources: tuple[int, ...]
@@ -179,6 +181,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
         )
         spec = cls(
             backend_name="deepseek_v41",
+            disaggregation_mode=server_args.disaggregation_mode,
             num_attention_heads=model_config.num_attention_heads,
             num_kv_heads=1,
             head_dim=int(hf.head_dim),
@@ -214,6 +217,14 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             components=(spec,),
             kernel_page_size=64,
             **kwargs,
+        )
+
+    def prefill_kv_workspace_rows(self, context_len: int) -> int:
+        """Rows to reserve and allocate for this engine's BF16 prefill gather."""
+        if self.disaggregation_mode == "decode":
+            return 0
+        return v41_prefill_kv_workspace_rows(
+            context_len, self.max_query_tokens, self.kv_owners, self.compress_ratios
         )
 
     def row_layout(self):

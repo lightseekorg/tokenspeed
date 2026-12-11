@@ -6243,6 +6243,7 @@ class _RecordingExperts:
 
     def __init__(self):
         self.calls = []
+        self.plan = {"decode_low_latency_rows": None}
 
     def __call__(self, **kwargs):
         self.calls.append(kwargs)
