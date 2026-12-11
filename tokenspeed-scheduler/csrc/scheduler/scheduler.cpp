@@ -132,7 +132,9 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     for (const CacheGroupConfig& group : config_.cache_groups) {
         cache_group_ids_.push_back(group.group_id);
     }
-    max_single_request_tokens_ = CapacityModel{config_}.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
+    const CapacityModel capacity{config_};
+    max_single_request_tokens_ = capacity.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
+    max_unbudgeted_request_tokens_ = capacity.MaxUnbudgetedRequestTokens(coordinator_.TotalLcmBlocks());
 
     if (config_.enable_kv_cache_events) {
         coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
@@ -699,9 +701,11 @@ void Scheduler::submitRequests(const std::vector<RequestSpec>& request_specs,
                                         std::to_string(max_token_limit) +
                                         ", the int32 token range less its decode and rounding headroom");
         }
-        if (token_limit > max_single_request_tokens_) {
+        const std::int32_t cache_limit =
+            spec.max_new_tokens > 0 ? max_single_request_tokens_ : max_unbudgeted_request_tokens_;
+        if (token_limit > cache_limit) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
-                                        " exceeds cache capacity " + std::to_string(max_single_request_tokens_));
+                                        " exceeds cache capacity " + std::to_string(cache_limit));
         }
         pending_requests.push_back(local_probe_plan
                                        ? std::make_unique<Request>(spec, config_.prefix_granularity, *local_probe_plan)

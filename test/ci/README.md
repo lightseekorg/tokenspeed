@@ -997,7 +997,9 @@ generated Slurm commands and scripts.
 `--wait` keeps the dispatcher process alive until every submitted Slurm job
 reaches a terminal state. `--report-dir PATH` then collects a `manifest.json`,
 Markdown summary, per-job logs, and available `result.json` files under
-`PATH`. The command succeeds only when every job reaches `COMPLETED`. SIGINT or
+`PATH`. The command succeeds only when every job reaches `COMPLETED` and every
+required packed task has a passing result. Completed allocations allow up to
+60 seconds for required task result files to become readable. SIGINT or
 SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
 
 Packed tasks show their own results rather than the allocation's combined exit

@@ -1251,12 +1251,11 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         // reserved speculative slots after a prefill interrupts decode instead
         // of charging another verify span on every restart.
         const std::int64_t verify_end = std::int64_t{num_computed_tokens} + pending_decode_tokens + decode_width;
-        // Draft writes land in the next verify window up to the token limit; admission covers none without a budget.
-        const std::int64_t draft_end =
-            request->HasDeclaredBudget()
-                ? std::min({verify_end + CapacityModel::DraftWindowTokens(config_), request->TokenLimit(),
-                            std::int64_t{std::numeric_limits<std::int32_t>::max()}})
-                : verify_end;
+        // Non-causal draft attention reads the whole block past the output limit;
+        // clamp its anchor so every position has a real KV page.
+        const std::int64_t draft_end = request->HasDeclaredBudget() ? std::min(verify_end, request->TokenLimit()) +
+                                                                          CapacityModel::DraftWindowTokens(config_)
+                                                                    : verify_end;
         const std::int32_t decode_end =
             CheckedInt32(std::max(verify_end, draft_end), "a decode window exceeds int32 token positions");
         std::int32_t reserved_end = decode_end;
