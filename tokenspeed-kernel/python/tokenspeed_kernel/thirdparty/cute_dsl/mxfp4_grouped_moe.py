@@ -900,6 +900,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         # Define shared storage for kernel
         @cute.struct
         class SharedStorage:
+            # Keep ownership metadata at fixed offsets when tile passes reuse
+            # this arena with different pipeline barrier counts.
+            tmem_dealloc_mbar_ptr: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
             # (bidx, bidy, bidz, valid)
             sInfo: cute.struct.Align[
                 cute.struct.MemRange[
@@ -926,8 +930,6 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 cutlass.Int64, self.num_tile_stage * 2
             ]
             overlap_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
-            tmem_dealloc_mbar_ptr: cutlass.Int64
-            tmem_holding_buf: cutlass.Int32
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
             sC: cute.struct.Align[
                 cute.struct.MemRange[
@@ -2912,7 +2914,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             #
             # Dealloc the tensor memory buffer
             #
-            tmem.relinquish_alloc_permit()
+            if cutlass.const_expr(not self.combined_tiles):
+                tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
             #
@@ -3568,4 +3571,9 @@ class DynamicRouteTiles:
                 if cutlass.const_expr(i < 3):
                     cute.arch.cluster_arrive()
                     cute.arch.cluster_wait()
+        # Later tile passes still allocate TMEM in the same CTA.
+        if cute.arch.warp_idx() == self.geometries[0].epilog_warp_id[0]:
+            cute.arch.relinquish_tmem_alloc_permit(
+                is_two_cta=self.geometries[0].use_2cta_instrs
+            )
         cute.arch.griddepcontrol_launch_dependents()

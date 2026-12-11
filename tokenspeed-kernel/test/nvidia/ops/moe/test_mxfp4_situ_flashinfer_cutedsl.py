@@ -291,6 +291,17 @@ def test_fc2_overlapping_accumulator_tail(tokens, routing):
         assert_equivalent(actual, cubin(banks[1], x, ids, weights))
 
 
+def test_adaptive_route_tmem_lifetime():
+    plans, banks = make_case(hidden=3584, intermediate=384, experts=896, top_k=16)
+    x, ids, weights = inputs(306, hidden=3584, experts=896, top_k=16)
+    ids.copy_((torch.arange(306 * 16, device="cuda") % 894 + 2).reshape(306, 16))
+    ids[:253, 0] = 0
+    ids[:239, 1] = 1
+    expected = cubin(banks[1], x, ids, weights)
+    for _ in range(3):
+        assert_equivalent(run(plans[0], banks[0], x, ids, weights), expected)
+
+
 def test_empty_and_zero_input(small_case):
     plans, banks = small_case
     x, ids, weights = inputs(0)
