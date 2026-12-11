@@ -392,6 +392,20 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._execution_slots = execution_slots
 
     def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        """Bind the per-request stop flags read by the retained-history commit.
+
+        Retains a direct reference to ``stopped`` without copying. Each verify
+        commit indexes it by request slot so a request that ends in this step
+        folds its accepted records into its live State page and clears its
+        execution slot.
+
+        Args:
+            stopped: One-dimensional ``torch.bool`` tensor with one flag per
+                request slot (``RuntimeStates.stopped``).
+
+        Raises:
+            ValueError: If ``stopped`` is not a 1D ``torch.bool`` tensor.
+        """
         if stopped.ndim != 1 or stopped.dtype != torch.bool:
             raise ValueError("request stop flags must be a bool vector")
         self._request_stopped = stopped

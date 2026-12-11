@@ -314,7 +314,28 @@ class GdnRetainedHistory:
         *,
         actual_bs: int,
     ) -> None:
-        """Make room for verify and place each dense base on its live page."""
+        """Make room for verify and place each dense base on its live page.
+
+        Copies ``slots`` into the graph-stable ``decode_slots`` and records the
+        prepared record counts and ring heads used by the next ``commit``.
+        Folds a slot's dense base from its read page into its write page when
+        the pages differ, and folds its retained records into that page first
+        when another verify round would exceed the history capacity. Retains
+        ``request_slots`` and ``write_pages`` until ``commit``. Neither page
+        table is modified.
+
+        Args:
+            slots: INT64 execution slots of the decode rows, one per row. They
+                select rows of ``records``, ``ring``, and ``slot_state``.
+            request_slots: Request slots of the same rows. ``commit`` uses them
+                to read each request's stop flag.
+            read_pages: INT32 table of shape ``(group_count, rows)`` holding the
+                State page each row's dense base currently lives on.
+            write_pages: INT32 table of the same shape holding each row's live
+                State page for this step.
+            actual_bs: Number of leading rows that belong to real requests;
+                padded rows beyond it are not prepared.
+        """
         self.decode_slots[: slots.numel()].copy_(slots)
         self.live_pages = write_pages
         self.request_slots = request_slots
