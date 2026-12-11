@@ -900,6 +900,7 @@ import tokenspeed_kernel.ops.sampling.triton.canonical_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.full_vocab  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.packed_chain  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.synthetic  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401

@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GdnStateCheckpoints,
     gdn_chunk_prefill,
     gdn_decode_mtp,
+    gdn_decode_packed,
     gdn_decode_step,
     gdn_replay_commit,
     gdn_tree_verify_needs_node_states,
@@ -65,6 +66,7 @@ from tokenspeed_kernel.ops.attention.kda.triton import (
 from tokenspeed_kernel.ops.conv import (
     PREFILL_QKV_CHANNEL_MULTIPLE,
     causal_conv1d_fn,
+    causal_conv1d_packed_verify,
     causal_conv1d_qkv_fn,
     causal_conv1d_qkv_l2norm_supported,
     causal_conv1d_update,
@@ -78,6 +80,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
+from tokenspeed.runtime.execution.adaptive_verify_layout import packed_commit_lengths
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     scrub_padding_tail,
 )
@@ -234,6 +237,7 @@ class MambaForwardMetadata:
     # from scan_query_start_loc (``_build_prefill_scan_plan``); None for scans
     # that plan inside each launch.
     prefill_scan_plan: Any = None
+    packed_verify: bool = False
 
     @property
     def prefill_token_extent(self) -> int | None:
@@ -851,6 +855,11 @@ class MambaAttnBackend(AttentionBackend):
             (len(group_ids), bs), dtype=torch.int32, device=accepted_length.device
         )
         steps = torch.empty(bs, dtype=torch.int32, device=accepted_length.device)
+        packed = self.forward_metadata.packed_verify
+        if packed:
+            accepted_length = packed_commit_lengths(
+                accepted_length, self.forward_metadata.query_start_loc
+            )
         for out_row, group_id in enumerate(group_ids):
             commit_state_pages(
                 accepted_length,
@@ -861,6 +870,9 @@ class MambaAttnBackend(AttentionBackend):
                 out_row=out_row,
                 steps_out=steps,
             )
+        if packed:
+            write_stack.masked_fill_(accepted_length[None, :] == 0, -1)
+            steps.copy_(accepted_length)
         return write_stack, steps
 
     def _replay_commit(
@@ -1383,6 +1395,9 @@ class MambaAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         **kwargs,
     ):
+        layout = kwargs.get("verify_layout")
+        if layout is not None and not self.supports_packed_verify:
+            raise ValueError("recurrent attention does not support packed verify")
         is_target_verify = (
             forward_mode.is_decode_or_idle() and self.deferred_state_commit
         )
@@ -1431,10 +1446,21 @@ class MambaAttnBackend(AttentionBackend):
                 state_out_blocks_by_group[gid] = state_out
         self._qsl_dirty[bs - 1] = False
         self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
+        if layout is not None:
+            self._qsl_dirty[bs - 1] = True
         self.forward_metadata = MambaForwardMetadata(
-            query_start_loc=self.query_start_loc_list[bs - 1],
-            scan_query_start_loc=self.query_start_loc_list[bs - 1],
+            query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
+            scan_query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
             mamba_output_indices=mamba_output_indices,
+            packed_verify=layout is not None,
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
         )
@@ -1452,6 +1478,9 @@ class MambaAttnBackend(AttentionBackend):
         for_graph_replay: bool = False,
         **kwargs,
     ) -> None:
+        layout = kwargs.get("verify_layout")
+        if layout is not None and not self.supports_packed_verify:
+            raise ValueError("recurrent attention does not support packed verify")
         if num_extends == 0:
             self._prefill_request_layout = None
         del kwargs
@@ -1550,10 +1579,21 @@ class MambaAttnBackend(AttentionBackend):
                 self._replay_contract_state_blocks(bs, real_bs, seq_lens, block_tables)
             )
 
+        if layout is not None:
+            self._qsl_dirty[bs - 1] = True
         self.forward_metadata = MambaForwardMetadata(
-            query_start_loc=self.query_start_loc_list[bs - 1],
-            scan_query_start_loc=self.query_start_loc_list[bs - 1],
+            query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
+            scan_query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
             mamba_output_indices=mamba_output_indices,
+            packed_verify=layout is not None,
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
         )
@@ -2065,6 +2105,24 @@ class MambaAttnBackend(AttentionBackend):
         )
 
         query_start_loc = self.forward_metadata.query_start_loc
+        if is_target_verify and self.forward_metadata.packed_verify:
+            return self._forward_packed_verify(
+                mixed_qkv,
+                conv_weights,
+                bias,
+                activation,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                layer_id=layer_id,
+                key_dim=key_dim // attn_tp_size,
+                value_dim=value_dim // attn_tp_size,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                output_norm=output_norm,
+                D=D,
+            )
 
         conv_replay = None
         conv_rows = None
@@ -2390,6 +2448,84 @@ class MambaAttnBackend(AttentionBackend):
 
         return apply_kda_output_norm(core_attn_out, output_norm)
 
+    def _forward_packed_verify(
+        self,
+        mixed_qkv,
+        conv_weights,
+        bias,
+        activation,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        *,
+        layer_id,
+        key_dim,
+        value_dim,
+        head_k_dim,
+        head_v_dim,
+        output_norm,
+        D,
+    ):
+        """CSR target verify; private state keeps its fixed W scratch coordinates."""
+        _reject_skip_term(D)
+        metadata = self.forward_metadata
+        indptr = metadata.query_start_loc
+        bs, width = indptr.numel() - 1, self.speculative_num_draft_tokens
+        capacity = mixed_qkv.shape[0]
+        state_in, _, _, ssm_comp = self.layer_state(layer_id)
+        conv_scratch, ssm_scratch = self._verify_scratch[layer_id]
+        if layer_id == self._state_layer_ids()[0]:
+            self._seed_verify_scratch_batched(bs, width)
+        bases = self._verify_scratch_base_rows(bs, width)
+        output_indices = metadata.mamba_output_indices
+        conv_replay = (
+            self._replay_inputs(layer_id, capacity, a, b, A_log=A_log, dt_bias=dt_bias)
+            if self.replay_ssm
+            else None
+        )
+        rows = causal_conv1d_packed_verify(
+            mixed_qkv,
+            conv_scratch,
+            conv_weights,
+            bias,
+            activation,
+            query_start_loc=indptr,
+            conv_state_indices=bases,
+            output_state_indices=output_indices,
+            replay_payload=conv_replay,
+        )
+        q, k, v = _packed_qkv_views(
+            rows,
+            num_q_heads=key_dim // head_k_dim,
+            num_k_heads=key_dim // head_k_dim,
+            num_v_heads=value_dim // head_v_dim,
+            head_q=head_k_dim,
+            head_k=head_k_dim,
+            head_v=head_v_dim,
+        )
+        read_committed = self.replay_ssm or self._verify_reads_committed_recurrent_state
+        result = gdn_decode_packed(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a.reshape(1, capacity, -1),
+            dt_bias=dt_bias,
+            b=b.reshape(1, capacity, -1),
+            initial_state=ssm_comp if read_committed else ssm_scratch,
+            initial_state_indices=state_in[:bs] if read_committed else bases,
+            output_state=None if self.replay_ssm or not read_committed else ssm_scratch,
+            output_state_indices=None if self.replay_ssm else output_indices,
+            query_start_loc=indptr,
+            verify_width=width,
+        )
+        if output_norm is None:
+            return result
+        return apply_kda_output_norm(result, output_norm).view(
+            1, capacity, -1, head_v_dim
+        )
+
     def _replay_inputs(
         self,
         layer_id: int,
@@ -2413,8 +2549,13 @@ class MambaAttnBackend(AttentionBackend):
             replay.parameters[layer_slot, 1].copy_(dt_bias)
             replay.initialized_layers.add(layer_id)
         # A family without a beta gate (Mamba2) repeats a in the unused b slot.
+        payload_rows = seq_len
+        if self.forward_metadata.packed_verify:
+            payload_rows = (
+                self.forward_metadata.query_start_loc.numel() - 1
+            ) * self.speculative_num_draft_tokens
         return (
-            replay.payload[layer_slot, :seq_len],
+            replay.payload[layer_slot, :payload_rows],
             a.view(seq_len, -1),
             (a if b is None else b).view(seq_len, -1),
         )

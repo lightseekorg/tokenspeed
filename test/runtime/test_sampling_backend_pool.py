@@ -428,6 +428,39 @@ class TestTritonRouteSelection:
             CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P
         )
 
+    @pytest.mark.parametrize("width", [1, 4])
+    def test_packed_profiles_cover_reachable_sampling_routes(self, width):
+        profiles = set(self.backend.packed_profile_variants(width))
+        reached = set()
+        for top_k, top_p in [(-1, 1.0), (-1, 0.95), (20, 1.0), (20, 0.95)]:
+            self.backend.prepare_step(
+                admission_ids=[len(reached) + 1],
+                request_pool_indices=[1],
+                sampling_params_list=[_sp("a", top_k=top_k, top_p=top_p)],
+                num_tokens_per_req=width,
+            )
+            reached.add(self.backend.cuda_graph_replay_variant(width))
+        self.backend.prepare_step(
+            admission_ids=[10, 11],
+            request_pool_indices=[1, 2],
+            sampling_params_list=[_sp("a", top_k=-1), _sp("b", top_k=20)],
+            num_tokens_per_req=width,
+        )
+        reached.add(self.backend.cuda_graph_replay_variant(width))
+        assert profiles == reached
+
+    def test_speculative_packed_profiles_require_exact_native_row_rs(self):
+        from dataclasses import replace
+
+        backend = TritonSamplingBackend(
+            replace(_make_config(), enable_speculative_sampling=True)
+        )
+        assert set(backend.packed_profile_variants(4)) == {
+            CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
+            CUDA_GRAPH_VARIANT_TRITON_TOP_K,
+            CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P,
+        }
+
     def test_verify_finite_top_k_top_p_uses_direct_sampler(self):
         n = 4
         self.backend.prepare_step(

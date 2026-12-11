@@ -20,10 +20,25 @@
 
 """CSR target rows retain their original fixed-width candidate coordinates."""
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+@dataclass
+class AdaptiveVerifyLayout:
+    """source_rows is a 1D [T] input map, not a 2D [B,W] accepted-output map.
+    live_rows excludes graph padding and requests outside the actual batch.
+    """
+
+    query_capacity: int
+    candidate_width: int
+    query_start_loc: "Tensor"
+    source_rows: "Tensor"
+    live_rows: "Tensor | None" = None
+    replay_variant: str = "default"
 
 
 def mark_verify_live_rows(
@@ -43,7 +58,7 @@ def verify_layout_indices(
         or candidate_width < 1
         or any(not 1 <= n <= candidate_width for n in counts)
     ):
-        raise ValueError("counts must include an anchor and fit the draft")
+        raise ValueError("counts must be nonnegative and fit the draft")
     if not sum(counts) <= query_capacity <= len(counts) * candidate_width:
         raise ValueError("query capacity must cover assigned rows")
     rows = [r * candidate_width + c for r, n in enumerate(counts) for c in range(n)]
@@ -51,3 +66,42 @@ def verify_layout_indices(
     for n in counts:
         starts.append(starts[-1] + n)
     return rows, starts
+
+
+@dataclass(frozen=True)
+class AcceptedVerifyRows:
+    """Committed input prefix and its last CSR row."""
+
+    counts: "Tensor"
+    last_rows: "Tensor"
+
+
+def accepted_verify_rows(
+    layout: AdaptiveVerifyLayout, accepted_lengths: "Tensor"
+) -> AcceptedVerifyRows:
+    """Map final (after stop/EOS) lengths to target hidden/KV input rows.
+
+    Zero commits and idle intervals have last_rows=-1 and no source rows.
+    The correction/bonus output has no hidden of its own in this round.
+    """
+    import torch
+
+    starts = layout.query_start_loc[:-1]
+    widths = layout.query_start_loc[1:] - starts
+    counts = torch.minimum(accepted_lengths.to(torch.int64).clamp_min(0), widths)
+    last = torch.where(counts > 0, starts + counts - 1, -1)
+    return AcceptedVerifyRows(counts.to(torch.int32), last)
+
+
+def packed_cache_lengths(seq_lens, indptr, width, *, out):
+    """Visible cached suffix lengths with the uncomputed verify suffix removed."""
+    out.copy_((seq_lens - width + indptr.diff()).clamp_min(1))
+
+
+def packed_commit_lengths(accepted, indptr):
+    """Never publish a recurrent endpoint beyond a live CSR prefix."""
+    import torch
+
+    return torch.minimum(
+        accepted.clamp_min(0), indptr.diff()[: accepted.numel()].to(accepted.dtype)
+    )

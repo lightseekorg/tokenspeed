@@ -917,6 +917,122 @@ def gdn_pending_replay_supported(
     )
 
 
+def gdn_decode_packed(
+    q,
+    k,
+    v,
+    *,
+    A_log,
+    a,
+    dt_bias,
+    b,
+    initial_state,
+    initial_state_indices,
+    output_state,
+    output_state_indices,
+    query_start_loc,
+    verify_width,
+    scale=None,
+    use_qk_l2norm=True,
+):
+    """Scan packed [1, T, heads, dim] rows by device CSR bounds.
+
+    initial_state_indices is [B]. Optional output_state_indices [B,W] stage
+    each live endpoint in private scratch; None leaves committed state intact
+    for ReplaySSM. Returned capacity-shaped output has zero inactive tail.
+    """
+    bs = query_start_loc.numel() - 1
+    if (
+        query_start_loc.dtype not in (torch.int32, torch.int64)
+        or not query_start_loc.is_contiguous()
+        or verify_width < 1
+    ):
+        raise ValueError(
+            "packed GDN requires contiguous integer CSR and positive width"
+        )
+    if (
+        q.ndim != 4
+        or q.shape[0] != 1
+        or k.shape != q.shape
+        or v.ndim != 4
+        or v.shape[:2] != q.shape[:2]
+        or query_start_loc.ndim != 1
+        or initial_state_indices.shape != (bs,)
+        or (
+            output_state_indices is not None
+            and output_state_indices.shape != (bs, verify_width)
+        )
+    ):
+        raise ValueError("invalid packed GDN geometry")
+    for indices in (initial_state_indices, output_state_indices):
+        if indices is not None and (
+            indices.dtype not in (torch.int32, torch.int64)
+            or not indices.is_contiguous()
+        ):
+            raise ValueError("packed GDN requires contiguous integer state indices")
+    kernel = select_kernel(
+        "attention",
+        "gdn_decode_packed",
+        _attention_format_signature(q=q, k=k, v=v),
+        traits={
+            "head_dim": q.shape[-1],
+            "value_head_dim": v.shape[-1],
+            "verify_tokens": verify_width,
+            "output_only": output_state is None and output_state_indices is None,
+            "wy_compatible": (
+                q.dtype == k.dtype == v.dtype
+                and q.shape[2] > 0
+                and v.shape[2] > 0
+                and v.shape[2] % q.shape[2] == 0
+                and initial_state.shape[1:] == (v.shape[2], 128, 128)
+                and initial_state.stride()[1:] == (16384, 128, 1)
+                and initial_state.stride(0) >= v.shape[2] * 16384
+                and a.shape == b.shape == (1, q.shape[1], v.shape[2])
+                and A_log.shape == dt_bias.shape == (v.shape[2],)
+                and all(
+                    t.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    for t in (a, b, A_log, dt_bias, initial_state)
+                )
+                and A_log.is_contiguous()
+                and dt_bias.is_contiguous()
+                and initial_state_indices.is_contiguous()
+                and initial_state_indices.dtype in (torch.int32, torch.int64)
+            ),
+        },
+    )
+    ShapeCapture.get().record(
+        "attention",
+        "gdn_decode_packed",
+        kernel.name,
+        q.dtype,
+        {
+            "batch_size": bs,
+            "query_capacity": q.shape[1],
+            "verify_width": verify_width,
+            "num_v_heads": v.shape[-2],
+            "head_dim": q.shape[-1],
+            "head_v_dim": v.shape[-1],
+        },
+    )
+    return kernel(
+        q=q,
+        k=k,
+        v=v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        output_state=output_state,
+        output_state_indices=output_state_indices,
+        query_start_loc=query_start_loc,
+        verify_width=verify_width,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+    )
+
+
 def gdn_decode_mtp(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1872,6 +1988,7 @@ def gdn_replay_commit_supported(
 # isort: off
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 

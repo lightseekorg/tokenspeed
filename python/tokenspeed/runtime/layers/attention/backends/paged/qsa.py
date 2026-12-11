@@ -103,6 +103,7 @@ class QSAAttnBackend(MHAAttnBackend):
             dataclasses.replace(spec, backend_name="mha"),
             kernel_page_size=kernel_page_size,
         )
+        self.supports_packed_verify = False
         self._metadata_capacity_rows = 0
         self._qsa_workspace = QSAWorkspace()
         self._fp8_query = (

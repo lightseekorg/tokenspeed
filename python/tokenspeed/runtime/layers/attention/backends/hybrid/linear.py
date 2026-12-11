@@ -300,6 +300,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         # records readiness. Children do not record a second step here.
         self.linear_attn_backend.register_step_counter(step_counter)
 
+    @property
+    def supports_packed_verify(self):
+        return (
+            self.full_attn_backend.supports_packed_verify
+            and self.linear_attn_backend.supports_packed_verify
+        )
+
     def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
         self.full_attn_backend.init_forward_metadata_capture_cuda_graph(*args, **kwargs)
         self.linear_attn_backend.init_forward_metadata_capture_cuda_graph(

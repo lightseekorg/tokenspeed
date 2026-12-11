@@ -82,6 +82,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
     """Full sampling backend with TokenSpeed-owned state and Triton kernels."""
 
     # verify() here adds penalties and logit processors with no tree path yet.
+    supports_packed_verify = False
     supports_tree_verify = False
 
     def reads_sparse_draft_q(self) -> bool:

@@ -37,6 +37,7 @@ register_cuda_ci(est_time=30, suite="runtime-1gpu")
 from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
 
 from tokenspeed.runtime.configs.model_config import _is_dflash2_mla
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
@@ -75,6 +76,51 @@ from tokenspeed.runtime.models.dflash2 import (
     _score_edges,
 )
 from tokenspeed.runtime.models.monokernel import MonokernelState
+
+
+def cpu_dflash(drafter_cls=DFlash):
+    """Initialize real host state while replacing GPU/weight setup only."""
+    from contextlib import ExitStack
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class Config:
+        hidden_size: int = 8
+        dflash_config: dict = field(default_factory=lambda: {"mask_token_id": 0})
+
+    @dataclass
+    class Args:
+        speculative_draft_model_path: str = "unused-cpu-fixture"
+        enable_adaptive_verify: bool = False
+
+    @dataclass
+    class Runner:
+        model: torch.nn.Module
+        server_args: Args = field(default_factory=Args)
+        device: str = "cpu"
+
+    @dataclass
+    class Capacity:
+        max_bs: int = 2
+
+    model = torch.nn.Module()
+    model.config = Config()
+    model.target_layer_ids = []
+    model.markov_head = torch.nn.Linear(1, 1)
+    with ExitStack() as patches:
+        for name in (
+            "_init_native_buffers",
+            "_validate_draft_attention_window",
+            "_validate_draft_window_sink",
+            "_validate_draft_forward_batch_invariance",
+            "_init_fused_kv_helper",
+            "_init_context_taps",
+        ):
+            patches.enter_context(mock.patch.object(DFlash, name))
+        return drafter_cls(
+            4, 1, draft_model_runner=Runner(model), input_buffers=Capacity()
+        )
+
 
 _CUDA_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"
@@ -433,7 +479,7 @@ def _window_validator(*windows: int, supported: bool, backend: str) -> DFlash:
         _draft_attention(window, layer_id=layer_id)
         for layer_id, window in enumerate(windows)
     )
-    drafter = DFlash.__new__(DFlash)
+    drafter = cpu_dflash()
     drafter.model = model
     drafter.attn_backend = SimpleNamespace(supports_layer_sliding_window=supported)
     drafter.draft_model_runner = SimpleNamespace(
@@ -452,7 +498,7 @@ def _sink_validator(*sinks: int, supported: bool, backend: str) -> DFlash:
         _draft_attention(4095, sink, layer_id=layer_id)
         for layer_id, sink in enumerate(sinks)
     )
-    drafter = DFlash.__new__(DFlash)
+    drafter = cpu_dflash()
     drafter.model = model
     drafter.attn_backend = SimpleNamespace(supports_layer_window_sink=supported)
     drafter.draft_model_runner = SimpleNamespace(
@@ -810,7 +856,7 @@ def test_the_fused_mla_context_write_reproduces_the_per_layer_chain() -> None:
 
 def test_a_mixed_batch_derives_draft_lengths_without_reading_the_device() -> None:
     """Prefill+decode batches must not stop the stream once per request."""
-    drafter = DFlash.__new__(DFlash)
+    drafter = cpu_dflash()
     drafter.spec_num_tokens = 4
     drafter.device = torch.device("cpu")
     positions = torch.tensor([10, 11, 12, 13, 14, 20, 21, 22, 23, 30, 31, 32, 33])
@@ -837,7 +883,10 @@ def test_a_mixed_batch_derives_draft_lengths_without_reading_the_device() -> Non
         out[: rows.numel()] = rows.reshape(-1)
         return out
 
-    ctx = SimpleNamespace(
+    ctx = ForwardContext(
+        token_to_kv_pool=None,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=None,
         dspark_context_producer=None,
         bs=3,
         num_extends=1,
@@ -939,7 +988,7 @@ def _dspark_context_drafter(
     )
     router.init_cuda_graph_state(2)
 
-    drafter = DSpark.__new__(DSpark)
+    drafter = cpu_dflash(DSpark)
     drafter.spec_num_tokens = 4
     drafter.attn_backend = router
     drafter.input_buffers = SimpleNamespace(
@@ -981,7 +1030,10 @@ def test_dspark_context_writes_cover_every_target_verify_row() -> None:
         forward_mode=ForwardMode.DECODE,
         block_tables=_CONTEXT_TABLES,
     )
-    ctx = SimpleNamespace(
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        output_layout=None,
         dspark_context_producer=None,
         target_capture_sink=None,
         bs=2,
@@ -1028,7 +1080,10 @@ def test_a_mixed_dspark_round_writes_the_extend_span_then_whole_verify_rows() ->
         extend_with_prefix=True,
         block_tables_cpu={},
     )
-    ctx = SimpleNamespace(
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        output_layout=None,
         dspark_context_producer=None,
         bs=2,
         num_extends=1,
@@ -1271,7 +1326,10 @@ class _MlaAttention(torch.nn.Module):
 
 
 @pytest.mark.parametrize("mla", [False, True])
-def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> None:
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_a_weight_refresh_restacks_the_context_write_weights_in_place(
+    mla, adaptive
+) -> None:
     """A draft weight refresh rewrites the per-layer K|V weights; the update
     hook copies them into the stacked tensors the fused write and its
     captured graphs read."""
@@ -1293,8 +1351,28 @@ def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> No
         model = torch.nn.Module()
 
     _Runner.model.layers = layers
-    drafter = DFlash.__new__(DFlash)
+    drafter = cpu_dflash()
     drafter.draft_model_runner = _Runner()
+    drafter._adaptive_verify = None
+    if adaptive:
+        from test.runtime.test_dflash_adaptive_verify import controller_for
+
+        from tokenspeed.runtime.execution.drafter.dflash_verify import (
+            DFlashVerifyState,
+        )
+        from tokenspeed.runtime.execution.drafter.verify_calibration import (
+            VerifyCalibration,
+        )
+
+        state = DFlashVerifyState(width=4, max_bs=2, device="cpu", single_rank=True)
+        controller = controller_for(state)
+        controller.costs.install(
+            "default",
+            (VerifyCalibration(2, 1, 256, 4, 10.0, ((4, 0.1),), 8),),
+            policy_ms=0.0,
+        )
+        drafter._adaptive_verify = controller
+        drafter._adaptive_state = state
     drafter._fused_kv_enabled = True
     drafter._fused_kv_is_mla = mla
     drafter._fused_kv_layer_out_dim = width
@@ -1317,9 +1395,149 @@ def test_a_weight_refresh_restacks_the_context_write_weights_in_place(mla) -> No
             param.mul_(-2.0)
 
     drafter.on_target_weights_updated()
+    if adaptive:
+        assert controller.costs.profiles("default") == ()
 
     expected_weight, expected_norm = stacked_rows()
     kept = drafter._fused_kv_flat_weight_t if mla else drafter._fused_kv_flat_weight
     assert kept is weight and drafter._fused_kv_k_norm_weight is norm
     assert torch.equal(weight, expected_weight)
     assert torch.equal(norm, expected_norm)
+
+
+def test_initialized_dflash_keeps_native_verification():
+    drafter = cpu_dflash()
+    drafter.spec_num_tokens = 4
+    drafter.prepare_round_sampling([])
+    drafter.prepare_request_state([], [], num_extends=0)
+    drafter.profile_startup(None)
+    drafter.release_round_graphs()
+    assert not drafter.requires_full_target_logits
+    assert (
+        drafter.prepare_decode_graph_token_layout(
+            ForwardContext(None, None, 2, 0, 8, ForwardMode.DECODE, None),
+            actual_bs=2,
+            padded_bs=2,
+        )
+        == 8
+    )
+
+
+def test_native_target_rows_accept_context_without_packed_metadata():
+    drafter = cpu_dflash()
+    drafter.spec_num_tokens = 4
+    drafter.input_buffers = SimpleNamespace(
+        input_lengths_buf=torch.tensor([3, 4]), positions_buf=torch.arange(7)
+    )
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=None,
+        bs=2,
+        num_extends=1,
+        input_num_tokens=7,
+    )
+    counts, last = drafter._accepted_target_rows(ctx, torch.tensor([0, 2]))
+    assert counts.tolist() == [3, 2]
+    assert last.tolist() == [2, 4]
+    torch.testing.assert_close(drafter._target_positions(ctx), torch.arange(7))
+
+
+def test_eager_round_does_not_reuse_prior_packed_layout():
+    from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashVerifyState
+
+    drafter = cpu_dflash()
+    state = DFlashVerifyState(width=4, max_bs=2, device="cpu", single_rank=True)
+    from test.runtime.test_dflash_adaptive_verify import controller_for
+
+    drafter._adaptive_verify = controller_for(state)
+    drafter._adaptive_state = state
+    drafter._adaptive_layout = state.capture_layout(batch_size=2, query_capacity=4)
+    # Native eager round has no graph extent; stale layout must not reach prepare_step.
+    drafter._adaptive_query_extent = None
+    drafter.input_buffers = mock.Mock()
+    drafter._adaptive_sampler = mock.Mock()
+    ctx = ForwardContext(None, None, 1, 0, 4, ForwardMode.DECODE, None)
+    with mock.patch.object(state, "prepare_step", wraps=None) as prepare:
+        with drafter.target_forward_context(ctx):
+            assert ctx.adaptive_verify_layout is None
+        assert prepare.call_args.kwargs["layout"] is None
+
+
+@pytest.mark.parametrize("width", [4, 8, 16])
+def test_packed_gdn_rejects_every_deferred_recurrent_width(width):
+    from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
+
+    backend = GdnAttnBackend.__new__(GdnAttnBackend)
+    backend.state_paging_active = True
+    backend.is_draft = False
+    backend.draft_tree = None
+    backend.spec_num_tokens = width
+    backend.speculative_num_draft_tokens = width
+    backend._defer_recurrent_state = True
+    assert not backend.supports_packed_verify
+    backend._defer_recurrent_state = False
+    assert backend.supports_packed_verify
+
+
+def test_deferred_gdn_adaptive_flag_rejected_before_model_setup():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match="deferred GDN"):
+        ServerArgs(
+            model="unused",
+            speculative_algorithm="DFLASH",
+            enable_adaptive_verify=True,
+            enable_deferred_gdn_state=True,
+        )
+
+
+def test_dspark_cumulative_probabilities_keep_the_upstream_rejection():
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    with pytest.raises(ValueError, match="cumulative"):
+        prepare_server_args(
+            [
+                "--model",
+                "unused",
+                "--speculative-algorithm",
+                "DSPARK",
+                "--enable-dsv41-adaptive-dspark",
+                "--enable-output-cumulative-probs",
+            ]
+        )
+
+
+def test_idle_graph_round_clears_previous_active_request_mask():
+    from test.runtime.test_dflash_adaptive_verify import controller_for
+
+    from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashVerifyState
+
+    drafter = cpu_dflash()
+    state = DFlashVerifyState(width=4, max_bs=2, device="cpu", single_rank=True)
+    drafter._adaptive_verify = controller_for(state)
+    drafter._adaptive_state = state
+    drafter._adaptive_sampler = mock.Mock()
+    drafter._adaptive_sampler.cuda_graph_replay_variant.return_value = "default"
+    state.prepare_requests(2)
+    ctx = ForwardContext(None, None, 0, 0, 0, ForwardMode.DECODE, None)
+    assert drafter.prepare_decode_graph_token_layout(ctx, actual_bs=0, padded_bs=2) == 8
+    assert state.active.tolist() == [False, False]
+
+
+def test_dflash_adaptive_rejects_cumulative_probabilities_in_its_own_validator():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(
+        ValueError,
+        match="adaptive verification does not support --enable-output-cumulative-probs",
+    ):
+        ServerArgs(
+            model="unused",
+            speculative_algorithm="DFLASH",
+            sampling_backend="flashinfer",
+            enable_adaptive_verify=True,
+            enable_output_logprobs=True,
+            enable_output_cumulative_probs=True,
+        )

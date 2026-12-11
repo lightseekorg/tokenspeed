@@ -93,6 +93,7 @@ __all__ = [
     "causal_conv1d_qkv_fn",
     "causal_conv1d_qkv_l2norm_supported",
     "causal_conv1d_update",
+    "causal_conv1d_packed_verify",
     "dflash2_grouped_conv",
     "inkling_commit_tables",
     "inkling_ring_commit",
@@ -894,5 +895,69 @@ def causal_conv1d_update(
         validate_data=validate_data,
         parent_indices=parent_indices,
         out=out,
+        replay_payload=replay_payload,
+    )
+
+
+def causal_conv1d_packed_verify(
+    x,
+    conv_state,
+    weight,
+    bias,
+    activation,
+    *,
+    query_start_loc,
+    conv_state_indices,
+    output_state_indices,
+    replay_payload=None,
+):
+    """Convolve [capacity, channels] live CSR rows against private state.
+
+    Each [B,W] scratch destination stores its post-token raw input window;
+    zero-width requests and graph tail rows never write state. Optional replay
+    payload (dense [B*W] destination, packed a, packed b) stores live rows only.
+    """
+    if x.ndim != 2 or x.stride(1) != 1:
+        raise ValueError("packed verify convolution requires channel-contiguous rows")
+    channels = x.shape[1]
+    if (
+        weight.ndim != 2
+        or weight.shape[0] != channels
+        or weight.shape[1] < 1
+        or conv_state.ndim != 3
+        or conv_state.shape[1] != channels
+        or conv_state.shape[2] < weight.shape[1] - 1
+        or (
+            bias is not None and (bias.shape != (channels,) or not bias.is_contiguous())
+        )
+    ):
+        raise ValueError("packed convolution weight, state or bias geometry mismatch")
+    if (
+        query_start_loc.ndim != 1
+        or not query_start_loc.is_contiguous()
+        or query_start_loc.dtype not in (torch.int32, torch.int64)
+        or conv_state_indices.shape != (query_start_loc.numel() - 1,)
+        or output_state_indices.ndim != 2
+        or output_state_indices.shape[0] != conv_state_indices.numel()
+        or any(
+            t.dtype not in (torch.int32, torch.int64)
+            for t in (conv_state_indices, output_state_indices)
+        )
+    ):
+        raise ValueError("invalid packed convolution index geometry")
+    kernel = select_kernel(
+        "conv",
+        "causal_conv1d_packed_verify",
+        format_signature(x=dense_tensor_format(x.dtype)),
+    )
+    return kernel(
+        x=x,
+        conv_state=conv_state,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+        query_start_loc=query_start_loc,
+        conv_state_indices=conv_state_indices,
+        output_state_indices=output_state_indices,
         replay_payload=replay_payload,
     )

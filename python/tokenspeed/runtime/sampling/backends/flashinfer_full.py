@@ -101,6 +101,9 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
 
     # verify() here adds penalties and logit processors with no tree path yet.
     supports_tree_verify = False
+    # Its verify consumes penalty/count state and has no CSR contract.
+    supports_packed_verify = False
+    supports_packed_verify_filters = False
 
     _SUPPORTS_DP_VERIFY = False
 

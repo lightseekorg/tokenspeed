@@ -70,9 +70,15 @@ def _config(
 
 @pytest.fixture(autouse=True)
 def _cpu_constructor(monkeypatch):
-    # Construction allocates ordinary CPU tensors; only the native renorm
-    # stream preparation needs CUDA, and these tests never launch its kernels.
-    monkeypatch.setattr(fi, "fused_topk_topp_prepare", lambda device: None)
+    # CPU construction cannot prepare a CUDA stream. GPU law comparisons
+    # retain the real preparation and kernel path.
+    native_prepare = fi.fused_topk_topp_prepare
+
+    def prepare(device):
+        if torch.device(device).type != "cpu":
+            native_prepare(device)
+
+    monkeypatch.setattr(fi, "fused_topk_topp_prepare", prepare)
 
 
 @pytest.mark.parametrize(
@@ -128,7 +134,7 @@ def test_flashinfer_requires_adaptive_dspark_configuration(monkeypatch):
         )
 
 
-def test_flashinfer_rejects_packed_offsets_outside_sampled_adaptive_dspark(monkeypatch):
+def test_flashinfer_packed_rs_rejects_missing_proposal_law(monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
@@ -136,7 +142,7 @@ def test_flashinfer_rejects_packed_offsets_outside_sampled_adaptive_dspark(monke
     backend = fi.FlashInferSamplingBackend(
         _config(sampled=True, stream="per-request", synthetic_length=None)
     )
-    with pytest.raises(ValueError, match="requires sampled adaptive DSpark"):
+    with pytest.raises(ValueError, match="requires recorded proposal distributions"):
         backend.verify(
             LogitsProcessorOutput(next_token_logits=torch.zeros(2, 8)),
             SamplingBatchInfo(
@@ -149,6 +155,73 @@ def test_flashinfer_rejects_packed_offsets_outside_sampled_adaptive_dspark(monke
             tree=None,
             query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
         )
+
+
+@pytest.mark.parametrize("method, expected", [("standard", True), ("block", False)])
+def test_flashinfer_packed_filter_admission(monkeypatch, method, expected):
+    from tokenspeed.runtime.sampling.packed_verify import packed_sampling_supported
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", method
+    )
+    backend = fi.FlashInferSamplingBackend(
+        _config(sampled=True, stream="per-request", synthetic_length=None)
+    )
+    assert ("dense" in backend.packed_verify_kinds()) == expected
+    if expected:
+        params = [
+            SamplingParams(temperature=1.0, top_p=0.95),
+            SamplingParams(temperature=1.0, top_k=20, top_p=0.95),
+            SamplingParams(temperature=1.0, top_p=1.0),
+            SamplingParams(temperature=0.0),
+        ]
+        assert all(
+            packed_sampling_supported(
+                p, allow_filters=backend.supports_packed_verify_filters
+            )
+            for p in params
+        )
+        assert not packed_sampling_supported(
+            SamplingParams(temperature=1.0, top_p=0.95, min_p=0.05),
+            allow_filters=backend.supports_packed_verify_filters,
+        )
+        assert backend.packed_profile_sampling_parameters("default") == (1 << 30, 0.95)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA renorm")
+@pytest.mark.parametrize("vocab", [8, 1024])
+def test_packed_and_native_target_laws_share_request_filters(monkeypatch, vocab):
+    from dataclasses import replace
+
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+    )
+    backend = fi.FlashInferSamplingBackend(
+        replace(
+            _config(sampled=False, stream="per-request", synthetic_length=None),
+            device="cuda",
+            vocab_size=vocab,
+            max_bs=4,
+            max_req_pool_size=3,
+        )
+    )
+    backend._temperature_pool.fill_(1.0)
+    backend._top_k_pool[:3].copy_(
+        torch.tensor([1, 2, 3], device="cuda", dtype=torch.int32)
+    )
+    backend._top_p_pool.fill_(0.9)
+    # Reordered/repeated slots model compact rows with nonuniform prefixes.
+    row_slots = torch.tensor([2, 0, 2, 1], device="cuda")
+    logits = torch.randn(4, vocab, device="cuda")
+    logits[1].fill_(0)  # Greedy ties must retain canonical lowest-id argmax.
+    packed, _ = backend._verify_row_probabilities(logits, row_slots)
+    native = backend._dspark_probabilities(logits, row_slots)
+    torch.testing.assert_close(packed, native, rtol=0, atol=0)
+    torch.testing.assert_close(packed.sum(1), torch.ones(4, device="cuda"))
+    assert packed[1, 0] == 1 and torch.count_nonzero(packed[1]) == 1
 
 
 if __name__ == "__main__":

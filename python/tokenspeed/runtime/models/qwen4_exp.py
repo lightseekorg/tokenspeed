@@ -988,6 +988,8 @@ class _Qwen4ExpAuxCaptureMixin:
 class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
+    supports_packed_verify = False
+
     bind_checkpoint_dir = bind_checkpoint_dir
     model_cls = Qwen4ExpModel
 

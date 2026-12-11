@@ -367,9 +367,31 @@ class BaseDrafter:
             )
         self.dp_local_graph = local
 
+    def bind_target_verify_backend(self, backend) -> None:
+        """Bind target attention for drafters that select packed layouts."""
+
+    def pack_grammar_vocab_mask(self, mask, *, num_tokens):
+        raise ValueError("packed verification does not support grammar")
+
+    @property
+    def requires_full_target_logits(self) -> bool:
+        return False
+
+    @property
+    def select_layout_before_metadata(self) -> bool:
+        return False
+
+    def decode_verify_layout(self, *, batch_size: int, query_capacity: int):
+        """Borrow selected CSR storage for host metadata refresh, or native None."""
+        return None
+
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         """Physical target row capacities for one request-capacity bucket."""
         return (bs * self.spec_num_tokens,)
+
+    def decode_graph_query_variant_supported(self, variant: str) -> bool:
+        """Whether reduced query capacities support this sampler replay variant."""
+        return True
 
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
@@ -387,6 +409,8 @@ class BaseDrafter:
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         """Select physical target extent for capture; None restores eager policy."""
 
+    publishes_verify_rows_in_graph = False
+
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
         """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")
@@ -395,9 +419,13 @@ class BaseDrafter:
         """Lend temporary input storage; restore it before sampling and commit.
 
         Packed target output geometry remains on ``ctx`` for the sampler.
-        ``verify_candidates`` supplies the original fixed-width input window.
+        ``verify_candidates_for_context`` supplies the original fixed-width inputs.
         """
         return nullcontext()
+
+    def verify_candidates_for_context(self, ctx: ForwardContext) -> torch.Tensor:
+        """Read candidates belonging to this capture; legacy drafters use their hook."""
+        return self.verify_candidates()
 
     def verify_candidates(self) -> torch.Tensor:
         """Return the live ``[num_decodes, spec_num_tokens]`` packed-verify inputs.
@@ -570,6 +598,15 @@ class BaseDrafter:
             graph.replay()
         else:
             self.decode_overlap.replay(graph, live_rows=bs)
+
+    def observe_round_outcomes(
+        self,
+        ctx: ForwardContext,
+        *,
+        output_lengths: torch.Tensor,
+        request_ends: torch.Tensor,
+    ) -> None:
+        """Observe final device outputs on the execution stream before host copies."""
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""

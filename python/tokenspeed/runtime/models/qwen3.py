@@ -205,6 +205,8 @@ class Qwen3Model(BaseTransformerModel):
 
 
 class Qwen3ForCausalLM(BaseCausalLM):
+    supports_packed_verify = True
+
     model_cls = Qwen3Model
 
     def __init__(

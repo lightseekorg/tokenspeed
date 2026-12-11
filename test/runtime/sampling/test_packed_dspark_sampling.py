@@ -94,15 +94,17 @@ def _backend(
     reject_threshold: float = 2.0,
     output_logprobs: bool = False,
     logprob_order: str = "torch",
+    dspark: bool = True,
+    sampled: bool = True,
 ) -> FlashInferSamplingBackend:
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", dspark)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )
     return FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
+            enable_speculative_sampling=sampled,
             sampling_stream="per-request",
             logprob_order=logprob_order,
             enable_output_logprobs=output_logprobs,
@@ -765,3 +767,245 @@ def test_dspark_verify_graph_replay_reads_new_csr_and_positions(monkeypatch):
         )
         for got, ref in zip(eager_result, direct[:3], strict=True):
             torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("sampled", [True, False], ids=["dense_rs", "target_only"])
+def test_flashinfer_packed_filtered_mixed_requests_and_graph_replay(
+    monkeypatch, sampled
+):
+    from tokenspeed_kernel.ops.sampling.packed_verify import RNG_TAG_TARGET
+
+    from tokenspeed.runtime.sampling.backends.greedy import verify_packed_chain_greedy
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    backend = _backend(monkeypatch, dspark=False, sampled=sampled)
+    slots = _prepare(
+        backend,
+        [111, 222, 333, 444],
+        [5, 2, 7, 1],
+        [
+            _params(111, 1.0, -1, 0.95),
+            _params(222, 1.0, 20, 0.95),
+            _params(333, 1.0, -1, 1.0),
+            _params(444, 0.0, 1, 1.0),
+        ],
+    )
+    bs = slots.numel()
+    torch.manual_seed(42)
+    native_logits = _logits(bs * WIDTH)
+    native_slots = slots.repeat_interleave(WIDTH)
+    native_probs, _ = backend._verify_row_probabilities(native_logits, native_slots)
+    # An independent mathematical oracle for all filter combinations. The
+    # peaked logits leave a margin around the nucleus cutoff despite FP32
+    # reduction differences. The native/packed kernels below also check each
+    # live row directly against the same native law.
+    params_by_slot = {
+        5: _params(111, 1.0, -1, 0.95),
+        2: _params(222, 1.0, 20, 0.95),
+        7: _params(333, 1.0, -1, 1.0),
+        1: _params(444, 0.0, 1, 1.0),
+    }
+    _assert_probabilities(
+        native_probs,
+        _reference_probs(native_logits, params_by_slot, native_slots.tolist()),
+    )
+    candidates = torch.zeros(bs, WIDTH, dtype=torch.int32, device="cuda")
+    candidates[:, 1:] = (
+        native_probs.view(bs, WIDTH, VOCAB)[:, :-1].argmax(-1).to(torch.int32)
+    )
+    draft_probs = None
+    if sampled:
+        draft_probs = torch.zeros(POOL + 1, WIDTH, VOCAB, device="cuda")
+        draft_probs[slots] = native_probs.view(bs, WIDTH, VOCAB)
+        # Force a rejection on a token excluded by finite top-k and preserve
+        # the fresh-admission sentinel on the unfiltered request.
+        excluded = native_probs[WIDTH].argmin()
+        assert native_probs[WIDTH, excluded] == 0
+        candidates[1, 1] = excluded.to(torch.int32)
+        draft_probs[slots[1], 0].zero_()
+        draft_probs[slots[1], 0, excluded] = 1
+        draft_probs[slots[2], 0].fill_(3)
+    frontiers = torch.arange(POOL + 1, device="cuda", dtype=torch.int32) * 11
+    capacity = 11
+    packed_logits = torch.empty(capacity, VOCAB, device="cuda")
+    indptr = torch.empty(bs + 1, dtype=torch.int64, device="cuda")
+    info = SamplingBatchInfo(
+        req_pool_indices=slots,
+        valid_cache_lengths=frontiers,
+        draft_probs=draft_probs,
+        vocab_size=VOCAB,
+        device="cuda",
+    )
+    ref_predict = torch.empty(bs * WIDTH, dtype=torch.int32, device="cuda")
+    ref_index = torch.empty_like(candidates)
+    ref_length = torch.empty(bs, dtype=torch.int32, device="cuda")
+
+    def prepare(counts):
+        source = [b * WIDTH + j for b, count in enumerate(counts) for j in range(count)]
+        indptr.copy_(
+            torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], device="cuda")
+        )
+        packed_logits.zero_()
+        packed_logits[: len(source)].copy_(native_logits[source])
+        row_slots = slots[
+            torch.searchsorted(
+                indptr[1:], torch.arange(capacity, device="cuda"), right=True
+            ).clamp_max(bs - 1)
+        ]
+        actual_probs, _ = backend._verify_row_probabilities(packed_logits, row_slots)
+        torch.testing.assert_close(
+            actual_probs[: len(source)], native_probs[source], atol=2e-6, rtol=2e-6
+        )
+        # Use native probability rows for the oracle, including padding rows
+        # from the packed kernel (which the chain writer never consumes).
+        ref_probs = actual_probs.clone()
+        ref_probs[: len(source)].copy_(native_probs[source])
+        offsets = backend._prepare_sampling_offsets(info)
+        if sampled:
+            verify_packed_chain(
+                predicts=ref_predict,
+                accept_index=ref_index,
+                accept_length=ref_length,
+                candidates=candidates,
+                target_probs=ref_probs,
+                draft_probs=draft_probs,
+                draft_pool_indices=slots,
+                query_start_loc=indptr,
+                seeds=backend._seed_pool[slots],
+                positions=offsets[slots],
+                reject_draft_prob_threshold=backend.config.spec_reject_draft_prob_threshold,
+            )
+        else:
+            row_owners = torch.searchsorted(
+                indptr[1:], torch.arange(capacity, device="cuda"), right=True
+            ).clamp_max(bs - 1)
+            local_columns = (
+                torch.arange(capacity, device="cuda") - indptr[:-1][row_owners]
+            )
+            tokens = torch.empty(capacity, device="cuda", dtype=torch.int32)
+            sample_probs(
+                probs=ref_probs,
+                seeds=backend._seed_pool[row_slots],
+                positions=offsets[row_slots] + local_columns,
+                output=tokens,
+                rng_tag=RNG_TAG_TARGET,
+            )
+            verify_packed_chain_greedy(
+                ref_predict,
+                ref_index,
+                ref_length,
+                candidates,
+                tokens.to(torch.int64),
+                indptr,
+            )
+
+    def run():
+        return _verify(
+            backend,
+            slots=slots,
+            logits=packed_logits,
+            candidates=candidates,
+            draft_probs=draft_probs,
+            query_start_loc=indptr,
+            frontiers=frontiers,
+        )
+
+    def check(result, counts):
+        for got, ref in zip(result, (ref_predict, ref_length, ref_index), strict=True):
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        if sampled:
+            # Equal target and draft laws accept all proposals; the excluded
+            # and sentinel candidates must reject immediately.
+            assert result[1].tolist() == [
+                counts[0],
+                min(1, counts[1]),
+                min(1, counts[2]),
+                counts[3],
+            ]
+        for b, count in enumerate(counts):
+            length = int(result[1][b])
+            assert length <= count
+            for j in range(length):
+                assert native_probs[b * WIDTH + j, result[0][b * WIDTH + j].long()] > 0
+
+    if sampled:
+        # Exercise the real uncompressed native verifier with the same laws.
+        _, native_lengths = backend.verify(
+            LogitsProcessorOutput(next_token_logits=native_logits),
+            info,
+            candidates,
+            tree=None,
+        )
+        assert native_lengths.tolist() == [WIDTH, 1, 1, WIDTH]
+
+    counts = [3, 1, 2, 4]
+    prepare(counts)
+    check(run(), counts)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for counts in ([1, 3, 4, 2], [4, 0, 3, 3]):
+        frontiers[slots] += 37
+        prepare(counts)
+        graph.replay()
+        check(captured, counts)
+
+
+def test_flashinfer_packed_bitwise_greedy_matches_native_with_ties_and_sentinel(
+    monkeypatch,
+):
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+    backend = _backend(monkeypatch, max_bs=2, dspark=False)
+    slots = _prepare(
+        backend,
+        [1, 2],
+        [5, 2],
+        [
+            _params(1, 0.0, 1, 1.0),
+            _params(2, 1.0, 20, 0.95),
+        ],
+    )
+    logits = torch.zeros(2 * WIDTH, VOCAB, device="cuda")
+    candidates = torch.zeros(2, WIDTH, dtype=torch.int32, device="cuda")
+    draft = torch.full((POOL + 1, WIDTH, VOCAB), 3.0, device="cuda")
+    frontiers = torch.zeros(POOL + 1, dtype=torch.int32, device="cuda")
+    info = SamplingBatchInfo(
+        req_pool_indices=slots,
+        valid_cache_lengths=frontiers,
+        draft_probs=draft,
+        vocab_size=VOCAB,
+        device="cuda",
+    )
+    native_predict, native_length = backend.verify(
+        LogitsProcessorOutput(next_token_logits=logits), info, candidates, tree=None
+    )
+    assert int(native_length[0]) == WIDTH
+    assert native_predict[:WIDTH].tolist() == [0] * WIDTH
+    counts = [2, 3]
+    indptr = torch.tensor([0, 2, 5], device="cuda", dtype=torch.int64)
+    source = [0, 1, WIDTH, WIDTH + 1, WIDTH + 2]
+    predict, lengths, indices = _verify(
+        backend,
+        slots=slots,
+        logits=logits[source],
+        candidates=candidates,
+        draft_probs=draft,
+        query_start_loc=indptr,
+        frontiers=frontiers,
+    )
+    assert lengths.tolist() == [counts[0], 1]
+    assert predict[: counts[0]].tolist() == [0] * counts[0]
+    assert indices[0].tolist() == [0, 1, -1, -1]
+
+
+def test_packed_flashinfer_renorm_keeps_crossing_nucleus_token(monkeypatch):
+    backend = _backend(monkeypatch, dspark=False, sampled=True)
+    params = _params(17, 1.0, 20, 0.91)
+    slots = _prepare(backend, [17], [5], [params])
+    # Distinct, nearly tied logits force a nucleus cutoff inside finite top-k.
+    logits = -torch.arange(VOCAB, dtype=torch.float32, device="cuda")[None, :] * 0.002
+    actual, _ = backend._verify_row_probabilities(logits, slots)
+    expected = _reference_probs(logits, {5: params}, [5])
+    assert torch.count_nonzero(expected).item() == 19
+    _assert_probabilities(actual, expected)

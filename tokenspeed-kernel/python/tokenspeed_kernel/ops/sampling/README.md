@@ -79,8 +79,9 @@ the fixed candidate width: `accept_length` includes the final token;
 and -1 after it, while unused `predicts` entries are zero.
 
 The NVIDIA CuTe leaf uses one 256-thread CTA per request. Threads sum the
-vocabulary cooperatively and scan 1024-token tiles until the inverse CDF
-crosses the draw. It selects the first strict `CDF > u * total_mass` crossing,
+vocabulary cooperatively, retaining the 1024-token tile masses in shared
+memory. The inverse CDF uses those masses in the same FP32 order and only
+rereads tiles containing a possible crossing. It selects the first strict `CDF > u * total_mass` crossing,
 with the lowest-index argmax of the sampled weights as a roundoff fallback.
 A genuinely zero residual mass falls back to the target's lowest argmax.
 Proposal rows are read from the request-slot pool using `draft_pool_indices`;
@@ -295,6 +296,14 @@ selected scores in the packing kernel. `FullVocabScores.logprobs` materializes
 a head for inspection; normal packing avoids that launch and allocation.
 Explicitly supplied head values still retain their original bits.
 
+
+### Packed chain verification
+
+The Triton CSR chain writer consumes native per-row decisions. The output
+stays in request-major candidate-width storage; empty intervals produce zero
+accepted length and the final live row always emits a bonus token. Dense
+proposal feedback reduces only the selected request slots, using tiled
+vocabulary maxima rather than materializing a second copy of the distributions.
 
 ## Packed chain verification (`sonic`)
 

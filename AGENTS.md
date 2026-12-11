@@ -140,6 +140,8 @@ change.
   what triggers retraction in each engine role, and the recovery protocol.
 * `docs/design/prefill-delay.md` — the fused prefill gate: attention-DP
   agreement, ALL/ANY windows, live admission watermarks, and resident progress.
+* `docs/design/adaptive-verify.md` — adaptive target query geometry, policy
+  feedback, and accepted-prefix semantics.
 * `docs/design/unified_path.md` — the unified decode path: one
   refresh-in-place metadata contract for eager and CUDA-graph decode, the
   padding contract, buffer sizing, and what stays graph-only.

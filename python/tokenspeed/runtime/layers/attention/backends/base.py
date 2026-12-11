@@ -518,6 +518,8 @@ class AttentionBackend(CachePoolBinding, ABC):
     # skips ``__init__`` sets it from its config or the child it wraps.
     query_sharded: bool = False
 
+    supports_packed_verify = False
+
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:
         """Whether every State group this node consumes stores in-forward checkpoints.
