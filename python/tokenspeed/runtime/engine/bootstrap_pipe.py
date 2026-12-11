@@ -25,7 +25,7 @@
 """Interruptible transfer of multiprocessing bootstrap frames on POSIX sockets."""
 
 import os
-import select
+import selectors
 import socket
 import struct
 import time
@@ -35,7 +35,7 @@ from multiprocessing.connection import Connection
 
 def send_bootstrap(
     connection: Connection,
-    payload: bytes,
+    payload: bytes | memoryview,
     *,
     timeout_s: float,
     stop_requested: Callable[[], bool] | None,
@@ -55,7 +55,11 @@ def send_bootstrap(
     )
     deadline = time.monotonic() + timeout_s
     # Duplicating owns the socket wrapper without transferring the Connection's fd.
-    with socket.socket(fileno=os.dup(connection.fileno())) as writer:
+    with (
+        socket.socket(fileno=os.dup(connection.fileno())) as writer,
+        selectors.DefaultSelector() as selector,
+    ):
+        selector.register(writer, selectors.EVENT_WRITE)
         writer.setblocking(False)
         try:
             for frame in (header, payload):
@@ -70,10 +74,7 @@ def send_bootstrap(
                         raise TimeoutError(
                             f"rank did not read bootstrap within {timeout_s:g}s"
                         )
-                    _, writable, _ = select.select(
-                        [], [writer], [], min(remaining, 0.1)
-                    )
-                    if not writable:
+                    if not selector.select(min(remaining, 0.1)):
                         continue
                     try:
                         sent = writer.send(pending)

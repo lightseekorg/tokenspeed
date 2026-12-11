@@ -1991,6 +1991,10 @@ bootstrap socket send checks shutdown cancellation and a configurable
 pipe backpressure, not model loading or readiness. Failure kills and reaps the
 partial rank before propagating to the owner of the earlier ranks.
 
+Bootstrap socket writes use the platform selector, including descriptors above
+the `select()` descriptor limit, while retaining cancellation and one total
+send deadline.
+
 The launcher starts every local rank before waiting for readiness, and
 watches their ready channels and process exits together. A rank that fails
 startup tells the launcher and exits; it does not finalize its interpreter,
