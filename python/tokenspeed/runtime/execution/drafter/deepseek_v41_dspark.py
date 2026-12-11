@@ -1068,6 +1068,10 @@ class DeepseekV41DSpark(BaseDrafter):
         )
         return selected
 
+    @property
+    def captures_round_graphs(self) -> bool:
+        return self.verify_budget_policy is not None
+
     def capture_round_graphs(
         self, graph_bs: int, *, stream: torch.cuda.Stream, pool: tuple[int, int]
     ) -> None:

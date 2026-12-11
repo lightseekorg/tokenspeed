@@ -823,6 +823,11 @@ class EagleHarness(Eagle4):
             policy.past_verify_num,
         )
 
+    @property
+    @override
+    def captures_round_graphs(self) -> bool:
+        return True
+
     @override
     @maybe_inference_mode()
     def capture_round_graphs(

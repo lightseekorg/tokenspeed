@@ -222,6 +222,62 @@ The definition patcher has the following behavior and limits:
 - A kernel compiled once and stored on a long-lived object rather than in a
   module cache keeps its old binary.
 
+<a id="keep-previous"></a>
+
+## Optional: Keep the previous version for A/B comparisons
+
+Comparing a kernel or model edit with the code it replaces normally costs two
+recaptures per round trip: one to reload the edit, one to reload the revert. Add
+`--reload-forward-keep-previous` to keep the version a reload replaces, with its
+graphs, so that going back to it captures nothing:
+
+```bash
+ts serve MODEL --allow-reload-forward --reload-forward-keep-previous
+```
+
+With the flag, the reload workflow changes as follows:
+
+- A reload captures the new decode and prefill graphs beside the serving ones,
+  each family into its own graph memory pool as at startup, and keeps the
+  serving graphs and the definitions they ran as the previous version.
+- A reload whose sources are exactly the previous version's switches back to
+  it: put the previous source on disk, for example with `git stash`, and run
+  `ts reload-forward`. The reply reads `switched to the previous version of ...
+  and its resident graphs in N ms; nothing re-executed, warmed or captured`.
+  The version it leaves becomes the previous one, so restoring the edit
+  switches again.
+- A reload of different sources replaces the previous version. To compare
+  several candidates against one baseline, switch back to the baseline before
+  you edit the next candidate.
+- A capture that fails leaves the old graphs serving without the recapture of
+  the old code that an ordinary reload needs.
+- A reload with `--modules` re-executes the named modules and never switches.
+  A reload that changes no source keeps the previous version.
+
+The switch restores the previous version's own function, class and kernel
+objects, including the binaries their kernels compiled, so its graphs replay
+exactly the launches they captured and its eager forwards compile nothing. The
+prefix caches are flushed as for every reload.
+
+The new capture neither rebinds the cache pools nor initializes the attention
+backends' prefill graph state again, so both sets read the static buffers that
+the metadata refresh and the prefill replay write. The previous graphs are kept
+only while each decode graph reads the same attention metadata tensors as the
+new capture of its batch size (the identities that `TOKENSPEED_GRAPH_DEBUG=1`
+verifies). An edit that reallocates such a tensor drops the previous graphs,
+and the reply says which tensor moved. Prefill graphs keep their attention in
+eager breaks, which run the serving version's code.
+
+The flag has the following costs and limits:
+
+- A second set of graphs stays in GPU memory. Each family's two sets share
+  its graph memory pool and output buffers, so the extra memory is mostly the
+  second set's graph outputs, its static prefill inputs and any pool growth its
+  capture needs.
+- Drafters that capture graphs of their own are refused at startup: round
+  graphs (adaptive DSpark verification, EAGLE-Harness) and, with prefill graphs
+  on, prefill or extend graphs. So is the draft graph overlap.
+
 <a id="profiling-across-reloads"></a>
 
 ## Profile across reloads

@@ -69,6 +69,7 @@ import os
 import zlib
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
@@ -506,6 +507,16 @@ class CapturedDecoder(NamedTuple):
     output: CapturedForward
 
 
+@dataclass
+class PrefillGraphs:
+    """One capture of an owner's prefill graphs, with the static embedding buffer they read."""
+
+    captures: dict[tuple[int, int | None], tuple[BreakableCapture, CapturedForward]]
+    encoders: dict[int, CapturedEncoder]
+    decoders: dict[int, CapturedDecoder]
+    input_embeds: torch.Tensor | None
+
+
 class PrefillGraph:
     """The breakable prefill (extend) CUDA graphs.
 
@@ -659,6 +670,10 @@ class PrefillGraph:
 
         self._ctx: ForwardContext | None = None
         self._pool = None
+        # Whether the attention backend holds this owner's prefill graph state.
+        # A capture beside detached graphs keeps it, so both sets read the
+        # static buffers the backend refreshes; a release drops it.
+        self._backend_state_ready = False
         # Encoders keep their own handoff map, apart from the decoder replayed after them.
         self._handoff_storage: dict[HandoffSlot, torch.Tensor] = {}
         self._encoder_handoff_storage: dict[HandoffSlot, torch.Tensor] = {}
@@ -751,12 +766,14 @@ class PrefillGraph:
         self._encoders.clear()
         self._decoders.clear()
         self._captured_load_tracker = self.token_to_kv_pool.layerwise_load_tracker
-        with self.memory_saver_adapter.named_region("attention_state"):
-            self.attn_backend.init_prefill_graph_state(
-                max_num_tokens=max_capture_tokens,
-                max_bs=int(self.config.max_num_seqs)
-                // max(int(self.config.data_parallel_size), 1),
-            )
+        if not self._backend_state_ready:
+            with self.memory_saver_adapter.named_region("attention_state"):
+                self.attn_backend.init_prefill_graph_state(
+                    max_num_tokens=max_capture_tokens,
+                    max_bs=int(self.config.max_num_seqs)
+                    // max(int(self.config.data_parallel_size), 1),
+                )
+            self._backend_state_ready = True
         with maybe_inference_mode():
             self._capture_all_buckets(decode_wrapper, entries, observer)
             if self._narrowing is not None:
@@ -1035,6 +1052,35 @@ class PrefillGraph:
         self._handoff_storage = {}
         self._encoder_handoff_storage = {}
         self._outputs = None
+        self._backend_state_ready = False
+
+    def detach_graphs(self) -> PrefillGraphs | None:
+        """Take the captured graphs out of service, keeping them, their pool and the backend's prefill graph state.
+
+        None when this owner captures none. The next capture records beside
+        them into the same pool, lands its outputs in the same buffers and
+        reads the same handoff and backend state, which one graph at a time
+        uses; each set keeps its own static embedding buffer and decoder
+        statics.
+        """
+        if self.disable:
+            return None
+        detached = PrefillGraphs(
+            self._captures, self._encoders, self._decoders, self._input_embeds_buf
+        )
+        self._captures = {}
+        self._encoders = {}
+        self._decoders = {}
+        return detached
+
+    def attach_graphs(self, graphs: PrefillGraphs | None) -> None:
+        """Serve ``graphs``, which this owner captured, in place of the attached ones."""
+        if graphs is None:
+            return
+        self._captures = graphs.captures
+        self._encoders = graphs.encoders
+        self._decoders = graphs.decoders
+        self._input_embeds_buf = graphs.input_embeds
 
     def _capture_bucket(
         self,
