@@ -141,11 +141,12 @@ class _WindowAttention:
 
     @property
     def pads_decode_query_heads(self) -> bool:
-        # Padding stays the default, as before. Only gfx950's Gluon
-        # dsv41_dense_prefill masks query heads in 16-head groups, so there the
-        # draft's local heads (16 at TP4) skip padding to 64 heads of which 3/4
-        # are zeros, as the target's gfx950 decode does (heads_out).
-        return not current_platform().is_cdna4
+        # AMD's workspace kernels take any head count: the gfx950 and gfx1250
+        # Gluon dsv41_dense_prefill mask query heads in 16-head groups, and the
+        # portable Triton kernel runs one program per head. There the draft's
+        # local heads (16 at TP4) skip padding to 64 heads of which 3/4 are
+        # zeros. Elsewhere padding stays the default, as before.
+        return not current_platform().is_amd
 
     @property
     def supports_fused_prefill(self) -> bool:
@@ -259,7 +260,7 @@ class _WindowAttention:
         """The target's prefill workspace kernel over ``[history, block]`` rows.
 
         ``q`` arrives 64/128-head padded from ``rope_pad_query`` with a
-        matching ``-inf``-padded sink (only the real heads on CDNA4, see
+        matching ``-inf``-padded sink (only the real heads on AMD, see
         ``pads_decode_query_heads``); the caller slices the real heads. No
         paged cache is involved, so the SWA/global arguments are all None.
         """

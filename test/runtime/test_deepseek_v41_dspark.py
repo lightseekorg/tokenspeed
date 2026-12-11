@@ -574,10 +574,11 @@ def test_window_attention_kernel_matches_reference():
         backend.forward_v41(q, swa, **kwargs), actual, rtol=0, atol=0
     )
     if not backend.pads_decode_query_heads:
-        # CDNA4 skips rope_pad_query: the real heads arrive unpadded with the
-        # same -inf padded sink. The padded launch takes the compact sparse
-        # kernel and the unpadded one the dense kernel, so they agree to BF16
-        # rounding, with and without the output RoPE.
+        # AMD skips rope_pad_query: the real heads arrive unpadded with the
+        # same -inf padded sink. The two launches may take different kernels
+        # (on gfx950 the compact sparse one for the padded heads, the dense
+        # one for the real heads), so they agree to BF16 rounding, with and
+        # without the output RoPE.
         unpadded = q[:, :real_heads].contiguous()
         narrow = backend.forward_v41(unpadded, swa, **kwargs)
         assert narrow.shape == (batch * block, real_heads, dim)
