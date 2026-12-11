@@ -35,6 +35,7 @@ if not is_cdna4():
 
 import tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm as mxfp8_mm  # noqa: E402
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import prepare_mxfp8_weight_scales  # noqa: E402
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
     _mxfp8_launch_metadata,
@@ -166,6 +167,13 @@ def test_mxfp8_gemm_shuffled_weight_scales_match_dequantized_reference(
         a, b, a_scales, b_scales, torch.bfloat16, block_size=[1, 32]
     )
     torch.testing.assert_close(run(), refreshed, atol=0, rtol=0)
+
+
+def test_prepare_weight_scales_skips_unshuffleable_k() -> None:
+    weight = torch.zeros((64, 576), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.zeros((64, 18), device="cuda", dtype=torch.uint8)
+    # K = 576 has no shuffled copy; preparation must skip it, not raise.
+    prepare_mxfp8_weight_scales(weight, scales)
 
 
 @pytest.mark.parametrize("k", [5120, 576])

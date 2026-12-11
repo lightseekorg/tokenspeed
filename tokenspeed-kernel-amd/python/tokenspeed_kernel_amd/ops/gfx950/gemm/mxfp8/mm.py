@@ -2431,6 +2431,11 @@ def _fp32_full_wave_rows(m: int, n: int, k: int) -> int:
 
 # (device, canonical weight-scale address) -> (weak reference to those
 # scales, their shuffled copy). An entry lives as long as its canonical scales.
+# The copy is looked up here rather than passed in: FP8 linears call the
+# generic mm() with their canonical scales, which every other backend and
+# fallback reads, and mm(prepacked_scales=True) already means FlashInfer's
+# swizzled layout. Keying by the canonical scales keeps those call sites and
+# their captured graphs unchanged.
 _shuffled_weight_scales: dict[
     tuple[torch.device, int], tuple[weakref.ref, torch.Tensor]
 ] = {}
