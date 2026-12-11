@@ -888,9 +888,10 @@ def gluon_dsv41_index_qtile_gfx950(
 _GROUP_ROWS = gl.constexpr(6)
 _GROUP_TILE = gl.constexpr(64)
 _GROUP_HEADS = gl.constexpr(32)
-_GROUP_MAX_TILES = gl.constexpr(256)
 _GROUP_STAGES = gl.constexpr(2)
 _GROUP_SLOTS = {}
+# A key's two lane-group head sums in one lane, key L in lane L.
+_GROUP_OUT = gl.constexpr(gl.BlockedLayout([2, 1], [1, 64], [1, 1], [0, 1]))
 
 
 @gluon.constexpr_function
@@ -1375,8 +1376,9 @@ def _group_first_half(heads, weight):
 def _group_second_half(heads, weight, partial, ok, logits, row, live, vis, positions, logits_stride, width, MASKED: gl.constexpr):  # fmt: skip
     _, high = gl.split(_group_leaves(heads))
     high = gl.maximum(high, 0.0, propagate_nan=tl.PropagateNan.ALL)
-    scores = gl.sum(_dpp_3(high, weight, partial, 1, False), axis=0)
-    scores = gl.convert_layout(scores, gl.SliceLayout(0, heads.type.layout))
+    # Each lane takes both lane groups' sums of one key (one permlane32 swap),
+    # so the add is local and the store has no duplicate lanes.
+    scores = gl.sum(gl.convert_layout(_dpp_3(high, weight, partial, 1, False), _GROUP_OUT), axis=0)  # fmt: skip
     if MASKED:
         bound = gl.minimum((vis + 7) // 8 * 8, width)
         gl.store(
@@ -1384,9 +1386,17 @@ def _group_second_half(heads, weight, partial, ok, logits, row, live, vis, posit
             gl.where(ok & (positions < vis), scores, -float("inf")),
             mask=live & (positions < bound),
         )
+    elif ok:
+        gl.amd.cdna4.buffer_store(
+            stored_value=scores,
+            ptr=logits + row.to(gl.int64) * logits_stride,
+            offsets=positions,
+        )
     else:
         gl.amd.cdna4.buffer_store(
-            stored_value=gl.where(ok, scores, -float("inf")),
+            stored_value=gl.full(
+                scores.shape, -float("inf"), gl.float32, scores.type.layout
+            ),
             ptr=logits + row.to(gl.int64) * logits_stride,
             offsets=positions,
         )
@@ -1554,11 +1564,6 @@ def _group_tile(qa0, sa0, qb0, sb0, w0, qa1, sa1, qb1, sb1, w1, qa2, sa2, qb2, s
 
 
 @gluon.jit
-def _group_pick(pages, slots, index):
-    return gl.max(gl.where(slots == index, pages, -2147483647), axis=0)
-
-
-@gluon.jit
 def _group_issue(cache, page, num_pages, page_stride_bytes, values, scales, value_layout: gl.constexpr, scale_layout: gl.constexpr):  # fmt: skip
     # One page into an LDS stage: 64 rows of 64 value bytes, then 64 x 4 scales.
     ok = (page >= 0) & (page < num_pages)
@@ -1664,7 +1669,7 @@ def gluon_dsv41_index_grouped_gfx950(
     qb5, sb5 = _group_row_half(
         q, q_scales, gl.minimum(first_row + 5, rows - 1), 1, dot_a, a_half
     )
-    columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, mfma))
+    columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, _GROUP_OUT))
     value_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, 1], [1, 0])
     scale_layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [1, 1], [1, 0])
     ring_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
@@ -1674,8 +1679,6 @@ def gluon_dsv41_index_grouped_gfx950(
     scale_ring = gl.allocate_shared_memory(
         gl.uint8, [_GROUP_STAGES * _GROUP_TILE, _SCALE_DIM], ring_layout
     )
-    # A CTA's page ids, at most _GROUP_MAX_TILES of them, four a lane.
-    slots = gl.arange(0, _GROUP_MAX_TILES, layout=gl.BlockedLayout([4], [64], [1], [0]))
     for head in range(_GROUP_ROWS):
         head_id = gl.load(request_ids + gl.minimum(first_row + head, rows - 1))
         prev_id = gl.load(
@@ -1698,7 +1701,11 @@ def gluon_dsv41_index_grouped_gfx950(
         end = gl.minimum(start + tiles_per_cta, tiles)
         if head_in & (start < end):
             table_row = page_table + (first_row + head).to(gl.int64) * table_stride
-            pages = gl.load(table_row + gl.minimum(start + slots, end - 1))
+            # Page ids as scalars, read two tiles before their copy is issued: by
+            # then the in-order vmcnt has passed them.
+            page_0 = gl.load(table_row + start)
+            page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
+            page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
             # Tiles below every row's visible end need no masks.
             whole = l0 & l1 & l2 & l3 & l4 & l5
             vmin = gl.minimum(
@@ -1709,7 +1716,7 @@ def gluon_dsv41_index_grouped_gfx950(
             for stage in gl.static_range(_GROUP_STAGES - 1):
                 _group_issue(
                     index_k_cache,
-                    _group_pick(pages, slots, gl.minimum(stage, count - 1)),
+                    page_0,
                     num_pages,
                     page_stride_bytes,
                     value_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
@@ -1726,11 +1733,7 @@ def gluon_dsv41_index_grouped_gfx950(
                         ) % _GROUP_STAGES
                         _group_issue(
                             index_k_cache,
-                            _group_pick(
-                                pages,
-                                slots,
-                                gl.minimum(i + _GROUP_STAGES - 1, count - 1),
-                            ),
+                            page_1,
                             num_pages,
                             page_stride_bytes,
                             value_ring.slice(other * _GROUP_TILE, _GROUP_TILE, dim=0),
@@ -1739,8 +1742,10 @@ def gluon_dsv41_index_grouped_gfx950(
                             scale_layout,
                         )
                         cdna4_async_copy.wait_group(_GROUP_STAGES - 1)
-                        page = _group_pick(pages, slots, i)
-                        ok = (page >= 0) & (page < num_pages)
+                        ok = (page_0 >= 0) & (page_0 < num_pages)
+                        page_0 = page_1
+                        page_1 = page_2
+                        page_2 = gl.load(table_row + gl.minimum(start + i + 3, end - 1))
                         positions = (start + i) * _GROUP_TILE + columns
                         stage_values = value_ring.slice(
                             stage * _GROUP_TILE, _GROUP_TILE, dim=0
@@ -1900,11 +1905,7 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
     rows, width = logits.shape
     groups = triton.cdiv(rows, _GROUP_ROWS)
     tiles = triton.cdiv(width, 64)
-    splits = max(
-        1,
-        min(tiles, triton.cdiv(_group_slots(logits.device), groups)),
-        triton.cdiv(tiles, 256),
-    )
+    splits = max(1, min(tiles, triton.cdiv(_group_slots(logits.device), groups)))
     per = triton.cdiv(tiles, splits)
     kernel = gluon_dsv41_index_grouped_gfx950[(groups, triton.cdiv(tiles, per))](
         values,
