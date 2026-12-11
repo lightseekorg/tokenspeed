@@ -3636,6 +3636,7 @@ import tokenspeed_kernel.ops.moe.flashinfer_cutedsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
+import tokenspeed_kernel.ops.moe.ppu  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
 
 if current_platform().is_nvidia:

@@ -62,3 +62,108 @@ def fp8_channel_mm(a, b, a_scale, b_scale, out) -> torch.Tensor:
     _initialize_runtime(a.device.index)
     deep_gemm.fp8_gemm_nt((a, a_scale), (b, b_scale), out)
     return out
+
+
+def prepare_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
+    import deep_gemm
+
+    return deep_gemm.preprocess_mxfp4_scales(scales)
+
+
+def mxfp4_moe(
+    x: tuple[torch.Tensor, torch.Tensor],
+    w13: tuple[torch.Tensor, torch.Tensor],
+    w2: tuple[torch.Tensor, torch.Tensor],
+    local_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return expert-sorted rows and a complete inverse map (-1 off shard)."""
+    import deep_gemm
+    from tokenspeed_kernel_ppu.ops.moe.mxfp4 import use_m16_tiles
+
+    _initialize_runtime(x[0].device.index)
+    small_tiles = use_m16_tiles(x[0].shape[0], w2[0])
+    config = (deep_gemm.get_num_sms(), 16, 64, 256, 16, 32, 2) if small_tiles else None
+    config, counts, expert_blocks, token_ids, num_blocks, inverse, experts = (
+        deep_gemm.moe_align_block_size(
+            x[0], w13[0], local_ids, perchannel_quant=False, config=config
+        )
+    )
+    alignment = counts, expert_blocks, token_ids, num_blocks, experts
+    output = _aligned_experts(
+        x, w13, w2, alignment, config, rows=local_ids.numel(), small_tiles=small_tiles
+    )
+    return output, inverse
+
+
+def aligned_mxfp4_moe(x, w13, w2, alignment, *, rows: int):
+    """Consume local M16 descriptors without modifying either grouped GEMM."""
+    import deep_gemm
+
+    _initialize_runtime(x[0].device.index)
+    config = (deep_gemm.get_num_sms(), 16, 64, 256, 16, 32, 2)
+    return _aligned_experts(x, w13, w2, alignment, config, rows=rows, small_tiles=True)
+
+
+def _aligned_experts(x, w13, w2, alignment, config, *, rows: int, small_tiles: bool):
+    import deep_gemm
+
+    counts, expert_blocks, token_ids, num_blocks, experts = alignment
+    intermediate = torch.empty(
+        (rows, w13[0].shape[1]), dtype=torch.bfloat16, device=x[0].device
+    )
+    deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
+        x, w13, intermediate, counts, expert_blocks, token_ids, num_blocks, config
+    )
+    activated = deep_gemm.activation_and_mul(
+        deep_gemm.ActivationMode.SILU,
+        deep_gemm.QuantMode.MXFP4,
+        intermediate,
+        route_ids=experts,
+    )
+    output = torch.empty(
+        (rows, w2[0].shape[1]), dtype=torch.bfloat16, device=x[0].device
+    )
+    if small_tiles:
+        from deep_gemm.utils import SMEM_CONFIG_UNUSED
+
+        down_config = (*config, SMEM_CONFIG_UNUSED)
+    else:
+        down_config = None
+    deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_nopad(
+        activated, w2, None, output, experts, counts, configs=down_config
+    )
+    return output
+
+
+def bf16_moe(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    local_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return expert-sorted rows and a complete inverse map (-1 off shard)."""
+    import deep_gemm
+
+    _initialize_runtime(x.device.index)
+    config, counts, expert_blocks, token_ids, num_blocks, inverse, experts = (
+        deep_gemm.moe_align_block_size(x, w13, local_ids)
+    )
+    intermediate = torch.empty(
+        (local_ids.numel(), w13.shape[1]), dtype=x.dtype, device=x.device
+    )
+    deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_fused(
+        x, w13, intermediate, counts, expert_blocks, token_ids, num_blocks, config
+    )
+    activated = deep_gemm.activation_and_mul(
+        deep_gemm.ActivationMode.SILU,
+        deep_gemm.QuantMode.BF16,
+        intermediate,
+        route_ids=experts,
+    )
+    output = torch.empty(
+        (local_ids.numel(), w2.shape[1]), dtype=x.dtype, device=x.device
+    )
+    deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_nopad(
+        activated, w2, output, experts, counts
+    )
+    return output, inverse

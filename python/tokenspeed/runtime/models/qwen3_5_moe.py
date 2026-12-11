@@ -30,7 +30,8 @@ from tokenspeed_kernel.ops.activation.triton import (
     fused_gate_sigmoid_mul_add,
     moe_finalize_gate_add,
 )
-from tokenspeed_kernel.ops.moe import try_router_gemm_nvfp4
+from tokenspeed_kernel.ops.moe import moe_warmup, try_router_gemm_nvfp4
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
@@ -319,11 +320,19 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             self.shared_expert_gate = None
 
     def warmup(self) -> None:
-        """Reserve and warm the selected persistent MoE backend before capture."""
+        """Warm the selected MoE backend before capture, including route kernels."""
         plan = self.experts.plan
         warmup = plan.get("warmup")
-        if warmup is not None and plan["persistent_max_num_tokens_per_gpu"] is not None:
+        if warmup is None:
+            return
+        if plan["persistent_max_num_tokens_per_gpu"] is not None:
             warmup(plan, self.experts)
+        elif current_platform().is_ppu:
+            # Local BF16 routes see the gathered rows from all attention ranks.
+            dp_size = self.mapping.attn.dp_size
+            moe_warmup(
+                plan, self.experts, max_num_tokens=mega_moe_capacity(dp_size) * dp_size
+            )
 
     def nvfp4_global_scale(self) -> torch.Tensor | None:
         """None: the experts quantize their own inputs, so no producer applies a scale."""
