@@ -331,7 +331,7 @@ def _check_index_logits(device, reindex, score_chunk, index_logits, init=-torch.
     )
     width = 40 if reindex else 256
     out = torch.full((2, width), init, device=device)
-    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights)
+    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights, None, None)
     index_logits(
         values,
         scales,
@@ -426,7 +426,7 @@ def test_gfx1250_page_tile_index_logits_match_reference(
     q = torch.randn(queries, 32, 128, device=device, generator=g).to(torch.bfloat16)
     q *= 0.1
     weights = torch.randn(queries, 32, device=device, generator=g)
-    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights)
+    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights, None, None)
     out = torch.full((queries, width), float("nan"), device=device)
     dsv41_index_logits_gfx1250(
         values,
@@ -675,7 +675,7 @@ def test_index_query_planes_match_codec_and_padding(device, rows, heads, strided
         )
         expected_scales = torch.nn.functional.pad(expected_scales, (0, 32 - heads))
     expected_weights = torch.nn.functional.pad(w.float(), (0, 32 - heads))
-    actual = gluon_indexer._pack_index_q(q, w)
+    actual = gluon_indexer._pack_index_q(q, w, None, None)
     for got, expected in zip(
         actual, (expected_values, expected_scales, expected_weights)
     ):
@@ -695,8 +695,8 @@ def test_index_query_planes_large_inner_stride(device):
     q = storage.as_strided((1, 1, 128), (0, 0, stride), storage_offset=64 * stride)
     q.copy_(torch.arange(128, dtype=torch.bfloat16, device=device).view(1, 1, 128))
     w = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-    expected = gluon_indexer._pack_index_q(q.contiguous(), w)
-    actual = gluon_indexer._pack_index_q(q, w)
+    expected = gluon_indexer._pack_index_q(q.contiguous(), w, None, None)
+    actual = gluon_indexer._pack_index_q(q, w, None, None)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
@@ -704,15 +704,15 @@ def test_index_query_planes_large_inner_stride(device):
 def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
     q = torch.randn(257, 32, 128, dtype=torch.bfloat16, device=device)
     w = torch.randn(257, 32, dtype=torch.bfloat16, device=device)
-    gluon_indexer._pack_index_q(q[:6], w[:6])
+    gluon_indexer._pack_index_q(q[:6], w[:6], None, None)
     with assert_no_triton_compile(gluon_indexer._pack_index_queries_padded):
         for rows in (12, 24, 48, 96, 192, 257):
-            gluon_indexer._pack_index_q(q[:rows], w[:rows])
+            gluon_indexer._pack_index_q(q[:rows], w[:rows], None, None)
         for padding in (1, 7, 31):
             padded_q = torch.randn(12, 32 * 128 + padding, dtype=q.dtype, device=device)
             padded_w = torch.randn(12, 32 + padding, dtype=w.dtype, device=device)
             gluon_indexer._pack_index_q(
-                padded_q[:, : 32 * 128].view(12, 32, 128), padded_w[:, :32]
+                padded_q[:, : 32 * 128].view(12, 32, 128), padded_w[:, :32], None, None
             )
 
 

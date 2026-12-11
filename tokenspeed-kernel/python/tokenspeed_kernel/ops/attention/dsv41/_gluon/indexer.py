@@ -123,7 +123,7 @@ def _pack_index_queries_padded(
     tl.store(F + row, weight)
 
 
-def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None, rope=None):
+def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero, rope):
     """Write AMD's dense 32-head FP4 planes and FP32 weights without relayouts.
 
     ``zero`` is None or an int32 [tokens] tensor to fill with zeros. ``rope`` is
