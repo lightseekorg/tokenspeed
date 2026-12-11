@@ -508,6 +508,32 @@ def triton_hyperconnection_finalize_combine_norm(
     MoE finalize with the shared-expert gate add, then the gated residual
     combine and per-branch Gemma RMSNorm, in one launch; bitwise equal to
     ``moe_finalize_gate_add`` followed by ``gated_residual_combine_norm``.
+
+    Args:
+        route_outputs: BF16 ``[routes, >= hidden_size]`` per-route expert
+            outputs from a ``do_finalize=False`` MoE call.
+        route_rows: INT32 ``[tokens * top_k]`` map from ``token * top_k +
+            slot`` to a ``route_outputs`` row (-1: none). With None, the
+            routes are in token order: row ``token * top_k + slot`` holds
+            that route, and every row is defined.
+        route_weights: FP32 or BF16 ``[tokens, top_k]`` route weights.
+        moe_input: BF16 ``[tokens, hidden_size]`` MoE input, the shared-expert
+            gate's input.
+        shared_gate_weight: BF16 ``[hidden_size]`` shared-expert gate weight.
+        shared_output: BF16 ``[tokens, hidden_size]`` shared-expert output.
+        residual: BF16 ``[tokens, hc_count * hidden_size]`` residual streams.
+        inject_logits: BF16 ``[tokens, hc_count]`` injection logits. The
+            multiplier is ``2 * sigmoid(logit)``.
+        norm_weight: BF16 Gemma weight offsets. ``[hc_count * hidden_size]``
+            gives each branch its own weight. ``[hidden_size]`` is one weight
+            that every branch shares.
+        hc_count: Number of residual branches.
+        hidden_size: Width of one branch and of the MoE output.
+        eps: Epsilon added to each branch's mean square.
+
+    Returns:
+        ``(combined, normalized)``: the updated residual streams, and their
+        per-branch normalization. Both are BF16 and shaped like ``residual``.
     """
     rows = moe_input.shape[0]
     combined = torch.empty_like(residual)
