@@ -81,8 +81,8 @@ takes from its index source; a window-only layer has no global rows). Other
 layers run their attention sublayer with the regular code (its output left
 unreduced) and their FFN half as the launch.
 Other forwards run the regular layers: past 48 rows (8 requests' DSpark
-verify blocks). Startup packs every layer and fails
-naming each layer it cannot pack.
+verify blocks), or past 32 rows at TP2 (`woa` runs one round). Startup
+packs every layer and fails naming each layer it cannot pack.
 
 ## Stages
 

@@ -101,12 +101,16 @@ class DeepseekV41Monokernel:
         self.world = mapping.attn.tp_size
         # The top-k global rows a decode query attends (the attention core's).
         self.index_topk = int(model.config.index_topk)
-        # Up to 8 requests' DSpark verify blocks.
-        self.rows = tuple(range(tokens_per_request, 49, tokens_per_request))
+        # Up to 8 requests' DSpark verify blocks. At TP2 the output
+        # projection's woa runs one round of 128 tasks a 16-row tile: up to
+        # 32 rows.
+        max_rows = 32 if self.world == 2 else 48
+        self.rows = tuple(range(tokens_per_request, max_rows + 1, tokens_per_request))
         if not self.rows:
             raise RuntimeError(
-                "--decode-monokernel serves at most 48 rows a step; a request's "
-                f"{tokens_per_request} tokens a step exceed it"
+                f"--decode-monokernel serves at most {max_rows} rows a step at "
+                f"TP{self.world}; a request's {tokens_per_request} tokens a step "
+                "exceed it"
             )
         self.layers: list[FusedFfnLayer] = []
         # The layers packed with the next layer's attention boundary.
