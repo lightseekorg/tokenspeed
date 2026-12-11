@@ -71,9 +71,9 @@ class DraftNarrowing(Protocol):
     ``gather_ids`` live rows. The drafter attaches this for exactly those
     forwards; ``None`` on every other draft step and on every target forward.
 
-    ``frontier`` is the accepted prefix per request (``[bs]``: the target's
-    length of a prompt request, ``valid_cache_len + accept_len`` of a decode
-    request). A verify-shaped kernel that needs it before the publication
+    ``frontier`` is the accepted-prefix length for each request (``[bs]``:
+    the target's length of a prompt request, ``valid_cache_len + accept_len``
+    of a decode request). A verify-shaped kernel that needs it before the publication
     (the QSA indexer's layout, which masks the rows past it) reads it here.
     """
 

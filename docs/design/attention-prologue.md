@@ -453,9 +453,10 @@ The following table compares the GQA prologue solutions by kernel and coverage:
 
 The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
-CUDA GQA solution remains. On gfx950, a batch of up to 256 tokens whose norm
-is not rounded before RoPE launches each wave of a tile as its own program:
-the same bytes, without the exchanges between a tile's waves. Without a norm
+CUDA GQA solution remains. On gfx950, for a batch of up to 256 tokens whose
+norm is not rounded before RoPE, the tiled Triton kernel launches each wave of
+a tile as its own program: the same bytes, without the exchanges between a
+tile's waves. Without a norm
 the two solutions agree byte for byte on a native cache, since both round
 once.
 

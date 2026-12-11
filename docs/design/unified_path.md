@@ -2504,8 +2504,8 @@ blocks. On a shape an inline capture retains,
 into one fixed index sized at `init_prefill_graph_state` and shared by every
 shape. Rows past the live tokens continue the last live request past its
 length: they hash, gather and convolve in-bounds rows and never reach a
-request's final state. Unused request slots have no tokens and block `-1`, so
-they read no state page and write none. The n-gram, conv and page kernels
+request's final state. Unused request slots have no tokens and use block `-1`,
+so they read no state page and write none. The n-gram, conv and page kernels
 read all of it on device, so the layer and its prefetch record inline (no
 `run_eager` break). These kernels are row-local: their results on the live
 rows match the unpadded call bit for bit. The PLE key/value projection GEMM

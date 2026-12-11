@@ -118,7 +118,7 @@ startup in `configure_subprocess`. A source build for HIP (`USE_ROCM`) needs
 the sources of the commit above, and its preload hook must interpose
 `hipMalloc`/`hipFree`, which Torch calls on ROCm; a hook that interposes only
 `cudaMalloc`/`cudaFree` loads but intercepts nothing, so pause frees no device
-memory. Check that a `pause` returns the region's bytes
+memory. Check that a `pause` releases the region's device memory
 (`test/runtime/memory_saver_gpu.py` probes this and skips the GPU release tests
 otherwise).
 

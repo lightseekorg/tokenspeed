@@ -764,7 +764,7 @@ Other padded GEMMs already make the graph differ from eager in the same way.
 A forward's rounding also follows its batch composition and request order on
 every route, fully eager included. The same group of prompts in the same
 order and batch split is bitwise identical run to run. The reversed order or
-another split changes greedy continuations. A comparison of concurrent
+another split can change greedy continuations. A comparison of concurrent
 requests across runs or builds must keep request order and batch split fixed.
 
 The ReplaySSM commit (`gdn_replay_commit`) rebuilds each request's accepted

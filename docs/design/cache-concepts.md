@@ -1028,7 +1028,7 @@ the default stream, which the plan's page zeroing waits on -- waits on its
 completion event before the zeroing is enqueued — the zeroing, load-backs,
 forwards and RDMA triggers behind it inherit the fence (the zeroing and the
 forward by waiting on the default stream from the execution stream; those
-waits are one-way, the copies' and the writeback's own waits are what order
+waits are one-way; the copies' and the writeback's own waits are what order
 the default and write streams behind the forwards). The zeroing runs on the
 execution stream, not the default stream: a default-stream wait on the
 execution stream would stay pending in another hardware queue while the

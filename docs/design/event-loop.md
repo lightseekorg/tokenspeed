@@ -2053,8 +2053,8 @@ client request waits behind them or is timed with them.
 The flag defaults on for Qwen4 checkpoints (`STARTUP_REQUESTS_ARCHITECTURES`
 in `server_args.py`), whose state-commit, page-copy and sparse-attention
 helper kernels are launched only by the request bookkeeping and the eager
-forward, never by model warmup; a configuration that cannot serve them (below)
-keeps it off, and `--no-enable-startup-requests` turns it off. Kernels those
+forward, never by model warmup; a configuration that cannot serve the startup
+requests (below) keeps it off, and `--no-enable-startup-requests` turns it off. Kernels those
 rounds reach with a pointer whose alignment follows the batch (a slice of a
 packed per-batch buffer) opt out of alignment specialization
 (`do_not_specialize_on_alignment`), since the startup requests reach only some
