@@ -431,12 +431,33 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
         }
         const bool on_disk = (node == nullptr || node->OnDisk()) && index.Contains(*store_.DiskPool(), key);
         if (!on_disk) {
-            const bool is_primary_group = store_.NumStateGroups() == 0 || store_.GroupIsState(key.group_id);
+            const bool is_primary_group =
+                store_.UsesGds() || store_.NumStateGroups() == 0 || store_.GroupIsState(key.group_id);
             if (is_primary_group &&
                 store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
                 store_.NoteQualifyingHostInsert();
             }
-            if (node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0) {
+            bool has_disk_descendant =
+                node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0;
+            if (!has_disk_descendant && store_.NumStateGroups() == 0 && node != nullptr &&
+                node->first_child != nullptr) {
+                // In KV-only mode there are no State checkpoints, so check
+                // boundedly whether any descendant already lives on Disk.
+                constexpr std::size_t kMaxDescendantChecks = 64;
+                std::size_t checked = 0;
+                std::vector<const BoundaryTree::Node*> stack{node->first_child};
+                while (!stack.empty()) {
+                    const BoundaryTree::Node* cur = stack.back();
+                    stack.pop_back();
+                    if (cur->OnDisk() || ++checked >= kMaxDescendantChecks) {
+                        has_disk_descendant = true;
+                        break;
+                    }
+                    if (cur->next_sibling != nullptr) stack.push_back(cur->next_sibling);
+                    if (cur->first_child != nullptr) stack.push_back(cur->first_child);
+                }
+            }
+            if (has_disk_descendant) {
                 store_.NoteRepairHostInsert();
             }
         }

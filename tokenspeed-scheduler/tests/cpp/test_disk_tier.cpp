@@ -4890,17 +4890,23 @@ TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvent
 
     // 5. require_reuse_for_cleaning=true + dirty repair ancestor at
     //    boundary_tokens >= min_clean_tokens landing on Host under an existing
-    //    Disk checkpoint wakes repair immediately (even without Host reuse).
-    {
+    //    Disk tip/checkpoint wakes repair immediately (even without Host reuse).
+    //    Tests both FullOnly() (is_primary_group == true, directly exercising
+    //    the independent NoteRepairHostInsert check) and FullAndState().
+    for (bool full_only : {true, false}) {
+        SCOPED_TRACE(full_only);
         DiskConfig limits = Limits();
         limits.min_clean_tokens = 2 * kGrain;
         limits.require_reuse_for_cleaning = true;
-        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+        DiskTierCache cache(full_only ? FullOnly() : FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
 
-        const auto chain = cache.OnHostOnly(Prompt(3, 91));  // P0 (4), P1 (8), P2 (12), State2 (12)
-        // Put P0, P2, State2 on Disk; leave P1 missing from both Host and Disk
+        const auto chain = cache.OnHostOnly(Prompt(3, 91));  // FullOnly: P0, P1, P2; FullAndState: P0, P1, P2, State2
+        // Put everything except P1 on Disk; leave P1 missing from Host and Disk
         // so StartCleaning() finds nothing and enters backoff.
-        const std::array<CacheKey, 3> disk_keys{chain[0], chain[2], chain[3]};
+        std::vector<CacheKey> disk_keys;
+        for (std::size_t i = 0; i < chain.size(); ++i) {
+            if (i != 1) disk_keys.push_back(chain[i]);
+        }
         CopyToDisk(cache, disk_keys);
         cache.EvictFromHost(chain);
         // Keep an un-reused short prompt on Host so Host is below target.
@@ -4913,7 +4919,7 @@ TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvent
         EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
 
         // Now dirty ancestor P1 (boundary_tokens == 8 >= min_clean_tokens) lands
-        // on Host beneath Disk checkpoint State2 (with was_acquired == false).
+        // on Host beneath the Disk tip/checkpoint (with was_acquired == false).
         // NoteRepairHostInsert() must wake cleaning immediately to repair P1.
         {
             CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(chain[1].group_id, 0);
@@ -5267,6 +5273,64 @@ TEST(DiskTierTest, LruCleaningHybridZeroMinTokensWithDemotedCheckpointsAndKvChur
         }
         EXPECT_GE(cache.disks.IdleScanSkips() - skips_before_storm, 85u)
             << "wakeup-storm breaker must enforce exponential backoff after repeated empty wakeups";
+    }
+}
+
+TEST(DiskTierTest, LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries) {
+    // Place > 4,096 (case 0: 5,000) and > 16,384 (case 1: 18,000, exceeding
+    // kMaxRepairFallbackRawSteps) older non-repairable Host KV entries ahead
+    // of a newer dirty ancestor beneath a Disk-only checkpoint.
+    // Case 0 must repair on the first scan; Case 1 must reach and repair the
+    // ancestor via the rotating epoch cursor instead of starving indefinitely.
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    for (const int older_prompts : {250, 900}) {  // 250*20 = 5,000; 900*20 = 18,000 KV blocks
+        SCOPED_TRACE(older_prompts);
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 256;
+        limits.max_write_host_blocks = 256;  // target = ceil(256/32) = 8 parents
+        limits.max_blocks_per_operation = 64;
+        const std::int32_t kv_parents_needed = (older_prompts * 20 + 31) / 32;
+        const std::int32_t host_parents = kv_parents_needed + older_prompts + 16;
+        DiskTierCache cache(specs, /*disk_parents=*/64, limits, host_parents);
+
+        // Insert `older_prompts` un-reused 20-page prompts (strictly older
+        // epochs than the repairable ancestor below).
+        for (int i = 0; i < older_prompts; ++i) {
+            cache.OnHostOnly(Prompt(20, 1000 + i));
+        }
+
+        // Insert a newer 2-page chain whose tip (P1, State1) is Disk-only and
+        // whose ancestor P0 sits on Host behind all `older_prompts * 20` blocks.
+        const auto repair_chain = cache.OnHostOnly(Prompt(2, 900000));  // P0, P1, State1
+        const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
+        CopyToDisk(cache, tip_keys);
+        cache.EvictFromHost(tip_keys);
+
+        // Fill remaining Host parents so empty_parents < target.
+        std::int32_t filler_seed = 800000;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, filler_seed++));
+        }
+        ASSERT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        bool repaired = false;
+        const int max_ticks = older_prompts * 20 < 16384 ? 1 : 20;
+        for (int tick = 0; tick < max_ticks && !repaired; ++tick) {
+            cache.disks.StartCleaning();
+            const auto writes = cache.disks.TakeCommands();
+            if (!writes.empty()) {
+                ASSERT_EQ(writes.size(), 1u);
+                cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+                repaired = cache.coordinator.Disk().ContainsDiskCachedBlock(repair_chain[0]);
+            }
+        }
+        EXPECT_TRUE(repaired) << "repairable dirty ancestor behind " << (older_prompts * 20)
+                              << " older Host entries must not starve";
     }
 }
 
