@@ -2696,6 +2696,7 @@ class DeepseekV41Attention(nn.Module):
         # CDNA4/5 rotate the attention output back inside the attention kernel.
         platform = current_platform()
         if q.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
+            self.rotary_emb._prepare_cache(q.device)
             return self.rotary_emb.inverse_cos_sin_cache
         return None
 

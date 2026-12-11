@@ -229,10 +229,25 @@ if current_platform().is_amd:
         """
         if (
             q.shape[0] == 0
+            or q.dtype != torch.bfloat16
+            or q.shape[-1] != 512
+            or prefill_kv.dtype != torch.bfloat16
+            or not prefill_kv.is_contiguous()
             or prefill_indices.dtype != torch.int32
             or prefill_indices.shape[-1] not in _GFX950_PREFILL_WIDTHS
             or not gfx950_dense_prefill.fuses_rope(q, prefill_indices)
             or (out is not None and not out.is_contiguous())
+            or positions.dtype not in (torch.int32, torch.int64)
+            or any(
+                table is not None
+                and (
+                    table.ndim != 2
+                    or table.shape[1] != 64
+                    or table.dtype != torch.float32
+                    or table.stride(1) != 1
+                )
+                for table in (query_cos_sin, out_cos_sin)
+            )
         ):
             return None
         return _dsv41_dense_prefill_gfx950(
