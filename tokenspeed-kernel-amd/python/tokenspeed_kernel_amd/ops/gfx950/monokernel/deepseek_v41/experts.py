@@ -81,11 +81,13 @@ DOWN_DEPTH = gl.constexpr(10)
 # blocks of a task: a task's polls and staged picks serve all its blocks.
 DY_N = gl.constexpr(128)
 DOWN_SUB = gl.constexpr(5)
-# Rows from which down runs expert-major: a task a unit of picks of one
-# expert, its weights streamed once for them, each pick's output to dy; a
-# combine (dcb) then sums a row's picks. Fewer rows run a task a row, which
-# streams the weights of all the row's routes.
-EXPERT_DOWN_ROWS = 2
+# Rows from which down runs expert-major (five requests' DSpark verify
+# blocks): a task a unit of picks of one expert, its weights streamed once
+# for them, each pick's output to dy; a combine (dcb) then sums a row's
+# picks. Fewer rows run a task a row, which streams the weights of all the
+# row's routes: with few picks an expert, the units save few weight reads
+# and the combine costs more than they save.
+EXPERT_DOWN_ROWS = 30
 
 
 def up_columns(rows: int) -> int:
@@ -966,7 +968,9 @@ def down_unit_stage(
         # Every up block of every pick's route (a dead place polls the
         # unit's first pick's, which is live).
         NBU: gl.constexpr = 2 * INTER // up_n(R)
-        fl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [gl.num_warps(), 1], [1, 0])
+        fl: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [4, 16], [gl.num_warps(), 1], [1, 0]
+        )
         fs: gl.constexpr = gl.SliceLayout(1, fl)
         fj = gl.arange(0, M, fs)
         fr = gl.convert_layout(rows, fs)
@@ -999,7 +1003,9 @@ def down_unit_stage(
         )
         # down_stage's rounding of a route: BF16, times the BF16 gate.
         g = gl.convert_layout(gate.to(gl.bfloat16), gl.SliceLayout(1, mfma))
-        wl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
+        wl: gl.constexpr = gl.BlockedLayout(
+            [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
+        )
         wc = gl.arange(0, DN // 2, gl.SliceLayout(0, wl))[None, :]
         wrow = gl.convert_layout(
             2 * mb.row_offset(rows) + routes * (H // 2), gl.SliceLayout(1, wl)
@@ -1065,17 +1071,18 @@ def dcb_stage(mb, task, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr
             got = mr.load_words("dy", q * (H // 2) + cb * (DN // 2) + wc + wr * 0)
             lo += (got << 16).to(gl.float32, bitcast=True)
             hi += (got & -65536).to(gl.float32, bitcast=True)
-        word = (
-            lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF
-        ) | (hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16)
+        word = (lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+            hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
+        )
         index = RANK * (H // 2) + cb * (DN // 2) + wc + wr * 0
         for q in gl.static_range(W):
             mr.store_words_peer("mpart", q, index, word, mask=wr == 0)
-        # A flag a 64 columns (red's and the join's unit).
-        for j in gl.static_range(DN // DOWN_N):
-            mr.raise_flag_peers(
-                "mflag", RANK * (H // DOWN_N) + cb * (DN // DOWN_N) + j
-            )
+    # A flag a 64 columns (red's and the join's unit), once every block's
+    # stores are out: the first raise waits for them all.
+    for j in gl.static_range(DOWN_SUB * DN // DOWN_N):
+        mr.raise_flag_peers(
+            "mflag", RANK * (H // DOWN_N) + tb * (DOWN_SUB * DN // DOWN_N) + j
+        )
     mb.stamp(STAGE, trace.END)
 
 

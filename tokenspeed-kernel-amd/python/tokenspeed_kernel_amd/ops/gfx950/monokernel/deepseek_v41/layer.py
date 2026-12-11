@@ -143,7 +143,7 @@ BASES = {
     # the routed down tasks there do not wait behind it.
     "shd": 176,
     "down": 0,
-    # The expert-major down's combine (past EXPERT_DOWN_ROWS).
+    # The expert-major down's combine (from EXPERT_DOWN_ROWS).
     "dcb": 0,
     "red": 96,
     "mix": 200,
@@ -241,9 +241,7 @@ def ffn_plan(
                 H,
             )
             + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
-            + experts.stages(
-                bases("up", "down", "dcb", "red"), rows, H, dims.inter
-            )
+            + experts.stages(bases("up", "down", "dcb", "red"), rows, H, dims.inter)
             + seam.tail_stages(bases("join"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
             + head.stages(bases("woa", "wob"), rows, H, dims.world)
