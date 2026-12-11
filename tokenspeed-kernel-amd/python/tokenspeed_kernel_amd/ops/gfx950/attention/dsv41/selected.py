@@ -93,7 +93,7 @@ def _page_row(slot, page_stride):
 def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
     """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
 
-    A lane owns 16 contiguous value bytes of a row (one dwordx4). Chunk ``c``
+    A lane owns 32 contiguous value bytes of a row (two dwordx4). Chunk ``c``
     covers dims ``16c..16c+15``, whose E8M0 scale is byte ``c // 2``. Invalid
     rows (clamped to slot 0) load zero values.
     """
@@ -366,7 +366,7 @@ def gluon_dsv41_selected_attention_gfx950(
         [1, 1, 8], [1, 1, 64], [1, 4, 1], [2, 1, 0]
     )
     swa_raw_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 16], [2, 32, 1], [4, 1, 1], [2, 1, 0]
+        [1, 2, 16], [4, 16, 1], [4, 1, 1], [2, 1, 0]
     )
     global_raw_layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 2, 2], [4, 16, 1, 1], [4, 1, 1, 1], [3, 2, 1, 0]
