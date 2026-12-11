@@ -42,6 +42,8 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 from tokenspeed.cli._argsplit import OrchestratorOpts, split_argv
 from tokenspeed.cli.serve_smg import (
     _DEFAULT_SMG_DISABLE_FLAGS,
+    HY4_REASONING_PARSER,
+    HY4_TOOL_CALL_PARSER,
     INKLING2_REASONING_PARSER,
     INKLING2_TOOL_CALL_PARSER,
     INKLING_ATTENTION_BACKEND,
@@ -69,6 +71,7 @@ from tokenspeed.cli.serve_smg import (
     _gateway_args_with_engine_identity,
     _gateway_args_with_smg_disable_defaults,
     _get_from_args,
+    _is_hy4_model,
     _is_inkling_model,
     _is_kimi_k3_model,
     _is_muse_spark_model,
@@ -435,6 +438,18 @@ def _make_kimi_k3_model_dir(tmp_path):
     return str(tmp_path)
 
 
+def _make_hy4_flash_model_dir(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "hy_v4_flash",
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+            }
+        )
+    )
+    return str(tmp_path)
+
+
 class _ModelFamily(NamedTuple):
     """One model family's detector and the parser defaults it injects."""
 
@@ -469,6 +484,14 @@ _MODEL_FAMILIES = (
         _is_kimi_k3_model,
         KIMI_K3_REASONING_PARSER,
         KIMI_K3_TOOL_CALL_PARSER,
+    ),
+    _ModelFamily(
+        "hy4_flash",
+        "tencent/Hy4-flash-FP8",
+        _make_hy4_flash_model_dir,
+        _is_hy4_model,
+        HY4_REASONING_PARSER,
+        HY4_TOOL_CALL_PARSER,
     ),
 )
 

@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from typing import Any
 
 from tokenspeed.runtime.grammar.inkling2_json import (
@@ -81,6 +82,26 @@ _REASONING_PARSER_TO_XGRAMMAR_MODEL: dict[str, str] = {
     "qwen3_thinking": "qwen_3",
     "glm45": "glm_4_7",
 }
+
+
+_HY4_THINK_OPEN_RE = re.compile(r"<think(:[^\s>]+)?>")
+
+
+def _hy4_think_markers(tokenizer: Any | None) -> tuple[str, str]:
+    """Return HY4's ``<think...>`` / ``</think...>`` markers from ``tokenizer``.
+
+    Public HY4 / Hy4-flash checkpoints suffix structural tokens (such as
+    ``<think:opensource>`` / ``</think:opensource>``), while unsuffixed
+    checkpoints use ``<think>`` / ``</think>``.
+    """
+    if hasattr(tokenizer, "get_vocab"):
+        vocab = tokenizer.get_vocab()
+        for token in vocab:
+            if match := _HY4_THINK_OPEN_RE.fullmatch(token):
+                closer = f"</think{match.group(1) or ''}>"
+                if closer in vocab:
+                    return token, closer
+    return ("<think>", "</think>")
 
 
 def _structural_tag_for_inkling(content_format: Any) -> str:
@@ -119,15 +140,17 @@ def _structural_tag_for_inkling(content_format: Any) -> str:
     return tag.model_dump_json(by_alias=True)
 
 
-def _structural_tag_for_longcat(
-    content_format: Any, *, prompt_opens_reasoning: bool
+def _structural_tag_for_tag_pair(
+    content_format: Any,
+    *,
+    begin: str,
+    end: str,
+    prompt_opens_reasoning: bool,
 ) -> str:
-    """Constrain LongCat's answer after its free-form reasoning block.
+    """Constrain ``content_format`` after a ``begin...end`` reasoning block.
 
-    Continue the block when the prompt opened it; otherwise allow an optional
-    ``<longcat_think>...</longcat_think>`` block before the answer. Standard
-    tag primitives avoid requiring the native LongCat tool-protocol extension;
-    this wrapper does not implement that tool protocol.
+    Continue the block when the prompt already opened it; otherwise allow an
+    optional ``begin...end`` reasoning block before the constrained answer.
     """
     from xgrammar.structural_tag import (
         AnyTextFormat,
@@ -138,9 +161,9 @@ def _structural_tag_for_longcat(
     )
 
     reasoning = TagFormat(
-        begin="" if prompt_opens_reasoning else "<longcat_think>",
+        begin="" if prompt_opens_reasoning else begin,
         content=AnyTextFormat(),
-        end="</longcat_think>",
+        end=end,
     )
     tag = StructuralTag(
         format=SequenceFormat(
@@ -157,7 +180,9 @@ def _structural_tag_for_longcat(
     return tag.model_dump_json(by_alias=True)
 
 
-def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
+def reasoning_block_markers(
+    reasoning_parser: str, tokenizer: Any | None = None
+) -> tuple[str, str] | None:
     """Return the strings that open and close the reasoning block.
 
     For example ``("<think>", "</think>")``. They are read from xgrammar's
@@ -166,6 +191,9 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     """
     if reasoning_parser == "longcat_xml":
         return ("<longcat_think>", "</longcat_think>")
+    if reasoning_parser == "hy_v4":
+        return _hy4_think_markers(tokenizer)
+
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
     if model is None:
         return None
@@ -192,6 +220,7 @@ def structural_tag_for_reasoning_response(
     content_format: Any,
     *,
     prompt_opens_reasoning: bool,
+    tokenizer: Any | None = None,
 ) -> str | None:
     """Build a JSON-serialized xgrammar structural tag for ``reasoning + content``.
 
@@ -207,9 +236,14 @@ def structural_tag_for_reasoning_response(
     Returns ``None`` if ``reasoning_parser`` has no supported layout —
     the caller should leave the user's constraint unchanged in that case.
     """
-    if reasoning_parser == "longcat_xml":
-        return _structural_tag_for_longcat(
-            content_format, prompt_opens_reasoning=prompt_opens_reasoning
+    if reasoning_parser in ("longcat_xml", "hy_v4"):
+        markers = reasoning_block_markers(reasoning_parser, tokenizer)
+        assert markers is not None
+        return _structural_tag_for_tag_pair(
+            content_format,
+            begin=markers[0],
+            end=markers[1],
+            prompt_opens_reasoning=prompt_opens_reasoning,
         )
     if reasoning_parser == "inkling":
         return _structural_tag_for_inkling(content_format)
@@ -393,7 +427,7 @@ def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | 
 
 
 def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] | None:
-    markers = reasoning_block_markers(reasoning_parser)
+    markers = reasoning_block_markers(reasoning_parser, tokenizer)
     if markers is None:
         return None
     ids = _single_token_ids(tokenizer, markers)
@@ -454,6 +488,7 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
             reasoning_parser,
             JSONSchemaFormat(json_schema=_SCHEMA_SLOT),
             prompt_opens_reasoning=opens,
+            tokenizer=tokenizer,
         )
         for opens in (True, False)
     ]
@@ -475,7 +510,7 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
     bounded = None
     if markers is not None:
-        closer = reasoning_block_markers(reasoning_parser)[1]
+        closer = reasoning_block_markers(reasoning_parser, tokenizer)[1]
         bounded = _bound_reasoning_block(tags[0], closer, markers[1])
         for slot in (schema_slot, str(_BUDGET_SLOT)):
             if bounded.count(slot) != 1:

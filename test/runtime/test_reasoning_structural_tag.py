@@ -255,6 +255,53 @@ def test_inkling_reasoning_parser_wraps_json_schema_in_content_text_block():
     assert elements[1]["end"] == "<|end_message|>"
 
 
+def test_hy4_reasoning_parser_detects_suffixed_think_markers():
+    class _Hy4Tokenizer:
+        def get_vocab(self):
+            return {
+                "<think:opensource>": 10,
+                "</think:opensource>": 11,
+                "hello": 12,
+            }
+
+        def convert_tokens_to_ids(self, token):
+            return self.get_vocab().get(token)
+
+        def convert_ids_to_tokens(self, ids):
+            inv = {v: k for k, v in self.get_vocab().items()}
+            return [inv.get(i) for i in ids]
+
+    tok = _Hy4Tokenizer()
+    assert reasoning_block_markers("hy_v4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+    grammar = reasoning_grammar("hy_v4", tok)
+    assert grammar is not None
+    assert grammar.markers == (10, 11)
+    assert grammar.bounded is not None
+    bounded_payload = json.loads(
+        grammar.bounded.replace(grammar.budget_slot, "16", 1).replace(
+            grammar.schema_slot, json.dumps(_SCHEMA), 1
+        )
+    )
+    assert bounded_payload["format"]["elements"][0]["end"] == {
+        "type": "token",
+        "token": 11,
+    }
+
+    # Prompt ended inside <think:opensource> -> continues thinking then JSON.
+    cont_tag = _host_tag(grammar, [12, 10])
+    assert _accepts(cont_tag, "reasoning text</think:opensource>" + _ANSWER)
+    assert not _accepts(cont_tag, _ANSWER)
+
+    # Prompt ended with </think:opensource> (no_think) -> optional think or direct JSON.
+    closed_tag = _host_tag(grammar, [12, 10, 11])
+    assert _accepts(closed_tag, _ANSWER)
+    assert _accepts(closed_tag, "<think:opensource>hi</think:opensource>" + _ANSWER)
+    assert not _accepts(closed_tag, _WRONG_ANSWER)
+
+
 def test_a_parser_without_a_template_defers_nothing():
     assert reasoning_grammar("passthrough", _NoTokenizer()) is None
 
@@ -444,6 +491,9 @@ class _BlockTokenizer:
     def __init__(self, opener: str, closer: str):
         self._ids = {opener: 1, closer: 2}
 
+    def get_vocab(self):
+        return dict(self._ids)
+
     def convert_tokens_to_ids(self, token):
         return self._ids.get(token)
 
@@ -478,6 +528,8 @@ _VOCAB = [
 _OPEN, _CLOSE, _GAP, _EOS = 1, 2, 12, len(_VOCAB) - 1
 _THINKING_PARSERS = [
     ("longcat_xml", "<longcat_think>", "</longcat_think>"),
+    ("hy_v4", "<think>", "</think>"),
+    ("hy_v4", "<think:opensource>", "</think:opensource>"),
     ("deepseek_r1", "<think>", "</think>"),
     ("deepseek_v31", "<think>", "</think>"),
     ("deepseek_v41", "<think>", "</think>"),
