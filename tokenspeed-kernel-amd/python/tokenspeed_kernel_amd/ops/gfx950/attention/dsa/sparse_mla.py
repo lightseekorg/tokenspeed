@@ -7599,7 +7599,9 @@ def _offset_selected_rows_kernel(out, row_starts, out_stride, TOPK: gl.constexpr
     """Add each row's first workspace row to its selected columns, -1 kept."""
     row = gl.program_id(0)
     layout: gl.constexpr = _vector_layout(gl.num_warps(), TOPK // (64 * gl.num_warps()))
-    selected_ptrs = out + row * out_stride + gl.arange(0, TOPK, layout=layout)
+    selected_ptrs = (
+        out + row.to(gl.int64) * out_stride + gl.arange(0, TOPK, layout=layout)
+    )
     selected = gl.load(selected_ptrs)
     start = gl.load(row_starts + row)
     gl.store(selected_ptrs, gl.where(selected >= 0, selected + start, selected))
