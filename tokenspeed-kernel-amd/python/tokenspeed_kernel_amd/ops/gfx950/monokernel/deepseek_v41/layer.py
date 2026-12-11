@@ -472,7 +472,9 @@ def gluon_deepseek_v41_ffn_gfx950(
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "dcb"):
         task, rounds = schedule.stage_rounds(PLAN, "down")
-        rounds = experts.live_rounds(picks, task, rounds, H // experts.DY_N, G)
+        rounds = experts.live_rounds(
+            picks, task, rounds, H // (experts.DY_N * experts.DOWN_SUB), G
+        )
         for i in range(rounds):
             experts.down_unit_stage(mb, task + i * G, eops, H, INTER, picks, "down")
         gl.amd.hint.sched_barrier()
