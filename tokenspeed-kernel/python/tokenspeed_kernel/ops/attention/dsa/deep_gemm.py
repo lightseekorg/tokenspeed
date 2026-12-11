@@ -157,7 +157,7 @@ def _pad_index_heads(
 def _warmup_dcp_topk(capacity: int, device: torch.device) -> None:
     # Batch geometry can choose a different cluster during capture. Compile all
     # variants of this capacity on the first eager call, as the V4.1 indexer does.
-    _dcp_deep_select.warmup((capacity,), device)
+    _dcp_deep_select.warmup((capacity,), device, sorted_index=False, return_values=True)
 
 
 def _dcp_topk_supports_lengths(scores: torch.Tensor, topk: int) -> bool:
@@ -306,6 +306,8 @@ def _select_dcp_index_candidates(
             topk,
             capacity=capacity,
             cluster_size=cluster_size,
+            sorted_index=False,
+            return_values=True,
         )
     elif ragged_rows is not None:
         # Reads masked prefixes only and pads short rows with -1; the gather drops -inf.

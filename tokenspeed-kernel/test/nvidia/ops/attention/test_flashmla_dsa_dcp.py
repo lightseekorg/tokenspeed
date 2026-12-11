@@ -512,7 +512,7 @@ def test_dcp_selector_retains_torch_fallback(unsupported, monkeypatch, deep_sele
     topk = 512
     if unsupported == "topk":
         scores = torch.randn((2, 128), device="cuda")
-        topk = 4096
+        topk = deep_select.MAX_TOPK + 1
     elif unsupported == "row_stride":
         scores = torch.randn((2, 514), device="cuda")[:, :513]
     elif unsupported == "base_alignment":
