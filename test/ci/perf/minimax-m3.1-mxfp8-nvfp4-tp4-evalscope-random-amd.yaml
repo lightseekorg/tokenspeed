@@ -1,7 +1,7 @@
 api_version: ci.tokenspeed.io/v1
 name: perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd
 type: perf
-workflow_stage: model-test
+workflow_stage: perf-test
 triggers:
   - post-submit
   - manual

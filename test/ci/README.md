@@ -59,6 +59,7 @@ scores from a different evaluator are not calibration evidence for this task.
 
 The post-submit and manual `perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd`
 task adds a TP4 serving performance gate on the same BF16-KV target-only path.
+It runs in `perf-test`, after the AMD MI350 `model-test` stage succeeds.
 Stock `evalscope perf` sends fixed 8,192-token inputs and 1,024-token outputs,
 with a warmed 5,734-token shared prefix (69.995%), seed 42, greedy decoding
 and `ignore_eos=true`. It measures 64 requests at C8 and 256 at C64, including
