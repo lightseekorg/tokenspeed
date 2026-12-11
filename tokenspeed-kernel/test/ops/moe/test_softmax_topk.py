@@ -25,8 +25,12 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.moe import moe_topk
-from tokenspeed_kernel.ops.moe._triton.softmax_topk import triton_softmax_topk
+from tokenspeed_kernel.ops.moe._triton.softmax_topk import (
+    _softmax_topk_kernel,
+    triton_softmax_topk,
+)
 from tokenspeed_kernel.platform import Platform
+from utils import assert_no_triton_compile
 
 
 def _softmax_topk(
@@ -71,9 +75,12 @@ def test_torch_reference_runs_on_cpu() -> None:
 needs_fused_softmax_topk = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not (
-        Platform.get().is_nvidia or Platform.get().is_rdna4 or Platform.get().is_cdna5
+        Platform.get().is_nvidia
+        or Platform.get().is_ppu
+        or Platform.get().is_rdna4
+        or Platform.get().is_cdna5
     ),
-    reason="fused softmax-topk requires NVIDIA, gfx120x or gfx1250",
+    reason="fused softmax-topk requires NVIDIA, PPU, gfx120x or gfx1250",
 )
 
 
@@ -122,6 +129,8 @@ def _assert_valid_topk(
         (64, 256, 8, torch.float16),
         (7, 16, 3, torch.float32),  # non-power-of-two top-k
         (2, 896, 16, torch.float32),
+        (1, 512, 10, torch.bfloat16),
+        (257, 512, 10, torch.bfloat16),
     ],
 )
 def test_triton_matches_softmax_topk(
@@ -164,13 +173,14 @@ def test_lowest_id_tie_break_and_strided_rows() -> None:
 
 
 @needs_fused_softmax_topk
-def test_public_entry_point_is_cuda_graph_capturable() -> None:
-    logits = torch.randn(1, 256, dtype=torch.bfloat16, device="cuda")
+@pytest.mark.parametrize("tokens,experts,topk", [(1, 256, 8), (8, 512, 10)])
+def test_public_entry_point_is_cuda_graph_capturable(tokens, experts, topk) -> None:
+    logits = torch.randn(tokens, experts, dtype=torch.bfloat16, device="cuda")
     # Compile before capture; production warms the kernels before capturing a
     # decode graph as well.
     _softmax_topk(
         router_logits=logits,
-        topk=8,
+        topk=topk,
         topk_indices_dtype=torch.int64,
         renormalize=True,
         routed_scaling_factor=1.0,
@@ -180,22 +190,55 @@ def test_public_entry_point_is_cuda_graph_capturable() -> None:
     with torch.cuda.graph(graph):
         weights, ids = _softmax_topk(
             router_logits=logits,
-            topk=8,
+            topk=topk,
             topk_indices_dtype=torch.int64,
             renormalize=True,
             routed_scaling_factor=1.0,
             solution=None,
         )
-    graph.replay()
-    torch.cuda.synchronize()
-    _assert_valid_topk(
+    for _ in range(2):
+        logits.normal_()
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_valid_topk(logits, weights, ids, topk, True, 1.0)
+
+
+@needs_fused_softmax_topk
+def test_changing_batch_size_reuses_compilation() -> None:
+    storage = torch.randn(513, 512, dtype=torch.bfloat16, device="cuda")
+
+    def route(rows):
+        return _softmax_topk(
+            storage[:rows],
+            10,
+            topk_indices_dtype=torch.int64,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            solution="triton",
+        )
+
+    route(1)
+    with assert_no_triton_compile(_softmax_topk_kernel):
+        for rows in (3, 16, 33, 128, 257, 513):
+            weights, ids = route(rows)
+            _assert_valid_topk(storage[:rows], weights, ids, 10, True, 1.0)
+
+
+@needs_fused_softmax_topk
+def test_row_offsets_exceed_int32() -> None:
+    stride = (1 << 30) + 16
+    storage = torch.empty(2 * stride + 32, dtype=torch.bfloat16, device="cuda")
+    logits = storage.as_strided((3, 32), (stride, 1))
+    logits.copy_(torch.randn(3, 32, dtype=logits.dtype, device=logits.device))
+    weights, ids = _softmax_topk(
         logits,
-        weights,
-        ids,
-        8,
-        True,
-        1.0,
+        3,
+        topk_indices_dtype=torch.int64,
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        solution="triton",
     )
+    _assert_valid_topk(logits, weights, ids, 3, True, 1.0)
 
 
 @needs_fused_softmax_topk

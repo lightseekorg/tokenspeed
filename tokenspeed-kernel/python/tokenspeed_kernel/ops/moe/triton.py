@@ -73,7 +73,7 @@ from tokenspeed_kernel.signature import (
 )
 
 # ===-----------------------------------------------------------------------===#
-# Routing: softmax top-k (NVIDIA, AMD gfx120x, gfx1250)
+# Routing: softmax top-k (NVIDIA, PPU, AMD gfx120x, gfx1250)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -82,7 +82,7 @@ register_kernel(
     "softmax_topk",
     name="triton_softmax_topk",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "thead"})),
     signatures=format_signatures(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),

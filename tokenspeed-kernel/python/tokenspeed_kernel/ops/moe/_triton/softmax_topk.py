@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Single-launch softmax top-k routing for NVIDIA, gfx120x and gfx1250 GPUs."""
+"""Single-launch softmax top-k routing for NVIDIA, PPU, gfx120x and gfx1250 GPUs."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def _softmax_topk_kernel(
     ROUTED_SCALING_FACTOR: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     expert = tl.arange(0, BLOCK_EXPERTS)
     valid = expert < NUM_EXPERTS
 
