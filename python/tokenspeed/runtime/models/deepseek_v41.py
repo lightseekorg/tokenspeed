@@ -2707,6 +2707,7 @@ class DeepseekV41Attention(nn.Module):
         # CDNA4/5 rotate the attention output back inside the attention kernel.
         platform = current_platform()
         if q.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
+            self.rotary_emb._prepare_cache(q.device)
             return self.rotary_emb.inverse_cos_sin_cache
         return None
 
@@ -3214,6 +3215,15 @@ class DeepseekV41Attention(nn.Module):
                     (0, self.n_local_heads * self.head_dim), dtype=out_dtype
                 )
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+            # Where the attention rotates its output back, pure prefill also
+            # hands it the query unrotated: the kernel rotates both.
+            defer_query_rope = (
+                not fused_output
+                and mode.is_extend()
+                and not mode.is_mixed()
+                and query_gather is None
+                and self._out_rope_cache(q) is not None
+            )
             swa_rope_cache = None
             swa_norm_weight = None
             if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
@@ -3275,7 +3285,7 @@ class DeepseekV41Attention(nn.Module):
                         q, positions, self.rotary_emb.cos_sin_cache, None
                     )
                 )
-            elif not fused_output and q.shape[0]:
+            elif not fused_output and q.shape[0] and not defer_query_rope:
                 q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
@@ -3361,6 +3371,12 @@ class DeepseekV41Attention(nn.Module):
             ),
             key_rows=query_gather,
             fp8_out=fp8_out,
+            # Only deferring callers pass it: other backends lack the argument.
+            **(
+                {"query_rope_cache": self.rotary_emb.cos_sin_cache}
+                if defer_query_rope
+                else {}
+            ),
         )
         if fp8_out is not None:
             return None
