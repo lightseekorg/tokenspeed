@@ -146,6 +146,12 @@ Python frontends and `WireDriver.control` expose the same optional `timeout_s`
 keyword. Select a budget that includes normal weight transfer and memory work;
 an `asyncio.wait_for` around an unbounded call only cancels that caller.
 
+`--cpu-collective-timeout-seconds` also bounds every encode exchange.
+Its ingress waits at most 50 ms even without requests, so idle encode ranks
+still rendezvous; this differs from the language-model loop's indefinite
+wait for external input. Configure the budget above that polling interval
+and the longest expected encode step.
+
 ## Building
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL
