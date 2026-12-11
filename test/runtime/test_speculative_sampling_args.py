@@ -20,6 +20,8 @@
 
 """``--enable-speculative-sampling`` resolution: what it needs, what it refuses."""
 
+import json
+
 import pytest
 
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -70,9 +72,41 @@ def test_pd_roles_accept_the_speculative_sampling_flag(role):
     assert args.enable_speculative_sampling
 
 
-def test_rl_bitwise_accepts_the_flag_with_a_flashinfer_verifier():
-    args = _args(numerics="rl-bitwise")
+@pytest.fixture
+def local_model(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
+    )
+    return str(tmp_path)
+
+
+def test_rl_bitwise_accepts_the_flag_with_a_flashinfer_verifier(local_model):
+    args = _args(model=local_model, numerics="rl-bitwise")
     assert args.enable_speculative_sampling and args.sampling_backend == "flashinfer"
+
+
+@pytest.mark.parametrize(
+    ("role", "disable_prefill_graph", "expected"),
+    [
+        ("prefill", True, True),
+        ("prefill", False, False),
+        ("decode", False, True),
+        ("null", True, False),
+    ],
+)
+def test_dflash_hidden_handoff_supports_eager_prefill_and_decode(
+    local_model, role, disable_prefill_graph, expected
+):
+    args = _args(
+        model=local_model,
+        device="cuda",
+        numerics="rl-bitwise",
+        speculative_algorithm="DFLASH",
+        disaggregation_mode=role,
+        disable_prefill_graph=disable_prefill_graph,
+    )
+    assert args.supports_dflash_pd_hidden is expected
+    assert args.sampling_stream == "per-request"
 
 
 def test_refuses_without_speculative_decoding():
@@ -227,7 +261,17 @@ def test_sampled_verification_supports_dp_and_pd_roles(role, method, topology):
 
 
 @pytest.mark.parametrize("role", ["null", "prefill", "decode"])
-def test_prefill_disables_unused_verification_state(tmp_path, role):
+@pytest.mark.parametrize(
+    ("algorithm", "backend", "prefill_handoff"),
+    [
+        ("EAGLE3", "flashinfer", False),
+        ("DFLASH", "flashinfer", True),
+        ("DFLASH", "triton", False),
+    ],
+)
+def test_prefill_sampled_draft_state(
+    tmp_path, role, algorithm, backend, prefill_handoff
+):
     import torch
     from transformers import LlamaConfig
 
@@ -246,11 +290,14 @@ def test_prefill_disables_unused_verification_state(tmp_path, role):
         architectures=["LlamaForCausalLM"],
     )
     hf_config.save_pretrained(tmp_path)
+    synthetic_length = 2.6 if backend == "flashinfer" else None
     args = _args(
         model=str(tmp_path),
         device="cpu",
         disaggregation_mode=role,
-        synthetic_acceptance_length=2.6,
+        speculative_algorithm=algorithm,
+        sampling_backend=backend,
+        synthetic_acceptance_length=synthetic_length,
     )
     args.mapping.rank = 0
     model_config = ModelConfig(
@@ -273,11 +320,13 @@ def test_prefill_disables_unused_verification_state(tmp_path, role):
         device="cpu",
     )
     assert args.enable_speculative_sampling
-    assert args.synthetic_acceptance_length == 2.6
-    assert executor_config.enable_speculative_sampling == (role != "prefill")
-    assert sampling_config.enable_speculative_sampling == (role != "prefill")
+    assert args.synthetic_acceptance_length == synthetic_length
+    sampled_drafts = role != "prefill" or prefill_handoff
+    assert executor_config.enable_speculative_sampling == sampled_drafts
+    assert sampling_config.enable_speculative_sampling == sampled_drafts
+    assert sampling_config.max_draft_tokens_per_req == (1 if role == "prefill" else 4)
     assert sampling_config.synthetic_acceptance_length == (
-        None if role == "prefill" else 2.6
+        None if role == "prefill" else synthetic_length
     )
 
 

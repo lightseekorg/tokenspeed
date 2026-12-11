@@ -34,6 +34,7 @@ from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.draft_bootstrap import DraftHiddenCapture
     from tokenspeed.runtime.execution.dspark_context import (
         DSparkContextProducer,
     )
@@ -216,6 +217,9 @@ class ForwardContext:
     # While attached, the forward returns no hidden capture: the sink has
     # every tap.
     target_capture_sink: TargetCaptureSink | None = None
+    # A Prefill completion may hand its proposals to Decode before the head.
+    # This sink belongs to this forward, never to the persistent drafter.
+    draft_hidden_capture: DraftHiddenCapture | None = None
     # Context production carries behavior. Its accumulator stays in the model
     # forward or travels in PPStageState, never on ctx. A configured producer
     # owns context cache writes; otherwise the drafter owns them.

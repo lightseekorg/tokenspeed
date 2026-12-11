@@ -866,14 +866,14 @@ def test_executor_input_capacity_covers_decode_capture(
     with pytest.raises(NotImplementedError if unsupported else BuffersReady):
         ModelExecutor.__init__(
             executor,
-            config,
-            runner,
-            None,
-            SimpleNamespace(arena=SimpleNamespace(runtime_contract=None)),
-            None,
-            None,
-            None,
-            None,
+            config=config,
+            model_runner=runner,
+            attn_backend=None,
+            token_to_kv_pool=SimpleNamespace(
+                arena=SimpleNamespace(runtime_contract=None)
+            ),
+            sampling_backend=None,
+            prefill_dflash_hidden_handoff=False,
         )
     capacity = max(chunk_size, 4 * width)
     assert executor.input_buffers.input_ids_buf.shape == (capacity,)

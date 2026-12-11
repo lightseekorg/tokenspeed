@@ -78,6 +78,17 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
 
+def prefill_proposal_rng(
+    seed_pool: torch.Tensor,
+    slots: torch.Tensor,
+    prefix_lengths: torch.Tensor,
+    verify_width: int,
+) -> torch.Tensor:
+    """Pack the seeds and salted round offsets for Prefill proposals."""
+    offsets = prefix_lengths.to(torch.int64) * verify_width + DRAFT_SAMPLE_OFFSET_SALT
+    return torch.stack((seed_pool[slots], offsets), dim=1)
+
+
 class DraftProposalSampler:
     """Sample one draft step from ``q`` and record ``q`` for verify."""
 
@@ -282,17 +293,40 @@ class DraftProposalSampler:
                 "draft_probs hold this rank's vocabulary columns: propose from "
                 "the draft head's shard (propose_vocab_shard)"
             )
+        return self._propose_at(
+            logits,
+            self._req_pool_indices_buf[:bs],
+            self._state_write_req_pool_indices_buf[:bs],
+            self._pools.seed,
+            self._round_offsets,
+            step=step,
+            bias=bias,
+            out=self._gumbel_out[:bs] if out is None else out,
+        )
+
+    def _propose_at(
+        self,
+        logits: torch.Tensor,
+        slots: torch.Tensor,
+        write_slots: torch.Tensor,
+        seed_pool: torch.Tensor,
+        offsets: torch.Tensor | None,
+        *,
+        step: int,
+        bias: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
         workspace = self._sample_workspace
         assert workspace is not None
         return draft_sample_and_record(
             logits,
-            self._req_pool_indices_buf[:bs],
-            self._state_write_req_pool_indices_buf[:bs],
+            slots,
+            write_slots,
             self._pools.temperature,
             self._pools.top_k,
-            self._pools.seed,
+            seed_pool,
             self._valid_cache_lengths,
-            self._round_offsets,
+            offsets,
             self._draft_probs,
             workspace,
             step=step,
@@ -300,7 +334,34 @@ class DraftProposalSampler:
             sentinel=self._sentinel,
             inverse_vocab_map=self._inverse_vocab_map,
             bias=bias,
-            out=self._gumbel_out[:bs] if out is None else out,
+            out=out,
+        )
+
+    def propose_remote(
+        self,
+        logits: torch.Tensor,
+        slots: torch.Tensor,
+        seeds: torch.Tensor,
+        offsets: torch.Tensor,
+        candidates: torch.Tensor,
+    ) -> None:
+        """Sample Bootstrap rows using the Prefill RNG and write q into Decode slots."""
+        if self._sample_workspace is None or self._inverse_vocab_map is not None:
+            raise RuntimeError(
+                "DFlash hidden handoff requires dense full-vocab proposals"
+            )
+        seed_pool = torch.empty_like(self._pools.seed)
+        seed_pool.index_copy_(0, slots, seeds)
+        self._check_step(logits.shape[0] - 1)
+        self._propose_at(
+            logits,
+            slots,
+            slots,
+            seed_pool,
+            offsets,
+            step=0,
+            bias=None,
+            out=candidates,
         )
 
     def propose_vocab_shard(

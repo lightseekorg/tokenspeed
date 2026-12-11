@@ -47,6 +47,21 @@ fn library() -> Option<PathBuf> {
 
 #[test]
 fn a_request_bootstraps_transfers_and_lands() {
+    let probabilities = Bytes::from_static(&[0, 0, 0, 0, 63, 0, 0, 128, 63]);
+    assert_bootstrap_lands(probabilities, vec![1, 2, 3]);
+}
+
+#[test]
+fn hidden_bootstrap_lands_with_only_the_anchor() {
+    let mut hidden = vec![1];
+    hidden.extend_from_slice(&42_i64.to_le_bytes());
+    hidden.extend_from_slice(&128_i64.to_le_bytes());
+    hidden.extend_from_slice(&2_u16.to_le_bytes());
+    hidden.extend_from_slice(&[0, 0, 0, 0]);
+    assert_bootstrap_lands(Bytes::from(hidden), vec![1]);
+}
+
+fn assert_bootstrap_lands(draft_bootstrap: Bytes, expected_candidates: Vec<i32>) {
     let library = library();
     let fixture = library.is_none().then(native::NativeLibrary::new);
     let library = library.unwrap_or_else(|| fixture.as_ref().unwrap().path().to_owned());
@@ -85,7 +100,9 @@ fn a_request_bootstraps_transfers_and_lands() {
         .record_usage(rid, 128, Some(-0.5), Some(&topk_row));
     // Prefill owns the bootstrap row after the caller reuses its output buffer.
     topk_row.fill(0);
-    pair.send(rid, 777, vec![1, 2, 3]).unwrap();
+    pair.prefill
+        .record_draft_bootstrap(rid, draft_bootstrap.clone());
+    pair.send(rid, 777, expected_candidates.clone()).unwrap();
     assert_eq!(
         next_event(&mut pair.prefill, &mut mesh, &group),
         PdEvent::Succeeded(rid.to_owned())
@@ -106,7 +123,8 @@ fn a_request_bootstraps_transfers_and_lands() {
             cached_tokens: 128,
             bootstrap_logprob: Some(-0.5),
             bootstrap_topk_row: Some(expected_topk_row),
-            spec_candidate_ids: Some(vec![1, 2, 3]),
+            spec_candidate_ids: Some(expected_candidates),
+            draft_bootstrap: Some(draft_bootstrap),
             request_pool_index: 3,
             kv_ready_at,
         })
@@ -251,10 +269,9 @@ fn a_refused_preallocation_fails_both_sides() {
 
 #[test]
 fn failure_retires_queued_layerwise_reads_before_releasing_the_room() {
-    let Some(library) = library() else {
-        eprintln!("TS_MOONCAKE_LIBRARY is not set; skipping");
-        return;
-    };
+    let library = library();
+    let fixture = library.is_none().then(native::NativeLibrary::new);
+    let library = library.unwrap_or_else(|| fixture.as_ref().unwrap().path().to_owned());
     let source = pattern();
     let destination = vec![0u8; BYTES];
     let steps = Box::new(std::sync::atomic::AtomicI64::new(0));
@@ -278,6 +295,10 @@ fn failure_retires_queued_layerwise_reads_before_releasing_the_room() {
         next_event(&mut pair.prefill, &mut mesh, &group),
         PdEvent::Bootstrapped(rid.to_owned())
     );
+    let draft_bootstrap = Bytes::from(vec![0_u8; 128]);
+    pair.prefill
+        .record_draft_bootstrap(rid, draft_bootstrap.clone());
+    assert!(!draft_bootstrap.is_unique());
     for _ in 0..64 {
         pair.prefill_outbox
             .arm_layerwise(&prompt_forward(rid))
@@ -287,6 +308,10 @@ fn failure_retires_queued_layerwise_reads_before_releasing_the_room() {
     pair.prefill.abort_room(rid, pair.bootstrap.room);
     expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
     assert!(!pair.prefill.has_in_flight());
+    assert!(
+        draft_bootstrap.is_unique(),
+        "retired sender retained its proposal payload"
+    );
     steps.store(1000, std::sync::atomic::Ordering::Release);
     thread::sleep(Duration::from_millis(100));
     assert!(

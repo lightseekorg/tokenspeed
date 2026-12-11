@@ -598,7 +598,7 @@ class Plane:
             raise RuntimeError("the completion failed")
         from array import array
         cumulative = None if self.cumulative_probs is None else array('d', self.cumulative_probs)
-        return ([launched], [1], None, None, None, None, None, None, cumulative, [0])
+        return ([launched], [1], None, None, None, None, None, None, cumulative, [0], None)
 
     def note_committed(self, launched):
         self.note("note_committed")

@@ -79,12 +79,19 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
     ladder_from_plan,
 )
+from tokenspeed.runtime.execution.draft_bootstrap import (
+    DraftHiddenCapture,
+    RemoteDraftHidden,
+)
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.base import (
     DrafterExtendCapture,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
+)
+from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+    prefill_proposal_rng,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
@@ -655,7 +662,10 @@ class ModelExecutorConfig:
             spec_num_tokens=server_args.speculative_num_draft_tokens,
             enable_speculative_sampling=(
                 server_args.enable_speculative_sampling
-                and server_args.disaggregation_mode != "prefill"
+                and (
+                    server_args.disaggregation_mode != "prefill"
+                    or server_args.samples_prefill_draft_handoff
+                )
             ),
             spec_reject_draft_prob_threshold=server_args.spec_reject_draft_prob_threshold,
             spec_topk=(
@@ -684,6 +694,8 @@ class ModelExecutor:
         attn_backend: AttentionBackend,
         token_to_kv_pool: CachePool,
         sampling_backend: SamplingBackend,
+        *,
+        prefill_dflash_hidden_handoff: bool,
         draft_model_runner: ModelRunner | None = None,
         draft_attn_backend: AttentionBackend | None = None,
         draft_token_to_kv_pool: CachePool | None = None,
@@ -856,6 +868,11 @@ class ModelExecutor:
             )
         else:
             self.drafter = None
+        self.prefill_dflash_hidden_handoff = prefill_dflash_hidden_handoff
+        if prefill_dflash_hidden_handoff:
+            from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+            assert type(self.drafter) is DFlash
         if (
             self._pp_is_last_stage
             and self.full_vocab_topk is None
@@ -2461,16 +2478,18 @@ class ModelExecutor:
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.
+            columns = slice(1) if ctx.draft_hidden_capture is not None else slice(None)
             for requests in (
                 ctx.output_layout.prefill_slice,
                 ctx.output_layout.decode_request_slice,
             ):
                 if requests.start == requests.stop:
                     continue
-                self.runtime_states.future_input_map[indices[requests]] = (
+                self.runtime_states.future_input_map[indices[requests], columns] = (
                     next_round_input_ids[requests].to(torch.int32)
                 )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
+                if ctx.draft_hidden_capture is None:
+                    self.runtime_states.mark_spec_candidates_drafted(indices[requests])
                 if self.tree_spec is not None:
                     self.runtime_states.future_parent_map[indices[requests]] = (
                         self.tree_spec.draft_parent_buf[requests]
@@ -3088,6 +3107,7 @@ class ModelExecutor:
         sampled_top_k: int,
         stop_criteria: Sequence[StopCriteria],
         admission_ids: Sequence[int],
+        remote_draft_hidden: tuple[tuple[int, RemoteDraftHidden], ...] = (),
     ) -> ModelExecutionResult:
         """Execute one scheduled forward operation."""
         if self.forward_step.draft_overlap is not None:
@@ -3107,6 +3127,14 @@ class ModelExecutor:
             self._reset_valid_cache_length(forward_op)
         self.log_step += 1
         total_tokens = sum(forward_op.input_lengths)
+        draft_hidden_capture = (
+            DraftHiddenCapture()
+            if self.prefill_dflash_hidden_handoff
+            and capture_next_input_ids
+            and num_extends > 0
+            and total_tokens > 0
+            else None
+        )
         self._active_multimodal_context = multimodal_context
         self._active_positions_override = None
         timing_enabled = LOG_MM_TIMING
@@ -3233,6 +3261,12 @@ class ModelExecutor:
                 nonlocal grammar_completion, mrope_ms
                 # The previous round's drafts are this forward's inputs.
                 self.complete_pending_drafting()
+                if remote_draft_hidden:
+                    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+                    if type(self.drafter) is not DFlash:
+                        raise ValueError("remote draft hidden rows require base DFlash")
+                    self.drafter.sample_pd_bootstrap(remote_draft_hidden)
                 self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,
@@ -3403,6 +3437,7 @@ class ModelExecutor:
                     decode_input_ids=decode_input_ids,
                     output_layout=output_layout,
                     query_shard=query_shard,
+                    draft_hidden_capture=draft_hidden_capture,
                 )
                 ctx.apply_dp_metadata(
                     dp_metadata,
@@ -3507,6 +3542,8 @@ class ModelExecutor:
             with nvtx_range("output_d2h", color="green"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
                 next_input_ids = None
+                bootstrap_draft_probs = None
+                bootstrap_draft_hidden = None
                 spec_candidate_tokens = None
 
                 # The candidate-vs-target compare reads the window as a chain.
@@ -3580,6 +3617,53 @@ class ModelExecutor:
                 next_input_ids = self.runtime_states.future_input_map.index_select(
                     0, self.input_buffers.req_pool_indices_buf[:num_extends]
                 ).to("cpu", non_blocking=True)
+                draft_probs = self.runtime_states.draft_probs
+                if draft_hidden_capture is not None or (
+                    self.config.spec_algo == "DFLASH" and draft_probs is not None
+                ):
+                    final_rows = [
+                        row
+                        for row in range(num_extends)
+                        if forward_op.extend_prefix_lens[row]
+                        + forward_op.input_lengths[row]
+                        == forward_op.prefill_lengths[row]
+                    ]
+                    if final_rows and draft_hidden_capture is not None:
+                        hidden = draft_hidden_capture.hidden
+                        if hidden is None:
+                            raise RuntimeError(
+                                "final DFlash prefill did not produce hidden rows"
+                            )
+                        rows = torch.tensor(
+                            final_rows, dtype=torch.int64, device="cpu", pin_memory=True
+                        ).to(self.device, non_blocking=True)
+                        rng = prefill_proposal_rng(
+                            self.sampling_backend.speculative_sampling_pools().seed,
+                            self.input_buffers.req_pool_indices_buf[:num_extends],
+                            self.input_buffers.seq_lens_buf[:num_extends],
+                            self.config.spec_num_tokens,
+                        )
+                        bootstrap_draft_hidden = (
+                            final_rows,
+                            hidden.index_select(0, rows).to("cpu", non_blocking=True),
+                            rng.index_select(0, rows).to("cpu", non_blocking=True),
+                        )
+                    elif final_rows and draft_probs is not None:
+                        slots = torch.tensor(
+                            [
+                                forward_op.request_pool_indices[row]
+                                for row in final_rows
+                            ],
+                            dtype=torch.int64,
+                            device="cpu",
+                            pin_memory=True,
+                        ).to(self.device, non_blocking=True)
+                        bootstrap_draft_probs = (
+                            final_rows,
+                            draft_probs[:, :-1]
+                            .index_select(0, slots)
+                            .to("cpu", non_blocking=True),
+                        )
                 copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
@@ -3611,6 +3695,8 @@ class ModelExecutor:
             copy_event=copy_event,
             grammar_completion=grammar_completion,
             next_input_ids=next_input_ids,
+            bootstrap_draft_probs=bootstrap_draft_probs,
+            bootstrap_draft_hidden=bootstrap_draft_hidden,
             output_nan_flags=output_nan_flags,
             output_request_ends=output_request_ends,
             spec_candidate_tokens=spec_candidate_tokens,
@@ -3699,14 +3785,17 @@ class ModelExecutor:
         )
 
     def write_remote_spec_candidate_ids(
-        self, req_pool_idx: int, candidate_ids: list[int]
+        self, req_pool_idx: int, candidate_ids: list[int], draft_probs: bytes | None
     ) -> None:
         # Remote spec candidates are CPU materialized; enqueue the H2D copy and
         # future_input_map update on execution_stream. The next forward's input
         # prep already waits on execution_stream before reading runtime state.
         with self.device_module.stream(self.execution_stream):
+            # Earlier pipeline stages do not own the drafter or verifier.
             self.runtime_states.write_remote_spec_candidate_ids(
-                req_pool_idx, candidate_ids
+                req_pool_idx,
+                candidate_ids,
+                draft_probs if self.drafter is not None else None,
             )
 
     @property

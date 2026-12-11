@@ -45,6 +45,7 @@ pytestmark = pytest.mark.skipif(
 def test_recorded_draft_chain_follows_the_committed_frontier(monkeypatch):
     from tokenspeed.runtime.execution.drafter.speculative_sampling import (
         DraftProposalSampler,
+        prefill_proposal_rng,
     )
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
@@ -132,6 +133,33 @@ def test_recorded_draft_chain_follows_the_committed_frontier(monkeypatch):
         tokens, lengths = backend.verify(output, info, candidates, tree=None)
         assert lengths.tolist() == [2]
         assert tokens[:2].tolist() == [int(candidates[0, 1]), replacement]
+
+        # Bootstrap sampling uses Prefill's RNG even when Decode assigned a
+        # different request slot with its own target seed.
+        bootstrap = prefill_proposal_rng(
+            backend.speculative_sampling_pools().seed,
+            buffers.req_pool_indices_buf[active_row : active_row + 1],
+            torch.tensor([committed], dtype=torch.int32, device=device),
+            width,
+        )[0].reshape(2, 1)
+        remote_slot = torch.tensor([pool_size - 1], device=device)
+        decode_params = SamplingParams(temperature=1.0, top_k=-1, seed=123)
+        decode_params.normalize(None)
+        backend.prepare_step([pool_size - 1], [pool_size - 1], [decode_params], width)
+        remote_candidates = torch.empty(1, width - 1, dtype=torch.int32, device=device)
+        sampler.propose_remote(
+            logits[active_row : active_row + 1]
+            .unsqueeze(0)
+            .expand(width - 1, -1, -1)
+            .contiguous(),
+            remote_slot,
+            bootstrap[0],
+            bootstrap[1],
+            remote_candidates,
+        )
+        assert torch.equal(remote_candidates, candidates[:, 1:])
+        assert torch.equal(states.draft_probs[remote_slot.item(), :-1], q[:-1])
+
         return (
             candidates,
             q,

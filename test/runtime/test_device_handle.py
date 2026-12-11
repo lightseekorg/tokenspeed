@@ -359,8 +359,8 @@ def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
             default_stream=SimpleNamespace(
                 wait_stream=lambda stream: trace.append(("default waits", stream))
             ),
-            write_remote_spec_candidate_ids=lambda idx, ids: trace.append(
-                ("candidates", idx, list(ids))
+            write_remote_spec_candidate_ids=lambda idx, ids, probs: trace.append(
+                ("candidates", idx, list(ids), probs)
             ),
             mark_remote_cache_ready=lambda slot: trace.append(("ready", slot)),
             attn_backend=SimpleNamespace(
@@ -655,11 +655,11 @@ def test_unprofiled_forward_never_reads_profile_metadata(monkeypatch, missing_st
 def test_remote_prefill_landing_writes_both_on_the_device():
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), 7
+        (7, [11, 12], b"q"), 7
     )
     # The candidates precede the readiness arm: hydration reads the row the
     # candidates were just written into.
-    assert trace == [("candidates", 7, [11, 12]), ("ready", 7)]
+    assert trace == [("candidates", 7, [11, 12], b"q"), ("ready", 7)]
 
 
 def test_a_landing_without_device_work_touches_nothing():
@@ -675,9 +675,9 @@ def test_an_aborted_request_lands_its_candidates_without_arming():
     # moved: the candidates still land, the slot is not armed.
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), None
+        (7, [11, 12], None), None
     )
-    assert trace == [("candidates", 7, [11, 12])]
+    assert trace == [("candidates", 7, [11, 12], None)]
 
 
 # ----------------------------------------------------------------------

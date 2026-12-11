@@ -220,6 +220,7 @@ def _round(bs, num_extends, *, global_num_tokens=None, shard_size=None):
         global_num_tokens=global_num_tokens,
         query_shard=None if shard_size is None else SimpleNamespace(size=shard_size),
         target_capture_sink=None,
+        draft_hidden_capture=None,
     )
 
 
