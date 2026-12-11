@@ -1289,6 +1289,8 @@ def test_shifted_mhc_weights_survive_repeated_memory_release():
         torch.cuda.get_device_properties(0), "gcnArchName", ""
     ):
         pytest.skip("requires the gfx950 shifted mHC kernel")
+    if torch.version.hip is not None:
+        pytest.skip("torch_memory_saver does not detect the ROCm runtime")
     _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
 
 
