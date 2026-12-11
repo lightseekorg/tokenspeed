@@ -63,14 +63,17 @@ _HEAD_GROUPS_PER_CTA = 4
 
 
 @gluon.jit
-def _tile_slots(slots, slot_row, tile_idx, length, width, capacity, TILE_K, LAYOUT):
-    """Return (clamped slot, valid) for one tile of a query row's selections."""
+def _tile_slots(slots, slot_row, tile_idx, length, capacity, TILE_K, LAYOUT):
+    """Return (clamped slot, valid) for one tile of a query row's selections.
+
+    length is at most the slot row width. Positions past it load -1, and one
+    unsigned compare rejects them with negative and out-of-capacity slots.
+    """
     positions = tile_idx * TILE_K + gl.arange(0, TILE_K, layout=LAYOUT)
-    in_range = (positions < length) & (positions < width)
     slot = gl.amd.cdna4.buffer_load(
-        slots + slot_row, positions, mask=in_range, other=-1
+        slots + slot_row, positions, mask=positions < length, other=-1
     )
-    valid = in_range & (slot >= 0) & (slot < capacity)
+    valid = slot.to(gl.uint32, bitcast=True) < capacity.to(gl.uint32)
     return gl.where(valid, slot, 0), valid
 
 
@@ -113,7 +116,8 @@ def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr)
 
     A lane owns 16 contiguous packed bytes (32 dims) of a row: chunk ``c``,
     scale group ``g`` of 16 dims (scale byte ``2c + g``), and word ``w``.
-    Invalid rows (clamped to slot 0) get zero words and zero scales.
+    Invalid rows (clamped to slot 0) get zero scales, which zero the row:
+    E2M1 has no Inf or NaN.
     """
     scale_layout: gl.constexpr = gl.SliceLayout(3, RAW_LAYOUT)
     chunk_layout: gl.constexpr = gl.SliceLayout(0, scale_layout)
@@ -135,12 +139,9 @@ def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr)
     scale_offsets = (page_base + 64 * 256 + row * 32)[:, None, None] + scale_idx[
         None, :, :
     ]
-    keep = gl.where(valid, -1, 0)
     values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
-    scales = gl.load(cache + scale_offsets).to(gl.int32)
-    return values & keep[:, None, None, None], (scales & keep[:, None, None]).to(
-        gl.uint8
-    )
+    scales = gl.load(cache + scale_offsets)
+    return values, gl.where(valid[:, None, None], scales, 0)
 
 
 @gluon.jit
@@ -492,7 +493,6 @@ def gluon_dsv41_selected_attention_gfx950(
                     global_row,
                     global_first,
                     global_bound,
-                    global_width,
                     global_capacity,
                     TILE_K,
                     global_row_layout,
@@ -502,7 +502,6 @@ def gluon_dsv41_selected_attention_gfx950(
                     global_row,
                     global_first,
                     global_bound,
-                    global_width,
                     global_capacity,
                     TILE_K,
                     score_row_layout,
@@ -515,7 +514,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 swa_row,
                 swa_first,
                 swa_bound,
-                swa_width,
                 swa_capacity,
                 TILE_K,
                 swa_row_layout,
@@ -525,7 +523,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 swa_row,
                 swa_first,
                 swa_bound,
-                swa_width,
                 swa_capacity,
                 TILE_K,
                 score_row_layout,
@@ -538,7 +535,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 swa_row,
                 swa_first + 1,
                 swa_bound,
-                swa_width,
                 swa_capacity,
                 TILE_K,
                 swa_row_layout,
@@ -548,7 +544,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 swa_row,
                 swa_first + 1,
                 swa_bound,
-                swa_width,
                 swa_capacity,
                 TILE_K,
                 score_row_layout,
@@ -559,7 +554,6 @@ def gluon_dsv41_selected_attention_gfx950(
                     swa_row,
                     tile + 2,
                     swa_bound,
-                    swa_width,
                     swa_capacity,
                     TILE_K,
                     swa_row_layout,
@@ -569,7 +563,6 @@ def gluon_dsv41_selected_attention_gfx950(
                     swa_row,
                     tile + 2,
                     swa_bound,
-                    swa_width,
                     swa_capacity,
                     TILE_K,
                     score_row_layout,
@@ -604,7 +597,6 @@ def gluon_dsv41_selected_attention_gfx950(
                     global_row,
                     global_first + 1,
                     global_bound,
-                    global_width,
                     global_capacity,
                     TILE_K,
                     global_row_layout,
@@ -614,7 +606,6 @@ def gluon_dsv41_selected_attention_gfx950(
                     global_row,
                     global_first + 1,
                     global_bound,
-                    global_width,
                     global_capacity,
                     TILE_K,
                     score_row_layout,
@@ -625,7 +616,6 @@ def gluon_dsv41_selected_attention_gfx950(
                         global_row,
                         tile + 2,
                         global_bound,
-                        global_width,
                         global_capacity,
                         TILE_K,
                         global_row_layout,
@@ -635,7 +625,6 @@ def gluon_dsv41_selected_attention_gfx950(
                         global_row,
                         tile + 2,
                         global_bound,
-                        global_width,
                         global_capacity,
                         TILE_K,
                         score_row_layout,
