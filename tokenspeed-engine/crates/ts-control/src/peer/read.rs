@@ -1504,7 +1504,7 @@ mod tests {
             job.result.recv_timeout(Duration::from_secs(5)).unwrap(),
             ReadRetirement::Unknown(_)
         ));
-        // The result can arrive before the worker drops its active-job guard.
+        // The result is sent before the worker drops its active-job guard.
         assert!(reads
             .active
             .wait_idle(Instant::now() + Duration::from_secs(5)));
@@ -1529,9 +1529,15 @@ mod tests {
             job.result.recv_timeout(Duration::from_secs(5)).unwrap(),
             ReadRetirement::Unknown(_)
         ));
-        let completed_at = Instant::now();
+        assert!(reads
+            .active
+            .wait_idle(Instant::now() + Duration::from_secs(5)));
+        let UnknownRetirement::Until(until) = reads.active.unknown_retirement() else {
+            panic!("the failed read must retain its retirement bound");
+        };
         assert!(reads.shutdown(Instant::now() + Duration::from_secs(2)));
-        assert!(completed_at.elapsed() >= Duration::from_millis(25));
+        // Scheduling may consume part of the bound before shutdown begins.
+        assert!(Instant::now() >= until);
         assert!(!reader.quarantined.load(Ordering::SeqCst));
     }
 
