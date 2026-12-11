@@ -2107,8 +2107,12 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
     device = logits.device
     slots = _CAND_SLOTS.get(device, 3 * 4 * _cu_count(device))
     splits = max(1, min(tiles, triton.cdiv(slots, rows)))
-    # A CTA runs whole passes of the three-stage loop.
+    # A CTA runs whole passes of the three-stage loop. With work for two rounds
+    # of runs of three passes, runs are capped there: short CTAs keep every CU
+    # busy to the end.
     per = triton.cdiv(triton.cdiv(tiles, splits), 3) * 3
+    if rows * tiles >= 2 * 9 * slots:
+        per = min(per, 9)
     kernel = gluon_dsv41_index_candidates_gfx950[(rows, triton.cdiv(tiles, per))](
         values,
         scales.view(torch.uint8),
