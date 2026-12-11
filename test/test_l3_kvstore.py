@@ -1706,7 +1706,7 @@ class TestMooncakeConfigTest:
 class TestStorageRuntimeConfigTest:
     def test_clear_cache_drain_uses_the_existing_500_ms_default(self):
         config = StorageRuntimeConfig.from_extra_config(
-            None, host_blocks=32, prefix_granularity=2
+            None, host_blocks=32, prefix_granularity=2, state_checkpoints=False
         )
         assert config.clear_cache_drain_timeout_ms == 500
 
@@ -1716,6 +1716,7 @@ class TestStorageRuntimeConfigTest:
             json.dumps({"async": {"clear_cache_drain_timeout_ms": timeout_ms}}),
             host_blocks=32,
             prefix_granularity=2,
+            state_checkpoints=False,
         )
         assert config.clear_cache_drain_timeout_ms == timeout_ms
 
@@ -1729,6 +1730,7 @@ class TestStorageRuntimeConfigTest:
                 json.dumps({"async": {"clear_cache_drain_timeout_ms": timeout_ms}}),
                 host_blocks=32,
                 prefix_granularity=2,
+                state_checkpoints=False,
             )
 
     @pytest.mark.parametrize(
@@ -1748,6 +1750,7 @@ class TestStorageRuntimeConfigTest:
                 json.dumps({"async": {"metadata_entries": 128, name: 2**31}}),
                 host_blocks=2**32,
                 prefix_granularity=2,
+                state_checkpoints=False,
             )
 
     @pytest.mark.parametrize(
@@ -1762,32 +1765,52 @@ class TestStorageRuntimeConfigTest:
     def test_pressure_rejects_invalid_hysteresis(self, overrides):
         with pytest.raises(ValueError):
             StorageRuntimeConfig.from_extra_config(
-                json.dumps({"async": overrides}), host_blocks=32, prefix_granularity=2
+                json.dumps({"async": overrides}),
+                host_blocks=32,
+                prefix_granularity=2,
+                state_checkpoints=False,
             )
 
     def test_state_layouts_prefetch_the_whole_prompt_by_default(self):
         def limits(raw=None, **layout):
             scheduler = StorageRuntimeConfig.from_extra_config(
-                raw, host_blocks=32, prefix_granularity=2, **layout
+                raw, host_blocks=1024, prefix_granularity=2, **layout
             ).scheduler
-            return scheduler.max_prefetch_tokens, scheduler.max_keys_per_operation
+            return (
+                scheduler.max_prefetch_tokens,
+                scheduler.max_keys_per_operation,
+                scheduler.max_host_blocks,
+            )
 
-        assert limits() == (8192, 256)
-        assert limits(state_checkpoints=False, max_prompt_tokens=10**6) == (8192, 256)
+        assert limits(state_checkpoints=False) == (8192, 256, 256)
+        assert limits(state_checkpoints=False, max_prompt_tokens=10**6) == (
+            8192,
+            256,
+            256,
+        )
+        # A GET holds every KV page under the checkpoint, so State layouts
+        # may reference half the Host pool.
         state = {"state_checkpoints": True, "max_prompt_tokens": 1048560}
-        assert limits(**state) == (1048560, 8192)
-        explicit = '{"async":{"max_prefetch_tokens":4096,"max_keys_per_operation":64}}'
-        assert limits(explicit, **state) == (4096, 64)
+        assert limits(**state) == (1048560, 8192, 512)
+        explicit = (
+            '{"async":{"max_prefetch_tokens":4096,"max_keys_per_operation":64,'
+            '"max_host_blocks":128}}'
+        )
+        assert limits(explicit, **state) == (4096, 64, 128)
         assert limits(state_checkpoints=True, max_prompt_tokens=2**40) == (
             2**31 - 1,
             8192,
+            512,
         )
         with pytest.raises(ValueError, match="longest prompt"):
             limits(state_checkpoints=True)
 
     def test_one_credit_pressure_can_recover_on_an_empty_queue(self):
         config = StorageRuntimeConfig.from_extra_config(
-            '{"async":{"max_operations":1}}', host_blocks=32, prefix_granularity=2
+            '{"async":{"max_operations":1}}',
+            host_blocks=32,
+            prefix_granularity=2,
+            state_checkpoints=False,
         )
         assert config.scheduler.pressure_high.queued_operations == 1
         assert config.scheduler.pressure_low.queued_operations == 0

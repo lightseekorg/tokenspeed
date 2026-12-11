@@ -368,7 +368,7 @@ def l3_settings(
     *,
     host_cache: HostCacheResources | None,
     world_cpu_group: ProcessGroup | None,
-    state_checkpoints: bool = False,
+    state_checkpoints: bool,
 ) -> L3Settings | None:
     """The settings the engine host starts this rank's L3 executor from.
 

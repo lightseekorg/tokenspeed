@@ -57,7 +57,7 @@ class StorageRuntimeConfig:
         *,
         host_blocks: int,
         prefix_granularity: int,
-        state_checkpoints: bool = False,
+        state_checkpoints: bool,
         max_prompt_tokens: int | None = None,
     ) -> StorageRuntimeConfig:
         """The L3 settings ``--kvstore-storage-backend-extra-config`` tunes.
@@ -75,6 +75,7 @@ class StorageRuntimeConfig:
                 and a cold prompt publishes one only at its end, so by default
                 the prefetch window then covers the whole prompt.
             max_prompt_tokens: The longest prompt, which bounds that window.
+                Required when ``state_checkpoints`` is true; ignored otherwise.
         """
         from tokenspeed_engine.scheduler import StorageConfig, StoragePressure
 
@@ -110,12 +111,15 @@ class StorageRuntimeConfig:
         )
         if state_checkpoints:
             # A window short of the prompt's end holds no restorable boundary,
-            # and the query needs about 40 keys per 1K tokens on Kimi K3.1, so
-            # 8192 keys cover a prompt of about 200K tokens.
+            # and the query needs about 40 keys per 1,000 tokens on Kimi K3.1,
+            # so 8192 keys cover a prompt of about 200,000 tokens. The GET
+            # holds every KV page under the checkpoint it restores, so its
+            # Host references may take half the pool rather than 256 blocks.
             values["max_prefetch_tokens"] = max(
                 prefix_granularity, min(max_prompt_tokens, 2**31 - 1)
             )
             values["max_keys_per_operation"] = 8192
+            values["max_host_blocks"] = max(1, host_blocks // 2)
         unknown = knobs.keys() - values.keys()
         if unknown:
             raise ValueError(f"Unsupported L3 async options: {sorted(unknown)}")
