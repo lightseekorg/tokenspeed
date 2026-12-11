@@ -1869,3 +1869,100 @@ def test_mla_window_decode_matches_reference_and_captures(
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(out, eager, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not platform.is_cdna5,
+    reason="the windowed query-block MLA decode targets CDNA5",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"]
+)
+@pytest.mark.parametrize(
+    "block,heads,window,lengths",
+    [
+        # A padded request (no keys), contexts shorter than the window, and
+        # windows cut mid-page or spread over several splits.
+        (6, 12, 1023, [0, 7, 300, 1029, 1030, 40_000]),
+        (8, 12, 1023, [8, 9, 64, 65, 100, 1000, 1031, 1500, 2048, 3000, 5000]),
+        (16, 12, 1023, [16, 1039, 5000]),
+        (5, 16, 127, [5, 128, 129, 4096]),
+        # More block queries than CUs, so each program holds two queries.
+        (6, 12, 1023, [0] + [6 + 97 * i for i in range(47)]),
+    ],
+    ids=["dflash-block6", "dflash-block8", "block16", "short-window", "two-per-program"],
+)
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "whole-block"])
+@pytest.mark.parametrize("return_lse", [False, True], ids=["output", "lse"])
+def test_mla_window_decode_query_blocks_match_reference_and_capture(
+    device: str,
+    dtype: torch.dtype,
+    block: int,
+    heads: int,
+    window: int,
+    lengths: list[int],
+    causal: bool,
+    return_lse: bool,
+) -> None:
+    torch.manual_seed(7)
+    page_size, requests = 64, len(lengths)
+    pages_per_request = max(math.ceil(max(lengths) / page_size), 1)
+    pages = requests * pages_per_request
+    kv_cache = (torch.randn(pages, page_size, 1, 576, device=device) / 2).to(dtype)
+    table = torch.randperm(pages, device=device, dtype=torch.int32).view(requests, -1)
+    lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+    q = (torch.randn(requests, block, heads, 576, device=device) / 4).to(dtype)
+    scale = 192**-0.5
+    out = torch.empty(q.shape[:-1] + (512,), device=device, dtype=torch.bfloat16)
+
+    def run() -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return mla_decode_with_kvcache(
+            q=q,
+            kv_cache=kv_cache,
+            page_table=table,
+            cache_seqlens=lens,
+            max_seqlen_k=max(lengths),
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            softmax_scale=scale,
+            return_lse=return_lse,
+            out=out,
+            window_left=window,
+            noncausal_block_size=1 if causal else block,
+            override="gluon_mla_window_decode_query_blocks_gfx1250",
+        )
+
+    result = run()
+    output, lse = result if return_lse else (result, None)
+    assert output.data_ptr() == out.data_ptr()
+
+    expected = torch.zeros(q.shape[:-1] + (512,), device=device)
+    expected_lse = torch.full(q.shape[:-1], float("-inf"), device=device)
+    for request, length in enumerate(lengths):
+        for query in range(block):
+            # Query j sits at key length - block + j and sees the window
+            # before it, up to itself or to the block's end.
+            start = max(0, length - block - window + query)
+            end = length - block + query + 1 if causal else length
+            positions = torch.arange(start, max(start, end), device=device)
+            if positions.numel() == 0:
+                continue
+            keys = kv_cache[
+                table[request, positions // page_size].long(), positions % page_size, 0
+            ].float()
+            logits = q[request, query].float() @ keys.T * scale
+            expected[request, query] = logits.softmax(-1) @ keys[:, :512]
+            expected_lse[request, query] = logits.logsumexp(-1)
+    torch.testing.assert_close(output.float(), expected, atol=1e-2, rtol=1e-2)
+    if return_lse:
+        torch.testing.assert_close(lse, expected_lse, atol=1e-4, rtol=1e-4)
+
+    eager = output.clone()
+    out.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, eager, atol=0, rtol=0)

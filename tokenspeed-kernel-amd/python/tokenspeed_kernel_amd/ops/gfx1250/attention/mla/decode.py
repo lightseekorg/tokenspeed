@@ -59,6 +59,7 @@ class AttentionConfig:
     ALPHA_SHARED_LAYOUT: gl.constexpr
     QK_SPLIT_ACROSS_WARPS: gl.constexpr
     KEYS_SPLIT: gl.constexpr
+    PV_16BIT: gl.constexpr
     kv_cache_modifier: gl.constexpr
 
     @gluon.constexpr_function
@@ -75,6 +76,7 @@ class AttentionConfig:
         SCALE,
         K_WIDTH,
         KEYS_SPLIT,
+        PV_16BIT=False,
     ):
         self.NUM_QUERIES_PER_KV = gl.constexpr(NUM_QUERY_HEADS // NUM_KV_HEADS)
         self.QK_SCALE = gl.constexpr(SCALE * _INV_LN2_VALUE)
@@ -100,6 +102,7 @@ class AttentionConfig:
             WARP_SIZE,
             K_WIDTH,
             KEYS_SPLIT,
+            PV_16BIT,
         )
         self.QK_WMMA_LAYOUT = gl.constexpr(qk_wmma_layout)
         self.PV_WMMA_LAYOUT = gl.constexpr(pv_wmma_layout)
@@ -127,6 +130,7 @@ class AttentionConfig:
             (BLOCK_M > 16 or KEYS_SPLIT) and NUM_WARPS > 1
         )
         self.KEYS_SPLIT = gl.constexpr(KEYS_SPLIT)
+        self.PV_16BIT = gl.constexpr(PV_16BIT)
         self.kv_cache_modifier = gl.constexpr(".cg")
 
 
@@ -144,6 +148,9 @@ _mla_decode_fwd_kernel_repr = make_kernel_repr(
         "NUM_HEAD_BLOCKS",
         "NUM_KV_SPLITS",
         "KEYS_SPLIT",
+        "WINDOW_LEFT",
+        "NONCAUSAL",
+        "PV_16BIT",
         "num_warps",
         "num_stages",
     ],
@@ -206,6 +213,9 @@ def _attend_kv_tile(
     BLOCK_M: gl.constexpr,
     TILE_SIZE: gl.constexpr,
     IS_FP8: gl.constexpr,
+    seq_len,
+    WINDOW_LEFT: gl.constexpr,
+    NONCAUSAL: gl.constexpr,
 ):
     S = gl.zeros([BLOCK_M, TILE_SIZE], dtype=tl.float32, layout=cfg.QK_WMMA_LAYOUT)
 
@@ -214,7 +224,14 @@ def _attend_kv_tile(
     K_rope = k_rope_shared.permute((1, 0)).load(layout=cfg.K_DOT_LAYOUT)
     S = gl.amd.cdna5.wmma(Q_rope, K_rope.to(Q_lora.dtype), S) * qk_factor
 
-    seq_mask = seq_offset[None, :] < context_len + query_pos_qk[:, None] + 1
+    if NONCAUSAL:
+        seq_mask = seq_offset[None, :] < seq_len
+    else:
+        seq_mask = seq_offset[None, :] < context_len + query_pos_qk[:, None] + 1
+    if WINDOW_LEFT is not None:
+        seq_mask = seq_mask & (
+            seq_offset[None, :] >= context_len - WINDOW_LEFT + query_pos_qk[:, None]
+        )
 
     S = gl.where(
         query_mask_1_qk[:, None] & query_mask_0_qk[:, None] & seq_mask,
@@ -253,7 +270,12 @@ def _attend_kv_tile(
     # passing it also means every warp is done with this KV slot before the
     # next TDM load may overwrite it.
     KV_lora_trans = kv_lora_shared.load(layout=cfg.V_DOT_LAYOUT)
-    if IS_FP8:
+    if cfg.PV_16BIT:
+        # FP8 values widen to BF16 exactly; the probabilities keep BF16's
+        # precision, rounded to nearest.
+        KV_lora_trans = KV_lora_trans.to(gl.bfloat16)
+        P = P.to(gl.bfloat16)
+    elif IS_FP8:
         P = P.to(KV_lora_trans.dtype)
     else:
         P = P.to(KV_lora_trans.dtype, fp_downcast_rounding="rtz")
@@ -312,10 +334,18 @@ def _mla_decode_fwd_kernel(
     K_WIDTH: gl.constexpr = 0,  # int
     IS_FP8: gl.constexpr = False,
     KEYS_SPLIT: gl.constexpr = False,
+    # Keys before the window of each query, None for full attention. Query j
+    # of a block of num_tokens_per_seq sees keys from seq_len -
+    # num_tokens_per_seq - WINDOW_LEFT + j up to its own position, or to
+    # seq_len for a NONCAUSAL (whole-block) windowed proposal.
+    WINDOW_LEFT: gl.constexpr = None,
+    NONCAUSAL: gl.constexpr = False,
+    PV_16BIT: gl.constexpr = False,
 ):
     assert not SHUFFLED_KV_CACHE
     assert NUM_BUFFERS == 1 or NUM_BUFFERS == 2
     assert K_WIDTH == (16 if IS_FP8 else 8)
+    assert WINDOW_LEFT is not None or not NONCAUSAL
     cfg = AttentionConfig(
         KV_LORA_RANK,
         QK_ROPE_HEAD_DIM,
@@ -328,6 +358,7 @@ def _mla_decode_fwd_kernel(
         SCALE,
         K_WIDTH,
         KEYS_SPLIT,
+        PV_16BIT,
     )
     q_block_global_idx = gl.program_id(0)
     kv_head_idx = gl.program_id(1)
@@ -358,10 +389,32 @@ def _mla_decode_fwd_kernel(
 
     # Number of split-K partitions for this sequence.
     num_kv_splits = NUM_KV_SPLITS
-    tiles_per_split = cdiv_fn(seq_len, num_kv_splits * TILE_SIZE)
+    if WINDOW_LEFT is None:
+        tiles_per_split = cdiv_fn(seq_len, num_kv_splits * TILE_SIZE)
 
-    if split_kv_id * tiles_per_split * TILE_SIZE >= seq_len:
-        return
+        if split_kv_id * tiles_per_split * TILE_SIZE >= seq_len:
+            return
+        tile_start = split_kv_id * tiles_per_split
+    else:
+        # The splits share out the tiles of the window of this program's first
+        # query, which reaches furthest back. A short window leaves some
+        # splits none; they still write empty partials, and the merge reads
+        # every split.
+        window_first_tile = (
+            gl.maximum(
+                seq_len
+                - num_tokens_per_seq
+                - WINDOW_LEFT
+                + token_q_block_local_idx * BLOCK_Q,
+                0,
+            )
+            // TILE_SIZE
+        )
+        window_tiles = cdiv_fn(seq_len, TILE_SIZE) - window_first_tile
+        tile_start = window_first_tile + split_kv_id * window_tiles // num_kv_splits
+        window_tile_end = (
+            window_first_tile + (split_kv_id + 1) * window_tiles // num_kv_splits
+        )
 
     q_lora_shared = gl.allocate_shared_memory(
         query_ptr.type.element_ty,
@@ -384,7 +437,7 @@ def _mla_decode_fwd_kernel(
         layout=cfg.K_ROPE_SHARED_LAYOUT,
     )
     p_shared = gl.allocate_shared_memory(
-        kv_buffer_ptr.type.element_ty,
+        gl.bfloat16 if PV_16BIT else kv_buffer_ptr.type.element_ty,
         [BLOCK_M, TILE_SIZE],
         layout=cfg.P_SHARED_LAYOUT,
     )
@@ -392,13 +445,18 @@ def _mla_decode_fwd_kernel(
         gl.float32, [BLOCK_M], layout=cfg.ALPHA_SHARED_LAYOUT
     )
     kv_row = kv_head_idx * stride_kv_buffer_2
-    tile_start = split_kv_id * tiles_per_split
     if NUM_BUFFERS == 2:
         # Put this split's first tile in flight before the query loads so
         # their latencies overlap. A decode token sees every cached key, so
-        # the split's first tile is always in range.
+        # the split's first tile is always in range. An empty window split
+        # loads an in-range tile instead and waits for it before it exits.
+        first_tile = tile_start
+        if WINDOW_LEFT is not None:
+            first_tile = gl.maximum(
+                gl.minimum(tile_start, cdiv_fn(seq_len, TILE_SIZE) - 1), 0
+            )
         first_page = gl.load(
-            block_tables_ptr + seq_idx * block_tables_stride + tile_start
+            block_tables_ptr + seq_idx * block_tables_stride + first_tile
         ).to(gl.int64)
         _issue_kv_tile(
             kv_buffer_ptr,
@@ -499,6 +557,12 @@ def _mla_decode_fwd_kernel(
         + offs_q_m_qk % cfg.NUM_QUERIES_PER_KV
     )
     query_mask_0_qk = query_pos_qk < num_tokens_per_seq
+    if WINDOW_LEFT is not None:
+        # Rows past BLOCK_Q queries spill into the next program's first query,
+        # whose splits cover other keys, so they must not store.
+        query_mask_0_qk = query_mask_0_qk & (
+            offs_q_m_qk // cfg.NUM_QUERIES_PER_KV < BLOCK_Q
+        )
     query_mask_1_qk = query_offset_1_qk < num_query_heads
     offs_seq_t = gl.arange(0, TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_LAYOUT))
 
@@ -524,32 +588,37 @@ def _mla_decode_fwd_kernel(
     # context length for this particular sequences
     context_len = seq_len - num_tokens_per_seq
 
-    # compute the length of the longest sequence prefix spanned by any
-    # query token in the current q_block (token_q_block_local_idx)
-    max_seq_prefix_len = (
-        context_len
-        + token_q_block_local_idx * BLOCK_Q
-        + (BLOCK_M - 1) // cfg.NUM_QUERIES_PER_KV
-        + 1
-    )
+    if WINDOW_LEFT is None:
+        # compute the length of the longest sequence prefix spanned by any
+        # query token in the current q_block (token_q_block_local_idx)
+        max_seq_prefix_len = (
+            context_len
+            + token_q_block_local_idx * BLOCK_Q
+            + (BLOCK_M - 1) // cfg.NUM_QUERIES_PER_KV
+            + 1
+        )
 
-    # adjust for potential padding in the last q_block by considering the
-    # actual sequence length
-    max_seq_prefix_len = gl.minimum(max_seq_prefix_len, seq_len)
+        # adjust for potential padding in the last q_block by considering the
+        # actual sequence length
+        max_seq_prefix_len = gl.minimum(max_seq_prefix_len, seq_len)
 
-    # calculate the number of tiles that need to be processed to
-    # cover the longest sequence prefix (due to causal masking, tiles beyond
-    # this prefix can be skipped)
-    num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
+        # calculate the number of tiles that need to be processed to
+        # cover the longest sequence prefix (due to causal masking, tiles beyond
+        # this prefix can be skipped)
+        num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
 
-    seq_offset = split_kv_id * tiles_per_split * TILE_SIZE + offs_seq_t
-    tile_end = gl.minimum(tile_start + tiles_per_split, num_tiles)
+        seq_offset = split_kv_id * tiles_per_split * TILE_SIZE + offs_seq_t
+        tile_end = gl.minimum(tile_start + tiles_per_split, num_tiles)
+    else:
+        seq_offset = tile_start * TILE_SIZE + offs_seq_t
+        tile_end = window_tile_end
 
     # Iterate through tiles within the current KV split.
     if NUM_BUFFERS == 2:
-        next_page = gl.load(
-            block_tables_ptr_shifted + gl.minimum(tile_start + 1, tile_end - 1)
-        ).to(gl.int64)
+        next_tile = gl.minimum(tile_start + 1, tile_end - 1)
+        if WINDOW_LEFT is not None:
+            next_tile = gl.maximum(next_tile, 0)
+        next_page = gl.load(block_tables_ptr_shifted + next_tile).to(gl.int64)
         # Each tile's slot is a compile-time constant, so waiting for a tile
         # leaves the other slot's load in flight.
         for pair_start in range(tile_start, tile_end, 2):
@@ -596,8 +665,13 @@ def _mla_decode_fwd_kernel(
                         BLOCK_M,
                         TILE_SIZE,
                         IS_FP8,
+                        seq_len,
+                        WINDOW_LEFT,
+                        NONCAUSAL,
                     )
                     seq_offset += TILE_SIZE
+        if WINDOW_LEFT is not None:
+            gl.amd.cdna5.tdm.async_wait(0)
     else:
         for j in range(tile_start, tile_end):
             physical_block_idx = gl.load(block_tables_ptr_shifted + j).to(gl.int64)
@@ -634,6 +708,9 @@ def _mla_decode_fwd_kernel(
                 BLOCK_M,
                 TILE_SIZE,
                 IS_FP8,
+                seq_len,
+                WINDOW_LEFT,
+                NONCAUSAL,
             )
             seq_offset += TILE_SIZE
 
@@ -656,6 +733,10 @@ def _mla_decode_fwd_kernel(
         + offs_q_m_pv % cfg.NUM_QUERIES_PER_KV
     )
     query_mask_0_pv = query_pos_pv < num_tokens_per_seq
+    if WINDOW_LEFT is not None:
+        query_mask_0_pv = query_mask_0_pv & (
+            offs_q_m_pv // cfg.NUM_QUERIES_PER_KV < BLOCK_Q
+        )
     query_mask_1_pv = query_offset_1_pv < num_query_heads
 
     split_output_offset = (
@@ -693,6 +774,7 @@ _mla_decode_fwd_reduce_kernel_repr = make_kernel_repr(
         "BLOCK_D",
         "ALL_DECODE",
         "HAS_LSE",
+        "ALL_SPLITS",
         "num_warps",
     ],
 )
@@ -720,6 +802,8 @@ def _mla_decode_fwd_reduce_kernel(
     ALL_DECODE: gl.constexpr,
     HAS_LSE: gl.constexpr,
     num_warps: gl.constexpr,
+    # Every split wrote partials, as a windowed decode's do.
+    ALL_SPLITS: gl.constexpr = False,
 ):
     # One program merges BLOCK_D latent columns of one (token, head) row, so
     # a small batch still spreads its merge over KV_LORA_RANK / BLOCK_D times
@@ -741,9 +825,12 @@ def _mla_decode_fwd_reduce_kernel(
         seq_idx = token
     else:
         seq_idx = token // num_tokens_per_seq
-    seq_len = gl.load(seq_lens_ptr + seq_idx)
-    tiles_per_split = cdiv_fn(seq_len, NUM_KV_SPLITS * TILE_SIZE)
-    active_splits = cdiv_fn(seq_len, tiles_per_split * TILE_SIZE)
+    if ALL_SPLITS:
+        active_splits = NUM_KV_SPLITS
+    else:
+        seq_len = gl.load(seq_lens_ptr + seq_idx)
+        tiles_per_split = cdiv_fn(seq_len, NUM_KV_SPLITS * TILE_SIZE)
+        active_splits = cdiv_fn(seq_len, tiles_per_split * TILE_SIZE)
     stat_base = (token.to(gl.int64) * num_query_heads + head) * NUM_KV_SPLITS
 
     offs_all = gl.arange(0, NUM_KV_SPLITS, layout=STAT_LAYOUT)
@@ -814,8 +901,13 @@ def _launch_split_reduce(
     queries_per_seq: int,
     all_decode: bool,
     page_size: int,
+    all_splits: bool = False,
 ) -> None:
-    """Merge FP32 or BF16 split partials ``[tokens, heads, splits, rank]`` into ``out``."""
+    """Merge FP32 or BF16 split partials ``[tokens, heads, splits, rank]`` into ``out``.
+
+    With ``all_splits``, every split wrote partials; otherwise only those
+    that reach into ``cache_seqlens`` did.
+    """
     num_tokens, num_query_heads, num_kv_splits, kv_lora_rank = split_output.shape
     # The merge builds aranges over the split count and its chunk, and those
     # extents must be powers of two.
@@ -848,6 +940,7 @@ def _launch_split_reduce(
         BLOCK_D=_REDUCE_BLOCK_D,
         ALL_DECODE=all_decode,
         HAS_LSE=lse is not None,
+        ALL_SPLITS=all_splits,
         # Warps split each chunk's splits, so a chunk needs one per warp.
         num_warps=min(4, split_chunk),
     )
@@ -1146,6 +1239,23 @@ def _query_block_shape(
     return block_m, block_q, 1
 
 
+def _window_block_shape(
+    num_query_heads: int, queries: int, *, requests: int, num_sms: int
+) -> tuple[int, int, int]:
+    """Return BLOCK_M, BLOCK_Q and head blocks for a windowed query block.
+
+    A window spans so few pages that rereading them per query costs less
+    than idle CUs: a program takes one query while the queries fit on the
+    CUs, and two queries share each loaded tile past that.
+    """
+    queries_per_program = 1 if requests * queries <= num_sms else 2
+    rows = queries_per_program * num_query_heads
+    block_m = 16 if rows <= 16 else 32 if rows <= 32 else 64
+    if num_query_heads > block_m:
+        return block_m, 1, math.ceil(num_query_heads / block_m)
+    return block_m, block_m // num_query_heads, 1
+
+
 def _launch_query_block_decode(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -1166,11 +1276,16 @@ def _launch_query_block_decode(
     value_weight: torch.Tensor | None = None,
     gate: torch.Tensor | None = None,
     counters: torch.Tensor | None = None,
+    window_left: int | None = None,
+    noncausal: bool = False,
+    pv_16bit: bool = False,
 ) -> None:
     """Run the query-block decode and merge its splits into ``out``.
 
     With ``value_weight``, ``out`` is the projected ``[tokens, heads * value]``
-    output and the merge also applies the projection and optional gate.
+    output and the merge also applies the projection and optional gate. With
+    ``window_left``, the queries see a sliding window, over the whole block
+    if ``noncausal``; ``pv_16bit`` keeps an FP8 cache's probabilities in BF16.
     """
     batch_size, queries, num_query_heads, _ = q.shape
     kv_lora_rank = out.shape[-1] if value_weight is None else value_weight.shape[1]
@@ -1183,10 +1298,11 @@ def _launch_query_block_decode(
 
     # FP32 partials written and merged at 32 or more splits move a fifth of
     # the KV bytes or more. These are unnormalized latent sums, so BF16 keeps
-    # the output's precision while halving that traffic.
+    # the output's precision while halving that traffic. A window spans a few
+    # pages, so its partials stay FP32.
     split_output = torch.empty(
         (num_tokens, num_query_heads, num_kv_splits, kv_lora_rank),
-        dtype=torch.bfloat16,
+        dtype=torch.bfloat16 if window_left is None else torch.float32,
         device=q.device,
     )
     split_max = torch.empty(
@@ -1231,11 +1347,15 @@ def _launch_query_block_decode(
         IS_FP8=is_fp8,
         NUM_BUFFERS=num_buffers,
         KEYS_SPLIT=keys_split,
+        WINDOW_LEFT=window_left,
+        NONCAUSAL=noncausal,
+        PV_16BIT=pv_16bit,
         num_warps=num_warps,
         waves_per_eu=waves_per_eu,
         num_stages=2,
     )
     if value_weight is not None:
+        assert window_left is None
         gluon_mla_query_block_reduce_project_value_gfx1250(
             split_output,
             split_max,
@@ -1259,6 +1379,7 @@ def _launch_query_block_decode(
         queries_per_seq=queries,
         all_decode=False,
         page_size=page_size,
+        all_splits=window_left is not None,
     )
 
 
@@ -1342,22 +1463,33 @@ def _launch_query_blocks(
     value_weight: torch.Tensor | None = None,
     gate: torch.Tensor | None = None,
     counters: torch.Tensor | None = None,
+    window_left: int | None = None,
+    noncausal: bool = False,
 ) -> None:
     batch_size, queries, num_query_heads, _ = q.shape
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    block_m, block_q, num_head_blocks = _query_block_shape(
-        num_query_heads,
-        queries,
-        requests=batch_size,
-        num_sms=num_sms if is_fp8 else 0,
-    )
+    page_size = kv_cache.shape[1]
+    if window_left is None:
+        block_m, block_q, num_head_blocks = _query_block_shape(
+            num_query_heads,
+            queries,
+            requests=batch_size,
+            num_sms=num_sms if is_fp8 else 0,
+        )
+    else:
+        block_m, block_q, num_head_blocks = _window_block_shape(
+            num_query_heads, queries, requests=batch_size, num_sms=num_sms
+        )
+        # A block's first query reads window_left + queries keys from a
+        # page-aligned start, however long the context.
+        max_seqlen_k = min(max_seqlen_k, window_left + queries + page_size - 1)
     num_q_programs = batch_size * triton.cdiv(queries, block_q) * num_head_blocks
     num_kv_splits = _select_num_kv_splits(
         num_sms=num_sms,
         num_q_programs=num_q_programs,
         max_seqlen_k=max_seqlen_k,
-        tile_size=kv_cache.shape[1],
+        tile_size=page_size,
         two_per_cu=block_m <= 32 or not is_fp8,
     )
     # FP8 blocks of up to 32 rows have fewer 16-row tiles than warps, so the
@@ -1382,6 +1514,9 @@ def _launch_query_blocks(
         value_weight=value_weight,
         gate=gate,
         counters=counters,
+        window_left=window_left,
+        noncausal=noncausal,
+        pv_16bit=window_left is not None and is_fp8,
     )
 
 
@@ -1399,11 +1534,14 @@ def launch_gluon_mla_decode_query_blocks_gfx1250(
     logit_cap: float = 0.0,
     return_lse: bool = False,
     out: torch.Tensor | None = None,
+    window_left: int = -1,
+    noncausal_block_size: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Decode causal query blocks with one page-table row per request.
+    """Decode query blocks with one page-table row per request.
 
     Each KV tile is read once for all of a request's queries rather than once
-    per query, which is what a speculative verify step needs.
+    per query, which is what a speculative verify step or a block draft's
+    windowed proposal needs.
 
     Args:
         q: Queries shaped ``[requests, queries, heads, 576]`` with 2 to 16
@@ -1411,8 +1549,8 @@ def launch_gluon_mla_decode_query_blocks_gfx1250(
         kv_cache: Contiguous paged cache shaped ``[pages, 64, 1, 576]``.
         page_table: Int32 physical page indices shaped ``[requests, pages]``.
         cache_seqlens: Int32 final KV lengths shaped ``[requests]``, at least
-            ``queries`` each. Query ``j`` sees ``cache_seqlens[i] - queries +
-            j + 1`` tokens.
+            ``queries`` each. Causal query ``j`` sees ``cache_seqlens[i] -
+            queries + j + 1`` tokens.
         max_seqlen_k: KV-length upper bound used to choose the split count.
         qk_nope_head_dim: Original non-RoPE query width; unused because ``q``
             is already in the latent space.
@@ -1423,6 +1561,12 @@ def launch_gluon_mla_decode_query_blocks_gfx1250(
         return_lse: Whether to also return natural-log log-sum-exp values.
         out: Optional contiguous BF16 destination shaped
             ``[requests, queries, heads, 512]``.
+        window_left: -1 for full attention. Otherwise query ``j`` sees
+            tokens from ``cache_seqlens[i] - queries - window_left + j``, and
+            on an FP8 cache the probabilities stay BF16 for the value product.
+        noncausal_block_size: 1 for causal blocks, else ``queries``: every
+            query then sees up to ``cache_seqlens[i]``, which only a windowed
+            block takes.
 
     Returns:
         BF16 latent output shaped ``[requests, queries, heads, 512]``, or
@@ -1438,6 +1582,12 @@ def launch_gluon_mla_decode_query_blocks_gfx1250(
         logit_cap,
     )
     batch_size, queries, num_query_heads, _ = q.shape
+    if noncausal_block_size not in ((1, queries) if window_left >= 0 else (1,)):
+        raise ValueError(
+            "query-block MLA takes causal blocks or windowed non-causal blocks "
+            f"of all {queries} queries, got window_left={window_left} and "
+            f"noncausal_block_size={noncausal_block_size}"
+        )
     shape = (batch_size, queries, num_query_heads, kv_lora_rank)
     if out is None:
         out = torch.empty(shape, dtype=torch.bfloat16, device=q.device)
@@ -1458,7 +1608,16 @@ def launch_gluon_mla_decode_query_blocks_gfx1250(
     )
 
     _launch_query_blocks(
-        q, kv_cache, page_table, cache_seqlens, max_seqlen_k, softmax_scale, out, lse
+        q,
+        kv_cache,
+        page_table,
+        cache_seqlens,
+        max_seqlen_k,
+        softmax_scale,
+        out,
+        lse,
+        window_left=window_left if window_left >= 0 else None,
+        noncausal=noncausal_block_size == queries,
     )
     return (out, lse) if return_lse else out
 

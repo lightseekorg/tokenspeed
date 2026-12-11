@@ -801,8 +801,13 @@ class MLAAttnBackend(MLAMetadataBackend):
 
         query_rows = False
         if self.block_decode_active:
-            if q_len_per_req == noncausal_block_size and self._takes_query_blocks(
-                layer.tp_q_head_num, q_len_per_req, window_left >= 0
+            if (
+                q_len_per_req == self.block_decode_expansion
+                # A causal block without a window takes the query rows below.
+                and (not self.draft_block_causal or window_left >= 0)
+                and self._takes_query_blocks(
+                    layer.tp_q_head_num, q_len_per_req, window_left >= 0
+                )
             ):
                 # One page table row and one cache length per request, both
                 # built once per forward. Valid only at the stride the

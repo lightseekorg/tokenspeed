@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GFX1250 MLA decode with causal query blocks on the query axis."""
+"""GFX1250 MLA decode with query blocks on the query axis."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (  # noqa: E4
     _mla_decode_fwd_reduce_kernel,
     _query_block_shape,
     _select_num_kv_splits,
+    _window_block_shape,
 )
 
 _KV_LORA_RANK = 512
@@ -271,6 +272,17 @@ def test_query_block_shape_halves_blocks_for_idle_cus():
     assert _query_block_shape(48, 4, requests=1, num_sms=256) == (64, 1, 1)
 
 
+def test_window_block_shape_holds_one_query_until_the_cus_fill():
+    # The DFlash2 draft at TP8: blocks of 5-8 queries of 12 heads. One query
+    # per program through c32's 160 queries; c48's 288 pair up.
+    assert _window_block_shape(12, 8, requests=1, num_sms=256) == (16, 1, 1)
+    assert _window_block_shape(12, 5, requests=32, num_sms=256) == (16, 1, 1)
+    assert _window_block_shape(12, 6, requests=48, num_sms=256) == (32, 2, 1)
+    assert _window_block_shape(16, 8, requests=48, num_sms=256) == (32, 2, 1)
+    # Heads past 64 rows split by head.
+    assert _window_block_shape(128, 8, requests=1, num_sms=256) == (64, 1, 2)
+
+
 def test_query_block_mla_projected_value_composes_on_query_axis():
     batch_size, heads, queries, value_dim = 4, 12, 4, 128
     q, cache, table, lengths = _make_inputs([4097] * batch_size, heads, queries)
@@ -309,13 +321,27 @@ def test_query_block_support_on_cdna5():
     )
     assert supports_mla_decode_query_blocks(q_len=4, sliding_window=False, **common)
     assert supports_mla_decode_query_blocks(q_len=16, sliding_window=False, **common)
-    assert not supports_mla_decode_query_blocks(q_len=4, sliding_window=True, **common)
     assert not supports_mla_decode_query_blocks(
         q_len=17, sliding_window=False, **common
     )
     assert not supports_mla_decode_query_blocks(
         q_len=4, sliding_window=False, **{**common, "noncausal_block_size": 4}
     )
+    # A windowed block may be causal (Kimi-K3.1's DFlash2 draft) or a proposal
+    # over all its queries.
+    for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+        windowed = {**common, "q_dtype": dtype, "kv_dtype": dtype}
+        for q_len in (2, 8, 16):
+            for block in (1, q_len):
+                assert supports_mla_decode_query_blocks(
+                    q_len=q_len,
+                    sliding_window=True,
+                    **{**windowed, "noncausal_block_size": block},
+                )
+    for block in (1, 17):
+        assert not supports_mla_decode_query_blocks(
+            q_len=17, sliding_window=True, **{**common, "noncausal_block_size": block}
+        )
 
 
 # Kimi K3 verify at one request and 128 splits over a 50k context, and four

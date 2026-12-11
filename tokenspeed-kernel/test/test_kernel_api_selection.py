@@ -1833,6 +1833,29 @@ def _attention_mla_decode_windowed_k3(
     )
 
 
+def _attention_mla_decode_windowed_query_blocks_k3(
+    q_dtype: torch.dtype, kv_dtype: torch.dtype, *, causal: bool
+) -> object:
+    # The same block on the query axis: one table row and block-end length.
+    q = torch.empty((1, 5, 12, 576), dtype=q_dtype)
+    kv_cache = torch.empty((2, 64, 1, 576), dtype=kv_dtype)
+    page_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    cache_seqlens = torch.tensor([128], dtype=torch.int32)
+    return _attention_mla_pkg.mla_decode_with_kvcache(
+        q=q,
+        kv_cache=kv_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=300_000,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        softmax_scale=192**-0.5,
+        window_left=1023,
+        noncausal_block_size=1 if causal else 5,
+    )
+
+
 def _attention_mla_decode_projected_value_amd(
     heads: int = 12,
     *,
@@ -6530,8 +6553,9 @@ _CASES = [
         "triton_mla_decode_with_kvcache",
         _attention_mla_decode_fp8q_unsupported_heads,
     ),
-    # Gluon MLA decode takes no window, so a windowed draft block stays on
-    # Triton's window kernel.
+    # A windowed draft block flattened to one row per position runs Triton's
+    # window kernel; only CDNA5's Gluon decode takes it on the query axis,
+    # causal or over the whole block.
     *(
         _case(
             matches,
@@ -6546,6 +6570,28 @@ _CASES = [
             (_is_cdna4, "cdna4", "triton_mla_window_decode_with_kvcache"),
             (_is_cdna5, "cdna5", "triton_mla_window_decode_with_kvcache_gfx1250"),
         )
+        for name, q_dtype, kv_dtype in (
+            ("fp8xfp8", torch.float8_e4m3fn, torch.float8_e4m3fn),
+            ("bf16xfp8", torch.bfloat16, torch.float8_e4m3fn),
+            ("bf16xbf16", torch.bfloat16, torch.bfloat16),
+        )
+    ),
+    *(
+        _case(
+            _is_cdna5,
+            "cdna5",
+            "attention",
+            "mla_decode_with_kvcache",
+            "gluon_mla_window_decode_query_blocks_gfx1250",
+            partial(
+                _attention_mla_decode_windowed_query_blocks_k3,
+                q_dtype,
+                kv_dtype,
+                causal=causal,
+            ),
+            id_suffix=f"windowed-{mask}-query-blocks-{name}",
+        )
+        for mask, causal in (("causal", True), ("whole-block", False))
         for name, q_dtype, kv_dtype in (
             ("fp8xfp8", torch.float8_e4m3fn, torch.float8_e4m3fn),
             ("bf16xfp8", torch.bfloat16, torch.float8_e4m3fn),

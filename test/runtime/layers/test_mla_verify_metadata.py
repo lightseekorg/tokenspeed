@@ -26,6 +26,7 @@ def _run_mla_decode(
     data_type: torch.dtype = torch.float32,
     page_size: int = 16,
     draft_block_decode: bool = False,
+    causal: bool = False,
     sliding_window_size: int = -1,
     query_blocks: bool = False,
     block_size: int | None = None,
@@ -43,7 +44,7 @@ def _run_mla_decode(
 
     def probe(**kwargs):
         assert kwargs["noncausal_block_size"] == (
-            q_len_per_req if draft_block_decode else 1
+            q_len_per_req if draft_block_decode and not causal else 1
         )
         return query_blocks
 
@@ -71,7 +72,7 @@ def _run_mla_decode(
     )
     backend.is_draft = is_draft
     backend.draft_block_decode = draft_block_decode
-    backend.draft_block_causal = False
+    backend.draft_block_causal = causal
     backend.spec_num_tokens = spec if draft_block_decode else 1
     backend.max_context_len = 256
     backend.kernel_page_size = page_size
@@ -83,6 +84,7 @@ def _run_mla_decode(
     backend.kernel_solution = None
     backend.decode_kernel_plan = None
     backend._query_block_decode = {}
+    backend._query_rows = {}
 
     layer = SimpleNamespace(
         tp_q_head_num=1,
@@ -217,6 +219,54 @@ def test_a_block_layer_keeps_the_flattened_rows_when_no_kernel_reads_the_fold(
 
     assert captured["q"].shape[:2] == (16, 1)
     assert captured["page_table"].shape[0] == 16
+
+
+@pytest.mark.parametrize("query_blocks", [True, False])
+def test_a_causal_windowed_block_folds_when_a_kernel_takes_it(monkeypatch, query_blocks):
+    """Kimi-K3.1's DFlash2 draft: causal blocks over sliding-window layers.
+
+    On the query axis the kernel backs each query off the request's block-end
+    length; declined, every position keeps its own flattened row.
+    """
+    captured = _run_mla_decode(
+        monkeypatch,
+        is_draft=True,
+        bs=2,
+        q_len_per_req=8,
+        draft_block_decode=True,
+        causal=True,
+        sliding_window_size=1023,
+        query_blocks=query_blocks,
+    )
+
+    assert captured["noncausal_block_size"] == 1
+    assert captured["window_left"] == 1023
+    if query_blocks:
+        assert captured["q"].shape[:2] == (2, 8)
+        assert captured["page_table"].shape[0] == 2
+        assert captured["cache_seqlens"].tolist() == [64, 128]
+    else:
+        assert captured["q"].shape[:2] == (16, 1)
+        assert captured["page_table"].shape[0] == 16
+
+
+def test_a_causal_block_without_a_window_never_asks_for_the_fold(monkeypatch):
+    """Kimi-K3.1's DSpark draft keeps the query-row decision it always had."""
+    monkeypatch.setattr(
+        mla_backend, "supports_mla_decode_query_rows", lambda **kwargs: False
+    )
+    captured = _run_mla_decode(
+        monkeypatch,
+        is_draft=True,
+        bs=2,
+        q_len_per_req=8,
+        draft_block_decode=True,
+        causal=True,
+        query_blocks=True,
+    )
+
+    assert captured["q"].shape[:2] == (16, 1)
+    assert captured["window_left"] == -1
 
 
 def test_a_flattened_block_never_skips_metadata_rows_for_extends(monkeypatch):
