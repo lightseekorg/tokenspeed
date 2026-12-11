@@ -280,7 +280,8 @@ def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
     )
     assert (expected_slots >= 0).any()
 
-    # Seven-row tiles: every tile reuses the call's single logits buffer.
+    # A seven-row budget makes tiles of one whole 6-row group: every tile
+    # reuses the call's single logits buffer.
     tiles.clear()
     monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 7 * width * 4)
     slots = dsv41.SelectionSlots(
@@ -292,9 +293,9 @@ def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
         cache.shape[0],
     )
     actual = run(slots)
-    assert len(tiles) == -(-queries // 7)
+    assert len(tiles) == -(-queries // 6)
     assert {ptr for ptr, _ in tiles} == {tiles[0][0]}
-    assert [shape[0] for _, shape in tiles] == [7] * (queries // 7) + [queries % 7]
+    assert [shape[0] for _, shape in tiles] == [6] * (queries // 6)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
     torch.testing.assert_close(slots.out, expected_slots, rtol=0, atol=0)

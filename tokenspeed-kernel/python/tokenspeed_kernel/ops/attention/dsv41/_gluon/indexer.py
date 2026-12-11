@@ -413,6 +413,12 @@ def run_dsv41_csa2_index_topk(
     # query stride, and row times page-table width); keep both below 2**31.
     row_elems = max(values[0].numel(), int(page_table.shape[1]), 1)
     score_query_tile = max(1, min(score_query_tile, (2**31 - 1) // row_elems))
+    # The gfx950 Full scorer reads keys for groups of 6 rows from a tile's first
+    # row, once for each request in a group. Tiles of whole groups keep a
+    # decode request's 6 verify rows in one group; a tile edge inside a request
+    # makes every later group of the tile read two requests' keys.
+    if 6 <= score_query_tile < min(query_chunk_size, tokens):
+        score_query_tile -= score_query_tile % 6
     logits_buffer = torch.empty(
         (score_query_tile, width), dtype=torch.float32, device=values.device
     )
