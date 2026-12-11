@@ -334,6 +334,7 @@ public:
     // Recorded write-back identities, maintained by PendingHostStore. They
     // protect a pending recovery route but are never readable Host hits.
     const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
+    std::uint64_t PendingHostKeySettlements() const noexcept { return pending_host_key_settlements_; }
 
     bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
 
@@ -411,6 +412,7 @@ private:
 
     friend class CacheEvictor;
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
+    std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     GdsEvictionStats gds_stats_;
     bool write_back_evictions_;

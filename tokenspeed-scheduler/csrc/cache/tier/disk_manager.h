@@ -166,6 +166,7 @@ private:
         std::uint64_t qualifying_first_acquires{0};
         std::uint64_t qualifying_undemotions{0};
         std::size_t pending_host_keys{0};
+        std::uint64_t pending_host_key_settlements{0};
     };
 
     std::uint64_t nextId();

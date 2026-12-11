@@ -143,6 +143,7 @@ DiskTransferManager::CleaningWakeState DiskTransferManager::captureCleaningWakeS
         .qualifying_host_inserts = store.QualifyingHostInserts(),
         .repair_host_inserts = store.RepairHostInserts(),
         .pending_host_keys = store.PendingHostKeys().size(),
+        .pending_host_key_settlements = store.PendingHostKeySettlements(),
     };
     const bool hybrid = store.NumStateGroups() > 0;
     for (const auto& group : store.Groups()) {
@@ -170,7 +171,7 @@ bool DiskTransferManager::cleaningWakeStateChanged() const {
     if (config_.require_reuse_for_cleaning && cur.qualifying_first_acquires != prev.qualifying_first_acquires) {
         return true;
     }
-    if (prev.pending_host_keys > 0 && cur.pending_host_keys == 0) {
+    if (prev.pending_host_keys > 0 && cur.pending_host_key_settlements != prev.pending_host_key_settlements) {
         return true;
     }
     return false;

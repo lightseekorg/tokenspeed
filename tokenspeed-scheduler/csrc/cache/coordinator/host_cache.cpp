@@ -435,7 +435,8 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
             if (is_primary_group &&
                 store_.CouldAdmitForDiskCleaning(node, metadata.eviction.logical_block_index, key.group_id)) {
                 store_.NoteQualifyingHostInsert();
-            } else if (node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0) {
+            }
+            if (node != nullptr && node->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0) {
                 store_.NoteRepairHostInsert();
             }
         }

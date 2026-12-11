@@ -4887,6 +4887,116 @@ TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvent
             EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
         }
     }
+
+    // 5. require_reuse_for_cleaning=true + dirty repair ancestor at
+    //    boundary_tokens >= min_clean_tokens landing on Host under an existing
+    //    Disk checkpoint wakes repair immediately (even without Host reuse).
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+
+        const auto chain = cache.OnHostOnly(Prompt(3, 91));  // P0 (4), P1 (8), P2 (12), State2 (12)
+        // Put P0, P2, State2 on Disk; leave P1 missing from both Host and Disk
+        // so StartCleaning() finds nothing and enters backoff.
+        const std::array<CacheKey, 3> disk_keys{chain[0], chain[2], chain[3]};
+        CopyToDisk(cache, disk_keys);
+        cache.EvictFromHost(chain);
+        // Keep an un-reused short prompt on Host so Host is below target.
+        cache.OnHostOnly(Prompt(1, 92));
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
+
+        // Now dirty ancestor P1 (boundary_tokens == 8 >= min_clean_tokens) lands
+        // on Host beneath Disk checkpoint State2 (with was_acquired == false).
+        // NoteRepairHostInsert() must wake cleaning immediately to repair P1.
+        {
+            CacheBlockRef blk = cache.coordinator.Host().AcquireHostBlock(chain[1].group_id, 0);
+            ASSERT_TRUE(blk);
+            cache.coordinator.Host().CacheHostBlock(blk, chain[1], std::nullopt);
+        }
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto repair = cache.disks.TakeCommands();
+        ASSERT_EQ(repair.size(), 1u)
+            << "dirty repair ancestor >= min_clean_tokens must wake cleaning immediately under require_reuse";
+        cache.disks.Complete(cache::DiskDone{.op_id = repair[0].op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[1]));
+    }
+
+    // 6. Pending Host store settlement wakes cleaning immediately even when an
+    //    unrelated interleaved PendingHostStore keeps pending_host_keys > 0,
+    //    while sustained un-cleanable pending-store churn still trips the
+    //    wakeup-storm circuit breaker.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+
+        const auto branch_a = cache.OnHostOnly(Prompt(2, 93));  // P0, P1, State1
+        const auto branch_b = cache.OnHostOnly(Prompt(2, 94));
+        // Reuse branch_a's State1 so only P0's PendingHostStore blocks branch_a.
+        {
+            const std::array tip{branch_a.back()};
+            auto& state_index = cache.coordinator.Store().Groups()[1].Index();
+            const GroupPrefixProbe probe{.hits = {1}};
+            const auto reused = state_index.AcquireMatched(
+                cache.host, tip, 0, probe, CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator),
+                /*session=*/nullptr);
+            ASSERT_EQ(reused.blocks.size(), 1u);
+        }
+        BoundaryTree::Node* a0_node = cache.coordinator.Store().Boundaries().Find(branch_a[0].content_hash);
+        BoundaryTree::Node* b0_node = cache.coordinator.Store().Boundaries().Find(branch_b[0].content_hash);
+        ASSERT_NE(a0_node, nullptr);
+        ASSERT_NE(b0_node, nullptr);
+
+        // Hold both A0 and B0 pending -> StartCleaning() enters backoff.
+        std::optional<CacheEvictor::PendingHostStore> pending_a(std::in_place, cache.coordinator.Evictor(), *a0_node,
+                                                                branch_a[0], /*checkpoint=*/false, /*reserved=*/false);
+        CacheEvictor::PendingHostStore pending_b(cache.coordinator.Evictor(), *b0_node, branch_b[0],
+                                                 /*checkpoint=*/false, /*reserved=*/false);
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
+
+        // Settle A0 while B0 remains pending (pending_host_keys: 2 -> 1 > 0):
+        // monotonic pending_host_key_settlements must wake cleaning immediately.
+        pending_a.reset();
+        ASSERT_EQ(cache.coordinator.Store().PendingHostKeys().size(), 1u);
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "settling a blocking pending Host store must wake cleaning even while "
+                                        "unrelated pending stores remain active";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        for (const auto& key : branch_a) {
+            EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        }
+
+        // Sustained un-cleanable pending-store churn (branch_b is un-reused)
+        // must still trip the wakeup-storm breaker and stay backed off.
+        const std::uint64_t skips_before_churn = cache.disks.IdleScanSkips();
+        for (int tick = 0; tick < 60; ++tick) {
+            {
+                CacheEvictor::PendingHostStore churn(cache.coordinator.Evictor(), *b0_node, branch_b[1],
+                                                     /*checkpoint=*/false, /*reserved=*/false);
+            }
+            cache.disks.StartCleaning();
+            EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        }
+        EXPECT_GE(cache.disks.IdleScanSkips() - skips_before_churn, 45u)
+            << "sustained un-cleanable pending-store churn must still back off via wakeup-storm breaker";
+    }
 }
 
 TEST(DiskTierTest, LruCleaningLargePoolShortPromptsDoesNotSpin) {
