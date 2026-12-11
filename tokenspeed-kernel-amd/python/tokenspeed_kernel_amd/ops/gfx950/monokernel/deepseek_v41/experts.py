@@ -32,13 +32,23 @@ CDNA4-swizzled scales in place, through the regular kernels' tile loaders.
   (``decode_stage1``'s), then SwiGLU and the MXFP4 quantization of the N / 2
   intermediate values (its epilogue). Stores the E2M1 bytes and the
   exponents as words under one flag (``hw``).
-* down, ``rows x (H / N)`` tasks: ``N`` output columns of row ``r``
-  (:func:`down_columns`: 64 for one row, else 128), a flag a 64. Each
-  route's chain over the intermediate's K tiles, rounded to BF16 and times
-  the route weight rounded to BF16, added in route order
-  (``decode_stage2``'s slot-parallel finalize), rounded to BF16: this
-  rank's routed partial of the MoE output, to every rank's ``mpart`` with
-  one flag a 64 columns (a 128-column task raises two).
+* down, below ``EXPERT_DOWN_ROWS`` rows, ``rows x (H / N)`` tasks: ``N``
+  output columns of row ``r`` (:func:`down_columns`: 64 for one row, else
+  128), a flag a 64. Each route's chain over the intermediate's K tiles,
+  rounded to BF16 and times the route weight rounded to BF16, added in
+  route order (``decode_stage2``'s slot-parallel finalize), rounded to
+  BF16: this rank's routed partial of the MoE output, to every rank's
+  ``mpart`` with one flag a 64 columns (a 128-column task raises two).
+* down, from ``EXPERT_DOWN_ROWS`` rows (expert-major), a task a unit of
+  up's pick table (up to 16 picks of one expert) x ``DOWN_SUB`` blocks of
+  ``DY_N`` columns: the expert's weight tiles stream once for all its
+  picks, the task waits only on its picks' up flags. Each pick's route
+  output (BF16 times the BF16 route weight) goes to ``dy`` under a flag
+  (``dyflag``).
+* dcb, ``rows x (H / (DY_N x DOWN_SUB))`` tasks (expert-major down only):
+  a row's routes summed in route order in FP32 from ``dy``, rounded to
+  BF16: the routed partial, to every rank's ``mpart`` with the flags as
+  the row-major down's. It runs before red or join.
 * red, ``H / 64`` tasks: each rank's routed partial plus its shared expert
   output (``shared.py``'s ``spart``, ``torch.add``'s rounding), folded in
   rank order (FP32, rounded once) for every row: the launch's output.

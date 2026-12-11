@@ -268,8 +268,8 @@ def ffn_plan(
         order = ("woa", "wob") + order[1:]
     if core_widths:
         order = ("att", "atc") + order
-    # dcb runs only with the expert-major down.
-    stages = tuple(by_name[name] for name in order if name in by_name)
+    # dcb runs only with the expert-major down; every other stage is required.
+    stages = tuple(by_name[name] for name in order if name != "dcb" or name in by_name)
     return Plan(
         grid=GRID,
         stages=stages,

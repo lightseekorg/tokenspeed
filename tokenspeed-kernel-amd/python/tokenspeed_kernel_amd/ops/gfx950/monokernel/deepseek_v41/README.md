@@ -64,7 +64,7 @@ their launchers (`launch_gluon_deepseek_v41_ffn_gfx950`,
 
 `python/tokenspeed/runtime/models/deepseek_v41_monokernel.py` is the runtime
 seam. With `--decode-monokernel`, every decoder layer of a decode step of
-`k * tokens_per_request <= 24` rows runs as two launches when it has a BF16
+`k * tokens_per_request <= 48` rows runs as two launches when it has a BF16
 `wo_a` and runs without KV parallelism (all 40 layers): the front, then the
 FFN launch from the rotated query. A layer entered from the previous
 launch's boundary takes its input from it; the others (the first layer, and
