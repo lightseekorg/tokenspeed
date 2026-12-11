@@ -483,7 +483,7 @@ class Glm53FlashMoE(MoEBlock):
             experts,
             shared_experts,
             alt_stream,
-            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED,),
+            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED, MoEBlockFusion.ROUTER_TOPK),
         )
 
 
