@@ -413,7 +413,12 @@ class Glm53FlashIndexerOutput:
 
 
 class Glm53FlashMoE(MoEBlock):
-    """DeepSeek routing with GLM-5.3-Flash's clamped SwiGLU experts."""
+    """DeepSeek routing with GLM-5.3-Flash's clamped SwiGLU experts.
+
+    An MXFP4 checkpoint's shared expert runs inside the routed experts'
+    launch where the selected kernel takes it (the gfx950 A4W4 MoE); other
+    checkpoints and kernels keep the separate shared expert.
+    """
 
     def __init__(
         self,
@@ -483,7 +488,10 @@ class Glm53FlashMoE(MoEBlock):
             experts,
             shared_experts,
             alt_stream,
-            fusions=(MoEBlockFusion.FINALIZE_ADD_SHARED,),
+            fusions=(
+                MoEBlockFusion.FINALIZE_ADD_SHARED,
+                MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+            ),
         )
 
 
@@ -1443,10 +1451,14 @@ class Glm53FlashDecoderLayer(nn.Module):
             return None
         return self.self_attn.fused_qkv_a_proj_with_mqa
 
-    def _ffn_fp8_consumer(self) -> nn.Module:
+    def _ffn_fp8_consumer(self) -> nn.Module | None:
         """The block-FP8 projection the MLP input feeds besides the router:
-        the shared expert's or the dense MLP's gate/up projection."""
+        the shared expert's or the dense MLP's gate/up projection. None when
+        the routed launch runs the shared expert, which then reads only the
+        BF16 rows."""
         if self.is_moe_layer:
+            if self.mlp.shared_expert_fused:
+                return None
             return self.mlp.shared_experts.gate_up_proj
         return self.mlp.gate_up_proj
 
