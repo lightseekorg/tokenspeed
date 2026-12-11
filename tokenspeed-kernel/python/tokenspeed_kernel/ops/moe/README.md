@@ -722,8 +722,13 @@ columns, the 192-row tile is preferred with up to 64 additional padded rows.
 Each expert's routes are spread across its tiles, with the live MMA width
 rounded up to 16 rows. The tile tables carry the expert and live width. Both
 GEMMs derive input rows from the region base and the tile index. Each cluster
-processes the nonempty capacities using the same shared arena and synchronizes
-before reusing its storage.
+processes the nonempty capacities using the same shared arena. Before a later
+pass can reuse that storage, the cluster finishes the current pass and each
+CTA invalidates its shared-memory pipeline and TMEM deallocation barriers.
+TMEM pointer retrieval, epilogue, and scheduler synchronization use
+`barrier_cta_sync` with explicit participating thread counts because only their
+assigned warps reach these barriers. This non-aligned primitive is supported in
+CUTLASS 4.8.0 and 4.9.0.
 
 The route counts are read on each CUDA Graph replay.
 FC1's expansion skips activation writes for padded dynamic rows and

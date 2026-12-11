@@ -163,6 +163,7 @@ def test_premixed_layer_skips_its_input_mix_and_passes_the_next_one(
     pending = object()
     comm = SimpleNamespace(
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
+        row_windows=mock.Mock(return_value=None),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(
             return_value=(shard, mixed, pending) if gathering else (shard, mixed)
@@ -214,6 +215,7 @@ def test_declined_sharded_mix_gathers_before_the_ordinary_reduce():
     moe.native_latent_moe = None
     comm = SimpleNamespace(
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
+        row_windows=mock.Mock(return_value=None),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(return_value=None),
         reduce_and_mix=mock.Mock(return_value=None),
@@ -584,8 +586,9 @@ def test_only_a_tp8_moe_takes_the_rows_the_attention_junction_keeps(
 
         def __init__(self):
             self.hidden_size, self.max_rows, self.rank = _HIDDEN, 8192, rank
+            self.window_ctas = 106
 
-        def __call__(self, partial, *args, scatter_columns):
+        def __call__(self, partial, *args, scatter_columns, window_round):
             launches.append(scatter_columns)
             return torch.zeros_like(partial)
 
@@ -763,6 +766,7 @@ def test_kda_layer_takes_the_precomputed_projection():
     moe.native_latent_moe = None
     comm = SimpleNamespace(
         acquire_projection_output=mock.Mock(return_value=torch.zeros(_ROWS, _HIDDEN)),
+        row_windows=mock.Mock(return_value=None),
         take_published=mock.Mock(return_value=None),
         mix_for_moe=mock.Mock(return_value=(shard, mixed)),
         reduce_for_attnres=mock.Mock(side_effect=AssertionError("reduced twice")),

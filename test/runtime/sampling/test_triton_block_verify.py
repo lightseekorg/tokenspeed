@@ -252,6 +252,7 @@ def _expected(backend, logits, draft_probs, candidates, coins, final_coins):
         uniform_samples_for_final_sampling=final_coins.cpu(),
         target_probs=target.cpu().view(bs, N, VOCAB).contiguous(),
         draft_probs=draft_probs.cpu()[SLOTS].contiguous(),
+        draft_pool_indices=torch.arange(bs, dtype=torch.int32),
         reject_draft_prob_threshold=THRESHOLD,
     )
     return predicts, accept_index, accept_length + 1
@@ -272,8 +273,6 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     )
 
     bs = len(SLOTS)
-    # The gather lands in the persistent buffer the captured graph records.
-    assert torch.equal(backend._draft_probs_gather_buf[:bs], draft_probs[SLOTS])
     # Coins keyed by each request's seed and first verify position.
     offsets = torch.zeros(POOL + 1, dtype=torch.int64)
     offsets[SLOTS] = valid_cache_lengths[SLOTS].long() + 1
@@ -337,7 +336,7 @@ def test_the_shard_warmup_runs_the_target_only_rule(monkeypatch):
 def test_standard_rejection_allocates_no_block_buffers(monkeypatch):
     backend = _backend(monkeypatch, method="standard")
     assert not backend._block_verify
-    assert backend._draft_probs_gather_buf is None and backend._block_coins is None
+    assert backend._block_coins is None and backend._block_final_coins is None
     # Standard rejection reads the chain's p' from its own buffer instead.
     assert backend._target_probs is not None
 

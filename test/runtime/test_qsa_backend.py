@@ -21,18 +21,26 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 from test.runtime.cache_pool_test_utils import make_qsa_pool_for_layers
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion
 
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.graph_ptr_guard import snapshot_graph_metadata
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.paged.qsa import QSAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.specific.qsa_indexer import (
@@ -43,12 +51,12 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
-    qsa_compressed_field,
     qsa_raw_key_field,
     qsa_rope_position_field,
 )
@@ -63,7 +71,7 @@ from tokenspeed.runtime.layers.attention.registry import (
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(est_time=120, suite="runtime-1gpu")
 
 
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
@@ -119,20 +127,34 @@ def _qsa_config(*, max_bs: int, is_draft: bool, device: str) -> AttnConfig:
         speculative_num_draft_tokens=4,
         is_draft=is_draft,
         draft_block_decode=False,
-        components=(spec,),
+        components=(
+            spec,
+            QSAConfig(
+                index_n_heads=4,
+                index_head_dim=128,
+                block_topk=512,
+                compressed_page_size=64,
+            ),
+        ),
     )
     return config
 
 
-def _qsa_pool(*, device: str, layer_offset: int) -> MHATokenToKVPool:
+def _qsa_pool(
+    *,
+    device: str,
+    layer_offset: int,
+    num_lcm_blocks: int = 3,
+    enable_memory_saver: bool = False,
+) -> MHATokenToKVPool:
     return make_qsa_pool_for_layers(
         device=device,
         layer_ids=tuple(layer_offset + local for local in (1, 3, 4)),
         field_layer_offset=layer_offset,
         num_layers=4,
-        num_lcm_blocks=3,
+        num_lcm_blocks=num_lcm_blocks,
         kv_head_dim=2,
-        enable_memory_saver=False,
+        enable_memory_saver=enable_memory_saver,
     )
 
 
@@ -496,6 +518,255 @@ def test_qsa_raw_tables_refresh_in_place_and_clear_padding() -> None:
     assert snapshot_graph_metadata(indexer) == snapshot
 
 
+def test_qsa_topk_page_counts_follow_live_decode_rows(monkeypatch) -> None:
+    root, indexer = _dual_graph_indexer(monkeypatch)
+    tables = {
+        gid: torch.ones((96, 4), dtype=torch.int32)
+        for gid in (
+            FULL_ATTENTION,
+            QWEN4_EXP_QSA_CACHE_GROUP,
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+        )
+    }
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        num_extends=0,
+        query_shard=None,
+        draft_narrowing=None,
+    )
+    for pages in ((2, 1), (3, 2)):
+        root.refresh_decode_metadata(
+            96,
+            2,
+            torch.arange(96),
+            torch.full((96,), 4, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=BatchBlockTables(
+                tables,
+                {
+                    QWEN4_EXP_QSA_CACHE_GROUP: np.array(
+                        [[0, pages[0]], [0, pages[1]]], dtype=np.int32
+                    )
+                },
+            ),
+        )
+        assert indexer.page_counts_for_topk(ctx, 8, 4) == pages
+        # Padded rows and a different query layout cannot borrow live page counts.
+        assert indexer.page_counts_for_topk(ctx, 384, 4) is None
+        assert indexer.page_counts_for_topk(ctx, 4, 1) is None
+        ctx.draft_narrowing = object()
+        assert indexer.page_counts_for_topk(ctx, 8, 4) is None
+        ctx.draft_narrowing = None
+
+    # Capture and extend construction leave no previous decode's host policy.
+    root.refresh_decode_metadata(
+        96,
+        96,
+        torch.arange(96),
+        torch.full((96,), 4, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+    )
+    assert indexer.page_counts_for_topk(ctx, 384, 4) is None
+    queries = torch.full((2,), 4, dtype=torch.int32)
+    root.init_forward_metadata(
+        2,
+        2,
+        torch.arange(2),
+        queries,
+        ForwardMode.EXTEND,
+        block_tables={gid: table[:2] for gid, table in tables.items()},
+        block_tables_cpu={gid: table[:2] for gid, table in tables.items()},
+        extend_seq_lens=queries,
+        extend_seq_lens_cpu=queries,
+        extend_prefix_lens=torch.zeros(2, dtype=torch.int32),
+        extend_prefix_lens_cpu=torch.zeros(2, dtype=torch.int32),
+        extend_replay_lens_cpu=torch.zeros(2, dtype=torch.int32),
+        extend_prompt_lens_cpu=queries,
+        extend_with_prefix=False,
+        query_shard=None,
+    )
+    assert indexer.page_counts_for_topk(ctx, 8, 4) is None
+    with pytest.raises(ValueError, match="full live cache history"):
+        root.refresh_decode_metadata(
+            96,
+            2,
+            torch.arange(96),
+            torch.full((96,), 4, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=BatchBlockTables(
+                tables,
+                {QWEN4_EXP_QSA_CACHE_GROUP: np.array([[0, 2], [1, 1]], dtype=np.int32)},
+            ),
+        )
+
+
+def _dual_graph_indexer(
+    monkeypatch,
+    *,
+    is_draft=False,
+    device="cpu",
+    max_bs=96,
+    num_lcm_blocks=512,
+    sm_count=148,
+    enable_memory_saver=False,
+):
+    if device == "cpu":
+        platform = SimpleNamespace(
+            sm_count=sm_count, is_nvidia=True, arch_version=ArchVersion(10, 7)
+        )
+        monkeypatch.setattr(
+            "tokenspeed_kernel.ops.attention.qsa.current_platform", lambda: platform
+        )
+        monkeypatch.setattr(
+            "tokenspeed_kernel.ops.attention.qsa.cute_dsl."
+            "can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry",
+            lambda **kwargs: True,
+        )
+        monkeypatch.setattr(
+            "tokenspeed_kernel.ops.attention.qsa.cute_dsl."
+            "can_use_cute_dsl_qwen4_exp_qsa_block_topk",
+            lambda *args, **kwargs: True,
+        )
+    config = replace(
+        _qsa_config(max_bs=max_bs, is_draft=is_draft, device=device),
+        context_len=num_lcm_blocks * 256,
+    )
+    pool = _qsa_pool(
+        device=device,
+        layer_offset=0,
+        num_lcm_blocks=num_lcm_blocks,
+        enable_memory_saver=enable_memory_saver,
+    )
+    with pool.arena.memory_saver_adapter.named_region("attention_state"):
+        root, indexer = _root_with_indexer(config, pool)
+        root.init_cuda_graph_state(max_bs)
+    return root, indexer
+
+
+def _record_qsa_capture(indexer, variant, *, bs=96, num_lcm_blocks=512):
+    rows = 4 * bs
+    pages = num_lcm_blocks * 256 // 64
+    query = torch.empty(rows, 4, 128, dtype=torch.bfloat16)
+    keys = torch.empty((num_lcm_blocks + 1) * 64, 1, 128, dtype=torch.bfloat16)
+    table = torch.zeros(bs, pages, dtype=torch.int32)
+    request_indices = torch.arange(bs, dtype=torch.int32).repeat_interleave(4)
+    complete_blocks = torch.zeros(rows, dtype=torch.int32)
+    indexer.refresh_decode_metadata(
+        bs,
+        0,
+        torch.arange(bs),
+        torch.full((bs,), 4, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={
+            gid: table
+            for gid in (
+                QWEN4_EXP_QSA_CACHE_GROUP,
+                QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+            )
+        },
+        cuda_graph_variant=variant,
+    )
+    return indexer.resolve_topk_capture(
+        query,
+        keys,
+        table,
+        request_indices,
+        complete_blocks,
+        page_size=64,
+        block_topk=512,
+        queries_per_request=4,
+        max_partial_bytes=32 * 1024 * 1024,
+    )
+
+
+@pytest.mark.parametrize(
+    ("bs", "expected_variant"),
+    ((48, "default"), (80, "default"), (96, "default:qsa_logits")),
+)
+def test_qsa_graph_variant_uses_captured_width(monkeypatch, bs, expected_variant):
+    root, indexer = _dual_graph_indexer(monkeypatch, max_bs=bs, sm_count=212)
+    expected_variants = tuple(dict.fromkeys(("default", expected_variant)))
+    assert (
+        root.decode_graph_capture_variants("default", bs, 4 * bs) == expected_variants
+    )
+    root.refresh_decode_metadata(
+        bs,
+        bs,
+        torch.arange(bs),
+        torch.full((bs,), 60 * 256, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=BatchBlockTables(
+            {
+                gid: torch.ones(bs, 2048, dtype=torch.int32)
+                for gid in (
+                    FULL_ATTENTION,
+                    QWEN4_EXP_QSA_CACHE_GROUP,
+                    QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+                )
+            },
+            {QWEN4_EXP_QSA_CACHE_GROUP: np.array([[0, 60]] * bs, dtype=np.int32)},
+        ),
+    )
+    assert root.decode_graph_replay_variant("default", bs, 4 * bs) == expected_variant
+    assert _record_qsa_capture(indexer, "default", bs=bs) == (
+        "stream" if bs == 96 else None
+    )
+    if bs == 96:
+        assert _record_qsa_capture(indexer, "default:qsa_logits", bs=bs) == "logits"
+
+
+def test_qsa_dual_graph_respects_explicit_path_budget_and_draft(
+    monkeypatch,
+) -> None:
+    root, indexer = _dual_graph_indexer(monkeypatch)
+    assert _record_qsa_capture(indexer, "default") == "stream"
+    assert _record_qsa_capture(indexer, "default:qsa_logits") == "logits"
+    indexer._decode_page_counts = (60, 60)
+
+    tables = {
+        gid: torch.ones((96, 4), dtype=torch.int32)
+        for gid in (
+            FULL_ATTENTION,
+            QWEN4_EXP_QSA_CACHE_GROUP,
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+        )
+    }
+    ctx = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        num_extends=0,
+        query_shard=None,
+        draft_narrowing=None,
+    )
+    for path in ("stream", "logits"):
+        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
+        assert root.decode_graph_capture_variants("default", 96, 384) == ("default",)
+        root.refresh_decode_metadata(
+            96,
+            2,
+            torch.arange(96),
+            torch.full((96,), 60 * 256, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=tables,
+        )
+        assert indexer.page_counts_for_topk(ctx, 8, 4) is None
+        assert root.decode_graph_replay_variant("default", 96, 384) == "default"
+
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", "auto")
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", "0")
+    assert root.decode_graph_capture_variants("default", 96, 384) == ("default",)
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", "256")
+    assert root.decode_graph_capture_variants("default", 96, 384) == (
+        "default",
+        "default:qsa_logits",
+    )
+
+    draft_root, draft_indexer = _dual_graph_indexer(monkeypatch, is_draft=True)
+    assert draft_root.decode_graph_capture_variants("default", 96, 384) == ("default",)
+    assert draft_indexer._topk_plan(96, 384) is None
+    assert _record_qsa_capture(draft_indexer, "default:qsa_logits") is None
+
+
 def test_qsa_indexer_requires_both_live_tables() -> None:
     root, indexer = _root_with_indexer(
         _qsa_config(max_bs=4, is_draft=False, device="cpu"),
@@ -774,6 +1045,363 @@ def test_qsa_split_key_writes_in_padded_tiles_match_one_write() -> None:
     raw, compressed, _ = whole
     assert compressed[1, 0].any() and compressed[2, 0].any()
     assert raw[1].any() and raw[2].any()
+
+
+def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> None:
+    from tokenspeed_kernel import workspace
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
+    from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.triton import (
+        CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
+        TritonSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=enable_memory_saver, device="cuda")
+    if enable_memory_saver:
+        workspace.register_workspace_region(lambda: saver.named_region("workspace"))
+        workspace.set_zeroed_state_region(lambda: saver.named_region("workspace"))
+    with saver.named_region("attention_state"):
+        root, backend = _dual_graph_indexer(
+            monkeypatch,
+            device="cuda",
+            num_lcm_blocks=512,
+            enable_memory_saver=enable_memory_saver,
+        )
+        model_config = PretrainedConfig(
+            hidden_size=640,
+            rms_norm_eps=1e-6,
+            indexer_n_heads=4,
+            indexer_kv_heads=1,
+            indexer_head_dim=128,
+            indexer_budget=2048,
+            indexer_compress_ratio=4,
+        )
+        indexer = QSAIndexer(
+            model_config,
+            layer_id=1,
+            quant_config=None,
+            prefix="indexer",
+            rotary_emb=SimpleNamespace(rotary_dim=128),
+        )
+        query = torch.randn(384, 4, 128, device="cuda", dtype=torch.bfloat16)
+        keys = torch.randn(512 + 1, 64, 1, 128, device="cuda", dtype=query.dtype)
+    contexts = {}
+
+    def forward(*, bs, ctx, sampling_info):
+        del bs, sampling_info
+        contexts["ctx"] = ctx
+        layout = qsa_forward_layout(
+            ctx,
+            query.shape[0],
+            compressed_token_page_size=256,
+            recent_page_size=64,
+            compress_ratio=4,
+            reset_draft_tags=None,
+        )
+        return indexer._select(
+            query,
+            layout.logical_positions,
+            layout.request_indices,
+            layout.qsa_page_table,
+            layout.full_page_table,
+            keys,
+            full_page_size=layout.full_kernel_page_size,
+            complete_blocks=layout.complete_blocks,
+            queries_per_request=layout.queries_per_request,
+            defer_slots=False,
+            live_page_counts=backend.page_counts_for_topk(
+                ctx, query.shape[0], layout.queries_per_request
+            ),
+            backend=backend,
+        ).selected_slots
+
+    config = ModelExecutorConfig(
+        max_req_pool_size=96,
+        output_length=4,
+        enforce_eager=False,
+        prefix_granularity=256,
+        max_num_seqs=96,
+        chunked_prefill_size=4096,
+        input_vocab_size=32,
+        vocab_size=32,
+        context_len=131072,
+        physical_context_len=131072,
+        device="cuda",
+        gpu_id=0,
+        global_rank=0,
+        cudagraph_capture_sizes=[96],
+        disable_cuda_graph_padding=False,
+        spec_topk=1,
+        max_cudagraph_capture_size=96,
+        model_is_mrope=False,
+        autotune_cache_key=None,
+        prefill_only=False,
+        full_vocab_top_k=0,
+        input_logprob_chunk_tokens=1024,
+        decode_only_attention=False,
+        prefill_graph_capture_batch_sizes=None,
+        enable_speculative_sampling=False,
+        enable_dp_local_cuda_graph=False,
+        query_shard_size=1,
+        query_shard_rank=0,
+        enable_memory_saver=enable_memory_saver,
+        spec_algo="MTP",
+        spec_num_steps=3,
+        spec_num_tokens=4,
+        grammar_backend="none",
+        acl_graph_memory_policy="discard",
+    )
+    with saver.named_region("runtime_states"):
+        sampler = TritonSamplingBackend(
+            SamplingBackendConfig(
+                synthetic_acceptance_length=None,
+                enable_speculative_sampling=False,
+                sampling_stream="batch",
+                logprob_order="torch",
+                max_bs=96,
+                max_draft_tokens_per_req=4,
+                max_req_pool_size=96,
+                vocab_size=32,
+                device="cuda",
+                enable_packed_verify=False,
+            )
+        )
+    with saver.named_region("executor_inputs"):
+        input_buffers = InputBuffers(
+            max_bs=96,
+            max_num_tokens=384,
+            state_write_padding_pool_index=97,
+        )
+    runner = ForwardStepRunner(
+        forward_func=forward,
+        attn_backend=root,
+        token_to_kv_pool=backend.cache_pool,
+        input_buffers=input_buffers,
+        config=config,
+        sampling_backend=sampler,
+    )
+    monkeypatch.setattr(runner, "_capture_barrier", lambda: None)
+    sampler_variants = sampler.cuda_graph_capture_variants(4)
+    assert [
+        (plan.graph_variant, plan.sampler_variant)
+        for plan in runner._cuda_graph_capture_plans(96)
+    ] == [
+        (f"{sampler_variant}{attention_suffix}", sampler_variant)
+        for sampler_variant in sampler_variants
+        for attention_suffix in ("", ":qsa_logits")
+    ]
+    for plan in runner._cuda_graph_capture_plans(96):
+        graph, output = runner._capture_one(plan, observer=nullcontext())
+        runner.graphs[plan.graph_key] = graph
+        runner.output_buffers[plan.graph_key] = output
+
+    sampler.prepare_step(
+        admission_ids=list(range(1, 97)),
+        request_pool_indices=list(range(96)),
+        sampling_params_list=[SamplingParams(seed=index) for index in range(96)],
+        num_tokens_per_req=4,
+    )
+    sampler_prefix = CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER
+    tables = runner.placeholder_block_tables(96)
+    for table in tables.values():
+        columns = torch.arange(table.shape[1], device="cuda")
+        rows = torch.arange(96, device="cuda")[:, None] * table.shape[1]
+        table.copy_(((rows + columns) % 512 + 1).to(torch.int32))
+    del columns, rows
+
+    def check_output(output: torch.Tensor, actual_bs: int) -> None:
+        layout = qsa_forward_layout(
+            contexts["ctx"],
+            query.shape[0],
+            compressed_token_page_size=256,
+            recent_page_size=64,
+            compress_ratio=4,
+            reset_draft_tags=None,
+        )
+        flat_keys = keys.view(-1, keys.shape[-1])
+        offsets = torch.arange(4, device="cuda")
+        for request in range(actual_bs):
+            rows = slice(4 * request, 4 * request + 4)
+            complete_blocks = layout.complete_blocks[rows]
+            blocks = torch.arange(int(complete_blocks.max()), device="cuda")
+            key_pages = layout.qsa_page_table[request, blocks // 64].to(torch.int64)
+            block_keys = flat_keys[key_pages * 64 + blocks % 64].float()
+            scores = (
+                (query[rows].float() @ block_keys.transpose(0, 1))
+                .clamp_min(0)
+                .sum(dim=1)
+            )
+            scores = scores.masked_fill(
+                blocks[None, :] >= complete_blocks[:, None], -torch.inf
+            )
+            expected_blocks = scores.topk(512, dim=1).indices
+            expected_tokens = (expected_blocks[..., None] * 4 + offsets).flatten(1)
+            full_table = layout.full_page_table[request].to(torch.int64)
+            expected_slots = (
+                full_table[expected_tokens // 64] * 64 + expected_tokens % 64
+            )
+            row_positions = layout.logical_positions[rows, None]
+            suffix = layout.complete_blocks[rows, None] * 4 + offsets[:3]
+            suffix_valid = suffix <= row_positions
+            suffix = torch.minimum(suffix, row_positions)
+            suffix_slots = full_table[suffix // 64] * 64 + suffix % 64
+            suffix_slots = suffix_slots.masked_fill(~suffix_valid, -1)
+            expected_slots = torch.cat((expected_slots, suffix_slots), dim=1)
+            actual = output[rows].to(torch.int64)
+            assert (actual[:, :2048] >= 0).all()
+            actual_block_slots = actual[:, :2048].reshape(4, 512, 4)
+            torch.testing.assert_close(
+                actual_block_slots,
+                actual_block_slots[:, :, :1] + offsets,
+                atol=0,
+                rtol=0,
+            )
+            block_starts = blocks * 4
+            candidate_slots = full_table[block_starts // 64] * 64 + block_starts % 64
+            ordered_slots, block_order = candidate_slots.sort()
+            slot_positions = torch.searchsorted(
+                ordered_slots, actual_block_slots[:, :, 0].contiguous()
+            )
+            slot_positions.clamp_(max=len(blocks) - 1)
+            torch.testing.assert_close(
+                ordered_slots[slot_positions],
+                actual_block_slots[:, :, 0],
+                atol=0,
+                rtol=0,
+            )
+            actual_blocks = block_order[slot_positions]
+            torch.testing.assert_close(
+                actual_blocks.sort(1).values,
+                expected_blocks.sort(1).values,
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                actual.sort(1).values, expected_slots.sort(1).values, atol=0, rtol=0
+            )
+
+    with saver.named_region("executor_inputs"):
+        seq_lens = torch.full((96,), 4, device="cuda", dtype=torch.int32)
+    persistent_tensors = (
+        query,
+        keys,
+        backend._seq_lens,
+        backend._tables.table(QWEN4_EXP_QSA_CACHE_GROUP, 96),
+        input_buffers.seq_lens_buf,
+        sampler._seed_pool,
+    )
+    addresses = tuple(tensor.data_ptr() for tensor in persistent_tensors)
+    for cycle in range(3 if enable_memory_saver else 1):
+        for page_counts, variant in (
+            ((512,) * 96, sampler_prefix),
+            ((60, 60), f"{sampler_prefix}:qsa_logits"),
+            ((512, 60), f"{sampler_prefix}:qsa_logits"),
+            ((512,) * 96, sampler_prefix),
+        ):
+            monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", "auto")
+            actual_bs = len(page_counts)
+            seq_lens[actual_bs:] = 4
+            seq_lens[:actual_bs] = torch.tensor(
+                [pages * 256 for pages in page_counts],
+                device="cuda",
+                dtype=torch.int32,
+            )
+            runner._prepare_decode_metadata(
+                96,
+                actual_bs,
+                runner.input_buffers.req_pool_indices_buf,
+                seq_lens,
+                ForwardMode.DECODE,
+                use_graph=True,
+                settle=lambda: None,
+                block_tables=BatchBlockTables(
+                    tables,
+                    {
+                        QWEN4_EXP_QSA_CACHE_GROUP: np.array(
+                            [[0, count] for count in page_counts], dtype=np.int32
+                        )
+                    },
+                ),
+            )
+            graph_key = runner._cuda_graph_key(96)
+            assert graph_key == (variant, 96)
+            output = runner.output_buffers[graph_key][: 4 * actual_bs]
+            output.fill_(-2)
+            runner.graphs[graph_key].replay()
+            with saver.named_region("runtime_states"):
+                check_output(output, actual_bs)
+        if enable_memory_saver:
+            root.sparse_topk.clear_qsa()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = sum(
+                segment["total_size"]
+                for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == torch.cuda.current_device()
+                and tuple(segment["segment_pool_id"]) == (0, 0)
+            )
+            assert ordinary_bytes == 0, ordinary_bytes
+            saver.resume()
+            assert (
+                tuple(tensor.data_ptr() for tensor in persistent_tensors) == addresses
+            )
+            print(f"QSA dual-graph release/resume cycle {cycle + 1} passed", flush=True)
+
+    runner.release_graphs()
+    if enable_memory_saver:
+        workspace.register_workspace_region(None)
+        workspace.set_zeroed_state_region(nullcontext)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+@pytest.mark.skipif(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 7),
+    reason="requires the SM107 four-query dual-graph policy",
+)
+def test_qsa_runner_captures_and_replays_both_topk_graphs(monkeypatch) -> None:
+    _check_qsa_dual_graph_runner(monkeypatch, enable_memory_saver=False)
+
+
+def _check_qsa_dual_graph_memory_release() -> None:
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _check_qsa_dual_graph_runner(monkeypatch, enable_memory_saver=True)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+@pytest.mark.skipif(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 7),
+    reason="requires the SM107 four-query dual-graph policy",
+)
+def test_qsa_dual_graph_memory_release() -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_qsa_backend import "
+                "_check_qsa_dual_graph_memory_release; "
+                "_check_qsa_dual_graph_memory_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=600,
+        )
 
 
 if __name__ == "__main__":

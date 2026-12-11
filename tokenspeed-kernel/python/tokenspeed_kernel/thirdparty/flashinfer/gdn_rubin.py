@@ -108,11 +108,16 @@ class _MaskedRubinKernel(_PdlKernel):
         return _PdlLaunch(launch) if self.enable_pdl else launch
 
 
+def _masked_module_name(module_name: str, enable_pdl: bool) -> str:
+    # Short: the cache lock file name joins it to a kernel name of up to 198 characters.
+    return f"ts{int(enable_pdl)}m_{module_name}"
+
+
 def _build_masked_kernel(
     module_name, kernel_name, compile_fn, *, extra_key_files, enable_pdl: bool
 ):
     return _upstream.build_and_load_cute_dsl_kernel(
-        f"tokenspeed_masked_pdl{int(enable_pdl)}_{module_name}",
+        _masked_module_name(module_name, enable_pdl),
         kernel_name,
         compile_fn,
         extra_key_files=(

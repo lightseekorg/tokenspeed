@@ -222,7 +222,11 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
     )
     backend = Qwen4ExpBackend.__new__(Qwen4ExpBackend)
     backend.uses_logical_qsa_prefill = False
-    backend.indexer_backend = SimpleNamespace(spec_num_tokens=1, is_draft=False)
+    backend.indexer_backend = SimpleNamespace(
+        spec_num_tokens=1,
+        is_draft=False,
+        page_counts_for_topk=lambda ctx, num_rows, queries_per_request: None,
+    )
     backend.attention_backend = SimpleNamespace(sparse_topk=SparseTopKShare())
 
     def make_ctx(lengths, write_page):

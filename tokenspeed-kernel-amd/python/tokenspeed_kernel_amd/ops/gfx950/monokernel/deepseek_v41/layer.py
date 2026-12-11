@@ -71,6 +71,8 @@ GRID = 256
 NUM_WARPS = 8
 # Token rows of a launch at most: 8 requests of a DSpark verify of 5 drafts.
 MAX_ROWS = 48
+# Token rows of a launch that writes the next layer's Engram at most.
+ENGRAM_MAX_ROWS = 32
 RMS_EPS = 1e-20  # the checkpoint's rms_norm_eps
 HC_EPS = 1e-6
 _RMS_EPS = gl.constexpr(RMS_EPS)  # the device copies
@@ -93,6 +95,7 @@ ORDER = (
     "up",
     "shd",
     "down",
+    "dcb",
     "red",
     "mix",
 )
@@ -112,6 +115,7 @@ ORDER_TAIL = (
     "up",
     "shd",
     "down",
+    "dcb",
     "join",
     "xa",
 )
@@ -139,6 +143,8 @@ BASES = {
     # the routed down tasks there do not wait behind it.
     "shd": 176,
     "down": 0,
+    # The expert-major down's combine (from EXPERT_DOWN_ROWS).
+    "dcb": 0,
     "red": 96,
     "mix": 200,
     # A join task on its seam task's CTA (it reads back that task's res').
@@ -177,9 +183,10 @@ def ffn_plan(
     first (``core.py``), the layer's second launch. With ``engram_tail``
     (needs ``tail``) the next layer's Engram write runs before its boundary
     (``engram.py``)."""
-    if engram_tail and (not tail or rows > 32):
+    if engram_tail and (not tail or rows > ENGRAM_MAX_ROWS):
         raise ValueError(
-            "the Engram write ends a launch of up to 32 rows with the next boundary"
+            f"the Engram write ends a launch of up to {ENGRAM_MAX_ROWS} rows "
+            "with the next boundary"
         )
     if core_widths is not None and not proj:
         raise ValueError("the attention core feeds the output projections")
@@ -234,7 +241,7 @@ def ffn_plan(
                 H,
             )
             + shared.stages(bases("shu", "sha", "shd"), rows, H, dims.inter)
-            + experts.stages(bases("up", "down", "red"), rows, H, dims.inter)
+            + experts.stages(bases("up", "down", "dcb", "red"), rows, H, dims.inter)
             + seam.tail_stages(bases("join"), rows, H)
             + moe_input.tail_stages(bases("xa"), rows, H)
             + head.stages(bases("woa", "wob"), rows, H, dims.world)
@@ -261,7 +268,8 @@ def ffn_plan(
         order = ("woa", "wob") + order[1:]
     if core_widths:
         order = ("att", "atc") + order
-    stages = tuple(by_name[name] for name in order)
+    # dcb runs only with the expert-major down; every other stage is required.
+    stages = tuple(by_name[name] for name in order if name != "dcb" or name in by_name)
     return Plan(
         grid=GRID,
         stages=stages,
@@ -446,21 +454,32 @@ def gluon_deepseek_v41_ffn_gfx950(
     if schedule.has_stage(PLAN, "up"):
         task, rounds = schedule.stage_rounds(PLAN, "up")
         if schedule.rows(PLAN) > 1:
-            rounds = gl.minimum(
-                rounds,
-                experts.live_rounds(
-                    mb, task, 2 * INTER // experts.up_n(schedule.rows(PLAN))
-                ),
+            picks = experts.pick_table(mb)
+            rounds = experts.live_rounds(
+                picks, task, rounds, 2 * INTER // experts.up_n(schedule.rows(PLAN)), G
             )
+        else:
+            picks = None
         for i in range(rounds):
-            experts.up_stage(mb, task + i * G, eops, H, INTER, "up")
+            experts.up_stage(mb, task + i * G, eops, H, INTER, picks, "up")
     gl.amd.hint.sched_barrier()
     if schedule.has_stage(PLAN, "shd"):
         task, active = schedule.stage_task(PLAN, "shd")
         if active:
             shared.shd_stage(mb, task, sops, H, INTER, RANK, "shd")
     gl.amd.hint.sched_barrier()
-    if schedule.has_stage(PLAN, "down"):
+    if schedule.has_stage(PLAN, "dcb"):
+        task, rounds = schedule.stage_rounds(PLAN, "down")
+        rounds = experts.live_rounds(
+            picks, task, rounds, H // (experts.DY_N * experts.DOWN_SUB), G
+        )
+        for i in range(rounds):
+            experts.down_unit_stage(mb, task + i * G, eops, H, INTER, picks, "down")
+        gl.amd.hint.sched_barrier()
+        task, rounds = schedule.stage_rounds(PLAN, "dcb")
+        for i in range(rounds):
+            experts.dcb_stage(mb, task + i * G, H, RANK, "dcb")
+    elif schedule.has_stage(PLAN, "down"):
         task, rounds = schedule.stage_rounds(PLAN, "down")
         for i in range(rounds):
             experts.down_stage(mb, task + i * G, eops, H, INTER, RANK, "down")
@@ -774,15 +793,6 @@ def front_plan(
             select == "reindex",
         )
         regions += index.regions()
-        # isc runs as one task a CTA: past 32 groups of rows (8 tasks a
-        # group) it exceeds the grid.
-        isc = next(stage for stage in stages if stage.name == "isc")
-        if isc.tasks > GRID:
-            raise ValueError(
-                f"an index front of {rows} rows in groups of "
-                f"{1 if select == 'reindex' else chain} scores {isc.tasks} isc "
-                f"tasks, more than the {GRID} CTAs"
-            )
     return Plan(
         grid=GRID,
         stages=stages,
@@ -972,9 +982,16 @@ def gluon_deepseek_v41_front_gfx950(
     if schedule.has_stage(PLAN, "isc"):
         sops = index.SelectOps(*select_ops, SELECT_DIMS[0], SELECT_DIMS[1])
         gl.amd.hint.sched_barrier()
-        task, active = schedule.stage_task(PLAN, "isc")
-        if active:
-            index.isc_stage(mb, task, sops, schedule.has_stage(PLAN, "cwr"), "isc")
+        # Past 32 rows of one-row groups isc takes two rounds (8 tasks a row).
+        task, rounds = schedule.stage_rounds(PLAN, "isc")
+        for i in range(rounds):
+            index.isc_stage(
+                mb,
+                task + i * schedule.grid(PLAN),
+                sops,
+                schedule.has_stage(PLAN, "cwr"),
+                "isc",
+            )
         gl.amd.hint.sched_barrier()
         if schedule.has_stage(PLAN, "isl"):
             task, active = schedule.stage_task(PLAN, "isl")

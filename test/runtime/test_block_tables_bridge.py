@@ -388,7 +388,9 @@ def test_cache_batch_metadata_tables_cpu_raises_without_host_tables():
         validate_page_ids=True,
         host_tables=False,
     )
-    assert metadata.tables(active_forward_op=forward_op)["full"].tolist() == [[1, 2]]
+    tables = metadata.tables(active_forward_op=forward_op)
+    assert tables["full"].tolist() == [[1, 2]]
+    np.testing.assert_array_equal(tables.spans["full"], spans["full"])
     with pytest.raises(RuntimeError, match="without host tables"):
         metadata.tables_cpu(active_forward_op=forward_op)
 
