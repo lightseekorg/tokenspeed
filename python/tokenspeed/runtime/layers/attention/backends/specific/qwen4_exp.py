@@ -150,6 +150,24 @@ class Qwen4ExpBackend(AttentionBackend):
             if backend is not None
         )
 
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        if self.indexer_backend is None:
+            return (variant,)
+        return self.indexer_backend.decode_graph_capture_variants(
+            variant, bs, query_tokens
+        )
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        if self.indexer_backend is None:
+            return variant
+        return self.indexer_backend.decode_graph_replay_variant(
+            variant, bs, query_tokens
+        )
+
     @property
     def cache_consumer_attn_kinds(self) -> frozenset[str]:
         return frozenset().union(
