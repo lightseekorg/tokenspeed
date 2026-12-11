@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 from functools import cached_property
+from typing import ClassVar
 
 import torch
 from typing_extensions import override
@@ -69,6 +70,7 @@ class Mamba2Recipe(QwenGDNRecipe):
 
     family = "mamba2"
     supports_retained_history = False
+    flat_kv_capable: ClassVar[bool] = False
 
     @cached_property
     def group_ids(self) -> tuple[str, ...]:
