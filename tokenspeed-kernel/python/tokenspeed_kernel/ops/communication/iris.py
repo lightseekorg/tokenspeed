@@ -532,6 +532,59 @@ class IrisAllReduce:
             self.producer_pull.run(out, (residual, post, comb))
         return out
 
+    def can_reduce_mhc_post_local(
+        self,
+        tensor: torch.Tensor,
+        addend: torch.Tensor | None,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> bool:
+        """Whether all_reduce_mhc_post_local serves these operands."""
+        rows, hidden = tensor.shape if tensor.ndim == 2 else (0, 0)
+        return (
+            self.lamport_mhc_post_serves(tuple(tensor.shape))
+            and tensor.dtype == residual.dtype == torch.bfloat16
+            and tensor.is_contiguous()
+            and (
+                addend is None
+                or (
+                    addend.dtype == torch.bfloat16
+                    and addend.shape == tensor.shape
+                    and addend.is_contiguous()
+                )
+            )
+            and residual.shape == (rows, 4, hidden)
+            and residual.is_contiguous()
+            and post.dtype == comb.dtype == torch.float32
+            and post.shape == (rows, 4)
+            and post.is_contiguous()
+            and comb.shape == (rows, 4, 4)
+            and comb.is_contiguous()
+        )
+
+    def all_reduce_mhc_post_local(
+        self,
+        tensor: torch.Tensor,
+        addend: torch.Tensor | None,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        """all_reduce_symmetric_mhc_post of a partial in ordinary memory.
+
+        The Lamport two-shot reads its input locally, so the partial needs no
+        producer-direct memory. With ``addend``, the partial is tensor +
+        addend, added as a separate BF16 add would.
+        """
+        if not self.can_reduce_mhc_post_local(tensor, addend, residual, post, comb):
+            raise RuntimeError("Iris Lamport reduction cannot fuse these operands")
+        out = torch.empty_like(residual)
+        self.lamport_two_shot.run(
+            tensor, out, tensor.numel(), addend, (residual, post, comb)
+        )
+        return out
+
 
 def create_iris_state(
     group: dist.ProcessGroup,

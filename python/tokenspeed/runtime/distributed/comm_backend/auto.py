@@ -590,6 +590,7 @@ class AutoBackend(CommBackend):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Delegate fused all-reduce and mHC post to Iris when routing permits.
 
@@ -605,7 +606,9 @@ class AutoBackend(CommBackend):
             or not self._iris_reaches(group)
         ):
             return None
-        return self._iris.all_reduce_mhc_post(tensor, residual, post, comb, group)
+        return self._iris.all_reduce_mhc_post(
+            tensor, residual, post, comb, group, addend
+        )
 
     def prepare_all_reduce_lane(self, group: Group, hidden_dim: int) -> bool:
         return self._trtllm_ar.ensure_group_lane(group, hidden_dim)

@@ -701,10 +701,14 @@ class DeepseekV4MoE(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        split_shared: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Write the routed + shared sum into out when supplied.
 
-        The following all-reduce can read this memory in place.
+        The following all-reduce can read this memory in place. With
+        ``split_shared`` the routed and shared outputs return unsummed, as
+        ``(routed, shared)``, for a reduction that adds them itself; a layer
+        without a separate shared output returns its single tensor.
         """
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return hidden_states if out is None else out.copy_(hidden_states)
@@ -744,6 +748,8 @@ class DeepseekV4MoE(nn.Module):
             return result if out is None else out.copy_(result)
         if shared is None:
             return routed if out is None else out.copy_(routed)
+        if split_shared:
+            return routed, shared
         return torch.add(routed, shared, out=out)
 
     def forward(
@@ -758,8 +764,12 @@ class DeepseekV4MoE(nn.Module):
         staging: MegaMoEStagingBuffers | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         gate_rows: V41GateRows | None = None,
-    ) -> torch.Tensor:
-        """The MoE output; ``staging`` is ``forward_mega_moe``'s."""
+        split_shared: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """The MoE output; ``staging`` is ``forward_mega_moe``'s.
+
+        ``split_shared`` is forward_normal's.
+        """
         if self.use_mega_moe:
             if out is not None:
                 raise ValueError("DeepSeek V4 MegaMoE does not support out")
@@ -777,5 +787,10 @@ class DeepseekV4MoE(nn.Module):
         if staging is not None or x_quantized is not None or gate_rows is not None:
             raise ValueError("Pre-staged MoE inputs require MegaMoE")
         return self.forward_normal(
-            hidden_states, input_ids, num_global_tokens, max_num_tokens_per_gpu, out
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            out,
+            split_shared,
         )

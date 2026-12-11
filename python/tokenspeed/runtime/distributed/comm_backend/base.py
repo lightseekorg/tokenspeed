@@ -394,6 +394,7 @@ class CommBackend(ABC):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Sum ``tensor`` over ``group`` and apply the hc=4 mHC post in one step.
 
@@ -404,6 +405,8 @@ class CommBackend(ABC):
             post: FP32 post coefficients [T, 4].
             comb: FP32 combination [T, 4 input, 4 output].
             group: Global ranks participating in the reduction.
+            addend: Optional BF16 [T, H] second term of this rank's partial
+                (tensor + addend, rounded as a BF16 add).
 
         Returns:
             The new BF16 residual streams [T, 4, H], or None when the backend

@@ -3693,6 +3693,9 @@ class V41HCPost:
     post: torch.Tensor
     comb: torch.Tensor
     reduce_group: Group | None
+    # With a deferred reduction on AMD, the partial's second term (the MoE's
+    # shared expert output), which the fused reduction adds itself.
+    addend: torch.Tensor | None = None
 
     def finish(self, residual: torch.Tensor) -> torch.Tensor:
         """Materialize the HC stream at a stage end or before Engram.
@@ -3706,7 +3709,13 @@ class V41HCPost:
         if not current_platform().is_amd:
             raise RuntimeError("HC post with a deferred reduction cannot be finished")
         reduced = all_reduce_mhc_post(
-            self.x, residual, self.post, self.comb, self.reduce_group
+            self.x,
+            residual,
+            self.post,
+            self.comb,
+            self.reduce_group,
+            None,
+            self.addend,
         )
         if reduced is not None:
             return reduced
@@ -3714,7 +3723,7 @@ class V41HCPost:
         # unfused route, the same collective on every rank.
         return v41_hc_post(
             all_reduce(
-                self.x,
+                self.x if self.addend is None else self.x + self.addend,
                 group=self.reduce_group,
                 backend=None,
                 op=torch.distributed.ReduceOp.SUM,
@@ -4298,6 +4307,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             if prefetch:
                 for tensor in engram_rows:
                     tensor.record_stream(consumer)
+        x, addend = x if isinstance(x, tuple) else (x, None)
         return (
             residual,
             ffn_pre,
@@ -4306,6 +4316,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 post,
                 comb,
                 self.comm_manager.mapping.moe.tp_ep_group if defer_moe else None,
+                addend,
             ),
             captured,
             engram_rows,
@@ -4768,6 +4779,19 @@ class DeepseekV41DecoderLayer(nn.Module):
             # The routed + shared sum lands where the all-reduce reads it.
             target = _all_reduce_output(
                 tuple(x.shape), x, self.comm_manager.mapping.moe.tp_ep_group
+            )
+        if defer_reduce and all_reduced and current_platform().is_amd:
+            # The deferred fused reduction reads the routed and shared outputs
+            # and adds them itself (V41HCPost.addend).
+            return self.ffn(
+                x,
+                image_mask,
+                total,
+                maximum,
+                ctx=None,
+                comm_manager=None,
+                out=None,
+                split_shared=True,
             )
         x = self.ffn(
             x, image_mask, total, maximum, ctx=None, comm_manager=None, out=target
