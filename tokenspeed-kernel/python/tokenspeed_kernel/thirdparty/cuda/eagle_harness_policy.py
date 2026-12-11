@@ -228,3 +228,12 @@ def eagle_harness_policy_select_verify(
         tree_depth,
         exec_mode,
     )
+
+
+def _select_verify_max_rows() -> int:
+    """The most live rows ``eagle_harness_policy_select_verify`` ranks
+    (``kRankMaxRows``)."""
+    return 32
+
+
+eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows

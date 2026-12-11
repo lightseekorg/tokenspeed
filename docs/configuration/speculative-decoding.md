@@ -146,7 +146,8 @@ children and verifies narrowly. Harness rounds, chains included,
 run on the draft-tree path and share its requirements, with these limits:
 
 - Trees: `--speculative-eagle-topk` 2, 4 or 8 with `high_intensity` or
-  `low_intensity`, at most 256 requests per rank on AMD (32 on NVIDIA). The
+  `low_intensity`, at most 256 requests per rank on AMD CDNA GPUs (32 on
+  others). The
   cost data should cover the served batch sizes (`measure_run --max-bs`):
   a larger batch uses the largest measured one's costs. Unless
   `--max-cudagraph-capture-size` is set, trees run every batch up to

@@ -55,8 +55,9 @@ def _ranked_rows(
 
 @pytest.mark.parametrize("flat", [False, True])
 def test_ranked_scores_match_torch(flat: bool) -> None:
-    # 256 rows on AMD (the Triton build), 32 on NVIDIA. A flat round (a batch
-    # of one) scans rows * cols <= 2048 scores: up to 32 rows.
+    # 256 rows on 64-wide wavefronts (the Triton build, CDNA), 32 on 32-wide
+    # ones and on NVIDIA. A flat round (a batch of one) scans rows * cols <=
+    # 2048 scores: up to 32 rows.
     max_rows = eagle_harness_policy_max_rows()
     generator = torch.Generator().manual_seed(int(flat))
     # The kernel reads the live corner of a row-padded buffer.
