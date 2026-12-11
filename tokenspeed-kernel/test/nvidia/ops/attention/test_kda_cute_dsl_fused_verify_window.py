@@ -187,7 +187,12 @@ def _takes_tensor_cores(x, capacity):
     )
 
 
-def _assert_matches(x, expected, actual, capacity):
+def _assert_matches(x, expected, actual, capacity, tensor_cores):
+    """Compare a fused launch's results with the reference ones.
+
+    ``tensor_cores`` says whether that launch took the TF32 product, which
+    loosens the correction and output tolerances.
+    """
     out_ref, (corr_ref, kg_ref, kept_ref) = expected
     out, (corr, kg, kept) = actual
     assert torch.equal(kept, kept_ref)
@@ -215,7 +220,6 @@ def _assert_matches(x, expected, actual, capacity):
     assert torch.equal(written, corr != CORRECTION_FILL)
     scale = corr_ref[written].abs().max() if written.any() else 1.0
     # A tensor-core product rounds the checkpoint and M to TF32's 10 mantissa bits.
-    tensor_cores = _takes_tensor_cores(x, capacity)
     assert (
         (corr - corr_ref).abs() <= (2.0**-10 if tensor_cores else 1e-4) * scale
     ).all()
@@ -290,10 +294,11 @@ def test_fused_window_matches_split_producers(
                 )
                 == DIM
             )
+    tensor_cores = serves and _takes_tensor_cores(x, capacity)
     actual = run_fused(x, capacity, history_length=history_length)
     if serves:
         assert called
-    _assert_matches(x, expected, actual, capacity)
+    _assert_matches(x, expected, actual, capacity, tensor_cores)
     assert torch.equal(x["state_pool"], state)
     assert torch.equal(x["conv_states"], history)
 
@@ -301,16 +306,24 @@ def test_fused_window_matches_split_producers(
 @pytest.mark.parametrize("capacity", [9, 13])
 def test_record_positions_wrap_the_ring(capacity):
     x = _inputs(4, 8, seed=capacity)
-    _assert_matches(x, _split(x, capacity), run_fused(x, capacity), capacity)
+    tensor_cores = _takes_tensor_cores(x, capacity)
+    _assert_matches(
+        x, _split(x, capacity), run_fused(x, capacity), capacity, tensor_cores
+    )
 
 
-def test_far_pages_of_a_pool_past_int32_verify_like_near_ones():
+@pytest.mark.parametrize("tile_rows", [32, DIM])
+def test_far_pages_of_a_pool_past_int32_verify_like_near_ones(tile_rows, monkeypatch):
     """Page offsets past 2**31 elements verify exactly like near pages.
 
     The last pages of the large pool hold the same contents as the first pages
-    of a small pool, so outputs and records must be equal.
+    of a small pool, so outputs and records must be equal. Whole-head tiles of
+    the FP32 pool copy the base tile for the tensor-core product.
     """
+    monkeypatch.setattr(window_kernel, "_window_value_tile_rows", lambda *_: tile_rows)
     x = _inputs(2, 8, seed=70)
+    if tile_rows == DIM and current_platform().is_blackwell:
+        assert _takes_tensor_cores(x, 8)
     near = run_fused(x, 8)
     pages = 2**31 // (HEADS * DIM * DIM) + 2
     assert (pages - 1) * HEADS * DIM * DIM > 2**31
@@ -686,12 +699,13 @@ def test_accepted_history_gives_the_same_bits_in_every_value_tile(
     fused window projects the gate on tensor cores and must match the split.
     """
     x = _inputs(batch, 4, seed=90 + batch + history_length)
-    fused, split = [], []
+    fused, split, tensor_cores = [], [], []
     for rows in (32, 64, 128):
         monkeypatch.setattr(
             window_kernel, "_window_value_tile_rows", lambda *_, n=rows: n
         )
         monkeypatch.setattr(recoverssm_kernel, "_value_tile_rows", lambda *_, n=rows: n)
+        tensor_cores.append(_takes_tensor_cores(x, 16))
         fused.append(run_fused(x, 16, history_length=history_length))
         split.append(_split(x, 16, history_length=history_length))
     for results in (fused[:2], split):
@@ -700,8 +714,8 @@ def test_accepted_history_gives_the_same_bits_in_every_value_tile(
             assert torch.equal(other_out, out)
             for got, want in zip(other_records, records):
                 assert torch.equal(got, want)
-    _assert_matches(x, split[0], fused[0], 16)
-    _assert_matches(x, split[0], fused[2], 16)
+    _assert_matches(x, split[0], fused[0], 16, tensor_cores[0])
+    _assert_matches(x, split[0], fused[2], 16, tensor_cores[2])
 
 
 def test_unaligned_inputs_apply_the_output_norm_after_the_split_producers():
@@ -1069,7 +1083,8 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch, window, ove
                 conv_qkv=conv_qkv,
             )
         runs.append((out, buffers))
-    _assert_matches(x, *runs, capacity)
+    # The split producers serve runs[0]; runs[1] is the fused launch under test.
+    _assert_matches(x, *runs, capacity, _takes_tensor_cores(x, capacity))
     out, (_, _, ring) = runs[1]
     page = int(x["state_indices"][0])
     assert torch.equal(ring[0, :3, : 3 * WIDTH].T, x["conv_states"][page, : 3 * WIDTH])

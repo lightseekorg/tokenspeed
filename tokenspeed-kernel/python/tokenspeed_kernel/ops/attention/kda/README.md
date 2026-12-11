@@ -228,12 +228,13 @@ and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
 
 On whole-head tiles (FP32 checkpoint, factored rows, windows of 4 to 8
-tokens), the fused window multiplies on tcgen05 tensor cores in TF32 instead: one MMA chain takes the base tile, copied
-into a swizzled K-major layout, times the records' decay-scaled M, and another
-the factored and history rows times M, both into TMEM. Key and query norms,
-coefficients, the records' share and the solve stay FP32 on CUDA cores, so
-outputs, corrections and committed states differ from the CUDA-core product by
-TF32 rounding of the checkpoint and M.
+tokens), the fused window multiplies on tcgen05 tensor cores in TF32 instead:
+one MMA chain takes the base tile, copied into a swizzled K-major layout, times
+the records' decay-scaled M, and another the factored and history rows times
+M, both into TMEM. Key and query norms, coefficients, the records' share, and
+the solve stay FP32 on CUDA cores, so outputs, corrections, and committed
+states differ from the CUDA-core product by TF32 rounding of the checkpoint and
+M.
 
 On Blackwell (`sm_100` / `sm_103` / `sm_107`), whole-head (128-row) BF16 states with
 `window >= 4` and 16-byte aligned base addresses and page/head strides
