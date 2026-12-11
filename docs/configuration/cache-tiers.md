@@ -295,9 +295,11 @@ geometry: Full history, SWA windows, and State checkpoints must fit together.
 Raising `max_prefetch_tokens` alone does not guarantee a longer restore.
 A hybrid model restores only at a published State checkpoint, and a cold
 prompt publishes one only at its end, so a window that stops short of the end
-restores nothing. With a State group the defaults therefore cover the whole
-prompt, with enough keys for about 200,000 tokens of Kimi K3.1, and let a GET
-hold up to half of the Host pool.
+restores nothing. With a State group the prefetch window therefore defaults to
+the model's context length and a GET may hold up to half of the Host pool. The
+default key budget of 8192 still covers about 200,000 tokens of Kimi K3.1, so a
+longer prompt can miss its end checkpoint unless `max_keys_per_operation` is
+raised.
 `max_host_blocks` is a logical-reference budget, not bytes or a per-worker
 quota, and cannot exceed `host_blocks`. A hybrid model's GET holds every KV
 page under the State checkpoint it restores, so a long prompt needs a budget
