@@ -1060,6 +1060,7 @@ private:
     std::uint32_t next_state_commit_fence_{0};
     std::vector<std::string> cache_group_ids_;
     std::int32_t max_single_request_tokens_{0};
+    std::int32_t max_unbudgeted_request_tokens_{0};
     // Accounting only (schedulePrefillFirstChunk); no decision reads it.
     PrefixHitStats prefix_hit_stats_;
 

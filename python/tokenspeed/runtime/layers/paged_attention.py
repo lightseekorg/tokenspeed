@@ -52,6 +52,7 @@ from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
     token_all_gather,
     token_all_gather_rows,
@@ -65,6 +66,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     K_CACHE_SCALE_SUFFIXES,
     V_CACHE_SCALE_SUFFIXES,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import DecodeKVView
@@ -146,6 +148,7 @@ def head_norm(q_norm: HeadRMSNorm, k_norm: HeadRMSNorm) -> HeadNorm:
         q_norm.weight_offset,
         q_norm.variance_epsilon,
         round_before_rope=False,
+        batch_invariant=global_server_args_dict["numerics"] in BITWISE_ENVELOPES,
     )
 
 

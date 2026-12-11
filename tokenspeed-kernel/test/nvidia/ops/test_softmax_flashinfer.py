@@ -26,11 +26,31 @@ import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import softmax
+from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
+    softmax,
+    softmax_batch_invariant,
+)
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_hopper_plus, reason="PDL requires NVIDIA SM90+"
 )
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_batch_invariant_large_vocab_softmax(enable_pdl):
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    logits = torch.randn(257, 32768, generator=generator, device="cuda")
+    temperature = torch.linspace(0.5, 1.5, 257, device="cuda")
+    expected = torch.cat(
+        [
+            softmax(rows, temperature=temp, enable_pdl=enable_pdl)
+            for rows, temp in zip(logits.split(8), temperature.split(8), strict=True)
+        ]
+    )
+    actual = softmax_batch_invariant(
+        logits, temperature=temperature, enable_pdl=enable_pdl
+    )
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
 @triton.jit

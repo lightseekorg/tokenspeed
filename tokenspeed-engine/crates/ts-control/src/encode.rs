@@ -109,6 +109,13 @@ pub trait EncodeDataPlane {
     /// call: each one's rows, or why it failed.
     #[allow(clippy::type_complexity)]
     fn encoded(&mut self) -> Result<Vec<(u64, Result<EncodedRows, String>)>, DataPlaneError>;
+
+    /// Read the completed HTTP RVQ send slot into owned host bytes.
+    fn rvq_bytes(&mut self, _slot: usize, _nbytes: usize) -> Result<Bytes, DataPlaneError> {
+        Err(DataPlaneError(
+            "the encode data plane does not expose HTTP RVQ bytes".into(),
+        ))
+    }
 }
 
 /// Where the first rank takes the frontend's requests from.
@@ -748,6 +755,18 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             }
             match outcome {
                 Ok(rows) => {
+                    let rvq_bytes = if self.sender.wants_rvq_bytes() {
+                        match self.data_plane.rvq_bytes(slot, rows.nbytes as usize) {
+                            Ok(bytes) => Some(bytes),
+                            Err(error) => {
+                                self.free_slot(admission);
+                                self.sender.fail(request.room, &error.to_string());
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     self.sending.insert(request.room, admission);
                     self.sender.send(EmbeddingChunk {
                         room: request.room,
@@ -763,6 +782,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         },
                         deepstack_width: rows.deepstack_width,
                         deepstack_nbytes: rows.deepstack_nbytes,
+                        rvq_bytes,
                     });
                 }
                 Err(reason) => {

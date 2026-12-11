@@ -227,8 +227,7 @@ packs pages according to its payload and alignment. Full-history K/V and
 compressed QSA use translated atom-page IDs; state and recent windows retain
 explicit strides. No KV gather is introduced.
 
-This layout requires `PP=1`, uniform K/V heads within each compute view, and
-non-MXFP8 KV. It reduces padding for partially filled groups; a full-attention
-parent that was already full keeps the same useful KV bytes per token. Use
-`--no-qwen4-exp-flat-kv` for the plane-based layout. L3 compatibility follows
-the resulting cache layout.
+This layout requires uniform K/V heads within each compute view. QSA supports
+BF16, FP8 and NVFP4 KV formats. Under pipeline parallelism, each prefill stage
+owns its local FlatKV plane. Set `TOKENSPEED_QWEN_FLAT_KV=0` before startup
+to select the plane-based layout. L3 compatibility follows the selected layout.
