@@ -3569,6 +3569,8 @@ For the 512-by-4096 projection, a full route-storage tile also gives each
 output wave a vector load of its route IDs and uses buffer loads for the
 route weights. Partial storage tiles use masked loads, and the existing
 sentinel check excludes padded output rows.
+The same temporal projection issues the final K128 packed weight load
+during the second K tile to overlap its memory wait with the earlier MFMA.
 
 ### gfx950 block-FP8 expert dequantization
 

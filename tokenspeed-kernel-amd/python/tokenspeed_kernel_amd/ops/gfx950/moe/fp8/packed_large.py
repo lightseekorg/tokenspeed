@@ -309,6 +309,7 @@ def _packed_large_product(
             source_m += (tokens_m * TOPK + (ids_m >> 24),)
     scale_base = (expert * (N // 128) * (2 if STAGE1 else 1) + pid_n) * (K // 128)
 
+    PREFETCH_TAIL: gl.constexpr = not STAGE1 and not USE_NT and K == 512 and N == 4096
     zero = gl.zeros([16, 128], gl.float32, mfma)
     gate_accs = (zero, zero, zero, zero)
     up_accs = (zero, zero, zero, zero)
@@ -338,6 +339,8 @@ def _packed_large_product(
 
     # Statically unroll the two halves to retain V3's alternating activation
     # buffers and the next-weight/next-activation prefetch before each MFMA.
+    if PREFETCH_TAIL:
+        tail_weight = gate0
     for pair in range(K // 256 - 1):
         for half in gl.static_range(2):
             tile = pair * 2 + half
@@ -348,6 +351,11 @@ def _packed_large_product(
             gate1, up1 = _load_weights(
                 weight_base, weight_offsets, tile + 1, K, N, STAGE1, USE_NT, dot_b
             )
+            if PREFETCH_TAIL and half == 1:
+                # Overlap the last K128 weight load with the second K tile.
+                tail_weight, _ = _load_weights(
+                    weight_base, weight_offsets, 3, K, N, False, USE_NT, dot_b
+                )
             next_shared.store(pending_a)
             pending_a = gl.amd.cdna4.buffer_load(
                 a_ptr, a_offsets + (tile + 2) * 128, valid_a[:, None], other=0
@@ -386,9 +394,12 @@ def _packed_large_product(
             sa1, sb1, sbu1 = sa2, sb2, sbu2
 
     # Even two-tile tail: drain the pending activation without another prefetch.
-    gate1, up1 = _load_weights(
-        weight_base, weight_offsets, K // 128 - 1, K, N, STAGE1, USE_NT, dot_b
-    )
+    if PREFETCH_TAIL:
+        gate1, up1 = tail_weight, tail_weight
+    else:
+        gate1, up1 = _load_weights(
+            weight_base, weight_offsets, K // 128 - 1, K, N, STAGE1, USE_NT, dot_b
+        )
     shared1.store(pending_a)
     gs1, us1 = _combine_scales(sa1, sb1, sbu1, STAGE1)
     a0, a1, gate_accs, up_accs = _compute_tile(
