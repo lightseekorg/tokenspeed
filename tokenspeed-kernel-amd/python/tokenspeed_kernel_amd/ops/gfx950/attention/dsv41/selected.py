@@ -613,6 +613,10 @@ def gluon_dsv41_selected_attention_gfx950(
     global_stop = gl.minimum(
         gl.maximum(tile_end, swa_tiles) - swa_tiles, gl.cdiv(global_len, TILE_K)
     )
+    # Rows are valid below these limits: an empty segment and the tile after
+    # the split's last read the zero row, not another split's rows.
+    swa_limit = gl.minimum(swa_len, swa_stop * TILE_K)
+    global_limit = gl.minimum(global_len, global_stop * TILE_K)
 
     # The tile's four 128-dim chunks [TILE_K, 128].
     kv0 = gl.allocate_shared_memory(gl.bfloat16, [TILE_K, 128], layout=kv_shared_layout)
@@ -665,9 +669,31 @@ def gluon_dsv41_selected_attention_gfx950(
         )
         # Software pipeline: raw slots are fetched two tiles ahead and rows
         # one tile ahead of the tile being dequantized and attended. Both
-        # segments' first tiles are issued before the SWA loop. Loaded values
+        # segments' first tiles are issued before the SWA loop, SWA first, in
+        # the order the tiles run. Loaded values
         # are checked only where they are used, so no wait covers loads
         # issued after them.
+        s_ids = swa_first * TILE_K + swa_ids
+        s_slot = _load_slots(swa_slots, swa_row, s_ids, swa_width)
+        s_score = _load_slots(
+            swa_slots, swa_row, swa_first * TILE_K + score_ids, swa_width
+        )
+        s_rows, s_scale_rows = _swa_rows(
+            swa_cache,
+            zero_row,
+            s_slot,
+            _slot_valid(s_slot, s_ids, swa_limit, swa_capacity),
+            swa_page_stride,
+        )
+        sv0 = _load_swa_chunk(s_rows, 0, swa_raw_layout)
+        sv1 = _load_swa_chunk(s_rows, 1, swa_raw_layout)
+        sv2 = _load_swa_chunk(s_rows, 2, swa_raw_layout)
+        sv3 = _load_swa_chunk(s_rows, 3, swa_raw_layout)
+        s_scales = _load_swa_scales(s_scale_rows, swa_raw_layout)
+        s_next = _load_slots(swa_slots, swa_row, s_ids + TILE_K, swa_width)
+        s_next_score = _load_slots(
+            swa_slots, swa_row, (swa_first + 1) * TILE_K + score_ids, swa_width
+        )
         if HAS_GLOBAL:
             g_ids = global_first * TILE_K + global_ids
             g_slot = _load_slots(global_slots, global_row, g_ids, global_width)
@@ -681,7 +707,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 global_cache,
                 zero_row,
                 g_slot,
-                _slot_valid(g_slot, g_ids, global_len, global_capacity),
+                _slot_valid(g_slot, g_ids, global_limit, global_capacity),
                 global_page_stride,
             )
             gv0 = _load_global_chunk(g_rows, 0, global_raw_layout)
@@ -696,27 +722,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 (global_first + 1) * TILE_K + score_ids,
                 global_width,
             )
-        s_ids = swa_first * TILE_K + swa_ids
-        s_slot = _load_slots(swa_slots, swa_row, s_ids, swa_width)
-        s_score = _load_slots(
-            swa_slots, swa_row, swa_first * TILE_K + score_ids, swa_width
-        )
-        s_rows, s_scale_rows = _swa_rows(
-            swa_cache,
-            zero_row,
-            s_slot,
-            _slot_valid(s_slot, s_ids, swa_len, swa_capacity),
-            swa_page_stride,
-        )
-        sv0 = _load_swa_chunk(s_rows, 0, swa_raw_layout)
-        sv1 = _load_swa_chunk(s_rows, 1, swa_raw_layout)
-        sv2 = _load_swa_chunk(s_rows, 2, swa_raw_layout)
-        sv3 = _load_swa_chunk(s_rows, 3, swa_raw_layout)
-        s_scales = _load_swa_scales(s_scale_rows, swa_raw_layout)
-        s_next = _load_slots(swa_slots, swa_row, s_ids + TILE_K, swa_width)
-        s_next_score = _load_slots(
-            swa_slots, swa_row, (swa_first + 1) * TILE_K + score_ids, swa_width
-        )
         q0, q1, q2, q3 = _query_chunks(
             q_tile,
             kv0.reinterpret(gl.bfloat16, [BLOCK_H, HEAD_DIM], q_smem_layout),
@@ -735,7 +740,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 zero_row,
                 s_next,
                 _slot_valid(
-                    s_next, (tile + 1) * TILE_K + swa_ids, swa_len, swa_capacity
+                    s_next, (tile + 1) * TILE_K + swa_ids, swa_limit, swa_capacity
                 ),
                 swa_page_stride,
             )
@@ -760,7 +765,7 @@ def gluon_dsv41_selected_attention_gfx950(
             sv3 = _load_swa_chunk(n_rows, 3, swa_raw_layout)
             scores = _chunk_scores(kv, kv3, q3, scores, k_dot_layout)
             score_valid = _slot_valid(
-                s_score, tile * TILE_K + score_ids, swa_len, swa_capacity
+                s_score, tile * TILE_K + score_ids, swa_limit, swa_capacity
             )
             max_value, partial_sum, acc0, acc1, acc2, acc3 = _softmax_pv(
                 scores,
@@ -802,7 +807,7 @@ def gluon_dsv41_selected_attention_gfx950(
                     _slot_valid(
                         g_next,
                         (tile + 1) * TILE_K + global_ids,
-                        global_len,
+                        global_limit,
                         global_capacity,
                     ),
                     global_page_stride,
@@ -826,7 +831,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 gv3 = _load_global_chunk(n_rows, 3, global_raw_layout)
                 scores = _chunk_scores(kv, kv3, q3, scores, k_dot_layout)
                 score_valid = _slot_valid(
-                    g_score, tile * TILE_K + score_ids, global_len, global_capacity
+                    g_score, tile * TILE_K + score_ids, global_limit, global_capacity
                 )
                 max_value, partial_sum, acc0, acc1, acc2, acc3 = _softmax_pv(
                     scores,
