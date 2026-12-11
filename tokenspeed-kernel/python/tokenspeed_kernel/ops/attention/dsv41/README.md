@@ -201,8 +201,9 @@ The single-CTA Triton kernel checks context bounds at
 contexts back to `padded_bs * verify_width`, computes sorted survival rewards in
 FP32, and writes `(selected_q, min_ctx, max_ctx)` as three `int32` scalars without
 per-step host score transfers. Runtime batch size, context advance, and profile
-dimensions stay unspecialized (`do_not_specialize`), while `latest_scores` slot
-indexing uses 64-bit offsets.
+dimensions stay unspecialized (`do_not_specialize`), pointer arguments opt out
+of alignment specialization (`do_not_specialize_on_alignment`), and
+`latest_scores` slot indexing uses 64-bit offsets.
 
 On Ascend 950, pure prefill with local attention and 64 or 128 query heads
 (eight per output group) can consume the BF16 workspace and selected rows

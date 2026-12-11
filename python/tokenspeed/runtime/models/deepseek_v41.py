@@ -121,6 +121,7 @@ from tokenspeed_kernel.ops.quantization import (
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
     prepare_mhc_decode_weight,
+    prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
@@ -2706,6 +2707,7 @@ class DeepseekV41Attention(nn.Module):
         # CDNA4/5 rotate the attention output back inside the attention kernel.
         platform = current_platform()
         if q.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
+            self.rotary_emb._prepare_cache(q.device)
             return self.rotary_emb.inverse_cos_sin_cache
         return None
 
@@ -3213,6 +3215,15 @@ class DeepseekV41Attention(nn.Module):
                     (0, self.n_local_heads * self.head_dim), dtype=out_dtype
                 )
             q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+            # Where the attention rotates its output back, pure prefill also
+            # hands it the query unrotated: the kernel rotates both.
+            defer_query_rope = (
+                not fused_output
+                and mode.is_extend()
+                and not mode.is_mixed()
+                and query_gather is None
+                and self._out_rope_cache(q) is not None
+            )
             swa_rope_cache = None
             swa_norm_weight = None
             if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
@@ -3274,7 +3285,7 @@ class DeepseekV41Attention(nn.Module):
                         q, positions, self.rotary_emb.cos_sin_cache, None
                     )
                 )
-            elif not fused_output and q.shape[0]:
+            elif not fused_output and q.shape[0] and not defer_query_rope:
                 q = self.rotary_emb.apply_owned(q, positions, False)
             if (
                 mode.is_decode()
@@ -3360,6 +3371,12 @@ class DeepseekV41Attention(nn.Module):
             ),
             key_rows=query_gather,
             fp8_out=fp8_out,
+            # Only deferring callers pass it: other backends lack the argument.
+            **(
+                {"query_rope_cache": self.rotary_emb.cos_sin_cache}
+                if defer_query_rope
+                else {}
+            ),
         )
         if fp8_out is not None:
             return None
@@ -3833,6 +3850,20 @@ def _v41_hc_post_pre(
     return pending.finish(residual), None, None, None
 
 
+def _refresh(
+    current: torch.Tensor | None, prepared: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Refresh a prepared mixer buffer, or return the first one.
+
+    Copies ``prepared`` into ``current`` when both exist, so captured graphs
+    keep reading one address; otherwise returns ``prepared``.
+    """
+    if current is not None and prepared is not None:
+        current.copy_(prepared)
+        return current
+    return prepared
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """Consume the previous HC post and leave this FFN's post to the next input.
 
@@ -3924,8 +3955,30 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.register_parameter(f"hc_{name}_{suffix}", param)
         self.register_buffer("hc_attn_packed_weight", None, persistent=False)
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+        # BF16 terms the shifted join reads in place of hc_*_fn, when needed.
+        self.register_buffer("hc_attn_shifted_weight", None, persistent=False)
+        self.register_buffer("hc_ffn_shifted_weight", None, persistent=False)
         # Set when --decode-monokernel launches this layer's FFN half.
         self.monokernel: DeepseekV41Monokernel | None = None
+
+    def prepare_shifted_mhc_weights(self) -> None:
+        """Prepare the mixers for the shifted join, when its kernel needs it.
+
+        Refreshes prepared buffers in place, so captured graphs keep reading
+        one address. Skipped where the fused boundary's rounding is not allowed.
+        """
+        if (
+            self.ffn_norm.weight.dtype != torch.bfloat16
+            or global_server_args_dict["disaggregation_mode"] == "decode"
+            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            return
+        self.hc_attn_shifted_weight = _refresh(
+            self.hc_attn_shifted_weight, prepare_mhc_shifted_weight(self.hc_attn_fn)
+        )
+        self.hc_ffn_shifted_weight = _refresh(
+            self.hc_ffn_shifted_weight, prepare_mhc_shifted_weight(self.hc_ffn_fn)
+        )
 
     def prepare_decode_mhc_weights(self) -> None:
         # The packed join reads BF16 and changes the mixer's reduction order.
@@ -4110,7 +4163,15 @@ class DeepseekV41DecoderLayer(nn.Module):
                 comb,
                 self.attn.mapping.attn.head_tp_group if defer_attn else None,
             ),
-            hc_weights=(self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base),
+            hc_weights=(
+                (
+                    self.hc_ffn_fn
+                    if self.hc_ffn_shifted_weight is None
+                    else self.hc_ffn_shifted_weight
+                ),
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+            ),
             packed_weight=ffn_packed_weight,
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
@@ -4298,7 +4359,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         if join:
             residual2, pre2, post2, comb2, x2, codes, scales, tap = joined
-            if self.monokernel.engram_joins(self.layer_id):
+            if self.monokernel.engram_joins(self.layer_id, x2.shape[0]):
                 # The launch's join stores the tap before its Engram write.
                 tap = None
             joined = V41HCJoined(x2, codes, scales, pre2, post2, comb2, tap)
@@ -4458,7 +4519,15 @@ class DeepseekV41DecoderLayer(nn.Module):
             hidden_states,
             pre_mix,
             pending_post,
-            hc_weights=(self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base),
+            hc_weights=(
+                (
+                    self.hc_attn_fn
+                    if self.hc_attn_shifted_weight is None
+                    else self.hc_attn_shifted_weight
+                ),
+                self.hc_attn_scale,
+                self.hc_attn_base,
+            ),
             packed_weight=(
                 self.hc_attn_packed_weight
                 if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
@@ -4471,9 +4540,15 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefer_overlap=attn_overlap,
             # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
             quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
-            and attn_method.projection_weight_scales is not None
-            and attn_method.projection_weight_scales.dtype
-            in (torch.int16, torch.int32),
+            and (
+                (
+                    attn_method.projection_weight_scales is not None
+                    and attn_method.projection_weight_scales.dtype
+                    in (torch.int16, torch.int32)
+                )
+                # The prepared join writes the codes _v41_hc_input_fp8 does.
+                or self.hc_attn_shifted_weight is not None
+            ),
             fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream
@@ -5195,7 +5270,7 @@ class DeepseekV41Model(nn.Module):
             and following.engram is not None
             and state.hashes is not None
             and self.monokernel is not None
-            and self.monokernel.engram_joins(layer.layer_id)
+            and self.monokernel.engram_joins(layer.layer_id, hidden.shape[0])
             and self.monokernel.serves(ctx, hidden.shape[0], state.image_mask)
         )
         if engram_join:
@@ -6586,6 +6661,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                 module.prepare_fused_decode()
             elif isinstance(module, DeepseekV41DecoderLayer):
                 module.prepare_decode_mhc_weights()
+                module.prepare_shifted_mhc_weights()
             elif isinstance(module, DeepseekV41Engram):
                 module.prepare_mxfp8_rows(sync=False)
         # Linear postprocessing above chooses the native projection layout.
