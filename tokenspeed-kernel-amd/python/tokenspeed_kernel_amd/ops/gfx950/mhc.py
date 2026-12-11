@@ -1421,6 +1421,34 @@ def _mhc_shifted_tile(
     b_layout: gl.constexpr,
     STORE_CACHE: gl.constexpr,
 ):
+    """Process one K tile of one row block of the shifted boundary.
+
+    Args:
+        x_raw: Sublayer output tile of the BLOCK_M rows, blocked layout.
+        r0_raw, r1_raw, r2_raw, r3_raw: Old residual tiles of streams 0..3.
+        weights: Shared-memory buffer of this tile's BF16 weight terms
+            ``[4 * TERMS, BLOCK_K, 32]``.
+        residual_out: New residual, written for the four streams at ``base``
+            plus the stream offset.
+        collapse: BF16 collapse ``[T, H]``, written at ``x_base``.
+        base: Element offsets of stream 0 of this tile in ``residual_out``.
+        x_base: Element offsets of this tile in ``collapse``.
+        a_mask: Row and column mask of this tile.
+        p0..p3: Post mixes of the four output streams.
+        q0..q3: Previous pre mixes that collapse the four new streams.
+        c00..c33: Combination mix ``c[input][output]`` of each stream pair.
+        acc: Projection accumulator ``[BLOCK_M, 32]`` of the MFMA layout.
+        squares: Per-lane sums of squares of the new residual.
+        collapse_squares: Per-lane sums of squares of the BF16 collapse.
+        HIDDEN_SIZE: H, the stride between streams.
+        TERMS: Number of BF16 weight terms.
+        a_layout, b_layout: MFMA operand layouts of the stream and weights.
+        STORE_CACHE: Cache modifier of the residual stores.
+
+    Returns:
+        The updated ``acc``, ``squares`` and ``collapse_squares``. The new
+        residual and the collapse are stored as a side effect.
+    """
     # One K tile: post-mapping, BF16 stores, collapse, squared sums, and the
     # projection of each new stream right after it is formed. ``weights``
     # holds this tile's [4 * TERMS, BLOCK_K, 32] terms.
@@ -1521,6 +1549,37 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     LOAD_CACHE: gl.constexpr,
     STORE_CACHE: gl.constexpr,
 ):
+    """Post-mapping, collapse and projection partials of the shifted boundary.
+
+    The grid is ``(splits, cdiv(num_tokens, BLOCK_M))``. A CTA handles
+    ``tiles_per_split`` K tiles of BLOCK_K columns, which must be even, and
+    ``splits * tiles_per_split * BLOCK_K`` must equal HIDDEN_SIZE.
+
+    Args:
+        hidden_states: BF16 sublayer output ``[T, H]``.
+        residual: BF16 old residual ``[T, 4, H]``.
+        pre_mix: FP32 previous pre mix ``[T, 4]``.
+        post_mix: FP32 post mix ``[T, 4]``.
+        comb_mix: FP32 combination mix ``[T, 4, 4]``.
+        fn: BF16 weight terms ``[TERMS, 24, 4 * H]``.
+        residual_out: Written with the new BF16 residual ``[T, 4, H]``.
+        collapse: Written with the BF16 collapse ``[T, H]``.
+        out_mul: Written with FP32 projection partials ``[splits, T, 24]``.
+        out_sqrsum: Written with FP32 sums of squares of the new residual
+            ``[splits, T]``.
+        out_collapse_sqrsum: Written with FP32 sums of squares of the
+            collapse ``[splits, T]``.
+        num_tokens: T.
+        tiles_per_split: Even number of K tiles a split.
+        HIDDEN_SIZE: H, a multiple of 2 * BLOCK_K.
+        BLOCK_M: Rows a CTA, 16 * WARPS_M.
+        BLOCK_K: Columns a tile.
+        NUM_WARPS: Warps a CTA.
+        TERMS: Number of BF16 weight terms.
+        WARPS_M: MFMA warps along the rows.
+        LOAD_CACHE: Cache modifier of the input loads.
+        STORE_CACHE: Cache modifier of the residual stores.
+    """
     # A CTA owns BLOCK_M rows and one split of the hidden columns of all four
     # streams. Each K tile loads x and the four old streams once (blocked
     # layout, 128-byte row segments, next tile prefetched), writes the four
@@ -1762,6 +1821,40 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
     NORM_BLOCK: gl.constexpr,
     QUANT: gl.constexpr,
 ):
+    """Next coefficients, collapse RMSNorm and optional FP8 codes of a boundary.
+
+    The grid is ``cdiv(num_tokens, TOKENS)``. It sums the split partials of
+    ``gluon_mhc_shifted_post_pre_norm_gfx950``, forms the gates and the
+    Sinkhorn-normalized combination mix, then normalizes the collapse in place.
+
+    Args:
+        projection: FP32 projection partials ``[n_splits, T, 24]``.
+        square_sum: FP32 sums of squares of the new residual ``[n_splits, T]``.
+        hc_scale: FP32 next scales ``[3]``.
+        hc_base: FP32 next biases ``[24]``.
+        pre_mix: Written with the FP32 next pre mix ``[T, 4]``.
+        post_mix: Written with the FP32 next post mix ``[T, 4]``.
+        comb_mix: Written with the FP32 next combination mix ``[T, 4, 4]``.
+        collapse: BF16 collapse ``[T, H]``, replaced by its RMSNorm.
+        collapse_square_sum: FP32 sums of squares of the collapse
+            ``[n_splits, T]``.
+        norm_weight: BF16 RMSNorm weight ``[H]``.
+        codes: Written with E4M3 codes ``[T, H]`` when QUANT is set.
+        scales: Written with uint8 UE8M0 group-32 scales ``[T, H // 32]`` when
+            QUANT is set.
+        num_tokens: T.
+        n_splits: Number of split partials a token.
+        HIDDEN_SIZE: H.
+        RMS_EPS: Epsilon of the next mixes' RMS normalization.
+        HC_EPS: Epsilon of the pre-mix and Sinkhorn normalization.
+        SINKHORN_ITERS: Number of Sinkhorn iterations.
+        SPLIT_REGS, SPLIT_LANES, SPLIT_WARPS: Distribution of the split
+            partials over registers, lanes and warps.
+        NUM_WARPS: Warps a CTA.
+        NORM_EPS: Epsilon of the collapse RMSNorm.
+        NORM_BLOCK: Columns of one normalization pass.
+        QUANT: Also write the codes and scales.
+    """
     # gluon_mhc_mixes_reduce_gfx950's gates and Sinkhorn for this CTA's
     # tokens, then their collapse RMSNorm (and optional group-32 codes).
     # Sixteen lanes own one 4x4 element each of a token's coefficients; split
@@ -1949,7 +2042,9 @@ def prepare_gluon_mhc_shifted_weight_gfx950(weight: torch.Tensor) -> torch.Tenso
 
 
 def _mhc_shifted_splits(num_tokens: int, k_tiles: int, block_m: int) -> int:
-    """Smallest split count with an even tile count a split and enough CTAs."""
+    """Return the smallest split count with an even tile count a split that
+    reaches the CTA target, or the largest valid count when the target is
+    unreachable."""
     row_blocks = triton.cdiv(num_tokens, block_m)
     divisors = [
         d for d in range(1, k_tiles + 1) if k_tiles % d == 0 and k_tiles // d % 2 == 0
