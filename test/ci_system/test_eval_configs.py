@@ -360,7 +360,6 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
             assert "--decode-monokernel" in server_tokens
-            assert flag_value(server_tokens, "--gpu-memory-utilization") == "0.85"
             assert flag_value(server_tokens, "--chunked-prefill-size") == "16384"
             assert flag_value(server_tokens, "--chunk-prefill-kv-size") == "1310720"
             assert flag_value(server_tokens, "--prefill-decode-interval") == "16"

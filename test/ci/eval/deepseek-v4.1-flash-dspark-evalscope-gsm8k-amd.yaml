@@ -24,7 +24,6 @@ server:
     --model deepseek-ai/DeepSeek-V4.1-Flash-1017
     --trust-remote-code
     --tensor-parallel-size 4
-    --gpu-memory-utilization 0.85
     --max-num-seqs 32
     --chunked-prefill-size 16384
     --chunk-prefill-kv-size 1310720
