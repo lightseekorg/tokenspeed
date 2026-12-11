@@ -7622,7 +7622,17 @@ def triton_dsv41_snapshot_swa_prefix(cache, descriptor, cache_format):
         "latest_rows",
         "latest_stride",
         "prof_stride",
-    ]
+    ],
+    do_not_specialize_on_alignment=[
+        "latest_ptr",
+        "slots_ptr",
+        "seq_lens_ptr",
+        "prof_ranges_ptr",
+        "prof_native_ms_ptr",
+        "prof_capacities_ptr",
+        "prof_step_ms_ptr",
+        "out_ptr",
+    ],
 )
 def _select_verify_budget_kernel(
     latest_ptr,

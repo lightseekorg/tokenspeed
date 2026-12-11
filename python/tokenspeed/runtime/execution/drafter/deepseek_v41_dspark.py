@@ -1198,30 +1198,45 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.dp_local_graph and int(self.draft_model.mapping.attn.tp_size) == 1:
             # Warm the serving-time device budget kernel for this bucket so
             # finish_round never triggers Triton JIT compilation while serving.
-            # Size dummy candidates to the real bucket count so CAP_BLOCK
+            # Reuse InputBuffers slices and device_decision so pointer dtypes
+            # (req_pool_indices_buf is int64) and alignment match finish_round.
+            # Size dummy candidates to the real bucket count so cap_block
             # matches serving when graph_bs >= 416 (>128 candidates).
-            n_cap = max(len(self.decode_graph_query_capacities(graph_bs)) - 1, 1)
+            stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                dsv41.select_verify_budget(
-                    self.confidence_scores,
-                    request_slots=torch.zeros(1, dtype=torch.int32, device=self.device),
-                    seq_lens=torch.ones(1, dtype=torch.int32, device=self.device),
-                    profile_ranges=torch.tensor(
+                if buffers.device_cal is not None:
+                    profile_ranges = buffers.device_cal.ranges
+                    profile_native_ms = buffers.device_cal.native_ms
+                    profile_capacities = buffers.device_cal.capacities
+                    profile_step_ms = buffers.device_cal.step_ms
+                else:
+                    n_cap = max(
+                        len(self.decode_graph_query_capacities(graph_bs)) - 1, 1
+                    )
+                    profile_ranges = torch.tensor(
                         [[1, 1024]], dtype=torch.int32, device=self.device
-                    ),
-                    profile_native_ms=torch.ones(
+                    )
+                    profile_native_ms = torch.ones(
                         1, dtype=torch.float32, device=self.device
-                    ),
-                    profile_capacities=torch.full(
+                    )
+                    profile_capacities = torch.full(
                         (n_cap,),
                         max(graph_bs, 1),
                         dtype=torch.int32,
                         device=self.device,
-                    ),
-                    profile_step_ms=torch.ones(
+                    )
+                    profile_step_ms = torch.ones(
                         (1, n_cap), dtype=torch.float32, device=self.device
-                    ),
-                    selected_out=torch.empty(3, dtype=torch.int32, device=self.device),
+                    )
+                dsv41.select_verify_budget(
+                    self.confidence_scores,
+                    request_slots=self.input_buffers.req_pool_indices_buf[:1],
+                    seq_lens=self.input_buffers.seq_lens_buf[:1],
+                    profile_ranges=profile_ranges,
+                    profile_native_ms=profile_native_ms,
+                    profile_capacities=profile_capacities,
+                    profile_step_ms=profile_step_ms,
+                    selected_out=buffers.device_decision,
                     padded_bs=graph_bs,
                     context_advance=2 * self.spec_num_tokens,
                     min_batch_size=self.adaptive_min_batch_size,

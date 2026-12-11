@@ -71,8 +71,10 @@ def _make_drafter(mapping):
         VerifyBudgetPolicy(True, 4, 6, 0.02)
     )
     drafter.confidence_scores = torch.full((4, 5), float("inf"), device="cuda")
-    drafter.input_buffers = InputBuffers.__new__(InputBuffers)
-    drafter.input_buffers.req_pool_indices_buf = torch.arange(4, device="cuda")
+    drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
+    drafter.input_buffers.req_pool_indices_buf[:4].copy_(
+        torch.arange(4, dtype=torch.int64, device="cuda")
+    )
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
