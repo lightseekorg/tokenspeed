@@ -1231,11 +1231,34 @@ def _group_slot(row, rows, visible, request_ids, capacity):
     safe = gl.minimum(row, rows - 1)
     vis = gl.minimum(gl.maximum(gl.load(visible + safe).to(gl.int64), 0), capacity)
     vis = vis.to(gl.int32)
-    request = gl.load(request_ids + safe)
-    return request, vis, (row < rows) & (vis > 0)
+    live = (row < rows) & (vis > 0)
+    # A row that scores nothing gets a distinct negative id, so it cannot share
+    # a run, or its page table, with a live row.
+    request = gl.where(live, gl.load(request_ids + safe), -1 - row % _GROUP_ROWS)
+    return request, vis, live
 
 
-@gluon.jit(do_not_specialize=("rows", "table_stride", "num_pages", "width"))
+def _group_launch_metadata(grid, kernel, args):
+    rows, width = args["logits"].shape
+    return {
+        "name": kernel.name,
+        "flops4": 2 * rows * 32 * width * 128,
+        "bytes": rows * width * 68 + rows * width * 4,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_group_launch_metadata,
+    do_not_specialize=(
+        "rows",
+        "table_stride",
+        "table_width",
+        "logits_stride",
+        "num_pages",
+        "width",
+        "tiles_per_cta",
+    ),
+)
 def gluon_dsv41_index_grouped_gfx950(
     q,
     q_scales,
@@ -1659,7 +1682,28 @@ def _cand_score(stage_values, stage_scales, qa, sa, qb, sb, w, mfma: gl.constexp
     )
 
 
-@gluon.jit(do_not_specialize=("rows", "table_stride", "cand_stride", "num_pages"))
+def _candidates_launch_metadata(grid, kernel, args):
+    rows, width = args["logits"].shape
+    return {
+        "name": kernel.name,
+        "flops4": 2 * rows * 32 * width * 128,
+        "bytes": rows * width * 68 + rows * width * 4,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_candidates_launch_metadata,
+    do_not_specialize=(
+        "rows",
+        "table_stride",
+        "table_width",
+        "cand_stride",
+        "logits_stride",
+        "num_pages",
+        "tiles",
+        "tiles_per_cta",
+    ),
+)
 def gluon_dsv41_index_candidates_gfx950(
     q,
     q_scales,

@@ -130,7 +130,15 @@ def _pack_index_q(q: torch.Tensor, weights: torch.Tensor, zero=None):
     return values, scales, folded
 
 
-@triton.jit(do_not_specialize=["logits_stride", "blocks_stride", "out_stride"])
+@triton.jit(
+    do_not_specialize=[
+        "logits_stride",
+        "blocks_stride",
+        "out_stride",
+        "num_blocks",
+        "width",
+    ]
+)
 def _gather_block_logits(
     logits,
     blocks,
@@ -139,12 +147,16 @@ def _gather_block_logits(
     logits_stride,
     blocks_stride,
     out_stride,
+    num_blocks,
     width,
     BLOCKS: tl.constexpr,
 ):
     query = tl.program_id(0).to(tl.int64)
     slots = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
-    block = tl.load(blocks + query * blocks_stride + slots).to(tl.int64)
+    in_range = slots < num_blocks
+    block = tl.load(blocks + query * blocks_stride + slots, mask=in_range, other=-1).to(
+        tl.int64
+    )
     vis = tl.minimum(tl.load(visible + query).to(tl.int64), width)
     columns = block[:, None] * 8 + tl.arange(0, 8)[None, :]
     live = (block[:, None] >= 0) & (columns < vis)
@@ -154,6 +166,7 @@ def _gather_block_logits(
     tl.store(
         out + query * out_stride + slots[:, None] * 8 + tl.arange(0, 8)[None, :],
         values,
+        mask=in_range[:, None],
     )
 
 
@@ -412,6 +425,7 @@ def run_dsv41_csa2_index_topk(
                     logits.stride(0),
                     blocks.stride(0),
                     compact.stride(0),
+                    blocks.shape[1],
                     width,
                     BLOCKS=64,
                     num_warps=4,
