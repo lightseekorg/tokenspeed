@@ -2437,7 +2437,11 @@ def _pair_attnres_scores(layers, start: int, end: int) -> None:
     for i in range(start, end - 2):
         cur, nxt = layers[i], layers[i + 1]
         if not cur.is_block_write_layer and cur._hoist_next_mlp and nxt._hoist_next_mlp:
-            cur._attnres_score_next = layers[i + 2]
+            # A plain attribute, not a registered submodule: a registered
+            # reference would rename every later layer's parameters
+            # (``layers.1._attnres_score_next...``) and the checkpoint
+            # loader would not find them.
+            object.__setattr__(cur, "_attnres_score_next", layers[i + 2])
 
 
 _IRIS_MAX_TOKENS = 8192
