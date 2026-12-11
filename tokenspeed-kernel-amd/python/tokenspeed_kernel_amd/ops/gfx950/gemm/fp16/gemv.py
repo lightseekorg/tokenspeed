@@ -93,6 +93,7 @@ __all__ = [
     "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
     "supports_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "warm_gluon_gemv_a16w16_gfx950",
     "warm_gluon_gemv_a16w8_gfx950",
 ]
 
@@ -1356,6 +1357,62 @@ def launch_gluon_gemv_a16w8_gfx950(
         num_warps=num_warps,
     )
     return out
+
+
+_a16w16_warmed: set[tuple[int, int, tuple[int, ...], torch.dtype, torch.device]] = set()
+
+
+def warm_gluon_gemv_a16w16_gfx950(
+    n: int,
+    k: int,
+    row_counts: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Compile, without launching, the GEMV of every row count in
+    ``row_counts`` for an ``[n, k]`` weight, once per shape: each row bucket
+    takes its own tile, so no row count a caller sends here compiles in a
+    graph capture or while serving.
+
+    Args:
+        n: Output columns of the weight.
+        k: Reduction width of the weight.
+        row_counts: Row counts ``1 <= m <= MAX_M`` the caller launches.
+        dtype: Activation and weight dtype (BF16 or FP16).
+        device: The GPU the kernel runs on.
+    """
+    key = (n, k, row_counts, dtype, device)
+    if key in _a16w16_warmed:
+        return
+    if not all(supports_gluon_gemv_a16w16_gfx950(m, n, k) for m in row_counts):
+        raise ValueError(
+            f"decode GEMV does not support rows {row_counts}, N={n}, K={k}"
+        )
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    rows_max = max(row_counts)
+    x = torch.empty((rows_max, k), dtype=dtype, device=device)
+    weight = torch.empty((n, k), dtype=dtype, device=device)
+    out = torch.empty((rows_max, n), dtype=dtype, device=device)
+    configs = {_config(m, n, k, cus): m for m in row_counts}
+    for (rows, block_m, block_n, block_k, stages, num_warps), m in configs.items():
+        compile_ahead(
+            gluon_gemv_a16w16_gfx950,
+            x,
+            weight,
+            out,
+            m,
+            n,
+            rows,
+            x.stride(0),
+            out.stride(0),
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            STAGES=stages,
+            num_warps=num_warps,
+        )
+    _a16w16_warmed.add(key)
 
 
 _a16w8_warmed: set[tuple[int, int, int, torch.dtype, torch.device]] = set()

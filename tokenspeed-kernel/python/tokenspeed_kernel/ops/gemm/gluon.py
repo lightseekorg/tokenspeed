@@ -109,6 +109,9 @@ if platform.is_amd:
         A16W8_MAX_M as _A16W8_MAX_M,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        MAX_M as _GEMV_A16W16_MAX_M,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         launch_gluon_gated_norm_gemv_a16w16_gfx950 as _gated_norm_gemv_a16w16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
@@ -143,6 +146,9 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         warm_gluon_gemv_a16w8_gfx950 as _warm_gemv_a16w8,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        warm_gluon_gemv_a16w16_gfx950 as _warm_gemv_a16w16,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
         launch_gluon_mm_a16w16_prefill_gfx950 as _mm_a16w16_prefill_impl,
@@ -2515,6 +2521,43 @@ def warm_gluon_mm_a16w16_pipelined(x: torch.Tensor, weight: torch.Tensor) -> Non
     ):
         return
     _compile_mm_a16w16_pipelined(weight.detach())
+
+
+def warm_gluon_gemv_a16w16(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Compile the gfx950 GEMV's binaries during startup kernel warmup.
+
+    The GEMV takes a weight's measured row buckets (1, 2-4, 5-16 rows), each
+    with its own tile, and short extends and mixed batches reach buckets the
+    startup's forwards and captured graphs do not, so warming every row count
+    its selection filter admits on any GEMM that meets the weight keeps
+    compilation out of graph capture and serving. Like
+    :func:`warm_gluon_mm_a16w16_skinny`, ``mm`` calls this on its plain BF16
+    path only, and it does nothing outside
+    :func:`~tokenspeed_kernel.ops.tuning.kernel_warmup`, while the current
+    stream is capturing, off gfx950, or for a weight the GEMV takes at no row
+    count.
+
+    Args:
+        x: Activations of the encountered GEMM; only their dtype is used.
+        weight: ``[N, K]`` weight of the encountered GEMM.
+    """
+    if not is_warming_up() or not platform.is_cdna4:
+        return
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    n, k = weight.shape
+    row_counts = tuple(
+        m for m in range(1, _GEMV_A16W16_MAX_M + 1) if _gemv_a16w16_filter(m, n, k)
+    )
+    if row_counts:
+        _warm_gemv_a16w16(n, k, row_counts, x.dtype, weight.device)
 
 
 def warm_gluon_mm_a16w16_decode(x: torch.Tensor, weight: torch.Tensor) -> None:

@@ -121,7 +121,8 @@ it ranks ahead of the decode GEMM and behind the GEMVs.
 `warm_gluon_mm_a16w16_decode`
 does the same for the gfx950 decode GEMM: it compiles every config the weight
 has, measured or derived from its shape, whose row buckets a startup may not
-all reach. Both hooks
+all reach, and `warm_gluon_gemv_a16w16` for the gfx950 GEMV: every row count
+its selection filter admits for the weight. These hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
 other way than through a direct `mv`, a `plan`, `solution`, or `override`, or
 a GEMM outside `mm` compiles the missed binaries at their first launch,

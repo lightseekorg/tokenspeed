@@ -286,6 +286,30 @@ def test_gemv_compiles_once_per_row_bucket():
             run(m)
 
 
+# GLM-5.3-Flash TP4's indexer key and head-weight projection (measured
+# 2-4 rows only) and a shape measured at every bucket.
+@pytest.mark.parametrize("n,k", [(160, 4096), (1280, 2560)])
+def test_warmup_on_a_chunk_prepares_every_gemv_row_count(n, k):
+    """The startup's forwards run a projection over a whole chunk, which the
+    GEMV never takes. Under warmup that ``mm`` compiles the GEMV of every row
+    count selection sends it, so a short extend or a mixed batch compiles
+    nothing."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_warmup_covers
+
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    x = torch.randn(1024, k, device="cuda", dtype=torch.bfloat16)
+
+    def run(m):
+        mm(x[:m], w)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(1024)
+
+    assert_warmup_covers((gluon_gemv_a16w16_gfx950,), warm, run, tuple(range(1, 17)))
+
+
 @pytest.mark.parametrize("m", [1, 4, 16])
 def test_mm_takes_the_gemv_only_at_its_measured_buckets(m):
     for n, k in ((2560, 3072), (6144, 2560), (12288, 2560)):
