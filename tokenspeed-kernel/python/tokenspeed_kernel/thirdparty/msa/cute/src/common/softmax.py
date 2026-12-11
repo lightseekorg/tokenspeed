@@ -21,8 +21,7 @@ import cutlass.cute as cute
 from cutlass import Float32
 from quack import layout_utils
 from quack.cute_dsl_utils import ParamsBase
-
-from . import utils
+from src.common import utils
 
 
 @dataclass

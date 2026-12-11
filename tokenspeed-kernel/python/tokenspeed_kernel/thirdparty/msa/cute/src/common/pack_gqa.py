@@ -22,8 +22,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
 from cutlass.cute import FastDivmodDivisor
 from quack import layout_utils
-
-from . import utils
+from src.common import utils
 
 
 def pack_gqa_layout(T, qhead_per_kvhead, nheads_kv, head_idx):

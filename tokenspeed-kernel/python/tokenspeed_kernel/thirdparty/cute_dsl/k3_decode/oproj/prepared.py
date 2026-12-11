@@ -15,17 +15,22 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
     dynamic_fake,
     dynamic_view,
     fake,
     stream,
     to_cute,
 )
-from ..common.policy import batch_table
-from .consumer import OprojConsumer, OprojFused
-from .producer import OprojProducer, OprojUmma
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.policy import batch_table
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.consumer import (
+    OprojConsumer,
+    OprojFused,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.producer import (
+    OprojProducer,
+    OprojUmma,
+)
 
 # Two-shot all-reduce batches per TP (2-/4-node GB300, 32 MLA layers, us/layer, max over
 # ranks, multicast vs two-shot: TP8 B16 8.85/11.40, B32 10.63/11.32, B64 18.06/13.18;

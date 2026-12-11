@@ -6,9 +6,8 @@
 from __future__ import annotations
 
 import torch
-
-from .atten_fwd import run_decode_attention
-from .combine import run_decode_combine
+from src.sm100.fwd_decode.atten_fwd import run_decode_attention
+from src.sm100.fwd_decode.combine import run_decode_combine
 
 
 def decode_forward_paged_fp8(

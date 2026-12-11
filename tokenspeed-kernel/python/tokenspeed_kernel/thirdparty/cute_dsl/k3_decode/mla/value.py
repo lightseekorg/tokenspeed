@@ -21,9 +21,13 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Uint32
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import architecture, dynamic_view, fake, to_cute
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    architecture,
+    dynamic_view,
+    fake,
+    to_cute,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     alloc,
     asm,
     at,

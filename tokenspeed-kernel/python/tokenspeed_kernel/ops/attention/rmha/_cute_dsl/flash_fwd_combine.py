@@ -16,8 +16,9 @@ from cutlass.cute.nvgpu import cpasync
 from flash_attn.cute import utils
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 from flash_attn.cute.seqlen_info import SeqlenInfo
-
-from . import fmha_bias_helper  # noqa: F401
+from tokenspeed_kernel.ops.attention.rmha._cute_dsl import (  # noqa: F401
+    fmha_bias_helper,
+)
 
 
 class FlashAttentionForwardCombine:

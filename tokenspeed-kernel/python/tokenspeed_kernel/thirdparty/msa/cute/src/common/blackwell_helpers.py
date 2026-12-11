@@ -8,8 +8,7 @@ import cutlass.cute as cute
 from cutlass import Boolean, Int32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import tcgen05
-
-from . import mma_sm100_desc as sm100_desc
+from src.common import mma_sm100_desc as sm100_desc
 
 
 @cute.jit
