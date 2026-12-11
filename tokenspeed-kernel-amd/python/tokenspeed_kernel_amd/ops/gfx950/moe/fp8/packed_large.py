@@ -134,12 +134,13 @@ def _combine_scales(a, b, b_up, STAGE1: gl.constexpr):
 
 
 @gluon.jit
-def _load_initial_scales(
+def _load_scale_pair(
     a_ptr,
     b_ptr,
     rows,
     valid,
     base,
+    first_tile,
     K: gl.constexpr,
     N: gl.constexpr,
     STAGE1: gl.constexpr,
@@ -156,12 +157,15 @@ def _load_initial_scales(
         rr = gl.convert_layout(rows[repeat], row, assert_trivial=True)
         vv = gl.convert_layout(valid[repeat], row, assert_trivial=True)
         scales = gl.amd.cdna4.buffer_load(
-            a_ptr, rr[:, None] * (K // 128) + kk[None, :], vv[:, None], other=0.0
+            a_ptr,
+            rr[:, None] * (K // 128) + first_tile + kk[None, :],
+            vv[:, None],
+            other=0.0,
         )
         first, second = gl.split(scales)
         a0 += (gl.convert_layout(first, ROW_LAYOUT, assert_trivial=True),)
         a1 += (gl.convert_layout(second, ROW_LAYOUT, assert_trivial=True),)
-    offsets = gl.full([16], 0, gl.int32, row)[:, None] + kk[None, :]
+    offsets = gl.full([16], 0, gl.int32, row)[:, None] + first_tile + kk[None, :]
     cache: gl.constexpr = ".cg" if USE_NT else ""
     b0, b1 = gl.split(gl.amd.cdna4.buffer_load(b_ptr + base, offsets, cache=cache))
     b0 = gl.convert_layout(b0, ROW_LAYOUT, assert_trivial=True)
@@ -224,6 +228,9 @@ def _compute_tile(
             a1 = following.to(gl.float8e4nv, bitcast=True)
         elif not LAST:
             if repeat == 2:
+                if STAGE1:
+                    # Complete each wave's copy before the CTA reads the next tile.
+                    gl.amd.cdna4.async_copy.wait_group(0)
                 gl.barrier()
             following = shared_next.slice((repeat - 2) * 16, 16, 0).load(DOT_A)
             a0 = a1
@@ -273,9 +280,15 @@ def _packed_large_product(
     )
     dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, k_width=16)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, k_width=16)
-    # Each thread owns two adjacent routed rows and one K16 segment.
-    load_a: gl.constexpr = _activation_layouts()[0]
-    shared: gl.constexpr = _activation_layouts()[1]
+    # Stage 1 copies eight complete activation rows per wave directly to LDS.
+    load_a: gl.constexpr = (
+        gl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
+        if STAGE1
+        else _activation_layouts()[0]
+    )
+    shared: gl.constexpr = (
+        gl.SwizzledSharedLayout(1, 1, 1, [1, 0]) if STAGE1 else _activation_layouts()[1]
+    )
     shared0 = gl.allocate_shared_memory(gl.uint8, [64, 128], shared)
     shared1 = gl.allocate_shared_memory(gl.uint8, [64, 128], shared)
 
@@ -315,12 +328,13 @@ def _packed_large_product(
     gate0, up0 = _load_weights(
         weight_base, weight_offsets, 0, K, N, STAGE1, USE_NT, dot_b
     )
-    sa0, sb0, sbu0, sa1, sb1, sbu1 = _load_initial_scales(
+    sa0, sb0, sbu0, sa1, sb1, sbu1 = _load_scale_pair(
         a_scale_ptr,
         w_scale_ptr,
         source_m,
         valid_m,
         scale_base,
+        0,
         K,
         N,
         STAGE1,
@@ -328,10 +342,19 @@ def _packed_large_product(
         row_layout,
     )
     gs0, us0 = _combine_scales(sa0, sb0, sbu0, STAGE1)
-    shared0.store(gl.amd.cdna4.buffer_load(a_ptr, a_offsets, valid_a[:, None], other=0))
-    pending_a = gl.amd.cdna4.buffer_load(
-        a_ptr, a_offsets + 128, valid_a[:, None], other=0
-    )
+    if STAGE1:
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            shared0, a_ptr, a_offsets, mask=valid_a[:, None], other=0
+        )
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(0)
+    else:
+        shared0.store(
+            gl.amd.cdna4.buffer_load(a_ptr, a_offsets, valid_a[:, None], other=0)
+        )
+        pending_a = gl.amd.cdna4.buffer_load(
+            a_ptr, a_offsets + 128, valid_a[:, None], other=0
+        )
     gl.barrier()
     a0 = shared0.slice(0, 16, 0).load(dot_a).to(gl.float8e4nv, bitcast=True)
     a1 = shared0.slice(16, 16, 0).load(dot_a).to(gl.float8e4nv, bitcast=True)
@@ -339,32 +362,63 @@ def _packed_large_product(
     # Statically unroll the two halves to retain V3's alternating activation
     # buffers and the next-weight/next-activation prefetch before each MFMA.
     for pair in range(K // 256 - 1):
-        for half in gl.static_range(2):
-            tile = pair * 2 + half
-            if half == 0:
-                current_shared, next_shared = shared0, shared1
-            else:
-                current_shared, next_shared = shared1, shared0
-            gate1, up1 = _load_weights(
-                weight_base, weight_offsets, tile + 1, K, N, STAGE1, USE_NT, dot_b
-            )
-            next_shared.store(pending_a)
-            pending_a = gl.amd.cdna4.buffer_load(
-                a_ptr, a_offsets + (tile + 2) * 128, valid_a[:, None], other=0
-            )
-            sa2, sb2, sbu2 = _load_scales(
+        if STAGE1:
+            next_scales = _load_scale_pair(
                 a_scale_ptr,
                 w_scale_ptr,
                 source_m,
                 valid_m,
                 scale_base,
-                tile + 2,
+                pair * 2 + 2,
                 K,
                 N,
                 STAGE1,
                 USE_NT,
                 row_layout,
             )
+        for half in gl.static_range(2):
+            tile = pair * 2 + half
+            if half == 0:
+                current_shared, next_shared = shared0, shared1
+            else:
+                current_shared, next_shared = shared1, shared0
+            if STAGE1:
+                gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                    next_shared,
+                    a_ptr,
+                    a_offsets + (tile + 1) * 128,
+                    mask=valid_a[:, None],
+                    other=0,
+                )
+                gl.amd.cdna4.async_copy.commit_group()
+            gate1, up1 = _load_weights(
+                weight_base, weight_offsets, tile + 1, K, N, STAGE1, USE_NT, dot_b
+            )
+            if not STAGE1:
+                next_shared.store(pending_a)
+                pending_a = gl.amd.cdna4.buffer_load(
+                    a_ptr, a_offsets + (tile + 2) * 128, valid_a[:, None], other=0
+                )
+            if STAGE1:
+                sa2, sb2, sbu2 = (
+                    next_scales[3 * half],
+                    next_scales[3 * half + 1],
+                    next_scales[3 * half + 2],
+                )
+            else:
+                sa2, sb2, sbu2 = _load_scales(
+                    a_scale_ptr,
+                    w_scale_ptr,
+                    source_m,
+                    valid_m,
+                    scale_base,
+                    tile + 2,
+                    K,
+                    N,
+                    STAGE1,
+                    USE_NT,
+                    row_layout,
+                )
             a0, a1, gate_accs, up_accs = _compute_tile(
                 current_shared,
                 next_shared,
@@ -389,7 +443,17 @@ def _packed_large_product(
     gate1, up1 = _load_weights(
         weight_base, weight_offsets, K // 128 - 1, K, N, STAGE1, USE_NT, dot_b
     )
-    shared1.store(pending_a)
+    if STAGE1:
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            shared1,
+            a_ptr,
+            a_offsets + (K - 128),
+            mask=valid_a[:, None],
+            other=0,
+        )
+        gl.amd.cdna4.async_copy.commit_group()
+    else:
+        shared1.store(pending_a)
     gs1, us1 = _combine_scales(sa1, sb1, sbu1, STAGE1)
     a0, a1, gate_accs, up_accs = _compute_tile(
         shared0,

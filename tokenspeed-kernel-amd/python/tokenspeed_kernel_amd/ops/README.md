@@ -3622,6 +3622,11 @@ compute units. The device-side padded route count identifies sparse routing
 and active tile count; the launcher supplies the device's CU count. Underfilled,
 dense, and larger batches advance columns within each expert tile.
 
+The packed-large gate/up projection loads neighboring activation and weight
+scales together. It copies activation tiles directly into two alternating LDS
+buffers and overlaps each copy with weight loads and matrix instructions.
+The existing tile transition waits for the copy before reading the next buffer.
+
 The small matrix schedule stages down-projection activations in 512-column
 shared-memory chunks, reusing each chunk for two 256-column weight tiles.
 This avoids overwriting shared memory between those weight tiles. The final
