@@ -2074,6 +2074,10 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
 ) -> tuple[torch.Tensor, ...]:
     """Fuse the hc=4 post-mapping, shifted input RMSNorm and next mixes.
 
+    All tensors must be contiguous and on one device. ``residual`` is
+    ``[T, 4, H]`` with H a positive multiple of 128 and fewer than 2**31
+    elements. Unsupported inputs raise ``ValueError``.
+
     Args:
         hidden_states: BF16 sublayer output ``[T, H]``.
         residual: BF16 residual streams before that sublayer ``[T, 4, H]``.
