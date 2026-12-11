@@ -59,6 +59,17 @@ every rank stops after the same round; a frontend that is gone (its input
 socket closed, which does not reconnect) stops the engine the same way. One
 rank is the same path with groups of one.
 
+`--cpu-collective-timeout-seconds` optionally bounds an active Rust CPU
+collective by one budget shared by all sends, frames and peer replies. The
+connection handshake keeps its separate deadline. Expiry shuts down the mesh
+and makes it unusable, so late frames cannot satisfy another operation; the
+rank reports failure and the launcher retires the engine. Set a budget that
+covers legitimate rank skew, including weight and memory operations. It is
+disabled by default. Frontend relay exchanges deliberately remain unbounded:
+a follower may wait while the owner is idle. Shutdown still interrupts them.
+This bounds CPU transport waits, not device kernels or Python model calls;
+external engine/control supervision remains necessary for those hangs.
+
 The launcher (`entrypoints/engine.py`) starts the ranks through
 `start_rust_host`, whatever the deployment: `ts serve` (SMG's gateway on its
 direct ZMQ lane, which binds the frontend sockets) and `ts serve --headless`
@@ -1574,10 +1585,10 @@ Without a pool the loop makes none of these calls.
 pages. The prefill peer counts queued and executing transfer jobs. A failure
 agreed by the replica first stops new work on every rank and reports `Failed`,
 which parks the request without releasing its resources. Every rank must
-retire its jobs before `Stopped` reaches the scheduler. Queued
-jobs for failed rooms are dropped; executing jobs finish or return from the
-synchronous transport call before retiring. Client cancellation keeps the
-request's source ownership until that retirement event. The retirement agreement
+retire its jobs before `Stopped` reaches the scheduler. Workers skip queued
+jobs for failed rooms and check cancellation before each native write call.
+An admitted page grid retains its source pages for the whole synchronous call.
+Client cancellation keeps the request's source ownership until retirement. The retirement agreement
 is needed only in rounds with a terminal status.
 
 **PD output completion.** A prefill's computed finish is not its client's
@@ -1606,7 +1617,7 @@ not transparently migrate an in-flight transfer to a replacement prefill peer.
 transfer as well as marking the request's output. A decode receiver sends a
 cancellation to every prefill target that could write its landing pages.
 Each target stops accepting work for the room and acknowledges only after
-its queued and executing writes retire. The receiver waits for every target,
+its queued and executing writes retire. The receiver waits for every target acknowledgment or the ACK deadline,
 then agrees retirement across its replica before reporting `Stopped` to the
 scheduler; `Failed` may already have ended the client request. Failure
 notifications and receive timeouts use the same fence:
@@ -1620,12 +1631,16 @@ polls and keep the pages until the retirement event and local forwards complete.
 
 The prefill control receiver handles cancellation even when no native request
 claimed the room or its scheduler is paused. Unclaimed rooms therefore need
-not wait for the bootstrap timeout after the decode request is cancelled. P
-and D must run versions supporting this cancellation protocol. If a target
-cannot acknowledge retirement, the receiver retains its pages and the drain
-remains pending; a transport failure alone cannot make those pages safe to
-reuse. Only the receive revocation described in *Subsystems in detail*
-releases them without the acknowledgment.
+not wait for the bootstrap timeout after Decode cancels.
+For an advertised receive, the first attempt to send `Cancel` starts an
+independent acknowledgment wait. Retries keep the same deadline. A rank can
+retire once all targets acknowledge or that wait expires. Replica agreement
+precedes `Stopped`, and remaining local forwards still precede page release.
+The timeout affects only that room; it never stops the engine or rotates
+another receive's shared registration. See the
+[retirement configuration](../configuration/pd-transport.md#failed-decode-receive-retirement).
+A timeout permits reuse without claiming that a missing remote writer stopped.
+
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
 room tombstone until that peer exits, since an arbitrarily late manifest must
@@ -1643,54 +1658,37 @@ attempt epoch to reject it. Bounded retention needs such a protocol guarantee
 (or a fail-closed admission policy), rather than assuming that a multiple of
 the bootstrap timeout rules out late messages.
 
-A native write error does not prove that its remote DMA stopped. The prefill
-peer marks that room uncertain and withholds cancellation acknowledgments even
-after its queued and executing calls return. Failure notices may still reach
-the receiver, but cannot release its pages. An uncertain room or an unreachable
-writer can therefore keep the receiver's drain pending indefinitely; stalled
-drains are logged periodically. A parked request also keeps operations that
-require a drained engine, such as cache flush, weight replacement and sleep
-with memory release, from completing. Recovery requires verified retirement
-of the writers or transport invalidation that makes further access to these
-registrations impossible; local forwards must also have completed before
-pages are released. A timeout can trigger diagnostics or recovery but cannot
-authorize page reuse.
+Prefill validates a page grid and checks cancellation once before handing
+the whole grid to Mooncake. Mooncake can submit further batches from that
+grid after Prefill observes cancellation. Later grids check cancellation
+at their own admission boundary. If Decode reuses its pages at the cancellation acknowledgment
+deadline, the remainder of an admitted grid may still write to those pages.
 
-**PD receive revocation.** A failed receive whose cancellation some target
-has still not acknowledged `waiting_timeout` after it failed, while its
-manifest names the current transfer engine, starts a revocation off the
-scheduling loop: the writer died, restarted at another control port, or has
-a write that may still land. The decode peer registers its cache under a
-fresh transfer engine and cache identity and makes it the one transfers use
-and registrations name; every receive attached to the replaced transport
-fails, whether it published a manifest or still waits for admission; then
-the cache is deregistered from the replaced engine. An RDMA NIC checks every
-incoming write against the destination's registration, and deregistration
-returns only once the NIC no longer uses it (this relies on the Mooncake
-library deregistering synchronously on every device), so after it succeeds
-no write through the replaced engine's keys lands: the receives whose
-manifests named that engine retire without acknowledgments. The fence, not
-the timeout, authorizes the reuse; the timeout only picks when to pay for
-it. If the deregistration fails, those receives keep waiting for
-acknowledgments and no longer trigger revocations of later engines, and
-since the replaced engine may still reach the cache, the cache is never
-released. Nor is it released while a revocation runs. Each room's
-cancellation, and its announcement under `deferred` decode allocation, names
-the cache identity its route registered, so a receive that failed before
-admission still reaches prefill under an identity it knows. Rooms that were
-still connecting, including those waiting for a registration acknowledgment,
-connect again under the fresh identity, registering it with their prefill
-ranks, and a failed receive never publishes its manifest later. The replaced
-engine stays alive for the peer's lifetime without the cache registered, so
-its session (host and RPC port) cannot be reused by a later engine that a
-revoked writer resolving its old session would reach. Only the `rdma`
-transport revokes; with others such receives stay pinned. Each outcome is
-logged as an event: `ts_decode_revocation_fenced`,
-`ts_decode_revocation_unfenced` (with the pinned rooms), or
-`ts_decode_revocation_not_started`; a release refused for an unfenced cache
-logs `ts_decode_release_refused_unfenced`. Each revocation costs every
-receive attached to that rank at that moment, which its replica peers fail
-too through the agreed transfer status, and one idle engine.
+The synchronous transport interface owns its submitted operations and retries
+until the call returns, including failure returns. Prefill keeps one work
+reference for each queued or executing job. Success and error release that
+reference; an error fails only the room. Prefill reports `Stopped` and sends
+cancellation acknowledgments only after all that room's jobs have returned.
+Returned errors do not add an indefinite wait or a destination-wide cooldown.
+A native call that has not returned still owns its source and can hold its
+worker; the Decode acknowledgment timeout is independent.
+
+The cache registration stays in place during request cancellation and timeout
+retirement. Normal memory release drains local work and deregisters the arena
+before unmapping it. Historical request timeouts cannot veto that release.
+Destination cache identity changes on ordinary sleep/resume continue to
+invalidate old sender handles.
+
+At rank shutdown, the host drains and joins the forward thread and drops the
+peer. The Python outbox holds a weak reference to the forward transport.
+Transfer workers finish admitted native calls, and layerwise workers can leave
+waits for producer steps or metadata that will no longer arrive. The host waits
+outside the GIL until the last transport owner has completed native teardown
+and released the sockets. Normal teardown destroys the engines before this
+wait completes. If native deregistration fails, the engine follows the shared
+Mooncake quarantine policy and the host reports that failure after the wait.
+Only then does it close the Python caches and communication groups and enter
+process exit. An HTTP-only EPD receiver has no native engine to wait for.
 
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint
@@ -1821,8 +1819,14 @@ with one exception on the prefill side: a room the decode node pre-allocated
 for before its request registered here, or one this rank failed first (an
 EPD embedding timeout), waits unclaimed; one still unclaimed after the
 bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
-are told it failed. A decode room whose KV lands without the request's first
-token fails: the first decode feeds on it.
+are told it failed.
+
+Each Decode receiver counts one success per expected Prefill rank. Replays
+from that rank cannot change pending metadata or replace a completed result
+awaiting the replica poll. The receiver keeps the first available token and
+optional metadata under the existing aggregation rules. Replica agreement
+continues to reduce transfer status; it does not add a sampling consistency
+check to the communication protocol.
 
 `pd::TransferStoppedEvent` retires the transfer of the parked request. Its
 resources still wait for any outstanding local forward results before release:
@@ -1987,6 +1991,16 @@ the backend receives that slot's readiness hook before its first decode.
 
 ## Startup process ownership
 
+The launcher owns each spawned rank while sending its launch arguments. The
+bootstrap socket send checks shutdown cancellation and a configurable
+`--bootstrap-send-timeout-seconds` budget (300 seconds by default). This bounds
+pipe backpressure, not model loading or readiness. Failure kills and reaps the
+partial rank before propagating to the owner of the earlier ranks.
+
+Bootstrap socket writes use the platform selector, including descriptors above
+the `select()` descriptor limit, while retaining cancellation and one total
+send deadline.
+
 The launcher starts every local rank before waiting for readiness, and
 watches their ready channels and process exits together. A rank that fails
 startup tells the launcher and exits; it does not finalize its interpreter,
@@ -2007,7 +2021,10 @@ can raise before the callback records a failure or requests shutdown.
 The headless readiness wait also stops once the launcher records a shutdown
 request. The launcher then supervises ranks using the grace period measured
 from the first request, including ranks blocked in startup with their ready
-pipe open.
+pipe open. Serving supervision watches all process sentinels together, so a
+failed rank does not wait behind a join for each healthy rank. Cleanup joins
+share a total budget across the owned ranks and do not restart an expired
+termination grace period.
 
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
@@ -2245,12 +2262,16 @@ KV arrival is measured separately.
 
 ## Recurrent-state materialization feedback
 
-The data plane retires replay for snapshot and abort slots before running
-the corresponding plan. Releases use the same forward queue and retire any
-remaining replay ahead of later plans. The control plane tracks retirement
-fences separately from scheduler cache operations. Peer export, cache clear
-and drain wait for replica completion, including releases queued after the
-last forward's results.
+Retained KDA and GDN histories use scheduler cache operations for retraction
+folds. The data plane records `StateCommitDone` after the fold, and peer
+exports wait on this acknowledgment for the affected State pages.
+
+For single-round GDN replay, the data plane retires snapshot and abort slots
+before running the corresponding plan. Releases use the same forward queue
+and retire any remaining replay ahead of later plans. The control plane
+tracks retirement fences separately from scheduler cache operations. Peer
+export, cache clear and drain wait for replica completion, including
+releases queued after the last forward's results.
 
 ### Sharded peer lookups during a forward
 

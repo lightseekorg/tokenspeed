@@ -1903,6 +1903,7 @@ pub struct KvTransferMetrics {
     timeouts: Metric,
     failures: Metric,
     retirement_errors: Metric,
+    decode_kv_timeout_releases: Metric,
 }
 
 impl KvTransferMetrics {
@@ -1971,6 +1972,12 @@ impl KvTransferMetrics {
                 "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
                 &["model_name", "app_key", "protocol", "stage", "rank"],
             ),
+            decode_kv_timeout_releases: Metric::counter(
+                exporter,
+                "tokenspeed:decode_kv_timeout_releases",
+                "Decode rooms released on timeout without a confirmed remote-write fence.",
+                &["model_name", "app_key", "protocol"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1993,6 +2000,12 @@ impl KvTransferMetrics {
             ],
             1.0,
         );
+    }
+
+    /// One timeout release decision, emitted by the decode replica's first member.
+    pub fn record_decode_kv_timeout_release(&self, protocol: &str) {
+        self.decode_kv_timeout_releases
+            .inc(&[&self.labels[0], &self.labels[1], protocol], 1.0);
     }
 
     /// One terminal handoff, emitted by the prefill replica's first member.

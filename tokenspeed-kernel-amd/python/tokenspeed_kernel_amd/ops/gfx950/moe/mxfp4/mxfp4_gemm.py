@@ -84,7 +84,7 @@ from tokenspeed_kernel_amd._extern import (
     shared_load_i32_masked,
     shared_store_i32_masked,
 )
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import gluon_moe_sorting
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n16_weight_offset,
@@ -723,8 +723,8 @@ def _stage1_issue_a(kt, xq_ptr, a_off, smem, A_VIA_LDS: gl.constexpr):
     otherwise it returns both 128-K MFMA operands, loaded into registers.
     """
     if A_VIA_LDS:
-        cdna4_async_copy.buffer_load_to_shared(smem, xq_ptr, a_off + kt * 128)
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(smem, xq_ptr, a_off + kt * 128)
+        gl.amd.cdna4.async_copy.commit_group()
         return ()
     else:
         a0 = gl.amd.cdna4.buffer_load(xq_ptr, a_off + kt * 128)
@@ -1063,7 +1063,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage1_gfx950(
             bufs_s += s
         if A_VIA_LDS:
             # Copies issued after step kt's may stay outstanding.
-            cdna4_async_copy.wait_group(min(PREFETCH, NUM_K - 1 - kt))
+            gl.amd.cdna4.async_copy.wait_group(min(PREFETCH, NUM_K - 1 - kt))
             stage = smem.index(kt % SLOTS)
             a0 = stage.slice(0, 64, 1).load(dot_a)
             a1 = stage.slice(64, 64, 1).load(dot_a)
@@ -1647,10 +1647,10 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
     # Stage the first blocks' rows.
     for s in gl.static_range(A_STAGES - 1):
         blk = gl.minimum(first + s, last - 1)
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             a_smem.index(s), iq_ptr, copy_off + blk * (BLOCK_M * I_PK)
         )
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
 
     one_l: gl.constexpr = gl.BlockedLayout([1], [64], [WARPS], [0])
     expert_now = _block_expert(
@@ -1679,13 +1679,13 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
         i = blk - first
         # Refill the slot the previous block read.
         nxt = gl.minimum(blk + A_STAGES - 1, last - 1)
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             a_smem.index((i + A_STAGES - 1) % A_STAGES),
             iq_ptr,
             copy_off + nxt * (BLOCK_M * I_PK),
         )
-        cdna4_async_copy.commit_group()
-        cdna4_async_copy.wait_group(A_STAGES - 1)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(A_STAGES - 1)
         stage = a_smem.index(i % A_STAGES)
         acc0 = gl.zeros((BLOCK_M, BN_HALF), gl.float32, mfma)
         acc1 = gl.zeros((BLOCK_M, BN_HALF), gl.float32, mfma)

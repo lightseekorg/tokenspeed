@@ -99,12 +99,17 @@ FP8 activations, packed row-major scales for groups of 32 channels, int64
 expert IDs, and FP32 routing weights. They are valid for the current layer
 until the next producer reuses the buffer.
 
-During V4.1 prefill, Mega-mHC writes both the BF16 router input and the
+During V4.1 prefill and decode, Mega-mHC writes both the BF16 router input and the
 quantized expert input. The latter goes directly into the activation and
 scale views. For ordinary learned routing, pass the weight and ID views to
 `moe_topk` as `out=(weights, ids)`. MegaGate fills them in the same order
 and with the same routing values as its allocating path. Replica dispatch
 can still remap the expert IDs before MegaMoE stages them.
+
+On all-decode steps the Ascend plan selects low-latency MegaMoE for up to
+4096 source rows per rank. Its native metadata holds 16 blocks of 256 rows.
+Larger batches use the regular kernel. A direct call requesting low latency
+above this bound raises before submitting collective work.
 
 For a synthetic V4.1 prefill benchmark, set
 `TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE=1`. Leave
@@ -112,6 +117,21 @@ For a synthetic V4.1 prefill benchmark, set
 live-row mask and the EP rank to MegaGate. The native random sampler writes
 distinct expert IDs and raw FP32 random weights into the same output views.
 Padding receives ID `-1` and weight zero. Use learned routing for accuracy.
+
+For text decode, fused learned routing reads the graph-refreshed request
+indices to mask filler rows. Under static replica placement, MegaGate maps
+each selected logical expert to this EP rank's preselected physical copy
+while writing the ID buffer. Load recording consumes these physical IDs.
+The mask and the one-replica counts are shared across the layers of each stage.
+
+For a native random decode benchmark, set
+`TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE=1` and leave
+`TOKENSPEED_MOE_ROUTING_SIMULATION` unset. The existing `uniform` simulated
+logits and native random routing generate different routes. With static
+replicas the native random gate emits logical IDs; a device kernel maps
+them in place before MegaMoE reads the buffer. With V4.1 DSpark the decode
+flag applies to target verification and draft proposal layers. Draft rows
+share their request's validity, determined by its cached anchor slot.
 
 ## Deferred route outputs
 
@@ -702,8 +722,13 @@ columns, the 192-row tile is preferred with up to 64 additional padded rows.
 Each expert's routes are spread across its tiles, with the live MMA width
 rounded up to 16 rows. The tile tables carry the expert and live width. Both
 GEMMs derive input rows from the region base and the tile index. Each cluster
-processes the nonempty capacities using the same shared arena and synchronizes
-before reusing its storage.
+processes the nonempty capacities using the same shared arena. Before a later
+pass can reuse that storage, the cluster finishes the current pass and each
+CTA invalidates its shared-memory pipeline and TMEM deallocation barriers.
+TMEM pointer retrieval, epilogue, and scheduler synchronization use
+`barrier_cta_sync` with explicit participating thread counts because only their
+assigned warps reach these barriers. This non-aligned primitive is supported in
+CUTLASS 4.8.0 and 4.9.0.
 
 The route counts are read on each CUDA Graph replay.
 FC1's expansion skips activation writes for padded dynamic rows and

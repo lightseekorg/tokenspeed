@@ -898,9 +898,10 @@ def packed_block_tables_from_forward_op(
     page indices, null hole = 0 preserved, ragged-row padding -1. No
     base-offset companion -- the cache path never compacts.
 
-    On NPU, upload the absolute pinned host tables directly for both extends
-    and decodes so neither path launches the Ascend compact-row expansion
-    kernel. Otherwise all groups ride one compact H2D copy and one kernel
+    On Ascend 950, decode uploads compact windows when the transfer savings
+    amortize expansion. Ascend uses the absolute upload for host mirrors and
+    small savings. Other Ascend devices always use the absolute upload.
+    In the compact path all groups ride one H2D copy and one kernel
     rebuilds them into one device storage; the returned per-group views share
     it, which is the precondition of the routers' one-launch fill of every
     group (``GroupTableStacks.fill``). Per-group uploads would fail its
@@ -1077,15 +1078,20 @@ def packed_block_tables_from_forward_op(
     if not packable:
         return PackedBlockTables(out, out_cpu)
     pin_memory = device.type in ("cuda", "npu")
-    if device.type == "npu":
-        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
-        # Upload the complete pinned host tables directly on Ascend to
-        # avoid _expand_block_table_rows_kernel on both prefill and decode.
-        packed = staged.to(device, non_blocking=True)
-    else:
+    from tokenspeed_kernel.ops.metadata import uses_compact_block_table_upload
+
+    if uses_compact_block_table_upload(
+        device,
+        host_tables=host_tables,
+        absolute_entries=total,
+        window_shapes=(arr.shape for _, arr, _, _, _ in packable),
+    ):
         packed = _expand_packed_windows(packable, total, device, pin_memory)
         if host_tables:
             staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+    else:
+        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+        packed = staged.to(device, non_blocking=True)
     if host_tables:
         for key, arr, columns, offset, _ in packable:
             shape = (arr.shape[0], columns)
