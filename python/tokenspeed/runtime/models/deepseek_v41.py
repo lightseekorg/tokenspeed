@@ -2954,23 +2954,18 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             normalized = None
-            write_with_q_norm = getattr(backend, "write_decode_swa_with_q_norm", None)
             if (
-                write_with_q_norm is not None
-                and mode.is_decode()
+                mode.is_decode()
                 and not fused_decode
                 and not canonical_attention
-                and current_platform().is_cdna4
-                and swa.is_cuda
-                and self.head_dim == 512
-                and self.rotary_emb.dim == 64
                 and rows.keep_rows is None
                 and query_gather is None
             ):
-                # This step's SWA rows are written in the q latent's norm
-                # launch, and the gfx950 attention rotates the query itself.
+                # Where the backend fuses them (gfx950), this step's SWA rows
+                # are written in the q latent's norm launch, and the attention
+                # rotates the query itself.
                 self.rotary_emb._prepare_cache(swa.device)
-                normalized = write_with_q_norm(
+                normalized = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
                     swa,
                     qr,

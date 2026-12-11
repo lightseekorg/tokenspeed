@@ -2624,6 +2624,26 @@ def rmsnorm_quantize_fp8_group32_swa_scatter(
     norm_weight,
     norm_eps,
 ):
+    """Normalize and quantize the q latent, and write the decode SWA rows, in one launch.
+
+    Programs (r, 0) run the row of triton_rmsnorm_fp8_group32_ue8m0 and
+    programs (t, 1) the row of swa_rope_scatter's kernel (without out), each
+    bit for bit. The SWA rows are normalized, rotated, quantized and written
+    into swa_cache in place.
+
+    Args:
+        values, weight, eps, scale_layout, return_normalized: As the x,
+            weight, eps, scale_layout and return_normalized of
+            triton_rmsnorm_fp8_group32_ue8m0.
+        swa, swa_positions, swa_cos_sin_cache, swa_cache, slots, cache_format,
+        norm_weight, norm_eps: As the values, positions, cos_sin_cache, cache,
+            slots, cache_format, norm_weight and norm_eps of swa_rope_scatter;
+            one BF16 [512] SWA row for each row of values.
+
+    Returns:
+        The normalized BF16 rows (or None), the E4M3 codes and the scales, as
+        triton_rmsnorm_fp8_group32_ue8m0 returns them.
+    """
     normalized, quantized, scales, rows, scale_stride = (
         quantization_triton.rmsnorm_fp8_group32_buffers(
             values, weight, eps, scale_layout, return_normalized
