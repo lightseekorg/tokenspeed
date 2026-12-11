@@ -190,13 +190,27 @@ def _gather_block_logits(
     width,
     BLOCKS: tl.constexpr,
 ):
-    # Compact a query row's selected blocks: block slot s of the row (a block
-    # id of logits, -1 for padding) fills out[s * 8 : s * 8 + 8] with that
-    # block's 8 logits. A padding block or a column at or past the row's visible
-    # length (capped at width) stores -inf. Slots at or past num_blocks are
-    # neither read nor written. out is [queries, num_blocks * 8] FP32 and is
-    # fully overwritten. live[query] receives the columns of the row that can
-    # be finite: 8 for each of the lens[query] selected blocks.
+    """Compact each query row's selected blocks into out.
+
+    Program (q, p) handles block slots p * BLOCKS onward of row q. Block slot s
+    of the row (a block id of logits, -1 for padding) fills
+    out[q, s * 8 : s * 8 + 8] with that block's 8 logits. A padding block, or a
+    column at or past the row's visible length (capped at width), stores -inf.
+    Slots at or past num_blocks are neither read nor written.
+
+    Args:
+        logits: FP32 scores, [queries, width].
+        blocks: Selected block ids, [queries, num_blocks] int32.
+        visible: Visible key count of each row, [queries].
+        lens: Selected blocks of each row, [queries].
+        out: FP32 destination, [queries, num_blocks * 8], fully overwritten.
+        live: Int32 destination, [queries]; row q receives the columns that
+            can be finite, 8 for each of its lens[q] selected blocks.
+        logits_stride, blocks_stride, out_stride: Row strides, in elements.
+        num_blocks: Block slots of a row.
+        width: Columns of a logits row.
+        BLOCKS: Block slots a program handles.
+    """
     query = tl.program_id(0).to(tl.int64)
     if tl.program_id(1) == 0:
         selected = tl.minimum(tl.load(lens + query).to(tl.int32), num_blocks)
