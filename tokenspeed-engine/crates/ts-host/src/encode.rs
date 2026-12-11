@@ -76,6 +76,7 @@ struct Settings {
     cpu_collective_timeout: Option<Duration>,
     frontend: Option<FrontendDial>,
     bootstrap_port: Option<u16>,
+    http_rvq: bool,
     sender: SenderConfig,
     config: EncodeConfig,
     metrics_enabled: bool,
@@ -125,6 +126,11 @@ impl Settings {
                 None => None,
             },
             bootstrap_port: get("bootstrap_port")?.extract()?,
+            http_rvq: settings
+                .getattr_opt("http_rvq")?
+                .map(|mode| mode.extract::<bool>())
+                .transpose()?
+                .unwrap_or(false),
             sender: SenderConfig {
                 peer: PeerConfig {
                     library: get("library")?.extract::<String>()?.into(),
@@ -154,6 +160,54 @@ impl Settings {
             tp_ranks,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_encoder_settings_select_mooncake() {
+    use pyo3::types::PyModule;
+
+    Python::initialize();
+    Python::attach(|py| {
+        let source = c"
+ring_slots = 2
+ring_slot_bytes = 4096
+ring_base = 4096
+ring_deepstack_base = 0
+rank = 0
+tp_ranks = [0]
+attn_tp_rank = 0
+collective_bind_host = '127.0.0.1'
+cpu_collective_timeout_seconds = None
+handshake_address = None
+bootstrap_port = None
+library = 'libtokenspeed_transfer_engine.so'
+local_ip = '127.0.0.1'
+protocol = 'ascend_direct'
+ib_device = ''
+bootstrap_url = 'http://127.0.0.1:18000/route'
+bootstrap_timeout_s = 30.0
+transfer_workers = 1
+max_batch_tokens = 1024
+max_batch_items = 8
+metrics_enabled = False
+metrics_prometheus_dir = None
+metrics_relay_endpoint = None
+metrics_model_name = 'model'
+metrics_app_key = 'app'
+";
+        let module =
+            PyModule::from_code(py, source, c"legacy_encoder.py", c"legacy_encoder").unwrap();
+        let legacy = Settings::from_python(module.as_any()).unwrap();
+        assert_eq!(legacy.cpu_collective_timeout, None);
+        assert!(!legacy.http_rvq);
+        assert_eq!(legacy.sender.peer.protocol, "ascend_direct");
+
+        module.setattr("http_rvq", true).unwrap();
+        assert!(Settings::from_python(module.as_any()).unwrap().http_rvq);
+        module.setattr("http_rvq", "invalid").unwrap();
+        assert!(Settings::from_python(module.as_any()).is_err());
+    });
 }
 
 /// Serve an encode rank built by `bootstrap` (an `EncodeBootstrap`) until
@@ -191,7 +245,11 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
             settings.tp_rank,
         ))
     });
-    let sender = Sender::start_with_metrics(settings.sender, transfer_metrics)?;
+    let sender = if settings.http_rvq {
+        Sender::start_http_rvq(settings.sender, transfer_metrics)?
+    } else {
+        Sender::start_with_metrics(settings.sender, transfer_metrics)?
+    };
 
     let listener = Listener::bind(&settings.collective_bind_host)?;
     let port = listener.port()?;
@@ -412,6 +470,16 @@ impl EncodeDataPlane for PythonEncodePlane {
 
     fn release(&mut self, admissions: &[u64]) -> Result<(), DataPlaneError> {
         self.queue(Op::Release(admissions.to_vec()))
+    }
+
+    fn rvq_bytes(&mut self, slot: usize, nbytes: usize) -> Result<Bytes, DataPlaneError> {
+        Python::attach(|py| {
+            self.plane
+                .call_method1(py, "rvq_bytes", (slot, nbytes))
+                .and_then(|body| body.extract::<Vec<u8>>(py))
+                .map(Bytes::from)
+                .map_err(|error| DataPlaneError(describe(py, &error)))
+        })
     }
 
     fn encoded(&mut self) -> Result<Vec<(u64, Result<EncodedRows, String>)>, DataPlaneError> {

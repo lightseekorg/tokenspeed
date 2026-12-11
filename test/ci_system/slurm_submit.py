@@ -991,16 +991,22 @@ def queued_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
     return states
 
 
+def read_task_result(directory: Path) -> tuple[dict, str] | None:
+    try:
+        result = json.loads((directory / "result.json").read_text())
+        exit_code = (directory / "exit-code").read_text().strip()
+    except (OSError, ValueError):
+        return None
+    return result, exit_code
+
+
 def task_state(
     submission: Submission, state: dict[str, str], run_root: Path
 ) -> dict[str, str]:
     if submission.slot is None:
         return state
-    directory = run_root / submission.job_id / str(submission.slot)
-    try:
-        result = json.loads((directory / "result.json").read_text())
-        exit_code = (directory / "exit-code").read_text().strip()
-    except (OSError, ValueError):
+    task_result = read_task_result(run_root / submission.job_id / str(submission.slot))
+    if task_result is None:
         if state["state"] not in TERMINAL_STATES:
             return state
         return {
@@ -1009,6 +1015,7 @@ def task_state(
             "exit_code": "",
             "reason": f"Allocation {state['state']}; task result or exit code missing",
         }
+    result, exit_code = task_result
     # A sibling's failure must not overwrite this task's own result. The exit
     # code is recorded after waiting for earlier slots, so progress may lag.
     return {
@@ -1143,7 +1150,8 @@ def write_report(
     run_root: Path,
     report_dir: Path,
     source_pr: str | None = None,
-) -> None:
+) -> bool:
+    """Write task results and return whether every required task passed."""
     report_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     summary = [
@@ -1229,6 +1237,10 @@ def write_report(
     if details:
         summary.extend(["", "## Details", "", *details])
     (report_dir / "summary.md").write_text("\n".join(summary) + "\n")
+    return all(
+        submission.optional or row["state"] == "COMPLETED"
+        for submission, row in zip(submissions, rows)
+    )
 
 
 def wait_all(
@@ -1280,9 +1292,24 @@ def wait_all(
             if len(states) == len(job_ids):
                 break
             time.sleep(2)
-        write_report(submissions, states, run_root, report_dir, source_pr)
-        return all(item.get("state") == "COMPLETED" for item in states.values()) and (
-            len(states) == len(job_ids)
+        # Shared result files may become visible after accounting is terminal.
+        pending = [
+            run_root / submission.job_id / str(submission.slot)
+            for submission in submissions
+            if submission.slot is not None
+            and not submission.optional
+            and states.get(submission.job_id, {}).get("state") == "COMPLETED"
+        ]
+        for attempt in range(31):
+            pending = [path for path in pending if read_task_result(path) is None]
+            if not pending or attempt == 30:
+                break
+            time.sleep(2)
+        report_ok = write_report(submissions, states, run_root, report_dir, source_pr)
+        return (
+            report_ok
+            and all(item.get("state") == "COMPLETED" for item in states.values())
+            and len(states) == len(job_ids)
         )
     finally:
         for signum, handler in previous_handlers.items():

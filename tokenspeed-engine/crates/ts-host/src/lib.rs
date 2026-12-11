@@ -971,13 +971,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                                 &metrics.labels.app_key,
                             ))
                         });
-                let peers = pd::start(
-                    py,
-                    bootstrap.getattr("transfer_peer")?,
-                    bootstrap.getattr("epd_receive")?,
-                    outbox.get(),
-                    transfer_metrics,
-                )?;
+                let peers = pd::start(py, &bootstrap, outbox.get(), transfer_metrics)?;
                 let role = peers.role;
                 let mut config = HostConfig::from_python(
                     &python_config,
@@ -1396,6 +1390,7 @@ fn cache_event_protocol() -> String {
 /// The rank's native control loop and its single scheduler implementation.
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
+    module.add("epd_http_rvq_v1", true)?;
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
     module.add_function(wrap_pyfunction!(

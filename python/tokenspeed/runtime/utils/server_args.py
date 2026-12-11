@@ -816,8 +816,6 @@ class ServerArgs:
     # of their pages, reserved from the KV cache budget; see the flag's help.
     enable_qsa_prefill_bf16_scratch: bool = False
     enable_ple_hot_cache: bool = False
-    # Pack Qwen4-Exp target and draft cache fields into one physical plane.
-    qwen4_exp_flat_kv: bool = True
     sampling_backend: str | None = None
     # Random stream of the non-greedy rows of the FlashInfer sampling backends:
     # "batch" keys flashinfer's Philox stream by the batch row, so a request's
@@ -4413,8 +4411,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_cache_dtype,
             choices=["auto", "bfloat16", "fp8", "fp8_e4m3", "mxfp8", "nvfp4"],
-            help='Data type for kv cache storage. "auto" and "bfloat16" store BF16 '
-            'rows (fp16 activations convert on write). "fp8" is an alias for '
+            help='Data type for attention KV storage. "auto" defaults to BF16 and '
+            'selects FP8 E4M3 when the checkpoint declares FP8 KV. "fp8" is an alias for '
             '"fp8_e4m3" (unit scale, or the checkpoint\'s per-tensor KV-cache '
             'scales where the model loads them). "mxfp8" stores '
             "block-scaled fp8-e4m3 (one UE8M0 scale per 32 head_dim elements) and "
@@ -5582,17 +5580,6 @@ class ServerArgs:
             "Requires PLE offloading and a supported table format and CUDA kernel. "
             "Small lookups and CUDA graphs use regular host gather. "
             "TOKENSPEED_PLE_HOST_CACHE_SLOTS must be a power of two greater than one.",
-        )
-        parser.add_argument(
-            "--qwen4-exp-flat-kv",
-            action=argparse.BooleanOptionalAction,
-            dest="qwen4_exp_flat_kv",
-            default=ServerArgs.qwen4_exp_flat_kv,
-            help="Qwen4-Exp target/draft KV, recurrent, PLE and QSA caches share "
-            "one plane per pipeline stage by default. Full-history block IDs "
-            "translate to contiguous atom pages. State and recent windows use "
-            "explicit strides. Requires uniform per-view KV heads and excludes MXFP8 KV. "
-            "Use --no-qwen4-exp-flat-kv for the plane-based layout.",
         )
         parser.add_argument(
             "--sampling-backend",

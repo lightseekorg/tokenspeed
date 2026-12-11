@@ -70,6 +70,12 @@ Rust callers updating from 0.1 must include a fallback match arm. The minor
 version change keeps this source incompatibility out of ordinary 0.1 updates;
 the engine wire schema and Python wheel versioning are unchanged.
 
+Malformed engine output closes the client with `StreamError::Protocol`. It
+ends active streams and pending/queued controls, and is retained for
+`wait_closed()` subscribers. Dropping an undecodable reply could otherwise
+leave a control operation owning its turn indefinitely. Rebuild the failed
+engine group before attaching a new client.
+
 `crates/ts-wire/tests/fixtures/` holds messages written by the Python encoder.
 `cargo test` decodes each one, compares it field by field with the values the
 generator used, and re-encodes it byte for byte;
