@@ -4675,11 +4675,12 @@ whole row once.
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for HC4
 Qwen4-style streams (registered for H2048 / H2560 and R256 / R320) at every
-row count. Decode batches (1 to 256 rows, i.e. 64 requests with three
-speculative tokens, as far as the down launch stays within 640 workgroups:
-256 rows at H2048 / R256, 192 at H2560 / R320)
-run as two Gluon launches: a split-K down projection and an up projection
-whose epilogue applies the gate. Larger batches run the down projection as a
+row count. Decode batches run as two Gluon launches: a split-K down projection
+and an up projection whose epilogue applies the gate. A batch takes this path
+when it has at most 256 rows and its down launch has at most 640 workgroups.
+The row maximum is 256 rows at H2048 / R256 and 192 rows at H2560 / R320.
+256 rows are 64 requests with three speculative tokens each.
+Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
 fuses the up projection with the gated branch sum so the `[rows, 4 * H]` gate
 never reaches memory.
