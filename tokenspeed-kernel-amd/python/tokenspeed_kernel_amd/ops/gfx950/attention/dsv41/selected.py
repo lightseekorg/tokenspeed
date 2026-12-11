@@ -773,6 +773,62 @@ def _split_state(part_stats, part_count, rows, heads, num_heads, mask, active):
     return split_max, split_sum
 
 
+@gluon.jit
+def _merge_splits(
+    part_stats,
+    part_count,
+    part_acc,
+    part_row_sum,
+    token_idx,
+    num_splits,
+    heads,
+    num_heads,
+    sink,
+    active,
+    dim_base,
+    HEAD_DIM: gl.constexpr,
+    DIM_BLOCK: gl.constexpr,
+    WIDTH: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """(total weight, weighted sum [BLOCK_H, DIM_BLOCK]) of up to WIDTH splits."""
+    stat_layout: gl.constexpr = gl.SliceLayout(2, LAYOUT)
+    valid_head = heads < num_heads
+    splits = gl.arange(0, WIDTH, layout=gl.SliceLayout(1, stat_layout))
+    valid = (splits < num_splits)[:, None] & valid_head[None, :]
+    rows = token_idx * num_splits + splits
+    split_max, split_sum = _split_state(
+        part_stats, part_count, rows, heads, num_heads, valid, active
+    )
+    split_dims = dim_base + gl.arange(
+        0, DIM_BLOCK, layout=gl.SliceLayout(0, gl.SliceLayout(1, LAYOUT))
+    )
+    if active:
+        values = gl.load(
+            part_acc
+            + (rows[:, None, None].to(tl.int64) * num_heads + heads[None, :, None])
+            * HEAD_DIM
+            + split_dims[None, None, :],
+            mask=valid[:, :, None],
+            other=0.0,
+        )
+    else:
+        values = gl.load(
+            part_row_sum
+            + rows[:, None, None].to(tl.int64) * HEAD_DIM
+            + split_dims[None, None, :]
+            + heads[None, :, None] * 0,
+            mask=valid[:, :, None],
+            other=0.0,
+        )
+    frame = gl.maximum(gl.max(split_max, axis=0), sink)
+    frame = gl.where(frame > -float("inf"), frame, 0.0)
+    weight = gl.exp(split_max - frame[None, :])
+    total = gl.exp(sink - frame) + gl.sum(split_sum * weight, axis=0)
+    merged = gl.sum(values * weight[:, :, None], axis=0)
+    return total, merged
+
+
 @gluon.jit(launch_metadata=_selected_attention_reduce_metadata)
 def gluon_dsv41_selected_attention_reduce_gfx950(
     part_stats,
@@ -801,10 +857,11 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     adding the sink once.
 
     Zero-query heads use frame 0, weight ``count`` and value ``row_sum`` for
-    every split, which is exactly their all-zero-score softmax state. Splits
-    are merged four at a time so their loads are in flight together.
+    every split, which is exactly their all-zero-score softmax state. All
+    splits merge in one pass, so their loads are in flight together; the
+    pass is the narrowest of MAX_SPLITS, MAX_SPLITS / 2 and MAX_SPLITS / 4
+    splits that holds them, picked at run time (no per-batch constexpr).
     """
-    CHUNK: gl.constexpr = 4
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 4], [1, 64 // (DIM_BLOCK // 4), DIM_BLOCK // 4], [1, 4, 1], [2, 1, 0]
     )
@@ -822,60 +879,64 @@ def gluon_dsv41_selected_attention_reduce_gfx950(
     )
     active = ((active_bits >> (group_idx % HEAD_GROUPS)) & 1) != 0
     sink = gl.load(attn_sink + heads, mask=valid_head, other=0.0).to(gl.float32)
-    splits = gl.arange(0, MAX_SPLITS, layout=gl.SliceLayout(1, stat_layout))
-    split_max, _ = _split_state(
-        part_stats,
-        part_count,
-        token_idx * num_splits + splits,
-        heads,
-        num_heads,
-        (splits < num_splits)[:, None] & valid_head[None, :],
-        active,
-    )
-    frame = gl.maximum(gl.max(split_max, axis=0), sink)
-    frame = gl.where(frame > -float("inf"), frame, 0.0)
-    total = gl.exp(sink - frame)
-    merged = gl.zeros([BLOCK_H, DIM_BLOCK], dtype=gl.float32, layout=out_layout)
     out_heads = group_idx * BLOCK_H + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(1, out_layout)
     )
     dims = dim_base + gl.arange(0, DIM_BLOCK, layout=gl.SliceLayout(0, out_layout))
-    chunk = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, stat_layout))
-    chunk_dims = dim_base + gl.arange(
-        0, DIM_BLOCK, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout))
-    )
-    for start in gl.static_range(0, MAX_SPLITS, CHUNK):
-        if start < num_splits:
-            split = start + chunk
-            valid = (split < num_splits)[:, None] & valid_head[None, :]
-            rows = token_idx * num_splits + split
-            chunk_max, chunk_sum = _split_state(
-                part_stats, part_count, rows, heads, num_heads, valid, active
-            )
-            weight = gl.exp(chunk_max - frame[None, :])
-            total += gl.sum(chunk_sum * weight, axis=0)
-            if active:
-                values = gl.load(
-                    part_acc
-                    + (
-                        rows[:, None, None].to(tl.int64) * num_heads
-                        + heads[None, :, None]
-                    )
-                    * HEAD_DIM
-                    + chunk_dims[None, None, :],
-                    mask=valid[:, :, None],
-                    other=0.0,
-                )
-            else:
-                values = gl.load(
-                    part_row_sum
-                    + rows[:, None, None].to(tl.int64) * HEAD_DIM
-                    + chunk_dims[None, None, :]
-                    + heads[None, :, None] * 0,
-                    mask=valid[:, :, None],
-                    other=0.0,
-                )
-            merged += gl.sum(values * weight[:, :, None], axis=0)
+    if num_splits > MAX_SPLITS // 2:
+        total, merged = _merge_splits(
+            part_stats,
+            part_count,
+            part_acc,
+            part_row_sum,
+            token_idx,
+            num_splits,
+            heads,
+            num_heads,
+            sink,
+            active,
+            dim_base,
+            HEAD_DIM,
+            DIM_BLOCK,
+            MAX_SPLITS,
+            layout,
+        )
+    elif num_splits > MAX_SPLITS // 4:
+        total, merged = _merge_splits(
+            part_stats,
+            part_count,
+            part_acc,
+            part_row_sum,
+            token_idx,
+            num_splits,
+            heads,
+            num_heads,
+            sink,
+            active,
+            dim_base,
+            HEAD_DIM,
+            DIM_BLOCK,
+            MAX_SPLITS // 2,
+            layout,
+        )
+    else:
+        total, merged = _merge_splits(
+            part_stats,
+            part_count,
+            part_acc,
+            part_row_sum,
+            token_idx,
+            num_splits,
+            heads,
+            num_heads,
+            sink,
+            active,
+            dim_base,
+            HEAD_DIM,
+            DIM_BLOCK,
+            MAX_SPLITS // 4,
+            layout,
+        )
     scale = gl.convert_layout(
         gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
     )
