@@ -451,7 +451,12 @@ def _packed_large_product(
         value = gl.convert_layout(value, store_layout).to(gl.bfloat16)
     rows = pid_m * 64 + gl.arange(0, 64, gl.SliceLayout(1, store_layout))
     cols = pid_n * 128 + gl.arange(0, 128, gl.SliceLayout(0, store_layout))
-    ids = gl.load(sorted_ids_ptr + rows, rows < em, other=num_tokens)
+    if not STAGE1 and not USE_NT and K == 512 and N == 4096 and pid_m * 64 + 64 <= em:
+        # A full storage tile gives each output wave a vector load of its 16 IDs.
+        # Expert padding is still excluded by the token sentinel below.
+        ids = gl.load(sorted_ids_ptr + rows)
+    else:
+        ids = gl.load(sorted_ids_ptr + rows, rows < em, other=num_tokens)
     token = ids & 0xFFFFFF
     valid = token < num_tokens
     if STAGE1:

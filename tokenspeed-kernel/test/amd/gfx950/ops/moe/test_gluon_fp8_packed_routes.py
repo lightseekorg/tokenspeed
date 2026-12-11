@@ -571,3 +571,70 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
             "w13_weight_scale_inv",
             "w2_weight_scale_inv",
         }
+
+
+@pytest.mark.parametrize("route_rows", [65, 127])
+def test_packed_large_stage2_partial_route_storage(route_rows: int) -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_large import (
+        gluon_fp8_packed_large_stage2_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+    from utils import assert_no_triton_compile
+
+    tokens, topk, input_dim, output_dim = 128, 8, 512, 4096
+    activations = torch.ones(
+        (tokens * topk, input_dim), device="cuda", dtype=torch.bfloat16
+    ).to(torch.float8_e4m3fn)
+    weights = torch.ones(
+        (1, output_dim, input_dim), device="cuda", dtype=torch.bfloat16
+    ).to(torch.float8_e4m3fn)
+    packed_weights = pack_fp8_weight_n16k32(weights)
+    activation_scales = torch.full(
+        (tokens * topk, input_dim // 128), 0.125, device="cuda", dtype=torch.float32
+    )
+    weight_scales = torch.full(
+        (1, output_dim // 128, input_dim // 128),
+        0.0625,
+        device="cuda",
+        dtype=torch.float32,
+    )
+    token_ids = torch.arange(route_rows, device="cuda", dtype=torch.int32)
+    route_weights = ((token_ids % 16 + 1) / 16.0).to(torch.float32)
+    experts = torch.zeros(2, device="cuda", dtype=torch.int32)
+    expected = torch.zeros((tokens, output_dim), device="cuda", dtype=torch.bfloat16)
+    # The only nonzero contribution per token is 512 * 0.125 * 0.0625 * weight.
+    expected[:route_rows].copy_((4.0 * route_weights)[:, None].expand(-1, output_dim))
+
+    def run(storage_rows: int) -> torch.Tensor:
+        ids = torch.full((storage_rows,), tokens, device="cuda", dtype=torch.int32)
+        ids[:route_rows].copy_(token_ids)
+        scales = torch.zeros(storage_rows, device="cuda", dtype=torch.float32)
+        scales[:route_rows].copy_(route_weights)
+        valid = torch.tensor([storage_rows], device="cuda", dtype=torch.int32)
+        output = torch.zeros_like(expected)
+        gluon_fp8_packed_large_stage2_gfx950[(2 * (output_dim // 128),)](
+            activations.view(torch.uint8),
+            activation_scales,
+            packed_weights.view(torch.uint8),
+            weight_scales,
+            output,
+            ids,
+            experts,
+            scales,
+            valid,
+            tokens,
+            storage_rows,
+            K=input_dim,
+            N=output_dim,
+            TOPK=topk,
+            USE_NT=False,
+            num_warps=4,
+            num_stages=1,
+        )
+        return output
+
+    torch.testing.assert_close(run(128), expected, rtol=0, atol=0)
+    with assert_no_triton_compile(gluon_fp8_packed_large_stage2_gfx950):
+        torch.testing.assert_close(run(route_rows), expected, rtol=0, atol=0)

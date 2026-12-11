@@ -3565,6 +3565,9 @@ The row count and padded route capacity remain runtime kernel arguments.
 The temporal-cache large down projection rounds the route-weighted tile to
 BF16 before changing its lane layout. This halves the shared-memory tile used
 for the exchange and keeps the same packed BF16 atomic accumulation.
+For the 512-by-4096 projection, a full route-storage tile also gives each
+output wave a vector load of its route IDs. Partial storage tiles use masked
+loads, and the existing sentinel check excludes padded output rows.
 
 ### gfx950 block-FP8 expert dequantization
 
