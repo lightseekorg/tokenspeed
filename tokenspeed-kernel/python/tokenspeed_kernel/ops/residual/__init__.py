@@ -1158,7 +1158,22 @@ def _try_prepared_mhc_shifted_post_pre_norm(
     norm_weight: _torch.Tensor,
     norm_eps: float,
 ) -> tuple[_torch.Tensor, ...] | None:
-    """Run a shifted join kernel that reads ``prepare_mhc_shifted_weight``."""
+    """Run a shifted join kernel that reads ``prepare_mhc_shifted_weight``.
+
+    Args:
+        mode: The registered op, either "mhc_shifted_post_pre_norm" or
+            "mhc_shifted_post_pre_norm_quantize_fp8".
+        x, residual, pre, post, comb, weight, scale, base, rms_eps, hc_eps,
+        sinkhorn_iters, norm_weight, norm_eps: As in
+            ``try_mhc_shifted_post_pre_norm``, with ``weight`` the prepared
+            BF16 terms.
+
+    Returns:
+        The selected kernel's tuple of outputs, as documented for the public
+        function of the mode, or None when a tensor has an unsupported shape,
+        dtype, device or layout, ``sinkhorn_iters`` is below 1, or no kernel
+        serves the inputs.
+    """
     if x.ndim != 2:
         return None
     tokens, hidden = x.shape
