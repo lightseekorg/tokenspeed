@@ -27,8 +27,9 @@ Serves checkpoints whose experts quantize activations to MXFP4 at runtime
 Pipeline (all launches on the caller's stream, no host synchronization):
 
 1. ``..._prep`` quantizes the BF16 tokens to MXFP4. For decode-sized route
-   sets (up to ``_DECODE_MAX_ROUTES``) one extra program groups the routes
-   by expert; larger sets use ``gluon_moe_sorting`` before it.
+   sets (up to ``_GROUPED_MAX_ROUTES``) one extra program groups the routes
+   by expert; for larger sets extra programs count chunks of routes per
+   expert and ``..._sort`` then places the routes into expert blocks.
 2. ``..._stage1`` gathers each block's tokens, runs the gate/up GEMM, applies
    ``SiLU(gate) * up`` and requantizes the intermediate to MXFP4 in
    sorted-route order; one extra program splits the blocks into the down
@@ -36,6 +37,11 @@ Pipeline (all launches on the caller's stream, no host synchronization):
 3. ``..._stage2`` runs the down GEMM and writes BF16 per-route outputs.
 4. ``..._combine`` reduces each token's routes in FP32 top-k slot order;
    with ``do_finalize=False`` the per-route outputs are returned instead.
+   After the chunked sort, with the chunked (not the persistent) stage 2,
+   the finalize keeps the per-route outputs in the sort's compact route
+   order (each block's routes on consecutive rows) and the combine finds
+   each route's row through the sort's route map; returned (deferred)
+   outputs stay in token order.
 
 Decode route sets run ``..._decode_stage2``: one program per (expert group,
 N tile) first issues the loads of its weight fragments over the whole K, so
@@ -53,7 +59,11 @@ largest sets). When their BF16 route outputs outgrow the Infinity Cache,
 stage 2 and the combine alternate over column slices of the output so the
 combine reads them back from the cache. From 128 routes an expert, stage 2 is
 ``..._stage2_persistent``: ranges of route blocks per program, an expert's
-W2 held in registers across them. Every schedule produces the same bits.
+W2 held in registers across them. The block stages stream W2 non-temporally
+(each program reads its W2 columns once), and W13 too while experts average
+at most half a route block (``_STREAM_S1_MAX_BLOCK_FILL``); with more, the
+blocks of an expert re-read its W13 from L2. Every schedule produces the
+same bits.
 
 An optional shared expert runs in the same launches as one more expert
 that every token routes to (its blocks lead the sorted order), and the
@@ -85,7 +95,6 @@ from tokenspeed_kernel_amd._extern import (
     shared_store_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import gluon_moe_sorting
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n16_weight_offset,
     _n32_scale_offset,
@@ -101,7 +110,8 @@ _MXFP4_BLOCK = gl.constexpr(32)
 _NUM_XCDS = 8
 # Route sets up to this size are grouped by expert in one program of the
 # quantization launch, in 16-route panels for the decode stages or in route
-# blocks for the block stages; larger sets run gluon_moe_sorting first.
+# blocks for the block stages; larger sets run the chunked sort
+# (gluon_mxfp4_a4w4_moe_apply_sort_gfx950) after it.
 _GROUPED_MAX_ROUTES = 8192
 # Route sets up to this size take the decode stages. They also beat the
 # block stages on small prefill chunks; from about 1024 tokens the block
@@ -109,6 +119,11 @@ _GROUPED_MAX_ROUTES = 8192
 _DECODE_MAX_ROUTES = 8192
 # Waves of the quantization launch (and of its route grouping program).
 _PREP_WARPS = 4
+# Larger route sets are sorted in this many chunks of consecutive routes:
+# the quantization launch counts each chunk's routes per expert, and one
+# sort launch, a program a chunk, places them
+# (gluon_mxfp4_a4w4_moe_apply_sort_gfx950).
+_SORT_CHUNKS = gl.constexpr(64)
 # Rows of the decode stages' route tiles, and the height of the expert
 # panels the grouping lays the routes out in.
 _DECODE_TILE = gl.constexpr(16)
@@ -311,6 +326,18 @@ def _route_row(ids, M, TOP_K: gl.constexpr, HAS_SHARED: gl.constexpr):
         return gl.where(slot == TOP_K, M * TOP_K + tok, tok * TOP_K + slot)
     else:
         return tok * TOP_K + slot
+
+
+@gluon.jit
+def _sorted_route_rows(ids, rows, block_row, M, TOP_K: gl.constexpr):
+    """Per-route output rows of route ids ``ids`` at offsets ``rows`` from
+    the first row of a sorted block whose first compact row is
+    ``block_row``: routed rows take the compact order of the chunked sort
+    (``gluon_mxfp4_a4w4_moe_apply_sort_gfx950``), shared-expert rows
+    (slot ``TOP_K``) row ``M * TOP_K + token`` as in ``_route_row``. Padding
+    rows are never stored."""
+    tok = ids & 0xFFFFFF
+    return gl.where((ids >> 24) == TOP_K, M * TOP_K + tok, block_row + rows)
 
 
 @gluon.jit
@@ -561,19 +588,236 @@ def _quantize_rows_program(
     return rows, cols
 
 
+@gluon.jit
+def _count_chunk_routes_program(
+    topk_ids_ptr,
+    chunk_counts_ptr,
+    chunk,
+    chunk_routes,
+    num_routes,
+    E: gl.constexpr,
+    EXPERT_PAD: gl.constexpr,
+):
+    """Count the routes of chunk ``chunk`` (routes ``[chunk * chunk_routes,
+    (chunk + 1) * chunk_routes)``) per expert into row ``chunk`` of
+    ``chunk_counts`` (``[_SORT_CHUNKS, E]``); ids outside ``[0, E)`` are not
+    counted."""
+    W: gl.constexpr = gl.num_warps()
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [W], [0])
+    lane = gl.arange(0, 64 * W, layout=layout)
+    first = chunk * chunk_routes
+    end = gl.minimum(first + chunk_routes, num_routes)
+    counts = gl.zeros([EXPERT_PAD], gl.int32, layout=layout)
+    for start in range(first, end, 64 * W):
+        route = start + lane
+        expert = gl.load(topk_ids_ptr + route, mask=route < end, other=-1).to(gl.int32)
+        valid = (route < end) & (expert >= 0) & (expert < E)
+        counts += gl.histogram(
+            gl.where(valid, expert, 0), EXPERT_PAD, mask=valid, layout=layout
+        ).to(gl.int32)
+    expert = gl.arange(0, EXPERT_PAD, layout=layout)
+    gl.store(chunk_counts_ptr + chunk * E + expert, counts, mask=expert < E)
+
+
+def _sort_launch_metadata(grid, kernel, args):
+    routes = args["num_routes"]
+    # Top-k ids in, one sorted row per route out, plus the chunk counts
+    # every program reads.
+    return {
+        "name": kernel.name,
+        "bytes": routes * 8 + grid[0] * _SORT_CHUNKS.value * args["E"] * 4,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_sort_launch_metadata,
+    do_not_specialize=("M", "num_routes", "chunk_routes"),
+)
+def gluon_mxfp4_a4w4_moe_apply_sort_gfx950(
+    topk_ids_ptr,
+    chunk_counts_ptr,
+    sorted_ids_ptr,
+    sorted_expert_ids_ptr,
+    num_valid_ids_ptr,
+    route_rows_ptr,
+    block_rows_ptr,
+    M,
+    num_routes,
+    chunk_routes,
+    E: gl.constexpr,
+    TOP_K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    EXPERT_PAD: gl.constexpr,
+):
+    """Sort the routes into ``BLOCK_M``-row expert blocks, a program a chunk.
+
+    Writes the block stages' sorted layout from the per-chunk expert
+    counts of the quantization launch (``_count_chunk_routes_program``):
+    each expert's routes take ``ceil(count / BLOCK_M) * BLOCK_M``
+    consecutive rows of ``sorted_ids`` (``(slot << 24) | token``, padding
+    rows ``(TOP_K << 24) | M``), ``sorted_expert_ids[b]`` is the expert of
+    block ``b`` and ``num_valid_ids[0]`` the row count. Every program reads
+    all chunk counts to find where each expert's rows start and where its
+    own chunk's routes of that expert go, after the earlier chunks'; it then
+    places its routes, ranked by LDS atomics, and writes the block experts
+    and padding of the experts ``e`` with ``e % _SORT_CHUNKS`` equal to its
+    chunk. Routes of one expert keep chunk order; within a chunk their order
+    depends on the atomics' arrival, but every route row is computed on its
+    own and the combine sums in top-k slot order, so the results do not.
+
+    The routes' compact order (the sorted order without padding rows) also
+    numbers the rows of the sorted per-route outputs (``_sorted_route_rows``):
+    ``route_rows[token * TOP_K + slot]`` is a route's compact row (-1 for
+    ids outside ``[0, E)``) and ``block_rows[b]`` that of block ``b``'s
+    first row; a block's routes take consecutive compact rows.
+    """
+    W: gl.constexpr = gl.num_warps()
+    C: gl.constexpr = _SORT_CHUNKS
+    TILE: gl.constexpr = 64
+    OWN: gl.constexpr = _next_power_of_2((E + C - 1) // C)
+    chunk = gl.program_id(0)
+    # LDS (a power-of-two allocation): [0, EXPERT_PAD) this chunk's next
+    # row per expert, then 64 spare counters invalid routes bump; [2, 3) *
+    # EXPERT_PAD the experts' first rows; [3, 4) * EXPERT_PAD their route
+    # counts; [4, 5) * EXPERT_PAD their first compact row minus their first
+    # row.
+    lds = gl.allocate_shared_memory(
+        gl.int32, [8 * EXPERT_PAD], gl.SwizzledSharedLayout(1, 1, 1, [0])
+    )
+    tile_l: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [W, 1], [1, 0])
+    vec_l: gl.constexpr = gl.BlockedLayout([1], [64], [W], [0])
+    q = gl.arange(0, C, gl.SliceLayout(1, tile_l))
+    row_start = 0
+    compact_start = 0
+    # Every count tile's loads go out before the first is reduced.
+    tiles = ()
+    for t in gl.static_range((E + TILE - 1) // TILE):
+        te = t * TILE + gl.arange(0, TILE, gl.SliceLayout(0, tile_l))
+        tiles += (
+            gl.load(
+                chunk_counts_ptr + q[:, None] * E + te[None, :],
+                mask=(te < E)[None, :],
+                other=0,
+            ),
+        )
+    for t in gl.static_range((E + TILE - 1) // TILE):
+        counts = tiles[t]
+        # Scans need a plain blocked layout.
+        e = t * TILE + gl.arange(0, TILE, vec_l)
+        total = gl.convert_layout(gl.sum(counts, 0), vec_l)
+        before = gl.convert_layout(
+            gl.sum(gl.where((q < chunk)[:, None], counts, 0), 0), vec_l
+        )
+        rows = (total + BLOCK_M - 1) // BLOCK_M * BLOCK_M
+        start = row_start + gl.cumsum(rows, 0) - rows
+        row_start += gl.sum(rows, 0)
+        compact = compact_start + gl.cumsum(total, 0) - total
+        compact_start += gl.sum(total, 0)
+        live = (e < E).to(gl.int32)
+        shared_store_i32_masked(_lds_address(lds), e, start + before, live)
+        shared_store_i32_masked(_lds_address(lds), 2 * EXPERT_PAD + e, start, live)
+        shared_store_i32_masked(_lds_address(lds), 3 * EXPERT_PAD + e, total, live)
+        shared_store_i32_masked(
+            _lds_address(lds), 4 * EXPERT_PAD + e, compact - start, live
+        )
+    if chunk == 0:
+        gl.store(num_valid_ids_ptr, row_start)
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [W], [0])
+    lane = gl.arange(0, 64 * W, layout=layout)
+    shared_store_i32_masked(
+        _lds_address(lds),
+        EXPERT_PAD + lane % 64,
+        lane * 0,
+        (lane < 64).to(gl.int32),
+    )
+    gl.barrier()
+
+    # This program's experts chunk + k * C: their padding rows and block
+    # experts.
+    k = gl.arange(0, OWN, gl.SliceLayout(1, tile_l))
+    e_own = chunk + k * C
+    own = e_own < E
+    first_row = shared_load_i32_masked(
+        _lds_address(lds), 2 * EXPERT_PAD + e_own, own.to(gl.int32)
+    )
+    count = shared_load_i32_masked(
+        _lds_address(lds), 3 * EXPERT_PAD + e_own, own.to(gl.int32)
+    )
+    to_compact = shared_load_i32_masked(
+        _lds_address(lds), 4 * EXPERT_PAD + e_own, own.to(gl.int32)
+    )
+    rows = (count + BLOCK_M - 1) // BLOCK_M * BLOCK_M
+    j = gl.arange(0, BLOCK_M, gl.SliceLayout(0, tile_l))
+    gl.store(
+        sorted_ids_ptr + (first_row + count)[:, None] + j[None, :],
+        gl.full([OWN, BLOCK_M], (TOP_K << 24), gl.int32, tile_l) | M,
+        mask=own[:, None] & (count[:, None] + j[None, :] < rows[:, None]),
+    )
+    blocks = rows // BLOCK_M
+    b = gl.arange(0, 64, gl.SliceLayout(0, tile_l))
+    for b0 in range(0, gl.max(blocks, 0), 64):
+        block = (first_row // BLOCK_M)[:, None] + b0 + b[None, :]
+        in_expert = own[:, None] & (b0 + b[None, :] < blocks[:, None])
+        gl.store(
+            sorted_expert_ids_ptr + block,
+            gl.zeros([OWN, 64], gl.int32, tile_l) + e_own[:, None],
+            mask=in_expert,
+        )
+        gl.store(
+            block_rows_ptr + block,
+            block * BLOCK_M + to_compact[:, None],
+            mask=in_expert,
+        )
+
+    first = chunk * chunk_routes
+    end = gl.minimum(first + chunk_routes, num_routes)
+    # Each step's IDs load one step ahead, before the step's LDS atomics.
+    expert_next = gl.load(
+        topk_ids_ptr + first + lane, mask=first + lane < end, other=-1
+    ).to(gl.int32)
+    for base in range(first, end, 64 * W):
+        route = base + lane
+        expert = expert_next
+        expert_next = gl.load(
+            topk_ids_ptr + route + 64 * W, mask=route + 64 * W < end, other=-1
+        ).to(gl.int32)
+        valid = (route < end) & (expert >= 0) & (expert < E)
+        # Invalid lanes spread over the spare counters: on one address their
+        # atomics would serialize.
+        slot = gl.where(valid, expert, EXPERT_PAD + lane % 64)
+        row = _lds_increment(lds, slot)
+        gl.store(
+            sorted_ids_ptr + row,
+            ((route % TOP_K) << 24) | (route // TOP_K),
+            mask=valid,
+        )
+        delta = shared_load_i32_masked(
+            _lds_address(lds), 4 * EXPERT_PAD + slot, valid.to(gl.int32)
+        )
+        gl.store(
+            route_rows_ptr + route,
+            gl.where(valid, row + delta, -1),
+            mask=route < end,
+        )
+
+
 def _prep_launch_metadata(grid, kernel, args):
     m = args["M"]
     k = args["K"]
     # BF16 rows in, E2M1 rows and scales out; grouping reads the top-k IDs
-    # and writes one sorted row per route.
-    routes = m * args["TOP_K"] if args["GROUP_ROUTES"] else 0
+    # and writes one sorted row per route, chunk counting only reads them.
+    routes = m * args["TOP_K"]
+    route_bytes = routes * 8 if args["GROUP_ROUTES"] else 0
+    route_bytes += routes * 4 if args["SORT_CHUNKS"] else 0
     return {
         "name": kernel.name,
-        "bytes": m * k * 2 + m * (k // 2 + k // 32) + routes * 8,
+        "bytes": m * k * 2 + m * (k // 2 + k // 32) + route_bytes,
     }
 
 
-@gluon.jit(launch_metadata=_prep_launch_metadata, do_not_specialize=("M",))
+@gluon.jit(
+    launch_metadata=_prep_launch_metadata, do_not_specialize=("M", "chunk_routes")
+)
 def gluon_mxfp4_a4w4_moe_apply_prep_gfx950(
     x_ptr,
     xq_ptr,
@@ -585,12 +829,15 @@ def gluon_mxfp4_a4w4_moe_apply_prep_gfx950(
     groups_ptr,
     num_groups_ptr,
     route_out_ptr,
+    chunk_counts_ptr,
     M,
     stride_xm,
+    chunk_routes,
     K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_K: gl.constexpr,
     GROUP_ROUTES: gl.constexpr,
+    SORT_CHUNKS: gl.constexpr,
     ZERO_DROPPED: gl.constexpr,
     E: gl.constexpr,
     TOP_K: gl.constexpr,
@@ -607,9 +854,27 @@ def gluon_mxfp4_a4w4_moe_apply_prep_gfx950(
     output is defined. With ``GROUP_ROUTES`` the last program instead groups
     the routes by expert into ``PANEL``-row panels
     (``_group_routes_one_program``, with its block-sort view when
-    ``BLOCK_VIEW``), saving the stages a sorting launch.
+    ``BLOCK_VIEW``), saving the stages a sorting launch. With
+    ``SORT_CHUNKS`` (larger route sets) the first ``SORT_CHUNKS`` programs
+    count chunks of ``chunk_routes`` routes per expert
+    (``_count_chunk_routes_program``) for
+    ``gluon_mxfp4_a4w4_moe_apply_sort_gfx950``.
     """
+    gl.static_assert(not (GROUP_ROUTES and SORT_CHUNKS > 0))
     pid = gl.program_id(0)
+    if SORT_CHUNKS > 0:
+        if pid < SORT_CHUNKS:
+            _count_chunk_routes_program(
+                topk_ids_ptr,
+                chunk_counts_ptr,
+                pid,
+                chunk_routes,
+                M * TOP_K,
+                E,
+                EXPERT_PAD,
+            )
+            return
+        pid -= SORT_CHUNKS
     if GROUP_ROUTES:
         if pid == gl.num_programs(0) - 1:
             _group_routes_one_program(
@@ -1328,6 +1593,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
     sorted_ids_ptr,
     chunks_ptr,
     num_chunks_ptr,
+    block_rows_ptr,
     route_out_ptr,
     M,
     n_start,
@@ -1342,6 +1608,8 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
     CHUNK_BLOCKS: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     HAS_SHARED: gl.constexpr,
+    SORTED_OUT: gl.constexpr,
+    W2_CACHE: gl.constexpr,
 ):
     """Down GEMM for one chunk of an expert's route blocks
     (``_chunk_blocks_one_program``); writes BF16 per-route outputs.
@@ -1400,10 +1668,14 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
     for kt in gl.static_range(NUM_KI):
         b_mask = (bk + kt * 64 < I_PK)[:, None]
         b0w = gl.amd.cdna4.buffer_load(
-            w_expert, b_off + kt * 1024, mask=b_mask, other=0
+            w_expert, b_off + kt * 1024, mask=b_mask, other=0, cache=W2_CACHE
         )
         b1w = gl.amd.cdna4.buffer_load(
-            w_expert, b_off + (16 * I_PK + kt * 1024), mask=b_mask, other=0
+            w_expert,
+            b_off + (16 * I_PK + kt * 1024),
+            mask=b_mask,
+            other=0,
+            cache=W2_CACHE,
         )
         if kt % 2 == 0:
             words = gl.amd.cdna4.buffer_load(ws_words, bs_off + kt // 2 * 64)
@@ -1434,6 +1706,12 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
     num_tiles = gl.sum((t_live & ((first_ids & 0xFFFFFF) < M)).to(gl.int32), 0)
 
     row0 = b0 * SORT_BLOCK
+    # An expert's routes take consecutive compact rows over its blocks.
+    chunk_row = 0
+    if SORTED_OUT:
+        chunk_row = gl.load(
+            block_rows_ptr + gl.maximum(b0 - shared_rows // SORT_BLOCK, 0)
+        )
     for tile in range(0, num_tiles):
         a_bufs, ids = _stage2_load_chunk_tile(
             row0 + tile * 16,
@@ -1472,7 +1750,16 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_gfx950(
         )
         out = gl.convert_layout(acc.to(gl.bfloat16), store_l)
         sid = gl.convert_layout(ids, gl.SliceLayout(1, store_l))
-        route = _route_row(sid, M, TOP_K, HAS_SHARED)
+        if SORTED_OUT:
+            route = _sorted_route_rows(
+                sid,
+                tile * 16 + gl.arange(0, 16, gl.SliceLayout(1, store_l)),
+                chunk_row,
+                M,
+                TOP_K,
+            )
+        else:
+            route = _route_row(sid, M, TOP_K, HAS_SHARED)
         scn = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, store_l))
         gl.store(
             route_out_ptr + route[:, None].to(gl.int64) * N_CHUNK + scn[None, :],
@@ -1579,6 +1866,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
     WARPS_N: gl.constexpr,
     A_STAGES: gl.constexpr,
     HAS_SHARED: gl.constexpr,
+    W2_CACHE: gl.constexpr,
 ):
     """Stage 2 over a range of route blocks per program.
 
@@ -1659,7 +1947,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
     w_expert, ws_words = _stage2_weights(
         w_ptr, ws_ptr, shared_w_ptr, shared_ws_ptr, expert_now, E, H, I, HAS_SHARED
     )
-    bs = _stage2_load_b(w_expert, ws_words, b_off, bs_off, I_PK, NK, "")
+    bs = _stage2_load_b(w_expert, ws_words, b_off, bs_off, I_PK, NK, W2_CACHE)
     # Per-block scales, route ids and experts load two blocks ahead, after
     # the stores of the block before: vmcnt retires in issue order, so
     # waiting for them never waits for the latest stores.
@@ -1741,7 +2029,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
             w_expert, ws_words = _stage2_weights(
                 w_ptr, ws_ptr, shared_w_ptr, shared_ws_ptr, expert, E, H, I, HAS_SHARED
             )
-            bs = _stage2_load_b(w_expert, ws_words, b_off, bs_off, I_PK, NK, "")
+            bs = _stage2_load_b(w_expert, ws_words, b_off, bs_off, I_PK, NK, W2_CACHE)
             expert_now = expert
 
 
@@ -2297,6 +2585,7 @@ def gluon_mxfp4_a4w4_moe_apply_combine_gfx950(
     route_out_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
+    route_rows_ptr,
     out_ptr,
     M,
     n_start,
@@ -2307,6 +2596,7 @@ def gluon_mxfp4_a4w4_moe_apply_combine_gfx950(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     HAS_SHARED: gl.constexpr,
+    SORTED_OUT: gl.constexpr,
 ):
     """Sum each token's BF16 route outputs in FP32 top-k slot order.
 
@@ -2317,6 +2607,9 @@ def gluon_mxfp4_a4w4_moe_apply_combine_gfx950(
     finalize reproduces this one bit for bit) and round to BF16; with
     ``HAS_SHARED`` the shared expert's BF16 row is then added in FP32 and
     the sum rounded again, as the separate ``routed + shared`` addition does.
+    With ``SORTED_OUT`` the routed rows are in the chunked sort's compact
+    order: ``route_rows[token * TOP_K + slot]`` gives each route's row (-1
+    when it was never computed).
     """
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 8], [1, 64], [gl.num_warps(), 1], [1, 0]
@@ -2327,12 +2620,17 @@ def gluon_mxfp4_a4w4_moe_apply_combine_gfx950(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, layout)
     for slot in gl.static_range(TOP_K):
         route = rows * TOP_K + slot
-        expert = gl.load(topk_ids_ptr + route, mask=row_mask, other=-1)
         weight = gl.load(topk_weights_ptr + route, mask=row_mask, other=0.0)
-        # Routes to experts outside [0, E) were never computed: they add 0.
-        live = row_mask & (expert >= 0) & (expert < E)
+        if SORTED_OUT:
+            out_row = gl.load(route_rows_ptr + route, mask=row_mask, other=-1)
+            live = out_row >= 0
+        else:
+            out_row = route
+            expert = gl.load(topk_ids_ptr + route, mask=row_mask, other=-1)
+            # Routes to experts outside [0, E) were never computed: they add 0.
+            live = row_mask & (expert >= 0) & (expert < E)
         vals = gl.load(
-            route_out_ptr + route[:, None].to(gl.int64) * N_CHUNK + cols[None, :],
+            route_out_ptr + out_row[:, None].to(gl.int64) * N_CHUNK + cols[None, :],
             mask=live[:, None],
             other=0.0,
         )
@@ -2386,6 +2684,10 @@ class _A4W4Config:
     s2_persistent: bool
     s2_programs_per_cu: int
     s2_a_stages: int
+    # Cache modifiers of the stage-1 W13 and stage-2 W2 fragment loads
+    # (``_stage1_load_b_fragments``).
+    s1_weight_cache: str
+    s2_weight_cache: str
 
 
 # Larger blocks share activations across N tiles and weights across the
@@ -2408,8 +2710,12 @@ class _A4W4Config:
 # routers (uniform routing ties or favors 128 rows), and 64-row chunks lose
 # as well.
 _CONFIGS = {
-    32: _A4W4Config(32, 64, 1, 4, True, 1, 512, 1, 4, 128, _NUM_XCDS, False, 0, 0),
-    64: _A4W4Config(64, 128, 1, 4, True, 2, 512, 1, 4, 128, _NUM_XCDS, False, 0, 0),
+    32: _A4W4Config(
+        32, 64, 1, 4, True, 1, 512, 1, 4, 128, _NUM_XCDS, False, 0, 0, "", ".cg"
+    ),
+    64: _A4W4Config(
+        64, 128, 1, 4, True, 2, 512, 1, 4, 128, _NUM_XCDS, False, 0, 0, "", ".cg"
+    ),
 }
 # From _PERSISTENT_S2_ROUTES_PER_EXPERT, where the persistent stage 2 does
 # not serve the width, 512-row chunks cut the W2 re-reads: Qwen3.8 shapes
@@ -2439,6 +2745,16 @@ def _persistent_s2_block_n(inter: int) -> int | None:
     return block_n
 
 
+# While experts average at most half a route block, the block stage 1
+# streams W13 non-temporally (``.cg``): most experts then have one block and
+# nothing re-reads their weights, and the hint keeps the stream at the full
+# HBM rate (GLM-5.3-Flash TP4 at 1024 tokens: 124 -> 117 us). With more
+# blocks an expert (real routers give a few experts tens of blocks) the
+# blocks re-read its weights from L2, which the hint would evict: up to
+# 1.3x slower at 2-4 blocks, and slower already at an average of 0.9 (TP8
+# at 1024 tokens, TP4 at 2048).
+_STREAM_S1_MAX_BLOCK_FILL = 0.5
+
 # The block stages take 64-route blocks from this many routes per expert
 # times I: a taller block halves the re-reads of its expert's weights, which
 # grow with I, against more padding rows (the 32-route blocks win to 48
@@ -2458,11 +2774,20 @@ def _block_m(num_routes: int, num_experts: int, inter: int) -> int:
 def _select_config(num_routes: int, num_experts: int, inter: int) -> _A4W4Config:
     """Pick the block-tiled launch shape for a route set and intermediate
     width ``I``: the route-block height (``_block_m``), the stage-1 tile
-    width ``I`` allows, then for the largest sets the persistent stage 2 or,
-    where ``I`` has no persistent tile, longer down-GEMM chunks."""
-    if _block_m(num_routes, num_experts, inter) == 32:
-        return _CONFIGS[32]
-    cfg = _CONFIGS[64] if inter % _CONFIGS[64].s1_block_n == 0 else _NARROW_CONFIG_64
+    width ``I`` allows and its weight stream, then for the largest sets the
+    persistent stage 2 or, where ``I`` has no persistent tile, longer
+    down-GEMM chunks."""
+    block_m = _block_m(num_routes, num_experts, inter)
+    if block_m == 32:
+        cfg = _CONFIGS[32]
+    elif inter % _CONFIGS[64].s1_block_n == 0:
+        cfg = _CONFIGS[64]
+    else:
+        cfg = _NARROW_CONFIG_64
+    if num_routes <= _STREAM_S1_MAX_BLOCK_FILL * block_m * num_experts:
+        cfg = dataclasses.replace(cfg, s1_weight_cache=".cg")
+    if block_m == 32:
+        return cfg
     if num_routes < _PERSISTENT_S2_ROUTES_PER_EXPERT * num_experts:
         return cfg
     s2_block_n = _persistent_s2_block_n(inter)
@@ -2766,7 +3091,7 @@ class _MoEShape:
 @dataclass(frozen=True)
 class _SortedRoutes:
     """Quantized tokens and their routes sorted into expert blocks, the
-    block stages' input (``gluon_moe_sorting``'s contract)."""
+    block stages' input."""
 
     xq: torch.Tensor
     xs: torch.Tensor
@@ -2774,6 +3099,10 @@ class _SortedRoutes:
     sorted_expert_ids: torch.Tensor
     num_valid_ids: torch.Tensor
     padded_rows: int
+    # The chunked sort's compact route order: each route's row and each
+    # block's first row; None for the one-program grouping.
+    route_rows: torch.Tensor | None
+    block_rows: torch.Tensor | None
 
 
 @dataclass(frozen=True)
@@ -2803,6 +3132,8 @@ class _BlockStage1Output:
     num_chunks: torch.Tensor
     cfg: _A4W4Config
     num_blocks: int
+    route_rows: torch.Tensor | None
+    block_rows: torch.Tensor | None
 
 
 def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
@@ -2871,6 +3202,13 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         raise ValueError("A4W4 MoE weights do not match the activation width")
     if shared is not None:
         _check_shared_expert(shared, hidden, inter)
+    # The stages gather MXFP4 token rows through buffer loads, whose byte
+    # offsets are 32-bit; route ids hold the token in 24 bits.
+    if num_tokens >= 1 << 24 or num_tokens * hidden // 2 >= 1 << 31:
+        raise ValueError(
+            "A4W4 MoE token rows too large for 32-bit gather offsets: "
+            f"{num_tokens} tokens of width {hidden}"
+        )
     device = x.device
     shape = _MoEShape(
         num_tokens=num_tokens,
@@ -2928,16 +3266,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     else:
         if routing is None:
             sorted_routes = _run_sorted_prep(
-                x,
-                topk_ids,
-                topk_weights,
-                route_out,
-                # The sort only checks and returns an output buffer: lend it
-                # the head of the route outputs rather than allocate one.
-                route_out[:num_tokens] if out is None else out,
-                shape,
-                panel,
-                not do_finalize,
+                x, topk_ids, route_out, shape, panel, not do_finalize
             )
         else:
             sorted_routes = _SortedRoutes(
@@ -2947,6 +3276,8 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
                 sorted_expert_ids=routing.panel_experts,
                 num_valid_ids=routing.num_valid_ids,
                 padded_rows=routing.padded_rows,
+                route_rows=None,
+                block_rows=None,
             )
         stage1 = _run_block_stage1(
             sorted_routes,
@@ -2959,11 +3290,21 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         )
     stage2_weights = (w2, w2_scale, shared_weights[2], shared_weights[3])
     if not do_finalize:
-        _run_stage2(stage1, stage2_weights, route_out, 0, shape)
+        _run_stage2(stage1, stage2_weights, route_out, 0, shape, None)
         return route_out, topk_weights, None
+    # With the chunked stage 2 the finalize keeps the chunked sort's routes
+    # in their compact order: each chunk's outputs then leave as consecutive
+    # rows rather than scattered over the token order (2-4% faster at
+    # 2048-3072 tokens). The persistent stage 2 measured no faster that way
+    # and keeps the token order.
+    route_rows = (
+        stage1.route_rows
+        if isinstance(stage1, _BlockStage1Output) and not stage1.cfg.s2_persistent
+        else None
+    )
     for n_start in range(0, hidden, n_chunk):
-        _run_stage2(stage1, stage2_weights, route_out, n_start, shape)
-        _run_combine(route_out, topk_weights, topk_ids, out, n_start, shape)
+        _run_stage2(stage1, stage2_weights, route_out, n_start, shape, route_rows)
+        _run_combine(route_out, topk_weights, topk_ids, route_rows, out, n_start, shape)
     return out
 
 
@@ -2991,12 +3332,16 @@ def _run_grouped_prep(
         routing.groups,
         routing.num_groups,
         route_out,
+        # Chunk counting is off (SORT_CHUNKS=0): unused.
+        routing.num_groups,
         num_tokens,
         x.stride(0),
+        0,
         K=hidden,
         BLOCK_M=_QUANT_BLOCK_M,
         BLOCK_K=_QUANT_BLOCK_K,
         GROUP_ROUTES=True,
+        SORT_CHUNKS=0,
         ZERO_DROPPED=zero_dropped,
         E=shape.num_experts,
         TOP_K=shape.top_k,
@@ -3014,41 +3359,41 @@ def _run_grouped_prep(
 def _run_sorted_prep(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
     route_out: torch.Tensor,
-    sort_out: torch.Tensor,
     shape: _MoEShape,
     block_m: int,
     zero_dropped: bool,
 ) -> _SortedRoutes:
-    """Sort the routes with ``gluon_moe_sorting`` and quantize the tokens.
-
-    ``sort_out`` is a ``[M, H]`` BF16 buffer lent to the sort, which only
-    checks it.
-    """
+    """Quantize the tokens and sort the routes into ``block_m``-row expert
+    blocks: the quantization launch also counts ``_SORT_CHUNKS`` chunks of
+    routes per expert, then ``gluon_mxfp4_a4w4_moe_apply_sort_gfx950`` places
+    them."""
     num_tokens, hidden = x.shape
     device = x.device
-    # The sort sees the routed routes only; the shared expert's blocks lead
-    # them unsorted (one row per token, see _route_block).
-    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = gluon_moe_sorting(
-        topk_ids.to(torch.int32).contiguous(),
-        topk_weights,
-        shape.num_experts,
-        hidden,
-        x.dtype,
-        block_m,
-        use_minimum_route_chunks=False,
-        runtime_rows=False,
-        deterministic_order=False,
-        out=sort_out,
+    num_routes = shape.num_routes
+    num_experts = shape.num_experts
+    # Each routed expert pads its routes to whole blocks.
+    padded_rows = num_routes + min(num_experts, num_routes) * (block_m - 1)
+    sorted_ids = torch.empty((padded_rows,), dtype=torch.int32, device=device)
+    sorted_expert_ids = torch.empty(
+        (triton.cdiv(padded_rows, block_m),), dtype=torch.int32, device=device
     )
+    num_valid_ids = torch.empty((1,), dtype=torch.int32, device=device)
+    route_rows = torch.empty((num_routes,), dtype=torch.int32, device=device)
+    block_rows = torch.empty_like(sorted_expert_ids)
+    chunk_counts = torch.empty(
+        (_SORT_CHUNKS.value, num_experts), dtype=torch.int32, device=device
+    )
+    # Whole 256-route steps of the counting and placing programs.
+    chunk_routes = triton.cdiv(triton.cdiv(num_routes, _SORT_CHUNKS.value), 256) * 256
+    expert_pad = max(64, triton.next_power_of_2(num_experts))
     xq = torch.empty((num_tokens, hidden // 2), dtype=torch.uint8, device=device)
     xs = torch.empty((num_tokens, hidden // 32), dtype=torch.uint8, device=device)
     quant_programs = triton.cdiv(num_tokens, _QUANT_BLOCK_M) * (
         hidden // _QUANT_BLOCK_K
     )
-    # Without the grouping the sort arguments are unused placeholders.
-    gluon_mxfp4_a4w4_moe_apply_prep_gfx950[(quant_programs,)](
+    # Without the grouping its arguments are unused placeholders.
+    gluon_mxfp4_a4w4_moe_apply_prep_gfx950[(_SORT_CHUNKS.value + quant_programs,)](
         x,
         xq,
         xs,
@@ -3059,20 +3404,41 @@ def _run_sorted_prep(
         sorted_ids,
         num_valid_ids,
         route_out,
+        chunk_counts,
         num_tokens,
         x.stride(0),
+        chunk_routes,
         K=hidden,
         BLOCK_M=_QUANT_BLOCK_M,
         BLOCK_K=_QUANT_BLOCK_K,
         GROUP_ROUTES=False,
+        SORT_CHUNKS=_SORT_CHUNKS.value,
         ZERO_DROPPED=zero_dropped,
-        E=shape.num_experts,
+        E=num_experts,
         TOP_K=shape.top_k,
         PANEL=block_m,
         ROUTE_BLOCK=64 * _PREP_WARPS,
-        EXPERT_PAD=max(64, triton.next_power_of_2(shape.num_experts)),
+        EXPERT_PAD=expert_pad,
         # Grouping is off (GROUP_ROUTES=False): unused.
         BLOCK_VIEW=False,
+        num_warps=_PREP_WARPS,
+        **extern_compile_options(),
+    )
+    gluon_mxfp4_a4w4_moe_apply_sort_gfx950[(_SORT_CHUNKS.value,)](
+        topk_ids,
+        chunk_counts,
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        route_rows,
+        block_rows,
+        num_tokens,
+        num_routes,
+        chunk_routes,
+        E=num_experts,
+        TOP_K=shape.top_k,
+        BLOCK_M=block_m,
+        EXPERT_PAD=expert_pad,
         num_warps=_PREP_WARPS,
         **extern_compile_options(),
     )
@@ -3082,7 +3448,9 @@ def _run_sorted_prep(
         sorted_ids=sorted_ids,
         sorted_expert_ids=sorted_expert_ids,
         num_valid_ids=num_valid_ids,
-        padded_rows=int(sorted_ids.shape[0]),
+        padded_rows=padded_rows,
+        route_rows=route_rows,
+        block_rows=block_rows,
     )
 
 
@@ -3204,6 +3572,13 @@ def _run_block_stage1(
     )
     total_rows = shared_rows + routes.padded_rows
     num_blocks = triton.cdiv(total_rows, cfg.block_m)
+    # Stage 2 reads the intermediate rows through buffer loads (32-bit byte
+    # offsets).
+    if total_rows * shape.inter // 2 >= 1 << 31:
+        raise ValueError(
+            f"A4W4 MoE intermediate of {total_rows} rows too large for 32-bit "
+            "gather offsets"
+        )
     iq = torch.empty((total_rows, shape.inter // 2), dtype=torch.uint8, device=device)
     i_s = torch.empty((total_rows, shape.inter // 32), dtype=torch.uint8, device=device)
     # Chunked down GEMM: one extra stage-1 program splits the blocks into
@@ -3221,6 +3596,11 @@ def _run_block_stage1(
         max_chunks = 1
     chunks = torch.empty((max_chunks, 4), dtype=torch.int32, device=device)
     num_chunks = torch.empty((1,), dtype=torch.int32, device=device)
+    # Power-of-two block bounds share compilations; without chunking the
+    # bound is unused and fixed.
+    num_sort_blocks = (
+        max(64 * 4, triton.next_power_of_2(num_blocks)) if chunk_blocks else 64 * 4
+    )
     gluon_mxfp4_a4w4_moe_apply_stage1_gfx950[
         (num_blocks * (shape.inter // cfg.s1_block_n) + int(chunk_blocks > 0),)
     ](
@@ -3250,10 +3630,9 @@ def _run_block_stage1(
         PREFETCH=cfg.s1_prefetch,
         NUM_XCDS=cfg.num_xcds,
         HAS_SHARED=shape.has_shared,
-        WEIGHT_CACHE="",
+        WEIGHT_CACHE=cfg.s1_weight_cache,
         CHUNK_BLOCKS=chunk_blocks,
-        # Power-of-two block bounds share compilations.
-        NUM_SORT_BLOCKS=max(64 * 4, triton.next_power_of_2(num_blocks)),
+        NUM_SORT_BLOCKS=num_sort_blocks,
         SWIGLU_LIMIT=float(swiglu_limit),
         num_warps=cfg.s1_warps_m * cfg.s1_warps_n,
     )
@@ -3267,6 +3646,8 @@ def _run_block_stage1(
         num_chunks=num_chunks,
         cfg=cfg,
         num_blocks=num_blocks,
+        route_rows=routes.route_rows,
+        block_rows=routes.block_rows,
     )
 
 
@@ -3276,10 +3657,14 @@ def _run_stage2(
     route_out: torch.Tensor,
     n_start: int,
     shape: _MoEShape,
+    route_rows: torch.Tensor | None,
 ) -> None:
     """Stage 2 for output columns ``[n_start, n_start + route_out width)``.
 
-    Writes those columns of every route's BF16 output into ``route_out``.
+    Writes those columns of every route's BF16 output into ``route_out``:
+    at row ``token * top_k + slot``, or with ``route_rows`` (the chunked
+    sort's, chunked stage 2 only) at the route's row in the sort's compact
+    order.
     ``weights`` is ``(w2, w2_scale, shared_w2, shared_w2_scale)``; the shared
     ones are unread without a shared expert.
     """
@@ -3324,6 +3709,8 @@ def _run_stage2(
         return
     cfg = stage1.cfg
     if cfg.s2_persistent:
+        if route_rows is not None:
+            raise ValueError("the persistent stage 2 writes token-order route rows")
         num_n = n_chunk // cfg.s2_block_n
         num_cus = torch.cuda.get_device_properties(
             route_out.device
@@ -3351,6 +3738,7 @@ def _run_stage2(
             WARPS_M=cfg.s2_warps_m,
             WARPS_N=cfg.s2_warps_n,
             A_STAGES=cfg.s2_a_stages,
+            W2_CACHE=cfg.s2_weight_cache,
             num_warps=cfg.s2_warps_m * cfg.s2_warps_n,
             **common,
         )
@@ -3366,6 +3754,8 @@ def _run_stage2(
         stage1.sorted_ids,
         stage1.chunks,
         stage1.num_chunks,
+        # Unread without route_rows (SORTED_OUT=False).
+        stage1.chunks if route_rows is None else stage1.block_rows,
         route_out,
         shape.num_tokens,
         n_start,
@@ -3374,6 +3764,8 @@ def _run_stage2(
         SORT_BLOCK=cfg.block_m,
         CHUNK_BLOCKS=cfg.s2_chunk_rows // cfg.block_m,
         NUM_XCDS=cfg.num_xcds,
+        SORTED_OUT=route_rows is not None,
+        W2_CACHE=cfg.s2_weight_cache,
         num_warps=cfg.s2_warps_n,
         **common,
     )
@@ -3383,13 +3775,15 @@ def _run_combine(
     route_out: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    route_rows: torch.Tensor | None,
     out: torch.Tensor,
     n_start: int,
     shape: _MoEShape,
 ) -> None:
     """Combine the route outputs of columns ``[n_start, n_start + width)``.
 
-    ``route_out`` holds those columns of every route; ``topk_weights`` is
+    ``route_out`` holds those columns of every route, at the rows
+    ``_run_stage2`` wrote with the same ``route_rows``; ``topk_weights`` is
     contiguous FP32 and ``topk_ids`` contiguous.
     """
     n_chunk = int(route_out.shape[1])
@@ -3401,6 +3795,8 @@ def _run_combine(
         route_out,
         topk_weights,
         topk_ids,
+        # Unread without route_rows (SORTED_OUT=False).
+        topk_ids if route_rows is None else route_rows,
         out,
         shape.num_tokens,
         n_start,
@@ -3411,5 +3807,6 @@ def _run_combine(
         BLOCK_M=combine_block_m,
         BLOCK_N=combine_block_n,
         HAS_SHARED=shape.has_shared,
+        SORTED_OUT=route_rows is not None,
         num_warps=4,
     )

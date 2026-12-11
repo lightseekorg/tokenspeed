@@ -373,7 +373,7 @@ def test_decode_stages_match_the_block_stages(
         monkeypatch.setattr(mxfp4_gemm, "_DECODE_RESIDENT_MAX_HIDDEN", 0)
 
     decode = _launch(w, x, topk_weights, topk_ids, shared=shared)
-    # Every route set takes gluon_moe_sorting and the block stages instead.
+    # Every route set takes the block stages instead.
     monkeypatch.setattr(mxfp4_gemm, "_DECODE_MAX_ROUTES", 0)
     torch.testing.assert_close(
         decode, _launch(w, x, topk_weights, topk_ids, shared=shared), atol=0, rtol=0
@@ -426,6 +426,161 @@ def test_block_heights_match(m: int, hot: int, with_shared: bool, monkeypatch) -
     monkeypatch.setattr(mxfp4_gemm, "_DECODE_MAX_ROUTES", 0)
     torch.testing.assert_close(run(32), decode, atol=0, rtol=0)
     torch.testing.assert_close(run(64), decode, atol=0, rtol=0)
+
+
+def _sorted_routes(m: int, hot: int, block_m: int, inter: int = INTER):
+    """Route set ``m`` (``hot`` experts taking every token) with two
+    dropped routes, quantized and sorted by the chunked sort."""
+    if hot:
+        x, _, topk_ids = _skewed_routes(m, hot, seed=m)
+    else:
+        x, _, topk_ids = _routes(m, seed=m)
+    topk_ids[3, 2] = -1
+    topk_ids[5, 0] = EXPERTS
+    shape = mxfp4_gemm._MoEShape(
+        num_tokens=m,
+        top_k=TOP_K,
+        num_experts=EXPERTS,
+        hidden=HIDDEN,
+        inter=inter,
+        has_shared=False,
+    )
+    route_out = torch.empty((m * TOP_K, HIDDEN), device="cuda", dtype=x.dtype)
+    sorted_routes = mxfp4_gemm._run_sorted_prep(
+        x, topk_ids, route_out, shape, block_m, False
+    )
+    return x, topk_ids, sorted_routes
+
+
+# Past _GROUPED_MAX_ROUTES the quantization launch counts chunks of routes
+# and one sort launch places them: every routed expert's routes, exactly
+# once, then padding to whole blocks, and each block's expert. 1100 rows use
+# part of the 64 chunks; 9000 rows give each chunk several 256-route steps.
+@pytest.mark.parametrize("block_m", [32, 64, 128])
+@pytest.mark.parametrize("m, hot", [(1100, 0), (1500, 3), (9000, 0)])
+def test_chunked_sort_places_every_route(m: int, hot: int, block_m: int) -> None:
+    _, topk_ids, sorted_routes = _sorted_routes(m, hot, block_m)
+    ids = topk_ids.cpu().long()
+    num_valid = int(sorted_routes.num_valid_ids[0])
+    rows = sorted_routes.sorted_ids.cpu().long()
+    block_experts = sorted_routes.sorted_expert_ids.cpu().long()
+    valid = (ids >= 0) & (ids < EXPERTS)
+    counts = torch.bincount(ids[valid], minlength=EXPERTS)
+    padded = (counts + block_m - 1) // block_m * block_m
+    assert num_valid == int(padded.sum()) <= sorted_routes.padded_rows
+    # Every route's compact row: the experts' routes in sorted order, padding
+    # rows skipped; dropped routes have none.
+    route_rows = sorted_routes.route_rows.cpu().long()
+    compact = rows[:num_valid][(rows[:num_valid] & 0xFFFFFF) < m]
+    flat = (compact & 0xFFFFFF) * TOP_K + (compact >> 24)
+    assert torch.equal(route_rows[flat], torch.arange(len(flat)))
+    assert (route_rows[~valid.flatten()] == -1).all()
+    start = 0
+    for e in range(EXPERTS):
+        expert_rows = rows[start : start + int(padded[e])]
+        routed = expert_rows[: int(counts[e])]
+        assert (expert_rows[int(counts[e]) :] == (TOP_K << 24) | m).all()
+        token, slot = routed & 0xFFFFFF, routed >> 24
+        flat = torch.sort(token * TOP_K + slot).values
+        expected = torch.nonzero(ids.flatten() == e).flatten()
+        assert torch.equal(flat, expected)
+        blocks = block_experts[start // block_m : (start + int(padded[e])) // block_m]
+        assert (blocks == e).all()
+        start += int(padded[e])
+
+
+# The chunked sort and the one-program grouping of decode-sized route sets
+# feed the block stages the same routes: the outputs match bit for bit.
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("m, hot", [(300, 0), (700, 4)])
+def test_chunked_sort_matches_grouped_routes(
+    m: int, hot: int, with_shared: bool, monkeypatch
+) -> None:
+    w = _weights(inter=SHARED_INTER)
+    moe_process_weights(_plan(None, inter=SHARED_INTER), w)
+    shared = _shared_expert(seed=3)[0] if with_shared else None
+    if hot:
+        x, topk_weights, topk_ids = _skewed_routes(m, hot, seed=m)
+    else:
+        x, topk_weights, topk_ids = _routes(m, seed=m)
+    topk_ids[1, 3] = -1
+    monkeypatch.setattr(mxfp4_gemm, "_DECODE_MAX_ROUTES", 0)
+    grouped = _launch(w, x, topk_weights, topk_ids, shared=shared)
+    monkeypatch.setattr(mxfp4_gemm, "_GROUPED_MAX_ROUTES", 0)
+    torch.testing.assert_close(
+        _launch(w, x, topk_weights, topk_ids, shared=shared), grouped, atol=0, rtol=0
+    )
+
+
+def test_chunked_sort_does_not_recompile() -> None:
+    w = _weights(inter=SHARED_INTER)
+    moe_process_weights(_plan(None, inter=SHARED_INTER), w)
+
+    def run(m: int) -> None:
+        x, topk_weights, topk_ids = _routes(m, seed=m)
+        _launch(w, x, topk_weights, topk_ids)
+
+    run(1100)
+    # The row and route counts and the chunk length are runtime arguments.
+    with assert_no_triton_compile(
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_prep_gfx950,
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_sort_gfx950,
+    ):
+        for m in (1030, 1500, 2100, 4000, 9000):
+            run(m)
+    torch.cuda.synchronize()
+
+
+def _far_end_routes(m: int, live: int, seed: int):
+    """``m`` tokens of which only the last ``live`` route to experts."""
+    x, topk_weights, topk_ids = _routes(m, seed=seed)
+    topk_ids[:-live] = -1
+    return x, topk_weights, topk_ids
+
+
+# Per-route output rows past 2^31 elements: the stage-2 stores and the
+# combine reads index them in 64 bits. Only the last tokens route to
+# experts, so the launches stay cheap; their outputs match a launch of those
+# tokens alone. Deferred outputs (token order, 1024 columns) put the last
+# tokens' routed rows past 2^31; with the shared expert, the finalize's
+# shared rows (after every routed row, 512-column slices) are past it.
+@pytest.mark.parametrize("finalize", [False, True])
+def test_route_rows_past_int32_offsets(finalize: bool) -> None:
+    w = _weights(inter=SHARED_INTER)
+    moe_process_weights(_plan(None, inter=SHARED_INTER), w)
+    live = 4
+    if finalize:
+        m = 540_000
+        shared = _shared_expert(seed=3)[0]
+        assert (m * TOP_K) * 512 >= 1 << 31
+    else:
+        m = 270_000
+        shared = None
+        assert (m - live) * TOP_K * HIDDEN >= 1 << 31
+    x, topk_weights, topk_ids = _far_end_routes(m, live, seed=5)
+
+    if finalize:
+        actual = _launch(w, x, topk_weights, topk_ids, True, shared)[-live:]
+    else:
+        actual = _launch(w, x, topk_weights, topk_ids, False)[0][-live * TOP_K :]
+    tail = (x[-live:], topk_weights[-live:], topk_ids[-live:])
+    if finalize:
+        expected = _launch(w, *tail, True, shared)
+    else:
+        expected = _launch(w, *tail, False)[0]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_token_rows_past_int32_gather_offsets_are_rejected() -> None:
+    w = _weights()
+    moe_process_weights(_plan(None), w)
+    # HIDDEN / 2 bytes a token row: 2^22 tokens reach 2^31 bytes.
+    m = (1 << 31) // (HIDDEN // 2)
+    x = torch.empty((m, HIDDEN), device="cuda", dtype=torch.bfloat16)
+    topk_ids = torch.zeros((m, TOP_K), device="cuda", dtype=torch.int32)
+    topk_weights = torch.zeros((m, TOP_K), device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="32-bit gather offsets"):
+        _launch(w, x, topk_weights, topk_ids)
 
 
 # Token 2 routes to no expert in [0, E) and token 4 drops one slot: their
@@ -603,8 +758,11 @@ def test_batch_sizes_do_not_recompile(
     # the prep launch's grouping specializes, on the route count rounded up
     # to a power of two (512 to 8192 routes: one compilation per bucket),
     # and the streamed stage 1 on up to 256 routes (half-width tiles) or
-    # more. Every width of the prefill blocks shares one specialization.
-    for m in (1, 100, 200, 400, 600, 1100):
+    # more. The block stage 1 specializes on its block height and on whether
+    # its experts average at most half a block (streamed weights): 100, 200
+    # and 400 rows warm the three variants of these widths; within each every
+    # row count shares one compilation.
+    for m in (1, 100, 200, 300, 400, 600, 1100):
         run(m)
     with assert_no_triton_compile(*kernels):
         for m in (2, 3, 7, 16, 17, 32, 64, 65, 128, 129, 256, 257, 512, 513, 1000):
