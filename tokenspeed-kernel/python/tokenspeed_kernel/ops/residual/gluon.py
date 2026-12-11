@@ -363,6 +363,7 @@ if current_platform().is_amd:
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
+        SHIFTED_DECODE_MAX_TOKENS,
         SHIFTED_MIN_TOKENS,
         launch_gluon_mhc_apply_pre_gfx950,
         launch_gluon_mhc_mixes_gfx950,
@@ -521,7 +522,7 @@ if current_platform().is_amd:
         tokens, hidden = hidden_states.shape
         # Declined batches and shapes fall back to the unfused path.
         if (
-            tokens < SHIFTED_MIN_TOKENS
+            SHIFTED_DECODE_MAX_TOKENS < tokens < SHIFTED_MIN_TOKENS
             or hidden == 0
             or hidden % 128
             or weight_terms.shape != (2, 24, 4 * hidden)
@@ -572,8 +573,8 @@ if current_platform().is_amd:
     ) -> tuple[torch.Tensor, ...] | None:
         """Fuse the hc=4 post, shifted input RMSNorm and next mixes.
 
-        Returns None below SHIFTED_MIN_TOKENS rows, where the unfused path is
-        faster.
+        Returns None for more than SHIFTED_DECODE_MAX_TOKENS and fewer than
+        SHIFTED_MIN_TOKENS rows, where the unfused path is faster.
 
         Args:
             hidden_states: BF16 sublayer output ``[T, H]``.
@@ -640,7 +641,8 @@ if current_platform().is_amd:
     ) -> tuple[torch.Tensor, ...] | None:
         """The shifted boundary, also returning group-32 E4M3 codes and scales.
 
-        Returns None below SHIFTED_MIN_TOKENS rows.
+        Returns None for more than SHIFTED_DECODE_MAX_TOKENS and fewer than
+        SHIFTED_MIN_TOKENS rows.
 
         Args:
             hidden_states: BF16 sublayer output ``[T, H]``.

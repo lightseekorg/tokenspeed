@@ -234,7 +234,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalForwardContext,
 )
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 logger = logging.getLogger(__name__)
@@ -4142,7 +4142,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
             else None
         )
-        prefer_ffn_overlap = decode_hc and can_overlap
+        # Decode graphs on HIP run the coefficient branch in line, so the
+        # fused join is faster there; eager decode takes it too, which keeps
+        # the warmups on the captured kernels.
+        prefer_ffn_overlap = decode_hc and can_overlap and graph_branches_overlap()
         # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
         # outside graph capture: a replay at a padded batch needs the staging
         # kernel to mask its filler rows (mega_moe_live_requests).
@@ -4537,7 +4540,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            prefer_overlap=attn_overlap,
+            # As prefer_ffn_overlap in forward.
+            prefer_overlap=attn_overlap and graph_branches_overlap(),
             # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
             quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
             and (

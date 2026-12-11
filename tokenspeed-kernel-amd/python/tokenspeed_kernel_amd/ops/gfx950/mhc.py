@@ -43,6 +43,7 @@ _PREFILL_NUM_WARPS_GL = gl.constexpr(_PREFILL_NUM_WARPS)
 _PREFILL_OUTPUTS_GL = gl.constexpr(_PREFILL_OUTPUTS)
 
 __all__ = [
+    "SHIFTED_DECODE_MAX_TOKENS",
     "SHIFTED_MIN_TOKENS",
     "launch_gluon_mhc_apply_pre_gfx950",
     "launch_gluon_mhc_shifted_post_pre_norm_gfx950",
@@ -1346,8 +1347,11 @@ _SHIFTED_MIN_CTAS = 1024
 _SHIFTED_STREAM_TOKENS = 2048
 _SHIFTED_FINISH_WARPS = 4
 _SHIFTED_FINISH_BLOCK = 1024
-# Fewer rows are latency-bound; the unfused path overlaps its mixes with the
-# sublayer there.
+# Between the two bounds the unfused path, which can overlap its mixes with
+# the sublayer, is faster. Decode-sized batches, at most
+# SHIFTED_DECODE_MAX_TOKENS rows, are latency-bound: their launch config puts
+# one K tile in each CTA and one token in each finish CTA.
+SHIFTED_DECODE_MAX_TOKENS = 1536
 SHIFTED_MIN_TOKENS = 4096
 
 
@@ -1549,12 +1553,14 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     WARPS_M: gl.constexpr,
     LOAD_CACHE: gl.constexpr,
     STORE_CACHE: gl.constexpr,
+    SINGLE_TILE: gl.constexpr,
 ):
     """Post-mapping, collapse and projection partials of the shifted boundary.
 
     The grid is ``(splits, cdiv(num_tokens, BLOCK_M))``. A CTA handles
-    ``tiles_per_split`` K tiles of BLOCK_K columns, which must be even, and
-    ``splits * tiles_per_split * BLOCK_K`` must equal HIDDEN_SIZE.
+    ``tiles_per_split`` K tiles of BLOCK_K columns, which must be even unless
+    SINGLE_TILE is set, and ``splits * tiles_per_split * BLOCK_K`` must equal
+    HIDDEN_SIZE.
 
     Args:
         hidden_states: BF16 sublayer output ``[T, H]``.
@@ -1580,6 +1586,7 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
         WARPS_M: MFMA warps along the rows.
         LOAD_CACHE: Cache modifier of the input loads.
         STORE_CACHE: Cache modifier of the residual stores.
+        SINGLE_TILE: A CTA handles one K tile (``tiles_per_split`` is 1).
     """
     # A CTA owns BLOCK_M rows and one split of the hidden columns of all four
     # streams. Each K tile loads x and the four old streams once (blocked
@@ -1683,81 +1690,93 @@ def gluon_mhc_shifted_post_pre_norm_gfx950(
     r3_raw = cdna4.buffer_load(
         residual, r_offsets + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
     )
-    for pair in range(tiles_per_split // 2):
-        # Even tile: its weights are in w_even; refill w_odd and prefetch the
-        # odd tile's x and streams.
-        offset = pair * 2 * BLOCK_K
-        _mhc_shifted_copy_weights(
-            w_odd, fn, w_offsets + offset + BLOCK_K, w_mask, HIDDEN_SIZE, TERMS
-        )
-        odd_tile_offsets = r_offsets + offset + BLOCK_K
-        x_next = cdna4.buffer_load(
-            hidden_states, x_offsets + offset + BLOCK_K, mask=a_mask, cache=LOAD_CACHE
-        )
-        r0_next = cdna4.buffer_load(
-            residual, odd_tile_offsets, mask=a_mask, cache=LOAD_CACHE
-        )
-        r1_next = cdna4.buffer_load(
-            residual, odd_tile_offsets + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
-        )
-        r2_next = cdna4.buffer_load(
-            residual, odd_tile_offsets + 2 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
-        )
-        r3_next = cdna4.buffer_load(
-            residual, odd_tile_offsets + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
-        )
-        async_copy.wait_group(1)
+    if SINGLE_TILE:
+        async_copy.wait_group(0)
         acc, squares, collapse_squares = _mhc_shifted_tile(
             x_raw, r0_raw, r1_raw, r2_raw, r3_raw, w_even, residual_out, collapse,
-            r_offsets + offset, x_offsets + offset, a_mask,
+            r_offsets, x_offsets, a_mask,
             p0, p1, p2, p3, q0, q1, q2, q3,
             c00, c01, c02, c03, c10, c11, c12, c13,
             c20, c21, c22, c23, c30, c31, c32, c33,
             acc, squares, collapse_squares,
             HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
         )  # fmt: skip
-        # Odd tile: refill w_even with the next pair's even tile (masked off
-        # past the end) and prefetch its x and streams.
-        more = pair + 1 < tiles_per_split // 2
-        _mhc_shifted_copy_weights(
-            w_even,
-            fn,
-            w_offsets + offset + 2 * BLOCK_K,
-            w_mask & more,
-            HIDDEN_SIZE,
-            TERMS,
-        )
-        next_pair_offsets = r_offsets + offset + 2 * BLOCK_K
-        a_more = a_mask & more
-        x_raw = cdna4.buffer_load(
-            hidden_states,
-            x_offsets + offset + 2 * BLOCK_K,
-            mask=a_more,
-            cache=LOAD_CACHE,
-        )
-        r0_raw = cdna4.buffer_load(
-            residual, next_pair_offsets, mask=a_more, cache=LOAD_CACHE
-        )
-        r1_raw = cdna4.buffer_load(
-            residual, next_pair_offsets + HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
-        )
-        r2_raw = cdna4.buffer_load(
-            residual, next_pair_offsets + 2 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
-        )
-        r3_raw = cdna4.buffer_load(
-            residual, next_pair_offsets + 3 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
-        )
-        async_copy.wait_group(1)
-        acc, squares, collapse_squares = _mhc_shifted_tile(
-            x_next, r0_next, r1_next, r2_next, r3_next, w_odd, residual_out,
-            collapse, odd_tile_offsets, x_offsets + offset + BLOCK_K, a_mask,
-            p0, p1, p2, p3, q0, q1, q2, q3,
-            c00, c01, c02, c03, c10, c11, c12, c13,
-            c20, c21, c22, c23, c30, c31, c32, c33,
-            acc, squares, collapse_squares,
-            HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
-        )  # fmt: skip
-    async_copy.wait_group(0)
+    else:
+        for pair in range(tiles_per_split // 2):
+            # Even tile: its weights are in w_even; refill w_odd and prefetch the
+            # odd tile's x and streams.
+            offset = pair * 2 * BLOCK_K
+            _mhc_shifted_copy_weights(
+                w_odd, fn, w_offsets + offset + BLOCK_K, w_mask, HIDDEN_SIZE, TERMS
+            )
+            odd_tile_offsets = r_offsets + offset + BLOCK_K
+            x_next = cdna4.buffer_load(
+                hidden_states, x_offsets + offset + BLOCK_K, mask=a_mask, cache=LOAD_CACHE
+            )
+            r0_next = cdna4.buffer_load(
+                residual, odd_tile_offsets, mask=a_mask, cache=LOAD_CACHE
+            )
+            r1_next = cdna4.buffer_load(
+                residual, odd_tile_offsets + HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+            )
+            r2_next = cdna4.buffer_load(
+                residual, odd_tile_offsets + 2 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+            )
+            r3_next = cdna4.buffer_load(
+                residual, odd_tile_offsets + 3 * HIDDEN_SIZE, mask=a_mask, cache=LOAD_CACHE
+            )
+            async_copy.wait_group(1)
+            acc, squares, collapse_squares = _mhc_shifted_tile(
+                x_raw, r0_raw, r1_raw, r2_raw, r3_raw, w_even, residual_out, collapse,
+                r_offsets + offset, x_offsets + offset, a_mask,
+                p0, p1, p2, p3, q0, q1, q2, q3,
+                c00, c01, c02, c03, c10, c11, c12, c13,
+                c20, c21, c22, c23, c30, c31, c32, c33,
+                acc, squares, collapse_squares,
+                HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
+            )  # fmt: skip
+            # Odd tile: refill w_even with the next pair's even tile (masked off
+            # past the end) and prefetch its x and streams.
+            more = pair + 1 < tiles_per_split // 2
+            _mhc_shifted_copy_weights(
+                w_even,
+                fn,
+                w_offsets + offset + 2 * BLOCK_K,
+                w_mask & more,
+                HIDDEN_SIZE,
+                TERMS,
+            )
+            next_pair_offsets = r_offsets + offset + 2 * BLOCK_K
+            a_more = a_mask & more
+            x_raw = cdna4.buffer_load(
+                hidden_states,
+                x_offsets + offset + 2 * BLOCK_K,
+                mask=a_more,
+                cache=LOAD_CACHE,
+            )
+            r0_raw = cdna4.buffer_load(
+                residual, next_pair_offsets, mask=a_more, cache=LOAD_CACHE
+            )
+            r1_raw = cdna4.buffer_load(
+                residual, next_pair_offsets + HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+            )
+            r2_raw = cdna4.buffer_load(
+                residual, next_pair_offsets + 2 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+            )
+            r3_raw = cdna4.buffer_load(
+                residual, next_pair_offsets + 3 * HIDDEN_SIZE, mask=a_more, cache=LOAD_CACHE
+            )
+            async_copy.wait_group(1)
+            acc, squares, collapse_squares = _mhc_shifted_tile(
+                x_next, r0_next, r1_next, r2_next, r3_next, w_odd, residual_out,
+                collapse, odd_tile_offsets, x_offsets + offset + BLOCK_K, a_mask,
+                p0, p1, p2, p3, q0, q1, q2, q3,
+                c00, c01, c02, c03, c10, c11, c12, c13,
+                c20, c21, c22, c23, c30, c31, c32, c33,
+                acc, squares, collapse_squares,
+                HIDDEN_SIZE, TERMS, a_layout, b_layout, STORE_CACHE,
+            )  # fmt: skip
+        async_copy.wait_group(0)
 
     square_sum = gl.sum(squares, axis=1)
     collapse_square_sum = gl.sum(collapse_squares, axis=1)
@@ -2025,6 +2044,151 @@ def gluon_mhc_shifted_post_pre_norm_finish_gfx950(
             )
 
 
+def _mhc_shifted_finish_decode_metadata(grid, kernel, args):
+    tokens = args["num_tokens"]
+    hidden = args["HIDDEN_SIZE"]
+    return {
+        "name": kernel.name,
+        # Split partials in; the collapse read and written; codes and scales.
+        "bytes": tokens * (args["n_splits"] * 25 * 4 + 24 * 4 + hidden * 4)
+        + (tokens * hidden * 33 // 32 if args["QUANT"] else 0),
+    }
+
+
+@gluon.jit(
+    launch_metadata=_mhc_shifted_finish_decode_metadata,
+    do_not_specialize=("num_tokens", "n_splits"),
+)
+def gluon_mhc_shifted_finish_decode_gfx950(
+    projection,
+    square_sum,
+    hc_scale,
+    hc_base,
+    pre_mix,
+    post_mix,
+    comb_mix,
+    collapse,
+    norm_weight,
+    codes,
+    scales,
+    num_tokens,
+    n_splits,
+    HIDDEN_SIZE: gl.constexpr,
+    BLOCK_H: gl.constexpr,
+    RMS_EPS: gl.constexpr,
+    HC_EPS: gl.constexpr,
+    SINKHORN_ITERS: gl.constexpr,
+    NORM_EPS: gl.constexpr,
+    QUANT: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """The finish of a decode-sized shifted boundary, one token a CTA.
+
+    The grid is ``num_tokens``. The contract is that of
+    ``gluon_mhc_shifted_post_pre_norm_finish_gfx950``, except that the
+    collapse RMSNorm reads the token's whole collapse row and sums its
+    squares itself.
+    """
+    # The collapse row and the norm weight load while the split partials are
+    # summed. Each lane moves eight contiguous BF16 values.
+    token = gl.program_id(0)
+    hidden_layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    dims = gl.arange(0, BLOCK_H, layout=hidden_layout)
+    dims_live = dims < HIDDEN_SIZE
+    values = cdna4.buffer_load(collapse, token * HIDDEN_SIZE + dims, mask=dims_live)
+    weight = cdna4.buffer_load(norm_weight, dims, mask=dims_live)
+
+    # The partials' 4x4 blocks (projection columns 0..15 and 8..23, and the
+    # squared sum) spread the splits over registers, lane groups and waves,
+    # as in gluon_mhc_pre_decode_gfx950.
+    SPLIT_REGS: gl.constexpr = 8
+    SPLIT_LANES: gl.constexpr = 4
+    SPLIT_BLOCK: gl.constexpr = SPLIT_REGS * SPLIT_LANES * NUM_WARPS
+    split_layout: gl.constexpr = gl.BlockedLayout(
+        [SPLIT_REGS, 1, 1], [SPLIT_LANES, 4, 4], [NUM_WARPS, 1, 1], [2, 1, 0]
+    )
+    matrix_layout: gl.constexpr = gl.SliceLayout(0, split_layout)
+    splits = gl.arange(
+        0, SPLIT_BLOCK, layout=gl.SliceLayout(1, gl.SliceLayout(2, split_layout))
+    )
+    split_rows = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, split_layout))
+    )
+    split_cols = gl.arange(
+        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, split_layout))
+    )
+    split_matrix = split_rows[None, :, None] * 4 + split_cols[None, None, :]
+    head = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
+    comb = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
+    squares = gl.zeros([SPLIT_BLOCK, 4, 4], gl.float32, split_layout)
+    for split_start in range(0, n_splits, SPLIT_BLOCK):
+        split = (split_start + splits)[:, None, None]
+        live = (split < n_splits) & (split_matrix >= 0)
+        row = split * num_tokens + token
+        head += cdna4.buffer_load(projection, row * 24 + split_matrix, mask=live)
+        comb += cdna4.buffer_load(projection, row * 24 + 8 + split_matrix, mask=live)
+        squares += cdna4.buffer_load(square_sum, row + split_matrix * 0, mask=live)
+    head = gl.sum(head, axis=0)
+    comb = gl.sum(comb, axis=0)
+    inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / (4 * HIDDEN_SIZE) + RMS_EPS)
+
+    # Row 0 of ``head`` is the pre mix and row 1 the post mix.
+    rows = gl.arange(0, 4, layout=gl.SliceLayout(1, matrix_layout))[:, None]
+    cols = gl.arange(0, 4, layout=gl.SliceLayout(0, matrix_layout))[None, :]
+    matrix = rows * 4 + cols
+    head_scale = gl.where(rows == 0, gl.load(hc_scale), gl.load(hc_scale + 1))
+    head_base = gl.load(hc_base + matrix, mask=rows < 2, other=0.0)
+    head = 1.0 / (1.0 + gl.exp(-(head * inverse_rms * head_scale + head_base)))
+    gl.store(pre_mix + token * 4 + matrix, head + HC_EPS, mask=rows == 0)
+    gl.store(post_mix + token * 4 + matrix - 4, head * 2.0, mask=rows == 1)
+
+    # The collapse RMSNorm, rounded like the finish kernel's.
+    collapse_values = values.to(gl.float32)
+    norm_scale = gl.rsqrt(
+        gl.sum(collapse_values * collapse_values, axis=0) / HIDDEN_SIZE + NORM_EPS
+    )
+    normed = (collapse_values * norm_scale * weight.to(gl.float32)).to(gl.bfloat16)
+    cdna4.buffer_store(normed, collapse, token * HIDDEN_SIZE + dims, mask=dims_live)
+    if QUANT:
+        # Group-32 E4M3 codes with UE8M0 scales of the BF16 output, as the
+        # finish kernel writes them.
+        groups = gl.reshape(normed.to(gl.float32), [BLOCK_H // 32, 32])
+        amax = gl.maximum(gl.max(gl.abs(groups), 1), 1.0e-4)
+        bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+        quantized = gl.convert_layout(
+            gl.reshape((groups * inverse[:, None]).to(gl.float8e4nv), [BLOCK_H]),
+            hidden_layout,
+        )
+        cdna4.buffer_store(quantized, codes, token * HIDDEN_SIZE + dims, mask=dims_live)
+        group = gl.arange(
+            0, BLOCK_H // 32, layout=gl.SliceLayout(1, groups.type.layout)
+        )
+        cdna4.buffer_store(
+            exponent.to(gl.uint8),
+            scales,
+            token * (HIDDEN_SIZE // 32) + group,
+            mask=group < HIDDEN_SIZE // 32,
+        )
+
+    # The Sinkhorn chain runs once the input's stores are issued, through the
+    # hardware reciprocal as in the finish kernel.
+    comb = comb * inverse_rms * gl.load(hc_scale + 2) + gl.load(hc_base + 8 + matrix)
+    row_max = gl.max(comb, axis=1)
+    comb = gl.exp(comb - row_max[:, None])
+    row_sum = gl.sum(comb, axis=1)
+    comb = comb * _reciprocal(row_sum)[:, None] + HC_EPS
+    col_sum = gl.sum(comb, axis=0)
+    comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    for _ in gl.static_range(1, SINKHORN_ITERS):
+        row_sum = gl.sum(comb, axis=1)
+        comb = comb * _reciprocal(row_sum + HC_EPS)[:, None]
+        col_sum = gl.sum(comb, axis=0)
+        comb = comb * _reciprocal(col_sum + HC_EPS)[None, :]
+    gl.store(comb_mix + token * 16 + matrix, comb)
+
+
 def prepare_gluon_mhc_shifted_weight_gfx950(weight: torch.Tensor) -> torch.Tensor:
     """Split an FP32 mixer into the shifted boundary's BF16 weight terms.
 
@@ -2151,7 +2315,8 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         return outputs
     k_tiles = hidden_size // _SHIFTED_BLOCK_K
     block_m = 16 * _SHIFTED_WARPS_M
-    splits = _mhc_shifted_splits(tokens, k_tiles, block_m)
+    decode = tokens <= SHIFTED_DECODE_MAX_TOKENS
+    splits = k_tiles if decode else _mhc_shifted_splits(tokens, k_tiles, block_m)
     projection = torch.empty((splits, tokens, 24), device=device, dtype=torch.float32)
     square_sum = torch.empty((splits, tokens), device=device, dtype=torch.float32)
     collapse_square_sum = torch.empty_like(square_sum)
@@ -2178,8 +2343,35 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         WARPS_M=_SHIFTED_WARPS_M,
         LOAD_CACHE=cache,
         STORE_CACHE=cache,
+        SINGLE_TILE=decode,
         num_warps=_SHIFTED_NUM_WARPS,
     )
+    if decode:
+        gluon_mhc_shifted_finish_decode_gfx950[(tokens,)](
+            projection,
+            square_sum,
+            scale,
+            base,
+            next_pre,
+            next_post,
+            next_comb,
+            x,
+            norm_weight,
+            codes,
+            scales,
+            tokens,
+            splits,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_H=triton.next_power_of_2(hidden_size),
+            RMS_EPS=rms_eps,
+            HC_EPS=hc_eps,
+            SINKHORN_ITERS=sinkhorn_iters,
+            NORM_EPS=norm_eps,
+            QUANT=quantize,
+            NUM_WARPS=_SHIFTED_FINISH_WARPS,
+            num_warps=_SHIFTED_FINISH_WARPS,
+        )
+        return outputs
     # Split partials spread over four lanes: four tokens a CTA.
     gluon_mhc_shifted_post_pre_norm_finish_gfx950[(triton.cdiv(tokens, 4),)](
         projection,

@@ -238,11 +238,13 @@ def _within_ulps(actual, expected, ulps: int = 1) -> None:
     assert differing < 1e-3, differing
 
 
-# Rows from the kernel's minimum, a tail of neither 32 nor 4, a split count
-# change, and a hidden size whose last finish pass is partial.
+# Decode-sized rows, rows from the kernel's minimum, a tail of neither 32 nor
+# 4, a split count change, and a hidden size whose last finish pass is partial.
 @pytest.mark.parametrize(
     "tokens,hidden",
     [
+        (6, 5120),
+        (mhc.SHIFTED_DECODE_MAX_TOKENS, 5120),
         (mhc.SHIFTED_MIN_TOKENS, 5120),
         (4100, 5120),
         (6001, 5120),
@@ -289,9 +291,10 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
 
 
 def test_gluon_mhc_shifted_post_pre_norm_declines() -> None:
-    args = _shifted_args(64, seed=5)
+    args = _shifted_args(mhc.SHIFTED_DECODE_MAX_TOKENS + 1, seed=5)
     prepared = prepare_mhc_shifted_weight(args[5])
-    # Below the kernel's batch size the unfused path serves the boundary.
+    # Between the decode and the prefill batch sizes the unfused path serves
+    # the boundary.
     assert try_mhc_shifted_post_pre_norm(*args[:5], prepared, *args[6:]) is None
     assert (
         try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], prepared, *args[6:])
@@ -310,14 +313,16 @@ def test_gluon_mhc_shifted_post_pre_norm_no_recompile_across_batches() -> None:
         rows = [t[:tokens] for t in args[:5]]
         mhc.launch_gluon_mhc_shifted_post_pre_norm_gfx950(*rows, *args[5:], quantize)
 
-    # Warm the cached and the streaming variants, with and without codes.
+    # Warm the decode, cached and streaming variants, with and without codes.
     for quantize in (False, True):
+        run(6, quantize)
         run(2048, quantize)
         run(4096, quantize)
     with assert_no_triton_compile(
         mhc.gluon_mhc_shifted_post_pre_norm_gfx950,
         mhc.gluon_mhc_shifted_post_pre_norm_finish_gfx950,
+        mhc.gluon_mhc_shifted_finish_decode_gfx950,
     ):
-        for tokens in (33, 640, 2047, 4097, 4100, 6001, 8192):
+        for tokens in (33, 640, 1536, 2047, 4097, 4100, 6001, 8192):
             for quantize in (False, True):
                 run(tokens, quantize)
