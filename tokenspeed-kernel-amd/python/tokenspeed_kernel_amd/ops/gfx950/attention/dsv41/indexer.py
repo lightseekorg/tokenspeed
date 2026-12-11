@@ -907,16 +907,18 @@ _GROUP_JOIN = gl.constexpr(
 def _group_layouts():
     """Layouts of the grouped and candidate scorers' 32x32x64 scaled FP4 MFMA.
 
-    Returns a tuple, by position:
-        0 mfma: the MFMA output, [32 heads, 32 keys].
-        1 dot_a: the query operand (A), [32 heads, 64 packed bytes].
-        2 dot_b: the key operand (B), [64 packed bytes, 32 keys].
-        3 a_scale: the query scales of all 128 dims, [32 heads, 4 groups].
-        4 b_scale: the key scales of all 128 dims, [64 keys, 4 groups].
-        5 a_half: the query scales of one half of the dims, [32 heads, 2 groups].
-        6 b_half: the key scales of one half of the dims, [64 keys, 2 groups].
-        7 b_item: the key scales of one 32-key item and one half of the dims,
-            [32 keys, 2 groups].
+    Returns:
+        A tuple of eight layouts, by position:
+            0 mfma: the MFMA output, [32 heads, 32 keys].
+            1 dot_a: the query operand (A), [32 heads, 64 packed bytes].
+            2 dot_b: the key operand (B), [64 packed bytes, 32 keys].
+            3 a_scale: the query scales of all 128 dims, [32 heads, 4 groups].
+            4 b_scale: the key scales of all 128 dims, [64 keys, 4 groups].
+            5 a_half: the query scales of one half of the dims,
+                [32 heads, 2 groups].
+            6 b_half: the key scales of one half of the dims, [64 keys, 2 groups].
+            7 b_item: the key scales of one 32-key item and one half of the
+                dims, [32 keys, 2 groups].
     """
     mfma = gl.amd.cdna4.AMDMFMALayout(
         version=4, instr_shape=[32, 32, 64], transposed=False, warps_per_cta=[1, 1]
