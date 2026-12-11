@@ -191,6 +191,12 @@ class RowWindows:
     rank's row-junction share. ``project`` opens a round of ``junction``'s
     windows, stores each window and signals it on the same stream, and returns
     the round, which ``mix_rows`` hands to the junction's launch.
+
+    Attributes:
+        partial: The staged symmetric partial the junction reads.
+        window_rows: Rows in each window of a rank's share.
+        windows: Number of windows in a rank's share.
+        junction: The row junction whose rounds and signals the windows use.
     """
 
     partial: torch.Tensor
@@ -238,7 +244,12 @@ class RowWindows:
 
 @dataclass(frozen=True)
 class ProjectedWindows:
-    """A partial that ``RowWindows.project`` stored, with the round its junction launch takes."""
+    """A partial that ``RowWindows.project`` stored, with the round its junction launch takes.
+
+    Attributes:
+        partial: The staged partial holding the projection.
+        window_round: The round the projection opened, which the junction launch consumes.
+    """
 
     partial: torch.Tensor
     window_round: RowWindowRound

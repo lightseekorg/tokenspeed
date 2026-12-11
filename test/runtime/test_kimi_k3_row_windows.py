@@ -44,13 +44,19 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.thirdparty.cuda.attn_res import (
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
+
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from tokenspeed_kernel.thirdparty.cuda.attn_res import (  # noqa: E402
     AttnResRowJunction,
     RowWindowRound,
 )
 
-from tokenspeed.runtime.models.kimi_k3_comm import (
+from tokenspeed.runtime.models.kimi_k3_comm import (  # noqa: E402
     K3AttnComm,
     ProjectedWindows,
     RowWindows,
@@ -236,7 +242,7 @@ class _Junction:
         self.staged = multimem_view(rows, H, group.group_name)
         self.residual = torch.empty_like(self.prefix)
 
-    def run(self, windowed, mixed=True, before_mix=None):
+    def run(self, windowed, *, mixed, before_mix=None):
         """The junction's residual rows and mix, with the GEMM stored window by window or whole.
 
         Without ``mixed`` only the GEMM runs, as if the junction launch never came;
@@ -303,11 +309,11 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
     group, kind, rows, sources
 ):
     junction = _Junction(group, kind, rows, sources)
-    expected = junction.snapshot(junction.run(windowed=False))
+    expected = junction.snapshot(junction.run(windowed=False, mixed=True))
     torch.cuda.synchronize()
     what = f"{kind}, {rows} rows, {sources} sources"
     for launch in range(2):
-        got = junction.snapshot(junction.run(windowed=True))
+        got = junction.snapshot(junction.run(windowed=True, mixed=True))
         torch.cuda.synchronize()
         dist.barrier()
         for name, a, b in zip(("residual", "mix", "columns"), got, expected):
@@ -319,12 +325,12 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        junction.run(windowed=True)
+        junction.run(windowed=True, mixed=True)
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     dist.barrier()
     with torch.cuda.graph(graph):
-        outputs = junction.run(windowed=True)
+        outputs = junction.run(windowed=True, mixed=True)
     for replay in range(3):
         graph.replay()
         torch.cuda.synchronize()
@@ -340,12 +346,12 @@ def test_windowed_junction_keeps_the_bits_of_the_whole_partial(
 @pytest.mark.parametrize("kind", ["attention", "moe"])
 def test_windows_whose_junction_never_ran_do_not_satisfy_the_next(group, kind):
     junction = _Junction(group, kind, 8113, 9)
-    expected = junction.snapshot(junction.run(windowed=False))
+    expected = junction.snapshot(junction.run(windowed=False, mixed=True))
     # The windows of a forward that stopped before its junction stay signalled.
     junction.run(windowed=True, mixed=False)
     torch.cuda.synchronize()
     dist.barrier()
-    got = junction.snapshot(junction.run(windowed=True))
+    got = junction.snapshot(junction.run(windowed=True, mixed=True))
     torch.cuda.synchronize()
     dist.barrier()
     for name, a, b in zip(("residual", "mix", "columns"), got, expected):
@@ -360,13 +366,13 @@ def test_windows_whose_junction_never_ran_do_not_satisfy_the_next(group, kind):
 def test_the_launch_takes_the_windows_beside_the_producer_stream(group, kind):
     """The producer stream sleeps after its windows, then spoils the partial: only a launch beside it reads them first."""
     junction = _Junction(group, kind, 8113, 9)
-    expected = junction.snapshot(junction.run(windowed=False))
+    expected = junction.snapshot(junction.run(windowed=False, mixed=True))
 
     def spoil():
         torch.cuda._sleep(400_000_000)
         junction.staged.fill_(float("nan"))
 
-    got = junction.snapshot(junction.run(windowed=True, before_mix=spoil))
+    got = junction.snapshot(junction.run(windowed=True, mixed=True, before_mix=spoil))
     torch.cuda.synchronize()
     dist.barrier()
     _agree(bool(torch.isnan(junction.staged).all()), f"the spoiled {kind} partial")
@@ -382,13 +388,13 @@ def test_rounds_past_32_bits_and_past_a_wrap_wait_for_their_windows(
 ):
     """Over slots never signalled, a round truncated to 32 bits or wrapped onto 0 would not wait."""
     case = _Junction(group, "attention", 8113, 9)
-    expected = case.snapshot(case.run(windowed=False))
+    expected = case.snapshot(case.run(windowed=False, mixed=True))
     junction = K3AttnComm.row_junction
     junction.ready.zero_()
     junction.ready[-1:].fill_(seed)
     torch.cuda.synchronize()
     dist.barrier()
-    got = case.snapshot(case.run(windowed=True))
+    got = case.snapshot(case.run(windowed=True, mixed=True))
     torch.cuda.synchronize()
     dist.barrier()
     _agree(int(junction.ready[-1].item()) == next_round, f"the round after {seed}")
@@ -443,17 +449,21 @@ def test_windows_need_three_windows_and_a_junction_that_mixes_them(group):
     window = junction.window_rows(CAPACITY)
     rows = 8 * 2 * window
 
-    def windows(rows, sources=2, out_norm_eps=EPS):
+    def windows(rows, *, sources, out_norm_eps):
         staged = multimem_view(rows, H, group.group_name)
         return K3AttnComm.row_windows(
             staged, sources, eps=EPS, out_norm_eps=out_norm_eps
         )
 
-    assert windows(rows) is None
-    assert windows(rows + 8).window_rows == window and windows(rows + 8).windows == 3
+    assert windows(rows, sources=2, out_norm_eps=EPS) is None
+    nominal = windows(rows + 8, sources=2, out_norm_eps=EPS)
+    assert nominal.window_rows == window and nominal.windows == 3
     # Only partials the junction then mixes get windows.
-    assert windows(rows + 8, sources=AttnResRowJunction.MAX_SOURCES + 1) is None
-    assert windows(rows + 8, out_norm_eps=EPS / 2) is None
+    assert (
+        windows(rows + 8, sources=AttnResRowJunction.MAX_SOURCES + 1, out_norm_eps=EPS)
+        is None
+    )
+    assert windows(rows + 8, sources=2, out_norm_eps=EPS / 2) is None
 
 
 def _ordinary_bytes() -> int:
@@ -498,7 +508,9 @@ def _check_row_junction_survives_release() -> None:
     junction = K3AttnComm.row_junction
     with saver.named_region("executor_inputs"):
         cases = [_Junction(world, kind, 8113, 9) for kind in ("attention", "moe")]
-        expected = [case.snapshot(case.run(windowed=False)) for case in cases]
+        expected = [
+            case.snapshot(case.run(windowed=False, mixed=True)) for case in cases
+        ]
     tables = (junction.flag_peers, junction.column_peers, junction.ready_peers)
     pointers = [table.data_ptr() for table in tables]
     contents = [table.cpu() for table in tables]
@@ -522,7 +534,7 @@ def _check_row_junction_survives_release() -> None:
         assert [table.data_ptr() for table in tables] == pointers
         assert all(torch.equal(t.cpu(), c) for t, c in zip(tables, contents))
         for case, reference in zip(cases, expected):
-            got = case.snapshot(case.run(windowed=True))
+            got = case.snapshot(case.run(windowed=True, mixed=True))
             torch.cuda.synchronize()
             dist.barrier()
             for name, a, b in zip(("residual", "mix", "columns"), got, reference):
