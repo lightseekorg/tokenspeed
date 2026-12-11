@@ -889,6 +889,9 @@ _GROUP_ROWS = gl.constexpr(6)
 _GROUP_TILE = gl.constexpr(64)
 _GROUP_HEADS = gl.constexpr(32)
 _GROUP_STAGES = gl.constexpr(2)
+# Groups whose tile counts a program sums at a time, one a lane.
+_WALK_BLOCK = gl.constexpr(64)
+_WALK_LAYOUT = gl.constexpr(gl.BlockedLayout([1], [64], [1], [0]))
 # Per-device resident waves of the grouped and candidate scorers. They come from
 # the register and LDS use of the first compiled launch; later launches reuse
 # them to size the grid.
@@ -1318,6 +1321,24 @@ def _group_slot(row, rows, visible, request_ids, capacity):
     return request, vis, live
 
 
+@gluon.jit
+def _group_block_tiles(visible, rows, capacity, block):
+    # Key tiles each group of a block of _WALK_BLOCK groups scans: the tiles up to
+    # its widest live row's visible end, rounded to 8 keys as the stores pad.
+    layout: gl.constexpr = gl.BlockedLayout([1, 8], [64, 1], [1, 1], [1, 0])
+    g = block * _WALK_BLOCK + gl.arange(
+        0, _WALK_BLOCK, layout=gl.SliceLayout(1, layout)
+    )
+    k = gl.arange(0, 8, layout=gl.SliceLayout(0, layout))
+    row = g[:, None] * _GROUP_ROWS + k[None, :]
+    ok = (k[None, :] < _GROUP_ROWS) & (row < rows)
+    vis = gl.load(visible + row, mask=ok, other=0).to(gl.int64)
+    vis = gl.minimum(gl.maximum(vis, 0), capacity)
+    reach = gl.max(vis, axis=1).to(gl.int32)
+    tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
+    return gl.convert_layout(tiles, _WALK_LAYOUT)
+
+
 def _group_launch_metadata(grid, kernel, args):
     rows, width = args["logits"].shape
     return {
@@ -1336,7 +1357,7 @@ def _group_launch_metadata(grid, kernel, args):
         "logits_stride",
         "num_pages",
         "width",
-        "tiles_per_cta",
+        "min_walk",
     ),
 )
 def gluon_dsv41_index_grouped_gfx950(
@@ -1355,13 +1376,15 @@ def gluon_dsv41_index_grouped_gfx950(
     page_stride_bytes,
     num_pages,
     width,
-    tiles_per_cta,
+    min_walk,
 ):
-    """Score up to 6 consecutive query rows against the paged FP4 index cache.
+    """Score groups of 6 consecutive query rows against the paged FP4 index cache.
 
-    Program (g, s) scores rows 6g..6g+5 over tiles of 64 keys, from tile
-    s * tiles_per_cta on. Consecutive rows with one request id share the first
-    such row's page table, so each key tile is read once for all of them. A row
+    Group g holds rows 6g..6g+5 and scans the tiles of 64 keys up to its widest
+    row's visible end. The programs split the groups' tiles, in group order,
+    into equal shares of at least min_walk tiles; a share can span groups.
+    Consecutive rows with one request id share the first such row's page table,
+    so each key tile is read once for all of them. A row
     past rows or with no visible key is scored with no other row's table. For
     every scored row the kernel stores logits[row, key] for each key below the
     row's visible count, pads with -inf up to the next multiple of 8 (capped at
@@ -1383,10 +1406,8 @@ def gluon_dsv41_index_grouped_gfx950(
         page_stride_bytes: Bytes between cache pages.
         num_pages: Cache pages; a page id outside [0, num_pages) scores -inf.
         width: Columns of logits (keys of a row).
-        tiles_per_cta: Tiles of 64 keys a program scores.
+        min_walk: Fewest tiles a program takes.
     """
-    first_row = gl.program_id(0) * _GROUP_ROWS
-    split = gl.program_id(1)
     layouts: gl.constexpr = _group_layouts()
     mfma: gl.constexpr = layouts[0]
     dot_a: gl.constexpr = layouts[1]
@@ -1394,10 +1415,6 @@ def gluon_dsv41_index_grouped_gfx950(
     a_half: gl.constexpr = layouts[5]
     b_item: gl.constexpr = layouts[7]
     capacity = gl.minimum(table_width.to(gl.int64) * 64, width.to(gl.int64))
-    group = _group_load(
-        q, q_scales, weights, visible, request_ids, first_row, rows, capacity,
-        mfma, dot_a, a_half,
-    )  # fmt: skip
     columns = gl.arange(0, _GROUP_TILE, layout=gl.SliceLayout(0, _GROUP_OUT))
     value_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, 1], [1, 0])
     scale_layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [1, 1], [1, 0])
@@ -1408,85 +1425,130 @@ def gluon_dsv41_index_grouped_gfx950(
     scale_ring = gl.allocate_shared_memory(
         gl.uint8, [_GROUP_STAGES * _GROUP_TILE, _SCALE_DIM], ring_layout
     )
-    for head in range(_GROUP_ROWS):
-        # The run of rows with head's request id, from head on; a later head
-        # of the same request has nothing to score.
-        head_id = _group_request(group, head)
-        prev_id = _group_request(group, gl.maximum(head - 1, 0))
-        head_in = (first_row + head < rows) & ((head == 0) | (head_id != prev_id))
-        live = _group_live(group, head, head_id)
-        reach = _group_reach(group, live)
-        tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
-        start = split * tiles_per_cta
-        end = gl.minimum(start + tiles_per_cta, tiles)
-        if head_in & (start < end):
-            table_row = page_table + (first_row + head).to(gl.int64) * table_stride
-            # Page ids as scalars, read two tiles before their copy is issued: by
-            # then the in-order vmcnt has passed them.
-            page_0 = gl.load(table_row + start)
-            page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
-            page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
-            full = _group_full(group, live)
-            count = end - start
-            for stage in gl.static_range(_GROUP_STAGES - 1):
-                _group_issue(
-                    index_k_cache,
-                    page_0,
-                    num_pages,
-                    page_stride_bytes,
-                    value_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
-                    scale_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
-                    value_layout,
-                    scale_layout,
-                )
-            for base in range(0, count, _GROUP_STAGES):
-                for stage in gl.static_range(_GROUP_STAGES):
-                    i = base + stage
-                    if i < count:
-                        other: gl.constexpr = (
-                            stage + _GROUP_STAGES - 1
-                        ) % _GROUP_STAGES
-                        _group_issue(
-                            index_k_cache,
-                            page_1,
-                            num_pages,
-                            page_stride_bytes,
-                            value_ring.slice(other * _GROUP_TILE, _GROUP_TILE, dim=0),
-                            scale_ring.slice(other * _GROUP_TILE, _GROUP_TILE, dim=0),
-                            value_layout,
-                            scale_layout,
-                        )
-                        # Wait for tile i's copy. Issued after it, in the in-order
-                        # vmcnt: tile i + 1's copy (5 instructions) and, past an
-                        # unmasked tile, that tile's 6 buffer stores. wait_group
-                        # counts only the copies, so it would wait for the stores.
-                        if (i > 0) & ((start + i) * _GROUP_TILE <= full):
-                            lanes = _group_wait_vmcnt(columns, 11)
-                        else:
-                            lanes = _group_wait_vmcnt(columns, 5)
-                        ok = (page_0 >= 0) & (page_0 < num_pages)
-                        page_0 = page_1
-                        page_1 = page_2
-                        page_2 = gl.load(table_row + gl.minimum(start + i + 3, end - 1))
-                        positions = (start + i) * _GROUP_TILE + lanes
-                        stage_values = value_ring.slice(
-                            stage * _GROUP_TILE, _GROUP_TILE, dim=0
-                        )
-                        stage_scales = scale_ring.slice(
-                            stage * _GROUP_TILE, _GROUP_TILE, dim=0
-                        )
-                        keys = _KeyTile.load(stage_values, stage_scales, dot_b, b_item)
-                        if (start + i + 1) * _GROUP_TILE <= full:
-                            _group_tile(
-                                group, keys, live, ok, logits, first_row, positions,
-                                logits_stride, width, mfma, False,
-                            )  # fmt: skip
-                        else:
-                            _group_tile(
-                                group, keys, live, ok, logits, first_row, positions,
-                                logits_stride, width, mfma, True,
-                            )  # fmt: skip
-            gl.amd.cdna4.async_copy.wait_group(0)
+    # This program's share [lo, hi) of all groups' tiles, in group order.
+    groups = (rows + _GROUP_ROWS - 1) // _GROUP_ROWS
+    blocks = (groups + _WALK_BLOCK - 1) // _WALK_BLOCK
+    total = 0
+    for block in range(blocks):
+        total += gl.sum(_group_block_tiles(visible, rows, capacity, block), axis=0)
+    share = gl.maximum((total + gl.num_programs(0) - 1) // gl.num_programs(0), min_walk)
+    lo = gl.program_id(0) * share
+    hi = gl.minimum(lo + share, total)
+    # The share's first group g: the groups before it end at or before lo, and
+    # cursor counts their tiles.
+    g = 0
+    cursor = 0
+    before_block = 0
+    for block in range(blocks):
+        tiles = _group_block_tiles(visible, rows, capacity, block)
+        before = before_block + gl.cumsum(tiles, axis=0) <= lo
+        g += gl.sum(before.to(gl.int32), axis=0)
+        cursor += gl.sum(gl.where(before, tiles, 0), axis=0)
+        before_block += gl.sum(tiles, axis=0)
+    while (cursor < hi) & (g < groups):
+        first_row = g * _GROUP_ROWS
+        group = _group_load(
+            q, q_scales, weights, visible, request_ids, first_row, rows, capacity,
+            mfma, dot_a, a_half,
+        )  # fmt: skip
+        # The share's tiles of this group.
+        first_tile = gl.maximum(lo - cursor, 0)
+        last_tile = hi - cursor
+        for head in range(_GROUP_ROWS):
+            # The run of rows with head's request id, from head on; a later head
+            # of the same request has nothing to score.
+            head_id = _group_request(group, head)
+            prev_id = _group_request(group, gl.maximum(head - 1, 0))
+            head_in = (first_row + head < rows) & ((head == 0) | (head_id != prev_id))
+            live = _group_live(group, head, head_id)
+            reach = _group_reach(group, live)
+            tiles = ((reach + 7) // 8 * 8 + _GROUP_TILE - 1) // _GROUP_TILE
+            start = first_tile
+            end = gl.minimum(last_tile, tiles)
+            if head_in & (start < end):
+                table_row = page_table + (first_row + head).to(gl.int64) * table_stride
+                # Page ids as scalars, read two tiles before their copy is issued: by
+                # then the in-order vmcnt has passed them.
+                page_0 = gl.load(table_row + start)
+                page_1 = gl.load(table_row + gl.minimum(start + 1, end - 1))
+                page_2 = gl.load(table_row + gl.minimum(start + 2, end - 1))
+                full = _group_full(group, live)
+                count = end - start
+                for stage in gl.static_range(_GROUP_STAGES - 1):
+                    _group_issue(
+                        index_k_cache,
+                        page_0,
+                        num_pages,
+                        page_stride_bytes,
+                        value_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
+                        scale_ring.slice(stage * _GROUP_TILE, _GROUP_TILE, dim=0),
+                        value_layout,
+                        scale_layout,
+                    )
+                for base in range(0, count, _GROUP_STAGES):
+                    for stage in gl.static_range(_GROUP_STAGES):
+                        i = base + stage
+                        if i < count:
+                            other: gl.constexpr = (
+                                stage + _GROUP_STAGES - 1
+                            ) % _GROUP_STAGES
+                            _group_issue(
+                                index_k_cache,
+                                page_1,
+                                num_pages,
+                                page_stride_bytes,
+                                value_ring.slice(
+                                    other * _GROUP_TILE, _GROUP_TILE, dim=0
+                                ),
+                                scale_ring.slice(
+                                    other * _GROUP_TILE, _GROUP_TILE, dim=0
+                                ),
+                                value_layout,
+                                scale_layout,
+                            )
+                            # Wait for tile i's copy. Issued after it, in the in-order
+                            # vmcnt: tile i + 1's copy (5 instructions) and, past an
+                            # unmasked tile, that tile's 6 buffer stores. wait_group
+                            # counts only the copies, so it would wait for the stores.
+                            if (i > 0) & ((start + i) * _GROUP_TILE <= full):
+                                lanes = _group_wait_vmcnt(columns, 11)
+                            else:
+                                lanes = _group_wait_vmcnt(columns, 5)
+                            ok = (page_0 >= 0) & (page_0 < num_pages)
+                            page_0 = page_1
+                            page_1 = page_2
+                            page_2 = gl.load(
+                                table_row + gl.minimum(start + i + 3, end - 1)
+                            )
+                            positions = (start + i) * _GROUP_TILE + lanes
+                            stage_values = value_ring.slice(
+                                stage * _GROUP_TILE, _GROUP_TILE, dim=0
+                            )
+                            stage_scales = scale_ring.slice(
+                                stage * _GROUP_TILE, _GROUP_TILE, dim=0
+                            )
+                            keys = _KeyTile.load(
+                                stage_values, stage_scales, dot_b, b_item
+                            )
+                            if (start + i + 1) * _GROUP_TILE <= full:
+                                _group_tile(
+                                    group, keys, live, ok, logits, first_row, positions,
+                                    logits_stride, width, mfma, False,
+                                )  # fmt: skip
+                            else:
+                                _group_tile(
+                                    group, keys, live, ok, logits, first_row, positions,
+                                    logits_stride, width, mfma, True,
+                                )  # fmt: skip
+                gl.amd.cdna4.async_copy.wait_group(0)
+        valid = (
+            group[0].valid, group[1].valid, group[2].valid,
+            group[3].valid, group[4].valid, group[5].valid,
+        )  # fmt: skip
+        cursor += (
+            (_group_reach(group, valid) + 7) // 8 * 8 + _GROUP_TILE - 1
+        ) // _GROUP_TILE
+        g += 1
 
 
 def _group_slots(device):
@@ -1515,18 +1577,12 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         request_ids: Contiguous int32 [rows]; consecutive equal ids share a table.
         logits: FP32 destination, [rows, width]; written as the kernel documents.
 
-    The grid is one program per group of 6 rows and per run of tiles. The runs
-    split the tiles so that the first launch's resident waves (cached per
-    device from the compiled kernel's registers) are all busy.
+    The grid is the resident waves (cached per device from the compiled
+    kernel's registers); the programs split the rows' visible tiles on the
+    device, so the grid depends on neither the rows' lengths nor the width.
     """
     rows, width = logits.shape
-    groups = triton.cdiv(rows, _GROUP_ROWS)
-    tiles = triton.cdiv(width, 64)
-    splits = max(1, min(tiles, triton.cdiv(_group_slots(logits.device), groups)))
-    tiles_per_cta = triton.cdiv(tiles, splits)
-    kernel = gluon_dsv41_index_grouped_gfx950[
-        (groups, triton.cdiv(tiles, tiles_per_cta))
-    ](
+    kernel = gluon_dsv41_index_grouped_gfx950[(_group_slots(logits.device),)](
         values,
         scales.view(torch.uint8),
         w,
@@ -1542,7 +1598,9 @@ def _launch_grouped(values, scales, w, cache_2d, table, visible, request_ids, lo
         int(cache_2d.stride(0)),
         int(cache_2d.shape[0]),
         width,
-        tiles_per_cta,
+        # Shares of at least 4 tiles: fewer would pay a group's query load and
+        # pipeline start for little key traffic.
+        4,
         num_warps=1,
         enable_fp_fusion=False,
         llvm_cl_opts="vectorize-slp=false",
