@@ -4078,6 +4078,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self._decode_schedule(swa_lens, global_lens),
                     positions,
                     out_rope_cache,
+                    None,
                 )
             return dsv41.selected_attention(
                 q,

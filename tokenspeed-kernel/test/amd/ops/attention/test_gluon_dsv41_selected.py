@@ -347,6 +347,7 @@ def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_
             None,
             positions,
             cos_sin,
+            None,
         )
         torch.testing.assert_close(out[..., :-64], unrotated[..., :-64], rtol=0, atol=0)
         torch.testing.assert_close(

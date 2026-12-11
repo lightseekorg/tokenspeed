@@ -856,12 +856,19 @@ def selected_attention_rope(
     schedule: object | None,
     positions: torch.Tensor,
     cos_sin_cache: torch.Tensor,
+    query_cos_sin: torch.Tensor | None,
 ) -> torch.Tensor:
     """Paged decode ``selected_attention`` followed by ``rope_inplace`` on its output.
 
     Arguments follow ``selected_attention`` (paged inputs, query_chunk_size 256)
     and ``rope_inplace``. A kernel that rotates the output in its epilogue is
     used when one is registered; otherwise the two ops run back to back.
+
+    With ``query_cos_sin`` (an FP32 [positions, 64] table), q's RoPE tail is
+    not yet rotated and is rotated with that table before the attention, as
+    ``rope_pad_query`` would. A kernel may rotate it in its prologue and leave
+    q unchanged; otherwise q's tail is rotated in place. With None, q is
+    already rotated.
     """
     try:
         kernel = select_kernel(
@@ -875,6 +882,8 @@ def selected_attention_rope(
             override=None,
         )
     except NoKernelFoundError:
+        if query_cos_sin is not None:
+            rope_inplace(q, positions, query_cos_sin, None)
         out = selected_attention(
             q,
             swa_cache,
@@ -906,6 +915,7 @@ def selected_attention_rope(
         schedule,
         positions,
         cos_sin_cache,
+        query_cos_sin,
     )
 
 
