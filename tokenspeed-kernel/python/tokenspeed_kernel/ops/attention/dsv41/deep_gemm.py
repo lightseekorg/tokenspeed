@@ -139,7 +139,11 @@ if platform.is_ascend_950 and has_optional_package("tile_kernels"):
     )(ascend_tile_index_query_rope_quant)
 
 
-if platform.is_ascend_950 and has_optional_package("deep_gemm"):
+if (
+    platform.is_ascend_950
+    and has_optional_package("deep_gemm")
+    and has_optional_package("tile_kernels")
+):
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
         ascend_deep_gemm_dsv41_index_topk,
     )

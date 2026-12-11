@@ -88,7 +88,10 @@ def _expand_block_table_rows_kernel(Rows, Values, Out, BLOCK: tl.constexpr):
         tl.store(out + col, tl.where(col < end, value, -1), col < width)
 
 
-@triton.jit(do_not_specialize_on_alignment=["Values", "Rows", "Out"])
+@triton.jit(
+    do_not_specialize=["value_stride"],
+    do_not_specialize_on_alignment=["Values", "Rows", "Out"],
+)
 def _ascend_expand_block_table_rows(
     Rows, Values, Out, value_stride, BLOCK: tl.constexpr
 ):

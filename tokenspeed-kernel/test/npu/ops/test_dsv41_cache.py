@@ -69,6 +69,37 @@ def test_page_planar_round_trip(fmt, dim, data_bytes):
     torch.testing.assert_close(read.cpu(), decoded.bfloat16(), rtol=0, atol=0)
 
 
+def test_packed_decode_graph_replays_changed_prefixes():
+    seq = torch.tensor([12, 31], device="npu", dtype=torch.int32)
+    pools = torch.tensor([17, 5], device="npu", dtype=torch.int64)
+    starts = torch.tensor([0, 2, 5], device="npu", dtype=torch.int32)
+    outputs = tuple(
+        torch.empty(n, device="npu", dtype=torch.int64) for n in (8, 8, 2, 2)
+    )
+
+    def prepare():
+        dsv41.decode_rows(seq, pools, *outputs, 2, 0, 4, query_start_loc=starts)
+
+    prepare()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        prepare()
+    for boundaries, positions, requests, lengths in (
+        ([0, 2, 5], [8, 9, 27, 28, 29], [0, 0, 1, 1, 1], [10, 30]),
+        ([0, 1, 4], [8, 27, 28, 29], [0, 1, 1, 1], [9, 30]),
+    ):
+        starts.copy_(torch.tensor(boundaries, dtype=starts.dtype))
+        graph.replay()
+        padding = [-1] * (8 - len(positions))
+        expected = (positions + padding, requests + padding, lengths, [17, 5])
+        for got, want in zip(outputs, expected, strict=True):
+            assert got.tolist() == want
+
+    starts.copy_(torch.tensor([0, 5, 7], dtype=starts.dtype))
+    with pytest.raises(ValueError, match="packed query intervals"):
+        prepare()
+
+
 def test_packed_decode_positions_and_window():
     def tensor(values):
         return torch.tensor(values, dtype=torch.int32, device="npu")

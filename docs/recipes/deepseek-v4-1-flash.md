@@ -148,7 +148,7 @@ For three proposals per request, use `--speculative-algorithm DSPARK`,
 Each step evaluates three draft rows and four target verification rows. The
 trained checkpoint block is the default when the widths are omitted.
 
-With the [Ascend decode wheels](../../tokenspeed-kernel-npu/README.md),
+With the [Ascend decode wheels](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#deepseek-v41-on-ascend-950),
 `TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN=1` selects page-planar decode
 attention. It requires MXFP8 SWA, NVFP4 compressed KV, unsharded queries,
 head TP 1 and KV parallelism 1. `TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT=1`

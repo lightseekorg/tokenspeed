@@ -37,11 +37,12 @@ if compgen -G "$out/*.whl" > /dev/null; then
     echo "Use an output directory without existing wheels: $out" >&2
     exit 2
 fi
-work=$(mktemp -d "$out/sources.XXXXXX")
 mirror=${3:-}
 if [[ -n "$mirror" ]]; then mirror=$(cd "$mirror" && pwd); fi
 : "${ASCEND_HOME_PATH:?Source CANN set_env.sh before building}"
 python -c 'import wheel, torch, torch_npu'
+work=$(mktemp -d "$out/sources.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
 build_vendor() {
     local name=$1 revision=$2 repo="https://github.com/deepseek-ai/$1.git"
     if [[ -n "$mirror" ]]; then repo="$mirror/$name"; fi
@@ -52,9 +53,11 @@ build_vendor() {
         test "$(git rev-parse HEAD)" = "$revision"
         if [[ -n "$mirror" ]]; then
             # Use pinned commits from an initialized, trusted local source mirror.
-            while read -r key path; do
-                git config "${key%.path}.url" "$mirror/$name/$path"
-            done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.path$')
+            if [[ -f .gitmodules ]]; then
+                while read -r key path; do
+                    git config "${key%.path}.url" "$mirror/$name/$path"
+                done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' || true)
+            fi
             git -c protocol.file.allow=always submodule update --init --recursive
         else
             git submodule update --init --recursive

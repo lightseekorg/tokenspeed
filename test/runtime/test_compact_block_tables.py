@@ -531,6 +531,16 @@ def test_compact_upload_drains_before_release_and_refills_after_resume():
         torch.npu.empty_cache()
         try:
             saver.pause("weights")
+            table_block = next(
+                block
+                for block in saver.stats()["blocks"]
+                if 0 <= ptr - int(block["ptr"], 16) < block["aligned_bytes"]
+            )
+            assert table_block["tag"] == "weights"
+            assert not table_block["mapped"] and not table_block["physical_live"]
+            # Graph pools from other forwards can still be resident after
+            # releasing weights. Check process-wide occupancy after full release.
+            saver.pause()
             stats = saver.stats()
             assert stats["physical_bytes"] == 0
             managed = [

@@ -245,6 +245,10 @@ decoder's retained rows alongside the full coordinates. Extend and verify
 rows can share a batch. Missing pages resolve to -1. Standalone compressor
 and page-table queries use the same address rules.
 
+For packed decode, the verify-layout producer bounds each request's retained
+prefix and the total query count. Ascend graph replay reads the current CSR
+boundaries from device memory. Eager calls also check their values on the host.
+
 For each unsharded prefill batch, `prefill_workspace_rows` expands compact
 scheduler spans in one launch into SWA prefix and current-row maps, query
 windows and per-ratio global history bases. SWA rows are relative to the

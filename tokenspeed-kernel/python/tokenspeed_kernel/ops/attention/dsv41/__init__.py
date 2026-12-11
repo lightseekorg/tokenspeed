@@ -1975,7 +1975,14 @@ def decode_rows(
             )
         ):
             raise ValueError("invalid decode address tables or output buffers")
-    if query_start_loc is not None and not positions.is_cuda:
+    ascend = positions.device.type == "npu" and current_platform().is_ascend_950
+    # The verify-layout producer bounds the counts before publishing the CSR.
+    # Inspecting its device values during capture would synchronize the stream.
+    if (
+        query_start_loc is not None
+        and not positions.is_cuda
+        and not (ascend and torch.npu.is_current_stream_capturing())
+    ):
         counts = query_start_loc.diff().to(torch.int64)
         if (
             query_start_loc[0] != 0
@@ -1985,7 +1992,6 @@ def decode_rows(
             or (counts[actual_bs:] != 0).any()
         ):
             raise ValueError("packed query intervals must be live prefixes or padding")
-    ascend = positions.device.type == "npu" and current_platform().is_ascend_950
     if not positions.is_cuda and not ascend:
         lengths.zero_()
         lengths[:actual_bs].copy_(seq_lens[:actual_bs].clamp_min(width))
