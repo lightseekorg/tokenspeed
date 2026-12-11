@@ -2827,7 +2827,9 @@ rows of vocabularies of 180,000 or more split into 32,768-wide tiles up to 128
 rows (1.5x faster than one program per row at 65 rows to 128 rows). The row
 count selects the kernel and its tile: during warmup (`is_warming_up()`) the
 operator compiles every kernel and tile that any row count and either output
-dtype select, so a new batch size compiles nothing while serving.
+dtype select, so a new batch size compiles nothing while serving. The output
+stride is a compile-time value. Warmup compiles the stride of the warmed
+buffer and the unit stride.
 
 The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. Each
 program advances the logits pointer to its row in int64, so the 32-bit

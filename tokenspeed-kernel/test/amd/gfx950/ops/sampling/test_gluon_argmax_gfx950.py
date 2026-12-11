@@ -367,13 +367,20 @@ _WARMUP_VOCABS = {**MODEL_VOCABS, "qwen4": 248320}
 @pytest.mark.parametrize(
     "vocab", list(_WARMUP_VOCABS.values()), ids=list(_WARMUP_VOCABS)
 )
-def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
+@pytest.mark.parametrize("out_stride", [1, 3], ids=["contiguous_out", "strided_out"])
+def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int, out_stride: int):
     """Warmup covers every row tier and both output dtypes.
 
     Startup warms one launch. The sampler then launches any row count with
     its int32 buffer or the default int64 output, and each is its own binary.
+    The buffer keeps the stride of the warmed launch, which is a compile-time
+    value of the kernels.
     """
     logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
+
+    def buffer(rows: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(rows * out_stride, dtype=dtype, device="cuda")[::out_stride]
+
     kernels = (
         argmax_impl.gluon_argmax_gfx950,
         argmax_impl.gluon_argmax_split_fixed_block_gfx950,
@@ -381,7 +388,7 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
     )
 
     def run(rows: int) -> None:
-        for out in (None, torch.empty(rows, dtype=torch.int32, device="cuda")):
+        for out in (None, buffer(rows, torch.int32), buffer(rows, torch.int64)):
             result = argmax_impl.launch_gluon_argmax_gfx950(
                 logits[:rows], out=out, warm_variants=False
             )
@@ -393,7 +400,7 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int):
         kernels,
         lambda: argmax_impl.launch_gluon_argmax_gfx950(
             logits[:4],
-            out=torch.empty(4, dtype=torch.int64, device="cuda"),
+            out=buffer(4, torch.int64),
             warm_variants=True,
         ),
         run,
