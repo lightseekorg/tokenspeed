@@ -28,8 +28,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
+
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
@@ -73,10 +76,11 @@ from tokenspeed.runtime.layers.attention.registry import (
     _resolve_attn_side,
     _resolve_cache_family,
 )
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
 def _recipe(
-    *, layer_types: tuple[str, ...], speculative: bool, width: int
+    *, flat_kv: bool, layer_types: tuple[str, ...], speculative: bool, width: int
 ) -> Qwen4ExpRecipe:
     text_config = SimpleNamespace(
         ple_layer_ids=(1, 2),
@@ -131,18 +135,18 @@ def _recipe(
         if speculative
         else None
     )
-    return Qwen4ExpRecipe(
-        server_args=SimpleNamespace(
+    return make_qwen4_exp_recipe(
+        flat_kv=flat_kv,
+        server_args=ServerArgs(
+            model="unused",
+            device="cpu",
             kv_offload_config=None,
-            block_size=64,
             max_total_tokens=None,
             speculative_num_draft_tokens=width,
             speculative_eagle_topk=1,
-            speculative_draft_tree=False,
             enable_replay_ssm=True,
             mamba_ssm_dtype="float32",
             enable_qsa_prefill_bf16_scratch=False,
-            qwen4_exp_flat_kv=False,
         ),
         model_config=model_config,
         attn_config=config,
@@ -182,7 +186,7 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
     )
     profile = _resolve_attn_side(model_config, None)
     config = _recipe(
-        layer_types=(FULL_ATTENTION,), speculative=False, width=1
+        flat_kv=False, layer_types=(FULL_ATTENTION,), speculative=False, width=1
     ).attn_config
     if has_gdn:
         config = replace(
@@ -213,6 +217,7 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
 def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) -> None:
     recipe = _recipe(
+        flat_kv=False,
         layer_types=(FULL_ATTENTION, FULL_ATTENTION),
         speculative=speculative,
         width=width,
@@ -257,7 +262,9 @@ def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) 
 def test_qwen4_qsa_rejects_geometry_outside_model_page(
     monkeypatch, group_rows, entry_stride, field_rows
 ) -> None:
-    recipe = _recipe(layer_types=(FULL_ATTENTION,), speculative=False, width=1)
+    recipe = _recipe(
+        flat_kv=False, layer_types=(FULL_ATTENTION,), speculative=False, width=1
+    )
     compressed, recent = recipe._qsa_fields()
     monkeypatch.setattr(
         recipe,
@@ -290,7 +297,10 @@ def test_qwen4_qsa_rejects_geometry_outside_model_page(
 def test_qwen4_state_layer_still_requires_linear_geometry() -> None:
     with pytest.raises(ValueError, match="linear-attention component"):
         _recipe(
-            layer_types=(LINEAR_ATTENTION, FULL_ATTENTION), speculative=False, width=1
+            flat_kv=False,
+            layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
+            speculative=False,
+            width=1,
         )
 
 
@@ -301,6 +311,7 @@ def test_qwen4_side_caches_preserve_kv_capacity(
     speculative: bool, has_gdn: bool, ssm_dtype: str
 ) -> None:
     recipe = _recipe(
+        flat_kv=False,
         layer_types=(FULL_ATTENTION, FULL_ATTENTION),
         speculative=speculative,
         width=1,
@@ -323,7 +334,8 @@ def test_qwen4_side_caches_preserve_kv_capacity(
                 tp_size=1,
             ),
         )
-        recipe = Qwen4ExpRecipe(
+        recipe = make_qwen4_exp_recipe(
+            flat_kv=False,
             server_args=recipe.server_args,
             model_config=recipe.model_config,
             attn_config=replace(recipe.attn_config, components=components),
@@ -382,7 +394,10 @@ def test_qwen4_side_caches_preserve_kv_capacity(
 @pytest.mark.parametrize("geometry", ["wide_ple", "different_draft_index_width"])
 def test_qwen4_side_cache_geometry_can_require_separate_planes(geometry: str) -> None:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=1
+        flat_kv=False,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=True,
+        width=1,
     )
     recipe.cache_budget_bytes = 16 << 20
     if geometry == "wide_ple":
@@ -406,7 +421,9 @@ def test_qwen4_side_cache_geometry_can_require_separate_planes(geometry: str) ->
 
 
 def test_qwen4_zero_index_width_keeps_geometry_validation() -> None:
-    recipe = _recipe(layer_types=(FULL_ATTENTION,), speculative=False, width=1)
+    recipe = _recipe(
+        flat_kv=False, layer_types=(FULL_ATTENTION,), speculative=False, width=1
+    )
     recipe.model_config.hf_text_config.indexer_head_dim = 0
     with pytest.raises(ValueError, match="invalid geometry"):
         recipe.setup()
@@ -414,9 +431,11 @@ def test_qwen4_zero_index_width_keeps_geometry_validation() -> None:
 
 def _flat_kv_recipe() -> Qwen4ExpRecipe:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=False, width=1
+        flat_kv=True,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=False,
+        width=1,
     )
-    recipe.server_args.qwen4_exp_flat_kv = True
     recipe.server_args.mapping = Mapping(rank=0, world_size=1)
     recipe.cache_budget_bytes = 16 << 20
     return recipe
@@ -533,7 +552,7 @@ def test_flat_kv_rejects_a_stride_that_is_not_whole_atom_pages() -> None:
             for field in arena.plan.fields
         ),
     )
-    with pytest.raises(ValueError, match="is not divisible by atom-page payload"):
+    with pytest.raises(ValueError, match="is not divisible by page payload"):
         pool.atom_pages_per_block(FULL_ATTENTION, 64, write_slot_dtype=torch.int32)
 
 
@@ -550,11 +569,14 @@ def test_flat_kv_reduces_resident_bytes_under_pp_without_gdn() -> None:
     assert min(stage.resident_block_bytes for stage in stages) < whole.lcm_block_bytes
 
 
-def test_flat_kv_rejects_mxfp8_draft_scale_addressing() -> None:
+@pytest.mark.parametrize("flat", [False, True])
+def test_qsa_draft_rejects_mxfp8_kv(flat: bool) -> None:
     recipe = _recipe(
-        layer_types=(FULL_ATTENTION, FULL_ATTENTION), speculative=True, width=3
+        flat_kv=flat,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=True,
+        width=3,
     )
-    recipe.server_args.qwen4_exp_flat_kv = True
     recipe.server_args.mapping = Mapping(rank=0, world_size=1)
     recipe.cache_budget_bytes = 16 << 20
     recipe.attn_config = replace(
@@ -567,12 +589,44 @@ def test_flat_kv_rejects_mxfp8_draft_scale_addressing() -> None:
         kv_cache_dtype=torch.float8_e4m3fn,
         kv_cache_mxfp8=True,
     )
-    with pytest.raises(
-        NotImplementedError,
-        match=r"MXFP8 draft scale addressing.*--no-qwen4-exp-flat-kv",
-    ):
+    with pytest.raises(ValueError, match="QSA sparse attention does not support MXFP8"):
         recipe.setup()
-    recipe.server_args.qwen4_exp_flat_kv = False
-    assert FLAT_KV_PLANE not in {
-        plane.plane_id for plane in recipe.setup().spec.memory_plan.planes
-    }
+
+
+def test_qsa_target_can_share_flat_kv_with_a_dense_mxfp8_draft() -> None:
+    recipe = _recipe(
+        flat_kv=True,
+        layer_types=(FULL_ATTENTION, FULL_ATTENTION),
+        speculative=True,
+        width=3,
+    )
+    recipe.server_args.mapping = Mapping(rank=0, world_size=1)
+    recipe.cache_budget_bytes = 16 << 20
+    recipe.draft_model_config.hf_text_config = PretrainedConfig()
+    recipe.draft_attn_config = replace(
+        recipe.draft_attn_config,
+        components=(
+            replace(
+                recipe.draft_attn_config.components[0], backend_name="mha", head_dim=128
+            ),
+        ),
+        kv_cache_dtype=torch.float8_e4m3fn,
+        kv_cache_mxfp8=True,
+    )
+    setup = recipe.setup()
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    draft = create_cache_pool(
+        setup.spec.layer_view(first_layer=2, num_layers=1),
+        recipe.draft_attn_config,
+        arena,
+        num_layers=1,
+        rank=0,
+        field_layer_offset=2,
+    )
+    k_scale, _ = draft.get_kv_scale_buffer(0)
+    atom = draft.atom_pages_per_block(FULL_ATTENTION, 64, write_slot_dtype=torch.int64)
+    assert k_scale.is_contiguous()
+    scale_page = atom * 64 // draft.arena.plan.prefix_granularity
+    assert k_scale[scale_page].data_ptr() == arena.buffer.data_ptr() + (
+        arena.plan.field_page_byte_offset("layer.2.k_scale", 1)
+    )

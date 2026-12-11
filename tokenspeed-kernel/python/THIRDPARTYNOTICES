@@ -43,6 +43,9 @@ The Ascend SWA prefill transform adapts the RMSNorm, RoPE and FP8 routines
 from deepinfer/model_executor/layers/tilelang_ops/asc/{fused_transform,kv_quant}.py
 at revision 700814822b63fd04b73146b7deb346380cd90351. TokenSpeed supplies
 its mapped workspace and planar page addressing.
+The length-bounded Ascend candidate block reduction adapts the task scheduler
+and SIMD reduction in deepinfer/model_executor/layers/tilelang_ops/asc/candidate_blocks.py
+from the same revision.
 The full Apache License, Version 2.0 is included below.
 
 Notice for deepseek-ai/DeepEP

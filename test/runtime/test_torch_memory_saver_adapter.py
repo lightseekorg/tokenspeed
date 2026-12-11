@@ -897,51 +897,50 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
 
 
 def _check_retained_gdn_on_cuda():
-    from test.runtime.test_gdn_deferred_state import case, refresh, run
+    from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     reference = case(False, enable_memory_saver=True)
-    retained = case(True, 9, enable_memory_saver=True, preallocate_workspace=False)
+    retained = case(
+        False, history_capacity=9, enable_memory_saver=True, preallocate_workspace=False
+    )
     with saver.named_region("attention_state"):
-        slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+        slots = torch.tensor([1, 8], device="cuda", dtype=torch.int32)
         frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
         stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
         accepted = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
 
+    # The first eager metadata refresh allocates the retained workspace.
     for _ in range(3):
-        # The first metadata refresh allocates the retained workspace in the
-        # same way as a live eager batch, outside the enclosing startup scope.
         for _ in range(2):
-            refresh(reference, [1, 2])
-            refresh(retained, [1, 2])
+            refresh(reference, [1, 8])
+            refresh(retained, [1, 8], execution_slots=[2, 1])
             expected = run(reference, slots, frontier, stopped, accepted).cpu()
             actual = run(retained, slots, frontier, stopped, accepted).cpu()
             torch.testing.assert_close(actual, expected, atol=8e-4, rtol=2e-2)
             frontier.index_add_(0, slots.long(), accepted)
-        retained.backend.materialize_recurrent_state(None)
-        torch.testing.assert_close(
-            retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+        # Both slots still own accepted history for the next verify. At least
+        # two records per slot and the whole seeded convolution ring are live.
+        history = retained.backend._retained_history
+        tensors = (
+            history.records[:, 1:3, :2],
+            history.ring[:, 1:3],
+            history.slot_state[1:3],
+            history.decode_slots,
+            *retained.backend._verify_base_cache.values(),
+            *retained.backend._verify_grid_cache.values(),
+        )
+        _check_weights_release_and_resume(
+            saver, [(tensor, tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         )
 
-        records = retained.backend._pending_state.retained_records[:, 1, :4]
-        address, contents = records.data_ptr(), records.cpu()
-        grids = [
-            (tensor, tensor.data_ptr(), tensor.cpu())
-            for tensor in (
-                *retained.backend._verify_base_cache.values(),
-                *retained.backend._verify_grid_cache.values(),
-            )
-        ]
-        torch.cuda.synchronize()
-        saver.pause(tag="weights")
-        torch.cuda.empty_cache()
-        assert _ordinary_cuda_bytes() == 0
-        saver.resume(tag="weights")
-        assert records.data_ptr() == address
-        torch.testing.assert_close(records.cpu(), contents, atol=0, rtol=0)
-        for tensor, grid_address, grid_contents in grids:
-            assert tensor.data_ptr() == grid_address
-            torch.testing.assert_close(tensor.cpu(), grid_contents, atol=0, rtol=0)
+    fold(retained, (5, 2), (6, 1))
+    torch.testing.assert_close(
+        retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        conv(retained)[5:7], conv(reference)[5:7], atol=0, rtol=0
+    )
 
     # The subprocess owns these pools. Some Torch builds abort during
     # interpreter shutdown when they destroy preload-backed MemPools.
@@ -955,6 +954,108 @@ def test_retained_gdn_workspace_survives_weights_release():
         pytest.skip("requires NVIDIA SM90+ with CUDA VMM memory-saver hooks")
     pytest.importorskip("cutlass")
     _run_with_cuda_memory_saver(_check_retained_gdn_on_cuda, timeout=300)
+
+
+def _check_qwen_flat_kv_on_cuda():
+    """Check restored KV contents and addresses through repeated releases.
+
+    Run in the memory-saver subprocess and check that ordinary CUDA allocator
+    occupancy reaches zero on each release. After the final CUDA sync, use
+    ``os._exit`` to avoid tearing down preload-backed memory pools.
+    """
+    from tempfile import TemporaryDirectory
+    from test.runtime.test_qwen_flat_kv import build_qwen_cache, qwen_gdn_config
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+    with TemporaryDirectory() as model_dir:
+        build = build_qwen_cache(
+            model_dir,
+            qwen_gdn_config(full_attention_interval=4),
+            device="cuda",
+            kv_dtype="mxfp8",
+            speculative_algorithm=None,
+            enable_memory_saver=True,
+        )
+    pool = build.token_to_kv_pool
+    router = build.attn_backend.full_attn_backend
+    saver = pool.arena.memory_saver_adapter
+    layer = PagedAttention(
+        4, 128, 128**-0.5, 1, layer_id=3, rotary_emb=None, qk_norm=None
+    )
+    group_id = pool.history_group_by_layer()[layer.layer_id]
+    with saver.named_region("attention_state"):
+        router.init_cuda_graph_state(1)
+        lengths = torch.tensor([1], dtype=torch.int32, device="cuda")
+        requests = torch.tensor([0], dtype=torch.int32, device="cuda")
+        block_tables = {group_id: torch.tensor([[2]], dtype=torch.int32, device="cuda")}
+        k = torch.full((1, 1, 128), 2, dtype=torch.bfloat16, device="cuda")
+        v = -k
+        page_size = router.group_view(group_id, 1).kernel_page_size
+        scratch = tuple(
+            torch.empty((page_size, 1, 128), dtype=k.dtype, device=k.device)
+            for _ in range(2)
+        )
+
+    arena_views = (
+        *pool.get_kv_buffer(layer.layer_id),
+        *pool.get_kv_scale_buffer(layer.layer_id),
+        *pool.get_state_buffers(0),
+    )
+    addresses = tuple(tensor.data_ptr() for tensor in arena_views)
+
+    def store_and_read():
+        router.refresh_decode_metadata(
+            1,
+            1,
+            requests,
+            lengths,
+            forward_mode=ForwardMode.DECODE,
+            block_tables=block_tables,
+        )
+        group = router.group_view(group_id, 1)
+        pool.set_kv_buffer(layer, router.decode_window_locations(), k, v)
+        k_pages, v_pages, read_table = pool.dequant_kv_view(
+            layer.layer_id,
+            group.page_table[:, :1],
+            lengths,
+            1,
+            -1,
+            page_size,
+            scratch=scratch,
+        )
+        torch.testing.assert_close(k_pages[read_table.item(), :1], k, atol=0, rtol=0)
+        torch.testing.assert_close(v_pages[read_table.item(), :1], v, atol=0, rtol=0)
+        return group.page_table
+
+    for _ in range(3):
+        page_table = store_and_read()
+        expected = page_table.cpu()
+        table_address = page_table.data_ptr()
+        torch.cuda.synchronize()
+        saver.pause(tag="kv_cache")
+        saver.pause(tag="weights")
+        try:
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+        finally:
+            saver.resume(tag="weights")
+            saver.resume(tag="kv_cache")
+        assert page_table.data_ptr() == table_address
+        torch.testing.assert_close(page_table.cpu(), expected, atol=0, rtol=0)
+        assert tuple(tensor.data_ptr() for tensor in arena_views) == addresses
+    store_and_read()
+    torch.cuda.synchronize()
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_qwen_flat_kv_survives_repeated_release():
+    _run_with_cuda_memory_saver(_check_qwen_flat_kv_on_cuda)
 
 
 @pytest.mark.skipif(
@@ -1149,6 +1250,50 @@ def test_packed_mhc_weights_survive_repeated_memory_release():
 
     _require_packed_mhc()
     _run_with_cuda_memory_saver(_check_packed_mhc_weights_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
+def _check_shifted_mhc_weights_on_cuda():
+    from tokenspeed.runtime.models import deepseek_v41
+
+    def prepare_terms(weight):
+        # Stand-in for the gfx950 kernel: same shape and dtype, any platform.
+        high = weight.bfloat16()
+        return torch.stack([high, (weight - high.float()).bfloat16()])
+
+    deepseek_v41.prepare_mhc_shifted_weight = prepare_terms
+    DeepseekV41DecoderLayer = deepseek_v41.DeepseekV41DecoderLayer
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        layer = SimpleNamespace(
+            ffn_norm=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            hc_attn_fn=torch.randn(24, 4 * 5120, device="cuda") * 0.01,
+            hc_ffn_fn=torch.randn(24, 4 * 5120, device="cuda") * 0.01,
+            hc_attn_shifted_weight=None,
+            hc_ffn_shifted_weight=None,
+        )
+        DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
+    assert layer.hc_attn_shifted_weight is not None
+    assert layer.hc_ffn_shifted_weight is not None
+    buffers = (layer.hc_attn_shifted_weight, layer.hc_ffn_shifted_weight)
+    snapshots = [(b, b.data_ptr(), b.cpu()) for b in buffers]
+    for _ in range(2):
+        # A weight update refreshes the buffers in place.
+        DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        for tensor, pointer, reference in snapshots:
+            assert tensor.data_ptr() == pointer
+            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def test_shifted_mhc_weights_survive_repeated_memory_release():
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        pytest.skip("requires CUDA; torch_memory_saver does not detect ROCm")
+    _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
 
 
 @torch.inference_mode()

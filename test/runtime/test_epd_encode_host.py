@@ -87,12 +87,14 @@ def test_native_encode_settings_report_the_group_local_metric_rank(
     settings = EncodeSettings(
         rank=rank,
         tp_ranks=tp_ranks,
+        cpu_collective_timeout_seconds=None,
         collective_bind_host="127.0.0.1",
         handshake_address=None,
         engine_index=0,
         ready_response=None,
         bootstrap_port=None,
         bootstrap_url="http://127.0.0.1:1/route",
+        http_rvq=False,
         library="unused-mooncake-library",
         local_ip="127.0.0.1",
         protocol="tcp",
@@ -165,7 +167,11 @@ def _plane(
     metrics_options=None,
 ):
     ring = SendRing(
-        slots=slots, slot_bytes=slot_bytes, deepstack=deepstack, device="cpu"
+        slots=slots,
+        slot_bytes=slot_bytes,
+        deepstack=deepstack,
+        device="cpu",
+        http_rvq=False,
     )
     plane = EncodeDataPlane(
         model=tower,
@@ -311,7 +317,9 @@ def test_a_full_collection_runs_every_interval_of_batches():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_a_copy_is_reported_only_once_it_finished():
     tower = _Tower()
-    ring = SendRing(slots=1, slot_bytes=1024, deepstack=False, device="cuda")
+    ring = SendRing(
+        slots=1, slot_bytes=1024, deepstack=False, device="cuda", http_rvq=False
+    )
     plane = EncodeDataPlane(
         model=tower,
         cache=EmbeddingCache(1 << 20),
@@ -349,7 +357,9 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         plane = EncodeDataPlane(
             model=_Tower(),
             cache=cache,
-            ring=SendRing(slots=1, slot_bytes=1024, deepstack=False, device="cpu"),
+            ring=SendRing(
+                slots=1, slot_bytes=1024, deepstack=False, device="cpu", http_rvq=False
+            ),
             device="cpu",
             tp_cpu_group=dist.group.WORLD,
         )
@@ -434,7 +444,9 @@ def test_npu_encode_lands_rows_on_selected_device():
         pytest.skip("needs an NPU")
     tower = _Tower()
     device = torch.device("npu", torch.npu.current_device())
-    ring = SendRing(slots=1, slot_bytes=1024, deepstack=False, device=device)
+    ring = SendRing(
+        slots=1, slot_bytes=1024, deepstack=False, device=device, http_rvq=False
+    )
     plane = EncodeDataPlane(
         model=tower,
         cache=EmbeddingCache(1 << 20),

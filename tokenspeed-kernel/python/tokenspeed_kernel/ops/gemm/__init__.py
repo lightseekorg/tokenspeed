@@ -105,6 +105,7 @@ __all__ = [
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
     "plan_fp8_projection",
+    "plan_grouped_fp8_output_projection",
     "fp8_projection",
     "grouped_fp8_projection",
     "grouped_fp8_projection_quantize_fp8",
@@ -1045,6 +1046,28 @@ def mm(
         and out_dtype == torch.bfloat16
         and B.shape[-1] == K
     ):
+        if _platform.is_npu and A.device.type == "npu":
+            from tokenspeed_kernel_npu.ops.gemm import (
+                M128_WNZ_GEMM_NAME,
+                resolve_npu_m128_wnz_gemm,
+                run_npu_m128_wnz_gemm,
+            )
+
+            wnz_ops = resolve_npu_m128_wnz_gemm(A, B)
+            if wnz_ops is not None:
+                shape_params = {"M": M, "N": N, "K": K}
+                ShapeCapture.get().record(
+                    "gemm", "mm", M128_WNZ_GEMM_NAME, A.dtype, shape_params
+                )
+                with kernel_scope(
+                    "gemm",
+                    "mm",
+                    A.dtype,
+                    kernel_name=M128_WNZ_GEMM_NAME,
+                    **shape_params,
+                    has_out=out is not None,
+                ):
+                    return run_npu_m128_wnz_gemm(A, B, wnz_ops, bias=bias, out=out)
         # Row-parallel layers add bias only on rank 0. All ranks must expose
         # the same bias-free tuning branch for FI's timing collectives, even
         # when this rank's actual GEMM retains the generic biased path.
@@ -1662,6 +1685,36 @@ def grouped_bf16_projection_quantize_fp8(
 
 def _fp8_projection_signature():
     return dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype))
+
+
+def plan_grouped_fp8_output_projection(
+    grouped_weight: torch.Tensor, output_weight: torch.Tensor
+) -> KernelPlan:
+    """Select a fused grouped projection, MXFP8 cast and output projection.
+
+    Weights are E4M3 [groups, rank, input_dim] and [hidden_size, groups*rank].
+    The selected kernel takes MXFP8 activations and both prepared scale pairs,
+    and returns BF16 hidden states. Unsupported geometries raise during planning.
+    """
+    groups, rank, width = grouped_weight.shape
+    if output_weight.shape[1] != groups * rank:
+        raise ValueError("Output projection width must equal the grouped output width")
+    return KernelPlan.select(
+        "gemm",
+        "grouped_fp8_output_projection",
+        _fp8_projection_signature(),
+        features=frozenset(),
+        static_traits={
+            "groups": groups,
+            "rank": rank,
+            "width": width,
+            "hidden": output_weight.shape[0],
+        },
+        variable_traits=frozenset(),
+        declared_traits=frozenset(),
+        solution=None,
+        ignore_layout=False,
+    )
 
 
 def plan_fp8_projection(
@@ -4757,8 +4810,10 @@ def kimi3_router_projection(
 
     Args:
         hidden_states: BF16 activation shaped ``[M, 7168]``.
-        weight: BF16 router weight shaped ``[896, 7168]``.
-        out: Optional contiguous FP32 output buffer shaped ``[M, 896]``.
+        weight: BF16 router weight shaped ``[896, 7168]``, or a contiguous
+            block of its expert rows (a column-split rank's share), which the
+            ``"cublas"`` path serves above ``M = 4``.
+        out: Optional contiguous FP32 output buffer shaped ``[M, N]``.
         solution: ``"auto"`` selects a specialized CDNA4 or Hopper kernel
             when eligible and otherwise falls back to Torch. On NVIDIA the
             vendored CuTe ``"ll_bf16"`` kernels serve ``M <= 32`` when CuTe
@@ -4770,7 +4825,7 @@ def kimi3_router_projection(
             while the tensor-core GEMM stays flat (~7.3us), crossing between
             M=4 and M=8.
     Returns:
-        FP32 router logits shaped ``[M, 896]``.
+        FP32 router logits shaped ``[M, N]``.
     """
     m, output_width, input_width = _validate_fallback_projection(
         hidden_states,
@@ -4789,15 +4844,17 @@ def kimi3_router_projection(
         "torch",
     }:
         raise ValueError(f"unknown Kimi K3 router solution {solution!r}")
-    specialized = (
+    # A contiguous block of the router's experts, as a column-split rank projects.
+    block = (
         hidden_states.is_cuda
         and hidden_states.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
         and weight.is_contiguous()
         and input_width == KIMI3_HIDDEN_SIZE
-        and output_width == KIMI3_ROUTER_SIZE
+        and KIMI3_ROUTER_SIZE % output_width == 0
     )
+    specialized = block and output_width == KIMI3_ROUTER_SIZE
     if solution == "auto":
         platform = Platform.get()
         if platform.is_cdna4 and specialized and m == 1:
@@ -4823,16 +4880,23 @@ def kimi3_router_projection(
                 solution = "cublas"
             else:
                 solution = "cuda"
+        elif (
+            platform.is_hopper_plus
+            and block
+            and m > _ROUTER_CUDA_MAX_TOKENS
+            and _mm_out_dtype_supported()
+        ):
+            solution = "cublas"
         else:
             solution = "torch"
     if solution == "ll_bf16":
         return cute_dsl_ll_bf16_router(hidden_states, weight, out)
     if solution == "cublas":
-        if not specialized or not _mm_out_dtype_supported():
+        if not block or not _mm_out_dtype_supported():
             raise ValueError(
                 "Kimi K3 router cublas path requires contiguous BF16 "
-                "[M, 7168] input, [896, 7168] weight, and torch.mm out_dtype "
-                "support (torch >= 2.8)"
+                "[M, 7168] input, a [896 / n, 7168] weight block, and torch.mm "
+                "out_dtype support (torch >= 2.8)"
             )
         # cublasLt BF16xBF16 with FP32 accumulate AND FP32 store: same output
         # semantics as the CUDA kernel, flat ~7.3us across M on B300.

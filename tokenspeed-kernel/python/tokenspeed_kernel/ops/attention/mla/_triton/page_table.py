@@ -228,20 +228,23 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
         or source.shape[1] > out.shape[1]
     ):
         raise ValueError("page table copy exceeds capacity")
-    if not out.is_cuda:
+    ascend = out.device.type == "npu" and current_platform().is_ascend_950
+    if source.device != out.device or not (out.is_cuda or ascend):
         out.zero_()
         out[:live_rows, : source.shape[1]].copy_(source[:live_rows])
         return
     if out.numel():
-        blocks = triton.cdiv(out.shape[1], _COPY_BLOCK)
+        # Large Ascend tables need long vector transfers to saturate HBM.
+        block = 8192 if ascend else _COPY_BLOCK
+        blocks = triton.cdiv(out.shape[1], block)
         programs = min(blocks, max(1, triton.cdiv(_COPY_PROGRAMS, out.shape[0])))
         _copy_page_table_kernel[(out.shape[0], programs)](
-            source,
+            source if source.numel() else out,
             out,
             live_rows,
             source.shape[1],
             source.stride(0),
             out.shape[1],
             out.stride(0),
-            BLOCK=_COPY_BLOCK,
+            BLOCK=block,
         )

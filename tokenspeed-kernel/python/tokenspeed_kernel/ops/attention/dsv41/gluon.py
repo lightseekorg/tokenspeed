@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel import workspace
 from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
     launch_gfx950_logits,
     launch_gfx1250_logits,
@@ -41,6 +42,10 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 if current_platform().is_amd:
+    from tokenspeed_kernel_amd import _scratch
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        dense_prefill as gfx950_dense_prefill,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
@@ -54,17 +59,25 @@ if current_platform().is_amd:
         launch_gluon_dsv41_selected_attention_gfx1250 as _dsv41_selected_gfx1250,
     )
 
+    # The gfx950 selected attention caches its zero row in the scratch region,
+    # which follows the zeroed-state region (as registered by the GEMMs too,
+    # for processes that import only this family).
+    workspace.add_state_region_setter(_scratch.set_scratch_region)
+
     _SIGNATURES = frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))})
+    _GFX950_PREFILL_WIDTHS = frozenset({128, 384, 512, 640, 768, 1024, 1152})
     _INDEX_TRAITS = {
         "index_heads": frozenset(range(1, 33)),
         "index_k_format": frozenset({"mxfp4"}),
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
-    # The gfx950 wrapper resolves the selected rows' slots into slots.out.
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out and
+    # takes queries packed ahead (the decode monokernel's front).
     _GFX950_INDEX_TRAITS = {
         **_INDEX_TRAITS,
         "supports_selection_slots": frozenset({True}),
+        "supports_prepared_index_query": frozenset({True}),
     }
 
     @register_kernel(
@@ -88,7 +101,7 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             "head_dim": frozenset({512}),
-            "selected_width": frozenset({128, 384, 512, 640, 768, 1024, 1152}),
+            "selected_width": _GFX950_PREFILL_WIDTHS,
             "cache_layout": frozenset({"dense_workspace"}),
             "metadata_dtypes": frozenset({torch.int32}),
             "sinks": frozenset({True}),
@@ -188,6 +201,99 @@ if current_platform().is_amd:
             None,
             positions,
             cos_sin_cache,
+        )
+
+    @register_kernel(
+        "attention",
+        "dsv41_selected_prefill_attention_rope",
+        name="gluon_dsv41_selected_prefill_attention_rope_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsv41_selected_prefill_attention_rope_gfx950(
+        q: torch.Tensor,
+        swa_cache: torch.Tensor,
+        global_cache: torch.Tensor | None,
+        attn_sink: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor | None,
+        query_chunk_size: int,
+        prefill_kv: torch.Tensor,
+        prefill_indices: torch.Tensor,
+        positions: torch.Tensor,
+        query_cos_sin: torch.Tensor | None,
+        out_cos_sin: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Workspace prefill attention with both RoPEs in the gfx950 kernel.
+
+        Returns None, writing nothing, for shapes the kernel does not fuse.
+
+        Args:
+            q: BF16 [T, H, 512] query. With query_cos_sin its RoPE tail is not
+                yet rotated; the kernel leaves q unchanged.
+            swa_cache: Unused; the selected rows are in prefill_kv.
+            global_cache: Unused; the selected rows are in prefill_kv.
+            attn_sink: Attention sink logits, at least H values.
+            softmax_scale: Attention softmax scale factor.
+            out: Optional contiguous BF16 [T, H, 512] output buffer, or None.
+            query_chunk_size: Unused; the kernel handles every row at once.
+            prefill_kv: Contiguous BF16 [rows, 1, 512] workspace.
+            prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
+            positions: Integer [T] token positions into the tables; -1 pads.
+            query_cos_sin: Optional FP32 [positions, 64] table that rotates
+                q's tail before the attention, or None.
+            out_cos_sin: Optional FP32 [positions, 64] table with inverse
+                sine signs that rotates the output's tail, or None.
+
+        Returns:
+            The BF16 [T, H, 512] output (out when given), or None when the
+            kernel does not serve the inputs.
+        """
+        if (
+            q.shape[0] == 0
+            or q.dtype != torch.bfloat16
+            or q.shape[-1] != 512
+            or prefill_kv.dtype != torch.bfloat16
+            or not prefill_kv.is_contiguous()
+            or prefill_indices.dtype != torch.int32
+            or prefill_indices.shape[-1] not in _GFX950_PREFILL_WIDTHS
+            or not gfx950_dense_prefill.fuses_rope(q, prefill_indices)
+            or (out is not None and not out.is_contiguous())
+            or positions.dtype not in (torch.int32, torch.int64)
+            or any(
+                table is not None
+                and (
+                    table.ndim != 2
+                    or table.shape[1] != 64
+                    or table.dtype != torch.float32
+                    or table.stride(1) != 1
+                )
+                for table in (query_cos_sin, out_cos_sin)
+            )
+        ):
+            return None
+        return _dsv41_dense_prefill_gfx950(
+            q.contiguous(),
+            prefill_kv,
+            prefill_indices.contiguous(),
+            torch.full(
+                (q.shape[0],),
+                prefill_indices.shape[-1],
+                dtype=torch.int32,
+                device=q.device,
+            ),
+            attn_sink[: q.shape[1]].contiguous(),
+            softmax_scale,
+            out,
+            positions.contiguous(),
+            query_cos_sin,
+            out_cos_sin,
         )
 
     @register_kernel(

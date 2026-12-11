@@ -389,6 +389,7 @@ class Envs:
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
     MOONCAKE_CHECK_SERVER = EnvBool(False)
+    # Deprecated. Transfer failures close only the affected PD request.
     TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL = EnvInt(30)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -397,6 +398,7 @@ class Envs:
     TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(120)
     TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
     TOKENSPEED_EPD_ENCODE_RING_SLOTS = EnvInt(64)
+    TOKENSPEED_EPD_RVQ_TRANSPORT = EnvStr(None)
     TOKENSPEED_EPD_ENCODE_RING_SLOT_MB = EnvInt(None)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB = EnvInt(4096)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB = EnvInt(0)
@@ -431,6 +433,9 @@ class Envs:
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
     TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.
@@ -441,7 +446,8 @@ class Envs:
     TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
-    # Qwen4-Exp QSA
+    # Qwen cache
+    TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
     TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)

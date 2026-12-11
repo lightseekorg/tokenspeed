@@ -447,16 +447,13 @@ def test_model_config_keeps_explicit_widths_shorter_than_the_checkpoint() -> Non
         )
 
 
-def test_model_config_holds_deepseek_v41_dspark_to_its_block() -> None:
-    """Its drafter always drafts the whole checkpoint block."""
+def test_model_config_allows_three_deepseek_v41_drafts_from_block_five() -> None:
     cfg = SimpleNamespace(
-        dspark_block_size=7, architectures=["DeepseekV41ForCausalLMDSpark"]
+        dspark_block_size=5, architectures=["DeepseekV41ForCausalLMDSpark"]
     )
-
-    with pytest.raises(ValueError, match=r"requires --speculative-num-steps 7"):
-        _apply_block_spec_widths(
-            _spec_args("DSPARK", steps=3, draft_tokens=4, explicit=True), cfg, cfg
-        )
+    args = _spec_args("DSPARK", steps=3, draft_tokens=4, explicit=True)
+    assert _apply_block_spec_widths(args, cfg, cfg) == 5
+    assert (args.speculative_num_steps, args.speculative_num_draft_tokens) == (3, 4)
 
 
 @pytest.mark.parametrize(
