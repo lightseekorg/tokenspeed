@@ -75,9 +75,9 @@ Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
 Part iii runs the CuTe KDA prefill files that compare FlashInfer's chain bit
 for bit (`test_cutedsl_kda_segment_prefill.py`,
 `test_kda_prefill_native_layout.py`) after the shared run, with the GPU to
-themselves: on SM100 and SM103 that chain occasionally writes a wrong 16-token
-output chunk when other processes time-slice the GPU, which the xdist workers
-do.
+themselves. On SM100 and SM103 that chain occasionally writes a wrong 16-token
+output chunk when other GPU work runs at the same time, which the other xdist
+workers make far more likely.
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
 kernel suite once. New files enter the corresponding remainder partition.
