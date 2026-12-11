@@ -1105,7 +1105,9 @@ An empty memory-resume request is a successful
 no-op while a drain is pending; it preserves that drain's admission hold
 until the owning pause or memory-release operation finishes.
 
-The following memory-release and NCCL coordination uses protocol 2.
+The following memory-release and NCCL coordination was introduced in protocol 2
+and remains part of protocol 3, used by enabled memory savers. Protocol 3 also
+confirms transition completion across the replica.
 
 With attention DP, memory release waits for every rank to stop admissions
 and drain its requests, forwards, cancelled embedding receives, cache copies,

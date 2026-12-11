@@ -374,10 +374,12 @@ fn a_rank_refusing_memory_preflight_leaves_the_replica_usable() {
 }
 #[test]
 fn peer_device_failure_preserves_v2_replies_and_prevents_v3_domain_success() {
-    for (layout, coordinated, failed_rank) in [
-        (Layout::Tp(2), false, 1),
-        (Layout::Tp(2), true, 1),
-        (Layout::TpDp { tp: 2, dp: 2 }, true, 3),
+    for (layout, coordinated, failed_rank, nccl_suspendable) in [
+        (Layout::Tp(2), false, 1, false),
+        (Layout::Tp(2), true, 1, false),
+        (Layout::TpDp { tp: 2, dp: 2 }, true, 3, false),
+        (Layout::Tp(2), true, 1, true),
+        (Layout::TpDp { tp: 2, dp: 2 }, true, 3, true),
     ] {
         for failed_release in [false, true] {
             let (_, tp, engines) = layout.sizes();
@@ -404,6 +406,7 @@ fn peer_device_failure_preserves_v2_replies_and_prevents_v3_domain_success() {
                 layout,
                 coordinated,
                 Setup {
+                    nccl_suspendable,
                     memory_release_failure_rank: failed_release.then_some(failed_rank),
                     memory_resume_failure_rank: (!failed_release).then_some(failed_rank),
                     ..Setup::default()
@@ -430,6 +433,73 @@ fn peer_device_failure_preserves_v2_replies_and_prevents_v3_domain_success() {
                 assert_eq!(
                     observed.outcome.is_err(),
                     coordinated || rank == failed_rank
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn coordinated_nccl_memory_cycles_support_split_and_full_wake() {
+    for layout in [Layout::Tp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (_, tp, engines) = layout.sizes();
+        let mut scripts = vec![vec![Vec::new(); 50]; engines];
+        for (ingress, script) in scripts.iter_mut().enumerate() {
+            // Stagger each ingress, including the final region of a split wake.
+            // The earlier ingress must wait for its memory-sharing peer.
+            let delay = ingress * 2;
+            script[delay].push(memory_transition(true, None));
+            script[6 + delay].push(memory_transition(false, Some(&["nccl", "weights"])));
+            script[12 + delay].push(memory_transition(false, Some(&["kv_cache"])));
+            script[20 + delay].push(memory_transition(true, None));
+            script[26 + delay].push(memory_transition(false, None));
+        }
+        // Submitted before KV wake, so this also exercises the forward hold.
+        scripts[0][9].push(EngineRequest::Add(Box::new(request(
+            "split-wake",
+            4,
+            budget(2),
+        ))));
+        scripts[0][32].push(EngineRequest::Add(Box::new(request(
+            "full-wake",
+            4,
+            budget(2),
+        ))));
+        let ranks = run_memory_scripted(
+            layout,
+            true,
+            Setup {
+                nccl_suspendable: true,
+                ..Setup::default()
+            },
+            scripts,
+        );
+        assert_scripted_tokens(&ranks[0], "split-wake", 2);
+        assert_scripted_tokens(&ranks[0], "full-wake", 2);
+        for (rank, observed) in ranks.into_iter().enumerate() {
+            assert_eq!(observed.outcome, Ok(()));
+            assert_eq!(
+                observed.device_ops,
+                [
+                    "release kv_cache,weights,nccl",
+                    "resume nccl,weights",
+                    "resume kv_cache",
+                    "finish memory resume",
+                    "release kv_cache,weights,nccl",
+                    "resume nccl,weights,kv_cache",
+                    "finish memory resume",
+                ]
+            );
+            if rank % tp == 0 {
+                assert_eq!(
+                    outcome(observed.replies),
+                    [
+                        ("ReleaseMemoryOccupationReqOutput", true),
+                        ("ResumeMemoryOccupationReqOutput", true),
+                        ("ResumeMemoryOccupationReqOutput", true),
+                        ("ReleaseMemoryOccupationReqOutput", true),
+                        ("ResumeMemoryOccupationReqOutput", true),
+                    ]
                 );
             }
         }
