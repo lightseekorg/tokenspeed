@@ -172,8 +172,9 @@ def test_sampling_with_nan_detection_is_graph_safe(verify, implicit_cap, top_k):
     assert torch.isfinite(output.next_token_logprobs.cpu()).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize("verify", [False, True], ids=["sample", "verify"])
-def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify):
+def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify, dtype):
     import tokenspeed.runtime.sampling.backends.ascend_full as ascend_full
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
@@ -181,13 +182,20 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify)
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     calls = []
+    mega_calls = []
     real_prepare = ascend_full.prepare_sampling_scores
+    real_mega = ascend_full.mega_verify_sampling
 
     def spy_prepare(*args, **kwargs):
         calls.append((args[0].dtype, args[-1] is not None))
         return real_prepare(*args, **kwargs)
 
+    def spy_mega(*args, **kwargs):
+        mega_calls.append(args[3].dtype)
+        return real_mega(*args, **kwargs)
+
     monkeypatch.setattr(ascend_full, "prepare_sampling_scores", spy_prepare)
+    monkeypatch.setattr(ascend_full, "mega_verify_sampling", spy_mega)
 
     vocab = 128
     width = 4 if verify else 1
@@ -217,15 +225,20 @@ def test_ascend_full_routes_through_prepare_sampling_scores(monkeypatch, verify)
     info = SamplingBatchInfo(req_pool_indices=torch.tensor([1], device="npu"))
     output = LogitsProcessorOutput(
         next_token_logits=torch.linspace(
-            -1.0, 1.0, width * vocab, device="npu", dtype=torch.bfloat16
+            -1.0, 1.0, width * vocab, device="npu", dtype=dtype
         ).view(width, vocab)
     )
     if verify:
         candidates = torch.zeros((1, width), dtype=torch.int32, device="npu")
+        if ascend_full.has_mega_verify_sampling():
+            backend.verify(output, info, candidates, tree=None)
+            assert mega_calls == [dtype]
+            assert calls == []
+            monkeypatch.setattr(ascend_full, "has_mega_verify_sampling", lambda: False)
         backend.verify(output, info, candidates, tree=None)
     else:
         backend.sample(output, info)
-    assert calls == [(torch.float32, verify)]
+    assert calls == [(dtype, verify)]
 
 
 @pytest.mark.parametrize("width", [1, 8], ids=["sample", "verify-w8"])
