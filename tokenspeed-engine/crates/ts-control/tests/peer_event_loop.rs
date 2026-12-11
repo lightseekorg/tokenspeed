@@ -714,6 +714,9 @@ fn blocked_peer_read_case(remappable: bool) {
             self.pending.push(PdEvent::Bootstrapped(rid.to_owned()));
             Ok(())
         }
+        // This double carries no recovery state of its own; the events it
+        // reports belong to the holder's real loop and stay with `poll`.
+        fn observe(&mut self) {}
         fn poll(&mut self, _: &mut Mesh, _: &Group) -> Result<Vec<PdEvent>, PdError> {
             self.pending.extend(self.incoming.try_iter().flatten());
             Ok(std::mem::take(&mut self.pending))

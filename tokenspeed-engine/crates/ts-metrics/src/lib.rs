@@ -142,6 +142,9 @@ impl Exporter {
         self.relay.as_ref().map_or(0, RelaySender::dropped)
     }
 
+    /// Write one sample to its Prometheus multiprocess file. A failed write
+    /// is logged and retried by the next set: the file layer only records a
+    /// gauge value it wrote successfully.
     fn write(&self, prefix: &'static str, key: &str, value: f64) {
         let Some(prom) = &self.prom else {
             return;
@@ -1903,12 +1906,19 @@ pub struct KvTransferMetrics {
     timeouts: Metric,
     failures: Metric,
     retirement_errors: Metric,
+    stalled_writes: Metric,
+    pinned_rooms: Metric,
+    hung_revocations: Metric,
+    unreleasable: Metric,
 }
 
 impl KvTransferMetrics {
     /// The metrics for `model_name` / `app_key`, exported through `exporter`.
     pub fn new(exporter: &Arc<Exporter>, model_name: &str, app_key: &str) -> Self {
         let names = ["model_name", "app_key"];
+        // The gauges a supervisor acts on name their rank: a node runs many
+        // ranks, and a max-aggregated node series would not say which.
+        let ranked = ["model_name", "app_key", "rank"];
         let handoff_duration = |name, help| {
             Metric::histogram(
                 exporter,
@@ -1939,7 +1949,8 @@ impl KvTransferMetrics {
             latency: Metric::histogram(
                 exporter,
                 "tokenspeed:kv_transfer_latency_seconds",
-                "Wall time of one KV cache transfer send to a peer.",
+                "Wall time of one KV cache transfer send to a peer: the copy calls, \
+                 excluding addressing or releasing the engine.",
                 &names,
                 &[
                     0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0,
@@ -1977,6 +1988,39 @@ impl KvTransferMetrics {
                 "KV transfers aborted on failure: send failures on the prefill node, and rooms \
                  failed on prefill-node loss on the decode node. Timeouts are counted separately.",
                 &names,
+            ),
+            stalled_writes: Metric::gauge(
+                exporter,
+                "tokenspeed:kv_transfer_stalled_writes",
+                "Write tasks in flight past the write budget on a prefill rank: a task covers \
+                 creating or registering an engine, the copy calls and releasing the engine \
+                 once its worker holds the cache sender, each copy call that returns restarts \
+                 its budget, and queueing for another writer's sender replacement is excluded.",
+                &ranked,
+            ),
+            pinned_rooms: Metric::gauge(
+                exporter,
+                "tokenspeed:kv_transfer_pinned_rooms",
+                "Decode rooms whose cancellation has gone without a new acknowledgment from a \
+                 prefill rank for the pinned budget (the first acknowledgment from each rank \
+                 restarts the clock).",
+                &ranked,
+            ),
+            hung_revocations: Metric::gauge(
+                exporter,
+                "tokenspeed:kv_transfer_hung_revocations",
+                "Whether this Decode rank's transfer-engine revocation has outlived the \
+                 pinned budget: while it runs, no room connects and the cache cannot be \
+                 released. 1 means recovery is needed; 0 otherwise.",
+                &ranked,
+            ),
+            unreleasable: Metric::gauge(
+                exporter,
+                "tokenspeed:kv_transfer_unreleasable",
+                "1 while this Decode rank can never release its cache: a replaced transfer \
+                 engine kept it registered after a failed deregistration, so sleep and weight \
+                 replacement stay refused for the process lifetime, however many rooms remain.",
+                &ranked,
             ),
         }
     }
@@ -2031,6 +2075,35 @@ impl KvTransferMetrics {
     /// A transfer aborted on failure.
     pub fn record_failure(&self) {
         self.failures.inc(&[&self.labels[0], &self.labels[1]], 1.0);
+    }
+
+    /// The write tasks on this prefill rank that outlived their budget.
+    pub fn record_stalled_writes(&self, writes: usize, rank: &str) {
+        self.stalled_writes
+            .set(&[&self.labels[0], &self.labels[1], rank], writes as f64);
+    }
+
+    /// The decode rooms this rank holds past the pinned bound: counted on
+    /// every transport, whether or not a fence could still retire them.
+    pub fn record_pinned_rooms(&self, rooms: usize, rank: &str) {
+        self.pinned_rooms
+            .set(&[&self.labels[0], &self.labels[1], rank], rooms as f64);
+    }
+
+    /// Whether this rank's cache can never be released in this process.
+    pub fn record_unreleasable(&self, blocked: bool, rank: &str) {
+        self.unreleasable.set(
+            &[&self.labels[0], &self.labels[1], rank],
+            f64::from(u8::from(blocked)),
+        );
+    }
+
+    /// Whether this rank's revocation has outlived its budget.
+    pub fn record_hung_revocation(&self, hung: bool, rank: &str) {
+        self.hung_revocations.set(
+            &[&self.labels[0], &self.labels[1], rank],
+            f64::from(u8::from(hung)),
+        );
     }
 
     /// Bytes one send moved.
@@ -2665,5 +2738,53 @@ impl DiskMetrics {
         ] {
             self.queued_bytes.set(&self.label_values(&[state]), value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gauge write that could not reach its file is retried on the next
+    /// set of the same value, so a transient filesystem failure cannot leave
+    /// a series missing for as long as its value holds.
+    #[test]
+    fn a_failed_gauge_write_is_retried_on_the_next_set() {
+        let directory =
+            std::env::temp_dir().join(format!("ts-metrics-gauge-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let exporter = Exporter::new(&MetricsConfig {
+            prometheus_dir: Some(directory.clone()),
+            relay_endpoint: None,
+        })
+        .unwrap();
+        let gauge = Metric::gauge(
+            &exporter,
+            "tokenspeed:test_retry_gauge",
+            "A gauge whose first write fails.",
+            &["rank"],
+        );
+        // The first write cannot create its file: a regular file stands
+        // where its directory should be.
+        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::write(&directory, b"").unwrap();
+        gauge.set(&["0"], 1.0);
+        // Once the filesystem recovers, the same value is written.
+        std::fs::remove_file(&directory).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        gauge.set(&["0"], 1.0);
+        let name = b"tokenspeed:test_retry_gauge";
+        // Each exporter writes under its own `rust/<pid>-<sequence>/`.
+        let written = std::fs::read_dir(directory.join("rust"))
+            .unwrap()
+            .flat_map(|writer| std::fs::read_dir(writer.unwrap().path()).unwrap())
+            .any(|entry| {
+                std::fs::read(entry.unwrap().path())
+                    .unwrap()
+                    .windows(name.len())
+                    .any(|window| window == name)
+            });
+        assert!(written, "the retried gauge write left no file");
     }
 }

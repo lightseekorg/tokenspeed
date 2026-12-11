@@ -11,7 +11,12 @@ transport and provides the TokenSpeed C entry points in
 `libtokenspeed_transfer_engine.so`, including `ts_mooncake_write_pages` for
 page transfers. Both Prefill and Decode engines select their transport from the
 detected platform. Startup settings pass this protocol to the Rust transfer
-peer, which keeps it when recreating a session after a memory resume.
+peer, which keeps it when recreating a session after a memory resume. Every PD
+timeout rejects a negative, malformed (non-integer, non-finite, or empty), or
+out-of-range value at startup rather than clamping it to zero or falling back
+to the default. The heartbeat settings are the exception: the interval is
+parsed as a float (so 2.5 is kept) and raised to at least 2 seconds, and the
+max-failure count is raised to at least 1.
 
 Importing `tokenspeed` defaults `MC_MAX_MR_SIZE` to `4294967296` bytes (4 GiB).
 Normal server and shared-L2 provider entry points import it before Mooncake initializes.
@@ -28,6 +33,84 @@ without this field are incompatible. Each Decode cache resume gets a new
 identity even if its transport IP and port are reused. The sender refreshes
 cached remote memory keys on address reuse without changing the public address
 used by EPD.
+
+## Stalled transfers and pinned pages
+
+A Prefill rank sends a chunk's KV through synchronous native calls on a
+transfer worker (one per destination, or per layerwise interval), sharded by
+destination. Those calls have no timeout of their own, so a transport that
+never returns from one would silently lose that worker, the request's
+retirement and every cancellation acknowledgment the rank owes for it, while
+the destinations that worker shards with queue behind it.
+`TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT` (seconds, default 300) bounds one
+write task, once its worker holds the cache sender, through creating or
+registering the engine, the copy calls and releasing the engine; each copy
+call that returns restarts the budget, and waiting for another writer to
+replace the shared sender is not part of the task. Past it the rank logs
+`ts_prefill_write_stalled` and exports how many
+writes are stalled in `tokenspeed:kv_transfer_stalled_writes`. This code
+cannot bound the task itself; a Mooncake build may impose its own transfer
+timeout, and a failure below it stays invisible here. Zero disables the bound;
+a negative value is rejected at startup. A Prefill rank whose cancellation
+acknowledgment is still withheld also names the side that blocks it at `warn`
+(`ts_prefill_cancellation_withheld`, once per room per reason per stall
+interval), so both peers' logs line up on the room. A cancellation naming no
+cache this rank knows about (registered, pending or rejected) cannot be
+acknowledged at all: it logs `ts_prefill_cancellation_unroutable` at `error`,
+throttled once per stall interval (unknown rooms share one throttle slot so
+the map stays bounded), and the room's pages stay pinned.
+A write that failed before submitting anything (creating or registering its
+engine, or validating its arguments before the batch's first native call) does
+not withhold the room's cancellation: this failure leaves nothing for a fence
+to retire, though the room's other queued writes still do.
+
+A Decode rank releases a failed receive's destination pages only when every
+Prefill target acknowledged the cancellation, or when a revocation with a real
+write fence retired them; deregistration fences remote writes on `rdma` only,
+and a revocation that failed, could not start, or hung leaves the same state
+there. A failed deregistration unfences only the rooms whose manifests named
+the engine it left registered; rooms registered under a later engine can still
+be retired by a later revocation. On `ascend_direct` a room whose cancellation
+is never acknowledged can therefore never be reused, and the rank keeps
+refusing cache release, weight replacement and sleep. `TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT` (seconds; unset is
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` plus 600, so 900 at the default
+waiting timeout) bounds how long such a room may wait for the first
+acknowledgment from each of its targets: a room whose targets are still
+acknowledging keeps resetting its clock (a target's first acknowledgment
+restarts it; retransmissions add nothing), while traffic on other rooms does
+not. Past the bound the rank exports
+`tokenspeed:kv_transfer_pinned_rooms` (0 while the bound is off); it logs
+`ts_decode_pinned_pages` with the rooms only when no fence can retire them, so
+a revocation still running inside its own budget delays that log by its
+remaining budget — unless an earlier attempt failed to install a fence and no
+later one has replaced the transport, in which case the rooms are logged until
+one does. A revocation whose native calls never return is bounded by
+the same value even when no room is left: it logs
+`ts_decode_revocation_hung` and exports
+`tokenspeed:kv_transfer_hung_revocations`. Zero disables both bounds and
+leaves such pages pinned for the process lifetime, unless the separate opt-in
+`TOKENSPEED_UNSAFE_RETIREMENT_TIMEOUT_SECS` makes the Prefill rank acknowledge
+the room (it is not a write fence, and never applies to a write that unwound);
+negative values are rejected at startup, and on `rdma` a nonzero bound must exceed
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` (rejected at startup otherwise).
+The protocol and the per-room clock are described in
+`docs/design/event-loop.md` ("PD receive revocation" and "PD unreclaimable
+pages").
+
+Neither bound stops the rank: tokenspeed reports the condition and keeps
+serving. Withdrawing or restarting the instance is the supervisor's decision,
+weighing the gauges above together: on `rdma` the pinned gauge can be nonzero
+while a revocation that may still retire the rooms is running, so restarting
+on the first nonzero sample can end a rank that is about to finish its fence.
+Enable the Prometheus reporter
+(`--enable-metrics --metrics-reporters prometheus`) wherever a supervisor acts
+on them, because with metrics disabled the only evidence left is the
+throttled events. A restart ends **every rank of the launcher's rank
+tree**, not only the affected one, and is a writer fence only as far as the
+driver drops outstanding remote writes when the process exits, which the
+transport contracts do not promise. Until a supervisor acts, a pinned room
+keeps the rank from releasing its cache, so sleep and weight replacement stay
+refused.
 
 ## Decode receive capacity
 
@@ -163,6 +246,12 @@ server of a prefill server that runs `deferred` must understand the
 announcement: an older one sends its manifest unannounced and fails each
 request at once.
 
+On the Decode server, an admission that reaches the remote prefill before its
+route has attached has nowhere to send its manifest. That room fails instead
+of recording an admission no Prefill rank can serve: the request ends with
+`PdFailed` (the scheduler does not retry it), and the Decode log carries
+`event=ts_decode_admission_without_route`.
+
 ### Admission timeouts
 
 `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT` (120 s by default) bounds what a
@@ -172,7 +261,8 @@ whether or not Decode has announced it. The request fails if the destination
 is not allocated within that timeout. On the Decode server
 `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` bounds the wait for the prefill
 server's notice, which covers the prefill server's queue and computation, and
-then again the wait for the allocation.
+then again the wait for the allocation. A negative value is rejected at
+startup; zero expires every wait at once.
 
 ### Deferred allocation limits
 

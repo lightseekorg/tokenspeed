@@ -14,7 +14,7 @@
 # HELP tokenspeed:kv_cache_usage_perc Fraction of device KV pages in use (0-1).
 # HELP tokenspeed:kv_token_usage_perc Fraction of usable KV pages held by active requests (excludes reclaimable entries), 0-1.
 # HELP tokenspeed:kv_transfer_failures_total KV transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss on the decode node. Timeouts are counted separately.
-# HELP tokenspeed:kv_transfer_latency_seconds Wall time of one KV cache transfer send to a peer.
+# HELP tokenspeed:kv_transfer_latency_seconds Wall time of one KV cache transfer send to a peer: the copy calls, excluding addressing or releasing the engine.
 # HELP tokenspeed:kv_transfer_request_size_bytes Bytes moved by one KV transfer send.
 # HELP tokenspeed:kv_transfer_size_bytes_total Bytes one KV cache transfer send moved to a peer.
 # HELP tokenspeed:kv_transfer_timeouts_total KV transfers that timed out, by transfer stage.

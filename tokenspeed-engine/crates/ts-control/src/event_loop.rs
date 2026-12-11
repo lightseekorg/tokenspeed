@@ -1371,6 +1371,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             busy |= forwarded;
             self.note_forward(forwarded)?;
+            // The transport's recovery work does not freeze with forward
+            // planning: native writes and revocation threads keep running,
+            // so their gauges must still advance (and fall back) while
+            // paused; the peer coalesces these rounds to at most once a
+            // second. Recovery state may advance (cancellations, a due
+            // revocation); no request scheduling state does.
+            if let Some(transfer) = self.transfer.as_mut() {
+                ArcMutexGuard::unlocked(&mut self.scheduler, || transfer.observe());
+            }
             if !copies_clear {
                 std::thread::sleep(PAUSED_IDLE_SLEEP);
             } else {

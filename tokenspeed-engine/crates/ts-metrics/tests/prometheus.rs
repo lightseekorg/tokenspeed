@@ -144,6 +144,32 @@ fn the_multiprocess_files_read_back_as_the_python_exposition() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The written-value cache is per exporter, not per metric instance: two
+/// instances writing the same key cannot leave an older value behind.
+#[test]
+fn two_metric_instances_share_the_gauge_write_cache() {
+    let directory = scratch_dir("shared-gauge");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let first = Metric::gauge(&exporter, "tokenspeed:test_shared_gauge", "help", &["rank"]);
+    let second = Metric::gauge(&exporter, "tokenspeed:test_shared_gauge", "help", &["rank"]);
+    first.set(&["0"], 1.0);
+    second.set(&["0"], 0.0);
+    // The first instance's cache must not hide the value the second wrote.
+    first.set(&["0"], 1.0);
+    let Some(rendered) = render(&directory) else {
+        return;
+    };
+    assert!(
+        rendered.contains("tokenspeed:test_shared_gauge{rank=\"0\"} 1.0"),
+        "{rendered}"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 /// The sorted exposition of the multiprocess files in `directory`, or None
 /// without `prometheus_client`.
 fn render(directory: &Path) -> Option<String> {

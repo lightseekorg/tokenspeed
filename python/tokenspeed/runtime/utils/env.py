@@ -396,6 +396,26 @@ class Envs:
     TOKENSPEED_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(-1)
     TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(120)
     TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # A write task that has not completed after this many seconds lost its
+    # transfer worker: the Prefill rank counts it in
+    # tokenspeed:kv_transfer_stalled_writes and logs ts_prefill_write_stalled.
+    # Creating or registering the engine, the copy calls and releasing the
+    # engine are part of the task; each copy call that returns restarts the
+    # budget. Waiting for another writer to replace the shared sender is
+    # queueing, not this worker's work. Withdrawing or restarting the
+    # instance is the supervisor's decision. Zero disables the watchdog.
+    TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT = EnvInt(300)
+    # A room that has gone this many seconds without a new acknowledgment
+    # from a Prefill target (the first acknowledgment from each target
+    # restarts its clock) is counted in tokenspeed:kv_transfer_pinned_rooms
+    # on every transport. When no revocation could fence its writers
+    # (ascend_direct; a failed, hung or unstartable revocation), the Decode
+    # rank also logs ts_decode_pinned_pages.
+    # Withdrawing or restarting the instance is the supervisor's decision. Unset
+    # derives it from TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT plus a
+    # 600-second grace. Zero disables the bound; on rdma it must exceed
+    # TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT.
+    TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT = EnvInt(None)
     TOKENSPEED_EPD_ENCODE_RING_SLOTS = EnvInt(64)
     TOKENSPEED_EPD_RVQ_TRANSPORT = EnvStr(None)
     TOKENSPEED_EPD_ENCODE_RING_SLOT_MB = EnvInt(None)

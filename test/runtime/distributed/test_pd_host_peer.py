@@ -215,6 +215,153 @@ def test_mooncake_protocol_uses_the_device_transport(monkeypatch, vendor, protoc
     assert host_peer.mooncake_protocol() == protocol
 
 
+def test_recovery_bounds_reject_negative_values_and_short_pinned_windows():
+    from tokenspeed.runtime.pd.host_peer import (
+        _recovery_seconds,
+        _validate_pinned_timeout,
+    )
+
+    assert _recovery_seconds(0, "BOUND", zero_meaning="disables the bound") == 0.0
+    assert _recovery_seconds(900, "BOUND", zero_meaning="disables the bound") == 900.0
+    with pytest.raises(
+        ValueError, match="BOUND must be >= 0 \\(0 disables the bound\\)"
+    ):
+        _recovery_seconds(-1, "BOUND", zero_meaning="disables the bound")
+    # An integer beyond a float's range is a configuration error naming the
+    # bound, not an OverflowError from deep inside startup.
+    with pytest.raises(ValueError, match="BOUND is out of range"):
+        _recovery_seconds(10**400, "BOUND", zero_meaning="disables the bound")
+    # A transport that cannot revoke may replace a rank as early as it likes;
+    # one that can must get to retire the pages first.
+    _validate_pinned_timeout("ascend_direct", 300.0, 60.0)
+    _validate_pinned_timeout("rdma", 300.0, 0.0)
+    _validate_pinned_timeout("rdma", 300.0, 900.0)
+    with pytest.raises(ValueError, match="must exceed"):
+        _validate_pinned_timeout("rdma", 900.0, 900.0)
+
+
+def test_an_omitted_pinned_timeout_follows_the_waiting_timeout(monkeypatch):
+    from tokenspeed.runtime.pd.host_peer import (
+        _pinned_timeout,
+        _validate_pinned_timeout,
+    )
+
+    monkeypatch.delenv("TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT", raising=False)
+    assert _pinned_timeout(300.0) == 900.0
+    # The checked-in Kimi K3 deployment raises the waiting bound to an hour and
+    # leaves the pinned bound unset: it must still start on rdma.
+    assert _pinned_timeout(3600.0) == 4200.0
+    _validate_pinned_timeout("rdma", 3600.0, _pinned_timeout(3600.0))
+    # An explicit setting is kept as given, including the zero that disables it.
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT", "1200")
+    assert _pinned_timeout(3600.0) == 1200.0
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT", "0")
+    assert _pinned_timeout(3600.0) == 0.0
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT", "-1")
+    with pytest.raises(ValueError, match="PINNED_TIMEOUT must be >= 0"):
+        _pinned_timeout(3600.0)
+
+
+def test_a_negative_waiting_timeout_is_a_configuration_error(monkeypatch):
+    from tokenspeed.runtime.pd.host_peer import _waiting_timeout
+
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT", "0")
+    assert _waiting_timeout() == 0.0
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT", "3600")
+    assert _waiting_timeout() == 3600.0
+    # A negative budget would derive a pinned bound that disables itself.
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT", "-1")
+    with pytest.raises(ValueError, match="WAITING_TIMEOUT must be >= 0"):
+        _waiting_timeout()
+
+
+def test_a_malformed_pd_timeout_fails_before_the_fallback_warning(monkeypatch):
+    import warnings
+
+    from tokenspeed.runtime.pd import host_peer
+
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT", "abc")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="must be an integer"):
+            host_peer._waiting_timeout()
+    # The field's parser must not log that it selected the default on the way
+    # to rejecting the same value.
+    assert not [str(warning.message) for warning in caught]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+        "TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT",
+        "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+        "TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL",
+    ],
+)
+def test_a_malformed_pd_timeout_is_an_error(monkeypatch, name):
+    from tokenspeed.runtime.pd import host_peer
+
+    fields = {
+        "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT": host_peer.envs.TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT,
+        "TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT": host_peer.envs.TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT,
+        "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT": host_peer.envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT,
+        "TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL": host_peer.envs.TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL,
+    }
+    # EnvInt would have warned and selected the default; the strict reader
+    # that every PD timeout now uses must fail instead.
+    monkeypatch.setenv(name, "NaN")
+    with pytest.raises(ValueError, match="must be an integer"):
+        host_peer._env_int(fields[name], name)
+
+
+def test_a_negative_failed_session_ttl_is_an_error(monkeypatch):
+    from tokenspeed.runtime.pd.host_peer import _recovery_seconds
+
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL", "-1")
+    with pytest.raises(ValueError, match="FAILED_SESSION_TTL must be >= 0"):
+        _recovery_seconds(
+            -1,
+            "TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL",
+            zero_meaning="disables the bound",
+        )
+
+
+def test_a_heartbeat_interval_accepts_floats_and_rejects_invalid_values(monkeypatch):
+    from tokenspeed.runtime.pd.host_peer import _heartbeat_interval
+
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL", "2.5")
+    assert _heartbeat_interval() == 2.5
+    # A value below the floor is kept at the floor, not rejected.
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL", "0.5")
+    assert _heartbeat_interval() == 2.0
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL", "NaN")
+    with pytest.raises(ValueError, match="finite"):
+        _heartbeat_interval()
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL", "abc")
+    with pytest.raises(ValueError, match="must be a number"):
+        _heartbeat_interval()
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL", "-1")
+    with pytest.raises(ValueError, match="HEARTBEAT_INTERVAL must be >= 0"):
+        _heartbeat_interval()
+
+
+def test_a_negative_heartbeat_failure_count_is_an_error(monkeypatch):
+    from tokenspeed.runtime.pd.host_peer import _heartbeat_max_failures
+
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE", "-1")
+    with pytest.raises(ValueError, match="HEARTBEAT_MAX_FAILURE must be >= 0"):
+        _heartbeat_max_failures()
+
+
+def test_a_malformed_pinned_timeout_is_an_error(monkeypatch):
+    from tokenspeed.runtime.pd.host_peer import _pinned_timeout
+
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT", "NaN")
+    with pytest.raises(ValueError, match="must be an integer"):
+        _pinned_timeout(300.0)
+
+
 def _http(url: str, *, body: dict | None = None) -> tuple[int, str]:
     request = urllib.request.Request(
         url,
@@ -300,6 +447,14 @@ def test_prefill_settings_publish_the_logical_layout_and_keep_the_landing_one():
         server.close()
 
 
+def test_recovery_bound_reaches_the_prefill_settings(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT", "45")
+    settings = _prefill_settings(
+        _server_args(8998), _kv_args(0), _topology(0), "127.0.0.1"
+    )
+    assert settings.write_timeout_s == 45.0
+
+
 def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
     kv_args = _kv_args(0)
     outbox = _Outbox()
@@ -322,6 +477,7 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
             tp_size=2,
             tp_rank=0,
             waiting_timeout_s=300.0,
+            pinned_timeout_s=900.0,
             retirement_timeout_s=None,
             heartbeat_interval_s=5.0,
             heartbeat_max_failures=2,

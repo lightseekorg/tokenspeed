@@ -127,6 +127,11 @@ pub(crate) struct PromFiles {
     writer_directory: Option<PathBuf>,
     pid: u32,
     files: HashMap<&'static str, PromFile>,
+    /// The last value successfully written for each gauge, shared by every
+    /// metric instance that writes the same key through this exporter, so an
+    /// unchanged gauge costs no file write and a failed one is retried. Nested
+    /// so an unchanged value can be looked up without allocating a key.
+    written: HashMap<&'static str, HashMap<String, f64>>,
 }
 
 impl PromFiles {
@@ -136,12 +141,28 @@ impl PromFiles {
             writer_directory: None,
             pid: std::process::id(),
             files: HashMap::new(),
+            written: HashMap::new(),
         }
     }
 
     /// Store `value` under `key` in the file for `prefix` (`counter`,
     /// `gauge_livemax`, `histogram`).
     pub(crate) fn write(&mut self, prefix: &'static str, key: &str, value: f64) -> io::Result<()> {
+        if prefix == "gauge_livemax" {
+            if self.written.get(prefix).and_then(|values| values.get(key)) == Some(&value) {
+                return Ok(());
+            }
+            self.write_file(prefix, key, value)?;
+            self.written
+                .entry(prefix)
+                .or_default()
+                .insert(key.to_owned(), value);
+            return Ok(());
+        }
+        self.write_file(prefix, key, value)
+    }
+
+    fn write_file(&mut self, prefix: &'static str, key: &str, value: f64) -> io::Result<()> {
         if !self.files.contains_key(prefix) {
             let pid = self.pid;
             let directory = self.writer_directory()?;

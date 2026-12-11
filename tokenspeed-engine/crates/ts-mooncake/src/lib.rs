@@ -126,6 +126,14 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// Whether this error was raised while validating an argument, before the
+    /// call reached its native entry point: nothing was submitted.
+    pub fn is_before_submission(&self) -> bool {
+        matches!(self, Self::Nul(_) | Self::Shape(_))
+    }
+}
+
 type Create =
     unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);

@@ -257,6 +257,9 @@ pub(crate) fn pair_on_port_with_metrics(
         metrics,
         Duration::from_secs(60),
         false,
+        "rdma",
+        Duration::from_secs(60),
+        Duration::from_secs(120),
     )
 }
 
@@ -280,6 +283,41 @@ pub(crate) fn pair_with_waiting_timeout(
         None,
         waiting_timeout,
         false,
+        "rdma",
+        Duration::from_secs(60),
+        waiting_timeout + Duration::from_secs(60),
+    )
+}
+
+/// A pair whose transport may not fence a remote writer (`protocol`), and
+/// whose ranks bound a native write (`write_timeout`), a receive phase
+/// (`waiting_timeout`) and a stalled drain (`pinned_timeout`); its transfer
+/// metrics go to `metrics`.
+#[allow(dead_code, clippy::too_many_arguments)] // Used by the recovery tests only.
+pub(crate) fn pair_for_recovery(
+    library: PathBuf,
+    source: &[u8],
+    destination: &[u8],
+    protocol: &str,
+    write_timeout: Duration,
+    waiting_timeout: Duration,
+    pinned_timeout: Duration,
+    metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
+) -> Pair {
+    pair_configured(
+        library,
+        source,
+        destination,
+        Duration::from_secs(120),
+        None,
+        0,
+        "early",
+        metrics,
+        waiting_timeout,
+        false,
+        protocol,
+        write_timeout,
+        pinned_timeout,
     )
 }
 
@@ -295,6 +333,9 @@ pub(crate) fn pair_configured(
     metrics: Option<std::sync::Arc<ts_metrics::KvTransferMetrics>>,
     waiting_timeout: Duration,
     epd_admission: bool,
+    protocol: &str,
+    write_timeout: Duration,
+    pinned_timeout: Duration,
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
@@ -303,6 +344,7 @@ pub(crate) fn pair_configured(
     let (prefill, prefill_outbox) = PrefillPeer::start(PrefillConfig {
         peer: PeerConfig {
             metrics: metrics.clone(),
+            protocol: protocol.to_owned(),
             ..peer_config(library.clone(), source)
         },
         layout: PrefillLayout {
@@ -331,6 +373,7 @@ pub(crate) fn pair_configured(
         bootstrap_timeout,
         failed_session_ttl: Duration::from_secs(30),
         transfer_workers: 2,
+        write_timeout,
         layerwise: step_address.map(|step_address| Layerwise {
             step_address,
             fields_by_step: FIELDS.map(|field| vec![field.to_owned()]).to_vec(),
@@ -342,6 +385,7 @@ pub(crate) fn pair_configured(
     let (decode, decode_outbox) = DecodePeer::start(DecodeConfig {
         peer: PeerConfig {
             metrics,
+            protocol: protocol.to_owned(),
             ..peer_config(library, destination)
         },
         arena_base: destination_base,
@@ -349,6 +393,7 @@ pub(crate) fn pair_configured(
         tp_size: 1,
         tp_rank: 0,
         waiting_timeout,
+        pinned_timeout,
         retirement_timeout: None,
         heartbeat_interval: Duration::from_secs(2),
         heartbeat_max_failures: 2,

@@ -776,7 +776,7 @@ class KVTransferMetrics:
         labelnames = list(labels.keys())
         self.kv_transfer_latency_seconds = factory.histogram(
             name="tokenspeed:kv_transfer_latency_seconds",
-            documentation="Wall time of one KV cache transfer send to a peer.",
+            documentation="Wall time of one KV cache transfer send to a peer: the copy calls, excluding addressing or releasing the engine.",
             labelnames=labelnames,
             buckets=[
                 0.001,

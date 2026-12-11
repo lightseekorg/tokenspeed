@@ -406,15 +406,20 @@ out-of-range values fail startup.
 
 In a PD-disaggregated deployment (`--disaggregation-mode prefill` /
 `decode`), both engine roles record KV cache transfer metrics when metrics
-are enabled (`--enable-metrics --metrics-reporters prometheus`). The following
-table describes the three metrics, which all carry the `model_name` and
-`app_key` labels:
+are enabled (`--enable-metrics --metrics-reporters prometheus`). All carry
+the `model_name` and `app_key` labels; the four gauges a supervisor acts on
+also carry `rank`, because a node runs many ranks and a merged series would
+not say which one is degraded:
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `tokenspeed:kv_transfer_latency_seconds` | Histogram | Wall time of one KV transfer send to a peer, recorded on the prefill node (one sample per peer per transferred chunk — per layerwise interval in layerwise mode, except an interval with nothing for that peer; buckets span 1 ms to 60 s). |
+| `tokenspeed:kv_transfer_latency_seconds` | Histogram | Wall time of one KV transfer send to a peer (the copy calls; addressing or releasing the engine is excluded), recorded on the prefill node (one sample per peer per transferred chunk — per layerwise interval in layerwise mode, except an interval with nothing for that peer; buckets span 1 ms to 60 s). |
 | `tokenspeed:kv_transfer_timeouts_total` | Counter | Transfers that timed out, with a bounded `stage` label: `bootstrapping` (prefill never received the cache manifest; `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`), `waiting_for_admission` (decode never published its manifest; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`), or `waiting_for_input` (decode never received the transfer-done signal; `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT`). |
 | `tokenspeed:kv_transfer_failures_total` | Counter | Transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss (heartbeat) on the decode node. Timeouts are counted separately. |
+| `tokenspeed:kv_transfer_stalled_writes` | Gauge | Write tasks in flight on a prefill rank past `TOKENSPEED_DISAGGREGATION_WRITE_TIMEOUT`: a task covers creating or registering an engine, the copy calls and releasing the engine once its worker holds the cache sender, each copy call that returns restarts its budget, and queueing for another writer's sender replacement is excluded. Each one's room cannot retire until the task returns. Carries `rank`. A supervisor withdraws or restarts the instance on it. |
+| `tokenspeed:kv_transfer_pinned_rooms` | Gauge | Decode rooms whose cancellation has gone `TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT` without a new acknowledgment since the later of the room's failure and its first cancellation attempt, or since the first acknowledgment from each Prefill target, whatever else the rank served. Counted on every transport, including while a revocation could still fence; `ts_decode_pinned_pages` logs the rooms only when no fence can retire them. Carries `rank`. A supervisor acts on it, weighing a revocation that may still retire the rooms (see [Stalled transfers and pinned pages](pd-transport.md#stalled-transfers-and-pinned-pages)). |
+| `tokenspeed:kv_transfer_hung_revocations` | Gauge | `1` while a Decode rank's transfer-engine revocation has outlived `TOKENSPEED_DISAGGREGATION_PINNED_TIMEOUT`: no room connects and the cache cannot be released until it finishes. Carries `rank`. A supervisor acts on it. |
+| `tokenspeed:kv_transfer_unreleasable` | Gauge | `1` while a Decode rank can never release its cache in this process: a replaced transfer engine kept it registered after a failed deregistration, so sleep and weight replacement stay refused. It stays `1` after every room retires, which the room-scoped gauges cannot show. Carries `rank`. |
 
 Every prefill server states its policy ([P/D admission](pd-transport.md#pd-admission)) in
 what it registers with the bootstrap server (`decode_allocation_policy`,
