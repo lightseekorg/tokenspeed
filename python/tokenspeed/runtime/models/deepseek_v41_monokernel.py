@@ -608,7 +608,7 @@ class DeepseekV41Monokernel:
             tail_outputs=(*outputs[5:], self.mix_part) if join else None,
             engram=(
                 self.engram_inputs
-                if join and layer_id in self._engram_joining
+                if join and self.engram_joins(layer_id, rows)
                 else None
             ),
             proj=proj,

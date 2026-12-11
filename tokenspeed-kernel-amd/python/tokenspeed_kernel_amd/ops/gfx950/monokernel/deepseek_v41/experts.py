@@ -122,9 +122,10 @@ def up_blocks(inter: int, rows: int) -> int:
     return 2 * inter // up_columns(rows)
 
 
-def expert_down(rows: int) -> bool:
-    """Whether down runs expert-major (``EXPERT_DOWN_ROWS``)."""
-    return rows >= EXPERT_DOWN_ROWS
+def expert_down(rows: int, hidden: int) -> bool:
+    """Whether down runs expert-major (``EXPERT_DOWN_ROWS``): its tasks
+    cover the hidden columns in blocks of ``DOWN_SUB`` x ``DY_N``."""
+    return rows >= EXPERT_DOWN_ROWS and hidden % (int(DY_N) * int(DOWN_SUB)) == 0
 
 
 def chain_words(inter: int) -> int:
@@ -158,7 +159,7 @@ def stages(
     bases: dict[str, int], rows: int, hidden: int, inter: int
 ) -> tuple[Stage, ...]:
     up, down, dcb, red = placement(bases, ("up", "down", "dcb", "red"))
-    if expert_down(rows):
+    if expert_down(rows, hidden):
         downs = (
             # A task a (unit of picks, DOWN_SUB DY_N columns); units as
             # up's, at most a unit a pick.
