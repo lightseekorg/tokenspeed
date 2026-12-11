@@ -405,32 +405,37 @@ def gluon_dsv41_selected_attention_gfx950(
     global_stop = gl.maximum(tile_end, swa_tiles) - swa_tiles
     global_bound = gl.minimum(global_len, global_stop * TILE_K)
 
-    # Bit g of active_groups marks a head group with a nonzero query, which
-    # needs its own pass over the selected rows.
-    block_groups = gl.arange(
-        0, HEAD_GROUPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, q_block_layout))
-    )
-    block_heads = (
-        head_base
-        + block_groups[:, None] * BLOCK_H
-        + gl.arange(
-            0, BLOCK_H, layout=gl.SliceLayout(0, gl.SliceLayout(2, q_block_layout))
-        )[None, :]
-    )
-    block_dims = gl.arange(
-        0, HEAD_DIM, layout=gl.SliceLayout(0, gl.SliceLayout(1, q_block_layout))
-    )
-    q_block = gl.load(
-        q
-        + token_idx.to(tl.int64) * stride_q_t
-        + block_heads[:, :, None].to(tl.int64) * stride_q_h
-        + block_dims[None, None, :],
-        mask=(block_heads < num_heads)[:, :, None],
-        other=0.0,
-    )
-    nonzero = gl.sum(gl.sum((q_block != 0.0).to(gl.int32), axis=2), axis=1)
-    active_groups = gl.sum(gl.where(nonzero > 0, 1 << block_groups, 0), axis=0)
-    need_row_sum = active_groups != (1 << HEAD_GROUPS) - 1
+    if HEAD_GROUPS > 1:
+        # Bit g of active_groups marks a head group with a nonzero query, which
+        # needs its own pass over the selected rows.
+        block_groups = gl.arange(
+            0, HEAD_GROUPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, q_block_layout))
+        )
+        block_heads = (
+            head_base
+            + block_groups[:, None] * BLOCK_H
+            + gl.arange(
+                0, BLOCK_H, layout=gl.SliceLayout(0, gl.SliceLayout(2, q_block_layout))
+            )[None, :]
+        )
+        block_dims = gl.arange(
+            0, HEAD_DIM, layout=gl.SliceLayout(0, gl.SliceLayout(1, q_block_layout))
+        )
+        q_block = gl.load(
+            q
+            + token_idx.to(tl.int64) * stride_q_t
+            + block_heads[:, :, None].to(tl.int64) * stride_q_h
+            + block_dims[None, None, :],
+            mask=(block_heads < num_heads)[:, :, None],
+            other=0.0,
+        )
+        nonzero = gl.sum(gl.sum((q_block != 0.0).to(gl.int32), axis=2), axis=1)
+        active_groups = gl.sum(gl.where(nonzero > 0, 1 << block_groups, 0), axis=0)
+        need_row_sum = active_groups != (1 << HEAD_GROUPS) - 1
+    else:
+        # One group always runs; a zero query just scores zero.
+        active_groups = 1
+        need_row_sum = False
     kv_shared = gl.allocate_shared_memory(
         gl.bfloat16, [TILE_K, HEAD_DIM], layout=kv_shared_layout
     )
