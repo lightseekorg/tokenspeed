@@ -26,10 +26,8 @@ import torch
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnConvolutionPendingReplay,
     GdnPendingReplay,
-    GdnRetainedReplay,
     gdn_pending_metadata,
     gdn_replay_commit,
-    gdn_retained_commit,
 )
 
 from tokenspeed.runtime.execution.slot_state import (
@@ -40,21 +38,11 @@ from tokenspeed.runtime.execution.slot_state import (
 )
 
 
-def deferred_gdn_metadata_bytes(*, layers: int, capacity: int, slot_count: int) -> int:
-    """Bytes allocated for slot records and two batch metadata banks."""
-    return 32 * slot_count + (77 + 8 * layers) * capacity + 12
-
-
-def gdn_retained_record_bytes(
-    *,
-    layers: int,
-    slot_count: int,
-    history_capacity: int,
-    geometry: tuple[int, int, int, int],
+def deferred_gdn_metadata_bytes(
+    *, layers: int, capacity: int, request_slot_count: int
 ) -> int:
-    heads, value_heads, key_dim, value_dim = geometry
-    width = heads * key_dim + value_heads * (value_dim + 1)
-    return layers * slot_count * history_capacity * width * torch.float32.itemsize
+    """Bytes for request-slot metadata and the two batch banks."""
+    return 32 * request_slot_count + (77 + 8 * layers) * capacity + 12
 
 
 class GdnPendingState:
@@ -62,14 +50,13 @@ class GdnPendingState:
 
     A slot record holds (generation, bank/row, frontier, current batch row).
     The bank row keeps its generation, so reordering and slot reuse cannot
-    revive an old prefix. One-round replay stores inputs in the batch banks.
-    Retained replay stores records by request slot and banks the metadata.
+    revive an old prefix. Replay stores inputs in the batch banks.
     All consumers run on the execution stream; a bank is overwritten only
     after its dropout materialization and the previous forward have landed.
     """
 
     # Retirement folds the records into the recurrent page before export.
-    token_derived_slot_state: tuple[str, ...] = ("retained_records",)
+    token_derived_slot_state: tuple[str, ...] = ()
     constant_slot_state: tuple[str, ...] = ()
 
     def __init__(
@@ -77,9 +64,8 @@ class GdnPendingState:
         payload: torch.Tensor,
         parameters: torch.Tensor,
         *,
-        slot_count: int,
+        request_slot_count: int,
         verify_width: int,
-        history_capacity: int | None,
         geometry: tuple[int, int, int, int],
         state_dtype: torch.dtype,
         state_addresses: torch.Tensor,
@@ -90,29 +76,17 @@ class GdnPendingState:
         layers, tokens, width = payload.shape
         self.capacity = tokens // verify_width
         self.verify_width = verify_width
-        self.history_capacity = history_capacity
         self.geometry = geometry
         self.state_dtype = state_dtype
         self.parameters = parameters
         self.state_addresses = state_addresses
         self.state_row_strides = state_row_strides
         self.rows_aligned = rows_aligned
-        self.payload = payload
-        self.retained_records: torch.Tensor | None = None
-        if history_capacity is None:
-            self.payload = torch.empty(
-                (2, layers, tokens, width), dtype=payload.dtype, device=payload.device
-            )
-        else:
-            heads, value_heads, key_dim, value_dim = geometry
-            record_width = heads * key_dim + value_heads * (value_dim + 1)
-            self.retained_records = torch.empty(
-                (layers, slot_count, history_capacity, record_width),
-                dtype=torch.float32,
-                device=payload.device,
-            )
+        self.payload = torch.empty(
+            (2, layers, tokens, width), dtype=payload.dtype, device=payload.device
+        )
         self.records = torch.zeros(
-            (slot_count, 4), dtype=torch.int64, device=payload.device
+            (request_slot_count, 4), dtype=torch.int64, device=payload.device
         )
         self.records[:, 1].fill_(-1)
         self.records[:, 3].fill_(-1)
@@ -167,20 +141,11 @@ class GdnPendingState:
             "state_row_strides",
             "group_indices",
         }
-        if self.retained_records is not None:
-            borrowed.add("payload")
         return sum(t.nbytes for name, t in self.buffers.items() if name not in borrowed)
 
     def descriptor(
         self, layer: int, batch: int, *, after_convolution: bool
-    ) -> GdnPendingReplay | GdnRetainedReplay:
-        if self.retained_records is not None:
-            return GdnRetainedReplay(
-                self.retained_records[layer],
-                self.slots[:batch],
-                self.rows[:batch],
-                self.steps,
-            )
+    ) -> GdnPendingReplay:
         replay = GdnConvolutionPendingReplay if after_convolution else GdnPendingReplay
         return replay(
             self.payload,
@@ -206,7 +171,7 @@ class GdnPendingState:
             self.current_steps, read_indices=self.pages[0], write_indices=self.pages[0]
         )
         gdn_replay_commit(
-            self.payload[0] if self.retained_records is None else self.payload,
+            self.payload[0],
             self.parameters,
             state_addresses=self.state_addresses,
             state_row_strides=self.state_row_strides,
@@ -252,7 +217,6 @@ class GdnPendingState:
             batch=batch,
             requested=requested,
             verify_width=self.verify_width,
-            history_capacity=self.history_capacity,
         )
 
     def _commit(
@@ -274,26 +238,6 @@ class GdnPendingState:
                 else self.current_steps[:batch]
             )
             mask = None if selection is None else selection[bank, :batch]
-            if self.retained_records is not None:
-                slots = (
-                    self.row_slots[bank]
-                    if current_pages is None
-                    else self.slots[:batch]
-                )
-                gdn_retained_commit(
-                    self.retained_records,
-                    slots=slots,
-                    lengths=accepted,
-                    state_addresses=self.state_addresses,
-                    state_row_strides=self.state_row_strides,
-                    read_indices=read_indices,
-                    write_indices=write_indices,
-                    request_mask=mask,
-                    request_workspace=workspace,
-                    geometry=self.geometry,
-                    state_dtype=self.state_dtype,
-                )
-                continue
             gdn_replay_commit(
                 self.payload[bank],
                 self.parameters,

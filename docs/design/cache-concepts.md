@@ -2589,6 +2589,10 @@ on the largest required working set, not the smallest memory-derived limit;
 zero-budget geometry probes keep their existing demand-sized behavior. Final
 rebind repeats resident sizing under the graph-adjusted budget.
 
+The startup allocator uses the resolved target verify width to reserve
+verification workspace. Ordinary decode has width one even when the launch
+arguments include a draft width.
+
 Backends report recipe-reserved workspace through `fixed_workspace_bytes()`.
 Stateless leaves report zero. Composites sum their children and any owned allocations.
 
@@ -3917,12 +3921,17 @@ request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
-With retained GDN history, the two banks track ownership and accepted
-counts while the records themselves follow resident request slots. Each
-record holds FP32 normalized keys, corrections, and one log decay per
-value head. The cache recipe reserves that storage for all resident slots
-before sizing the arena. Retirement folds the records into the same dense
-State pages used for snapshots and transfers.
+Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
+same execution-slot layout as KDA. Each row owns an FP32 record arena for
+normalized keys, corrections, and log decays, plus a pre-convolution ring
+and its accepted count and head. The workspace keeps its addresses and
+contents in the restorable `attention_state` region across `weights`
+release and resume. A prefill continuation restores recurrent history into
+its gathered input before the scan writes the next dense checkpoint.
+A retraction plan names live pages by group and execution slot. The runtime
+writes accepted state into those pages before snapshot, then clears the
+slot. The snapshot carries the dense pages, and the recovered request
+starts with an empty history slot.
 
 ## Hybrid recovery eviction
 

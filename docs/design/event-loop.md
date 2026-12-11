@@ -2262,12 +2262,16 @@ KV arrival is measured separately.
 
 ## Recurrent-state materialization feedback
 
-The data plane retires replay for snapshot and abort slots before running
-the corresponding plan. Releases use the same forward queue and retire any
-remaining replay ahead of later plans. The control plane tracks retirement
-fences separately from scheduler cache operations. Peer export, cache clear
-and drain wait for replica completion, including releases queued after the
-last forward's results.
+Retained KDA and GDN histories use scheduler cache operations for retraction
+folds. The data plane records `StateCommitDone` after the fold, and peer
+exports wait on this acknowledgment for the affected State pages.
+
+For single-round GDN replay, the data plane retires snapshot and abort slots
+before running the corresponding plan. Releases use the same forward queue
+and retire any remaining replay ahead of later plans. The control plane
+tracks retirement fences separately from scheduler cache operations. Peer
+export, cache clear and drain wait for replica completion, including
+releases queued after the last forward's results.
 
 ### Sharded peer lookups during a forward
 
