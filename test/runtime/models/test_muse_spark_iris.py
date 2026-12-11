@@ -284,6 +284,7 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         0.0,
         eps,
         round_before_rope=False,
+        batch_invariant=False,
     )
 
     def make_inputs(rows):

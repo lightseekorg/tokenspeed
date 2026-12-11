@@ -15,7 +15,7 @@ api_version: ci.tokenspeed.io/v1
 # monokernel off fails too.
 name: perf-qwen3.8-flash-next-mxfp4-monokernel-gsm8k-single-request-mi35x
 type: perf
-workflow_stage: model-test
+workflow_stage: perf-test
 triggers:
   - per-commit
   - manual

@@ -47,7 +47,7 @@ use std::{
 
 use bytes::Bytes;
 
-use super::{pool::SlotPool, registration_frames, shard_rows, Reply, TransferInfo};
+use super::{http_data, pool::SlotPool, registration_frames, shard_rows, Reply, TransferInfo};
 use crate::{
     control::{EmbeddingItem, EmbeddingReceiver, LandedItem, LandedItems, Received},
     http, net,
@@ -236,7 +236,8 @@ enum Connect {
 
 struct Shared {
     receiver_id: String,
-    transport: Arc<Transport>,
+    local_ip: String,
+    rdma: Option<Arc<Transport>>,
     sockets: net::Sockets,
     tp_size: i64,
     tp_rank: i64,
@@ -259,6 +260,13 @@ fn integer(value: &serde_json::Value) -> Option<i64> {
 }
 
 impl Shared {
+    fn session_id(&self) -> String {
+        self.rdma.as_ref().map_or_else(
+            || self.receiver_id.clone(),
+            |transport| transport.session_id(),
+        )
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("the EPD state lock is poisoned")
     }
@@ -338,9 +346,9 @@ impl Shared {
                 &host,
                 port,
                 registration_frames(
-                    &self.transport.local_ip,
+                    &self.local_ip,
                     self.sockets.port(),
-                    &self.transport.session_id(),
+                    &self.session_id(),
                     0,
                     0,
                 ),
@@ -414,7 +422,10 @@ impl Shared {
                 let reclaimed_slots = reclaimed.len();
                 state.retired.extend(reclaimed);
                 tracing::warn!(
-                    rank = self.transport.engine_rank,
+                    rank = self
+                        .rdma
+                        .as_ref()
+                        .map_or(self.tp_rank, |transport| transport.engine_rank),
                     stage = "epd_receive",
                     timeout_secs = timeout.as_secs_f64(),
                     reclaimed_slots,
@@ -447,9 +458,10 @@ impl Shared {
                 .take(8)
                 .collect();
             if !stalled.is_empty() {
-                self.transport
-                    .report_retirement_stall("epd_receive", &stalled);
-                state.last_warning = Some(now);
+                if let Some(transport) = &self.rdma {
+                    transport.report_retirement_stall("epd_receive", &stalled);
+                    state.last_warning = Some(now);
+                }
             }
         }
     }
@@ -492,6 +504,7 @@ pub struct Receiver {
     connect: mpsc::Sender<Connect>,
     stop: Arc<AtomicBool>,
     config: ReceiverConfig,
+    http: Option<http_data::Listener>,
     pool: Option<SlotPool>,
     staged: Vec<Staged>,
     /// Handed slots whose rows the data plane has yet to copy out, and the
@@ -509,24 +522,50 @@ impl Receiver {
         Self::start(config, transport)
     }
 
+    /// Receive native RVQ through HTTP, without allocating a Mooncake peer.
+    pub fn start_http_rvq(config: ReceiverConfig, local_ip: String) -> Result<Self, StartError> {
+        if config.dtype != "torch.int32" || config.element_size != 4 || config.num_deepstack != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "HTTP EPD requires int32 RVQ without deepstack",
+            )
+            .into());
+        }
+        Self::start_transport(config, local_ip, None)
+    }
+
     /// Register the pools with `transport`'s engine, open the status socket
     /// and start the threads.
     pub(crate) fn start(
         config: ReceiverConfig,
         transport: Arc<Transport>,
     ) -> Result<Self, StartError> {
-        for region in config.pool.iter().chain(&config.deepstack_pool) {
-            let engine = transport.engine();
-            engine.register(
-                region.base as usize,
-                region.slot_bytes as usize * region.slots,
-            )?;
-        }
+        Self::start_transport(config, transport.local_ip.clone(), Some(transport))
+    }
+
+    fn start_transport(
+        config: ReceiverConfig,
+        local_ip: String,
+        rdma: Option<Arc<Transport>>,
+    ) -> Result<Self, StartError> {
+        let receiver_id = crate::new_instance_id()?;
+        let http = if let Some(transport) = &rdma {
+            for region in config.pool.iter().chain(&config.deepstack_pool) {
+                transport.engine().register(
+                    region.base as usize,
+                    region.slot_bytes as usize * region.slots,
+                )?;
+            }
+            None
+        } else {
+            Some(http_data::Listener::start(&local_ip, &receiver_id)?)
+        };
         let (incoming, statuses) = mpsc::channel::<Vec<Bytes>>();
-        let sockets = net::Sockets::start(&transport.local_ip, incoming)?;
+        let sockets = net::Sockets::start(&local_ip, incoming)?;
         let shared = Arc::new(Shared {
-            receiver_id: crate::new_instance_id()?,
-            transport,
+            receiver_id,
+            local_ip,
+            rdma,
             sockets,
             tp_size: config.tp_size,
             tp_rank: config.tp_rank,
@@ -605,6 +644,7 @@ impl Receiver {
             pool = ?config.pool,
             deepstack_pool = ?config.deepstack_pool,
             port = shared.sockets.port(),
+            http_port = http.as_ref().map(|listener| listener.port),
             "EPD embedding receiver up"
         );
         Ok(Self {
@@ -612,6 +652,7 @@ impl Receiver {
             connect,
             stop,
             config,
+            http,
             pool,
             staged: Vec::new(),
             awaiting: HashMap::new(),
@@ -664,6 +705,10 @@ impl Receiver {
         if item.failure.is_some() {
             return TransferPoll::Failed;
         }
+        if self.http.is_some() && main_bytes > http_data::MAX_BODY_BYTES as u64 {
+            item.failure = Some("EPD RVQ HTTP shard exceeds its byte limit".to_owned());
+            return TransferPoll::Failed;
+        }
         let room = self.shared.state().rooms.get(&item.item.room).cloned();
         let Some(room) = room else {
             return TransferPoll::Failed;
@@ -697,11 +742,18 @@ impl Receiver {
                 // Every slot is taken: wait, within the request's deadline.
                 Ok(None) => return room.status,
                 Err(oversized) => {
-                    item.failure = Some(format!(
-                        "EPD item's {} bytes exceed the receive pool's {}-byte slots; raise \
-                         TOKENSPEED_EPD_RECV_POOL_SLOT_MB",
-                        oversized.bytes, oversized.slot_bytes
-                    ));
+                    item.failure = Some(if self.http.is_some() {
+                        format!(
+                            "EPD RVQ HTTP item's {} bytes exceed the {}-byte receive slot limit",
+                            oversized.bytes, oversized.slot_bytes
+                        )
+                    } else {
+                        format!(
+                            "EPD item's {} bytes exceed the receive pool's {}-byte slots; raise \
+                             TOKENSPEED_EPD_RECV_POOL_SLOT_MB",
+                            oversized.bytes, oversized.slot_bytes
+                        )
+                    });
                     return TransferPoll::Failed;
                 }
             }
@@ -717,10 +769,15 @@ impl Receiver {
                     room: item.item.room,
                     receiver_id: self.shared.receiver_id.clone(),
                     generation: item.generation,
-                    endpoint: self.shared.transport.local_ip.clone(),
+                    endpoint: self.shared.local_ip.clone(),
                     port: self.shared.sockets.port(),
-                    session_id: self.shared.transport.session_id(),
-                    embedding_ptr: pointer(self.config.pool),
+                    session_id: self.shared.session_id(),
+                    http_port: self.http.as_ref().map(|listener| listener.port),
+                    embedding_ptr: if self.http.is_some() {
+                        item.slot.map_or(0, |slot| slot as u64 + 1)
+                    } else {
+                        pointer(self.config.pool)
+                    },
                     deepstack_ptr: if self.config.num_deepstack > 0 {
                         pointer(self.config.deepstack_pool)
                     } else {
@@ -734,9 +791,19 @@ impl Receiver {
                     row_start: item.row_start,
                     span: item.item.rows,
                 };
+                if let Some(listener) = &self.http {
+                    if main_bytes > 0 {
+                        listener
+                            .inbox
+                            .expect(info.room, info.generation, main_bytes as usize);
+                    }
+                }
                 // An empty shard still asks: the encode rank counts its
                 // block's requests, not their bytes.
                 if let Err(error) = self.shared.sockets.send(host, *port, info.to_frames()) {
+                    if let Some(listener) = &self.http {
+                        listener.inbox.take(info.room, info.generation);
+                    }
                     tracing::warn!(%error, "could not publish an EPD destination");
                     item.failure = Some(error.to_string());
                     self.shared.state().fail(item.item.room, error.to_string());
@@ -766,7 +833,18 @@ impl Receiver {
                 failed_keys.push(key.clone());
             }
             if let Some(info) = &item.preallocated {
-                if entry.status == TransferPoll::Success {
+                if let Some(listener) = &self.http {
+                    // Revoking the lease fences uncommitted bodies here. We can
+                    // return the credit without a remote memory retirement ACK.
+                    listener.inbox.take(info.room, info.generation);
+                    if let Some((host, port)) = entry.target {
+                        let _ =
+                            self.shared
+                                .sockets
+                                .send_coalesced(&host, port, info.cancel_frames());
+                    }
+                    state.retired.extend(item.slot);
+                } else if entry.status == TransferPoll::Success {
                     // This rank's writer retired even if another rank failed
                     // after `poll` saw the success.
                     state.retired.extend(item.slot);
@@ -970,6 +1048,19 @@ impl EmbeddingReceiver for Receiver {
                             let item = &self.staged[request].items[index];
                             (item.item.room, item.generation)
                         };
+                        let rvq_bytes = self
+                            .http
+                            .as_ref()
+                            .and_then(|listener| listener.inbox.take(room, generation));
+                        if self.http.is_some()
+                            && self.staged[request].items[index].row_count > 0
+                            && rvq_bytes.is_none()
+                        {
+                            self.staged[request].items[index].failure =
+                                Some("RVQ HTTP success without a committed body".to_owned());
+                            failed = true;
+                            continue;
+                        }
                         {
                             let mut state = self.shared.state();
                             if state
@@ -988,6 +1079,7 @@ impl EmbeddingReceiver for Receiver {
                             row_start: item.row_start,
                             row_count: item.row_count,
                             rows: item.item.rows,
+                            rvq_bytes,
                         });
                         // The room is handed over even without a slot (an
                         // empty shard): a request naming it must still be
@@ -1264,7 +1356,8 @@ mod tests {
         let (incoming, _statuses) = mpsc::channel();
         let shared = Shared {
             receiver_id: "receiver".to_owned(),
-            transport,
+            local_ip: "127.0.0.1".to_owned(),
+            rdma: Some(transport),
             sockets: net::Sockets::start("127.0.0.1", incoming).unwrap(),
             tp_size: 4,
             tp_rank: 2,
@@ -1278,6 +1371,7 @@ mod tests {
                     room: 42,
                     receiver_id: "receiver".to_owned(),
                     generation: 1,
+                    http_port: None,
                     endpoint: "127.0.0.1".to_owned(),
                     port: shared.sockets.port(),
                     session_id: "session".to_owned(),
