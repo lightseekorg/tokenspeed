@@ -3692,13 +3692,15 @@ tile widths are capped to limit register pressure. A bounded CPU cache reuses
 configuration choices across calls. Split counts need not be powers of two;
 the final reduction masks unused partial-result slots.
 
-On gfx950 each logit is read once, so the loads are non-temporal (10-30%
-faster at 32-256 rows of a 248,320-wide vocabulary on MI350X), and rows of
-vocabularies of 180,000 or more split into 32,768-wide tiles up to 128 rows
-(1.5x faster than one program per row at 65-128 rows). The row count selects
-the kernel and its tile: during warmup (`is_warming_up()`) the operator
-compiles every kernel and tile that any row count and either output dtype
-select, so a new batch size compiles nothing while serving.
+On gfx950 each logit is read once, so the loads are non-temporal. For
+vocabularies with at least 180,000 columns and batches of 33 rows through 128
+rows, each row splits into 32,768-element tiles. Smaller batches split each
+row into narrower tiles, and larger batches use one program per row.
+The row count selects the kernel and its tile: during warmup
+(`is_warming_up()`) the operator compiles every kernel and tile that any row
+count and either output dtype select, so a new batch size compiles nothing
+while serving. The output stride is a compile-time value. Warmup compiles the
+stride of the warmed buffer and the unit stride.
 
 The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. Each
 program advances the logits pointer to its row in int64, so the 32-bit
@@ -4854,11 +4856,12 @@ whole row once.
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for HC4
 Qwen4-style streams (registered for H2048 / H2560 and R256 / R320) at every
-row count. Decode batches (1 to 256 rows, i.e. 64 requests with three
-speculative tokens, as far as the down launch stays within 640 workgroups:
-256 rows at H2048 / R256, 192 at H2560 / R320)
-run as two Gluon launches: a split-K down projection and an up projection
-whose epilogue applies the gate. Larger batches run the down projection as a
+row count. Decode batches run as two Gluon launches: a split-K down projection
+and an up projection whose epilogue applies the gate. A batch takes this path
+when it has at most 256 rows and its down launch has at most 640 workgroups.
+The row maximum is 256 rows at H2048 / R256 and 192 rows at H2560 / R320.
+256 rows are 64 requests with three speculative tokens each.
+Larger batches run the down projection as a
 dense GEMM followed by `gluon_hyperconnection_mix_up_prefill_gfx950`, which
 fuses the up projection with the gated branch sum so the `[rows, 4 * H]` gate
 never reaches memory.

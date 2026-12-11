@@ -383,7 +383,28 @@ def _argmax_launch(
     rows: int,
     scratch: tuple[torch.Tensor, ...],
 ) -> tuple:
-    """The kernel, grid and launch arguments of ``rows`` rows of ``logits``."""
+    """Return the kernel, grid and launch arguments of ``rows`` rows.
+
+    Args:
+        logits: Logits ``[M, N]``. Their dtype, row stride and width select
+            the kernel and its compile-time values. A launch needs
+            ``M >= rows``. A compile-only warmup reads no row, so its
+            ``rows`` may exceed ``M``.
+        out: INT32 or INT64 destination of the row indices. Its dtype and
+            stride are compile-time values of the kernel.
+        rows: Row count of the launch. It selects the kernel and its tile.
+        scratch: Empty when ``_split_count(rows, N)`` is None, which is the
+            one-program-per-row kernel. Otherwise the split kernels' three
+            tensors in this order: FP32 partial maxima ``[rows, splits]``,
+            INT32 partial indices ``[rows, splits]`` and the zero-filled
+            INT32 per-row counter ``[rows]``. The kernels count the finished
+            programs of a row in it and restore the zeros.
+
+    Returns:
+        ``(kernel, grid, args, kwargs)``: the Gluon kernel, its launch grid,
+        its tensor arguments and its keyword arguments. Launch it with
+        ``kernel[grid](*args, **kwargs)``.
+    """
     N = logits.shape[1]
     block, num_warps, use_split, fixed_split_count = _select_config(rows, N)
     load_elems = _load_elements_per_thread(logits.dtype)
@@ -428,7 +449,7 @@ def _argmax_launch(
     )
 
 
-def _warm_argmax_variants(logits: torch.Tensor) -> None:
+def _warm_argmax_variants(logits: torch.Tensor, out_stride: int) -> None:
     """Compile what any row count and either output dtype launch for ``logits``.
 
     The row count picks the kernel and its tile. The logits dtype of a model
@@ -437,8 +458,13 @@ def _warm_argmax_variants(logits: torch.Tensor) -> None:
     without a buffer get. They are different signatures. Without this warmup
     the first batch of a new size, or the first call of the other caller,
     compiles on the forward thread.
+
+    The output stride is a compile-time value of the kernels too. Each dtype
+    is compiled for ``out_stride``, the stride of the caller's buffer, and for
+    the unit stride of the output that callers without a buffer get.
     """
     N = logits.shape[1]
+    out_strides = sorted({1, out_stride})
     for rows in _SELECT_TIER_ROWS:
         splits = _split_count(rows, N)
         scratch = (
@@ -451,9 +477,12 @@ def _warm_argmax_variants(logits: torch.Tensor) -> None:
             )
         )
         for dtype in _SUPPORTED_OUT_DTYPES:
-            out = torch.empty((rows,), dtype=dtype, device=logits.device)
-            kernel, _, args, kwargs = _argmax_launch(logits, out, rows, scratch)
-            kernel.warmup(*args, **kwargs, grid=(1,))._init_handles()
+            for stride in out_strides:
+                out = torch.empty_strided(
+                    (rows,), (stride,), dtype=dtype, device=logits.device
+                )
+                kernel, _, args, kwargs = _argmax_launch(logits, out, rows, scratch)
+                kernel.warmup(*args, **kwargs, grid=(1,))._init_handles()
 
 
 def launch_gluon_argmax_gfx950(
@@ -472,7 +501,8 @@ def launch_gluon_argmax_gfx950(
         out: Optional INT32 or INT64 destination ``[M]`` on the logits'
             device.
         warm_variants: Also compile, without launching, every kernel and tile
-            that other row counts and the other output dtype select
+            that other row counts and the other output dtype select, at the
+            stride of ``out`` and at unit stride
             (:func:`_warm_argmax_variants`).
 
     Returns:
@@ -491,7 +521,7 @@ def launch_gluon_argmax_gfx950(
         return out
 
     if warm_variants:
-        _warm_argmax_variants(logits)
+        _warm_argmax_variants(logits, out.stride(0))
     splits = _split_count(M, N)
     scratch = () if splits is None else _get_atomic_scratch(M, splits, logits.device)
     kernel, grid, args, kwargs = _argmax_launch(logits, out, M, scratch)

@@ -34,7 +34,7 @@ from tokenspeed_kernel.ops.layernorm import gated_residual_combine_norm  # noqa:
 from tokenspeed_kernel.ops.residual import (  # noqa: E402
     gated_residual_finalize_combine_norm,
 )
-from tokenspeed_kernel.ops.residual.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.gluon import (  # noqa: E402
     _hyperconnection_finalize_combine_norm_kernel,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402

@@ -39,9 +39,10 @@ from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950 import hyperconnection  # noqa: E402
 
 HC_COUNT = 4
-# (hidden_size, lowrank) of Qwen4-style models: the first covers the rank with
-# a 256 + 64 head and tail and splits K into ten slices, the second has a
-# single 256 rank head and eight K slices.
+# (hidden_size, lowrank) of Qwen4-style models. The first covers the rank with
+# a 256 + 64 head and tail and splits K into ten slices of 1024. The second has
+# a single 256 rank head. Its K splits into sixteen slices of 512 up to 128
+# rows and into eight slices of 1024 above.
 H2560_R320 = (2560, 320)
 H2048_R256 = (2048, 256)
 SHAPES = [
