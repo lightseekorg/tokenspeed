@@ -1007,10 +1007,9 @@ rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& 
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
     // The commit fence is acknowledged from the device, behind the commit, and
     // a retraction whose image was refused may leave its state folds as the
-    // plan's only device work. Completed prefill remote decodes publish on the
-    // control thread off the forward queue, so they need no device execution.
-    if (plan.remote_prefill.has_value() || plan.state_commit_fence.has_value() ||
-        !plan.state_folds.empty()) {
+    // plan's only device work.
+    if (plan.remote_decode.has_value() || plan.remote_prefill.has_value() ||
+        plan.state_commit_fence.has_value() || !plan.state_folds.empty()) {
         return true;
     }
     for (const auto& [group_id, pages] : plan.pages_to_zero) {

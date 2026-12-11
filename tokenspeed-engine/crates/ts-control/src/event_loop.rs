@@ -1473,7 +1473,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// The round's plan, dispatched, and the forwards older than the
     /// in-flight depth committed. Returns whether the data plane, the L3
-    /// executor, a shared L2 pool's client, or the transfer peer got work.
+    /// executor or a shared L2 pool's client got work.
     fn plan_and_dispatch(
         &mut self,
         stop: &mut bool,
@@ -1500,6 +1500,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
+        if debug {
+            if let Some(batch) = plan.remote_decode() {
+                tracing::debug!(rids = ?batch.request_ids, "remote decode planned");
+            }
+        }
         // The storage operations start on the L3 executor at once, apart
         // from the device work.
         let storage_work = match (&self.l3, &mut self.disk) {
@@ -1513,9 +1518,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             Some(shared_l2) => shared_l2.dispatch(&plan, self.in_flight.len())?,
             None => false,
         };
-        // Completed prefill sources already passed their completion fence;
-        // publish them directly from the control thread off the forward FIFO.
-        let remote_decode_work = self.dispatch_remote_decode(&plan)?;
         // Counted here because `execute` below always runs this plan.
         let cache_ops = plan.cache_ops();
         self.cache_ops.dispatched(&cache_ops);
@@ -1661,21 +1663,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             0
         };
         self.commit_down_to(depth, events, outputs, released)?;
-        Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
-    }
-
-    fn dispatch_remote_decode(&mut self, plan: &ExecutionPlan) -> Result<bool, LoopError> {
-        let Some(remote_decode) = plan.remote_decode_transfer() else {
-            return Ok(false);
-        };
-        tracing::debug!(rids = ?remote_decode.request_ids, "remote decode planned");
-        let transfer = self.transfer.as_mut().ok_or_else(|| {
-            LoopError::Transfer(PdError::Peer(
-                "remote decode planned without a transfer peer".into(),
-            ))
-        })?;
-        transfer.send_remote_decode(crate::batch_rows(remote_decode))?;
-        Ok(true)
+        Ok(device_work || storage_work || shared_l2_work)
     }
 
     /// Export a round's snapshot on both serving and paused paths. The
