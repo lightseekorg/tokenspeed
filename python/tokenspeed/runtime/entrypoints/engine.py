@@ -37,6 +37,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 
 import psutil
 from tokenspeed_engine import BootstrapServer
