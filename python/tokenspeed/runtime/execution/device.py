@@ -326,6 +326,8 @@ class DeviceSpecs:
         multimodal_encoder_dtype: The vision tower's dtype, or None.
         spec_num_steps: Draft steps per verify, 0 without speculation.
         spec_num_tokens: Verify width, 0 without speculation.
+        replay_retirement_enabled: The backend can leave pending recurrent
+            replay that must be written back when the request exits.
         uses_eager_grammar: Grammar masks are filled inline by the forward
             (rather than by the capturable side-stream executor), which is
             what makes a grammar batch depend on the pending commit.
@@ -370,6 +372,7 @@ class DeviceSpecs:
     multimodal_encoder_dtype: Any
     spec_num_steps: int
     spec_num_tokens: int
+    replay_retirement_enabled: bool
     uses_eager_grammar: bool
     supports_disaggregation: bool
     requires_forward_coordination: bool
@@ -2775,6 +2778,7 @@ def build_device_side(
         multimodal_encoder_dtype=target.multimodal_encoder_dtype,
         spec_num_steps=spec_num_steps,
         spec_num_tokens=spec_num_tokens,
+        replay_retirement_enabled=executor.attn_backend.replay_retirement_enabled(),
         uses_eager_grammar=executor.eager_grammar_buffers is not None,
         supports_disaggregation=views.token_to_kv_pool.arena.supports_disaggregation,
         requires_forward_coordination=server_args.mapping.requires_forward_coordination,

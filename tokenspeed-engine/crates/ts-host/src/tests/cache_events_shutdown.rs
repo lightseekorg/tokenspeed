@@ -121,6 +121,7 @@ class CpuConfig:
     pp_ranks: object = None
     dp_ranks: object = None
     collective_bind_host: str = '127.0.0.1'
+    cpu_collective_timeout_seconds: object = None
     in_flight_depth: int = 1
     vocab_size: int = 128
     eos_token_ids: tuple = ()

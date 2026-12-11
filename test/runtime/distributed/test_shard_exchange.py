@@ -124,6 +124,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
                 rows,
                 local_dp_rows=None,
                 require_full_vocab=True,
+                is_decode=False,
             )
             _same_bits(logits, own)
             saved_logits = logits.clone()
@@ -311,6 +312,7 @@ def _memory_worker(rank, rendezvous):
                 [rows] * 2,
                 local_dp_rows=None,
                 require_full_vocab=True,
+                is_decode=False,
             ).cpu()
             _same_bits(actual, expected[rows])
     dist.barrier()

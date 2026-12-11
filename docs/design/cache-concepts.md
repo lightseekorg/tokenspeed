@@ -2589,6 +2589,10 @@ on the largest required working set, not the smallest memory-derived limit;
 zero-budget geometry probes keep their existing demand-sized behavior. Final
 rebind repeats resident sizing under the graph-adjusted budget.
 
+The startup allocator uses the resolved target verify width to reserve
+verification workspace. Ordinary decode has width one even when the launch
+arguments include a draft width.
+
 Backends report recipe-reserved workspace through `fixed_workspace_bytes()`.
 Stateless leaves report zero. Composites sum their children and any owned allocations.
 
@@ -3917,12 +3921,17 @@ request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
-With retained GDN history, the two banks track ownership and accepted
-counts while the records themselves follow resident request slots. Each
-record holds FP32 normalized keys, corrections, and one log decay per
-value head. The cache recipe reserves that storage for all resident slots
-before sizing the arena. Retirement folds the records into the same dense
-State pages used for snapshots and transfers.
+Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
+same execution-slot layout as KDA. Each row owns an FP32 record arena for
+normalized keys, corrections, and log decays, plus a pre-convolution ring
+and its accepted count and head. The workspace keeps its addresses and
+contents in the restorable `attention_state` region across `weights`
+release and resume. A prefill continuation restores recurrent history into
+its gathered input before the scan writes the next dense checkpoint.
+A retraction plan names live pages by group and execution slot. The runtime
+writes accepted state into those pages before snapshot, then clears the
+slot. The snapshot carries the dense pages, and the recovered request
+starts with an empty history slot.
 
 ## Hybrid recovery eviction
 
@@ -4130,11 +4139,30 @@ history Device prerequisites strictly remain on Device and tail lifetimes stay
 valid across both issue and ACK, while State prerequisites may independently
 fall back to Disk. Cleaning skips Disk eviction of counted Disk-clean Host
 parents (and stops when Disk is saturated by clean reserve), preventing
-clean-reserve thrashing. Pending writes do not count as prerequisites, and
+clean-reserve thrashing. Under LRU, `CleanReserveStatus` scans lowest-packing
+groups first and also counts whole Host State parents whose checkpoints are
+unpinned and demoted (`VictimClass::kDemoted`, which `planHostSegments` evicts
+ahead of `VictimClass::kClean` without Disk copies) toward the clean-reserve
+target, while excluding non-Disk demoted parents from
+`counted_disk_clean_parents`. Pending writes do not count as prerequisites, and
 failed placement stops at the first infeasible row so only the
 dependency-ordered prefix commits Disk evictions. Repeated Disk write errors
 enter an exponential tick cooldown that probes periodically and resets on any
-successful Disk write. Maintenance
+successful Disk write. Separately, empty cleaning scans (no branch placed while
+below the clean-reserve target) enter an exponential tick backoff (`8` to `256`
+ticks) so sustained short, un-reused, demoted, or pinned Host traffic does not
+rescan the Host pool every tick. Backoff wakes immediately on Disk membership
+mutations, qualifying Host inserts (State-only under LRU hybrid), dirty repair
+ancestor inserts beneath existing Disk entries, qualifying Host first
+acquisitions (`require_reuse_for_cleaning`), qualifying undemotions, monotonic
+`pending_host_key_settlements` changes when pending Host stores were observed,
+and Disk operation completion/detach; after `3` consecutive signal-triggered
+wakeups that still place zero blocks, the wakeup-storm breaker enforces the
+exponential cooldown unconditionally until expiry or placement/completion.
+Fallback LRU repair scans bound both raw RB-tree steps and surviving dirty
+repair candidates per tick and rotate a resume-epoch cursor across ticks so
+newer repairable ancestors behind thousands of older clean entries are reached
+without starving or stalling a single scheduling step. Maintenance
 source handles let peer no-write-back demotion reach queued and issued
 cleaning; issued buffers retire at ACK and demoted results are not published.
 A newer real use cancels an older demotion. Failed reads invalidate only their

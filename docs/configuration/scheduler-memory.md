@@ -93,7 +93,7 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--inkling2-loop-num-passes` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: run the looped core this many times (at least 1) instead of the checkpoint's `num_passes`. Each pass is 12 more layer visits, each with its own KV cache and convolution state unless `--inkling2-loop-share-cache` is set. DSpark drafts read hidden states at fixed visits, so with a draft model only the checkpoint's count is accepted; model-free `DUMMY` drafting serves any count. With `--decode-monokernel` each visit takes one of a step's 64 launch tags, so the 24-layer checkpoint serves at most 4 passes there. Unset by default; other checkpoints refuse it. |
 | `--inkling2-loop-share-cache` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: every pass of a core layer reads and writes that layer's one KV cache, so the KV pool holds one cache layer per decoder layer regardless of the pass count; each visit keeps its own convolution state. Off by default; other checkpoints refuse it. |
 | `--disable-kda-prefill-graph` | Disable KDA prefill CUDA graphs while retaining ordinary prefill and decode graph settings. Enabled by default when prefill graphs are enabled and the KDA prefill kernel plans from capacity (`cutedsl_kda`, `cudnn`, AMD gfx950). |
-| `--linear-attn-history-capacity` | FP32 decode records per history slot and GDN or KDA layer, including a full verify window. See [retained linear-attention history](#retained-linear-attention-history). |
+| `--linear-attn-history-capacity` | FP32 decode records per execution slot and GDN or KDA layer, including a full verify window. See [retained linear-attention history](#retained-linear-attention-history). |
 | `--disable-cudagraph-memory-reserve` | Size the KV cache from free memory instead of reserving what the device graphs will cost and, on CUDA, what startup keeps resident. |
 | `--max-cudagraph-capture-size` | Largest decode batch size to capture as a device graph. |
 | `--cudagraph-capture-sizes` | Explicit decode batch sizes to capture as device graphs. |
@@ -108,23 +108,23 @@ The following table describes the parameters that control scheduling, prefix reu
 ## Retained linear-attention history
 
 Capacity must cover the effective verify width, with a width of 1 for
-ordinary KDA decode. For example, capacity 16 leaves room for 12 saved
+ordinary GDN and KDA decode. For example, capacity 16 leaves room for 12 saved
 records when the verify width is 4. A larger capacity reserves more
-workspace from the KV cache budget and reduces dense-state folds.
-Prefill-only workers skip the decode record allocation.
+workspace from the KV cache budget and reduces dense-state folds. Each
+execution slot also holds a convolution ring sized by the verify width and
+convolution window. Prefill-only workers skip the decode workspace.
 
-- KDA defaults to capacity 16. Wider verify windows require an explicit
-  capacity.
-- For a GDN retained-history launch, pass `--enable-deferred-gdn-state` and use
-  ReplaySSM chain verification with 2-16 tokens, one pipeline stage, and a
-  disabled decode monokernel. See
-  [retained GDN history](../design/unified_path.md#retained-gdn-history) for
-  the replay settings.
+Supported GDN and KDA configurations default to capacity 16. GDN keeps its
+usual verify path when the default capacity cannot hold the full window.
+Retaining history for a wider window requires an explicit capacity.
+GDN supports ordinary decode and ReplaySSM chain verification with one
+pipeline stage and a disabled decode monokernel. The
+`--enable-deferred-gdn-state` flag selects single-round GDN replay when the
+capacity option is omitted. See
+[retained GDN history](../design/unified_path.md#retained-gdn-history).
 
-Use `--linear-attn-history-capacity` in launch configurations. The deprecated
-`--gdn-history-capacity` and `--kda-history-capacity` aliases apply to their
-respective model families. If both the common option and a matching alias
-are supplied, their values must agree.
+The deprecated `--kda-history-capacity` alias applies to KDA targets. If
+both the common option and the alias are supplied, their values must agree.
 
 ## Prefill graph capacity and compatibility
 

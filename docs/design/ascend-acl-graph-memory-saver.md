@@ -107,8 +107,9 @@ Build and ABI details belong to the [native README](https://github.com/yanlonghu
 The runtime and native host in this change provide the complete protocol 3
 transition interface. Ascend uses `acl_graph`; its communicator-owned HCCL
 allocations remain resident.
-CUDA and ROCm continue to use protocol 2. Ascend ranks compare protocol versions on the world Gloo group
-before initializing the Saver HCCL group. A mixed-version replica fails at startup.
+Enabled CUDA, ROCm and Ascend memory savers use protocol 3 for replica-wide
+transition completion. Ascend ranks compare protocol versions on the world Gloo
+group before initializing the Saver HCCL group. A mixed-version replica fails at startup.
 Protocol 3 matches release and resume calls by direction, tags, and optional
 `transition_id`. Each ingress can assign its own request ID.
 
