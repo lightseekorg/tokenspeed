@@ -63,7 +63,7 @@ from tokenspeed.runtime.models.kimi_k3_comm import (  # noqa: E402
     project_attention_partial,
 )
 
-H, K_O, K_L = 7168, 1536, 3584
+HIDDEN_SIZE, K_O, K_L = 7168, 1536, 3584
 CAPACITY = 16384
 EPS = 1e-5
 
@@ -136,11 +136,17 @@ def test_windows_store_the_bits_of_the_unwindowed_projection(case):
         assert (windows - 1) * window_rows < last < share
     gen = torch.Generator(device=device).manual_seed(rows)
     activation = torch.randn((rows, K_O), generator=gen, device=device).bfloat16()
-    weight = (torch.randn((H, K_O), generator=gen, device=device) * 0.02).bfloat16()
+    weight = (
+        torch.randn((HIDDEN_SIZE, K_O), generator=gen, device=device) * 0.02
+    ).bfloat16()
     latent = torch.randn((rows, K_L), generator=gen, device=device).bfloat16()
-    up = (torch.randn((H // 8, K_L), generator=gen, device=device) * 0.02).bfloat16()
-    shared = torch.randn((rows, H), generator=gen, device=device).bfloat16()
-    expected = torch.full((rows, H), float("nan"), dtype=torch.bfloat16, device=device)
+    up = (
+        torch.randn((HIDDEN_SIZE // 8, K_L), generator=gen, device=device) * 0.02
+    ).bfloat16()
+    shared = torch.randn((rows, HIDDEN_SIZE), generator=gen, device=device).bfloat16()
+    expected = torch.full(
+        (rows, HIDDEN_SIZE), float("nan"), dtype=torch.bfloat16, device=device
+    )
     project_attention_partial(activation, weight, expected)
     stored = torch.full_like(expected, float("nan"))
     plan = RowWindows(stored, window_rows, windows, _SignalSlots())
@@ -179,12 +185,12 @@ def group():
     dist.all_reduce(supported, op=dist.ReduceOp.MIN)
     if not supported.item():
         pytest.skip("multimem is unavailable on some rank")
-    assert multimem_prealloc(CAPACITY, (H,), world.group_name)
+    assert multimem_prealloc(CAPACITY, (HIDDEN_SIZE,), world.group_name)
     saved = {
         name: vars(K3AttnComm)[name] for name in ("row_junction", "staged_projection")
     }
     K3AttnComm.row_junction = AttnResRowJunction(
-        world, CAPACITY, H, timeout_ns=60_000_000_000
+        world, CAPACITY, HIDDEN_SIZE, timeout_ns=60_000_000_000
     )
     K3AttnComm.staged_projection = (world.group_name, CAPACITY)
     yield world
@@ -221,24 +227,34 @@ class _Junction:
             rows, dist.get_rank()
         )
         self.blocks = torch.randn(
-            (sources - 1, rows, H), generator=shared, device=device
+            (sources - 1, rows, HIDDEN_SIZE), generator=shared, device=device
         ).bfloat16()
         self.weights = (
-            (torch.randn(H, generator=shared, device=device) * 0.05).bfloat16(),
-            (1 + 0.1 * torch.randn(H, generator=shared, device=device)).bfloat16(),
-            (1 + 0.1 * torch.randn(H, generator=shared, device=device)).bfloat16(),
+            (
+                torch.randn(HIDDEN_SIZE, generator=shared, device=device) * 0.05
+            ).bfloat16(),
+            (
+                1 + 0.1 * torch.randn(HIDDEN_SIZE, generator=shared, device=device)
+            ).bfloat16(),
+            (
+                1 + 0.1 * torch.randn(HIDDEN_SIZE, generator=shared, device=device)
+            ).bfloat16(),
         )
         width = K_O if kind == "attention" else K_L
-        out = H if kind == "attention" else H // 8
+        out = HIDDEN_SIZE if kind == "attention" else HIDDEN_SIZE // 8
         self.activation = torch.randn(
             (rows, width), generator=local, device=device
         ).bfloat16()
         self.weight = (
             torch.randn((out, width), generator=local, device=device) * 0.02
         ).bfloat16()
-        self.prefix = torch.randn((rows, H), generator=shared, device=device).bfloat16()
-        self.shared = torch.randn((rows, H), generator=local, device=device).bfloat16()
-        self.staged = multimem_view(rows, H, group.group_name)
+        self.prefix = torch.randn(
+            (rows, HIDDEN_SIZE), generator=shared, device=device
+        ).bfloat16()
+        self.shared = torch.randn(
+            (rows, HIDDEN_SIZE), generator=local, device=device
+        ).bfloat16()
+        self.staged = multimem_view(rows, HIDDEN_SIZE, group.group_name)
         self.residual = torch.empty_like(self.prefix)
 
     def run(self, windowed, *, mixed, before_mix=None):
@@ -268,7 +284,9 @@ class _Junction:
                 window_round = projected.window_round
         else:
             self.staged.copy_(self.shared)
-            block = self.staged[:, dist.get_rank() * (H // 8) :][:, : H // 8]
+            block = self.staged[:, dist.get_rank() * (HIDDEN_SIZE // 8) :][
+                :, : HIDDEN_SIZE // 8
+            ]
             if windows is None:
                 block.addmm_(self.activation, self.weight.t())
             else:
@@ -449,7 +467,7 @@ def test_windows_need_three_windows_and_a_junction_that_mixes_them(group):
     rows = 8 * 2 * window
 
     def windows(rows, *, sources, out_norm_eps):
-        staged = multimem_view(rows, H, group.group_name)
+        staged = multimem_view(rows, HIDDEN_SIZE, group.group_name)
         return K3AttnComm.row_windows(
             staged, sources, eps=EPS, out_norm_eps=out_norm_eps
         )
@@ -494,7 +512,7 @@ def _check_row_junction_survives_release() -> None:
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     # The projections' staging buffer comes from earlier preparation, not the junction's.
     with saver.named_region("runtime_states"):
-        assert multimem_prealloc(CAPACITY, (H,), world.group_name)
+        assert multimem_prealloc(CAPACITY, (HIDDEN_SIZE,), world.group_name)
     # The process group manager is absent here; the junction's group is the world.
     kimi_k3_comm._get_process_group = lambda ranks: world
     K3AttnComm.staged_projection = (world.group_name, CAPACITY)
@@ -502,7 +520,7 @@ def _check_row_junction_survives_release() -> None:
     comm.mapping = Mapping(
         rank=dist.get_rank(), world_size=8, attn_tp_size=8, moe_tp_size=8
     )
-    comm.hidden_size = H
+    comm.hidden_size = HIDDEN_SIZE
     assert comm.prepare_row_junction()
     junction = K3AttnComm.row_junction
     with saver.named_region("executor_inputs"):
