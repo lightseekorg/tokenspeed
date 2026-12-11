@@ -5,10 +5,13 @@
 are rebound at execution, and the side stream joins before the tail."""
 
 import torch
-
-from ..common.policy import batch_table
-from .experts_runtime import scratch as expert_scratch
-from .shared import scratch as shared_scratch
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.policy import batch_table
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts_runtime import (
+    scratch as expert_scratch,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.shared import (
+    scratch as shared_scratch,
+)
 
 
 class MoEScratch:

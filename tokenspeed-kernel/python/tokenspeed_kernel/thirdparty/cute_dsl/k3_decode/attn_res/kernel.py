@@ -10,9 +10,8 @@ mixture to BF16 before its RMSNorm. Prefix and saved blocks must be complete at 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, Uint64
-
-from ..common.mailbox import poll, rearm
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.mailbox import poll, rearm
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     alloc,
     at,
     bf16,

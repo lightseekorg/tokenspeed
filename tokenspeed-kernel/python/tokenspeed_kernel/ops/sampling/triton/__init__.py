@@ -20,6 +20,10 @@
 
 """Triton sampling kernel entry points."""
 
+from tokenspeed_kernel.ops.sampling.triton.common import (
+    TOP_K_DISABLED,
+    gather_and_expand_scalars,
+)
 from tokenspeed_kernel.ops.sampling.triton.domino_pool import (
     domino_merge_pool,
     domino_shard_pool,
@@ -55,7 +59,25 @@ from tokenspeed_kernel.ops.sampling.triton.dspark_markov import (
     triton_dspark_markov_softmax,
     triton_dspark_probs_scatter_and_sample,
 )
+from tokenspeed_kernel.ops.sampling.triton.generic import (
+    gumbel_sample_from_pools_generic,
+)
+from tokenspeed_kernel.ops.sampling.triton.gumbel import (
+    gumbel_sample_from_pools,
+    gumbel_sample_from_pools_compact,
+    gumbel_scratch_shape,
+)
 from tokenspeed_kernel.ops.sampling.triton.logprob_topk import logprob_topk
+from tokenspeed_kernel.ops.sampling.triton.logprobs import selected_token_logprobs
+from tokenspeed_kernel.ops.sampling.triton.min_p import (
+    gumbel_sample_min_p_from_pools,
+    gumbel_sample_min_p_from_pools_parallel,
+)
+from tokenspeed_kernel.ops.sampling.triton.penalties import (
+    accumulate_counts_inplace,
+    apply_penalties_logit_bias_inplace,
+)
+from tokenspeed_kernel.ops.sampling.triton.probability import min_p_renorm_prob
 from tokenspeed_kernel.ops.sampling.triton.rejection import (
     DRAFT_SAMPLE_OFFSET_SALT,
     block_verify_coins_from_pools,
@@ -63,27 +85,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_scratch_shape,
 )
 from tokenspeed_kernel.ops.sampling.triton.spec_path import dflash2_sample_path
-from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
-from tokenspeed_kernel.ops.sampling.triton.verify import (
-    verify_chain_row_decisions,
-    verify_chain_target_sampled,
-)
-
-from .common import TOP_K_DISABLED, gather_and_expand_scalars
-from .generic import gumbel_sample_from_pools_generic
-from .gumbel import (
-    gumbel_sample_from_pools,
-    gumbel_sample_from_pools_compact,
-    gumbel_scratch_shape,
-)
-from .logprobs import selected_token_logprobs
-from .min_p import (
-    gumbel_sample_min_p_from_pools,
-    gumbel_sample_min_p_from_pools_parallel,
-)
-from .penalties import accumulate_counts_inplace, apply_penalties_logit_bias_inplace
-from .probability import min_p_renorm_prob
-from .topk_topp import (
+from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
     _QRITA_PERCENTILE_TO_STD_TABLE,
     gumbel_sample_top_k_top_p_from_candidates,
     gumbel_sample_top_k_top_p_from_pools,
@@ -91,7 +93,14 @@ from .topk_topp import (
     verify_rows_top_k_top_p_from_candidates,
     verify_rows_top_k_top_p_from_pools,
 )
-from .topp import gumbel_sample_top_p_parallel_from_pools
+from tokenspeed_kernel.ops.sampling.triton.topp import (
+    gumbel_sample_top_p_parallel_from_pools,
+)
+from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
+from tokenspeed_kernel.ops.sampling.triton.verify import (
+    verify_chain_row_decisions,
+    verify_chain_target_sampled,
+)
 
 __all__ = [
     "_QRITA_PERCENTILE_TO_STD_TABLE",
