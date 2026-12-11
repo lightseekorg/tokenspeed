@@ -52,9 +52,9 @@ if __name__ == "__main__":
     # Exact integer partial sums make different reduction orders comparable.
     w, x = [
         torch.randint(-2, 3, shape, device="cuda", dtype=torch.bfloat16)
-        for shape in [(16480, 2560), (288, 2560)]
+        for shape in [(16480, 2560), (192, 2560)]
     ]
-    rows = (128, 160, 192, 288)
+    rows = (128, 160, 192)
     stock = [torch.nn.functional.linear(x[:m], w) for m in rows]
 
     def warm(captures):
@@ -69,11 +69,11 @@ if __name__ == "__main__":
     default_file.touch()
     assert not warm(rows) and not tune.get_filename()
     default_file.unlink()
-    assert warm(rows) == (160, 192, 288)
+    assert warm(rows) == (160, 192)
     assert tune.is_enabled() and not tune.tuning_is_enabled()
     records = tune.get_results()
     assert {r[1] for r in records} == {
-        f"tn_16480_{m}_2560_ld_2560_2560_16480" for m in (160, 192, 288)
+        f"tn_16480_{m}_2560_ld_2560_2560_16480" for m in (160, 192)
     }
     for m, reference in zip(rows, stock, strict=True):
         assert torch.equal(torch.nn.functional.linear(x[:m], w), reference)

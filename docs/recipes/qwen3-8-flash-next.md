@@ -82,9 +82,11 @@ the end of the hyper-connection mix to the start of FC1:
 
 A 16k-token prefill chunk is unchanged.
 
-For a single-GPU 72-slot verify graph with four query rows per slot,
-`TOKENSPEED_CUBLASLT_TUNED=1` also tunes the 288-row merged BF16 projection
-during startup, before CUDA graph capture.
+### Tune the 288-row GDN verify projection on SM107
+
+Single-GPU workers that capture a 72-request verify graph with four rows per
+request can use the read-only BF16 projection profile shipped in the kernel package.
+It applies to the merged projection with the matching Torch and cuBLASLt versions.
 
 ### GSM8K CI validation
 

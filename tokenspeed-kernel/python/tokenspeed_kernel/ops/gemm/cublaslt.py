@@ -43,7 +43,7 @@ def gdn_projection_warmup(capture_rows: Iterable[int]) -> Iterator[None]:
         torch.version.cuda is not None
         and os.environ.get("TOKENSPEED_CUBLASLT_TUNED") == "1"
     ):
-        rows = tuple(sorted({160, 192, 288}.intersection(capture_rows)))
+        rows = tuple(sorted({160, 192}.intersection(capture_rows)))
     token = _projection_rows.set(rows)
     try:
         yield
@@ -63,10 +63,6 @@ def warmup_gdn_projection(x: torch.Tensor, weight: torch.Tensor) -> tuple[int, .
         return ()
     if not weight.is_contiguous() or not x.is_contiguous():
         return ()
-    if (weight.shape != (16480, 2560)) and 288 in rows:
-        rows = tuple(m for m in rows if m != 288)
-        if not rows:
-            return ()
     _projection_rows.set(())
     if (
         torch.cuda.get_device_capability(weight.device) != (10, 7)

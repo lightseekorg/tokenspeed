@@ -267,9 +267,8 @@ the same inputs, eager or replayed, agree bit for bit.
 
 Set `TOKENSPEED_CUBLASLT_TUNED=1` to tune a merged, unquantized BF16 GDN
 input projection on SM107 during startup. The normal warmup forward supplies
-the layer and its layout. A rank searches the 160- and 192-row shapes present
-in its decode graph plan. At K=2560 and N=16480 it also searches 288 rows
-when the plan captures that shape. At 128
+the layer and its layout. A rank searches only 160 and 192 rows present in its
+decode graph plan. These rows were measured at K=2560 and N=16480. At 128
 rows the default remains in use.
 `--enforce-eager` and `--disable-autotune` both skip this warmup.
 
@@ -279,6 +278,35 @@ Other shapes keep the default implementation. The tuner stores its choices in
 CPU memory. They apply to matching GEMMs in this rank regardless of caller.
 There is no tuning file. An externally configured PyTorch TunableOp takes
 precedence, including disabled tuning and an existing default results file.
+
+### Read-only 288-row GDN projection profile (SM107)
+
+For single-GPU serving on CUDA device 0, the kernel package includes an
+opt-in PyTorch TunableOp profile for the merged BF16 projection with 288
+rows, 2560 input features and 16480 output features. For example, a verify
+graph with 72 request slots and four query rows per slot has this shape.
+The profile selects a 192 × 160 cuBLASLt tile for the measured contiguous
+input and transposed weight layout.
+
+Set these variables in the worker environment before launching the service:
+
+```bash
+kernel_dir=$(python -c 'from importlib.util import find_spec; print(next(iter(find_spec("tokenspeed_kernel").submodule_search_locations)))')
+export PYTORCH_TUNABLEOP_FILENAME="$kernel_dir/ops/gemm/_cublaslt/configs/sm107-gdn%d.csv"
+export PYTORCH_TUNABLEOP_ENABLED=1
+export PYTORCH_TUNABLEOP_TUNING=0
+```
+
+PyTorch substitutes the device ordinal for `%d` and validates the device,
+PyTorch version (2.14.0) and cuBLASLt version (13.8.1) in the file. This
+profile contains one GEMM key. With tuning disabled, other GEMMs use the
+PyTorch default. Selecting this external profile also skips TokenSpeed's
+160/192-row startup search. If the worker already uses a TunableOp file,
+keep that configuration and add the GEMM row only when all validators match.
+
+To qualify another PyTorch release, use the validators from that build and
+check the 288-row BF16 output, the kernel dispatched during graph replay,
+and the timing against its default before publishing a profile for it.
 
 ## Offline-tuned BLAS solutions with TunableOp (ROCm)
 
