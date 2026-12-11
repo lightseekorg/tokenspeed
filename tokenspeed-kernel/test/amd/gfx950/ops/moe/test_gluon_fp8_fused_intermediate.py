@@ -65,6 +65,7 @@ def separate_activation(partials, output, rows, LIMIT: gl.constexpr, I: gl.const
         ("small", 8, 1, 512, 4096, False),
         ("small", 8, 4, 2048, 4096, False),
         ("large", 64, 1, 512, 4096, False),
+        ("large", 65, 1, 512, 4096, False),
         ("large", 65, 4, 2048, 4096, False),
         ("large", 65, 4, 512, 256, True),
         ("large", 67, 4, 512, 4096, True),

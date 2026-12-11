@@ -46,6 +46,21 @@ def _activation_layouts():
 
 
 @triton.constexpr_function
+def _stage1_temporal_activation_layouts():
+    # XOR the low three row bits into the 16-byte column index for the
+    # shared MFMA reads. Give the direct copy the same lane-to-address map
+    # so each wave still writes contiguous 16-byte vectors.
+    vectors = [[0, 16], [0, 32], [0, 64], [1, 16], [2, 32], [4, 64]]
+    bytes_in_vector = [[0, 1], [0, 2], [0, 4], [0, 8]]
+    return (
+        gl.DistributedLinearLayout(
+            bytes_in_vector + [[32, 0]], vectors, [[8, 0], [16, 0]], [], [64, 128]
+        ),
+        gl.SharedLinearLayout(bytes_in_vector + vectors + [[8, 0], [16, 0], [32, 0]]),
+    )
+
+
+@triton.constexpr_function
 def _output_layout(stage1):
     if stage1:
         return gl.BlockedLayout([4, 8], [4, 16], [4, 1], [1, 0])
@@ -281,14 +296,20 @@ def _packed_large_product(
     dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, k_width=16)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, k_width=16)
     # Stage 1 copies eight complete activation rows per wave directly to LDS.
-    load_a: gl.constexpr = (
-        gl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
-        if STAGE1
-        else _activation_layouts()[0]
-    )
-    shared: gl.constexpr = (
-        gl.SwizzledSharedLayout(1, 1, 1, [1, 0]) if STAGE1 else _activation_layouts()[1]
-    )
+    if STAGE1 and not USE_NT and K == 4096 and N == 512:
+        load_a: gl.constexpr = _stage1_temporal_activation_layouts()[0]
+        shared: gl.constexpr = _stage1_temporal_activation_layouts()[1]
+    else:
+        load_a: gl.constexpr = (
+            gl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
+            if STAGE1
+            else _activation_layouts()[0]
+        )
+        shared: gl.constexpr = (
+            gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+            if STAGE1
+            else _activation_layouts()[1]
+        )
     shared0 = gl.allocate_shared_memory(gl.uint8, [64, 128], shared)
     shared1 = gl.allocate_shared_memory(gl.uint8, [64, 128], shared)
 

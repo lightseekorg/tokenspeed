@@ -3633,6 +3633,8 @@ buffers and overlaps each copy with weight loads and matrix instructions.
 In temporal cache mode, the gate/up projection prefetches the next gate
 weight and delays its up weight until after the current tile's compute.
 The existing tile transition waits for the copy before reading the next buffer.
+The temporal K4096/I512 producer matches its copy-lane placement to a
+16-byte LDS swizzle so the MFMA activation reads spread across the banks.
 
 The small matrix schedule stages down-projection activations in 512-column
 shared-memory chunks, reusing each chunk for two 256-column weight tiles.
