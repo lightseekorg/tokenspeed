@@ -2142,9 +2142,11 @@ if platform.is_nvidia:
         w2_weight_scale = w.w2_weight_scale.data
         w13_weight = w.w13_weight.data
         w2_weight = w.w2_weight.data
-        # Layers register expert bias parameters only when the model has them.
-        parameters = dict(w.named_parameters(recurse=False))
-        has_bias = "w13_weight_bias" in parameters and "w2_weight_bias" in parameters
+        # Optional: only biased layers have them, and stand-ins are plain objects (see the manifest note).
+        has_bias = (
+            getattr(w, "w13_weight_bias", None) is not None
+            and getattr(w, "w2_weight_bias", None) is not None
+        )
         w13_bias = w.w13_weight_bias.data.to(torch.float32) if has_bias else None
         w2_bias = w.w2_weight_bias.data.to(torch.float32) if has_bias else None
 
