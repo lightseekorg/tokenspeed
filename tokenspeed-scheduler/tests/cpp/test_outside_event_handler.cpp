@@ -147,6 +147,84 @@ TEST_F(FinishOnlyWriteBackTestSuite, AbortEmitsNoStore) {
         << "an abort drains no finish candidate";
 }
 
+TEST_F(FinishOnlyWriteBackTestSuite, MultipleRequestsFinishingInOneAdvanceBatchIntoOneWriteBack) {
+    Submit(MakeRequestSpec("r0", /*num_pages=*/1, /*start=*/1));
+    Submit(MakeRequestSpec("r1", /*num_pages=*/1, /*start=*/100));
+    Submit(MakeRequestSpec("r2", /*num_pages=*/1, /*start=*/200));
+    PlanOnce();
+    SendForwardDone("r0", {42});
+    SendForwardDone("r1", {43});
+    SendForwardDone("r2", {44});
+
+    // Drain initial prompt publication stores first.
+    const ExecutionPlan after_prefill = PlanOnce();
+    AckWriteBacks(after_prefill);
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 3);
+
+    // Advance one decode token per request, then finish all three in one Advance.
+    SendForwardDone("r0", {45});
+    SendForwardDone("r1", {46});
+    SendForwardDone("r2", {47});
+    ExecutionEvent finish_batch;
+    finish_batch.With(forward::Finish{.request_id = "r0"})
+        .With(forward::Finish{.request_id = "r1"})
+        .With(forward::Finish{.request_id = "r2"});
+    scheduler_->Advance(std::move(finish_batch));
+
+    const ExecutionPlan finish_plan = PlanOnce();
+    const std::vector<CacheOperation> finish_stores = ExtractCacheOpsOfKind<WriteBackBatch>(finish_plan);
+    ASSERT_EQ(finish_stores.size(), 1u);
+    const auto& wb = std::get<WriteBackBatch>(finish_stores.front());
+    ASSERT_EQ(wb.op_ids.size(), 1u) << "all finishing requests in one Advance share one write-back op";
+    ASSERT_EQ(wb.group_ids.size(), 1u);
+    EXPECT_EQ(wb.group_ids.front().size(), 3u);
+    EXPECT_FALSE(scheduler_->CanClearCache()) << "batched finish store pins all source blocks until ack";
+
+    SendWriteBackDone(wb.op_ids.front());
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
+    const HostCacheStats stats = scheduler_->GetHostCacheStats();
+    EXPECT_EQ(stats.finish_stores.ops, 1u);
+    EXPECT_EQ(stats.finish_stores.host_cached, 3u);
+    EXPECT_TRUE(scheduler_->CanClearCache());
+}
+
+TEST_F(FinishOnlyWriteBackTestSuite, ReplayableFineGrainedGroupSkipsHostStoresOnFinish) {
+    SchedulerConfig cfg = MakeConfig();
+    cfg.prefix_granularity = 8;
+    cfg.device_allocator.total_pages = 16;
+    cfg.host_allocator.total_pages = 16;
+    cfg.cache_groups[0].block_granularity = 8;
+    cfg.cache_groups[0].cache_blocks_per_lcm_block = 2;
+    cfg.cache_groups[0].total_pages = 32;
+    cfg.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "replay_tail",
+        .block_granularity = 2,
+        .total_pages = 64,
+        .cache_blocks_per_lcm_block = 4,
+        .attn_kind = AttnKind::kSlidingWindow,
+        .sliding_window_tokens = 2,
+        .replayable = true,
+    });
+    cfg = WithHostPackingFromDevice(cfg);
+    scheduler_ = std::make_unique<Scheduler>(cfg);
+
+    Submit(RequestSpec{.request_id = "r0", .tokens = MakeTokens(16, 1)});
+    PlanOnce();
+    SendForwardDone("r0", {42});
+    SendFinish("r0");
+
+    const ExecutionPlan finish_plan = PlanOnce();
+    const std::vector<CacheOperation> finish_stores = ExtractCacheOpsOfKind<WriteBackBatch>(finish_plan);
+    ASSERT_EQ(finish_stores.size(), 1u);
+    const auto& wb = std::get<WriteBackBatch>(finish_stores.front());
+    ASSERT_EQ(wb.group_ids.size(), 1u);
+    // Only the cached full-attention group (group 0) is queued for Host store;
+    // the replayable fine-grained group (group 1) produces zero Host stores.
+    EXPECT_EQ(wb.group_ids.front(), (std::vector<std::uint32_t>{0, 0}));
+    SendWriteBackDone(wb.op_ids.front());
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 2);
+}
+
 class FinishOnlyHybridWriteBackTestSuite : public FinishOnlyWriteBackTestSuite {
 protected:
     SchedulerConfig MakeConfig() override {

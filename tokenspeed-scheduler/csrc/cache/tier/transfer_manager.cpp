@@ -43,29 +43,33 @@ TierTransferManager::TierTransferManager(CacheCoordinator& coordinator) : coordi
     restore_load_stats_.blocks.resize(num_groups);
 }
 
+std::unordered_map<std::uint32_t, TierTransferManager::InFlightWriteBack>::iterator
+TierTransferManager::recordWriteBack(std::uint32_t op_id, InFlightWriteBack write_back) {
+    const bool publishes = write_back.publishes_at_ack;
+    const auto [it, inserted] = write_backs_.emplace(op_id, std::move(write_back));
+    _assert(inserted, "duplicate store op id");
+    if (publishes) {
+        for (const StoreTicket& ticket : it->second.tickets) {
+            ++publishing_write_back_keys_[ticket.key];
+        }
+    }
+    return it;
+}
+
 std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreSourceGuard guard,
                                                                           HostStoreCause cause) {
+    if (!coordinator_.Host().HasPendingStores()) {
+        return std::nullopt;
+    }
     ProfileSpan profile_span{"TierTransferManager::StartPendingStores"};
     _assert(cause == HostStoreCause::kPublication || cause == HostStoreCause::kFinish,
             "only publication and finish drain the pending-store queue");
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(cause)];
-    // Keys already travelling: every ticket of every in-flight write-back
-    // whose ACK publishes it -- an eviction write-back's key may never be
-    // published (its segment can be cancelled), so it is stored again.
-    // Derived from write_backs_ on demand rather than mirrored in a second
-    // container that would have to be kept in step with it. Candidates join
-    // the same set so a key queued twice in one round is stored once.
-    std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
-    for (const auto& [op_id, write_back] : write_backs_) {
-        if (!write_back.publishes_at_ack) {
-            continue;
-        }
-        for (const StoreTicket& ticket : write_back.tickets) {
-            storing_keys.insert(ticket.key);
-        }
-    }
+    // Deduplicate against in-flight publishing write-backs (tracked
+    // incrementally in publishing_write_back_keys_) and within this drain.
+    std::unordered_set<CacheKey, CacheKeyHash> batch_keys;
     auto [keys, device_block_refs, group_ids, buckets] =
-        acquireStoreSources(stats, storing_keys, std::numeric_limits<std::size_t>::max());
+        acquireStoreSources(stats, batch_keys, &publishing_write_back_keys_, std::numeric_limits<std::size_t>::max());
     if (keys.empty()) {
         return std::nullopt;
     }
@@ -109,11 +113,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
         return std::nullopt;
     }
     const std::uint32_t op_id = nextOpId();
-    const bool inserted =
-        write_backs_
-            .emplace(op_id, InFlightWriteBack{.guard = guard, .tickets = std::move(tickets), .publishes_at_ack = true})
-            .second;
-    _assert(inserted, "duplicate store op id");
+    recordWriteBack(op_id, InFlightWriteBack{.guard = guard, .tickets = std::move(tickets), .publishes_at_ack = true});
     ++stats.ops;
     return WriteBackOperation{
         .op_id = op_id,
@@ -123,7 +123,8 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
 }
 
 TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
-    WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys, std::size_t max_sources) {
+    WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& batch_keys,
+    const std::unordered_map<CacheKey, std::uint32_t, CacheKeyHash>* in_flight_keys, std::size_t max_sources) {
     StoreSources sources;
     while (sources.keys.size() < max_sources && coordinator_.Host().HasPendingStores()) {
         for (auto& candidate : coordinator_.Host().TakePendingStores(max_sources - sources.keys.size())) {
@@ -131,7 +132,8 @@ TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
                 ++stats.host_cached;
                 continue;
             }
-            if (!storing_keys.insert(candidate.key).second) {
+            if ((in_flight_keys != nullptr && in_flight_keys->contains(candidate.key)) ||
+                !batch_keys.insert(candidate.key).second) {
                 ++stats.in_flight;
                 continue;
             }
@@ -162,8 +164,8 @@ std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(con
     }
     std::vector<SharedL2WriteOperation> writes;
     while (shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight)) {
-        StoreSources sources =
-            acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write));
+        StoreSources sources = acquireStoreSources(stats, storing_keys, /*in_flight_keys=*/nullptr,
+                                                   static_cast<std::size_t>(limits.max_keys_per_write));
         if (sources.keys.empty()) {
             break;
         }
@@ -249,6 +251,16 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     // record lands every StoreWait on the op.
     std::vector<StoreTicket> stores =
         it->second.publishes_at_ack ? std::move(it->second.tickets) : std::vector<StoreTicket>{};
+    if (it->second.publishes_at_ack) {
+        for (const StoreTicket& ticket : stores) {
+            const auto key_it = publishing_write_back_keys_.find(ticket.key);
+            _assert(key_it != publishing_write_back_keys_.end() && key_it->second > 0,
+                    "publishing write-back key missing from in-flight index");
+            if (--key_it->second == 0) {
+                publishing_write_back_keys_.erase(key_it);
+            }
+        }
+    }
     write_backs_.erase(it);
     // Publishing the Host entry also drops the tickets' Device pins (if any)
     // when `stores` goes out of scope: the source is evictable again. When
@@ -664,11 +676,9 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             transfers[i].page_offset = host_store_pairs[i].key.page_offset;
             ++stats.blocks[transfers[i].group_id];
         }
-        const auto [record, inserted] =
-            write_backs_.emplace(op_id, InFlightWriteBack{.guard = StoreSourceGuard::kStreamOrdered,
-                                                          .tickets = std::move(tickets),
-                                                          .publishes_at_ack = true});
-        _assert(inserted, "duplicate store op id");
+        const auto record = recordWriteBack(op_id, InFlightWriteBack{.guard = StoreSourceGuard::kStreamOrdered,
+                                                                     .tickets = std::move(tickets),
+                                                                     .publishes_at_ack = true});
         image_stores.push_back(StoreWait{.op_id = op_id, .in_flight = record->second.in_flight});
         ++stats.ops;
         stores.host_store = WriteBackOperation{

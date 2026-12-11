@@ -342,8 +342,11 @@ private:
         std::vector<std::uint32_t> group_ids;
         std::vector<std::int32_t> buckets;
     };
-    StoreSources acquireStoreSources(WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
+    StoreSources acquireStoreSources(WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& batch_keys,
+                                     const std::unordered_map<CacheKey, std::uint32_t, CacheKeyHash>* in_flight_keys,
                                      std::size_t max_sources);
+    std::unordered_map<std::uint32_t, InFlightWriteBack>::iterator recordWriteBack(std::uint32_t op_id,
+                                                                                   InFlightWriteBack write_back);
     // Wraps by design: an id only tells in-flight ops apart, and none stays in
     // flight across 2^32 later ops. The width is the wire format's.
     std::uint32_t nextOpId() {
@@ -369,6 +372,9 @@ private:
 
     CacheCoordinator& coordinator_;
     std::unordered_map<std::uint32_t, InFlightWriteBack> write_backs_;
+    // Ref-counted keys of in-flight write_backs_ with publishes_at_ack == true,
+    // kept in step by recordWriteBack() and CompleteWriteBack().
+    std::unordered_map<CacheKey, std::uint32_t, CacheKeyHash> publishing_write_back_keys_;
     // In drain order. Each waits for at least one op of write_backs_: a
     // segment whose stores have all landed settles at that ACK.
     std::vector<InFlightSegment> in_flight_segments_;

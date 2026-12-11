@@ -637,7 +637,7 @@ private:
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
-    std::optional<WriteBackOperation> publishCompletedPages(Request& request);
+    bool publishCompletedPages(Request& request);
     // (group, kernel page id) of State blocks whose deferred decode state
     // (CacheGroupConfig::deferred_decode_state) the runtime has not committed.
     using StateCommitPages = std::set<std::pair<std::uint32_t, std::int32_t>>;

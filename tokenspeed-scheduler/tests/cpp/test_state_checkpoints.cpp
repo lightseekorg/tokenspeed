@@ -40,7 +40,9 @@
 #include <variant>
 #include <vector>
 
+#include "cache/tier/shared_l2_pool.h"
 #include "integration_test_helper.h"
+#include "scheduler/operations/cache.h"
 
 namespace tokenspeed::test {
 
@@ -6515,6 +6517,141 @@ TEST_F(StateSingleSlotSuite, LoneRequestOnOneStateBlockPoolFallsBackToColdStartO
         PlanOnce();
         EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
     }
+}
+
+TEST_F(StateSingleSlotSuite, LoneSharedL2RequestFallsBackToColdStartAndReleasesTicket) {
+    // Tight 1x-State Fused pool (9 usable blocks: 4 KV + 1 handover + 1 copy-in
+    // + 3 State) paired with a shared L2 pool. After r1 publishes its 12-token
+    // prefix to the shared pool and Device cache is cleared, r2 (13 tokens + 3
+    // decode headroom = 16) receives a pinned 12-token shared-L2 hit, falls
+    // back to a cold start because resuming 6 State slots exceeds 9 usable
+    // blocks, and releases its proxy entries and pool lookup ticket cleanly.
+    config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, /*in_forward=*/false);
+    config_.max_scheduled_tokens = 16;
+    config_.disable_l2_cache = false;
+    config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    config_.host_allocator.total_pages = 25;
+    config_.snapshot_allocator.total_pages = 1;
+    config_.max_retracted_requests = 0;
+    config_.shared_l2_config = SharedL2Config{.max_writes_in_flight = 2, .max_keys_per_write = 16};
+    config_ = WithHostPackingFromDevice(config_);
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    ASSERT_GE(scheduler_->MaxSingleRequestTokens(), 16);
+
+    const std::vector<CacheGroupSpec> specs = MakeSpecsFromConfig(config_);
+    SharedL2Pool pool{specs,
+                      config_.prefix_granularity,
+                      config_.host_group_packing,
+                      /*num_lcm_blocks=*/16,
+                      /*headroom_lcm_blocks=*/0,
+                      /*checkpoint_retention_requests=*/8,
+                      /*checkpoint_retention_leaf_distance=*/0};
+    constexpr SharedL2Pool::ClientId kClient = 1;
+
+    const auto answer_lookups = [&]() -> std::vector<SharedL2Pool::Hit> {
+        std::vector<SharedL2Pool::Hit> hits;
+        std::vector<SharedL2Answer> answers;
+        for (const SharedL2Lookup& lookup : scheduler_->StartSharedL2Lookups()) {
+            const PromptPrefix prompt{
+                .prefix_hashes = lookup.prefix_hashes, .tokens = lookup.tokens, .max_tokens = lookup.max_tokens};
+            SharedL2Pool::Hit hit = pool.Lookup(kClient, prompt);
+            SharedL2Answer answer{.request_id = lookup.request_id,
+                                  .ticket = hit.ticket,
+                                  .num_tokens = hit.num_tokens,
+                                  .kv_tokens = hit.kv_tokens,
+                                  .tail = hit.tail};
+            for (const SharedL2Pool::Page& page : hit.pages) {
+                answer.keys.push_back(page.key);
+                answer.buckets.push_back(page.bucket);
+                answer.pool_pages.push_back(page.pool_page);
+            }
+            hits.push_back(std::move(hit));
+            answers.push_back(std::move(answer));
+        }
+        if (!answers.empty()) {
+            scheduler_->ApplySharedL2Answers(answers);
+        }
+        return hits;
+    };
+
+    std::vector<SharedL2Pool::Ticket> released_tickets;
+    const auto drain_shared_l2_ops = [&](const ExecutionPlan& plan) -> bool {
+        ExecutionEvent events;
+        bool has_writes = false;
+        const std::vector<CacheOperation> ops = ExtractCacheOpsOfKind<SharedL2Operation>(plan);
+        for (const CacheOperation& op : ops) {
+            const auto& shared_op = std::get<SharedL2Operation>(op);
+            if (const auto* write = std::get_if<SharedL2WriteOperation>(&shared_op)) {
+                const SharedL2Pool::Reservation res = pool.Reserve(kClient, write->keys, write->buckets);
+                if (res.ticket != 0) {
+                    pool.Commit(kClient, res.ticket, write->checkpoints);
+                }
+                events.With(cache::SharedL2WriteDone{.op_id = write->op_id});
+                has_writes = true;
+            } else if (const auto* release = std::get_if<SharedL2ReleaseOperation>(&shared_op)) {
+                pool.Release(kClient, release->ticket);
+                released_tickets.push_back(release->ticket);
+            } else if (const auto* touch = std::get_if<SharedL2TouchOperation>(&shared_op)) {
+                pool.Touch(touch->keys);
+            }
+        }
+        if (has_writes) {
+            scheduler_->Advance(std::move(events));
+        }
+        return !ops.empty();
+    };
+
+    const std::vector<std::int32_t> p1 = MakeTokens(12);
+    Submit(RequestSpec{.request_id = "r1", .tokens = p1, .max_new_tokens = 4});
+    const std::vector<SharedL2Pool::Hit> r1_hits = answer_lookups();
+    ASSERT_EQ(r1_hits.size(), 1u);
+    EXPECT_EQ(r1_hits[0].num_tokens, 0);
+    const ExecutionPlan p1_plan = PlanOnce();
+    ASSERT_NE(FindForwardBatch(p1_plan), nullptr);
+    drain_shared_l2_ops(p1_plan);
+    SendForwardDone("r1", {901});
+    SendFinish("r1");
+    for (int i = 0; i < 4; ++i) {
+        if (!drain_shared_l2_ops(PlanOnce())) break;
+    }
+    ASSERT_TRUE(scheduler_->ClearL1Cache());
+
+    std::vector<std::int32_t> p2 = p1;
+    p2.push_back(77);
+    Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
+    const std::vector<SharedL2Pool::Hit> r2_hits = answer_lookups();
+    ASSERT_EQ(r2_hits.size(), 1u);
+    ASSERT_EQ(r2_hits[0].num_tokens, 12);
+    ASSERT_NE(r2_hits[0].ticket, 0u);
+    EXPECT_EQ(pool.GetStats().open_lookups, 1u);
+    EXPECT_GT(scheduler_->HostPoolCachedBlocks(), 0);
+
+    const ExecutionPlan p2_plan = PlanOnce();
+    EXPECT_TRUE(p2_plan.aborts.empty());
+    EXPECT_TRUE(ExtractCacheOpsOfKind<LoadBackBatch>(p2_plan).empty());
+    const ForwardBatch* b2 = FindForwardBatch(p2_plan);
+    ASSERT_NE(b2, nullptr);
+    ASSERT_EQ(b2->request_ids, std::vector<std::string>{"r2"});
+    EXPECT_EQ(b2->extend_prefix_lens, std::vector<std::int32_t>{0}) << "lone request fell back to cold start";
+    EXPECT_EQ(StateRow(*b2, "state0", "r2").at(0), 0);
+    EXPECT_GT(StateRow(*b2, "state0", "r2").at(1), 0);
+    drain_shared_l2_ops(p2_plan);
+
+    SendForwardDone("r2", {902});
+    SendFinish("r2");
+    for (int i = 0; i < 4; ++i) {
+        if (!drain_shared_l2_ops(PlanOnce())) break;
+    }
+
+    EXPECT_NE(std::ranges::find(released_tickets, r2_hits[0].ticket), released_tickets.end())
+        << "cold-start fallback must release the pinned shared-L2 lookup ticket";
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
+    EXPECT_TRUE(scheduler_->CanClearCache());
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+    const SharedL2Pool::Stats stats = pool.GetStats();
+    EXPECT_EQ(stats.open_lookups, 0u);
+    EXPECT_EQ(stats.pinned_blocks, 0);
+    EXPECT_EQ(stats.reserved_blocks, 0u);
 }
 
 TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFailedAdmission) {

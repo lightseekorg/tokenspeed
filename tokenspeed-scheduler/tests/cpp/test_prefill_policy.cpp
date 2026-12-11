@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/profile_span.h"
 #include "integration_test_helper.h"
 #include "scheduler/prefill_policy.h"
 
@@ -465,6 +466,109 @@ TEST_P(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreventsASecondPartial
     Prompt("B", 8192, 100000);
     EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 4096}}));
     EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 4096, 8192}}));
+}
+
+std::size_t* g_probe_span_counter = nullptr;
+
+class PrefillPolicyBoundedProbeTest : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg{};
+        cfg.role = Role::kP;
+        cfg.prefix_granularity = 128;
+        cfg.prefix_replay_tokens = 128;
+        cfg.device_allocator.total_pages = 256;
+        cfg.disable_l2_cache = true;
+        // After admitting one 192-token prompt, 64 tokens remain (< 128 replay window).
+        cfg.max_scheduled_tokens = 256;
+        cfg.max_batch_size = 32;
+        cfg.max_resident_requests = 32;
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "swa",
+            .block_granularity = 64,
+            .total_pages = 256,
+            .cache_blocks_per_lcm_block = 2,
+            .attn_kind = AttnKind::kSlidingWindow,
+            .sliding_window_tokens = 128,
+            .replayable = true,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full",
+            .block_granularity = 128,
+            .total_pages = 256,
+            .cache_blocks_per_lcm_block = 2,
+            .attn_kind = AttnKind::kFull,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+
+    void BootstrappedPrompt(const std::string& id, std::vector<std::int32_t> tokens) {
+        Submit(RequestSpec{.request_id = id, .tokens = std::move(tokens), .max_new_tokens = 1});
+        ExecutionEvent boot;
+        boot.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(boot));
+    }
+};
+
+TEST_F(PrefillPolicyBoundedProbeTest, StopsProbingDeepQueueOnceRoundHasWorkAndBudgetFallsBelowReplayWindow) {
+    // Seed a 256-token cached prefix so subsequent prompts get a 256-token hit
+    // and require a 128-token SWA replay window (> 64 remaining token budget).
+    const std::vector<std::int32_t> shared_prefix = MakeTokens(256, 1);
+    {
+        std::vector<std::int32_t> seed_tokens = shared_prefix;
+        seed_tokens.push_back(99999);
+        BootstrappedPrompt("seed", std::move(seed_tokens));
+        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+        SendForwardDone("seed", {});
+        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+        SendForwardDone("seed", {1});
+        const ExecutionPlan tx = PlanOnce();
+        ASSERT_TRUE(tx.remote_decode);
+        ExecutionEvent ok;
+        ok.With(pd::SucceededEvent{"seed"});
+        scheduler_->Advance(std::move(ok));
+    }
+
+    // Submit 1 cold 192-token prompt (leaves 64 tokens < 128 replay window)
+    // followed by 30 cached-prefix prompts that each need >= 129 tokens (128 replay + 1).
+    BootstrappedPrompt("lead", MakeTokens(192, 50000));
+    for (int i = 0; i < 30; ++i) {
+        std::vector<std::int32_t> tokens = shared_prefix;
+        tokens.push_back(60000 + i);
+        BootstrappedPrompt("q" + std::to_string(i), std::move(tokens));
+    }
+
+    std::size_t probe_calls = 0;
+    struct ScopedSink {
+        explicit ScopedSink(std::size_t* counter) {
+            g_probe_span_counter = counter;
+            SetProfileSpanSink([](const char* name, std::int64_t, std::int64_t) {
+                if (std::string_view{name} == "Scheduler::matchPrefixAtAdmission") {
+                    ++(*g_probe_span_counter);
+                }
+            });
+        }
+        ~ScopedSink() {
+            SetProfileSpanSink(nullptr);
+            g_probe_span_counter = nullptr;
+        }
+    };
+
+    ExecutionPlan plan;
+    {
+        ScopedSink sink{&probe_calls};
+        plan = PlanOnce();
+    }
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"lead"}));
+    // Must probe "lead" plus at most kMaxNewPromptSkipsWhenBusy (8) skipped prompts,
+    // NOT all 30 queued prompts.
+    EXPECT_LE(probe_calls, 10u);
+    EXPECT_GT(probe_calls, 1u);
 }
 
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PrefillDeepQueueCapacityTest,

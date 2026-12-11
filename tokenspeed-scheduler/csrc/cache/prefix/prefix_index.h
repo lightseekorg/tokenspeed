@@ -253,13 +253,15 @@ public:
     };
 
     // The entries of one LCM parent on a tier that tracks them
-    // (TrackParentEntries): how many there are, the newest
-    // last_access_epoch among them, and how many carry it. A parent whose
-    // every occupied child is an entry can be emptied by eviction alone, no
-    // earlier in the eviction order than its newest entry.
+    // (TrackParentEntries): how many there are, how many are currently pinned
+    // (tracked via unique_observer until their last external ref leaves), the
+    // newest last_access_epoch among them, and how many carry it. A parent
+    // whose every occupied child is an unpinned entry can be emptied by
+    // eviction alone, no earlier in the eviction order than its newest entry.
     struct ParentEntries {
         std::int32_t count{0};
         std::int32_t count_at_newest{0};
+        std::int32_t pinned_count{0};
         std::uint64_t newest_access_epoch{0};
     };
 
@@ -383,6 +385,11 @@ public:
         return cache_index == nullptr ? std::span<const ParentEntries>{} : cache_index->parent_entries;
     }
 
+    // True when at least one entry in `pool`'s tier carries a session tag.
+    bool HasSessionEntries(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index != nullptr && cache_index->session_tagged_entries > 0;
+    }
     // Registers block_ref under key. If key already has a canonical block,
     // block_ref is replaced with a reference to that block.
     void Register(const BlockPool& pool, CacheBlockRef& block_ref, const CacheKey& key, std::uint64_t access_epoch,
@@ -399,8 +406,9 @@ public:
             if (existing_it->boundary_kind < boundary_kind) {
                 existing_it->boundary_kind = boundary_kind;
             }
-            mergeSession(*existing_it, session);
+            mergeSession(cache_index, *existing_it, session);
             touchEntry(cache_index, existing_it, access_epoch);
+            markParentPinned(cache_index, *existing_it);
             return;
         }
         // One key lookup finds the canonical entry or indexes a new one,
@@ -411,9 +419,10 @@ public:
             if (entry_it->boundary_kind < boundary_kind) {
                 entry_it->boundary_kind = boundary_kind;
             }
-            mergeSession(*entry_it, session);
+            mergeSession(cache_index, *entry_it, session);
             touchEntry(cache_index, entry_it, access_epoch);
             block_ref = entry_it->block_ref;
+            markParentPinned(cache_index, *entry_it);
             return;
         }
 
@@ -425,8 +434,12 @@ public:
         entry.boundary_kind = boundary_kind;
         entry.max_access_epoch = access_epoch;
         entry.session = std::move(session);
+        if (entry.session) {
+            ++cache_index.session_tagged_entries;
+        }
         cache_index.by_location.Set(entry_it->block_ref->Location(), entry_it);
         countInParent(cache_index, entry_it->block_ref->Location(), entry.last_access_epoch);
+        markParentPinned(cache_index, entry);
         entry.available_order.Insert(cache_index.available_order, evictionOrder(entry), entry_it);
         if (cache_index.boundary_tree != nullptr) {
             // The tree keys its nodes by content hash alone.
@@ -531,7 +544,9 @@ public:
         auto entry = findEntry(*entries, key);
         if (entry == entries->entries.end()) return {};
         if (!entry->cleaning_registration) entry->cleaning_registration = std::make_shared<CleaningRegistration>();
-        return CleaningSource{entry->cleaning_registration, entry->block_ref};
+        CleaningSource source{entry->cleaning_registration, entry->block_ref};
+        markParentPinned(*entries, *entry);
+        return source;
     }
 
     CacheBlockRef Find(const BlockPool& pool, const CacheKey& key) const {
@@ -654,7 +669,9 @@ public:
                     // last request/transfer owner releases this block. Ordinary
                     // temporary Find() references need no index maintenance.
                     cache_entry.available_order.Suspend();
-                    cache_entry.unique_observer.Observe(cache_entry.block_ref, restoreAvailable, &cache_entry);
+                    if (cache_entry.pinned_in_index == nullptr) {
+                        cache_entry.unique_observer.Observe(cache_entry.block_ref, onBlockUnique, &cache_entry);
+                    }
                 }
             }
             if (out.size() != initial_size) {
@@ -868,7 +885,9 @@ public:
         }
         if (!entry_it->available_order.Suspended()) {
             entry_it->available_order.Suspend();
-            entry_it->unique_observer.Observe(entry_it->block_ref, restoreAvailable, &*entry_it);
+            if (entry_it->pinned_in_index == nullptr) {
+                entry_it->unique_observer.Observe(entry_it->block_ref, onBlockUnique, &*entry_it);
+            }
         }
     }
 
@@ -980,6 +999,7 @@ public:
         // The pin watch, if any, follows the block (restored below).
         cache_index->by_location.Set(to->Location(), entry_it);
         entry_it->unique_observer.Reset();
+        clearParentPinned(*entry_it);
         entry_it->use_observer.Reset();
         cache_index->by_location.Erase(from);
         entry_it->block_ref = to;
@@ -991,8 +1011,9 @@ public:
             uncountInParent(*cache_index, from, entry_it->last_access_epoch);
             countInParent(*cache_index, to->Location(), entry_it->last_access_epoch);
         }
-        if (entry_it->available_order.Suspended()) {
-            entry_it->unique_observer.Observe(entry_it->block_ref, restoreAvailable, &*entry_it);
+        markParentPinned(*cache_index, *entry_it);
+        if (entry_it->available_order.Suspended() && entry_it->pinned_in_index == nullptr) {
+            entry_it->unique_observer.Observe(entry_it->block_ref, onBlockUnique, &*entry_it);
         }
     }
 
@@ -1041,9 +1062,10 @@ public:
             // The returned RAII owner pins the block. As for Find(), traversal
             // suspends its order node only if it actually reaches this entry.
             match.blocks[i] = entry_it->block_ref;
+            markParentPinned(*cache_index, *entry_it);
             entry_it->was_acquired = true;
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
-            mergeSession(*entry_it, session);
+            mergeSession(*cache_index, *entry_it, session);
             touchEntry(*cache_index, entry_it, access_epoch);
         }
         return match;
@@ -1073,7 +1095,7 @@ public:
             }
             auto entry = findEntry(*entries, keys[i]);
             if (entry != entries->entries.end()) {
-                mergeSession(*entry, session);
+                mergeSession(*entries, *entry, session);
                 touchEntry(*entries, entry, std::max(entry->last_access_epoch, access_epoch));
             }
         }
@@ -1100,6 +1122,8 @@ public:
     }
 
 private:
+    struct CacheEntries;
+
     struct CacheEntry {
         explicit CacheEntry(const CacheKey& key) : key{key} {}
 
@@ -1119,6 +1143,9 @@ private:
         std::uint64_t max_access_epoch{0};
         SuspendableOrderRegistration available_order;
         OrderRegistration common_order;
+        // Non-null while this entry is counted in its parent's pinned_count;
+        // cleared by onBlockUnique or erase/relocate.
+        CacheEntries* pinned_in_index{nullptr};
         // Cancel callbacks before either registration or the block is destroyed.
         CacheBlockUniqueObserver unique_observer;
         CheckpointTree* checkpoints{nullptr};
@@ -1132,8 +1159,14 @@ private:
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
 
-    static void mergeSession(CacheEntry& entry, const SessionCacheOwner& session) {
-        if (entry.session != session) entry.session.reset();
+    static void mergeSession(CacheEntries& cache_index, CacheEntry& entry, const SessionCacheOwner& session) {
+        if (entry.session != session) {
+            if (entry.session) {
+                _assert(cache_index.session_tagged_entries > 0, "session tagged entry count underflow");
+                --cache_index.session_tagged_entries;
+            }
+            entry.session.reset();
+        }
     }
 
     struct EntryKey {
@@ -1154,7 +1187,10 @@ private:
         // sorted by age; common_order keeps shared keys in source age order.
         // AdmissionPlanner owns the policy that ranks one access epoch.
         FixedSlotResource entry_memory{SlotShape::ListNodeOf<CacheEntry>(), 256, std::pmr::new_delete_resource()};
-        // Registration destructors erase their nodes, so maps outlive entries.
+        // Registration destructors erase their nodes, so maps and parent
+        // counters outlive entries.
+        std::vector<ParentEntries> parent_entries;
+        std::size_t session_tagged_entries{0};
         OrderIndex available_order;
         OrderIndex common_order;
         CacheEntryList entries{&entry_memory};
@@ -1175,8 +1211,6 @@ private:
         // Counts the entries that joined, left or moved, so an EvictableEntry
         // can tell that the entry it borrows may be gone or elsewhere.
         std::uint64_t membership{0};
-        // TrackParentEntries: by LCM block id; empty when not tracked.
-        std::vector<ParentEntries> parent_entries;
     };
 
     void linkCommonEntry(CacheEntries& cache_index, CacheEntryIterator entry) {
@@ -1207,9 +1241,35 @@ private:
         entry.use_observer.Observe(entry.block_ref, recordCheckpointRelease, &entry);
     }
 
-    static void restoreAvailable(void* context) noexcept {
+    static void clearParentPinned(CacheEntry& entry) noexcept {
+        if (entry.pinned_in_index == nullptr) {
+            return;
+        }
+        CacheEntries& cache_index = *entry.pinned_in_index;
+        ParentEntries& parent =
+            cache_index.parent_entries[static_cast<std::size_t>(entry.block_ref->Location().lcm_block_id)];
+        _assert(parent.pinned_count > 0, "tracked pinned entry count underflow");
+        --parent.pinned_count;
+        entry.pinned_in_index = nullptr;
+    }
+
+    static void markParentPinned(CacheEntries& cache_index, CacheEntry& entry) noexcept {
+        if (cache_index.parent_entries.empty() || entry.pinned_in_index != nullptr || entry.block_ref.unique()) {
+            return;
+        }
+        ParentEntries& parent =
+            cache_index.parent_entries[static_cast<std::size_t>(entry.block_ref->Location().lcm_block_id)];
+        ++parent.pinned_count;
+        entry.pinned_in_index = &cache_index;
+        entry.unique_observer.Observe(entry.block_ref, onBlockUnique, &entry);
+    }
+
+    static void onBlockUnique(void* context) noexcept {
         auto& entry = *static_cast<CacheEntry*>(context);
-        entry.available_order.Resume();
+        if (entry.available_order.Suspended()) {
+            entry.available_order.Resume();
+        }
+        clearParentPinned(entry);
     }
 
     static CachedBlockMetadata metadataOf(const CacheEntry& cache_entry) noexcept {
@@ -1295,6 +1355,7 @@ private:
         }
         ParentEntries& parent = cache_index.parent_entries[static_cast<std::size_t>(location.lcm_block_id)];
         if (--parent.count == 0) {
+            _assert(parent.pinned_count == 0, "empty parent has no pinned entries");
             parent = ParentEntries{};
             return;
         }
@@ -1374,6 +1435,11 @@ private:
             peer->common_peer = nullptr;
         }
         entry_it->unique_observer.Reset();
+        clearParentPinned(*entry_it);
+        if (entry_it->session) {
+            _assert(cache_index.session_tagged_entries > 0, "session tagged entry count underflow");
+            --cache_index.session_tagged_entries;
+        }
         FatalCheck(cache_index.by_key.ExtractObject(entry_it->key, *entry_it) == entry_it,
                    "an indexed cache entry keeps its key");
         const CacheBlockLocation location = entry_it->block_ref->Location();

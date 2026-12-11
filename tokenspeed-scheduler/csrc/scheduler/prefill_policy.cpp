@@ -39,6 +39,7 @@ namespace {
 constexpr std::int64_t kMaxPrefillBypasses = 8;
 constexpr std::int32_t kPrefillAgeRounds = 4;
 constexpr std::int32_t kMaxYieldProbesPerRound = 8;
+constexpr std::int32_t kMaxNewPromptSkipsWhenBusy = 8;
 
 struct WholePrompt {
     std::size_t index;
@@ -220,6 +221,7 @@ template <typename Selection, typename NewPrompts>
 bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPrompts& new_prompts, bool resident,
                   std::optional<std::vector<WholePrompt>>& whole_prompts) {
     const auto& config = context.Config();
+    std::int32_t consecutive_skips = 0;
     while (true) {
         const auto budget = context.Budget();
         if (budget.stopped || (!resident && budget.request_slots == 0)) return false;
@@ -248,7 +250,18 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         const auto result = context.Admit({*candidate, budget.tokens, yield_tokens, PrefillCompletion::kAllowPartial});
         if (result.status == PrefillAdmissionStatus::kStopped) return false;
         if (result.status == PrefillAdmissionStatus::kCapacityBlocked && resident) return false;
-        if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete) continue;
+        if (result.status != PrefillAdmissionStatus::kScheduled) {
+            // Once the round already has work scheduled, bound consecutive
+            // skipped new prompts (e.g. remaining budget < replay window or
+            // KV full) so a deep queue does not probe hundreds of prompts.
+            if (!resident && budget.batch_slots < config.max_batch_size &&
+                ++consecutive_skips >= kMaxNewPromptSkipsWhenBusy) {
+                return false;
+            }
+            continue;
+        }
+        consecutive_skips = 0;
+        if (!result.incomplete) continue;
         const auto carry = carryWholePrompts(context, carried);
         if (carry.admitted > 0 || result.chunk_gave_way) request->NotePrefillGaveWay();
         if (config.role == Role::kP && !carry.stopped && !context.Budget().stopped) {

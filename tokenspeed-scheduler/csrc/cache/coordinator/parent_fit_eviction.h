@@ -94,6 +94,9 @@ inline ParentFitOutcome PlanParentFitEviction(
     _assert(block_demands.size() == groups.size(), "parent-fit eviction needs one demand per group");
     _assert(request_reclaim_locations.size() == request_reclaim_candidates.size(),
             "every request reclaim location has its candidate");
+    if (groups.size() <= 1) {
+        return {.status = ParentFitStatus::kIneligible};
+    }
 
     std::vector<bool> cached_non_state(groups.size(), false);
     std::vector<std::uint32_t> state_groups;

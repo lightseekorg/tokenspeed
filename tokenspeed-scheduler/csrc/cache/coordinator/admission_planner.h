@@ -1056,7 +1056,7 @@ protected:
     virtual std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
         std::span<const BlockPlacementDemand> block_demands, const AdmissionCandidateConstraints& constraints) const {
         ProfileSpan profile_span{"AdmissionPlanner::candidatesThroughParentFit"};
-        if (evicts_segments_) {
+        if (groups_.size() <= 1 || evicts_segments_) {
             return std::nullopt;
         }
         const ParentFitOutcome outcome =

@@ -298,6 +298,224 @@ TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
     EXPECT_GT(CountingPlanner::shortcuts, 1000u);
 }
 
+TEST_P(ParentFitEvictionTest, SkipsPinnedOlderParentsAndMatchesWalk) {
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler_);
+    std::vector<CacheBlockRef> pinned_refs;
+    std::vector<std::int32_t> pinned_parents;
+    // Fill 38 of 40 parents in global_r1 (group 2, packing=6): the older 25
+    // each hold one pinned block; the newer 13 have mixed epochs and no pins.
+    for (int p = 0; p < 38; ++p) {
+        std::vector<CacheBlockRef> refs;
+        for (int s = 0; s < 6; ++s) {
+            refs.push_back(pool.AcquireBlock(/*group_id=*/2));
+            ASSERT_TRUE(refs.back());
+        }
+        const std::int32_t parent_id = refs.front()->Location().lcm_block_id;
+        for (int s = 0; s < 6; ++s) {
+            const std::uint64_t epoch = (s == 5) ? static_cast<std::uint64_t>(p < 25 ? 100 + p : 200 + p)
+                                                 : static_cast<std::uint64_t>(1 + (p + s) % 50);
+            const CacheKey key{
+                .group_id = 2,
+                .content_hash = ContentHash{"pin_parent_" + std::to_string(p) + "_" + std::to_string(s)},
+                .page_offset = 0,
+            };
+            Coordinator().GroupPrefixIndex(2).Register(pool, refs[s], key, epoch, s, CacheBoundaryKind::kChunk, nullptr,
+                                                       nullptr);
+            if (p < 25 && s == 4) {
+                pinned_refs.push_back(refs[s]);
+                pinned_parents.push_back(parent_id);
+            }
+        }
+    }
+    const auto parent_entries = Coordinator().GroupPrefixIndex(2).EntriesByParent(pool);
+    for (const std::int32_t parent_id : pinned_parents) {
+        EXPECT_EQ(parent_entries[static_cast<std::size_t>(parent_id)].pinned_count, 1);
+    }
+
+    // Drain remaining empty parents into global_r1.
+    int pad = 0;
+    while (pool.NumEmptyLcmBlocks() > 0) {
+        CacheBlockRef b = pool.AcquireBlock(/*group_id=*/2);
+        ASSERT_TRUE(b);
+        const CacheKey key{
+            .group_id = 2,
+            .content_hash = ContentHash{"pin_pad_" + std::to_string(pad++)},
+            .page_offset = 0,
+        };
+        Coordinator().GroupPrefixIndex(2).Register(pool, b, key, 500, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    }
+
+    CountingPlanner::shortcuts = 0;
+    Request req;
+    req.tokens.resize(24);
+    std::iota(req.tokens.begin(), req.tokens.end(), 1000);
+    const TokenContainer container(req.tokens);
+    req.hashes = ComputePrefixHashes(container.FullPrefixPages(kPage, false), "");
+    req.tables.resize(static_cast<std::size_t>(Coordinator().NumGroups()));
+    EXPECT_TRUE(Admit(req, /*tokens=*/16));
+    EXPECT_GT(CountingPlanner::shortcuts, 0u);
+    req.tables.clear();
+
+    // Releasing all pinned refs must restore pinned_count to 0 via unique_observer.
+    pinned_refs.clear();
+    for (const std::int32_t parent_id : pinned_parents) {
+        EXPECT_EQ(parent_entries[static_cast<std::size_t>(parent_id)].pinned_count, 0);
+    }
+}
+
+TEST_P(ParentFitEvictionTest, CachedGroupBorrowingEmptyParentsUsesShortcutAndMatchesWalk) {
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler_);
+    // Give compressor_tail (group 3, packing=5) 4 free holes so uncached
+    // demands fit without needing empty parents while global_r2 (all pinned)
+    // must borrow 3 empty parents from mixed-epoch global_r1.
+    CacheBlockRef hold_tail = pool.AcquireBlock(/*group_id=*/3);
+    ASSERT_TRUE(hold_tail);
+    // 1 held + 4 free holes in compressor_tail (packing=5).
+
+    // Fill 4 global_r2 (group 1, packing=4) parents and pin every block.
+    std::vector<CacheBlockRef> pin_r2;
+    for (int p = 0; p < 4; ++p) {
+        for (int s = 0; s < 4; ++s) {
+            CacheBlockRef ref = pool.AcquireBlock(/*group_id=*/1);
+            ASSERT_TRUE(ref);
+            const CacheKey key{
+                .group_id = 1,
+                .content_hash = ContentHash{"r2_pinned_" + std::to_string(p) + "_" + std::to_string(s)},
+                .page_offset = 0,
+            };
+            Coordinator().GroupPrefixIndex(1).Register(pool, ref, key, static_cast<std::uint64_t>(50 + p), s,
+                                                       CacheBoundaryKind::kChunk, nullptr, nullptr);
+            pin_r2.push_back(std::move(ref));
+        }
+    }
+    // Fill all remaining parents with mixed-epoch unpinned global_r1 (group 2, packing=6).
+    int p1 = 0;
+    while (pool.NumEmptyLcmBlocks() > 0) {
+        std::vector<CacheBlockRef> refs;
+        for (int s = 0; s < 6; ++s) {
+            CacheBlockRef b = pool.AcquireBlock(/*group_id=*/2);
+            if (!b) break;
+            refs.push_back(std::move(b));
+        }
+        for (std::size_t s = 0; s < refs.size(); ++s) {
+            const std::uint64_t epoch =
+                (s + 1 == refs.size()) ? static_cast<std::uint64_t>(200 + p1) : static_cast<std::uint64_t>(1 + s);
+            const CacheKey key{
+                .group_id = 2,
+                .content_hash = ContentHash{"r1_mixed_" + std::to_string(p1) + "_" + std::to_string(s)},
+                .page_offset = 0,
+            };
+            Coordinator().GroupPrefixIndex(2).Register(pool, refs[s], key, epoch, static_cast<std::int32_t>(s),
+                                                       CacheBoundaryKind::kChunk, nullptr, nullptr);
+        }
+        ++p1;
+    }
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    for (const auto& entry : Coordinator().GroupPrefixIndex(1).EntriesByParent(pool)) {
+        ASSERT_EQ(entry.pinned_count, entry.count);
+    }
+
+    // Uncached groups fit (swa=0, tail=2 <= 4 holes); global_r2 needs 12 blocks
+    // (= 3 empty parents from mixed-epoch global_r1) and global_r1 needs 4 blocks.
+    std::vector<BlockTable> tables(4);
+    const std::vector<GroupDemand> demands{
+        {.table = &tables[0], .extent = DenseGrowth{0}, .reserve_tokens = 0},
+        {.table = &tables[1], .extent = DenseGrowth{96}, .reserve_tokens = 0},
+        {.table = &tables[2], .extent = DenseGrowth{16}, .reserve_tokens = 0},
+        {.table = &tables[3], .extent = DenseGrowth{4}, .reserve_tokens = 0},
+    };
+    CountingPlanner::shortcuts = 0;
+    const auto shortcut = planAdmissionWith<CountingPlanner>(
+        Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+        Coordinator().Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    const auto walk = planAdmissionWith<WalkPlanner>(
+        Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+        Coordinator().Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    ASSERT_TRUE(shortcut.has_value());
+    ASSERT_TRUE(walk.has_value());
+    EXPECT_EQ(CountingPlanner::shortcuts, 1u);
+    EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
+    EXPECT_EQ(CopyInsOf(*shortcut), CopyInsOf(*walk));
+}
+
+TEST_P(ParentFitEvictionTest, CachedGroupOwnEmptiedParentWithRemainingUnpinnedMatchesWalk) {
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler_);
+    // global_r2 (group 1, packing=4) has:
+    //   - parent P: 4 unpinned blocks at epochs {1, 1, 1, 30} (empties at 30)
+    //   - parent R: 3 pinned blocks + 1 unpinned block X at epoch 20 (< 30)
+    // global_r1 (group 2, packing=6) fills the remaining parents at epoch 40+.
+    // Requesting 8 blocks of global_r2 requires emptying P (epoch 30) AND a
+    // global_r1 parent (epoch 40), where Minimize trades P's epoch-30 block
+    // against R's older epoch-20 block X.
+    std::vector<CacheBlockRef> pinned;
+    {
+        std::vector<CacheBlockRef> p_refs;
+        for (int s = 0; s < 4; ++s) p_refs.push_back(pool.AcquireBlock(/*group_id=*/1));
+        for (int s = 0; s < 4; ++s) {
+            const CacheKey key{
+                .group_id = 1,
+                .content_hash = ContentHash{"own_p_" + std::to_string(s)},
+                .page_offset = 0,
+            };
+            Coordinator().GroupPrefixIndex(1).Register(pool, p_refs[s], key, s == 3 ? 30 : 1, s,
+                                                       CacheBoundaryKind::kChunk, nullptr, nullptr);
+        }
+    }
+    {
+        std::vector<CacheBlockRef> r_refs;
+        for (int s = 0; s < 4; ++s) r_refs.push_back(pool.AcquireBlock(/*group_id=*/1));
+        for (int s = 0; s < 4; ++s) {
+            const CacheKey key{
+                .group_id = 1,
+                .content_hash = ContentHash{"own_r_" + std::to_string(s)},
+                .page_offset = 0,
+            };
+            Coordinator().GroupPrefixIndex(1).Register(pool, r_refs[s], key, 20, s, CacheBoundaryKind::kChunk, nullptr,
+                                                       nullptr);
+            if (s < 3) pinned.push_back(r_refs[s]);
+        }
+    }
+    int p1 = 0;
+    while (pool.NumEmptyLcmBlocks() > 0) {
+        std::vector<CacheBlockRef> refs;
+        for (int s = 0; s < 6; ++s) {
+            CacheBlockRef b = pool.AcquireBlock(/*group_id=*/2);
+            if (!b) break;
+            refs.push_back(std::move(b));
+        }
+        for (std::size_t s = 0; s < refs.size(); ++s) {
+            const CacheKey key{
+                .group_id = 2,
+                .content_hash = ContentHash{"own_r1_" + std::to_string(p1) + "_" + std::to_string(s)},
+                .page_offset = 0,
+            };
+            Coordinator().GroupPrefixIndex(2).Register(pool, refs[s], key, static_cast<std::uint64_t>(40 + p1),
+                                                       static_cast<std::int32_t>(s), CacheBoundaryKind::kChunk, nullptr,
+                                                       nullptr);
+        }
+        ++p1;
+    }
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+
+    std::vector<BlockTable> tables(4);
+    const std::vector<GroupDemand> demands{
+        {.table = &tables[0], .extent = DenseGrowth{0}, .reserve_tokens = 0},
+        {.table = &tables[1], .extent = DenseGrowth{64}, .reserve_tokens = 0},
+        {.table = &tables[2], .extent = DenseGrowth{0}, .reserve_tokens = 0},
+        {.table = &tables[3], .extent = DenseGrowth{0}, .reserve_tokens = 0},
+    };
+    const auto shortcut = planAdmissionWith<CountingPlanner>(
+        Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+        Coordinator().Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    const auto walk = planAdmissionWith<WalkPlanner>(
+        Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+        Coordinator().Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    ASSERT_TRUE(shortcut.has_value());
+    ASSERT_TRUE(walk.has_value());
+    EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
+    EXPECT_EQ(CopyInsOf(*shortcut), CopyInsOf(*walk));
+}
+
 INSTANTIATE_TEST_SUITE_P(Shards, ParentFitEvictionTest, ::testing::Values(1, 2));
 
 // Hybrid State + packed-KV + replayable-SWA layout (in miniature) to verify
@@ -832,6 +1050,67 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
 }
 
 INSTANTIATE_TEST_SUITE_P(HostShards, HostParentFitEvictionTest, ::testing::Values(1, 2));
+
+TEST(ParentFitEvictionSingleGroupTest, SkipsParentTrackingAndMatchesWalk) {
+    SchedulerConfig config{};
+    config.prefix_granularity = kPage;
+    config.device_allocator.total_pages = 9;
+    config.host_allocator.total_pages = 1;
+    config.snapshot_allocator.total_pages = 1;
+    config.max_retracted_requests = 0;
+    config.max_scheduled_tokens = 64;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.decode_input_tokens = 1;
+    config.overlap_schedule_depth = 0;
+    config.disable_l2_cache = true;
+    config.enable_l3_storage = false;
+    config.enable_kv_cache_events = false;
+    config.role = Role::kFused;
+    config.disable_prefix_cache = false;
+    config.prefix_replay_tokens = kPage;
+    config.checkpoint_retention_requests = 0;
+    config.cache_groups.push_back(CacheGroupConfig{
+        .group_id = "full_attention",
+        .block_granularity = kPage,
+        .total_pages = config.device_allocator.total_pages,
+        .attn_kind = AttnKind::kFull,
+    });
+
+    Scheduler scheduler{config};
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
+    EXPECT_TRUE(coordinator.GroupPrefixIndex(0).EntriesByParent(pool).empty());
+
+    for (int i = 0; i < 8; ++i) {
+        CacheBlockRef block = pool.AcquireBlock(0);
+        ASSERT_TRUE(block);
+        const CacheKey key{
+            .group_id = 0,
+            .content_hash = ContentHash{"single_group_" + std::to_string(i)},
+            .page_offset = 0,
+        };
+        coordinator.GroupPrefixIndex(0).Register(pool, block, key, static_cast<std::uint64_t>(i + 1), i,
+                                                 CacheBoundaryKind::kChunk, nullptr, nullptr);
+    }
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+
+    std::vector<BlockTable> tables(1);
+    const std::vector<GroupDemand> demands{
+        {.table = &tables[0], .extent = DenseGrowth{3 * kPage}, .reserve_tokens = 0},
+    };
+    CountingPlanner::shortcuts = 0;
+    const auto shortcut = planAdmissionWith<CountingPlanner>(
+        coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
+        coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    const auto walk = planAdmissionWith<WalkPlanner>(
+        coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
+        coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {}, false, nullptr);
+    ASSERT_TRUE(shortcut.has_value());
+    ASSERT_TRUE(walk.has_value());
+    EXPECT_EQ(CountingPlanner::shortcuts, 0u);
+    EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
+}
 
 }  // namespace
 }  // namespace tokenspeed::test
