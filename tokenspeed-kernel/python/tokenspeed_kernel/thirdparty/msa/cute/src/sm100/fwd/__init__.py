@@ -3,6 +3,6 @@
 
 """SM100 forward kernels and combine paths."""
 
-from src.sm100.fwd.atten_fwd_nvfp4_kv import SparseAttentionForwardNvfp4KvSm100
+from .atten_fwd_nvfp4_kv import SparseAttentionForwardNvfp4KvSm100
 
 __all__ = ["SparseAttentionForwardNvfp4KvSm100"]

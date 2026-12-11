@@ -443,7 +443,7 @@ def create_flat_kv_tma_descs(kv_flat, *, box_x=64, box_y=128):
 
 # Compatibility Re-exports
 
-from src.common.copy_utils import (
+from .copy_utils import (
     atomic_add_broadcast_i32,
     atomic_add_i32,
     convert_layout_acc_mn,
