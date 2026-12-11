@@ -18,7 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from tokenspeed._logging import suppress_noisy_third_party_logs
+import os as _os
+
+# RDMA block-iterator overflow: https://github.com/torvalds/linux/commit/15fe76e23615
+# Safe MR limit: https://github.com/kvcache-ai/Mooncake/pull/5113
+_os.environ.setdefault("MC_MAX_MR_SIZE", str(1 << 32))
+
+from tokenspeed._logging import suppress_noisy_third_party_logs  # noqa: E402
 
 _suppress_noisy_third_party_logs = suppress_noisy_third_party_logs
 

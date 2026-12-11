@@ -284,6 +284,8 @@ pub struct LandedItem {
     pub row_count: i64,
     /// The image's rows.
     pub rows: i64,
+    /// Owns the HTTP shard's RVQ bytes until the data plane copies them out.
+    pub rvq_bytes: Option<bytes::Bytes>,
 }
 
 /// EPD: the items of one request whose rows landed since the previous poll.
@@ -375,6 +377,8 @@ pub struct EmbeddingChunk {
     pub deepstack_width: i64,
     /// The deepstack rows' bytes.
     pub deepstack_nbytes: u64,
+    /// Host-owned RVQ rows, present only for the HTTP data plane.
+    pub rvq_bytes: Option<bytes::Bytes>,
 }
 
 /// What the encode loop does with a begun room now.
@@ -402,6 +406,11 @@ pub enum Readiness {
 /// EPD, an encode rank: sending each item's embedding to the prefill ranks
 /// that wait for it, as the scheduling loop drives it.
 pub trait EmbeddingSender {
+    /// Whether the encode data plane must hand over owned host RVQ bytes.
+    fn wants_rvq_bytes(&self) -> bool {
+        false
+    }
+
     /// `room`'s request arrived; false when another request holds the room or
     /// the prefill ranks cancelled it.
     fn begin(&mut self, room: u64) -> bool;

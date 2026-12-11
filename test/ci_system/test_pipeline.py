@@ -1649,7 +1649,9 @@ def test_scan_drops_model_tasks_for_other_models_changes(
     for name, sources in [("alpha", ["alpha", "alpha_vision"]), ("beta", ["beta"])]:
         listed = "".join(f"  - {_MODELS}/{source}.py\n" for source in sources)
         _write_task_yaml(
-            root, f"{name}.yaml", _model_task_body(name, f"model_sources:\n{listed}")
+            root,
+            f"{name}.yaml",
+            _model_task_body(name, f"model_sources:\n{listed}", "model-test"),
         )
     _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
     changed_file = tmp_path / "changed.txt"
@@ -1667,6 +1669,8 @@ def test_scan_drops_model_tasks_for_other_models_changes(
         ("eval", "model-test", True),
         ("eval", "unit-test", False),
         ("ut", "model-test", False),
+        ("perf", "perf-test", True),
+        ("eval", "perf-test", False),
     ],
 )
 def test_task_type_must_match_its_workflow_stage(tmp_path, task_type, stage, valid):
@@ -1682,6 +1686,27 @@ def test_task_type_must_match_its_workflow_stage(tmp_path, task_type, stage, val
             pipeline.normalize_task(path, tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("stage", "label", "message"),
+    [
+        ("import-check", "b200-1gpu", "requires AMD runner labels"),
+        ("perf-test", "b200-1gpu", "requires AMD MI350 runner labels"),
+        ("perf-test", "amd-mi450-1gpu", "requires AMD MI350 runner labels"),
+    ],
+)
+def test_stage_rejects_runner_labels_outside_its_workflow(
+    tmp_path, stage, label, message
+):
+    body = _default_body("task", [label]).replace(
+        "workflow_stage: unit-test", f"workflow_stage: {stage}"
+    )
+    if stage == "perf-test":
+        body = body.replace("type: ut", "type: perf")
+    path = _write_task_yaml(tmp_path, "task.yaml", body)
+    with pytest.raises(ValueError, match=message):
+        pipeline.normalize_task(path, tmp_path)
+
+
 def test_eval_task_without_a_server_runs_only_its_command():
     task = {
         "type": "eval",
@@ -1694,15 +1719,17 @@ def test_eval_task_without_a_server_runs_only_its_command():
     ]
 
 
-def _model_task_body(name: str, extra: str) -> str:
-    body = _default_body(name, ["b200-1gpu"], extra)
+def _model_task_body(name: str, extra: str, stage: str) -> str:
+    runner = "amd-mi355-1gpu" if stage == "perf-test" else "b200-1gpu"
+    body = _default_body(name, [runner], extra)
     body = body.replace("type: ut", "type: perf")
-    body = body.replace("workflow_stage: unit-test", "workflow_stage: model-test")
+    body = body.replace("workflow_stage: unit-test", f"workflow_stage: {stage}")
     return body + "perf:\n  command: true\n"
 
 
+@pytest.mark.parametrize("stage", ["model-test", "perf-test"])
 def test_scan_keeps_a_model_unit_test_task_for_test_changes(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, monkeypatch, stage
 ):
     monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
     monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
@@ -1718,7 +1745,7 @@ def test_scan_keeps_a_model_unit_test_task_for_test_changes(
         "    - pytest 'test/runtime/distributed/'\n"
     )
     _write_task_yaml(root, "ut.yaml", _default_body("ut", ["b200-1gpu"], listed + runs))
-    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed))
+    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed, stage))
     for changed, expected in [
         # The unit-test task runs these tests; the eval never reads tests.
         ("test/runtime/test_alpha_pd.py\n", ["ut"]),
@@ -1761,7 +1788,7 @@ def test_scan_fails_when_a_listed_module_imports_an_unlisted_model(
     root = tmp_path / "test/ci"
     root.mkdir(parents=True)
     listed = f"model_sources:\n  - {_MODELS}/alpha.py\n"
-    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed))
+    _write_task_yaml(root, "eval.yaml", _model_task_body("eval", listed, "model-test"))
     # gamma.py defines EntryClass; the shared utils.py need not be listed.
     with pytest.raises(
         ValueError, match=r"imports \['python/tokenspeed/runtime/models/gamma.py'\]"

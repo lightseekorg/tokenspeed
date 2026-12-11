@@ -142,6 +142,9 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         if (group.Matcher().IsPrefixClosed() && host_pool_ != nullptr) {
             group.Index().TrackCommonEntries(pool_, *host_pool_);
         }
+        if (host_pool_ != nullptr && disk_pool_ != nullptr) {
+            group.Index().TrackDiskCommonEntries(*host_pool_, *disk_pool_);
+        }
         group.Index().TrackBoundaries(boundary_tree_, pool_, host_pool_, disk_pool_, spec.attn_kind == AttnKind::kState,
                                       group.Matcher().IsPrefixClosed());
         // Parent-fit eviction reads per-parent entry counts for non-State

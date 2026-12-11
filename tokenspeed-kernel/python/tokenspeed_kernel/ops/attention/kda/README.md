@@ -40,6 +40,39 @@ belongs to the plan, each invocation or its graph pool; only compiled code is
 cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
 public wrapper's in-place state updates and persistent GPU scratch.
 
+### Segment scan
+
+The decomposed chain walks each sequence's 16-token chunks serially with one
+CTA per head and value half, so a lone long prefill fills few SMs.
+`cutedsl_kda_nvidia_segment_paged_prefill` ranks above it and splits a batch
+when one such wave has room for at least three more scans than the unsplit
+batch runs, one scan per sequence or segment walk (`kda_segment_slots`), and the
+token extent is at least 2048. The plan refresh
+splits the longest sequences at 128-token multiples into segments of at least
+512 tokens, only where that shortens the longest segment. Exact-length calls
+mirror that rule on their host boundaries (`kda_segment_scan_splits`) and run
+exactly the serial chain's kernels when nothing would split; a capacity shape
+replays other lengths, so it decides from its shape alone, and a replay that
+does not split pays three small extra launches.
+
+One chain launch scans every first segment from its real state and every later
+segment twice: from zero state with the real values (`Psi`, outputs `O_z`) and
+from identity state with zero values (the transition `Phi`, outputs `O_i`);
+identity scans sit at rows past the value tensor's extent, which TMA reads as
+zeros, and write their outputs past it in a twice-as-tall output buffer. Their
+initial states are built on a side stream beside the prep kernel. One finish
+launch chains <i>S</i><sub><i>j</i>+1</sub> = <i>S</i><sub><i>j</i></sub>
+<i>Φ</i><sub><i>j</i></sub> + <i>Ψ</i><sub><i>j</i></sub> in TF32 and adds
+<i>O</i><sub><i>i</i></sub> <i>S</i><sub><i>j</i></sub><sup>T</sup> (with
+<i>S</i><sub><i>j</i></sub> in BF16, as the chain rounds S for its outputs) to
+<i>O</i><sub><i>z</i></sub>. Its CTAs take work by
+arrival ticket, so combine items are claimed before the fixup tiles that wait
+on them whatever order CTAs start in; a fixup waits only for its own segment's
+state, and a wait past two seconds traps. The ticket and ready counts live in
+per-call scratch that the chain-input kernel zeroes, so replays need no host
+reset. Summation order differs from the serial chain, so outputs and states
+are close to it but not bitwise.
+
 ## Verify and publication
 
 `KdaRetainedRecords` supplies the layer's pre-convolution ring, the retained
@@ -109,7 +142,7 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
 | `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
 | `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
-| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 when the batch has at most 16 requests or the launch uses whole-head value tiles |
+| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–8 at any batch size, and windows 9–16 when `batch_size * num_heads <= 192` |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
 batch geometry before the caller prepares projections. Split verification uses

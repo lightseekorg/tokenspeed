@@ -32,6 +32,7 @@
 //!
 //! Lease identities and retirement messages require matching E/P versions.
 
+mod http_data;
 #[cfg(test)]
 mod live_tests;
 pub mod pool;
@@ -98,13 +99,15 @@ pub struct TransferInfo {
     pub receiver_id: String,
     /// Monotonic receive lease number within that incarnation.
     pub generation: u64,
+    /// The HTTP RVQ data listener; absent in the original Mooncake wire.
+    pub http_port: Option<u16>,
     /// Where the prefill rank's status socket listens.
     pub endpoint: String,
     /// Its port.
     pub port: u16,
     /// Its transfer session.
     pub session_id: String,
-    /// Where its rows land.
+    /// Where its rows land. HTTP identifies a logical slot, never an address.
     pub embedding_ptr: u64,
     /// Where its deepstack rows land; 0 without deepstack.
     pub deepstack_ptr: u64,
@@ -127,7 +130,7 @@ pub struct TransferInfo {
 impl TransferInfo {
     /// The request's frames.
     pub fn to_frames(&self) -> Vec<Bytes> {
-        vec![
+        let mut frames = vec![
             ascii(self.room),
             ascii(&self.endpoint),
             ascii(self.port),
@@ -143,14 +146,18 @@ impl TransferInfo {
             ascii(self.span),
             ascii(&self.receiver_id),
             ascii(self.generation),
-        ]
+        ];
+        if let Some(port) = self.http_port {
+            frames.push(ascii(port));
+        }
+        frames
     }
 
     /// Parse a request (`EmbeddingTransferInfo.from_zmq`).
     pub fn from_frames(frames: &[Bytes]) -> Result<Self, WireError> {
-        if frames.len() != 15 {
+        if !matches!(frames.len(), 15 | 16) {
             return Err(WireError(format!(
-                "malformed EmbeddingTransferInfo frame: {} parts, expected 15",
+                "malformed EmbeddingTransferInfo frame: {} parts, expected 15 or 16",
                 frames.len()
             )));
         }
@@ -199,6 +206,16 @@ impl TransferInfo {
             generation: text(14, "generation")?
                 .parse()
                 .map_err(|_| WireError("invalid generation".to_owned()))?,
+            http_port: if frames.len() == 16 {
+                Some(
+                    u16::try_from(int(15, "HTTP port")?)
+                        .ok()
+                        .filter(|port| *port > 0)
+                        .ok_or_else(|| WireError("invalid HTTP port".to_owned()))?,
+                )
+            } else {
+                None
+            },
         })
     }
 }
@@ -317,6 +334,7 @@ mod tests {
             room: 42,
             receiver_id: "receiver".to_owned(),
             generation: 1,
+            http_port: None,
             endpoint: "10.0.0.2".to_owned(),
             port: 7001,
             session_id: "10.0.0.2:15000".to_owned(),

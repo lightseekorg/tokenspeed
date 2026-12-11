@@ -119,9 +119,9 @@ __all__ = [
 DIM = 128
 GATE_RANK = 128
 MAX_WINDOW = 16
-# Past 16 requests the split producers' GEMM outruns the per-head
-# CUDA-core projection (GB300 W=8: 0.86x at 16, 1.05x at 32).
-CLUSTER_TILE_MAX_BATCH = 16
+# Past window 8 the 32-row fused kernel loses to split producers once
+# batch_size * num_heads exceeds 192 (GB300 cold-L2 CUDA Graph sweep).
+WIDE_WINDOW_MAX_PAIRS = 192
 # The head's value channels in groups of one warp; the norm adds their sums in order.
 NORM_GROUPS = DIM // 32
 
@@ -1961,9 +1961,9 @@ def fused_verify_window_serves(
 ) -> bool:
     """Whether the fused window, rather than the split producers, serves a batch.
 
-    Tiles that split a head over a cluster project the gate on CUDA cores and
-    serve up to ``CLUSTER_TILE_MAX_BATCH`` requests. Whole-head tiles project
-    it on tensor cores and serve every batch.
+    Windows of 2 to 8 tokens fuse every batch size. Wider windows (9 to 16)
+    use 32-row split tiles and fuse while ``batch_size * num_heads`` stays
+    within ``WIDE_WINDOW_MAX_PAIRS``; larger grids use split producers.
 
     Args:
         batch_size: Requests in the batch (padding included).
@@ -1971,12 +1971,9 @@ def fused_verify_window_serves(
         spec_query_len: Tokens per request window.
 
     Returns:
-        True when the batch is small enough for cluster tiles or gets
-        whole-head tiles on the current device.
+        True when the fused window beats split producers for this geometry.
     """
-    device = torch.device("cuda", torch.cuda.current_device())
-    tile_rows = _window_value_tile_rows(batch_size, num_heads, spec_query_len, device)
-    return batch_size <= CLUSTER_TILE_MAX_BATCH or tile_rows == DIM
+    return spec_query_len <= 8 or batch_size * num_heads <= WIDE_WINDOW_MAX_PAIRS
 
 
 def fused_verify_window_ctas(

@@ -557,11 +557,11 @@ def test_cute_dsl_recoverssm_verify_matches_reference(case: dict) -> None:
     _compare(_inputs(seed=case["batch"] * 7 + case["width"], **case))
 
 
-# At twelve heads, batches 4 to 16 share the 64-row tile and batches past 16
-# share the whole-head 128-row tile, which a BF16 state stages through TMEM.
+# At twelve heads and width 8, batches 1 to 8 share the 32-row tile and
+# batches past 8 share the whole-head 128-row tile.
 @pytest.mark.parametrize(
     ("warm", "batches", "state_dtype"),
-    [(8, (4, 13, 16), torch.float32), (17, (20, 32, 40), torch.bfloat16)],
+    [(4, (2, 6, 8), torch.float32), (16, (9, 20, 32), torch.bfloat16)],
 )
 def test_cute_dsl_recoverssm_verify_does_not_recompile_across_batches(
     warm: int, batches: tuple[int, ...], state_dtype: torch.dtype
@@ -595,11 +595,11 @@ def test_all_empty_windows_write_nothing() -> None:
         assert bool((result["kg_cache"] == KEY_GATE_FILL).all())
 
 
-# Sixteen requests take the 64-row tile; thirty-two take the whole-head 128-row
-# tile, where a BF16 state stages the base through TMEM and compiles its own
-# kernel, so capture must not fall back or recompile on either.
+# Eight requests take the 32-row tile; thirty-two take the whole-head 128-row
+# tile, where a BF16 state uses TMA/MMA and compiles its own kernel, so capture
+# must not fall back or recompile on either.
 @pytest.mark.parametrize(
-    ("batch", "state_dtype"), [(16, torch.float32), (32, torch.bfloat16)]
+    ("batch", "state_dtype"), [(8, torch.float32), (32, torch.bfloat16)]
 )
 def test_cute_dsl_recoverssm_verify_replays_in_cuda_graph(
     batch: int, state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch

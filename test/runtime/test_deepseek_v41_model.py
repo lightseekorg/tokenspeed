@@ -6163,16 +6163,23 @@ def test_warmup_mega_mhc_stops_after_ineligible_probe(monkeypatch):
 def test_monokernel_launch_hands_on_its_outputs_in_order(join):
     """A decode monokernel launch's outputs reach the next layer in order:
     the FFN post pending, or (joined) the next attention boundary."""
-    outputs = tuple(torch.full((1,), float(i)) for i in range(12))
+    outputs = tuple(torch.full((1,), float(i)) for i in range(13))
     attn = (torch.zeros(1), torch.ones(1), (outputs[0], outputs[0], outputs[0]))
     calls = []
 
     class Monokernel:
+        def fronts(self, layer_id):
+            return False
+
         def joins(self, layer_id):
             return True
 
-        def run(self, *args):
+        def engram_joins(self, *args):
+            return False
+
+        def run(self, *args, proj, core):
             calls.append(args)
+            assert not proj and core is None
             return outputs if args[-1] else outputs[:5]
 
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
@@ -6196,8 +6203,8 @@ def test_monokernel_launch_hands_on_its_outputs_in_order(join):
         assert residual is outputs[5]
         assert isinstance(pending, v41.V41HCJoined)
         got = (pending.pre, pending.post, pending.comb, pending.x)
-        got += (pending.codes, pending.scales)
-        assert all(a is b for a, b in zip(got, outputs[6:12]))
+        got += (pending.codes, pending.scales, pending.tap)
+        assert all(a is b for a, b in zip(got, outputs[6:13]))
     else:
         assert residual is outputs[0]
         assert isinstance(pending, v41.V41HCPost)
