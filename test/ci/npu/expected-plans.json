@@ -1,5 +1,5 @@
 {
-  "manifest_sha256": "21ad39ed6ddedf1acc189f39c1998012a5571f0472ef142eefe552a737343102",
+  "manifest_sha256": "0836025a775f9c23c86cc1686146ca332de304360bcd766afbdb65359a38ec7d",
   "operators": {
     "scatter": {
       "accuracy": [

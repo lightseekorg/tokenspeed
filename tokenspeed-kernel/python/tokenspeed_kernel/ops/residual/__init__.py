@@ -698,6 +698,29 @@ def gated_residual_combine(
 # ===-----------------------------------------------------------------------===#
 
 
+def mhc_embedding(table, ids, hc_mult, vocab):
+    """Clamp integer IDs to [0,vocab), gather table rows, and initialize independent mHC streams.
+
+    Returns a contiguous [tokens,streams,width] residual and the FP32 first-stream mix.
+    """
+    if (
+        table.ndim != 2
+        or not 0 < vocab <= table.shape[0]
+        or table.shape[1] == 0
+        or ids.ndim != 1
+        or ids.dtype not in (_torch.int32, _torch.int64)
+        or ids.device != table.device
+        or hc_mult < 1
+    ):
+        raise ValueError("invalid replicated embedding table or mHC input IDs")
+    kernel = select_kernel(
+        "residual",
+        "mhc_embedding",
+        format_signature(hidden=dense_tensor_format(table.dtype)),
+    )
+    return kernel(table, ids, hc_mult, vocab)
+
+
 def mhc_init(
     hidden: _torch.Tensor, hc_mult: int
 ) -> tuple[_torch.Tensor, _torch.Tensor]:
@@ -877,6 +900,12 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     sinkhorn_iters: int,
     norm_weight: _torch.Tensor,
     norm_eps: float,
+    *,
+    y_fp8_out: _torch.Tensor | None = None,
+    y_routed_sf_out: _torch.Tensor | None = None,
+    y_shared_sf_out: _torch.Tensor | None = None,
+    shared_sf_block_m: int | None = None,
+    routed_out: tuple[_torch.Tensor, _torch.Tensor] | None = None,
 ) -> (
     tuple[
         _torch.Tensor,
@@ -889,32 +918,92 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ]
     | None
 ):
-    """``try_mhc_shifted_post_pre_norm`` that also quantizes the normalized input.
+    """Shifted mHC post/pre-norm join that also quantizes the input to FP8.
 
-    Takes the same arguments and has the same contract. Returns the five
-    outputs of ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3
-    codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
+    Takes the same arguments and has the same contract as
+    ``try_mhc_shifted_post_pre_norm``. Returns the five outputs of
+    ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3 codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
     strided ``(1, T padded to 4)`` as ``fp8_projection`` reads them; or None
     for unsupported inputs. H must also be a multiple of 128 (always true
     given the multiple of 1024).
+
+    The four keyword arguments, given together, are MegaMoE symmetric-buffer
+    destinations (``MegaMoEStagingBuffers``): the codes ``y_fp8_out``, the
+    routed experts' scales ``y_routed_sf_out`` (row-major), and the fused
+    shared expert's scales ``y_shared_sf_out``, MN-major for MegaMoE's
+    ``shared_sf_block_m``. The codes and routed scales are then returned in
+    place of the allocated ones; None is returned when the installed DeepGEMM
+    cannot write them.
+    Ascend accepts codes and routed scales through its two-view routed_out.
     """
-    from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
+    from tokenspeed_kernel.ops.residual.deep_gemm import (
+        mega_mhc_direct_staging_eligible,
+        mega_mhc_eligible,
+    )
 
     if not mega_mhc_eligible(
         x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
     ):
         return None
+    if routed_out is not None and y_fp8_out is not None:
+        raise ValueError("Conflicting routed activation destinations")
+    targets = (y_fp8_out, y_routed_sf_out, y_shared_sf_out, shared_sf_block_m)
+    direct = shared_sf_block_m is not None
+    if any(target is None for target in targets) and any(
+        target is not None for target in targets
+    ):
+        raise ValueError("MegaMoE staging destinations must be given together")
+    if direct:
+        if not mega_mhc_direct_staging_eligible():
+            return None
+        if shared_sf_block_m <= 0:
+            raise ValueError("shared_sf_block_m must be positive")
+        tokens, hidden = x.shape
+        # Rows of the shared scales: whole BLOCK_M blocks, each padded to 128.
+        shared_rows = ((tokens + shared_sf_block_m - 1) // shared_sf_block_m) * (
+            (shared_sf_block_m + 127) // 128 * 128
+        )
+        if (
+            y_fp8_out.shape != (tokens, hidden)
+            or y_fp8_out.dtype != _torch.float8_e4m3fn
+            or not y_fp8_out.is_contiguous()
+            or y_fp8_out.device != x.device
+            or y_routed_sf_out.shape != (tokens, hidden // 128)
+            or y_routed_sf_out.dtype != _torch.int32
+            or not y_routed_sf_out.is_contiguous()
+            or y_routed_sf_out.device != x.device
+            or y_shared_sf_out.shape != (tokens, hidden // 128)
+            or y_shared_sf_out.dtype != _torch.int32
+            or y_shared_sf_out.stride(0) != 1
+            or y_shared_sf_out.stride(1) < shared_rows
+            or y_shared_sf_out.device != x.device
+        ):
+            raise ValueError(
+                "Invalid MegaMoE FP8 destinations for the shifted mHC join"
+            )
     try:
         kernel = select_kernel(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
+            features={"routed_fp8_output"} if routed_out is not None else frozenset(),
             traits=None,
             override=None,
             solution=None,
         )
     except NoKernelFoundError:
         return None
+    # Only kernels that write MegaMoE's buffers see the destinations.
+    direct_kwargs = (
+        {
+            "y_fp8_out": y_fp8_out,
+            "y_routed_sf_out": y_routed_sf_out,
+            "y_shared_sf_out": y_shared_sf_out,
+            "shared_sf_block_m": shared_sf_block_m,
+        }
+        if direct
+        else {}
+    )
     return kernel(
         x,
         residual,
@@ -929,6 +1018,8 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
+        **direct_kwargs,
+        **({"routed_out": routed_out} if routed_out is not None else {}),
     )
 
 
@@ -1308,6 +1399,7 @@ import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F40
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401

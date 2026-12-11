@@ -58,6 +58,13 @@ use ts_scheduler::{
     ForwardEventKind, PeerEventKind, PeerFetchView, PeerPageView, PeerTier, RequestSpec, Scheduler,
 };
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 const PAGE: i32 = 4;
 const BLOCK_BYTES: usize = 4096;
 const STATE_GLOBAL_HEADS: usize = 8;
@@ -609,7 +616,8 @@ impl MultiRankReplica {
                     None,
                 )
                 .unwrap();
-                let (executor, disk_layout, ring, slot_bytes) = tier.push_source().unwrap();
+                let (executor, disk_layout, ring, slot_bytes, pack_slots) =
+                    tier.push_source().unwrap();
                 let bounds: Vec<i64> = if advertise_disk_push {
                     disk_layout
                         .groups
@@ -624,6 +632,9 @@ impl MultiRankReplica {
                 if advertise_disk_push {
                     push.serve_bounded(
                         PushSource {
+                            pack_slots,
+                            read_ahead: 24,
+                            verifier: None,
                             executor,
                             disk_layout,
                             writer: Arc::new(FaultableArenaWriter {
@@ -1472,7 +1483,7 @@ fn dead_holder_unanswered_cancel_unfreezes_reader_after_budget_and_quarantine() 
     impl PagePusher for SilentHolderPusher {
         fn push(
             &self,
-            _: (u64, u64),
+            _: (u64, u64, u64),
             _: &str,
             _: &str,
             _: Duration,
@@ -1772,7 +1783,7 @@ struct ToggleDiskPusher {
 impl PagePusher for ToggleDiskPusher {
     fn push(
         &self,
-        offer: (u64, u64),
+        offer: (u64, u64, u64),
         endpoint: &str,
         session: &str,
         budget: Duration,
@@ -1795,12 +1806,20 @@ impl PagePusher for ToggleDiskPusher {
         self.can_serve.load(Ordering::Acquire) && self.inner.can_serve_disk()
     }
 
-    fn activate_offer(&self, incarnation: u64, offer_id: u64) {
-        self.inner.activate_offer(incarnation, offer_id);
+    fn activate_offer_for(
+        &self,
+        incarnation: u64,
+        epoch: u64,
+        offer_id: u64,
+        pages: &[ts_scheduler::PeerPageView],
+        submit_window: Duration,
+    ) {
+        self.inner
+            .activate_offer_for(incarnation, epoch, offer_id, pages, submit_window);
     }
 
-    fn cancel_offer(&self, incarnation: u64, offer_id: u64) -> bool {
-        self.inner.cancel_offer(incarnation, offer_id)
+    fn cancel_offer(&self, incarnation: u64, epoch: u64, offer_id: u64) -> bool {
+        self.inner.cancel_offer(incarnation, epoch, offer_id)
     }
 }
 
@@ -1903,7 +1922,7 @@ fn disk_pin_uses_the_reported_replica_capability_on_every_rank() {
 }
 
 fn read_prom_gauge_state(dir: &std::path::Path, state_label: &str) -> Option<f64> {
-    let path = dir.join(format!("gauge_livemax_{}.db", std::process::id()));
+    let path = prometheus_test::unique_process_file(dir, "gauge_livemax");
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 8 {
         return None;
@@ -2059,7 +2078,7 @@ fn test_scratch_address(host: &parking_lot::Mutex<Memory>) -> usize {
 fn fence_disk_reads(replica: &MultiRankReplica) {
     for rank in &replica.ranks {
         let (tier, host, _, _) = rank.disk.as_ref().unwrap();
-        let (executor, _, _, _) = tier.push_source().unwrap();
+        let (executor, _, _, _, _) = tier.push_source().unwrap();
         // The one-worker read FIFO processes callbacks in order. Target the
         // trailing registered scratch block outside scheduler Host allocations.
         let (tx, rx) = mpsc::channel();
@@ -2211,7 +2230,7 @@ fn degradation_on_one_rank_disables_disk_for_the_replica() {
 
     // Confirmed EOF fails each row on the non-leader without degrading Disk.
     let (tier, host, file, _) = holder.ranks[3].disk.as_ref().unwrap();
-    let (faulting, _, _, _) = tier.push_source().unwrap();
+    let (faulting, _, _, _, _) = tier.push_source().unwrap();
     let fault_address = test_scratch_address(host);
     std::fs::OpenOptions::new()
         .write(true)
@@ -2236,7 +2255,7 @@ fn degradation_on_one_rank_disables_disk_for_the_replica() {
     // Apply the degraded state on this rank while the completed read still
     // awaits agreement and the peer writer still holds its pins.
     faulting.degrade();
-    let (leader, _, _, _) = holder.ranks[0]
+    let (leader, _, _, _, _) = holder.ranks[0]
         .disk
         .as_ref()
         .unwrap()
@@ -2269,7 +2288,7 @@ fn degradation_on_one_rank_disables_disk_for_the_replica() {
             sched.peer_stats().pinned_blocks > 0,
             "the active push still owns its pins"
         );
-        let (executor, _, ring, _) = rank.disk.as_ref().unwrap().0.push_source().unwrap();
+        let (executor, _, ring, _, _) = rank.disk.as_ref().unwrap().0.push_source().unwrap();
         assert!(executor.degraded());
         assert_eq!(
             executor.submit(test_disk_read(ring.address()), |_| {}),

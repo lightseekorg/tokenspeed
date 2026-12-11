@@ -30,7 +30,12 @@ import torch.multiprocessing as mp
 
 pytest.importorskip("torch_npu")
 pytest.importorskip("deep_gemm")
-from tokenspeed_kernel.ops.moe import moe_apply, moe_plan, moe_process_weights
+from tokenspeed_kernel.ops.moe import (
+    moe_apply,
+    moe_plan,
+    moe_prepare_input_buffers,
+    moe_process_weights,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError
 
@@ -125,7 +130,13 @@ def _cross_rank(rank, init_method):
             x = torch.zeros((3, _SIZE), device="npu", dtype=torch.bfloat16)
             x[:, 0] = 2
             result = moe_apply(
-                plan, x, layer, None, topk_ids=ids, topk_weights=route_weights
+                plan,
+                x,
+                layer,
+                None,
+                topk_ids=ids,
+                topk_weights=route_weights,
+                routing_staged=False,
             )
             # SiLU(2)*2 quantizes to 3.5 in E4M3. The down expert and
             # the routing weight multiply it by (expert + 1) * 0.5.
@@ -135,6 +146,22 @@ def _cross_rank(rank, init_method):
             torch.testing.assert_close(
                 result.cpu(), expected[:, None].expand_as(result), rtol=0, atol=0
             )
+            # The previous call staged the exact bytes. A zero BF16 router input
+            # distinguishes consuming those bytes from quantizing the input again.
+            acts, sf, direct_ids, direct_weights = moe_prepare_input_buffers(
+                plan, layer
+            )(3, 3)
+            direct = moe_apply(
+                plan,
+                torch.zeros_like(x),
+                layer,
+                None,
+                topk_ids=direct_ids,
+                topk_weights=direct_weights,
+                x_quantized=(acts, sf),
+                routing_staged=True,
+            )
+            torch.testing.assert_close(direct.cpu(), result.cpu(), rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 

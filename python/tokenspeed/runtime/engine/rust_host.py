@@ -132,6 +132,7 @@ from tokenspeed.runtime.epd.prefill_receive import (
     assert_embeddings_received,
     build_epd_receive,
 )
+from tokenspeed.runtime.epd.recv_pool import use_http_rvq
 from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
@@ -159,6 +160,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
 )
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
+from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.multimodal.inputs import (
@@ -330,8 +332,16 @@ class HostProcess:
     """A running host, with the ``multiprocessing.Process`` surface the
     headless launcher supervises its ranks through."""
 
-    def __init__(self, popen: subprocess.Popen, sentinel: int) -> None:
+    def __init__(
+        self,
+        popen: subprocess.Popen,
+        sentinel: int,
+        *,
+        prometheus_dir: str | None = None,
+    ) -> None:
         self._popen = popen
+        self._prometheus_dir = prometheus_dir
+        self._metrics_cleaned = False
         #: Readable once the process exits, which is what
         #: ``multiprocessing.connection.wait`` needs of a sentinel: the read
         #: end of a pipe whose only write end the process holds.
@@ -345,9 +355,25 @@ class HostProcess:
     @property
     def exitcode(self) -> int | None:
         # Negative for a signal, as ``multiprocessing`` reports it.
-        return self._popen.poll()
+        code = self._popen.poll()
+        if code is not None:
+            self._cleanup_metrics()
+        return code
+
+    def _cleanup_metrics(self) -> None:
+        if self._metrics_cleaned or self._prometheus_dir is None:
+            return
+        try:
+            mark_process_dead(self.pid, path=self._prometheus_dir)
+        except OSError as error:
+            # Metric cleanup must not interrupt cleanup of the other ranks.
+            # Leave the latch unset so the next join/poll can retry.
+            logger.warning(f"Failed to clean exited host {self.pid} metrics: {error}")
+        else:
+            self._metrics_cleaned = True
 
     def is_alive(self) -> bool:
+        # Called by the launcher's signal handler: no metric I/O here.
         return self._popen.poll() is None
 
     def join(self, timeout: float | None = None) -> None:
@@ -355,6 +381,8 @@ class HostProcess:
             self._popen.wait(timeout)
         except subprocess.TimeoutExpired:
             pass
+        else:
+            self._cleanup_metrics()
 
     def terminate(self) -> None:
         if self.is_alive():
@@ -464,11 +492,26 @@ def start_rust_host(
         # Otherwise its early exit cannot break a send larger than the buffer.
         child.close()
         parent.send((server_args, port_args, metrics_relay_endpoint))
-        return HostProcess(popen, sentinel), parent
+        return (
+            HostProcess(
+                popen,
+                sentinel,
+                prometheus_dir=host_env.get("PROMETHEUS_MULTIPROC_DIR"),
+            ),
+            parent,
+        )
     except BaseException:
         if popen is not None:
             popen.kill()
             popen.wait()
+            # This spawn failed before a HostProcess could own its cleanup.
+            try:
+                if directory := host_env.get("PROMETHEUS_MULTIPROC_DIR"):
+                    mark_process_dead(popen.pid, path=directory)
+            except OSError as error:
+                logger.warning(
+                    f"Failed to clean exited host {popen.pid} metrics: {error}"
+                )
         parent.close()
         os.close(sentinel)
         raise
@@ -757,6 +800,7 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -1333,6 +1377,7 @@ class HostDataPlane:
     def epd_publish(
         self,
         landed: list[tuple[str, list[tuple[int, int | None, int, int, int]]]],
+        rvq_bytes: list[list[bytes | None]] | None = None,
     ) -> None:
         """EPD: copy the rows the host's receiver landed since its previous
         report out of their slots onto their requests' items ``(rid, landed
@@ -1342,10 +1387,14 @@ class HostDataPlane:
         round first, and that settlement must stay at the same point on every
         receiving rank of the attention-TP group."""
         self._device.settle()
-        self._epd.publish(
-            [(self._epd_items(rid, "publish"), items) for rid, items in landed],
-            admissions=[self._admission_id(rid) for rid, _ in landed],
-        )
+        groups = [(self._epd_items(rid, "publish"), items) for rid, items in landed]
+        admissions = [self._admission_id(rid) for rid, _ in landed]
+        if rvq_bytes is not None and any(
+            payload is not None for row in rvq_bytes for payload in row
+        ):
+            self._epd.publish(groups, admissions=admissions, rvq_bytes=rvq_bytes)
+        else:
+            self._epd.publish(groups, admissions=admissions)
 
     def epd_rebuild(self, requests: list[tuple[str, list[int]]]) -> None:
         """EPD: rebuild each admitted request's received items ``(rid, item
@@ -1968,6 +2017,9 @@ class HostBootstrap:
                 transfer_metrics=server_args.enable_metrics,
                 metrics_model_name=server_args.served_model_name,
                 metrics_app_key=server_args.app_key or "",
+                prefill_execution_time_new_tokens_buckets=tuple(
+                    server_args.prefill_execution_time_new_tokens_buckets or ()
+                ),
                 dp_rank=dp_rank,
                 batch_log=attn_tp_rank == 0
                 and (not mapping.has_pp or mapping.pp_rank == 0),
@@ -2101,6 +2153,13 @@ class HostBootstrap:
             self._device = device.handle
             on_startup_failure.pop_all()
 
+    def wait_for_prefill_transfer_peers(self) -> None:
+        """Let the KV peers finish binding before any HTTP EPD sockets open."""
+        if use_http_rvq():
+            # The transfer library checks an available port before binding it.
+            # Other ranks' EPD listeners must wait until that bind has finished.
+            dist.barrier(group=self._world_cpu_group)
+
     def collective_addresses(self, port: int) -> list[str]:
         """Every rank's collective address, in rank order, given this rank's
         port; a collective of the whole world, through the rendezvous the
@@ -2202,9 +2261,12 @@ def prepare_bootstrap(
     requires_v3 = (
         server_args.enable_memory_saver
         and server_args.disaggregation_mode != "encode"
-        and TorchMemorySaverAdapter.adapter_class(
-            enable=True, device=server_args.device
-        ).supports_replica_memory_transitions
+        and (
+            server_args.peer_prefix_port is not None
+            or TorchMemorySaverAdapter.adapter_class(
+                enable=True, device=server_args.device
+            ).requires_replica_memory_transitions
+        )
     )
     minimum_protocol = (
         memory_protocol.WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
@@ -2238,12 +2300,6 @@ def _build_rank(
             "--peer-prefix-port requires a ts-host binary with peer prefix "
             "sharing; rebuild tokenspeed-engine together with this runtime"
         )
-    if (
-        server_args.peer_prefix_port is not None
-        and server_args.enable_memory_saver
-        and not replica_memory_transitions
-    ):
-        raise RuntimeError("Peer memory saver requires coordinated memory transitions")
     if server_args.shared_l2_config is not None and shared_l2_handle is None:
         raise RuntimeError(
             "--shared-l2-config requires a ts-host binary with the shared L2 "

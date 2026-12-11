@@ -389,8 +389,9 @@ protected:
     // between the pin and the release when `head_between` is set.
     std::int32_t Fetch(const PeerFetchOperation& fetch, bool read_succeeds, bool head_between = false) {
         const PeerAnswer pinned = servicer_.Pin(fetch.lease);
-        // Copy before Release erases the lookup record from servicer_.
-        const PeerAnswer looked_up = servicer_.Answer(fetch.lease);
+        // Every destination has a holder page at its slot.
+        const PeerAnswer& looked_up = servicer_.Answer(fetch.lease);
+        const std::int32_t looked_up_tokens = looked_up.num_tokens;
         for (const PeerPage& destination : fetch.destinations) {
             EXPECT_TRUE(std::ranges::any_of(looked_up.pages,
                                             [&](const PeerPage& page) {
@@ -403,11 +404,11 @@ protected:
             servicer_.Head();
             Plan(holder_);
         }
+        // Release erases the lookup entry that `looked_up` references.
         const PeerAnswer released = servicer_.Release(fetch.lease, read_succeeds && pinned.held);
         const std::int32_t confirmed =
-            read_succeeds && pinned.held && released.held && looked_up.num_tokens == fetch.end_tokens
-                ? fetch.end_tokens
-                : fetch.begin_tokens;
+            read_succeeds && pinned.held && released.held && looked_up_tokens == fetch.end_tokens ? fetch.end_tokens
+                                                                                                  : fetch.begin_tokens;
         Send(reader_, cache::PeerFetchDone{.request_id = fetch.request_id, .num_tokens = confirmed});
         servicer_.Head();
         return confirmed;
@@ -670,6 +671,39 @@ TEST(VersionedPeerLanding, FrozenTransfersStopNewReadsUntilEveryTargetRetires) {
         ASSERT_EQ(recovered.size(), 1u);
         Send(reader, cache::PeerLookupAnswered{.lease = recovered.front().lease, .num_tokens = 4 * kP});
         EXPECT_EQ(Plan(reader).peer_fetches.size(), 1u);
+    }
+}
+
+TEST(PeerSchedulerLongContext, PlansAllPagesOfAOneMillionTokenLanding) {
+    constexpr std::int32_t tokens_per_page = 128;
+    constexpr std::int32_t full_prefix_tokens = 1 << 20;
+    constexpr std::int32_t pages = full_prefix_tokens / tokens_per_page;
+    auto cfg = PeerConfigFor("127.0.0.1:1000");
+    cfg.prefix_granularity = tokens_per_page;
+    cfg.device_allocator.total_pages = pages + 8;
+    cfg.host_allocator.total_pages = pages + 8;
+    cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+    cfg.cache_groups.front().block_granularity = tokens_per_page;
+    cfg.max_scheduled_tokens = 512;
+    cfg.peer_config->max_host_landing_bytes = pages;
+    cfg = WithHostPackingFromDevice(cfg);
+    for (const std::int32_t prefix_tokens : {1 << 17, 1 << 18, full_prefix_tokens}) {
+        Scheduler reader{cfg};
+        const auto prefix_pages = prefix_tokens / tokens_per_page;
+        reader.SubmitRequests({RequestSpec{.request_id = "long",
+                                           .peer_holder = "127.0.0.1:1001",
+                                           .tokens = MakeAlignedTokens(prefix_pages + 1, tokens_per_page)}});
+        Plan(reader);
+        auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        ASSERT_GE(lookups.front().prefix_hashes.size(), static_cast<std::size_t>(prefix_pages));
+        Send(reader, cache::PeerLookupAnswered{.lease = lookups.front().lease, .num_tokens = prefix_tokens});
+        const auto plan = Plan(reader);
+        ASSERT_EQ(plan.peer_fetches.size(), 1u);
+        const auto& fetch = plan.peer_fetches.front();
+        EXPECT_EQ(fetch.end_tokens, prefix_tokens);
+        ASSERT_EQ(fetch.destinations.size(), static_cast<std::size_t>(prefix_pages));
+        EXPECT_EQ(fetch.destinations.back().slot, prefix_pages - 1);
     }
 }
 
@@ -2262,6 +2296,24 @@ TEST(PeerSchedulerLeaseSafetyTest, ExpiredSoftPinMaxLeasesOverflowAndFusedAbortS
     EXPECT_FALSE(reader.StoragePending());
     EXPECT_EQ(reader.PdTransferSize(), 0u);
     EXPECT_TRUE(reader.ClearL1Cache());
+}
+
+TEST(PeerDeadlineTest, SaturatesOverflowAndHandlesNegativeClock) {
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+
+    EXPECT_EQ(PeerDeadline(100, 250), 350);
+    EXPECT_EQ(PeerDeadline(kMax - 5, 5), kMax);
+    EXPECT_EQ(PeerDeadline(kMax - 5, 10), kMax);
+    EXPECT_EQ(PeerDeadline(kMax, kMax), kMax);
+
+    // Negative `now_us` must not trigger signed-overflow UB in `max() - now_us`.
+    EXPECT_EQ(PeerDeadline(-100, 250), 150);
+    EXPECT_EQ(PeerDeadline(-100, kMax), kMax - 100);
+    EXPECT_EQ(PeerDeadline(kMin, 10), kMin + 10);
+    EXPECT_EQ(PeerDeadline(kMin, kMax), -1);
+    EXPECT_EQ(PeerDeadline(kMin + 5, -10), kMin);
+    EXPECT_EQ(PeerDeadline(kMin, kMin), kMin);
 }
 
 }  // namespace

@@ -40,7 +40,7 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.6 provides the Prims-TS sparse MLA wrapper. It has
+The pinned FlashInfer 0.7.7 provides the Prims-TS sparse MLA wrapper. It has
 priority over TRTLLM for supported FP8 prefill and decode, with or without
 KVP. Explicit solution pins and kernel plans are preserved; use
 `solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
@@ -574,11 +574,12 @@ On SM100-SM103 a Kimi-K3.1 TP8 decode round of the K3 decode chain runs, after
 its packed input projection, one cluster launch
 (`thirdparty/cute_dsl/k3_decode/dsa/front.py`) in place of three:
 `rmsnorm_fused_parallel` (q_a into `q_norm`, kv_a in place), the stacked
-[q_b; wq_b] GEMM over `q_norm`, and
-`index_k_layernorm_fp8_scatter_and_quantize_query`. It is the
-`dsa_decode_front` operator (`solution="cute_dsl"`; traits q_lora_rank 1536,
+[q_b; wq_b] GEMM over `q_norm`, and the fused index-K write with query
+quantization (`index_k_layernorm_fp8_scatter_and_quantize_query` for
+`fp8_scaled`, or `index_k_layernorm_scatter_and_pack_query` for `mxfp4`). It is
+the `dsa_decode_front` operator (`solution="cute_dsl"`; traits q_lora_rank 1536,
 kv_lora_rank 512, 2304 q_b rows, 32 index heads of 128, 64-slot packed
-`fp8_scaled` planes) and serves 1-64 rows (`decode_front_rows_supported`).
+`fp8_scaled` or `mxfp4` planes) and serves 1-64 rows (`decode_front_rows_supported`).
 Kimi-K3.1 takes it up to 32 rows: on GB300 it saves about 2 us per DSA layer
 at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
 
@@ -596,10 +597,12 @@ at 8-32 rows, while at 64 rows the stacked GEMM path is faster.
   arithmetic), normalizes its quarter in place and runs BF16 `mma.sync` with FP32
   accumulators. The FP32 partials overwrite the weight buffer; after a cluster
   barrier the owner of a row adds the four K quarters in rank order, rounds to
-  BF16, writes the projection and quantizes the head as
-  `quantize_index_query_weights` does.
+  BF16, writes the projection and quantizes the head (`quantize_index_query_weights`
+  for `fp8_scaled`, or per-32 E2M1 + UE8M0 matching `dsa_quantize_index_query_mxfp4`
+  plus `head_weights * softmax_scale` in `weights_dtype` for `mxfp4`).
 - A ninth warp writes token `4 h + p`'s index key with the Triton write's
-  instruction sequence and normalizes its kv_a row in place.
+  instruction sequence (132 B/slot for `fp8_scaled`, 68 B/slot for `mxfp4`) and
+  normalizes its kv_a row in place.
 
 Numerics: `q_norm`, the normalized latent, the plane bytes and the quantized
 query (of the front's own BF16 projection) are bit-identical to the separate
@@ -608,10 +611,11 @@ library's, so a projected value may differ from the unfused GEMM's by one BF16
 step, and its FP8 query and scale follow it. Rows are a runtime value: one
 compile per 16-row tile and slot / LayerNorm dtype.
 
-Kimi-K3.1 selects the front at construction only with the fused decode top-k
-(`index_k_write_quantizes_query`) and takes it for decode rounds of the decode
-chain without a breakable capture; the front runs inside the layer's eager
-break, and `forward_dsa_core` takes its outputs as `written_index_query`. Under
+Kimi-K3.1 selects the front at construction with the fused decode top-k
+(`index_k_write_quantizes_query`) or MXFP4 index queries (`index_query_mxfp4`)
+and takes it for decode rounds of the decode chain without a breakable capture;
+the front runs inside the layer's eager break, and `forward_dsa_core` takes its
+outputs as `written_index_query`. Under
 a KVP placement the round's slots are virtual: `slot_owner` hands the front
 `virtual_slots_to_local`'s geometry, and the front writes only this rank's
 index keys, at their local slots. Prefill and mixed rounds, the non-chain
@@ -749,8 +753,7 @@ and cache only supply the selection signature and traits. The result is a
 `dsa_index_candidates(..., pages=...)` hands them only to declaring leaves.
 It refuses pages planned for another leaf or for a different row or column
 count. Planned pages are fixed-shape device tensors derived from the table
-and causal lengths, so a captured plan refreshes them on replay. The
-DeepGEMM scoring schedule is still built per call.
+and causal lengths, so a captured plan refreshes them on replay.
 
 The portable selected-slot kernel groups query heads into tensor-core tiles
 and gathers each latent KV tile for both scoring and value accumulation.

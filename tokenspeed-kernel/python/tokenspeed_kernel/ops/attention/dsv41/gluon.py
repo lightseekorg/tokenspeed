@@ -61,10 +61,12 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
-    # The gfx950 wrapper resolves the selected rows' slots into slots.out.
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out and
+    # takes queries packed ahead (the decode monokernel's front).
     _GFX950_INDEX_TRAITS = {
         **_INDEX_TRAITS,
         "supports_selection_slots": frozenset({True}),
+        "supports_prepared_index_query": frozenset({True}),
     }
 
     @register_kernel(

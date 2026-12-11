@@ -24,9 +24,10 @@
 //! Every metric keeps the name, labels and buckets the Python engine gave
 //! it, and reaches the same two outputs:
 //!
-//! * Prometheus: the series go to this process's multiprocess files in
-//!   `PROMETHEUS_MULTIPROC_DIR` (`prom`), which the engine's `/metrics`
-//!   endpoint already aggregates.
+//! * Prometheus: each exporter owns standard real-PID multiprocess files in
+//!   a private directory below `PROMETHEUS_MULTIPROC_DIR/rust` (`prom`). The
+//!   engine's collector merges those files and the Python writers' root files
+//!   once, preserving the standard aggregation semantics.
 //! * Output plugins: each update is a `MetricEvent` for the node's relay
 //!   process (`relay`), which runs the plugins; a gauge left unchanged is
 //!   re-sent at most once a second.
@@ -113,7 +114,7 @@ pub struct MetricsConfig {
     pub relay_endpoint: Option<String>,
 }
 
-/// The process's outputs, shared by every metric.
+/// One producer's outputs, shared by its metrics.
 #[derive(Debug)]
 pub struct Exporter {
     prom: Option<Mutex<PromFiles>>,
@@ -654,6 +655,9 @@ pub struct EngineMetrics {
     cache_hit_tokens: Metric,
     /// Per-request latency, with the role's own boundaries.
     time_to_first_token: Metric,
+    prefill_execution_time: Metric,
+    prefill_execution_time_by_new_tokens: Metric,
+    prefill_new_tokens_buckets: Vec<u64>,
     classified_request: [Metric; 3],
     request_time: Metric,
     decode_time: Metric,
@@ -1062,6 +1066,22 @@ impl EngineMetrics {
                 names,
                 TTFT_BUCKETS,
             ),
+            prefill_execution_time: Metric::histogram(
+                exporter,
+                "tokenspeed:prefill_execution_time_seconds",
+                "First prefill forward dispatch to final prompt chunk commit, once per request.",
+                names,
+                TTFT_BUCKETS,
+            ),
+            prefill_execution_time_by_new_tokens: Metric::histogram(
+                exporter,
+                "tokenspeed:prefill_execution_time_by_new_tokens_seconds",
+                "First prefill forward dispatch to final prompt chunk commit, bucketed by \
+                 uncached prompt tokens (prompt_tokens - cached_tokens).",
+                &["model_name", "app_key", "dp_rank", "new_tokens_bucket"],
+                TTFT_BUCKETS,
+            ),
+            prefill_new_tokens_buckets: Vec::new(),
             request_time: Metric::histogram(
                 exporter,
                 "tokenspeed:request_time_seconds",
@@ -1143,37 +1163,67 @@ impl EngineMetrics {
                 names,
             ),
             prefix_host_gain_tokens: Metric::counter(
-                exporter, "tokenspeed:prefix_host_gain_tokens",
-                "Additional resumable tokens supplied by Host over the same probe's Device-only route.", names,
+                exporter,
+                "tokenspeed:prefix_host_gain_tokens",
+                "Additional resumable tokens supplied by Host over the same probe's Device-only route.",
+                names,
             ),
             prefix_unresumable_kv_tokens: Metric::counter(
-                exporter, "tokenspeed:prefix_unresumable_kv_tokens",
-                "Matched KV tokens beyond the usable recovery point; not historical missed tokens.", names,
+                exporter,
+                "tokenspeed:prefix_unresumable_kv_tokens",
+                "Matched KV tokens beyond the usable recovery point; not historical missed tokens.",
+                names,
             ),
             gds_outcomes: Metric::counter(
-                exporter, "tokenspeed:gds_outcomes", "Committed GDS placement and retention outcomes by kind.",
+                exporter,
+                "tokenspeed:gds_outcomes",
+                "Committed GDS placement and retention outcomes by kind.",
                 &["model_name", "app_key", "dp_rank", "outcome"],
             ),
             gds_watermark: Metric::gauge(
-                exporter, "tokenspeed:gds_watermark", "Device GDS normal-eviction watermark.", names,
+                exporter,
+                "tokenspeed:gds_watermark",
+                "Device GDS normal-eviction watermark.",
+                names,
             ),
-            gds_host_watermark: Metric::gauge(exporter, "tokenspeed:gds_host_watermark", "Host pressure logical GDS watermark.", names),
+            gds_host_watermark: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_host_watermark",
+                "Host pressure logical GDS watermark.",
+                names,
+            ),
             exported_gds: GdsStats::default(),
-            cache_releases: Metric::counter(exporter, "tokenspeed:cache_releases",
+            cache_releases: Metric::counter(
+                exporter,
+                "tokenspeed:cache_releases",
                 "Actual physical pool releases, including request and transfer teardown.",
-                &["model_name", "app_key", "dp_rank", "tier", "group", "unit"]),
+                &["model_name", "app_key", "dp_rank", "tier", "group", "unit"],
+            ),
             exported_cache_releases: Vec::new(),
-            checkpoint_events: Metric::counter(exporter, "tokenspeed:checkpoint_events",
+            checkpoint_events: Metric::counter(
+                exporter,
+                "tokenspeed:checkpoint_events",
                 "In-forward checkpoint production lifecycle events, independent of eviction policy.",
-                &["model_name", "app_key", "dp_rank", "event"]),
-            gds_recovery_units: Metric::gauge(exporter, "tokenspeed:gds_recovery_units",
+                &["model_name", "app_key", "dp_rank", "event"],
+            ),
+            gds_recovery_units: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_recovery_units",
                 "Recovery availability; device_ready is a subset of ready.",
-                &["model_name", "app_key", "dp_rank", "state"]),
-            gds_dependency_metadata: Metric::gauge(exporter, "tokenspeed:gds_dependency_metadata",
+                &["model_name", "app_key", "dp_rank", "state"],
+            ),
+            gds_dependency_metadata: Metric::gauge(
+                exporter,
+                "tokenspeed:gds_dependency_metadata",
                 "Resident recovery dependency metadata entries.",
-                &["model_name", "app_key", "dp_rank", "kind"]),
-            gds_plan_seconds: Metric::counter(exporter, "tokenspeed:gds_plan_seconds",
-                "CPU wall time spent selecting committed GDS plans; excludes failed attempts.", names),
+                &["model_name", "app_key", "dp_rank", "kind"],
+            ),
+            gds_plan_seconds: Metric::counter(
+                exporter,
+                "tokenspeed:gds_plan_seconds",
+                "CPU wall time spent selecting committed GDS plans; excludes failed attempts.",
+                names,
+            ),
             exported_compiles: 0,
             exported_compile_seconds: 0.0,
         }
@@ -1433,10 +1483,50 @@ impl EngineMetrics {
         }
     }
 
+    /// Configure positive `new_tokens` upper bounds (`<= bound`, plus `> max`)
+    /// for `tokenspeed:prefill_execution_time_by_new_tokens_seconds`.
+    pub fn with_prefill_execution_time_new_tokens_buckets(mut self, mut buckets: Vec<u64>) -> Self {
+        assert!(
+            buckets.iter().all(|&bound| bound > 0),
+            "prefill execution time new_tokens bucket bounds must be positive"
+        );
+        buckets.sort_unstable();
+        buckets.dedup();
+        self.prefill_new_tokens_buckets = buckets;
+        self
+    }
+
     /// One request's time to its first token on this role.
     pub fn observe_time_to_first_token(&self, seconds: f64) {
         if seconds >= 0.0 && seconds.is_finite() {
             self.time_to_first_token.observe(&self.labels(), seconds);
+        }
+    }
+
+    /// One request's pure prefill execution time (first dispatch to final
+    /// prompt chunk commit), plus its configured `new_tokens` bucket when set.
+    pub fn observe_prefill_execution_time(&self, seconds: f64, new_tokens: u64) {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return;
+        }
+        self.prefill_execution_time.observe(&self.labels(), seconds);
+        if let Some(&max_bound) = self.prefill_new_tokens_buckets.last() {
+            let bucket = match self
+                .prefill_new_tokens_buckets
+                .iter()
+                .find(|&&bound| new_tokens <= bound)
+            {
+                Some(&bound) => format!("le_{bound}"),
+                None => format!("gt_{max_bound}"),
+            };
+            let labels = [
+                &self.labels[0][..],
+                &self.labels[1][..],
+                &self.labels[2][..],
+                &bucket,
+            ];
+            self.prefill_execution_time_by_new_tokens
+                .observe(&labels, seconds);
         }
     }
 
@@ -1833,14 +1923,19 @@ impl KvTransferMetrics {
         Self {
             labels: [model_name.to_owned(), app_key.to_owned()],
             handoffs: Metric::counter(
-                exporter, "tokenspeed:kv_handoffs",
+                exporter,
+                "tokenspeed:kv_handoffs",
                 "Registered prefill rooms reaching a replica-agreed terminal state, once per request.",
                 &["model_name", "app_key", "outcome"],
             ),
-            prefill_handoff: handoff_duration("tokenspeed:prefill_kv_handoff_seconds",
-                "Final prompt handoff on prefill to replica-agreed successful transfer retirement."),
-            decode_wait: handoff_duration("tokenspeed:decode_kv_wait_seconds",
-                "Decode landing manifest submission to replica-agreed complete KV arrival."),
+            prefill_handoff: handoff_duration(
+                "tokenspeed:prefill_kv_handoff_seconds",
+                "Final prompt handoff on prefill to replica-agreed successful transfer retirement.",
+            ),
+            decode_wait: handoff_duration(
+                "tokenspeed:decode_kv_wait_seconds",
+                "Decode landing manifest submission to replica-agreed complete KV arrival.",
+            ),
             latency: Metric::histogram(
                 exporter,
                 "tokenspeed:kv_transfer_latency_seconds",
@@ -2373,6 +2468,8 @@ pub struct DiskExecutorStats {
     pub write_bytes: f64,
     /// Jobs that failed, cumulative.
     pub failed_jobs: f64,
+    /// Bytes copied through bounce buffers, cumulative.
+    pub actual_bounce_io_bytes_total: f64,
 }
 
 /// Each Disk executor job's time on this rank, with the L3 metrics' labels.
@@ -2421,6 +2518,7 @@ pub struct DiskMetrics {
     io_bytes: Metric,
     queued_bytes: Metric,
     failed_jobs: Metric,
+    bounce_bytes: Metric,
     /// Counter totals already exported, by counter and extra labels.
     exported: HashMap<(&'static str, Vec<String>), f64>,
 }
@@ -2491,6 +2589,12 @@ impl DiskMetrics {
                 "Executor jobs that failed on this rank.",
                 &L3_LABELS,
             ),
+            bounce_bytes: Metric::counter(
+                exporter,
+                "tokenspeed:disk_actual_bounce_io_bytes",
+                "Bytes this rank copied between caller memory and bounce buffers.",
+                &L3_LABELS,
+            ),
             exported: HashMap::new(),
         }
     }
@@ -2510,13 +2614,16 @@ impl DiskMetrics {
 
     /// Export a cumulative counter's growth since its last export.
     fn increment(&mut self, counter: &'static str, value: f64, extra: &[&str]) {
+        let first_export =
+            counter == "bounce_bytes" && !self.exported.contains_key(&(counter, Vec::new()));
         let delta = counter_growth(&mut self.exported, counter, value, extra);
-        if delta > 0.0 {
+        if delta > 0.0 || first_export {
             let metric = match counter {
                 "blocks" => &self.blocks,
                 "expirations" => &self.expirations,
                 "io_bytes" => &self.io_bytes,
                 "failed_jobs" => &self.failed_jobs,
+                "bounce_bytes" => &self.bounce_bytes,
                 _ => unreachable!("a Disk counter"),
             };
             metric.inc(&self.label_values(extra), delta);
@@ -2550,6 +2657,7 @@ impl DiskMetrics {
         self.increment("io_bytes", io.read_bytes, &["read"]);
         self.increment("io_bytes", io.write_bytes, &["write"]);
         self.increment("failed_jobs", io.failed_jobs, &[]);
+        self.increment("bounce_bytes", io.actual_bounce_io_bytes_total, &[]);
         for (state, value) in [
             ("queued_read", io.queued_read_bytes),
             ("queued_write", io.queued_write_bytes),

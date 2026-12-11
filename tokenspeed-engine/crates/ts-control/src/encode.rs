@@ -109,6 +109,13 @@ pub trait EncodeDataPlane {
     /// call: each one's rows, or why it failed.
     #[allow(clippy::type_complexity)]
     fn encoded(&mut self) -> Result<Vec<(u64, Result<EncodedRows, String>)>, DataPlaneError>;
+
+    /// Read the completed HTTP RVQ send slot into owned host bytes.
+    fn rvq_bytes(&mut self, _slot: usize, _nbytes: usize) -> Result<Bytes, DataPlaneError> {
+        Err(DataPlaneError(
+            "the encode data plane does not expose HTTP RVQ bytes".into(),
+        ))
+    }
 }
 
 /// Where the first rank takes the frontend's requests from.
@@ -748,6 +755,18 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             }
             match outcome {
                 Ok(rows) => {
+                    let rvq_bytes = if self.sender.wants_rvq_bytes() {
+                        match self.data_plane.rvq_bytes(slot, rows.nbytes as usize) {
+                            Ok(bytes) => Some(bytes),
+                            Err(error) => {
+                                self.free_slot(admission);
+                                self.sender.fail(request.room, &error.to_string());
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     self.sending.insert(request.room, admission);
                     self.sender.send(EmbeddingChunk {
                         room: request.room,
@@ -763,6 +782,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         },
                         deepstack_width: rows.deepstack_width,
                         deepstack_nbytes: rows.deepstack_nbytes,
+                        rvq_bytes,
                     });
                 }
                 Err(reason) => {
@@ -794,6 +814,12 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
 
 #[cfg(test)]
 mod tests {
+    mod prometheus_test {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/prometheus.rs"
+        ));
+    }
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
@@ -1522,7 +1548,6 @@ mod tests {
     }
     #[test]
     fn queue_time_excludes_data_plane_admission_but_request_time_includes_it() {
-        use std::process::Command;
         use ts_metrics::{EncoderMetrics, EngineLabels, Exporter, MetricsConfig};
 
         let directory = std::env::temp_dir().join(format!(
@@ -1553,22 +1578,7 @@ mod tests {
         ranks[0].encode.metrics = Some(metrics);
         run(&mut ranks, 5);
 
-        let output = Command::new(
-            std::env::var("TS_TEST_PYTHON").unwrap_or_else(|_| "python3".to_owned()),
-        )
-        .arg("-c")
-        .arg(
-            "import json,sys; from prometheus_client import CollectorRegistry,multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r,path=sys.argv[1]); print(json.dumps({s.name:s.value for m in r.collect() for s in m.samples}))",
-        )
-        .arg(&directory)
-        .output()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let values: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let values = prometheus_test::values(&directory);
         let queue_time = values["tokenspeed:encoder_queue_time_seconds_sum"]
             .as_f64()
             .unwrap();
@@ -1588,7 +1598,6 @@ mod tests {
 
     #[test]
     fn encoder_metrics_count_items_once_and_keep_transfer_failures_separate() {
-        use std::process::Command;
         use ts_metrics::{EncoderMetrics, EngineLabels, Exporter, MetricsConfig};
 
         let directory = std::env::temp_dir().join(format!(
@@ -1634,22 +1643,7 @@ mod tests {
         ranks[0].encode.metrics = Some(metrics);
         run(&mut ranks, 30);
 
-        let output = Command::new(
-            std::env::var("TS_TEST_PYTHON").unwrap_or_else(|_| "python3".to_owned()),
-        )
-        .arg("-c")
-        .arg(
-            "import json,sys; from prometheus_client import CollectorRegistry,multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r,path=sys.argv[1]); print(json.dumps({s.name:s.value for m in r.collect() for s in m.samples}))",
-        )
-        .arg(&directory)
-        .output()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let values: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let values = prometheus_test::values(&directory);
         for (name, expected) in [
             ("requests_total", 6.0),
             ("invalid_requests_total", 2.0),
@@ -1683,7 +1677,6 @@ mod tests {
 
     #[test]
     fn encode_metrics_count_items_and_separate_transfer_failures() {
-        use std::process::Command;
         use ts_metrics::{EncoderMetrics, EngineLabels, Exporter, MetricsConfig};
 
         let directory = std::env::temp_dir().join(format!(
@@ -1723,22 +1716,7 @@ mod tests {
         let mut ranks = ranks(8, &[0, 2], rounds);
         ranks[0].encode.metrics = Some(metrics);
         run(&mut ranks, 30);
-        let output = Command::new(
-            std::env::var("TS_TEST_PYTHON").unwrap_or_else(|_| "python3".to_owned()),
-        )
-        .arg("-c")
-        .arg(
-            "import json,sys; from prometheus_client import CollectorRegistry,multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r,path=sys.argv[1]); print(json.dumps({s.name:s.value for m in r.collect() for s in m.samples}))",
-        )
-        .arg(&directory)
-        .output()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let values: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let values = prometheus_test::values(&directory);
         for (name, expected) in [
             ("requests_total", 6.0),
             ("invalid_requests_total", 2.0),

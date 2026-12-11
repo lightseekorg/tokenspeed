@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from functools import cached_property
+from typing import ClassVar
 
 import torch
 from typing_extensions import override
@@ -31,6 +32,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
     STATE_LAYER_TYPES,
 )
+from tokenspeed.runtime.utils.env import envs
 
 _QWEN_GDN_PREFIX_GRANULARITY = 128
 
@@ -38,29 +40,22 @@ _QWEN_GDN_PREFIX_GRANULARITY = 128
 class QwenGDNRecipe(CacheRecipe):
     """Qwen3.5 full attention interleaved with GDN state, sharing one cache arena.
 
-    Every group's page spans the whole parent block, so a parent is only fully
-    used when all groups fill the same segments. Segment ``unit.i`` holds one
-    SSM state or one K or V field of an attention layer. The attention layers
-    form one KV group, the full-history group drafters write through; its
-    ``n`` layers span ``2 * n`` segments, K and V of one layer adjacent. The
-    state layers are dealt round-robin into as few groups as hold them at that
-    many SSM states each, so a state block carries no attention planes. Their
-    conv windows pack into the segments the states leave free, so a KV page
-    carries no state planes either; only when the states fill every segment
-    does each conv window take a plane of its own, which the KV group skips.
-
-    Draft layers are attention layers of the one big model. One whose fields
-    are a target attention layer's K and V byte for byte takes segments the
-    state layers fill too; any other (wider, another dtype, MXFP8 scales)
-    pads the state groups by its own planes.
+    The full-history group includes the independent MTP layers. State layers
+    are distributed round-robin across the existing checkpoint groups.
+    Their fields and the K/V fields share a FlatKV plane in each stage by default.
     """
 
     family = "qwen_gdn"
     uses_paged_state_verify = True
+    flat_kv_capable: ClassVar[bool] = True
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        if self.attn_config.kv_cache_mxfp8:
+        self._uses_flat_kv: bool = (
+            self.flat_kv_capable and envs.TOKENSPEED_QWEN_FLAT_KV.get()
+        )
+        self._retained_replay_bytes: int | None = None
+        if self.attn_config.kv_cache_mxfp8 and not self.uses_flat_kv:
             raise RuntimeError(
                 "Qwen cache buffer does not yet support the MXFP8 interleaved "
                 "scale layout"
@@ -74,6 +69,17 @@ class QwenGDNRecipe(CacheRecipe):
         # rather than as a side effect of sizing the workspace.
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
+        if linear_attn.history_capacity is not None:
+            if not self.replay_ssm:
+                raise ValueError(
+                    "retained GDN history requires supported ReplaySSM verification"
+                )
+            self._retained_replay_bytes = self._replay_payload_bytes()
+
+    @property
+    @override
+    def uses_flat_kv(self) -> bool:
+        return self._uses_flat_kv
 
     # ---- layer vocabulary ----
 
@@ -103,11 +109,13 @@ class QwenGDNRecipe(CacheRecipe):
 
     @cached_property
     def _num_segments(self) -> int:
-        """K/V segments of the KV group, a draft layer's included when it shares them."""
+        """Count the K/V segments available for GDN checkpoints."""
         num_kv = len(self.target_layer_types) - self._num_state_layers
         if num_kv == 0:
             raise ValueError("Qwen3.5 cache requires at least one full-attention layer")
-        if self.num_draft_layers and self._draft_shares_segments:
+        # FlatKV packs every draft in the shared plane. Count its layers at
+        # every attention TP size so P/D peers agree on the checkpoint groups.
+        if self.num_draft_layers and (self.uses_flat_kv or self._draft_shares_segments):
             num_kv += self.num_draft_layers
         return 2 * num_kv
 
@@ -369,7 +377,10 @@ class QwenGDNRecipe(CacheRecipe):
             if field.field_id.endswith(self._verify_workspace_field_suffixes())
         )
         if self.replay_ssm:
-            return staged + self._replay_payload_bytes() + self._tree_state_bytes()
+            replay_bytes = self._retained_replay_bytes
+            if replay_bytes is None:
+                replay_bytes = self._replay_payload_bytes()
+            return staged + replay_bytes + self._tree_state_bytes()
         return staged
 
     def _verify_workspace_field_suffixes(self) -> tuple[str, ...]:
@@ -410,6 +421,8 @@ class QwenGDNRecipe(CacheRecipe):
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
         verify_width = int(self.server_args.speculative_num_draft_tokens)
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        history_capacity = linear_attn.history_capacity
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
@@ -440,7 +453,6 @@ class QwenGDNRecipe(CacheRecipe):
                 capacity=self.attn_config.max_bs,
                 slot_count=slot_count,
             )
-            history_capacity = self.server_args.gdn_history_capacity
             if history_capacity is not None:
                 if not gdn_retained_replay_supported(
                     self.attn_config.dtype, state_dtype=dtype, verify_width=verify_width
@@ -459,4 +471,12 @@ class QwenGDNRecipe(CacheRecipe):
                 self.attn_config.dtype, geometry=geometry, state_dtype=dtype
             ):
                 return 2 * payload + parameters + metadata
+        if history_capacity is not None:
+            if not self.server_args.enable_deferred_gdn_state:
+                raise ValueError(
+                    "GDN retained history requires --enable-deferred-gdn-state"
+                )
+            raise ValueError(
+                "GDN history requires a supported deferred replay configuration"
+            )
         return payload + parameters

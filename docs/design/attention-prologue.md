@@ -19,6 +19,9 @@ MLA prologue entry completes its activation-dtype tail and writes latent KV
 directly in one row-parallel launch, without an intermediate key tensor.
 DSA decode can complete the same tail and KV write in its fused index-K
 write/query-packing launch, leaving the prepared FP8 prefix untouched.
+When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
+keeps the MLA prologue on the main stream to overlap with the forked top-k
+rather than folding it into the index-K write.
 
 ## One entry per attention shape
 
@@ -178,6 +181,10 @@ per activation).
 In the fused solutions the steps compute in fp32. Outputs normally round once.
 For FP4 caches the Triton prologue preserves activation rounding after Q/K
 normalization and RoPE before packing the cache or casting the query.
+On gfx950, native FP16 cache and query outputs use direct FP16 rounding for
+rotation and, when requested, pre-rotation normalization, matching the standalone
+RoPE and `qk_rmsnorm` kernels at halfway cases. This correction is verified on
+gfx950; the standalone rounding behavior on gfx12 has not been verified.
 Relative head steps are `rel_mha_head_norms`'
 numerics: each clipped or normalized head rounds once, the relative logits are
 the matmul of the stored clipped heads, and the cache rows are the rounded
@@ -208,6 +215,10 @@ head's statistic in the per-head norm kernel's order and rounds the normalized
 heads before rotating, so the two produce the same bytes. An override naming
 another fails rather than drop that rounding point. Norm-module pairs keep their current
 selection, and models still never normalize heads themselves.
+
+With bitwise numerics, the regular Triton kernel keeps its decode tile for
+fused QK norm that rounds after rotation. Materialized and FP4 norms already
+use a fixed reduction order.
 
 Solutions that round once produce the same bytes wherever two serve a request.
 Tests compare them byte for byte. The CUDA and Triton `embedding.rope`
@@ -572,13 +583,17 @@ release remains explicit after graph teardown; PyTorch buffers follow owner
 lifetime and are reused across layers.
 
 Token-local Prefill uses complete projections for each rank's query rows.
-A Prefill-only replica loads these weights directly. A unified replica serving
-TP/KVP Decode keeps the local Decode weights and gathers the Prefill views
-after each weight load. It gathers QB, KC and VC along the head dimension
+A Prefill-only replica loads these weights directly. A unified replica with
+head-sharded Decode keeps the local Decode weights and gathers the Prefill views
+after each weight load. It gathers Q-B, KC and VC along the head dimension
 and O along its input dimension. Later loads refresh the same buffers for graph
-replay. A Decode-only replica needs only the local weights. Local KVP1 Decode
-requires TP1 projections. With KVP1, a TP4 Prefill group replicates KV on
-each rank.
+replay. A Decode-only replica needs only the local weights.
+
+The built-in KVP1 Decode backend consumes all query heads and requires TP1
+projections. A model whose KVP1 backend consumes local query heads can set
+`supports_local_decode_head_shards = True` to shard Q-B, KV-B and O across
+attention TP ranks holding the same query rows. Each rank keeps a full copy
+of the KV cache, and the attention TP group reduces the partial O outputs once.
 
 NoPE native DSA Decode writes the prepared latent directly with `latent_store`;
 its Q is already complete. Prefill defers the owner-local KV write to the shared
@@ -701,9 +716,10 @@ write slots at fixed addresses. The encoder also refreshes global write slots
 and compressor coordinates. Padding has no cache slots, but projecting a padded
 bucket can change the rounding of the compressor's FP32 reduction. The old SWA
 prefix can outgrow the token bucket, so a device descriptor supplies the current
-slot and workspace addresses. During capture the eager break uploads it
-synchronously from pageable memory to avoid a pinned-allocator event query in
-the next graph segment. Replay uploads it asynchronously from pinned memory.
+slot and workspace addresses. During capture the eager breaks upload it, and
+the prefill plan metadata they build, synchronously from pageable memory to
+avoid a pinned-allocator event query in the next graph segment. Replay uploads
+them asynchronously from pinned memory.
 
 Encoder layers snapshot the old SWA prefix before current writes can reuse
 its slots. CED decoder prefill starts its SWA window at the first retained
