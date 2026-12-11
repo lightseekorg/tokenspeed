@@ -1267,8 +1267,8 @@ def _check_shifted_mhc_weights_on_cuda():
             hc_ffn_shifted_weight=None,
         )
         DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
-    if layer.hc_attn_shifted_weight is None:
-        return
+    assert layer.hc_attn_shifted_weight is not None
+    assert layer.hc_ffn_shifted_weight is not None
     buffers = (layer.hc_attn_shifted_weight, layer.hc_ffn_shifted_weight)
     snapshots = [(b, b.data_ptr(), b.cpu()) for b in buffers]
     for _ in range(2):
@@ -1285,8 +1285,10 @@ def _check_shifted_mhc_weights_on_cuda():
 
 
 def test_shifted_mhc_weights_survive_repeated_memory_release():
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
+    if not torch.cuda.is_available() or "gfx950" not in getattr(
+        torch.cuda.get_device_properties(0), "gcnArchName", ""
+    ):
+        pytest.skip("requires the gfx950 shifted mHC kernel")
     _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
 
 
