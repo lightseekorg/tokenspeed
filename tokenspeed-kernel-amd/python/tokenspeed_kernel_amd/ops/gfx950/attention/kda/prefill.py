@@ -1818,11 +1818,16 @@ def _launch_state_walk(
     # while that still fits on the CUs.
     summary_blocks = (value_dim + key_dim, (value_dim + key_dim) // 2)
     unsplit_blocks = (32, 64, value_dim)
+    narrow_tail_geometry = (
+        output.dtype == torch.bfloat16 and heads == 16 and key_dim == value_dim == 128
+    )
 
     if warm_variants:
         entry = torch.empty(1, dtype=torch.float32, device=initial_state.device)
         transfer = torch.empty(1, dtype=torch.bfloat16, device=initial_state.device)
         walks = [(block, False) for block in unsplit_blocks]
+        if narrow_tail_geometry:
+            walks.append((16, False))
         walks += [(block, True) for block in (value_dim // 2, value_dim)]
         for (block, split), stores in itertools.product(walks, (False, True)):
             compile_ahead(
@@ -1885,6 +1890,13 @@ def _launch_state_walk(
         )
 
     if groups == 1:
+        if (
+            narrow_tail_geometry
+            and num_sequences == 1
+            and 8 <= chunks_per_sequence <= 14
+        ):
+            # Two waves per program retain the narrow walk's load vectorization.
+            unsplit_blocks = (16, *unsplit_blocks)
         # The narrowest row block that still keeps every program on its own
         # CU, with a warp per 16 rows.
         block = next(

@@ -3380,6 +3380,10 @@ whose full-width chain would have 16 or more groups walks half-width row
 blocks while a group spans at most 13 chunks, which halves the group count
 and so the serial chain.
 
+The unsplit gfx950 BF16 walk also considers 16 value rows per two-wave
+program for a single sequence with 16 heads and 8 to 14 planned chunks.
+The same CU bound determines whether that width can fill the device.
+
 gfx1250 loads every tile with TDM, picks WMMA layouts whose results feed the
 next product without leaving registers, walks with the `coexec` scheduler
 (which the backend otherwise applies only up to four warps), and prefetches
