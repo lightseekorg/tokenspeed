@@ -57,6 +57,11 @@ def qsa_compressed_field(layer_id: int) -> str:
     return f"layer.{layer_id}.qsa.compressed_key"
 
 
+def qsa_fp8_score_field(layer_id: int) -> str:
+    """FP8 copy of the target index keys used by verify scoring."""
+    return f"layer.{layer_id}.qsa.fp8_score_key"
+
+
 def qsa_rope_position_field(layer_id: int) -> str:
     """Return the cache field id for one QSA recent RoPE position."""
 
@@ -70,6 +75,7 @@ __all__ = [
     "QWEN4_EXP_QSA_RECENT_CACHE_GROUP",
     "QWEN4_EXP_QSA_RECENT_ROWS_PER_PAGE",
     "qsa_compressed_field",
+    "qsa_fp8_score_field",
     "qsa_raw_key_field",
     "qsa_rope_position_field",
     "qwen4_exp_ple_context_field",

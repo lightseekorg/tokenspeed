@@ -48,6 +48,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE,
     QWEN4_EXP_QSA_RECENT_ROWS_PER_PAGE,
     qsa_compressed_field,
+    qsa_fp8_score_field,
     qsa_raw_key_field,
     qsa_rope_position_field,
 )
@@ -263,6 +264,7 @@ class QSAIndexer(nn.Module):
         recent_locs: torch.Tensor,
         pool,
         *,
+        fp8_keys: torch.Tensor | None = None,
         recent_request_limit: int | None = None,
         write_mask: torch.Tensor | None = None,
         draft_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
@@ -297,6 +299,7 @@ class QSAIndexer(nn.Module):
             self.recent_page_size,
             self.compress_ratio,
             self.compressed_token_page_size,
+            fp8_keys=fp8_keys,
             sections=tuple(sections) if sections else None,
             interleaved=bool(getattr(rotary, "mrope_interleaved", False)),
             write_mask=write_mask,
@@ -356,6 +359,7 @@ class QSAIndexer(nn.Module):
         defer_slots: bool,
         live_page_counts: tuple[int, ...] | None,
         backend,
+        fp8_keys: torch.Tensor | None = None,
     ) -> QSASelection:
         """Select logical QSA blocks and prepare their physical slots for attention."""
 
@@ -393,6 +397,7 @@ class QSAIndexer(nn.Module):
             page_size=page_size,
             block_topk=self.block_topk,
             queries_per_request=queries_per_request,
+            fp8_keys=fp8_keys,
             max_partial_bytes=max_partial_bytes,
             path=path,
             max_logits_bytes=max_logits_bytes,
@@ -455,6 +460,7 @@ class QSAIndexer(nn.Module):
             qsa_locs,
             recent_locs,
             pool,
+            fp8_keys=None,
             stage_draft=False,
             stage_verify_buffers=None,
         )
@@ -545,6 +551,13 @@ class QSAIndexer(nn.Module):
             and not backend.is_draft
         )
         is_draft = backend.is_draft
+        fp8_keys = None
+        if not is_draft and envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE.get():
+            field = pool.arena.field(
+                qsa_fp8_score_field(pool._field_layer_id(self.layer_id))
+            )
+            pages, rows, _, dim = field.shape
+            fp8_keys = field.view(pages, 2 * rows, dim)[:, :rows]
         is_draft_first_step = is_draft and ctx.draft_narrowing is not None
         is_draft_decode_step = (
             is_draft and ctx.draft_narrowing is None and ctx.forward_mode.is_decode()
@@ -602,6 +615,7 @@ class QSAIndexer(nn.Module):
             qsa_locs,
             recent_locs,
             pool,
+            fp8_keys=fp8_keys,
             recent_request_limit=ctx.num_extends if is_target_verify else None,
             write_mask=write_mask,
             draft_scratch=draft_scratch if is_draft_decode_step else None,
@@ -625,6 +639,9 @@ class QSAIndexer(nn.Module):
             layout.qsa_page_table,
             layout.full_page_table,
             compressed,
+            fp8_keys=(
+                fp8_keys if is_target_verify and ctx.forward_mode.is_decode() else None
+            ),
             full_page_size=layout.full_kernel_page_size,
             complete_blocks=complete_blocks,
             queries_per_request=layout.queries_per_request,

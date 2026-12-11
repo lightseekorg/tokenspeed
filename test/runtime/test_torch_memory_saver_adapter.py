@@ -957,6 +957,62 @@ def test_retained_gdn_workspace_survives_weights_release():
     _run_with_cuda_memory_saver(_check_retained_gdn_on_cuda, timeout=300)
 
 
+def _check_qsa_fp8_score_pages_on_cuda():
+    from test.runtime.test_flat_kv_cache import _qwen4_exp_recipe
+
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_arena
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        qsa_compressed_field,
+        qsa_fp8_score_field,
+    )
+
+    os.environ["TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE"] = "1"
+    recipe = _qwen4_exp_recipe(
+        flat=True,
+        device="cuda",
+        kv_dtype=torch.bfloat16,
+        state_layers=7,
+        draft_num_kv_heads=1,
+    )
+    arena = create_cache_arena(
+        recipe.setup().spec,
+        device="cuda",
+        enable_memory_saver=True,
+        backup_device_kv=True,
+    )
+    # Atom zero belongs to the first scheduler page at each field's own offset.
+    bf16 = arena.field(qsa_compressed_field(7))[0, :, 0]
+    mirror = arena.field(qsa_fp8_score_field(7))[0].view(-1, 128)[:64]
+    pointers = (bf16.data_ptr(), mirror.data_ptr())
+    saver = arena.memory_saver_adapter
+    for value in (1.25, -2.5, 3.0):
+        bf16.fill_(value)
+        mirror.copy_(bf16)
+        expected = mirror.view(torch.uint8).cpu()
+        torch.cuda.synchronize()
+        saver.pause(tag="kv_cache")
+        saver.pause(tag="weights")
+        try:
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+        finally:
+            saver.resume(tag="weights")
+            saver.resume(tag="kv_cache")
+        assert (bf16.data_ptr(), mirror.data_ptr()) == pointers
+        torch.testing.assert_close(mirror.view(torch.uint8).cpu(), expected)
+        torch.testing.assert_close(bf16.cpu(), torch.full_like(bf16.cpu(), value))
+    torch.cuda.synchronize()
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_qsa_fp8_score_pages_survive_repeated_release():
+    _run_with_cuda_memory_saver(_check_qsa_fp8_score_pages_on_cuda)
+
+
 def _check_qwen_flat_kv_on_cuda():
     """Check restored KV contents and addresses through repeated releases.
 

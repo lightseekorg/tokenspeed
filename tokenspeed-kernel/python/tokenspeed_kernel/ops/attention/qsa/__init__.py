@@ -633,7 +633,8 @@ def qsa_block_scores(
     Args:
         query: Index queries shaped ``[rows, heads, head_dim]`` with a
             contiguous last dimension.
-        key_cache: Compressed keys shaped ``[slots, 1, head_dim]``.
+        key_cache: Dense keys shaped ``[slots, 1, head_dim]``, or E4M3 keys
+            shaped ``[pages, page_size, head_dim]`` with a strided page axis.
         page_table: Compressed-cache page ids shaped ``[requests, pages]``.
         request_indices: Owning request per query row.
         complete_blocks: Fully compressed block count per row.
@@ -1047,12 +1048,15 @@ def qwen4_exp_qsa_block_topk(
     enable_pdl: bool,
     solution: str | None,
     override: str | None,
+    fp8_keys: torch.Tensor | None = None,
     live_page_counts: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Select the highest-scoring compressed blocks through kernel selection.
 
     Args:
         query: Query tensor shaped ``[rows, heads, head_dim]``.
+        fp8_keys: Optional E4M3 score keys shaped ``[pages, page_size, head_dim]``
+            using the same atom IDs. Only the logits path reads them.
         key_cache: Flattened compressed keys shaped ``[slots, 1, head_dim]``.
         page_table: Physical compressed-cache pages shaped ``[requests, pages]``
             with contiguous columns; holes and padding are zero.
@@ -1179,7 +1183,7 @@ def qwen4_exp_qsa_block_topk(
     if path == "logits":
         scores = qsa_block_scores(
             query,
-            key_cache,
+            key_cache if fp8_keys is None else fp8_keys,
             page_table,
             request_indices,
             complete_blocks,
