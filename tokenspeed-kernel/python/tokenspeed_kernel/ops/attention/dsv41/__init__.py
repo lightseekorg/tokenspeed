@@ -922,8 +922,10 @@ def selected_prefill_attention_rope(
     """Prefill selected_attention between rope_inplace on q and on out.
 
     A kernel that rotates q in its prologue and the output in its epilogue is
-    used when one serves the shape. Otherwise the three ops run back to back,
-    and the first rotates q's tail in place.
+    used when one serves the shape. Otherwise the fallback runs, back to back,
+    rope_inplace on q if query_cos_sin is given, selected_attention, and
+    rope_inplace on the output if out_cos_sin is given. With neither table it
+    is just selected_attention. The fallback rotates q's tail in place.
 
     Args:
         q: BF16 [T, H, 512] query. With query_cos_sin its RoPE tail is not yet

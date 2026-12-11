@@ -226,6 +226,27 @@ if current_platform().is_amd:
         """Workspace prefill attention with both RoPEs in the gfx950 kernel.
 
         Returns None, writing nothing, for shapes the kernel does not fuse.
+
+        Args:
+            q: BF16 [T, H, 512] query. With query_cos_sin its RoPE tail is not
+                yet rotated; the kernel leaves q unchanged.
+            swa_cache: Unused; the selected rows are in prefill_kv.
+            global_cache: Unused; the selected rows are in prefill_kv.
+            attn_sink: Attention sink logits, at least H values.
+            softmax_scale: Attention softmax scale factor.
+            out: Optional contiguous BF16 [T, H, 512] output buffer, or None.
+            query_chunk_size: Unused; the kernel handles every row at once.
+            prefill_kv: Contiguous BF16 [rows, 1, 512] workspace.
+            prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
+            positions: Integer [T] token positions into the tables; -1 pads.
+            query_cos_sin: Optional FP32 [positions, 64] table that rotates
+                q's tail before the attention, or None.
+            out_cos_sin: Optional FP32 [positions, 64] table with inverse
+                sine signs that rotates the output's tail, or None.
+
+        Returns:
+            The BF16 [T, H, 512] output (out when given), or None when the
+            kernel does not serve the inputs.
         """
         if (
             q.shape[0] == 0
