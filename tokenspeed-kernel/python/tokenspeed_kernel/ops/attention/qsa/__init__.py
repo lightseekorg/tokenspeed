@@ -181,6 +181,15 @@ def select_qsa_sparse_attention_kernel(
             q, k_cache, v_cache, k_scale, v_scale, sparse_metadata, scale=scale
         ),
         "unscaled_kv": not fp4_kv and k_scale is None and v_scale is None,
+        "kv_aligned_16": all(
+            cache.stride(-1) == 1
+            and cache.data_ptr() % 16 == 0
+            and all(
+                stride * cache.element_size() % 16 == 0
+                for stride in cache.stride()[:-1]
+            )
+            for cache in (k_cache, v_cache)
+        ),
         "supported_tma_gather_layout": supported_tma_gather_layout,
         "supported_fp8_prefill_layout": not fp4_kv
         and max_seqlen_q is None
@@ -283,6 +292,8 @@ def qsa_sparse_attention(
     GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
     SM100/SM103 D256 FP4 KV uses PrimTS with compatible logical metadata and
     cache strides. The portable Triton kernel reads FP4 KV over physical slots.
+    PPU uses the SDK's FlashAttention QSA for supported 256-wide heads. Its
+    FP8-cache path also rounds Q to E4M3FN with unit scale.
     Selection preserves prefill versus decode before adapting ragged inputs to
     independent one-token query rows.
     """
@@ -1250,6 +1261,7 @@ import tokenspeed_kernel.ops.attention.qsa.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.flashinfer_sparse  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.qsa.ppu  # noqa: E402,F401
 
 # isort: on
 
