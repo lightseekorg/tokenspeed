@@ -2484,7 +2484,7 @@ runs QK on it from registers (16x16x32 BF16 MFMA). Q and K share one
 permutation of the head dims, so the loaded bytes are already the QK operand.
 The chunk also goes to LDS, from which each wave reads V for its 128 head dims.
 Invalid rows read a per-device zero row instead of their slot. Slots are
-prefetched two tiles ahead and rows one tile ahead. Zero query heads (the
+prefetched two tiles ahead and rows one tile ahead. Zero-query heads (the
 64/128-head padding of other layouts) run the same path: their scores are all
 zero.
 
