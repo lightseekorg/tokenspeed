@@ -818,6 +818,11 @@ def _create_attn_config(
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
         )
+    if _resolve_attn_side(model_config, requested_backend=None).is_qsa:
+        from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
+
+        qsa = QSAConfig.generate(server_args, model_config, is_draft)
+        config = dataclasses.replace(config, components=config.components + (qsa,))
     return config
 
 

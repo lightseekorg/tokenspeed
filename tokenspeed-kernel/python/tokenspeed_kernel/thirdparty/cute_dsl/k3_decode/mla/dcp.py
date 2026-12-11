@@ -62,9 +62,11 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import architecture, fake
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    architecture,
+    fake,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     add_rn,
     alloc,
     asm,
@@ -83,7 +85,11 @@ from ..common.primitives import (
     unpack_bf16,
     zeros,
 )
-from .value import LATENT, VALUE, triton_sigmoid
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.value import (
+    LATENT,
+    VALUE,
+    triton_sigmoid,
+)
 
 LSE_SENT = 0xFFFFFFFF  # a NaN no sender stores
 PAIR_SENT = 0x80000000  # BF16 pair (+0, -0); sent pairs have no negative zero

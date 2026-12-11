@@ -14,10 +14,15 @@ import cutlass as c
 import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import check_residency, fake, stream, tensor_maps, to_cute
-from ..common.policy import batch_table
-from .experts import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    check_residency,
+    fake,
+    stream,
+    tensor_maps,
+    to_cute,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.policy import batch_table
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts import (
     LIST_WORDS,
     PREFETCH_ROWS,
     WIDE_ROWS,

@@ -51,6 +51,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes
+from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
     fp8_projection,
@@ -389,10 +390,14 @@ class _Backend:
         key_rows=None,
         fp8_out=None,
         prefill_query_rope_cache=None,
+        query_rope_cache=None,
     ):
         assert prefill_query_rope_cache is None
         assert key_rows is None
         assert fp8_out is None
+        if query_rope_cache is not None:
+            # The layer deferred the query RoPE to the attention.
+            dsv41.rope_inplace(q, positions, query_rope_cache, None)
         self.calls.append(
             (
                 layer_id,
@@ -1768,6 +1773,8 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
         monokernel=None,
         hc_attn_packed_weight=None,
         hc_ffn_packed_weight=None,
+        hc_attn_shifted_weight=None,
+        hc_ffn_shifted_weight=None,
         ced_decoder_start=0 if kept is not None else 20,
         norm_eps=1e-20,
         hc_eps=1e-6,
@@ -2140,6 +2147,8 @@ def test_eager_hc_fork_leaves_no_residual_pending_free(monkeypatch):
             monokernel=None,
             hc_attn_packed_weight=None,
             hc_ffn_packed_weight=None,
+            hc_attn_shifted_weight=None,
+            hc_ffn_shifted_weight=None,
             ced_decoder_start=20,
             norm_eps=1e-6,
             hc_eps=1e-6,

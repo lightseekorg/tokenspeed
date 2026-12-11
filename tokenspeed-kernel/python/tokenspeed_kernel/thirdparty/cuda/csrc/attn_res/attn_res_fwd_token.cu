@@ -1318,14 +1318,34 @@ __device__ __forceinline__ uint4 pair_tail(const uint2& mine) {
   return make_uint4(mine.x, mine.y, upper_x, upper_y);
 }
 
+// The time, in %globaltimer nanoseconds, past which a row junction's waits trap.
+__device__ __forceinline__ unsigned long long deadline_after(unsigned long long timeout_ns) {
+  unsigned long long now;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  return now + timeout_ns;
+}
+
+// Traps once %globaltimer passes ``deadline``, reading it every 256th failed poll: a read per poll slowed the barrier.
+__device__ __forceinline__ void trap_past(unsigned long long deadline, unsigned& polls) {
+  if ((++polls & 255) != 0) return;
+  unsigned long long now;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  if (now > deadline) asm volatile("trap;");
+}
+
+// The barriers of a launch that waits for no window, and of the row gather, wait without a bound.
+constexpr unsigned long long NO_DEADLINE = ~0ull;
+
 // Pairs this CTA with the same CTA of every rank, as the multimem all-reduce's barrier; RELEASE publishes its stores.
 template <bool RELEASE>
-__device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_peers, int rank) {
+__device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_peers, int rank,
+                                             unsigned long long deadline) {
   if (threadIdx.x < JUNCTION_RANKS) {
     const long long first = static_cast<long long>(blockIdx.x) * JUNCTION_RANKS;
     const long long send = flag_peers[threadIdx.x] + (first + rank) * 4;
     const long long wait = flag_peers[rank] + (first + threadIdx.x) * 4;
     uint32_t old = 1;
+    unsigned polls = 0;
     while (old != 0) {
       if constexpr (RELEASE) {
         asm volatile("atom.release.sys.global.cas.b32 %0, [%1], 0, 1;"
@@ -1338,6 +1358,7 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
                      : "l"(send)
                      : "memory");
       }
+      if (old != 0) trap_past(deadline, polls);
     }
     while (old != 1) {
       if constexpr (RELEASE) {
@@ -1351,18 +1372,39 @@ __device__ __forceinline__ void rank_barrier(const long long* __restrict__ flag_
                      : "l"(wait)
                      : "memory");
       }
+      if (old != 1) trap_past(deadline, polls);
     }
   }
 }
 
 // Peers read these stores at their own addresses, aliases of the ones stored to: fence the alias proxy first.
-__device__ __forceinline__ void release_to_ranks(const long long* __restrict__ flag_peers, int rank) {
+__device__ __forceinline__ void release_to_ranks(const long long* __restrict__ flag_peers, int rank,
+                                                 unsigned long long deadline) {
   asm volatile("fence.proxy.alias;" ::: "memory");
   __syncthreads();
-  rank_barrier<true>(flag_peers, rank);
+  rank_barrier<true>(flag_peers, rank, deadline);
+}
+
+// Waits until every rank has signalled ``window`` of its partial with this round's ``round``; traps past ``deadline``.
+__device__ __forceinline__ void wait_window(const unsigned long long* __restrict__ ready, int window,
+                                            unsigned long long round, unsigned long long deadline) {
+  if (threadIdx.x < JUNCTION_RANKS) {
+    const long long slot =
+        reinterpret_cast<long long>(ready) + (static_cast<long long>(window) * JUNCTION_RANKS + threadIdx.x) * 8;
+    unsigned long long seen = 0;
+    unsigned polls = 0;
+    asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(seen) : "l"(slot) : "memory");
+    while (seen != round) {
+      trap_past(deadline, polls);
+      __nanosleep(64);
+      asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(seen) : "l"(slot) : "memory");
+    }
+  }
+  __syncthreads();
 }
 
 // In-switch sums of a staged partial's rows [first_row, first_row + rows), their CLUSTER = 1 mix, multicast to every rank.
+// With ``ready``, a row of window ``row / window_rows`` waits for every rank's signal of that window in this round.
 template <int N, bool HAS_DELTA>
 __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kernel(
     long long partial_multicast, long long hidden_multicast,
@@ -1370,7 +1412,9 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
     int first_row, int rows, const bf16_t* __restrict__ block_res, bf16_t* __restrict__ layer_res,
     const bf16_t* __restrict__ res_w, const bf16_t* __restrict__ rms_w, int block_stride_m,
     int block_stride_r, float rms_eps, const bf16_t* __restrict__ output_norm_weight,
-    float output_norm_eps) {
+    float output_norm_eps, const unsigned long long* __restrict__ ready,
+    const unsigned long long* __restrict__ round,
+    int window_rows, int windows, unsigned long long timeout_ns) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
   static_assert(N >= 1 && N <= 12);
   constexpr int THREADS = JUNCTION_THREADS;
@@ -1434,18 +1478,26 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
   };
 
   const bool even_lane = (lane & 1) == 0;
+  // One deadline bounds a windowed launch's barriers and window waits together.
+  const unsigned long long deadline = ready != nullptr ? deadline_after(timeout_ns) : NO_DEADLINE;
   arm();
   cudaTriggerProgrammaticLaunchCompletion();
   // The local sources load while the ranks meet.
   if (static_cast<int>(blockIdx.x) < rows) stage(blockIdx.x);
-  rank_barrier<false>(flag_peers, rank);
+  rank_barrier<false>(flag_peers, rank, deadline);
   __syncthreads();
 
+  int waited = -1;
+  // The round the producer stream opened before this launch's start; only its signals count.
+  const unsigned long long current = ready != nullptr ? *round : 0;
   for (int row = blockIdx.x; row < rows; row += gridDim.x) {
     if (row != static_cast<int>(blockIdx.x)) {
       __syncthreads();
       arm();
       stage(row);
+    }
+    if (ready != nullptr) {
+      for (; waited < row / window_rows; waited++) wait_window(ready, waited + 1, current, deadline);
     }
     const long long offset = static_cast<long long>(first_row + row) * H;
     Row update;
@@ -1488,7 +1540,32 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_rows_junction_kerne
       }
     }
   }
-  release_to_ranks(flag_peers, rank);
+  if (ready != nullptr) {
+    for (; waited < windows - 1; waited++) wait_window(ready, waited + 1, current, deadline);
+  }
+  release_to_ranks(flag_peers, rank, deadline);
+#endif
+}
+
+// Opens a round of windows: signals carry, and the junction launched after it accepts, only the new round.
+__global__ void rows_windows_open_kernel(unsigned long long* __restrict__ round) {
+  const unsigned long long next = *round + 1;
+  // Round 0 is the slots' initial value, so a round that wraps skips it.
+  *round = next == 0 ? 1 : next;
+}
+
+// Signals ``window`` of this rank's staged partial, stored by earlier kernels, ready to every rank's junction.
+__global__ void rows_window_ready_kernel(const long long* __restrict__ ready_peers,
+                                         const unsigned long long* __restrict__ round, int rank,
+                                         int window) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+  if (threadIdx.x < JUNCTION_RANKS) {
+    const unsigned long long current = *round;
+    const long long slot =
+        ready_peers[threadIdx.x] + (static_cast<long long>(window) * JUNCTION_RANKS + rank) * 8;
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    asm volatile("st.relaxed.sys.global.b64 [%0], %1;" ::"l"(slot), "l"(current) : "memory");
+  }
 #endif
 }
 
@@ -1498,7 +1575,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_gather_kernel(
     const long long* __restrict__ flag_peers, int rank, int first_row, int rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
   cudaTriggerProgrammaticLaunchCompletion();
-  rank_barrier<false>(flag_peers, rank);
+  rank_barrier<false>(flag_peers, rank, NO_DEADLINE);
   __syncthreads();
   const long long fragments = static_cast<long long>(rows) * ROW_FRAGMENTS;
   const long long first = static_cast<long long>(first_row) * ROW_FRAGMENTS;
@@ -1506,7 +1583,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_gather_kernel(
        i < fragments; i += static_cast<long long>(gridDim.x) * JUNCTION_THREADS) {
     store_multicast(gathered_multicast + (first + i) * 16, owned[i]);
   }
-  release_to_ranks(flag_peers, rank);
+  release_to_ranks(flag_peers, rank, NO_DEADLINE);
 #endif
 }
 
@@ -1532,11 +1609,22 @@ struct RowsJunction {
     config.blockDim = dim3(JUNCTION_THREADS, 1, 1);
     config.dynamicSmemBytes = SMEM_BYTES;
     config.stream = stream;
+    cudaLaunchAttribute pair;
+    if (a.ready != nullptr) {
+      // Waiting for windows, it takes whole TPCs, so the window GEMMs' CTA pairs keep the TPCs it leaves free.
+      pair.id = cudaLaunchAttributeClusterDimension;
+      pair.val.clusterDim.x = 2;
+      pair.val.clusterDim.y = 1;
+      pair.val.clusterDim.z = 1;
+      config.attrs = &pair;
+      config.numAttrs = 1;
+    }
     return cudaLaunchKernelEx(&config, kernel(), a.partial_multicast, a.hidden_multicast,
                               a.flag_peers, a.column_peers, a.rank, a.first_row, a.rows,
                               a.block_residual, a.layer_residual, a.res_weight, a.rms_weight,
                               a.block_stride_m, a.block_stride_r, a.rms_eps,
-                              a.output_norm_weight, a.rms_eps);
+                              a.output_norm_weight, a.rms_eps, a.ready, a.round,
+                              a.window_rows, a.windows, a.timeout_ns);
   }
 };
 
@@ -1585,6 +1673,45 @@ cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool
   attn_res_token::with_junction<attn_res_token::RowsJunction>(N, has_delta, [&](auto variant) {
     status = decltype(variant)::launch(args, dev, stream);
   });
+  return status;
+}
+
+cudaError_t run_rows_windows_open(unsigned long long* round, cudaStream_t stream) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(1, 1, 1);
+  config.blockDim = dim3(1, 1, 1);
+  config.stream = stream;
+  return cudaLaunchKernelEx(&config, attn_res_token::rows_windows_open_kernel, round);
+}
+
+cudaError_t run_rows_window_ready(const long long* ready_peers, const unsigned long long* round, int rank,
+                                  int window, cudaStream_t stream) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(1, 1, 1);
+  config.blockDim = dim3(32, 1, 1);
+  config.stream = stream;
+  return cudaLaunchKernelEx(&config, attn_res_token::rows_window_ready_kernel, ready_peers,
+                            round, rank, window);
+}
+
+cudaError_t load_rows_junction_kernels() {
+  cudaFuncAttributes attributes;
+  cudaError_t status = cudaSuccess;
+  for (int n = 1; n <= 12 && status == cudaSuccess; n++) {
+    for (bool has_delta : {false, true}) {
+      attn_res_token::with_junction<attn_res_token::RowsJunction>(n, has_delta, [&](auto variant) {
+        if (status == cudaSuccess) {
+          status = cudaFuncGetAttributes(&attributes, decltype(variant)::kernel());
+        }
+      });
+    }
+  }
+  if (status == cudaSuccess) {
+    status = cudaFuncGetAttributes(&attributes, attn_res_token::rows_window_ready_kernel);
+  }
+  if (status == cudaSuccess) {
+    status = cudaFuncGetAttributes(&attributes, attn_res_token::rows_windows_open_kernel);
+  }
   return status;
 }
 

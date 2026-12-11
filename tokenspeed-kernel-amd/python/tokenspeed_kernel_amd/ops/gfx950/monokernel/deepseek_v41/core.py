@@ -38,10 +38,9 @@ row at small batches.
   words under one flag a task (``xo``, ``xof``), wo_a's input.
 
 The tiles' partial softmax states merge as the regular reduce merges its
-splits. Where the regular kernel also splits a row into one tile a split
-(up to 24 rows), the output is bit for bit the regular one; past that it
-matches within the selected attention test's tolerance (the splits and the
-sums' order differ).
+splits. The output matches the regular one within the selected attention
+test's tolerance (the regular kernel stores BF16 split partials, and the
+splits and the sums' order differ).
 """
 
 from __future__ import annotations
@@ -139,6 +138,129 @@ def _mfma(num_warps):
 
 
 @gluon.jit
+def _tile_slots(slots, slot_row, tile_idx, length, width, capacity, TILE_K, LAYOUT):
+    """Return (clamped slot, valid) for one tile of a query row's selections."""
+    positions = tile_idx * TILE_K + gl.arange(0, TILE_K, layout=LAYOUT)
+    in_range = (positions < length) & (positions < width)
+    slot = gl.amd.cdna4.buffer_load(
+        slots + slot_row, positions, mask=in_range, other=-1
+    )
+    valid = in_range & (slot >= 0) & (slot < capacity)
+    return gl.where(valid, slot, 0), valid
+
+
+@gluon.jit
+def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
+    """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
+
+    A lane owns 16 contiguous value bytes of a row (one dwordx4). Chunk ``c``
+    covers dims ``16c..16c+15``, whose E8M0 scale is byte ``c // 2``. Invalid
+    rows (clamped to slot 0) load zero values.
+    """
+    scale_layout: gl.constexpr = gl.SliceLayout(2, RAW_LAYOUT)
+    page_base = (slot // 64).to(tl.int64) * page_stride
+    row = slot % 64
+    chunks = gl.arange(0, 32, layout=gl.SliceLayout(0, scale_layout))
+    lanes = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
+    value_offsets = (
+        (page_base + row * 512)[:, None, None]
+        + (chunks * 16)[None, :, None]
+        + lanes[None, None, :]
+    )
+    scale_offsets = (page_base + 64 * 512 + row * 16)[:, None] + (chunks // 2)[None, :]
+    values = gl.load(cache + value_offsets, mask=valid[:, None, None], other=0)
+    return values, gl.load(cache + scale_offsets)
+
+
+@gluon.jit
+def _dequant_swa_rows(values, scales):
+    """E4M3 times E8M0 scale into BF16 [TILE_K, 512]."""
+    scales, values = gl.broadcast(scales[:, :, None], values)
+    kv = gl.amd.cdna4.scaled_upcast(
+        values.to(gl.float8e4nv, bitcast=True), scales, gl.bfloat16
+    )
+    return kv.reshape([kv.shape[0], 512])
+
+
+@gluon.jit
+def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
+    """Load global rows: E2M1 words [TILE_K, 16, 2, 2], E4M3 scales [TILE_K, 16, 2].
+
+    A lane owns 16 contiguous packed bytes (32 dims) of a row: chunk ``c``,
+    scale group ``g`` of 16 dims (scale byte ``2c + g``), and word ``w``.
+    Invalid rows (clamped to slot 0) get zero words and zero scales.
+    """
+    scale_layout: gl.constexpr = gl.SliceLayout(3, RAW_LAYOUT)
+    chunk_layout: gl.constexpr = gl.SliceLayout(0, scale_layout)
+    page_base = (slot // 64).to(tl.int64) * page_stride
+    row = slot % 64
+    chunks = gl.arange(0, 16, layout=gl.SliceLayout(1, chunk_layout))
+    groups = gl.arange(0, 2, layout=gl.SliceLayout(0, chunk_layout))
+    scale_idx = chunks[:, None] * 2 + groups[None, :]
+    words = gl.arange(
+        0,
+        2,
+        layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, RAW_LAYOUT))),
+    )
+    word_offsets = (
+        ((page_base + row * 256) // 4)[:, None, None, None]
+        + (scale_idx * 2)[None, :, :, None]
+        + words[None, None, None, :]
+    )
+    scale_offsets = (page_base + 64 * 256 + row * 32)[:, None, None] + scale_idx[
+        None, :, :
+    ]
+    keep = gl.where(valid, -1, 0)
+    values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
+    scales = gl.load(cache + scale_offsets).to(gl.int32)
+    return values & keep[:, None, None, None], (scales & keep[:, None, None]).to(
+        gl.uint8
+    )
+
+
+@gluon.jit
+def _e2m1_pair_scaled(pair, scale):
+    """Scale one byte's two E2M1 values (FP32 pair in an int64) into BF16."""
+    low = (pair & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True) * scale
+    high = (pair >> 32).to(gl.int32).to(gl.float32, bitcast=True) * scale
+    return low.to(gl.bfloat16), high.to(gl.bfloat16)
+
+
+@gluon.jit
+def _dequant_global_rows(values, scales):
+    """E2M1 (even dim in the low nibble) times E4M3 into BF16 [TILE_K, 512].
+
+    Both factors convert exactly to FP32, so their product is exact before the
+    single BF16 rounding.
+    """
+    scale = scales.to(tl.float8e4nv, bitcast=True).to(gl.float32)
+    values, scale = gl.broadcast(values, scale[:, :, :, None])
+    # Each v_cvt_scalef32_pk_f32_fp4 turns one byte (op_sel picks it from the
+    # word) into an FP32 pair, returned as an int64, at unit scale. Inline asm
+    # because Gluon has no FP4 dtype and its scaled upcast yields only
+    # BF16/FP16, which would need unpacking to FP32 for the E4M3 multiply.
+    byte0, byte1, byte2, byte3 = gl.inline_asm_elementwise(
+        "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
+        "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
+        "v_cvt_scalef32_pk_f32_fp4 $3, $4, 1.0 op_sel:[1,1,0]",
+        "=&v,=&v,=&v,=&v,v",
+        [values],
+        dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
+        is_pure=True,
+        pack=1,
+    )
+    low0, high0 = _e2m1_pair_scaled(byte0, scale)
+    low1, high1 = _e2m1_pair_scaled(byte1, scale)
+    low2, high2 = _e2m1_pair_scaled(byte2, scale)
+    low3, high3 = _e2m1_pair_scaled(byte3, scale)
+    low = gl.join(gl.join(low0, low2), gl.join(low1, low3))
+    high = gl.join(gl.join(high0, high2), gl.join(high1, high3))
+    kv = gl.join(low, high)
+    return kv.reshape([kv.shape[0], 512])
+
+
+@gluon.jit
 def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr):
     """Load a tile of a row's SWA window into LDS.
 
@@ -148,7 +270,7 @@ def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
     length = gl.minimum(gl.maximum(gl.load(ops.swa_lens + row), 0), ops.SWA_W)
     slot_row = row.to(tl.int64) * ops.SWA_W
     rows_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, RAW))
-    slot, valid = selected._tile_slots(
+    slot, valid = _tile_slots(
         ops.swa_slots,
         slot_row,
         tile,
@@ -158,7 +280,7 @@ def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         TILE,
         rows_layout,
     )
-    _, score_valid = selected._tile_slots(
+    _, score_valid = _tile_slots(
         ops.swa_slots,
         slot_row,
         tile,
@@ -168,10 +290,8 @@ def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         TILE,
         SCORE,
     )
-    values, scales = selected._load_swa_rows(
-        ops.swa, slot, valid, ops.swa_page_stride, RAW
-    )
-    kv_shared.store(selected._dequant_swa_rows(values, scales))
+    values, scales = _load_swa_rows(ops.swa, slot, valid, ops.swa_page_stride, RAW)
+    kv_shared.store(_dequant_swa_rows(values, scales))
     return score_valid
 
 
@@ -187,7 +307,7 @@ def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
     rows_layout: gl.constexpr = gl.SliceLayout(
         1, gl.SliceLayout(2, gl.SliceLayout(3, RAW))
     )
-    slot, valid = selected._tile_slots(
+    slot, valid = _tile_slots(
         ops.glb_slots,
         slot_row,
         tile,
@@ -197,7 +317,7 @@ def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         TILE,
         rows_layout,
     )
-    _, score_valid = selected._tile_slots(
+    _, score_valid = _tile_slots(
         ops.glb_slots,
         slot_row,
         tile,
@@ -207,10 +327,8 @@ def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         TILE,
         SCORE,
     )
-    values, scales = selected._load_global_rows(
-        ops.glb, slot, valid, ops.glb_page_stride, RAW
-    )
-    kv_shared.store(selected._dequant_global_rows(values, scales))
+    values, scales = _load_global_rows(ops.glb, slot, valid, ops.glb_page_stride, RAW)
+    kv_shared.store(_dequant_global_rows(values, scales))
     return score_valid
 
 
