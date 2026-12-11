@@ -32,6 +32,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.traits import CANDIDATE_LENS_CPU_FEATURE
 from tokenspeed_kernel.workspace import add_state_region_setter
 
 if current_platform().is_amd:
@@ -306,11 +307,13 @@ if current_platform().is_amd:
             *args, warm_variants=is_warming_up(), **kwargs
         )
 
+    # Host row lengths size the logits of rows over several histories.
     @register_kernel(
         "attention",
         "dsa_prefill_topk",
         name="gluon_dsa_prefill_topk_mxfp4_rows_gfx950",
         solution="gluon",
+        features={CANDIDATE_LENS_CPU_FEATURE},
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
             max_arch_version=ArchVersion(9, 5),
