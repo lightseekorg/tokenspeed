@@ -1271,16 +1271,15 @@ def index_topk(
         override=None,
     )
     spec = KernelRegistry.get().get_by_name(kernel.name)
-    if packed and (
-        spec is None or True not in spec.traits.get("supports_prepared_index_query", ())
-    ):
+    heads = query_values.shape[1]
+    if packed and not _accepts_heads(kernel, "prepared_index_query_heads", heads):
         raise ValueError("Selected scorer cannot consume prepared index queries")
-    if isinstance(index_q, IndexQueryInput) and (
-        spec is None or True not in spec.traits.get("supports_index_query_input", ())
+    if isinstance(index_q, IndexQueryInput) and not _accepts_heads(
+        kernel, "index_query_input_heads", heads
     ):
-        # Kernels that take only post-RoPE Q get it applied here, so every
-        # supplied preprocessing input is still honored. Preserve projected Q
-        # for other query windows.
+        # Kernels that take only post-RoPE Q, or not at this head count, get it
+        # applied here, so every supplied preprocessing input is still honored.
+        # Preserve projected Q for other query windows.
         index_q, weights = index_query_rope_weights(
             query_values.clone(),
             weights,
@@ -1352,6 +1351,17 @@ def _validate_selection_slots(slots, tokens, topk, page_table):
         raise ValueError(
             "slots needs an integer [requests, pages] table, ratio >= 1, pages >= 0"
         )
+
+
+def _accepts_heads(kernel, key, heads):
+    """Whether the selected scorer's head-valued ``key`` trait lists ``heads``.
+
+    The traits are read after selection (an override skips trait checks), and
+    the local head count keys them because a scorer's fused query pack reads
+    fixed-width head planes whatever the global head count.
+    """
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and heads in spec.traits.get(key, ())
 
 
 def _index_topk_traits(query_heads, query_is_cuda, index_cache, process_group):
@@ -3014,23 +3024,23 @@ def prepare_index_query(
     traits = _index_topk_traits(
         query.values.shape[1], index_cache.is_cuda, index_cache, None
     )
-    # Portable-path scorers read packed queries as [tokens, 32, 64] planes.
-    if traits["index_k_format"] == "mxfp4" and (
-        traits["native_indexer"] or query.values.shape[1] == 32
-    ):
-        kernel = select_kernel(
-            "attention",
-            "dsv41_index_topk",
-            dense_format_signature(("x",), (torch.bfloat16,)),
-            features=None,
-            platform=None,
-            traits=traits,
-            solution=None,
-            override=None,
-        )
-        spec = KernelRegistry.get().get_by_name(kernel.name)
-        if spec is not None and True in spec.traits.get(
-            "supports_prepared_index_query", ()
+    if traits["index_k_format"] == "mxfp4":
+        try:
+            kernel = select_kernel(
+                "attention",
+                "dsv41_index_topk",
+                dense_format_signature(("x",), (torch.bfloat16,)),
+                features=None,
+                platform=None,
+                traits=traits,
+                solution=None,
+                override=None,
+            )
+        except NoKernelFoundError:
+            kernel = None
+        # The scorer lists the local head counts its packed planes hold.
+        if kernel is not None and _accepts_heads(
+            kernel, "prepared_index_query_heads", query.values.shape[1]
         ):
             # Portable-path scorers (AMD Gluon) fold FP32 head weights.
             dtype = torch.float32

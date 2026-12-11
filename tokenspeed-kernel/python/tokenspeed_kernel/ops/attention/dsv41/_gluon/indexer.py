@@ -31,7 +31,6 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
 from tokenspeed_kernel.ops.attention.dsv41._metadata import tiled_index_logit_rows
 from tokenspeed_kernel.ops.attention.dsv41._triton.rope import (
     triton_dsv41_index_query_rope_quant,
-    triton_dsv41_index_query_rope_weights,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _index_gather_heads,
@@ -221,14 +220,9 @@ def run_dsv41_csa2_index_topk(
     """
     del index_metadata
     if isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] != 32:
-        # Only 32-head queries have a fused pack; rotate the rest as before.
-        index_q, weights = triton_dsv41_index_query_rope_weights(
-            index_q.values.clone(),
-            weights,
-            index_q.positions,
-            index_q.cos_sin_cache,
-            index_q.weight_scale,
-        )
+        # The spec lists 32 index_query_input_heads, so index_topk rotates
+        # other head counts before they get here.
+        raise ValueError("The fused index query pack takes 32 heads")
     out = _index_topk_outputs(
         index_q.values if isinstance(index_q, IndexQueryInput) else index_q,
         weights,
@@ -292,7 +286,7 @@ def run_dsv41_csa2_index_topk(
         folded = weights.contiguous()
         if not make_blocks:
             block_lens.zero_()
-    elif isinstance(index_q, IndexQueryInput) and index_q.values.shape[1] == 32:
+    elif isinstance(index_q, IndexQueryInput):
         # A deferred 32-head query is rotated and packed in one launch, in the
         # layout _pack_index_q writes.
         (values, scales), folded = triton_dsv41_index_query_rope_quant(

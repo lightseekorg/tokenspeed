@@ -935,8 +935,11 @@ def test_gfx950_scorer_advertises_fused_query_inputs():
     )
     assert kernel.name == "gluon_dsv41_index_topk_gfx950"
     traits = KernelRegistry.get().get_by_name(kernel.name).traits
-    assert True in traits["supports_index_query_input"]
-    assert True in traits["supports_prepared_index_query"]
+    # The fused pack holds 32 local heads; index_topk rotates other counts.
+    assert traits["index_query_input_heads"] == frozenset({32})
+    assert traits["prepared_index_query_heads"] == frozenset({32})
+    assert dsv41._accepts_heads(kernel, "index_query_input_heads", 32)
+    assert not dsv41._accepts_heads(kernel, "index_query_input_heads", 16)
 
 
 @pytest.mark.parametrize(
