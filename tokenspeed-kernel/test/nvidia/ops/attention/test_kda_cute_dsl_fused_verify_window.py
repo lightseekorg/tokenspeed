@@ -351,7 +351,7 @@ def test_strided_or_unaligned_inputs_match_split_producers(layout):
         (17, 1, HEADS, False),
     ],
 )
-def test_fused_window_serves_small_batches_and_whole_head_tiles(
+def test_fused_window_serves_narrow_windows_and_small_wide_grids(
     window, batch, heads, fused
 ):
     """Fused-window selection by batch, window and head count.
