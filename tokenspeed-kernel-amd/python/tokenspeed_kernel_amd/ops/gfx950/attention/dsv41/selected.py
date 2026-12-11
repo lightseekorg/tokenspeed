@@ -328,8 +328,11 @@ def _softmax_pv(
 
 @gluon.jit
 def _rope_chunk(values, CHUNK: gl.constexpr, rope_row, ROPE_DIM: gl.constexpr):
-    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32); column n is head dim
-    128 (n // 32) + 32 CHUNK + n % 32, and a pair's columns share a lane."""
+    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32).
+
+    Column n is head dim 128 (n // 32) + 32 CHUNK + n % 32, and a pair's
+    columns share a lane.
+    """
     rows: gl.constexpr = values.shape[0]
     even, odd = values.reshape([rows, 64, 2]).split()
     pairs = gl.arange(0, 64, layout=gl.SliceLayout(0, even.type.layout))
