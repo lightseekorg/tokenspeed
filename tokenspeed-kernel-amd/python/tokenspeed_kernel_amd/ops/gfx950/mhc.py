@@ -2112,9 +2112,21 @@ def launch_gluon_mhc_shifted_post_pre_norm_gfx950(
         raise ValueError(
             "GFX950 shifted mHC boundary needs the prepared BF16 weight terms"
         )
-    tensors = (hidden_states, residual, pre, post, comb, weight_terms, norm_weight)
+    tensors = (
+        hidden_states,
+        residual,
+        pre,
+        post,
+        comb,
+        weight_terms,
+        scale,
+        base,
+        norm_weight,
+    )
     if not all(tensor.is_contiguous() for tensor in tensors):
         raise ValueError("GFX950 shifted mHC boundary tensors must be contiguous")
+    if any(tensor.device != residual.device for tensor in tensors):
+        raise ValueError("GFX950 shifted mHC boundary tensors must share a device")
     if residual.numel() >= 2**31:
         raise ValueError("GFX950 shifted mHC boundary exceeds 32-bit buffer offsets")
     device = residual.device
