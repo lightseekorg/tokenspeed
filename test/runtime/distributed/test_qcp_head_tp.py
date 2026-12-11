@@ -413,16 +413,15 @@ def test_head_tp_row_counts_follow_the_layout():
         query_shard=plan,
         collective_num_tokens=None,
     )
-    assert head_tp_row_counts(sharded, qcp, 2, collective=False) == [2, 2, 2, 1]
-    assert head_tp_row_counts(sharded, qcp, 2, collective=True) == [2, 2, 2, 1]
+    assert head_tp_row_counts(sharded, qcp, 2, collective=False) == [1, 2, 2, 2]
+    assert head_tp_row_counts(sharded, qcp, 2, collective=True) == [1, 2, 2, 2]
     # A narrowing drafter reports the sampled rows; the output legs follow
-    # (one row per zigzag segment: the requests' last rows 3 and 6 sit on
-    # ranks 3 and 2).
-    assert plan.sampled_rows_per_rank == (0, 0, 1, 1)
+    # (rotated zigzag puts both requests' last rows 3 and 6 on rank 3).
+    assert plan.sampled_rows_per_rank == (0, 0, 0, 2)
     narrowed = SimpleNamespace(**{**vars(sharded), "collective_num_tokens": 2})
-    assert head_tp_row_counts(narrowed, qcp, 1, collective=True) == [0, 0, 1, 1]
-    with pytest.raises(ValueError, match="holds 0 rows"):
-        head_tp_row_counts(narrowed, qcp, 0, collective=True)
+    assert head_tp_row_counts(narrowed, qcp, 0, collective=True) == [0, 0, 0, 2]
+    with pytest.raises(ValueError, match="holds 1 rows"):
+        head_tp_row_counts(narrowed, qcp, 1, collective=True)
     with pytest.raises(ValueError, match="holds 3 rows"):
         head_tp_row_counts(sharded, qcp, 3, collective=False)
     replicated = SimpleNamespace(**{**vars(sharded), "query_shard": None})

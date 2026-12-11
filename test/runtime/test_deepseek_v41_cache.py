@@ -5533,10 +5533,10 @@ def test_prefill_query_shard_planning_does_not_sync_the_host():
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     # Every rank retains 32 rows of the completed request's tail window.
-    # Rank 2 also keeps the open request's final row; rank 0 samples.
-    assert local.decoder_plan.row_counts == (32, 32, 33, 32)
+    # Request 1 rotates by 1, so rank 3 also keeps its final row; rank 0 samples.
+    assert local.decoder_plan.row_counts == (32, 32, 32, 33)
     assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
-    assert local.keep_rows.tolist() == list(range(32, 64))
+    assert local.keep_rows.tolist() == list(range(32, 65))
     assert local.sampled_rows.tolist() == [127]
 
 
@@ -5953,10 +5953,11 @@ def test_model_qcp_workspace_shards_per_query_buffers():
     # Sharding per-local-query buffers over QCP8 reclaims > 5 GiB/rank.
     assert qcp1_bytes - qcp8_bytes > 5 << 30
 
-    # Multi-request zigzag remainder skew: 127 x 257 = 32,639 <= 32,768 gives
-    # rank 0 4,191 rows (> ceil(32768 / 8) = 4,096). Both 64- and 128-head
-    # configs are unpadded, so only real_output + native_attention scale with
-    # num_attention_heads; dividing the delta recovers recipe's local_queries.
+    # Rotated multi-request zigzag spreads the 127 +1 remainders across all 8
+    # ranks (127 = 15 * 8 + 7), giving max 4,080 rows/rank. Both 64- and
+    # 128-head configs are unpadded, so only real_output + native_attention
+    # scale with num_attention_heads; dividing the delta recovers recipe's
+    # local_queries.
     lengths = [257] * 127
     plan = QueryShardPlan.from_forward(
         total_tokens=sum(lengths),
@@ -5966,7 +5967,7 @@ def test_model_qcp_workspace_shards_per_query_buffers():
         device="cpu",
     )
     max_local_rows = max(plan.row_counts)
-    assert max_local_rows == 4191
+    assert max_local_rows == 4080
     recipe.attn_config = replace(
         base_config,
         qcp_size=8,
@@ -7419,3 +7420,9 @@ def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
     )
     assert refreshed is not first
     assert not torch.equal(old_slots, refreshed.requests[0].prefix_slots)
+    backend.end_indexer_forward()
+    assert not backend._sharded_swa_plans
+    after_end = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert after_end is not refreshed

@@ -3038,6 +3038,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 "attention_state"
             ):
                 local_positions, local_requests = positions[local], requests[local]
+                local_clamped_positions = source.clamped_positions_i32[local]
                 indices = prefill_swa_indices(
                     local_positions,
                     local_requests,
@@ -3067,7 +3068,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 local_requests,
                 tuple(plans),
                 source.prefix_slots,
-                source.clamped_positions_i32[query_shard.local_row_ids],
+                local_clamped_positions,
                 None,
             )
             self._sharded_swa_plans[key] = (source, query_shard, result)
@@ -4532,6 +4533,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._index_geometry.clear()
         self._prefill_indices.clear()
         self._index_history.clear()
+        self._sharded_swa_plans.clear()
         self._in_model_forward = True
 
     def end_indexer_forward(self) -> None:
@@ -4540,6 +4542,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._index_geometry.clear()
         self._prefill_indices.clear()
         self._index_history.clear()
+        self._sharded_swa_plans.clear()
 
     def begin_indexer_stage(self) -> None:
         """Clear scratch only when the stage runs outside a full model forward."""
@@ -4547,6 +4550,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._index_geometry.clear()
             self._prefill_indices.clear()
             self._index_history.clear()
+            self._sharded_swa_plans.clear()
 
     @staticmethod
     def _index_columns(span, ratio):
