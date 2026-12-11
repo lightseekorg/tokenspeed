@@ -425,8 +425,12 @@ def _super_cache_layer_types() -> tuple[str, ...]:
     return (*labels, *["linear_attention"] * 4)
 
 
-def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device: str):
-    """Nemotron-3 Super's per-rank attention config; a draft has one MTP attention layer."""
+def _super_attn_config(
+    tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device: str, draft_tokens: int
+):
+    """Nemotron-3 Super's per-rank attention config; a draft has one MTP attention layer.
+    ``draft_tokens`` is the verify width the server gives both configs (1 without
+    speculation)."""
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 
@@ -468,6 +472,7 @@ def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device
         max_bs=2,
         max_resident_requests=2,
         is_draft=is_draft,
+        speculative_num_draft_tokens=max(draft_tokens, 1),
     )
 
 
@@ -498,12 +503,16 @@ def _super_cache_recipe(
             hf_config=SimpleNamespace(text_config=SimpleNamespace()),
             num_attention_layers=48,
         ),
-        attn_config=_super_attn_config(tp, kv_dtype, is_draft=False, device=device),
+        attn_config=_super_attn_config(
+            tp, kv_dtype, is_draft=False, device=device, draft_tokens=draft_tokens
+        ),
         draft_model_config=(
             SimpleNamespace(num_attention_layers=1) if with_draft else None
         ),
         draft_attn_config=(
-            _super_attn_config(tp, kv_dtype, is_draft=True, device=device)
+            _super_attn_config(
+                tp, kv_dtype, is_draft=True, device=device, draft_tokens=draft_tokens
+            )
             if with_draft
             else None
         ),

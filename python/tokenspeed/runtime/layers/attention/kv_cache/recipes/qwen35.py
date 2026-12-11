@@ -343,9 +343,16 @@ class QwenGDNRecipe(CacheRecipe):
         """Whether target verification runs a multi-token window.
 
         This is the window the GDN backend stages, with or without draft
-        layers: a model-free DUMMY draft has none.
+        layers: a model-free DUMMY draft has none. The width is the target
+        backend's (``AttnConfig.speculative_num_draft_tokens``), which is 1
+        without speculation; ``server_args`` keeps its alias default there.
         """
-        return int(self.server_args.speculative_num_draft_tokens or 1) > 1
+        return self._verify_width > 1
+
+    @property
+    def _verify_width(self) -> int:
+        """Tokens per request a target verify forward stages."""
+        return int(self.attn_config.speculative_num_draft_tokens)
 
     @cached_property
     def replay_ssm(self) -> bool:
@@ -373,9 +380,7 @@ class QwenGDNRecipe(CacheRecipe):
         """Return bytes needed to stage the GDN verify window."""
         if not self.verifies_draft_window:
             return 0
-        verify_rows = self.attn_config.max_bs * (
-            int(self.server_args.speculative_num_draft_tokens) + 1
-        )
+        verify_rows = self.attn_config.max_bs * (self._verify_width + 1)
         # Replay reconstructs the ssm state, so only the conv checkpoint is
         # staged; the backend reads the same decision off the linear component.
         staged = verify_rows * sum(
@@ -403,7 +408,7 @@ class QwenGDNRecipe(CacheRecipe):
             gdn_tree_verify_needs_node_states,
         )
 
-        nodes = int(self.server_args.speculative_num_draft_tokens)
+        nodes = self._verify_width
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
@@ -428,7 +433,7 @@ class QwenGDNRecipe(CacheRecipe):
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
-        verify_width = int(self.server_args.speculative_num_draft_tokens)
+        verify_width = self._verify_width
         linear_attn = self.attn_config.component(LinearAttnConfig)
         history_capacity = linear_attn.history_capacity
         rows = self.attn_config.max_bs * verify_width
