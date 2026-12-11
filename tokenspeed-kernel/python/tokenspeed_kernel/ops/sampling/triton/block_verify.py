@@ -53,6 +53,7 @@ _NOT_FOUND = 2147483647
 def _prefix_ratios(
     TargetProbs,
     DraftProbs,
+    DraftProbIndices,
     Candidates,
     Ratios,
     NumLive,
@@ -62,6 +63,7 @@ def _prefix_ratios(
     V: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
+    draft_b = tl.load(DraftProbIndices + b).to(tl.int64)
     log_r = 0.0
     live_so_far = True
     num_live = N - 1
@@ -69,7 +71,7 @@ def _prefix_ratios(
     for i in range(N - 1):
         token = tl.load(Candidates + b * candidate_stride + i + 1).to(tl.int64)
         in_range = (token >= 0) & (token < V)
-        q = tl.load(DraftProbs + (b * N + i) * V + token, in_range, 0.0)
+        q = tl.load(DraftProbs + (draft_b * N + i) * V + token, in_range, 0.0)
         p = tl.load(TargetProbs + (b * N + i) * V + token, in_range, 0.0)
         # q outside (0, threshold] is a sentinel: no proposal from here on.
         live = in_range & (q > 0) & (q <= threshold)
@@ -86,6 +88,7 @@ def _prefix_ratios(
 def _residual_mass(
     TargetProbs,
     DraftProbs,
+    DraftProbIndices,
     Ratios,
     NumLive,
     ResidualMass,
@@ -96,12 +99,13 @@ def _residual_mass(
     BLOCK: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
+    draft_b = tl.load(DraftProbIndices + b).to(tl.int64)
     i = tl.program_id(1)
     c = tl.program_id(2)
     x = c * BLOCK + tl.arange(0, BLOCK)
     k = tl.load(NumLive + b)
     p = tl.load(TargetProbs + (b * N + i) * V + x, x < V, 0.0)
-    q = tl.load(DraftProbs + (b * N + i) * V + x, x < V, 0.0)
+    q = tl.load(DraftProbs + (draft_b * N + i) * V + x, x < V, 0.0)
     r = tl.load(Ratios + b * N + i)
     # Positions past the live proposals have no q: their law is the target's.
     mass = tl.where(i < k, tl.maximum(r * p - q, 0.0), p)
@@ -181,6 +185,7 @@ def _select_prefix(
 def _sample_residual(
     TargetProbs,
     DraftProbs,
+    DraftProbIndices,
     Ratios,
     NumLive,
     Length,
@@ -196,12 +201,13 @@ def _sample_residual(
     # Step 5, second level: inverse CDF inside the chosen chunk, on the same
     # law _select_prefix used (residual, or target after a bonus/fallback).
     b = tl.program_id(0).to(tl.int64)
+    draft_b = tl.load(DraftProbIndices + b).to(tl.int64)
     i = tl.load(Length + b)
     k = tl.load(NumLive + b)
     c = tl.load(Chunk + b)
     x = c * BLOCK + tl.arange(0, BLOCK)
     p = tl.load(TargetProbs + (b * N + i) * V + x, x < V, 0.0)
-    q = tl.load(DraftProbs + (b * N + i) * V + x, x < V, 0.0)
+    q = tl.load(DraftProbs + (draft_b * N + i) * V + x, x < V, 0.0)
     ratio = tl.load(Ratios + b * N + i)
     residual = (i < k) & (tl.load(Fallback + b) == 0)
     mass = tl.where(residual, tl.maximum(ratio * p - q, 0.0), p)
@@ -231,6 +237,7 @@ def triton_block_verify(
     uniform_samples_for_final_sampling,
     target_probs,
     draft_probs,
+    draft_pool_indices,
     reject_draft_prob_threshold,
 ):
     """GPU implementation of the block verifier probability/chain-layout contract."""
@@ -248,6 +255,7 @@ def triton_block_verify(
     _prefix_ratios[(bs,)](
         target_probs,
         draft_probs,
+        draft_pool_indices,
         candidates,
         ratios,
         num_live,
@@ -259,6 +267,7 @@ def triton_block_verify(
     _residual_mass[(bs, n, chunks)](
         target_probs,
         draft_probs,
+        draft_pool_indices,
         ratios,
         num_live,
         residual_mass,
@@ -295,6 +304,7 @@ def triton_block_verify(
     _sample_residual[(bs,)](
         target_probs,
         draft_probs,
+        draft_pool_indices,
         ratios,
         num_live,
         accept_token_num,

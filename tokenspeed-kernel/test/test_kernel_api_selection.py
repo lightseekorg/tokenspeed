@@ -332,6 +332,7 @@ def test_residual_family_exports_and_modes():
         "post_norm_residual_pre_norm_bf16",
         "post_norm_residual_pre_norm_bf16_fp8",
         "prepare_mhc_decode_weight",
+        "prepare_mhc_shifted_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
@@ -360,6 +361,7 @@ def test_residual_family_exports_and_modes():
         *({"mhc_pre_fp8_group128"} if Platform.get().is_amd else set()),
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
+        *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
         "normalized_dot_gate",
     }
 

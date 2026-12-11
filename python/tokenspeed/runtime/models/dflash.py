@@ -112,6 +112,11 @@ def _draft_rope_cache_positions(
 
 
 class DFlashAttention(nn.Module):
+    # Optional dense K|V rows saved when qkv_proj.weight is packed (e.g. NZ).
+    # Declared on the class so subclasses that bypass DFlashAttention.__init__
+    # (such as MiniMaxM3DSparkAttention) still satisfy kv_proj_weight().
+    _nd_kv_weight: torch.Tensor | None = None
+
     def __init__(
         self,
         config,
@@ -142,6 +147,7 @@ class DFlashAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
+        self._nd_kv_weight: torch.Tensor | None = None
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -228,6 +234,12 @@ class DFlashAttention(nn.Module):
         output, _ = self.o_proj(attn_output)
         return output
 
+    def kv_proj_weight(self) -> torch.Tensor:
+        """Read the dense K|V rows saved before any QKV weight packing."""
+        if self._nd_kv_weight is not None:
+            return self._nd_kv_weight
+        return self.qkv_proj.weight[self.q_size : self.q_size + 2 * self.kv_size]
+
     def kv_proj_only(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -236,7 +248,7 @@ class DFlashAttention(nn.Module):
             getattr(qkv_proj, "quant_method", None), UnquantizedLinearMethod
         ) and hasattr(qkv_proj, "weight"):
             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
-            weight = qkv_proj.weight[kv_slice]
+            weight = self.kv_proj_weight()
             bias = qkv_proj.bias[kv_slice] if qkv_proj.bias is not None else None
             if self.kv_proj_plan is not None:
                 kv = kernel_mm(hidden_states, weight, bias=bias, plan=self.kv_proj_plan)
@@ -708,7 +720,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             attn = layer.self_attn
             width = 2 * attn.kv_size
             source = slice(attn.q_size, attn.q_size + width)
-            weight[offset : offset + width].copy_(attn.qkv_proj.weight[source])
+            weight[offset : offset + width].copy_(attn.kv_proj_weight())
             if bias is not None:
                 bias[offset : offset + width].copy_(attn.qkv_proj.bias[source])
             offset += width
@@ -756,13 +768,13 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         self.context_kv_plan = plan
         return True
 
-    def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
-        """The residual stream the layers accumulate into, cleared in place.
+    def _acquire_residual_buffer(self, template: torch.Tensor) -> torch.Tensor:
+        """Return an uninitialized static residual slice matching ``template``.
 
-        The layers write through it, so it may not be shared with anything
-        that outlives one forward; nothing does. Growing it during device graph
-        capture would hand a later graph memory owned by an earlier graph's
-        private pool, so capture allocates instead of resizing.
+        The layers accumulate into this workspace for a single forward only.
+        Growing it during device graph capture would hand a later graph memory
+        owned by an earlier graph's private pool, so capture allocates instead
+        of resizing.
         """
         buffer = self._residual_buffer
         rows = int(template.shape[0])
@@ -774,11 +786,19 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             or buffer.device != template.device
         ):
             if is_current_stream_capturing(template.device):
-                return torch.zeros_like(template)
+                return torch.empty_like(template)
             with persistent_workspace_region():
-                self._residual_buffer = torch.zeros_like(template)
+                self._residual_buffer = torch.empty_like(template)
             return self._residual_buffer
-        residual = buffer[:rows]
+        return buffer[:rows]
+
+    def borrow_residual_buffer(self, template: torch.Tensor) -> torch.Tensor:
+        """Borrow the static residual slice matching ``template`` for fused zeroing."""
+        return self._acquire_residual_buffer(template)
+
+    def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
+        """The residual stream the layers accumulate into, cleared in place."""
+        residual = self._acquire_residual_buffer(template)
         residual.zero_()
         return residual
 
@@ -790,6 +810,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         positions: torch.Tensor,
         input_lengths: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
         **kwargs,
     ) -> LogitsProcessorOutput:
         if input_embeds is None:
@@ -799,7 +820,17 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             residual = None
         else:
             hidden_states = input_embeds
-            residual = self._zeroed_residual(input_embeds)
+            if residual is None:
+                residual = self._zeroed_residual(input_embeds)
+            elif (
+                residual.shape != input_embeds.shape
+                or residual.dtype != input_embeds.dtype
+                or residual.device != input_embeds.device
+            ):
+                raise ValueError(
+                    "DFlashDraftModel external residual must match input_embeds "
+                    "shape, dtype, and device."
+                )
 
         hidden_states = self.run_decoder(positions, hidden_states, residual, ctx)
 

@@ -69,6 +69,7 @@ class Mamba2Recipe(QwenGDNRecipe):
     """
 
     family = "mamba2"
+    supports_retained_history = False
     flat_kv_capable: ClassVar[bool] = False
 
     @cached_property

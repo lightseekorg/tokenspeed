@@ -328,6 +328,74 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
         assert observed == {1, 2, 3}
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capture_count_does_not_change_synthetic_acceptance_sequence():
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    bs, width, vocab = 8, 4, 512
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(bs, dtype=torch.int64, device="cuda"),
+        vocab_size=vocab,
+        device="cuda",
+    )
+    candidates = (
+        torch.arange(bs * width, dtype=torch.int32, device="cuda").reshape(bs, width)
+        + 10
+    )
+    logits = torch.full((bs * width, vocab), -100.0, device="cuda")
+    targets = torch.arange(bs * width, device="cuda") % vocab
+    logits.scatter_(1, targets[:, None], 100.0)
+
+    def capture(backend):
+        def verify():
+            return backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits),
+                info,
+                candidates,
+                tree=None,
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(4):
+                backend.prepare_capture(bs, width)
+                verify()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        backend.prepare_capture(bs, width)
+        with torch.cuda.graph(graph):
+            output, lengths = verify()
+        return graph, output, lengths
+
+    def replay_lengths(extra_capture):
+        backend = GreedySamplingBackend(_config(2.32, bs, width, "cuda"))
+        graph, _, lengths = capture(backend)
+        graphs = [graph]
+        if extra_capture:
+            graphs.append(capture(backend)[0])
+        observed = []
+        for _ in range(6):
+            backend.prepare_step([], [], [], width)
+            graphs[0].replay()
+            observed.append(lengths.cpu())
+        return torch.stack(observed)
+
+    single = replay_lengths(extra_capture=False)
+    dual = replay_lengths(extra_capture=True)
+    torch.testing.assert_close(dual, single, atol=0, rtol=0)
+    assert not torch.equal(single[0], single[1])
+
+    reference_backend = GreedySamplingBackend(_config(2.32, bs, width, "cuda"))
+    expected = []
+    for _ in range(6):
+        reference_backend.prepare_step([], [], [], width)
+        expected.append(reference_backend._synthetic_lengths.cpu())
+    torch.testing.assert_close(single, torch.stack(expected), atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="FlashInfer chain verification requires an NVIDIA CUDA GPU",

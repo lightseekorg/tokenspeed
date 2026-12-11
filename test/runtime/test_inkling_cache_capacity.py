@@ -217,7 +217,7 @@ def test_native_draft_workspace_matches_target_ring(tmp_path: Path) -> None:
         + target.conv_pool.remote_restore_pending.nbytes
     )
     _prepare_fixed_workspaces(
-        server_args=recipe.server_args,
+        verify_width=target.spec_num_tokens,
         config=recipe.attn_config,
         backend=target,
         draft_backend=draft,
@@ -228,7 +228,7 @@ def test_native_draft_workspace_matches_target_ring(tmp_path: Path) -> None:
     )
     with pytest.raises(RuntimeError, match="does not match allocated tensors"):
         _prepare_fixed_workspaces(
-            server_args=recipe.server_args,
+            verify_width=target.spec_num_tokens,
             config=recipe.attn_config,
             backend=target,
             draft_backend=draft,
@@ -272,7 +272,7 @@ def test_model_free_drafting_plans_the_target_verify_ring(tmp_path: Path) -> Non
     )
     assert target.conv_pool.conv_state.shape[2] == 3 + 4
     _prepare_fixed_workspaces(
-        server_args=args,
+        verify_width=target.spec_num_tokens,
         config=recipe.attn_config,
         backend=target,
         draft_backend=None,

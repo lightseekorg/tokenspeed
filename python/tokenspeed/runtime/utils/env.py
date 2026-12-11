@@ -30,6 +30,7 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 global_server_args_dict: dict = {
     "model": None,
     "enable_memory_saver": ServerArgs.enable_memory_saver,
+    "distributed_timeout_seconds": ServerArgs.distributed_timeout_seconds,
     "revision": None,
     "disaggregation_mode": ServerArgs.disaggregation_mode,
     "disaggregation_layerwise_interval": ServerArgs.disaggregation_layerwise_interval,
@@ -123,6 +124,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
         {
             "model": server_args.model,
             "enable_memory_saver": server_args.enable_memory_saver,
+            "distributed_timeout_seconds": server_args.distributed_timeout_seconds,
             "revision": server_args.revision,
             "disaggregation_mode": server_args.disaggregation_mode,
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
@@ -389,6 +391,7 @@ class Envs:
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
     MOONCAKE_CHECK_SERVER = EnvBool(False)
+    # Deprecated. Transfer failures close only the affected PD request.
     TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL = EnvInt(30)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -432,6 +435,9 @@ class Envs:
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
     TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.

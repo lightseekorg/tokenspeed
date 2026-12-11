@@ -197,7 +197,7 @@ def test_verify_workspace_counts_each_consumer_once_and_checks_zero_budget(
         consumer("qsa", 7) if has_qsa else None,
     )
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=width),
+        verify_width=width,
         config=config,
         backend=root,
         draft_backend=None,
@@ -206,14 +206,14 @@ def test_verify_workspace_counts_each_consumer_once_and_checks_zero_budget(
         qsa_bf16_scratch=None,
     )
     target_verify = width > 1 and not is_draft
-    expected_bytes = (3 * has_gdn + 5 * has_ple + 7 * has_qsa) if target_verify else 0
+    gdn_history = has_gdn and not is_draft
+    verify_bytes = (5 * has_ple + 7 * has_qsa) if target_verify else 0
+    expected_bytes = 3 * gdn_history + verify_bytes
     _prepare_fixed_workspaces(**kwargs, expected_bytes=expected_bytes)
     assert calls == (
-        ([("gdn", 2, width)] if has_gdn else [])
-        + ([("ple", 2, width)] if has_ple else [])
-        + ([("qsa", 2, width)] if has_qsa else [])
-        if target_verify
-        else []
+        ([("gdn", 2, width)] if gdn_history else [])
+        + ([("ple", 2, width)] if target_verify and has_ple else [])
+        + ([("qsa", 2, width)] if target_verify and has_qsa else [])
     )
     with pytest.raises(RuntimeError, match="does not match allocated tensors"):
         _prepare_fixed_workspaces(**kwargs, expected_bytes=expected_bytes + 1)
