@@ -459,6 +459,10 @@ def prepare_mxfp8_weight_scales(
     and any forced ``gemm``/``mm`` or ``quantization``/``fp8_with_scale``
     kernel, so callers keep their canonical path when this returns None.
 
+    On CDNA4 this also keeps (or refreshes in place) a shuffled copy of
+    ``weight_scales`` that the native gfx950 GEMM reads whenever it is given
+    these scales; the canonical scales stay the ones callers pass.
+
     Args:
         weight: E4M3 weight ``[N, K]`` with unit inner stride.
         weight_scales: Canonical uint8 UE8M0 scales ``[N, K // 32]``; left
@@ -477,6 +481,8 @@ def prepare_mxfp8_weight_scales(
         or weight_scales.device != weight.device
     ):
         raise ValueError("1x32 FP8 weights require canonical UE8M0 [N, K/32] scales")
+    if weight.is_cuda and _platform.is_cdna4:
+        gfx950_mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(weight_scales)
     if not (
         has_flashinfer_mxfp8()
         and weight.is_cuda
@@ -3343,6 +3349,7 @@ def linear_attnres_partials(
 # it beats hipBLASLt.
 
 if _platform.is_amd:
+    import tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm as gfx950_mxfp8_mm
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
         prefers_gluon_rowcta_bf16_gemv_gfx950,
     )

@@ -33,6 +33,7 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
+import tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm as mxfp8_mm  # noqa: E402
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (  # noqa: E402
@@ -119,6 +120,42 @@ def test_mxfp8_gemm_ragged_shapes_match_dequantized_reference(
         a, b, a_scales, b_scales, actual.dtype, block_size=[1, 32]
     )
 
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (256, 256, 1280),
+        # Ragged M tile, split-K partials.
+        (641, 1152, 5120),
+        # Ragged M and N tiles, unsplit.
+        (1531, 1296, 1280),
+        # Fewer rows and columns than one tile.
+        (37, 208, 768),
+    ],
+)
+def test_mxfp8_gemm_shuffled_weight_scales_match_dequantized_reference(
+    m: int, n: int, k: int
+) -> None:
+    a, b, a_scales, b_scales = _inputs(m, n, k)
+    mxfp8_mm.prepare_mxfp8_weight_scales_gfx950(b_scales)
+
+    actual = launch_gluon_mm_mxfp8_gfx950(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        torch.bfloat16,
+        alpha=None,
+        block_size=[1, 32],
+        out=None,
+    )
+    expected = torch_mm_fp8_blockscale(
+        a, b, a_scales, b_scales, actual.dtype, block_size=[1, 32]
+    )
+
+    assert b_scales.data_ptr() in mxfp8_mm._shuffled_weight_scales
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
