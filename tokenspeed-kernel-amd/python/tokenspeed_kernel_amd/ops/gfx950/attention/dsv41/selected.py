@@ -144,11 +144,11 @@ def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr)
 
 
 @gluon.jit
-def _e2m1_pair_scaled(pair, scale):
-    """Scale one byte's two E2M1 values (FP32 pair in an int64) into BF16."""
-    low = (pair & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True) * scale
-    high = (pair >> 32).to(gl.int32).to(gl.float32, bitcast=True) * scale
-    return low.to(gl.bfloat16), high.to(gl.bfloat16)
+def _f32_pair(pair):
+    """Split an FP32 pair held in an int64 into (low, high) FP32."""
+    low = (pair & 0xFFFFFFFF).to(gl.int32).to(gl.float32, bitcast=True)
+    high = (pair >> 32).to(gl.int32).to(gl.float32, bitcast=True)
+    return low, high
 
 
 @gluon.jit
@@ -159,30 +159,40 @@ def _dequant_global_rows(values, scales):
     single BF16 rounding.
     """
     scale = scales.to(tl.float8e4nv, bitcast=True).to(gl.float32)
+    # The scale sits in the low half of an int64 register pair, the operand
+    # shape of v_pk_mul_f32, whose op_sel_hi:[1,0] reads that low half for both
+    # products.
+    scale = scale.to(gl.int32, bitcast=True).to(gl.int64)
     values, scale = gl.broadcast(values, scale[:, :, :, None])
     # Each v_cvt_scalef32_pk_f32_fp4 turns one byte (op_sel picks it from the
-    # word) into an FP32 pair, returned as an int64, at unit scale. Inline asm
-    # because Gluon has no FP4 dtype and its scaled upcast yields only
-    # BF16/FP16, which would need unpacking to FP32 for the E4M3 multiply.
+    # word) into an FP32 pair at unit scale, and one v_pk_mul_f32 scales the
+    # pair; results return as int64. Inline asm because Gluon has no FP4 dtype
+    # and its scaled upcast yields only BF16/FP16, which would need unpacking
+    # to FP32 for the E4M3 multiply.
     byte0, byte1, byte2, byte3 = gl.inline_asm_elementwise(
         "v_cvt_scalef32_pk_f32_fp4 $0, $4, 1.0\n"
         "v_cvt_scalef32_pk_f32_fp4 $1, $4, 1.0 op_sel:[1,0,0]\n"
         "v_cvt_scalef32_pk_f32_fp4 $2, $4, 1.0 op_sel:[0,1,0]\n"
-        "v_cvt_scalef32_pk_f32_fp4 $3, $4, 1.0 op_sel:[1,1,0]",
-        "=&v,=&v,=&v,=&v,v",
-        [values],
+        "v_cvt_scalef32_pk_f32_fp4 $3, $4, 1.0 op_sel:[1,1,0]\n"
+        "v_pk_mul_f32 $0, $0, $5 op_sel_hi:[1,0]\n"
+        "v_pk_mul_f32 $1, $1, $5 op_sel_hi:[1,0]\n"
+        "v_pk_mul_f32 $2, $2, $5 op_sel_hi:[1,0]\n"
+        "v_pk_mul_f32 $3, $3, $5 op_sel_hi:[1,0]",
+        "=&v,=&v,=&v,=&v,v,v",
+        [values, scale],
         dtype=(gl.int64, gl.int64, gl.int64, gl.int64),
         is_pure=True,
         pack=1,
     )
-    low0, high0 = _e2m1_pair_scaled(byte0, scale)
-    low1, high1 = _e2m1_pair_scaled(byte1, scale)
-    low2, high2 = _e2m1_pair_scaled(byte2, scale)
-    low3, high3 = _e2m1_pair_scaled(byte3, scale)
+    low0, high0 = _f32_pair(byte0)
+    low1, high1 = _f32_pair(byte1)
+    low2, high2 = _f32_pair(byte2)
+    low3, high3 = _f32_pair(byte3)
+    # Join in FP32 and round last, so each BF16 pack takes two adjacent dims.
     low = gl.join(gl.join(low0, low2), gl.join(low1, low3))
     high = gl.join(gl.join(high0, high2), gl.join(high1, high3))
     kv = gl.join(low, high)
-    return kv.reshape([kv.shape[0], 512])
+    return kv.reshape([kv.shape[0], 512]).to(gl.bfloat16)
 
 
 @gluon.jit
