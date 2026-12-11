@@ -38,12 +38,6 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.dsa._cute_dsl.deep_select import (
-    deepselect_topk,
-)
-from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection import (
-    cute_dsl_select_owned_from_gathered,
-)
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     rank_major_scores,
     select_through_threshold,
@@ -1111,6 +1105,9 @@ def _case_dsa_triton_dcp_records():
 
 
 def _case_dsa_cute_dsl_owned_selection():
+    owned_selection = pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_selection"
+    )
     torch.manual_seed(219)
     ranks, rows, topk, pages, page_size = 4, 8, 512, 16, 64
     real = torch.randn(ranks, rows, topk, dtype=torch.float32, device=DEVICE)
@@ -1125,7 +1122,7 @@ def _case_dsa_cute_dsl_owned_selection():
     def run(scores):
         out = torch.empty(rows, topk, dtype=torch.int32, device=DEVICE)
         lens_out = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-        return cute_dsl_select_owned_from_gathered(
+        return owned_selection.cute_dsl_select_owned_from_gathered(
             scores,
             positions,
             local_page_table,
@@ -1141,25 +1138,35 @@ def _case_dsa_cute_dsl_owned_selection():
 
 
 def _case_dsa_cute_dsl_deep_select():
+    deep_select = pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.dsa._cute_dsl.deep_select"
+    )
     torch.manual_seed(220)
     rows, width, topk = 8, 1024, 512
     real = torch.randn(rows, width, dtype=torch.float32, device=DEVICE)
     ends = torch.full((rows,), width, dtype=torch.int32, device=DEVICE)
 
     def run(scores):
-        return deepselect_topk(scores, ends, topk, capacity=512, cluster_size=1)
+        return deep_select.deepselect_topk(
+            scores, ends, topk, capacity=512, cluster_size=1
+        )
 
     return real, run
 
 
 def _case_dsa_cute_dsl_deep_select_cluster():
+    deep_select = pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.dsa._cute_dsl.deep_select"
+    )
     torch.manual_seed(228)
     rows, width, topk = 4, 32768, 512
     real = torch.randn(rows, width, dtype=torch.float32, device=DEVICE)
     ends = torch.full((rows,), width, dtype=torch.int32, device=DEVICE)
 
     def run(scores):
-        return deepselect_topk(scores, ends, topk, capacity=512, cluster_size=2)
+        return deep_select.deepselect_topk(
+            scores, ends, topk, capacity=512, cluster_size=2
+        )
 
     return real, run
 
