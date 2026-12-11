@@ -50,10 +50,14 @@ from tokenspeed_kernel.thirdparty.deepgemm import (
     v41f_wv_o_proj,
 )
 
-try:
-    from flashinfer import autotuner
-except ImportError:
+# SAIL provides its own DeepGEMM, without FlashInfer's CUDA split-K tuner.
+if getattr(torch.version, "sail", None) is not None:
     autotuner = None
+else:
+    try:
+        from flashinfer import autotuner
+    except ImportError:
+        autotuner = None
 
 
 _SPLIT_K_MAX_ROWS = 32

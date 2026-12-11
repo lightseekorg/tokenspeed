@@ -778,6 +778,20 @@ def triton_quantize_fp8_per_token(
 @register_kernel(
     "quantization",
     "fp8_with_scale",
+    name="triton_quantize_fp8_per_token_ppu",
+    solution="triton",
+    features={"token_fp8_min_scaling"},
+    capability=CapabilityRequirement(vendors=frozenset({"thead"})),
+    signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
+    traits={
+        "granularity": frozenset({"token"}),
+        "scale_encoding": frozenset({"float32"}),
+    },
+    priority=Priority.PORTABLE + 1,
+)
+@register_kernel(
+    "quantization",
+    "fp8_with_scale",
     name="triton_quantize_fp8_per_token_portable",
     solution="triton",
     features={"token_fp8_min_scaling"},
