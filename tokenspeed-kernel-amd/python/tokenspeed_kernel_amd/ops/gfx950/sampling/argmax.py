@@ -386,8 +386,10 @@ def _argmax_launch(
     """Return the kernel, grid and launch arguments of ``rows`` rows.
 
     Args:
-        logits: Logits ``[M, N]`` with ``M >= rows``. Their dtype, row stride
-            and width select the kernel and its compile-time values.
+        logits: Logits ``[M, N]``. Their dtype, row stride and width select
+            the kernel and its compile-time values. A launch needs
+            ``M >= rows``. A compile-only warmup reads no row, so its
+            ``rows`` may exceed ``M``.
         out: INT32 or INT64 destination of the row indices. Its dtype and
             stride are compile-time values of the kernel.
         rows: Row count of the launch. It selects the kernel and its tile.
