@@ -8697,7 +8697,7 @@ protected:
     // Eight pages and the generated token take the whole Device.
     static constexpr std::int32_t kPressurePages = 8;
 
-    void Tick(std::int64_t now_us, bool allow_forward = true) {
+    void Tick(std::int64_t now_us, bool allow_forward) {
         ExecutionEvent tick;
         tick.With(cache::StorageTick{now_us, allow_forward, true, StoragePressure{0, 0, 0}});
         scheduler_->Advance(std::move(tick));
@@ -8722,7 +8722,7 @@ protected:
         return result;
     }
 
-    void AckStorage(std::uint64_t op_id, std::size_t num_keys, bool success = true) {
+    void AckStorage(std::uint64_t op_id, std::size_t num_keys, bool success) {
         ExecutionEvent done;
         done.With(cache::StorageDone{op_id, std::vector<std::uint8_t>(num_keys, success ? 1 : 0), true,
                                      std::vector<std::uint8_t>(num_keys, 0)});
@@ -8770,7 +8770,7 @@ protected:
 };
 
 TEST_F(L3WriteBackSuite, WhatTheDeviceEvictsIsBackedUpOnceItsSegmentPublishes) {
-    Tick(1);
+    Tick(1, /*allow_forward=*/true);
     // Four finished prompts leave eight cached pages on the Device.
     std::vector<RequestSpec> seeds;
     for (std::int32_t i = 0; i < 4; ++i) {
@@ -8821,16 +8821,16 @@ TEST_F(L3WriteBackSuite, AnL3ReadRestoresAndIsNotBackedUpAgainWhenEvicted) {
     Submit(hit);
     const std::vector<StorageQueryOperation> queries = StorageOpsOfKind<StorageQueryOperation>(PlanOnce());
     ASSERT_EQ(queries.size(), 1u);
-    AckStorage(queries.front().op_id, queries.front().keys.size());
+    AckStorage(queries.front().op_id, queries.front().keys.size(), /*success=*/true);
     const std::vector<StorageGetOperation> gets = StorageOpsOfKind<StorageGetOperation>(PlanOnce());
     ASSERT_EQ(gets.size(), 1u);
     ASSERT_FALSE(gets.front().keys.empty());
     std::set<std::string> restored;
     for (const auto& key : gets.front().keys) restored.insert(key.content_hash.ToString());
-    AckStorage(gets.front().op_id, gets.front().keys.size());
+    AckStorage(gets.front().op_id, gets.front().keys.size(), /*success=*/true);
 
     // The read landed on the Host: the prompt admits on it and loads it.
-    Tick(2);
+    Tick(2, /*allow_forward=*/true);
     const ExecutionPlan admit = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(admit);
     ASSERT_NE(batch, nullptr);

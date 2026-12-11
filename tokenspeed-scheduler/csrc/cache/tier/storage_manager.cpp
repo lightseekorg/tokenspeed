@@ -231,8 +231,9 @@ std::vector<CacheKey> StorageTransferManager::RecordQueryHits(std::uint64_t id) 
         if (!ticket.success[i]) {
             // The store does not hold the key (or could not say so): stop
             // treating it as backed up, so a later write-back puts it again.
-            // Its slot in published_order_ ages out with the queue.
-            published_.erase(ticket.keys[i]);
+            // Drop its age slot too, as a failed GET does, so a stale slot
+            // cannot expire the key after it is published again.
+            if (published_.erase(ticket.keys[i]) > 0) std::erase(published_order_, ticket.keys[i]);
             continue;
         }
         if (IsNegative(ticket.keys[i])) continue;

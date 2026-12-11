@@ -1733,6 +1733,16 @@ TEST_F(AsyncStorageTransactionTest, AQueryMissForgetsThatAKeyWasPublished) {
     EXPECT_FALSE(storage.WasPublished(keys[0])) << "a write-back may back it up again";
     EXPECT_TRUE(storage.WasPublished(keys[1]));
     EXPECT_TRUE(storage.WasPublished(keys[2]));
+    EXPECT_EQ(storage.NumPublishedKeys(), 2u);
+
+    // Backed up again, the key is remembered once more.
+    storage.QueueBackups(std::array{keys[0]});
+    storage.StartBackups();
+    const auto put = std::get<StoragePutOperation>(storage.TakeCommands().front());
+    ASSERT_EQ(put.keys.size(), 1u);
+    storage.Complete(cache::StorageDone{put.op_id, {1}, true, {0}});
+    EXPECT_TRUE(storage.WasPublished(keys[0]));
+    EXPECT_EQ(storage.NumPublishedKeys(), 3u);
 }
 
 TEST_F(AsyncStorageTransactionTest, RejectedReadDoesNotPoisonObjectsAndCanRetry) {
