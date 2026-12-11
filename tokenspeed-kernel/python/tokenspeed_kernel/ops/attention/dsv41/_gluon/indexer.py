@@ -319,7 +319,9 @@ def run_dsv41_csa2_index_topk(
     ``rows_within_blocks`` makes a candidate source select its rows over its
     selected blocks only: for finite scores every top-k row lies in one of the
     best ``candidate_topk`` blocks when ``topk`` is smaller, so the selection
-    reads ``candidate_topk * 8`` columns instead of the whole row.
+    reads ``candidate_topk * 8`` columns instead of the whole row. A Full layer
+    without candidate blocks selects the same way over its best ``2 * topk``
+    blocks, when its rows are wider than ``16 * topk`` columns.
     ``group_requests`` passes the metadata's request ids to ``launch_logits``,
     which then scores the rows of one request together.
     """
@@ -471,6 +473,16 @@ def run_dsv41_csa2_index_topk(
                 and int(topk) < int(candidate_topk)
                 and int(candidate_topk) * 8 < width
             )
+            # A Full row that emits no blocks (a ratio-2 layer) selects over its
+            # best 2 * topk blocks: the top-k rows lie in at most topk blocks,
+            # and the forced newest block takes at most one more.
+            full_within = (
+                rows_within_blocks
+                and tile_candidates is None
+                and not make_blocks
+                and int(topk) * 16 < width
+            )
+            within = within or full_within
             if not within:
                 select_rows(
                     logits,
@@ -492,8 +504,27 @@ def run_dsv41_csa2_index_topk(
                     block_lens[output_begin:output_end],
                     visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
                 )
-            if within:
+            if full_within:
+                blocks = torch.empty(
+                    (query_end - query_begin, 2 * int(topk)),
+                    dtype=torch.int32,
+                    device=logits.device,
+                )
+                lens = torch.empty(
+                    query_end - query_begin, dtype=torch.int32, device=logits.device
+                )
+                select_blocks(
+                    logits,
+                    tile_visible,
+                    2 * int(topk),
+                    blocks,
+                    lens,
+                    visible_capacity=int(table.shape[1]) * _PAGE_SIZE,
+                )
+            elif within:
                 blocks = block_out[output_begin:output_end]
+                lens = block_lens[output_begin:output_end]
+            if within:
                 compact = torch.empty(
                     (query_end - query_begin, blocks.shape[1] * 8),
                     dtype=torch.float32,
@@ -508,7 +539,7 @@ def run_dsv41_csa2_index_topk(
                     logits,
                     blocks,
                     tile_visible,
-                    block_lens[output_begin:output_end],
+                    lens,
                     compact,
                     live_widths,
                     logits.stride(0),
