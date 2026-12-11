@@ -47,6 +47,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
     launch_gluon_mm_fp8_blockscale_decode_gfx950,
     prefers_gluon_mm_fp8_blockscale_decode_gfx950,
+    warm_gluon_mm_fp8_blockscale_decode_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
     gluon_mm_fp8_blockscale_midm_num_counters_gfx950,
@@ -2812,14 +2813,17 @@ def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
     )
 
 
-def _blockscale_decode_operands_aligned(A: torch.Tensor, B: torch.Tensor) -> bool:
+def _blockscale_decode_rows_aligned(value: torch.Tensor) -> bool:
     # The decode GEMM loads 16-byte vectors from every row of A and B.
-    return all(
+    return (
         value.stride(1) == 1
         and value.stride(0) * value.element_size() % 16 == 0
         and value.data_ptr() % 16 == 0
-        for value in (A, B)
     )
+
+
+def _blockscale_decode_operands_aligned(A: torch.Tensor, B: torch.Tensor) -> bool:
+    return _blockscale_decode_rows_aligned(A) and _blockscale_decode_rows_aligned(B)
 
 
 def quantizes_gluon_mm_fp8_blockscale_gfx950(A: torch.Tensor, B: torch.Tensor) -> bool:
@@ -2842,6 +2846,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     block_size: list[int] | None,
     out: torch.Tensor | None,
     allocate_zeroed: Callable[..., torch.Tensor],
+    warm_variants: bool = False,
 ) -> torch.Tensor:
     """Multiply canonical E4M3 matrices with exact FP32 K128 block scales.
 
@@ -2858,7 +2863,11 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     run the whole-wave rows first and dispatch the remaining rows
     separately (``_fp32_full_wave_rows``). ``allocate_zeroed`` supplies
     stream/capture-owned split-K counter workspace for the decode and
-    moderate-M kernels.
+    moderate-M kernels. ``warm_variants`` also compiles, without launching,
+    every row bucket's decode GEMM for ``B``
+    (``warm_gluon_mm_fp8_blockscale_decode_gfx950``), for startup warmup:
+    small extends, mixed batches, draft steps and the rows past a large
+    launch's whole waves reach buckets the startup's forwards do not.
     """
     quantize = A_scales is None and A.dtype == torch.bfloat16
     if (
@@ -2880,6 +2889,8 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             "gfx950 FP32 block-scale GEMM takes BF16 activations only where "
             f"its decode kernel quantizes them, not for M={m}, N={n}, K={k}"
         )
+    if warm_variants and _blockscale_decode_rows_aligned(B):
+        warm_gluon_mm_fp8_blockscale_decode_gfx950(B, B_scales)
     if quantize or (
         prefers_gluon_mm_fp8_blockscale_decode_gfx950(m, n, k)
         and _blockscale_decode_operands_aligned(A, B)

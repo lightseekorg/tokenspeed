@@ -26,7 +26,7 @@ import importlib
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -318,3 +318,39 @@ def test_unaligned_rows_are_rejected():
     view.copy_(x)
     with pytest.raises(ValueError, match="16-byte aligned rows"):
         launch(view, w, None, sw)
+
+
+# The block-scale dispatch takes these weights' chunk-sized launches too.
+@pytest.mark.parametrize("n,k", SHAPES[:4])
+def test_warmup_prepares_every_row_bucket(n, k):
+    """The startup's forwards run each projection over a whole chunk, which
+    the block-scale dispatch sends to a large-M kernel. Under warmup that
+    launch compiles the decode GEMM of every row bucket, with the
+    activations quantized first or in the kernel as the dispatch takes
+    them, so a mixed batch, a short extend or a draft step compiles
+    nothing."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    x, w, sw = operands(1024, n, k)
+
+    def run(m: int) -> None:
+        kernel_mm(
+            x[:m],
+            w,
+            A_scales=None,
+            B_scales=sw,
+            out_dtype=torch.bfloat16,
+            block_size=[128, 128],
+            quant="mxfp8",
+        )
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            run(1024)
+
+    assert_warmup_covers(
+        (decode.gluon_mm_fp8_blockscale_decode_gfx950,),
+        warm,
+        run,
+        (1, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 200, 256, 300, 512),
+    )

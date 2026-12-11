@@ -1363,6 +1363,7 @@ if platform.is_amd:
             block_size=block_size,
             out=out,
             allocate_zeroed=zeroed_state,
+            warm_variants=is_warming_up(),
         )
 
     @register_kernel(

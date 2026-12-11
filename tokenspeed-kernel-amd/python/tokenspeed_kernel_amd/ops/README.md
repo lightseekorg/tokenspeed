@@ -889,6 +889,13 @@ projection.
 - Split-K launches need zeroed int32 arrival counters
   (`gluon_mm_fp8_blockscale_decode_num_counters_gfx950`) and leave them
   zeroed (`splitk.py` protocol), so they are HIP-graph safe.
+- One binary per M bucket and activation form. A short extend, a mixed
+  batch, a draft step or the rows past a large launch's whole waves reach
+  buckets the startup's forwards and captured graphs do not, so under
+  kernel warmup the block-scale dispatch
+  (`launch_gluon_mm_fp8_blockscale_gfx950(warm_variants=True)`) compiles
+  every bucket's binary a weight takes, whatever kernel serves the warming
+  launch's own rows (`warm_gluon_mm_fp8_blockscale_decode_gfx950`).
 - Through `mm(quant="mxfp8", block_size=[128, 128])`, the registered
   `gluon_mm_fp8_blockscale_gfx950` declares the `a16_activations` feature
   (as the per-channel FP8 GEMV does): `mm` passes BF16 activations through
