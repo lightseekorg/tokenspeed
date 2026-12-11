@@ -230,8 +230,8 @@ def _shifted_args(tokens: int, seed: int, hidden: int = 5120) -> tuple:
     )
 
 
-def _within_one_ulp(actual, expected) -> None:
-    bound = expected.float().abs() * 2**-7 + 1e-6
+def _within_one_ulp(actual, expected, ulps: int = 1) -> None:
+    bound = expected.float().abs() * (ulps * 2**-7) + 1e-6
     excess = ~((actual.float() - expected.float()).abs() <= bound)
     differing = (actual != expected).float().mean().item()
     assert not excess.any(), (excess.sum().item(), differing)
@@ -274,7 +274,9 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
         expected_input, codes, scales = mhc.launch_gluon_mhc_apply_pre_gfx950(
             outputs[0], pre, norm_weight, RMS_EPS, True
         )
-        _within_one_ulp(outputs[1], expected_input)
+        # A one-ulp difference of the BF16 collapse, from the order of the
+        # FP32 sum, can move the normalized input by two ulps.
+        _within_one_ulp(outputs[1], expected_input, ulps=2)
         # Two BF16 weight terms keep 16 significant bits of the mixer.
         for actual, expected in zip(outputs[2:5], expected_mixes, strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
