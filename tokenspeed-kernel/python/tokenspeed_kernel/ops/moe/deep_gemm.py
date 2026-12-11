@@ -439,7 +439,7 @@ def _get_symm_buffer(
     return buffer
 
 
-def _warmup_m_values(max_tokens: int) -> list[int]:
+def mega_moe_warmup_token_counts(max_tokens: int) -> list[int]:
     """Return token counts covering DeepGEMM tiles up to ``max_tokens``."""
     dense = min(max_tokens, 2048)
     values: set[int] = set(range(1, dense + 1))
@@ -604,7 +604,7 @@ def _warmup_mega_moe_jit(
     routing_prepared: tuple[EplbDispatch, torch.Tensor] | None,
 ) -> None:
     """Pre-compile MegaMoE kernel tiles using the initialized model state."""
-    token_counts = _warmup_m_values(max_num_tokens)
+    token_counts = mega_moe_warmup_token_counts(max_num_tokens)
     logger.info(
         f"Warming up mega_moe JIT: {len(token_counts):d} token counts up to "
         f"{max_num_tokens:d}",
