@@ -210,19 +210,19 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_selected_prefill_attention_rope_gfx950(
-        q,
-        swa_cache,
-        global_cache,
-        attn_sink,
-        softmax_scale,
-        out,
-        query_chunk_size,
-        prefill_kv,
-        prefill_indices,
-        positions,
-        query_cos_sin,
-        out_cos_sin,
-    ):
+        q: torch.Tensor,
+        swa_cache: torch.Tensor,
+        global_cache: torch.Tensor | None,
+        attn_sink: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor | None,
+        query_chunk_size: int,
+        prefill_kv: torch.Tensor,
+        prefill_indices: torch.Tensor,
+        positions: torch.Tensor,
+        query_cos_sin: torch.Tensor | None,
+        out_cos_sin: torch.Tensor | None,
+    ) -> torch.Tensor | None:
         """Workspace prefill attention with both RoPEs in the gfx950 kernel.
 
         Returns None, writing nothing, for shapes the kernel does not fuse.

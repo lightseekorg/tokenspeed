@@ -622,7 +622,10 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
             or rope_positions.device != q.device
             or not rope_positions.is_contiguous()
         ):
-            raise ValueError("rope_positions must be contiguous int32/int64 [tokens]")
+            raise ValueError(
+                "rope_positions must be contiguous int32/int64 [tokens] on the "
+                "same device as q"
+            )
         for table in (query_rope_cos_sin, out_rope_cos_sin):
             if table is not None and (
                 table.ndim != 2
@@ -631,7 +634,10 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
                 or table.stride(1) != 1
                 or table.device != q.device
             ):
-                raise ValueError(f"RoPE tables must be FP32 [positions, {_ROPE_DIM}]")
+                raise ValueError(
+                    f"RoPE tables must be FP32 [positions, {_ROPE_DIM}] with an "
+                    "inner stride of 1, on the same device as q"
+                )
     if _use_sparse_prefill(q, indices):
         return gluon_dsv41_dense_prefill_sparse_gfx950(
             q=q,
