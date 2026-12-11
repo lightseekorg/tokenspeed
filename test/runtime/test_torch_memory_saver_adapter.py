@@ -1255,8 +1255,15 @@ def test_packed_mhc_weights_survive_repeated_memory_release():
 
 @torch.inference_mode()
 def _check_shifted_mhc_weights_on_cuda():
-    from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41DecoderLayer
+    from tokenspeed.runtime.models import deepseek_v41
 
+    def prepare_terms(weight):
+        # Stand-in for the gfx950 kernel: same shape and dtype, any platform.
+        high = weight.bfloat16()
+        return torch.stack([high, (weight - high.float()).bfloat16()])
+
+    deepseek_v41.prepare_mhc_shifted_weight = prepare_terms
+    DeepseekV41DecoderLayer = deepseek_v41.DeepseekV41DecoderLayer
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     with saver.region(tag="weights", enable_cpu_backup=True):
         layer = SimpleNamespace(
@@ -1285,12 +1292,8 @@ def _check_shifted_mhc_weights_on_cuda():
 
 
 def test_shifted_mhc_weights_survive_repeated_memory_release():
-    if not torch.cuda.is_available() or "gfx950" not in getattr(
-        torch.cuda.get_device_properties(0), "gcnArchName", ""
-    ):
-        pytest.skip("requires the gfx950 shifted mHC kernel")
-    if torch.version.hip is not None:
-        pytest.skip("torch_memory_saver does not detect the ROCm runtime")
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        pytest.skip("requires CUDA; torch_memory_saver does not detect ROCm")
     _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
 
 
