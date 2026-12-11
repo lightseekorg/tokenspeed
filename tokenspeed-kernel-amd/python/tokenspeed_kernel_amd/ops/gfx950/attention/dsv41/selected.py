@@ -367,8 +367,10 @@ def gluon_dsv41_selected_attention_gfx950(
     )
     score_row_layout: gl.constexpr = gl.SliceLayout(0, mfma)
     head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
+    # 8 elements of padding every 128 and 16 more every row spread the tile
+    # stores (32 or 64 contiguous bytes a lane) over the LDS banks.
     kv_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[512, 16]], [TILE_K, HEAD_DIM], [1, 0]
+        [[128, 8], [512, 16]], [TILE_K, HEAD_DIM], [1, 0]
     )
     q_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=mfma, k_width=8
