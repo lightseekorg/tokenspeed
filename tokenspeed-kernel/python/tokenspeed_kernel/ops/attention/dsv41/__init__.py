@@ -919,14 +919,32 @@ def selected_prefill_attention_rope(
     query_cos_sin: torch.Tensor | None,
     out_cos_sin: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Prefill ``selected_attention`` between ``rope_inplace`` on q and on out.
+    """Prefill selected_attention between rope_inplace on q and on out.
 
-    Arguments follow the workspace form of ``selected_attention`` and
-    ``rope_inplace``. With ``query_cos_sin``, q's RoPE tail is not yet rotated;
-    with ``out_cos_sin`` (inverse sine signs), the output is rotated back. A
-    kernel that does both in its prologue and epilogue is used when one serves
-    the shape; otherwise the three ops run back to back, and the first rotates
-    q's tail in place.
+    A kernel that rotates q in its prologue and the output in its epilogue is
+    used when one serves the shape. Otherwise the three ops run back to back,
+    and the first rotates q's tail in place.
+
+    Args:
+        q: BF16 [T, H, 512] query. With query_cos_sin its RoPE tail is not yet
+            rotated; the fused kernel leaves q unchanged, the fallback rotates
+            it in place.
+        swa_cache: Paged SWA cache, as in selected_attention.
+        global_cache: Optional paged global cache, or None.
+        attn_sink: Attention sink logits, at least one per query head.
+        softmax_scale: Attention softmax scale factor.
+        out: Optional BF16 [T, H, 512] output buffer to fill, or None.
+        query_chunk_size: Query rows per attention chunk.
+        prefill_kv: BF16 [rows, 1, 512] workspace of the selected rows.
+        prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
+        positions: Integer [T] token positions into the tables; -1 pads.
+        query_cos_sin: Optional FP32 [positions, 64] table that rotates q's
+            tail before the attention, or None.
+        out_cos_sin: Optional FP32 [positions, 64] table with inverse sine
+            signs that rotates the output's tail after the attention, or None.
+
+    Returns:
+        The BF16 [T, H, 512] output: out when given, otherwise a new tensor.
     """
     try:
         kernel = select_kernel(

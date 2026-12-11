@@ -42,6 +42,15 @@ def fuses_rope(q: torch.Tensor, indices: torch.Tensor) -> bool:
     """Whether the launch rotates q and the output itself for this shape.
 
     The generic kernel does; the compact H=64/128 kernel does not.
+
+    Args:
+        q: BF16 [tokens, heads, 512] query.
+        indices: Int32 [tokens, selected_width] rows of the workspace.
+
+    Returns:
+        True when the generic kernel serves the shape (not the compact
+        H=64/128 kernel with a selected width above 128) and the selected
+        width is a multiple of 32.
     """
     return not _use_sparse_prefill(q, indices) and indices.shape[1] % _TILE_K == 0
 
