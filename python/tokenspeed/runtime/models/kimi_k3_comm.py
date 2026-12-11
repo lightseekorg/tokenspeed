@@ -228,16 +228,16 @@ class RowWindows:
         for window in range(self.windows):
             begin = window * self.window_rows
             end = begin + self.window_rows
-            for a, o in zip(
+            for activation_batch, output_batch in zip(
                 _share_windows(activation, rows, begin, end),
                 _share_windows(out, rows, begin, end),
             ):
-                b = weight.t().expand(a.shape[0], -1, -1)
+                batched_weight = weight.t().expand(activation_batch.shape[0], -1, -1)
                 # Bypasses the registry for one batched GEMM per view; its bits are the registry mm's where neither splits K.
                 if accumulate:
-                    o.baddbmm_(a, b)
+                    output_batch.baddbmm_(activation_batch, batched_weight)
                 else:
-                    torch.bmm(a, b, out=o)
+                    torch.bmm(activation_batch, batched_weight, out=output_batch)
             self.junction.window_ready(window_round, window)
         return window_round
 
