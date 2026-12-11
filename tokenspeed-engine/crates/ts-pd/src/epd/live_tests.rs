@@ -167,6 +167,7 @@ fn chunk(ring: &[u8], room: u64, rows: i64) -> EmbeddingChunk {
         deepstack_source: 0,
         deepstack_width: 0,
         deepstack_nbytes: 0,
+        rvq_bytes: None,
     }
 }
 
