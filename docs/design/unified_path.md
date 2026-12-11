@@ -1727,11 +1727,12 @@ CUDA selection owns its launch details and scratch. Automatic
 selection uses query rows, table capacity, and supported layouts, never the
 prefill/decode mode. Complete four-query target verification on SM107 also uses
 the scheduler's read-only host page spans, excluding padding and without a D2H
-read. The executor supplies a lazy span accessor; QSA reads it only when live
-history can change the shape-selected kernel at that physical graph width. Only
-then does the target capture a logits companion graph, retaining the original
-sampler route and draft graphs. Replay selects after the metadata refresh; the
-prefill indexer's eager break applies the same policy. Other widths and models
+read. Metadata refresh reuses the host page spans already transferred with the
+batch; QSA reads them only when live history can change the shape-selected
+kernel at that physical graph width. Only then does the target capture a logits
+companion graph, retaining the original sampler route and draft graphs. Replay
+selects after the metadata refresh. The prefill indexer's eager break uses the
+same shape-and-budget policy without live decode history. Other widths and models
 keep their existing graph keys and shape routing. Mixed/draft layouts do not
 borrow target live lengths. The caller's logits budget forces streaming when the
 score matrix would exceed it. Explicit paths bypass that budget and host policy
