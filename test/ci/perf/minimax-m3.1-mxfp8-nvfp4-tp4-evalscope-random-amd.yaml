@@ -1,0 +1,97 @@
+api_version: ci.tokenspeed.io/v1
+name: perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd
+type: perf
+workflow_stage: perf-test
+triggers:
+  - post-submit
+  - manual
+model_sources:
+  - python/tokenspeed/runtime/models/llama.py
+  - python/tokenspeed/runtime/models/minimax_m3.py
+runner:
+  labels:
+    - amd-mi35x-4gpu-test
+env:
+  CI: "true"
+  AITER_FLYDSL_FORCE_REDUCE: "1"
+install:
+  - bash test/ci_system/install_deps_rocm.sh
+  - AITER_USE_SYSTEM_TRITON=1 python3 -m pip install --no-build-isolation -r tokenspeed-kernel/python/requirements/rocm-aiter.txt
+server:
+  command: >-
+    ts serve
+    --model MiniMaxAI/MiniMax-M3.1-Flash
+    --revision ce7f4df87d2e05262f5775f373dac4772f134041
+    --trust-remote-code
+    --tensor-parallel-size 4
+    --dtype bfloat16
+    --kv-cache-dtype bfloat16
+    --attention-backend triton
+    --moe-backend aiter_mxfp8
+    --max-model-len 20480
+    --max-total-tokens 655360
+    --max-num-seqs 64
+    --chunked-prefill-size 512
+    --disable-prefill-graph
+    --max-cudagraph-capture-size 64
+    --cudagraph-capture-sizes 1 2 4 8 16 32 64
+    --enable-prefix-caching
+    --disable-kvstore
+    --sampling-backend greedy
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 2400
+    interval: 10
+perf:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.11.1'
+  # 8K input = 5,734 shared-prefix + 2,458 random tokens; force 1K output.
+  # Warm the shared prefix once, outside the collector's input_8k directory.
+  command: >-
+    set -eu;
+    OUTPUTS_DIR=$PWD/.ci-artifacts/published/minimax-random-perf;
+    rm -rf "$OUTPUTS_DIR";
+    mkdir -p "$OUTPUTS_DIR";
+    export TOKENIZER_PATH=$OUTPUTS_DIR/tokenizer &&
+    python3 -c 'import os; from transformers import AutoTokenizer; AutoTokenizer.from_pretrained("MiniMaxAI/MiniMax-M3.1-Flash", revision="ce7f4df87d2e05262f5775f373dac4772f134041", trust_remote_code=True).save_pretrained(os.environ["TOKENIZER_PATH"])';
+    for POINT in 'warmup 1 1 0 1 0' 'input_8k/c8 8 64 2458 1024 80000' 'input_8k/c64 64 256 2458 1024 640000'; do
+    set -- $POINT;
+    NAME=$1; CONC=$2; NUMBER=$3; SUFFIX=$4; OUTPUT_LEN=$5; OFFSET=$6;
+    /tmp/evalscope-perf/bin/evalscope perf
+    --model MiniMaxAI/MiniMax-M3.1-Flash
+    --url http://127.0.0.1:8000/v1/completions
+    --api openai
+    --dataset random
+    --tokenizer-path "$TOKENIZER_PATH"
+    --tokenize-prompt
+    --prefix-length 5734
+    --seed 42
+    --stream
+    --temperature 0
+    --extra-args '{"ignore_eos": true}'
+    --connect-timeout 10
+    --read-timeout 300
+    --total-timeout 900
+    --no-test-connection
+    --no-timestamp
+    --parallel "$CONC"
+    --number "$NUMBER"
+    --min-prompt-length "$SUFFIX"
+    --max-prompt-length "$SUFFIX"
+    --min-tokens "$OUTPUT_LEN"
+    --max-tokens "$OUTPUT_LEN"
+    --dataset-offset "$OFFSET"
+    --outputs-dir "$OUTPUTS_DIR/$NAME";
+    done;
+    python3 test/random_benchmark/tokenspeed/collect_outputs.py "$OUTPUTS_DIR" --num-gpus 4 --emit-csv
+report:
+  github_step_summary: true
+# Initial reference: updated-runtime arm of MI350X TP4 run 48031476332.
+# One same-host paired run, not a repeated CI distribution; allow 10% margin.
+# Values are [decode tokens/s/user (1/TPOT), output tokens/s/GPU].
+perf_threshold: 0.9
+perf_reference:
+  8: [67.66, 110.34]
+  64: [22.97, 240.22]

@@ -46,6 +46,36 @@ Every task declares one `workflow_stage`:
 - `perf-test` for model performance tests that run after the model tests
   (AMD MI350 only)
 
+MiniMax M3.1 AMD uses `ut-runtime-minimax-m3.1-amd` for the model, indexer, expert
+conversion and optional AITER provider tests. The post-submit and manual
+`eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd` task serves the target at TP4 or TP8
+on the corresponding MI35x runner and evaluates the complete GSM8K test
+split with EvalScope 1.11.1, four-shot prompts and greedy decoding. The task
+installs the optional pinned AITER/FlyDSL requirements after the shared ROCm
+setup. The accuracy floor is 0.95, calibrated against full MI350X evaluations:
+TP4 scored 1275/1319 (96.664%) and TP8 scored 1280/1319 (97.043%). These
+same-evaluator results leave at least 1.66 percentage points of margin;
+scores from a different evaluator are not calibration evidence for this task.
+
+The post-submit and manual `perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd`
+task adds a TP4 serving performance gate on the same BF16-KV target-only path.
+It runs in `perf-test`, after the AMD MI350 `model-test` stage succeeds.
+Stock `evalscope perf` sends fixed 8,192-token inputs and 1,024-token outputs,
+with a warmed 5,734-token shared prefix (69.995%), seed 42, greedy decoding
+and `ignore_eos=true`. It measures 64 requests at C8 and 256 at C64, including
+drain. The shared random-workload collector emits CSV for `perf_reference`,
+which checks both decode tokens/s/user and output tokens/s/GPU with a 0.9
+threshold. Reports remain under `.ci-artifacts/published/minimax-random-perf`.
+
+The initial reference comes from the updated-runtime arm of
+[MI350X TP4 run 48031476332](https://github.com/ajith-sirra-amd/tokenspeed/actions/runs/48031476332):
+C8 measured 67.66 decode tokens/s/user and 110.34 output tokens/s/GPU;
+C64 measured 22.97 and 240.22 respectively. These are rounded values from
+the shared collector. This is a provisional reference from one paired run,
+with 10% margin, rather than a repeated upstream CI distribution. Recalibrate
+against repeated runner-pool measurements before tightening the threshold;
+the reference does not establish MI355X performance or TP8 scaling.
+
 Only AMD workflows run the `import-check` stage, so its tasks must use AMD
 runner labels. Validation rejects other runner labels for that stage. Only
 AMD MI350 Tests runs the `perf-test` stage, so its tasks must use MI350 runner
