@@ -342,6 +342,7 @@ class _Rounds:
         slot_rows = torch.tensor(slots, dtype=torch.int64, device=device)
         self.buffers.req_pool_indices_buf[:bs] = slot_rows
         self.buffers.state_write_req_pool_indices_buf[:bs] = slot_rows
+        self.buffers.req_pool_indices_host = tuple(slots)
         self.states.valid_cache_lengths[slot_rows] = torch.tensor(
             [rng.randint(64, 1500) for _ in slots], dtype=torch.int32, device=device
         )
@@ -773,6 +774,41 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.decode_ctx(2), actual_bs=2, padded_bs=2
     )
     assert width == 2 * NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_request_another_round_ran_after_verifies_the_full_window(tmp_path) -> None:
+    """The host mirror holds the last round's ``verify_num`` alone: a request
+    whose tree an earlier round drafted (another request's prefill ran the
+    last one, as with ``max_num_seqs > 1`` and no mixed batches, then
+    finished) verifies its tree at the full window, not the last round's
+    width; the last round's request still narrows."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(3)
+    (older,) = rounds.draft(1, rng, slots=[0])
+    rounds.finish_round(1)
+    drafter.complete_round()
+    (last,) = rounds.draft(1, rng, slots=[1])
+    rounds.finish_round(1)
+    drafter.complete_round()
+    verify_num = int(drafter.policy.verify_num.item())
+    narrow = next(w for w in (8, 16, NODES) if w >= verify_num)
+    assert narrow < NODES
+    rounds.buffers.req_pool_indices_host = (older,)
+    width = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(1), actual_bs=1, padded_bs=1
+    )
+    assert width == NODES
+    rounds.buffers.req_pool_indices_host = (last,)
+    width = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(1), actual_bs=1, padded_bs=1
+    )
+    assert width == narrow
 
 
 @torch.inference_mode()
