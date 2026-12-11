@@ -156,6 +156,76 @@ def test_failed_import_closes_all_received_fds(
         store.close()
 
 
+def test_staging_oom_aborts_all_peers_and_allows_rebuild(
+    peers, make_store, monkeypatch
+):
+    partition, device = peers
+    allocate = vmm.allocate
+    allocations = 0
+
+    def fail_second_staging(size, device_index, *, handle_type):
+        nonlocal allocations
+        if handle_type is None:
+            allocations += 1
+            if partition.rank == 1 and allocations == 2:
+                raise torch.OutOfMemoryError("injected staging page OOM")
+        return allocate(size, device_index, handle_type=handle_type)
+
+    def publish(store):
+        for layer in range(2):
+            store.publish_layer(
+                layer,
+                (
+                    ExpertWeightShard(
+                        "weight",
+                        _values(
+                            partition.first,
+                            partition.count,
+                            1048585,
+                            layer,
+                            torch.uint8,
+                            device,
+                        ),
+                        False,
+                    ),
+                ),
+                layout="staging-oom-test",
+            )
+
+    store = make_store()
+    publish(store)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(vmm, "allocate", fail_second_staging)
+            with pytest.raises(RuntimeError, match="injected staging page OOM"):
+                store.finalize()
+        assert store._closed
+        assert not store._finalized
+        assert not store._handles
+        assert not store._mappings
+        assert not store._reservations
+        dist.monitored_barrier()
+    finally:
+        store.close()
+
+    rebuilt = make_store()
+    try:
+        publish(rebuilt)
+        rebuilt.finalize()
+        for layer in range(2):
+            rebuilt.prefetch(layer)
+            rebuilt.acquire(layer)
+            expected = _values(
+                0, partition.num_experts, 1048585, layer, torch.uint8, device
+            )
+            torch.testing.assert_close(
+                rebuilt.weights(layer)["weight"], expected, rtol=0, atol=0
+            )
+            rebuilt.release(layer)
+    finally:
+        rebuilt.close()
+
+
 @pytest.mark.parametrize("layers", [2, 3])
 def test_composite_weights_and_queued_forward_lifetime(peers, make_store, layers):
     partition, device = peers

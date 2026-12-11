@@ -7,6 +7,14 @@ NVLink fabric. Call `gather_fabric_map()` during distributed setup. Shared buffe
 use CUDA IPC locally and symmetric memory across nodes; release them collectively
 only after all graphs and stream consumers finish.
 
+## Peer weight publication
+
+CUDA peer weight stores publish their finalized state only after every rank has
+allocated staging pages and built its composite views. A failure in this local
+phase is agreed before any rank can fetch weights or take the finalized close
+path. All ranks close partially built stores and report the failure; a caller
+that retries must construct a new store.
+
 ## Row reduce-scatter and multicast rows
 
 `triton.row_reduce_scatter` sums a set of rows of every rank's BF16 partial,

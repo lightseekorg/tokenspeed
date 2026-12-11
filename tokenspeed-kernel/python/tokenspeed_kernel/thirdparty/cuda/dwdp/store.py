@@ -534,78 +534,105 @@ class CudaPeerWeightStore:
         self._copy_edge_intervals(stream)
         stream.synchronize()
         self._barrier()
-        slot_pages = [0, 0]
-        for layer in self._layers.values():
-            slot_pages[layer.slot] = max(
-                slot_pages[layer.slot],
-                sum(
-                    f.layout.staging_pages for f in layer.fields if f.layout is not None
-                ),
-            )
-        self._slot_pages = slot_pages
-        self._staging_pools = [
-            [self._allocate(self.pool_page_bytes, shared=False) for _ in range(n)]
-            for n in slot_pages
-        ]
-        self._staging_bytes = sum(slot_pages) * self.pool_page_bytes
-        for layer in self._layers.values():
-            views = {}
-            plan = []
-            page_index = 0
-            for field in layer.fields:
-                shape = (self.partition.num_experts, *field.shape[1:])
-                if field.layout is None:
-                    value = torch.cat(
-                        [p["replicas"][layer.index, field.name] for p in payloads]
-                    ).to(self.device)
-                    views[field.name] = value
-                    nbytes = value.numel() * value.element_size()
-                    self._physical_bytes += nbytes
-                    self._replicated_bytes += nbytes
-                    field.replica = None
-                    continue
-                geometry = field.layout
-                address = self._reserve(geometry.virtual_bytes)
-                field.view_address = address
-                for begin, length in (
-                    (0, geometry.pre_bytes),
-                    (geometry.pre_bytes + geometry.source_bytes, geometry.post_bytes),
-                ):
-                    for offset in range(begin, begin + length, self.pool_page_bytes):
-                        self._map(
-                            address + offset,
-                            self.pool_page_bytes,
-                            self._staging_pools[layer.slot][page_index],
-                        )
-                        page_index += 1
-                self._map(
-                    address + geometry.pre_bytes, geometry.source_bytes, field.handle
+        error = None
+        try:
+            slot_pages = [0, 0]
+            for layer in self._layers.values():
+                slot_pages[layer.slot] = max(
+                    slot_pages[layer.slot],
+                    sum(
+                        f.layout.staging_pages
+                        for f in layer.fields
+                        if f.layout is not None
+                    ),
                 )
-                vmm.set_access(address, geometry.virtual_bytes, self.device.index)
-                pointer = address + geometry.view_offset
-                views[field.name] = vmm.tensor_view(
-                    pointer, shape, field.dtype, self.device, self._view_owner
-                )
-                plan.extend(
-                    self._copies(
-                        layer,
-                        field,
-                        geometry.remote_intervals(),
-                        pointer,
-                        self._peer_addresses,
+            self._slot_pages = slot_pages
+            self._staging_pools = [
+                [self._allocate(self.pool_page_bytes, shared=False) for _ in range(n)]
+                for n in slot_pages
+            ]
+            self._staging_bytes = sum(slot_pages) * self.pool_page_bytes
+            for layer in self._layers.values():
+                views = {}
+                plan = []
+                page_index = 0
+                for field in layer.fields:
+                    shape = (self.partition.num_experts, *field.shape[1:])
+                    if field.layout is None:
+                        value = torch.cat(
+                            [p["replicas"][layer.index, field.name] for p in payloads]
+                        ).to(self.device)
+                        views[field.name] = value
+                        nbytes = value.numel() * value.element_size()
+                        self._physical_bytes += nbytes
+                        self._replicated_bytes += nbytes
+                        field.replica = None
+                        continue
+                    geometry = field.layout
+                    address = self._reserve(geometry.virtual_bytes)
+                    field.view_address = address
+                    for begin, length in (
+                        (0, geometry.pre_bytes),
+                        (
+                            geometry.pre_bytes + geometry.source_bytes,
+                            geometry.post_bytes,
+                        ),
+                    ):
+                        for offset in range(
+                            begin, begin + length, self.pool_page_bytes
+                        ):
+                            self._map(
+                                address + offset,
+                                self.pool_page_bytes,
+                                self._staging_pools[layer.slot][page_index],
+                            )
+                            page_index += 1
+                    self._map(
+                        address + geometry.pre_bytes,
+                        geometry.source_bytes,
+                        field.handle,
                     )
+                    vmm.set_access(address, geometry.virtual_bytes, self.device.index)
+                    pointer = address + geometry.view_offset
+                    views[field.name] = vmm.tensor_view(
+                        pointer, shape, field.dtype, self.device, self._view_owner
+                    )
+                    plan.extend(
+                        self._copies(
+                            layer,
+                            field,
+                            geometry.remote_intervals(),
+                            pointer,
+                            self._peer_addresses,
+                        )
+                    )
+                self._views[layer.index] = views
+                by_peer: dict[int, list[tuple[int, int, int]]] = {}
+                for peer, dst, src, size in plan:
+                    by_peer.setdefault(peer, []).append((dst, src, size))
+                self._copy_engine.set_layer(
+                    layer.index,
+                    build_copy_schedule(
+                        by_peer, ranks=self.partition.size, rank=self.partition.rank
+                    ),
                 )
-            self._views[layer.index] = views
-            by_peer: dict[int, list[tuple[int, int, int]]] = {}
-            for peer, dst, src, size in plan:
-                by_peer.setdefault(peer, []).append((dst, src, size))
-            self._copy_engine.set_layer(
-                layer.index,
-                build_copy_schedule(
-                    by_peer, ranks=self.partition.size, rank=self.partition.rank
-                ),
-            )
-        stream.synchronize()
+            stream.synchronize()
+        except Exception as exc:
+            error = exc
+        errors = [None] * self.partition.size
+        dist.all_gather_object(
+            errors,
+            None if error is None else f"{type(error).__name__}: {error}",
+            group=self.group,
+        )
+        if any(errors):
+            failure = RuntimeError(f"Peer weight view finalization failed: {errors}")
+            # No rank publishes success; all can close partially built views locally.
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                failure.add_note(f"Peer weight cleanup failed: {cleanup_error}")
+            raise failure from error
         self._finalized = True
 
     def _require_ready(self) -> None:
