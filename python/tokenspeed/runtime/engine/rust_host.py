@@ -188,6 +188,7 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
     mark_jit_compile_serving,
@@ -1327,7 +1328,12 @@ class HostDataPlane:
             if self._replica_memory_transitions
             else nullcontext()
         )
-        with completion:
+        with (
+            allow_host_sync(
+                "memory transitions drain device work while scheduling is paused"
+            ),
+            completion,
+        ):
             for tag in tags:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()
