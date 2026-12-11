@@ -41,7 +41,7 @@ plain ``global_atomic_add_f32``.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 
 @gluon.jit
@@ -140,28 +140,30 @@ def gluon_bf16_moe_stage2_atomic_kernel(
     gl.assume(num_k > 1)
 
     # ---- Double-buffered K-loop (short K, but hides load latency at decode)
-    cdna4_async_copy.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
     )
-    cdna4_async_copy.buffer_load_to_shared(smem_b.index(0), b_base, b_off)
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(smem_b.index(0), b_base, b_off)
+    gl.amd.cdna4.async_copy.commit_group()
     a_base += BLOCK_K * stride_ak
     b_base += BLOCK_K * stride_bk
     for k in range(0, num_k - 1):
         l_idx = k % 2
         g_idx = 1 - l_idx
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(g_idx), a_base, a_offsets, mask=token_mask[:, None]
         )
-        cdna4_async_copy.buffer_load_to_shared(smem_b.index(g_idx), b_base, b_off)
-        cdna4_async_copy.commit_group()
-        cdna4_async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_b.index(g_idx), b_base, b_off
+        )
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(1)
         a = smem_a.index(l_idx).load(dot_a_layout)
         b = smem_b.index(l_idx).load(dot_b_layout)
         acc = gl.amd.cdna3.mfma(a, b, acc)
         a_base += BLOCK_K * stride_ak
         b_base += BLOCK_K * stride_bk
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     l_idx = (num_k - 1) % 2
     a = smem_a.index(l_idx).load(dot_a_layout)
     b = smem_b.index(l_idx).load(dot_b_layout)

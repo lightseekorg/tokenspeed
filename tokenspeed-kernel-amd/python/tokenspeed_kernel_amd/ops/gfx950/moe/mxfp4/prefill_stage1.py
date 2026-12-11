@@ -85,7 +85,7 @@ in for indexing only; the C-side is ``I_r``.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile,
@@ -234,7 +234,7 @@ def _prefetch_a_data_lds(
     # ``mask=token_mask[:, None]`` here to zero-fill padded sorted slots.
     offsets = offs_a + a_data_k_off
     if USE_ASYNC:
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a_tile,
             a_base_ptr,
             offsets,
@@ -371,7 +371,7 @@ def _read_a_lds_group(
     dot_a_layout: gl.constexpr,
     GROUP_M: gl.constexpr,
 ):
-    cur_a = cdna4_async_copy.load_shared_relaxed(
+    cur_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
         smem_a_tile.slice(GROUP_IDX * GROUP_M, GROUP_M, dim=0),
         dot_a_layout,
     )
@@ -834,37 +834,37 @@ def gluon_mxfp4_moe_stage1_e4m3_async_kernel(
     b_scale_base = b_scales_ptr + expert.to(gl.int64) * stride_bse_e
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma_layout)
 
-    cdna4_async_copy.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         smem_a_lo.index(0),
         a_base,
         a_offsets_lo,
         mask=token_mask[:, None],
     )
-    cdna4_async_copy.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         smem_a_hi.index(0),
         a_base,
         a_offsets_hi,
         mask=token_mask[:, None],
     )
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
     for tile_k in gl.static_range(0, NUM_K_TILES - 1):
         load_slot = tile_k % NUM_BUFFERS
         next_slot = (tile_k + 1) % NUM_BUFFERS
         next_a_offset = (tile_k + 1) * 256
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a_lo.index(next_slot),
             a_base,
             a_offsets_lo + next_a_offset,
             mask=token_mask[:, None],
         )
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a_hi.index(next_slot),
             a_base,
             a_offsets_hi + next_a_offset,
             mask=token_mask[:, None],
         )
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
 
         b_tile_offset = tile_k * B_DATA_K_STEP
         scale_tile_offset = tile_k * 256
@@ -880,10 +880,10 @@ def gluon_mxfp4_moe_stage1_e4m3_async_kernel(
             ptr=b_scale_base,
             offsets=b_scale_lo_offsets + scale_tile_offset,
         )
-        cdna4_async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.wait_group(1)
         # The copy wait is wave-local; the compiler emits the CTA barrier
         # that publishes every wave's LDS writes right after the wait.
-        a_lo = cdna4_async_copy.load_shared_relaxed(
+        a_lo = gl.amd.cdna4.async_copy.load_shared_relaxed(
             smem_a_lo.index(load_slot), dot_a_layout
         )
         acc = gl.amd.cdna4.mfma_scaled(
@@ -908,7 +908,7 @@ def gluon_mxfp4_moe_stage1_e4m3_async_kernel(
             ptr=b_scale_base,
             offsets=b_scale_hi_offsets + scale_tile_offset,
         )
-        a_hi = cdna4_async_copy.load_shared_relaxed(
+        a_hi = gl.amd.cdna4.async_copy.load_shared_relaxed(
             smem_a_hi.index(load_slot), dot_a_layout
         )
         acc = gl.amd.cdna4.mfma_scaled(
@@ -937,8 +937,8 @@ def gluon_mxfp4_moe_stage1_e4m3_async_kernel(
         ptr=b_scale_base,
         offsets=b_scale_lo_offsets + last_scale_offset,
     )
-    cdna4_async_copy.wait_group(0)
-    a_lo = cdna4_async_copy.load_shared_relaxed(
+    gl.amd.cdna4.async_copy.wait_group(0)
+    a_lo = gl.amd.cdna4.async_copy.load_shared_relaxed(
         smem_a_lo.index(last_slot), dot_a_layout
     )
     acc = gl.amd.cdna4.mfma_scaled(
@@ -962,7 +962,7 @@ def gluon_mxfp4_moe_stage1_e4m3_async_kernel(
         ptr=b_scale_base,
         offsets=b_scale_hi_offsets + last_scale_offset,
     )
-    a_hi = cdna4_async_copy.load_shared_relaxed(
+    a_hi = gl.amd.cdna4.async_copy.load_shared_relaxed(
         smem_a_hi.index(last_slot), dot_a_layout
     )
     acc = gl.amd.cdna4.mfma_scaled(
@@ -1613,7 +1613,7 @@ def gluon_mxfp4_moe_stage1_kernel(
         mask=token_mask[:, None],
         USE_ASYNC=A_FORMAT != "e4m3",
     )
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
     cur_b_gate, cur_b_up, b_scale_gate, b_scale_up = _load_b_pair_vgpr(
         b_base_ptr,
@@ -1648,7 +1648,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             RAW_SCALES,
         )
 
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     cur_a_group0 = _read_a_lds_group(
         smem_a_slot0,
         GROUP0_IDX,
@@ -1754,7 +1754,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 mask=token_mask[:, None],
                 USE_ASYNC=A_FORMAT != "e4m3",
             )
-            cdna4_async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
             nxt_a_scale_group0 = _load_a_scale_vgpr(
                 a_scales_ptr,
                 a_scale_base_offsets,
@@ -1873,7 +1873,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             )
 
         if not EARLY_A:
-            cdna4_async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
 
         if BLOCK_M == 128:
             gate_acc_group2, up_acc_group2 = _compute_gate_up_group(
@@ -1902,7 +1902,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             )
 
         # Drain A[k+1] prefetch; B[k+1] should also be done by now.
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         cur_a_group0 = _read_a_lds_group(
             smem_a_slot1,
             GROUP0_IDX,
@@ -1995,7 +1995,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 mask=token_mask[:, None],
                 USE_ASYNC=A_FORMAT != "e4m3",
             )
-            cdna4_async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
             nxt_a_scale_group0 = _load_a_scale_vgpr(
                 a_scales_ptr,
                 a_scale_base_offsets,
@@ -2109,7 +2109,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             )
 
         if not EARLY_A:
-            cdna4_async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
 
         if BLOCK_M == 128:
             gate_acc_group2, up_acc_group2 = _compute_gate_up_group(
@@ -2137,7 +2137,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 INTERLEAVED,
             )
 
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         cur_a_group0 = _read_a_lds_group(
             smem_a_slot1,
             GROUP0_IDX,
@@ -2229,7 +2229,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 mask=token_mask[:, None],
                 USE_ASYNC=A_FORMAT != "e4m3",
             )
-            cdna4_async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
             nxt_a_scale_group0 = _load_a_scale_vgpr(
                 a_scales_ptr,
                 a_scale_base_offsets,
@@ -2343,7 +2343,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             )
 
         if not EARLY_A:
-            cdna4_async_copy.commit_group()
+            gl.amd.cdna4.async_copy.commit_group()
 
         if BLOCK_M == 128:
             gate_acc_group2, up_acc_group2 = _compute_gate_up_group(
@@ -2371,7 +2371,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 INTERLEAVED,
             )
 
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         cur_a_group0 = _read_a_lds_group(
             smem_a_slot1,
             GROUP0_IDX,
@@ -2851,8 +2851,8 @@ def _wide_k_tile(
             (tile_k + 2) * block_k_packed,
             mask=token_mask,
         )
-        cdna4_async_copy.commit_group()
-    cdna4_async_copy.wait_group(WAIT_GROUPS)
+        gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.wait_group(WAIT_GROUPS)
     group_m: gl.constexpr = acc_group0.shape[0]
     b_scale = _b_scale_operand(cur_b_words, b_scale_word_shift, b_scale_layout)
     acc_group0 = _compute_mx_group(
@@ -3066,9 +3066,9 @@ def _wide_tile_gemm(
     slot_next = smem_a.index(1)
     slot_free = smem_a.index(2)
     _prefetch_a_data_lds(slot_cur, a_ptr, offs_a, 0, mask=token_mask)
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
     _prefetch_a_data_lds(slot_next, a_ptr, offs_a, BLOCK_K_PACKED, mask=token_mask)
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
     b_even, b_words_even, a_words0_even, a_words1_even = _wide_load_operands(
         b_base_ptr,
         b_scales_words_ptr,

@@ -104,6 +104,7 @@ if __name__ == "__main__":
         log_level="info",
         disaggregation_mode="null",
         kv_events_config=None,
+        bootstrap_send_timeout_seconds=300,
         dist_init_addr="127.0.0.1:25000",
         # The ranks get the args pickled: a builtin's partial survives that.
         zmq_handshake_endpoint=functools.partial(str, "tcp://127.0.0.1:25001"),

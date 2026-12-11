@@ -22,7 +22,6 @@
 
 from typing import Any
 
-from tokenspeed_kernel_amd._triton import cdna4_async_copy as async_copy
 from tokenspeed_kernel_amd._triton import gl, gluon
 
 
@@ -482,10 +481,10 @@ def ring_issue_weights(
     else:
         w_step: gl.constexpr = BK
         s_step: gl.constexpr = BK // 32
-    async_copy.global_load_to_shared(
+    gl.amd.cdna4.async_copy.global_load_to_shared(
         w_ring.index(slot), w_at + block * w_step, cache_modifier=".cg"
     )
-    async_copy.global_load_to_shared(
+    gl.amd.cdna4.async_copy.global_load_to_shared(
         s_ring.index(slot), s_at + block * s_step, cache_modifier=".cg"
     )
 
@@ -498,7 +497,7 @@ def ring_issue_activations(
     with cache modifier ``CACHE``. Masked rows stay unwritten: they feed only
     MFMA rows that are never stored."""
     _, _, x_ring = rings
-    async_copy.global_load_to_shared(
+    gl.amd.cdna4.async_copy.global_load_to_shared(
         x_ring.index(slot), x_at + block * BK, mask=x_mask, cache_modifier=CACHE
     )
 
@@ -618,7 +617,7 @@ def ring_dot(
     for i in range(blocks):
         # Block i's copies are complete in this lane; the barrier makes every
         # lane's copies visible and frees the slot the next copy refills.
-        async_copy.wait_group(depth - 2)
+        gl.amd.cdna4.async_copy.wait_group(depth - 2)
         gl.barrier()
         following = gl.minimum(i + depth - 1, blocks - 1)
         ring_issue_weights(
@@ -627,10 +626,10 @@ def ring_dot(
         ring_issue_activations(
             rings, (i + depth - 1) % depth, following, x_at, x_mask, BK, X_CACHE
         )
-        async_copy.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
         acc = ring_block(acc, rings, i % depth, BN, BK, NVFP4)
     # The ring is free again for the program's next tile.
-    async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     gl.barrier()
     return acc
 
@@ -715,7 +714,7 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
             )
             for s in gl.static_range(DEPTH - 1):
                 ring_issue_weights(rings, s, min(s, K // BK - 1), w_at, s_at, BK, NVFP4)
-                async_copy.commit_group()
+                gl.amd.cdna4.async_copy.commit_group()
         route = gl.load(Routes + expert * route_count + m, m < count, other=0).to(
             gl.int64
         )
@@ -735,7 +734,7 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
                 ring_issue_activations(
                     rings, s, min(s, K // BK - 1), x_at, x_mask, BK, ""
                 )
-                async_copy.commit_group()
+                gl.amd.cdna4.async_copy.commit_group()
             acc = ring_dot(
                 acc,
                 rings,

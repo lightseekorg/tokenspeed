@@ -70,6 +70,12 @@ Rust callers updating from 0.1 must include a fallback match arm. The minor
 version change keeps this source incompatibility out of ordinary 0.1 updates;
 the engine wire schema and Python wheel versioning are unchanged.
 
+Malformed engine output closes the client with `StreamError::Protocol`. It
+ends active streams and pending/queued controls, and is retained for
+`wait_closed()` subscribers. Dropping an undecodable reply could otherwise
+leave a control operation owning its turn indefinitely. Rebuild the failed
+engine group before attaching a new client.
+
 `crates/ts-wire/tests/fixtures/` holds messages written by the Python encoder.
 `cargo test` decodes each one, compares it field by field with the values the
 generator used, and re-encodes it byte for byte;
@@ -126,6 +132,25 @@ shutting down a caller's separate runtime does not release its turn. Any send
 failure closes the connection, including failure at the first engine: a
 timed-out send may still deliver frames, and late replies cannot safely be
 assigned to a subsequent operation.
+
+Use `EngineClient::control_with_timeout(request, duration)` when an operation
+must have its own final deadline. The budget includes queueing, sends and all
+engine replies, and survives caller cancellation. Expiry while still queued
+returns `ControlQueueTimeout` without sending or closing the client. Expiry
+once dispatched closes it with `StreamError::ControlTimeout` before releasing
+the operation turn, so a late reply cannot complete a retry. Rebuild the failed
+engine group before attaching a new client. The original `control` method
+retains its unbounded, cancellation-safe behavior.
+
+Python frontends and `WireDriver.control` expose the same optional `timeout_s`
+keyword. Select a budget that includes normal weight transfer and memory work;
+an `asyncio.wait_for` around an unbounded call only cancels that caller.
+
+`--cpu-collective-timeout-seconds` also bounds every encode exchange.
+Its ingress waits at most 50 ms even without requests, so idle encode ranks
+still rendezvous; this differs from the language-model loop's indefinite
+wait for external input. Configure the budget above that polling interval
+and the longest expected encode step.
 
 ## Building
 
@@ -307,3 +332,9 @@ cargo run --release --example generate -- tcp://127.0.0.1:30500 <N> <max-new-tok
 ```
 
 Each line of the prompts file is a comma-separated list of prompt token ids.
+
+Python control callers can distinguish `ControlQueueTimeout` (the operation
+was not sent and the client remains usable) from `ControlTimeout` (a dispatched
+operation expired and closed the client). Both inherit from `EngineError`, so
+existing error handlers remain compatible. A fatal timeout requires engine
+recovery; retrying that client cannot revive it.

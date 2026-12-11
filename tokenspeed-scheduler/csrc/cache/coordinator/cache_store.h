@@ -283,6 +283,12 @@ public:
     // group, including State; replayable groups publish no entries.
     enum class BoundaryResidency { kNone, kPartial, kComplete };
     BoundaryResidency DeviceBoundaryResidency(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // O(1) equivalent of `DeviceBoundaryResidency(...) == kComplete` when the
+    // caller already holds `node`.
+    bool DeviceBoundaryComplete(const BoundaryTree::Node& node) const {
+        const std::int32_t cached = node.Entries(BoundaryTree::kDevice);
+        return cached > 0 && cached == NumBoundaryKeys(node.tail_tokens);
+    }
     // The pool of a tier.
     template <CacheTier Tier>
     const BlockPool& TierPool() const {
@@ -334,8 +340,35 @@ public:
     // Recorded write-back identities, maintained by PendingHostStore. They
     // protect a pending recovery route but are never readable Host hits.
     const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
+    std::uint64_t PendingHostKeySettlements() const noexcept { return pending_host_key_settlements_; }
 
     bool HasReservedHostKey(const CacheKey& key) const { return reserved_host_keys_.contains(key); }
+
+    // Configures the boundary-token threshold used to distinguish Host inserts
+    // and reuses that may qualify for Disk cleaning from short-prompt churn.
+    void ConfigureDiskCleaningAdmission(std::int32_t min_clean_tokens) {
+        disk_cleaning_min_tokens_ = min_clean_tokens;
+        if (host_pool_ != nullptr) {
+            for (CacheGroup& group : groups_) {
+                group.Index().SetCleaningMinTokens(*host_pool_, min_clean_tokens);
+            }
+        }
+    }
+    bool CouldAdmitForDiskCleaning(const BoundaryTree::Node* node, std::int32_t logical_block_index,
+                                   std::uint32_t group_id) const {
+        if (disk_cleaning_min_tokens_ <= 0) return true;
+        std::int64_t branch_tokens = node != nullptr ? node->boundary_tokens : 0;
+        if (branch_tokens <= 0 && logical_block_index >= 0) {
+            const std::int32_t group_granularity = groups_[group_id].Spec().block_granularity;
+            const std::int64_t span = group_granularity > 0 ? group_granularity : prefix_granularity_;
+            branch_tokens = (static_cast<std::int64_t>(logical_block_index) + 1) * span;
+        }
+        return branch_tokens <= 0 || branch_tokens >= disk_cleaning_min_tokens_;
+    }
+    void NoteQualifyingHostInsert() noexcept { ++qualifying_host_inserts_; }
+    void NoteRepairHostInsert() noexcept { ++repair_host_inserts_; }
+    std::uint64_t QualifyingHostInserts() const noexcept { return qualifying_host_inserts_; }
+    std::uint64_t RepairHostInserts() const noexcept { return repair_host_inserts_; }
 
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
@@ -385,6 +418,7 @@ private:
 
     friend class CacheEvictor;
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
+    std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
@@ -403,6 +437,9 @@ private:
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
     CacheMutationSink mutation_sink_;
+    std::int32_t disk_cleaning_min_tokens_{0};
+    std::uint64_t qualifying_host_inserts_{0};
+    std::uint64_t repair_host_inserts_{0};
 };
 
 }  // namespace tokenspeed
