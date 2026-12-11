@@ -63,17 +63,30 @@ _HEAD_GROUPS_PER_CTA = 4
 
 
 @gluon.jit
-def _tile_slots(slots, slot_row, tile_idx, length, capacity, TILE_K, LAYOUT):
-    """Return (clamped slot, valid) for one tile of a query row's selections.
+def _load_slots(slots, slot_row, tile_idx, width, TILE_K, LAYOUT: gl.constexpr):
+    """Raw slots of one tile of a query row's selections.
 
-    length is at most the slot row width. Positions past it load -1, and one
-    unsigned compare rejects them with negative and out-of-capacity slots.
+    The load does not wait for the length. Positions past the width read the
+    buffer's out-of-bounds zero with no select; the length (at most the
+    width) marks them invalid. The result is checked only where it is used
+    (_slot_valid): loads complete in issue order, so checking it at once
+    would also wait for every load issued before it.
     """
     positions = tile_idx * TILE_K + gl.arange(0, TILE_K, layout=LAYOUT)
-    slot = gl.amd.cdna4.buffer_load(
-        slots + slot_row, positions, mask=positions < length, other=-1
+    return gl.amd.cdna4.buffer_load(slots + slot_row, positions, mask=positions < width)
+
+
+@gluon.jit
+def _slot_valid(slot, tile_idx, length, capacity, TILE_K, LAYOUT: gl.constexpr):
+    """(clamped slot, valid) of raw tile slots.
+
+    Positions past the length are invalid, and one unsigned compare rejects
+    negative and out-of-capacity slots.
+    """
+    positions = tile_idx * TILE_K + gl.arange(0, TILE_K, layout=LAYOUT)
+    valid = (slot.to(gl.uint32, bitcast=True) < capacity.to(gl.uint32)) & (
+        positions < length
     )
-    valid = slot.to(gl.uint32, bitcast=True) < capacity.to(gl.uint32)
     return gl.where(valid, slot, 0), valid
 
 
@@ -90,68 +103,110 @@ def _page_row(slot, page_stride):
 
 
 @gluon.jit
-def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
-    """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
-
-    A lane owns 32 contiguous value bytes of a row (two dwordx4). Chunk ``c``
-    covers dims ``16c..16c+15``, whose E8M0 scale is byte ``c // 2``. Invalid
-    rows (clamped to slot 0) load zero values.
-    """
-    scale_layout: gl.constexpr = gl.SliceLayout(2, RAW_LAYOUT)
+def _swa_bases(slot, page_stride):
+    """Byte offsets of SWA rows (64 x 512 E4M3 bytes, then 64 x 16 E8M0)."""
     page_base, row = _page_row(slot, page_stride)
-    chunks = gl.arange(0, 32, layout=gl.SliceLayout(0, scale_layout))
-    lanes = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
-    value_offsets = (
-        (page_base + row * 512)[:, None, None]
-        + (chunks * 16)[None, :, None]
-        + lanes[None, None, :]
-    )
-    scale_offsets = (page_base + 64 * 512 + row * 16)[:, None] + (chunks // 2)[None, :]
-    values = gl.load(cache + value_offsets, mask=valid[:, None, None], other=0)
-    return values, gl.load(cache + scale_offsets)
+    return page_base + row * 512, page_base + 64 * 512 + row * 16
 
 
 @gluon.jit
-def _dequant_swa_rows(values, scales):
-    """E4M3 times E8M0 scale into BF16 [TILE_K, 512]."""
+def _global_bases(slot, page_stride):
+    """Byte offsets of global rows (64 x 256 E2M1 bytes, then 64 x 32 E4M3)."""
+    page_base, row = _page_row(slot, page_stride)
+    return page_base + row * 256, page_base + 64 * 256 + row * 32
+
+
+@gluon.jit
+def _load_swa_chunk(
+    cache, row_base, valid, CHUNK: gl.constexpr, RAW_LAYOUT: gl.constexpr
+):
+    """E4M3 bytes [TILE_K, 4, 32] of 128-dim chunk CHUNK of a tile's SWA rows.
+
+    Lane group g of a row's lanes owns dims 128g + 32 CHUNK + [0, 32), one
+    E8M0 block. Invalid rows (clamped to slot 0, which may hold NaN codes)
+    load zero values: P is zero there, but 0 x NaN is not.
+    """
+    groups = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, RAW_LAYOUT)))
+    lanes = gl.arange(0, 32, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
+    return gl.load(
+        cache
+        + row_base[:, None, None]
+        + (groups * 128 + 32 * CHUNK)[None, :, None]
+        + lanes[None, None, :],
+        mask=valid[:, None, None],
+        other=0,
+    )
+
+
+@gluon.jit
+def _load_swa_scales(cache, scale_base, RAW_LAYOUT: gl.constexpr):
+    """The E8M0 bytes 4g + [0, 4) of lane group g (chunks 0-3) as one int32 [TILE_K, 4]."""
+    groups = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, RAW_LAYOUT)))
+    return gl.load(
+        cache.to(gl.pointer_type(gl.int32))
+        + (scale_base // 4)[:, None]
+        + groups[None, :]
+    )
+
+
+@gluon.jit
+def _swa_scale(scales, CHUNK: gl.constexpr):
+    """E8M0 scale bytes [TILE_K, 4] of chunk CHUNK."""
+    return ((scales >> (8 * CHUNK)) & 0xFF).to(gl.uint8)
+
+
+@gluon.jit
+def _dequant_swa_chunk(values, scales):
+    """E4M3 times E8M0 scale into BF16 [TILE_K, 4, 32]."""
     scales, values = gl.broadcast(scales[:, :, None], values)
-    kv = gl.amd.cdna4.scaled_upcast(
+    return gl.amd.cdna4.scaled_upcast(
         values.to(gl.float8e4nv, bitcast=True), scales, gl.bfloat16
     )
-    return kv.reshape([kv.shape[0], 512])
 
 
 @gluon.jit
-def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
-    """Load global rows: E2M1 words [TILE_K, 16, 2, 2], E4M3 scales [TILE_K, 16, 2].
+def _load_global_chunk(cache, row_base, CHUNK: gl.constexpr, RAW_LAYOUT: gl.constexpr):
+    """E2M1 words [TILE_K, 4, 4] of 128-dim chunk CHUNK of a tile's global rows.
 
-    A lane owns 16 contiguous packed bytes (32 dims) of a row: chunk ``c``,
-    scale group ``g`` of 16 dims (scale byte ``2c + g``), and word ``w``.
+    Lane group g owns dims 128g + 32 CHUNK + [0, 32) (16 bytes).
+    """
+    groups = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, RAW_LAYOUT)))
+    words = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
+    return gl.load(
+        cache.to(gl.pointer_type(gl.int32))
+        + (row_base // 4)[:, None, None]
+        + (groups * 16 + 4 * CHUNK)[None, :, None]
+        + words[None, None, :]
+    )
+
+
+@gluon.jit
+def _load_global_scales(cache, scale_base, RAW_LAYOUT: gl.constexpr):
+    """The E4M3 bytes 8g + [0, 8) of lane group g as two int32 [TILE_K, 4]."""
+    groups = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, RAW_LAYOUT)))
+    words = (
+        cache.to(gl.pointer_type(gl.int32))
+        + (scale_base // 4)[:, None]
+        + 2 * groups[None, :]
+    )
+    return gl.load(words), gl.load(words + 1)
+
+
+@gluon.jit
+def _global_scale(low, high, valid, CHUNK: gl.constexpr, RAW_LAYOUT: gl.constexpr):
+    """E4M3 scale bytes [TILE_K, 4, 4] of chunk CHUNK's words: word w takes byte 2 CHUNK + w // 2.
+
     Invalid rows (clamped to slot 0) get zero scales, which zero the row:
     E2M1 has no Inf or NaN.
     """
-    scale_layout: gl.constexpr = gl.SliceLayout(3, RAW_LAYOUT)
-    chunk_layout: gl.constexpr = gl.SliceLayout(0, scale_layout)
-    page_base, row = _page_row(slot, page_stride)
-    chunks = gl.arange(0, 16, layout=gl.SliceLayout(1, chunk_layout))
-    groups = gl.arange(0, 2, layout=gl.SliceLayout(0, chunk_layout))
-    scale_idx = chunks[:, None] * 2 + groups[None, :]
-    words = gl.arange(
-        0,
-        2,
-        layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, RAW_LAYOUT))),
-    )
-    word_offsets = (
-        ((page_base + row * 256) // 4)[:, None, None, None]
-        + (scale_idx * 2)[None, :, :, None]
-        + words[None, None, None, :]
-    )
-    scale_offsets = (page_base + 64 * 256 + row * 32)[:, None, None] + scale_idx[
-        None, :, :
-    ]
-    values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
-    scales = gl.load(cache + scale_offsets)
-    return values, gl.where(valid[:, None, None], scales, 0)
+    words = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
+    shift = 8 * ((2 * CHUNK + words // 2) % 4)
+    if CHUNK < 2:
+        scales = low
+    else:
+        scales = high
+    scales = gl.where(valid[:, None], scales, 0)
+    return ((scales[:, :, None] >> shift[None, None, :]) & 0xFF).to(gl.uint8)
 
 
 @gluon.jit
@@ -163,8 +218,8 @@ def _f32_pair(pair):
 
 
 @gluon.jit
-def _dequant_global_rows(values, scales):
-    """E2M1 (even dim in the low nibble) times E4M3 into BF16 [TILE_K, 512].
+def _dequant_global_chunk(values, scales):
+    """E2M1 words (even dim in the low nibble) times E4M3 into BF16 [TILE_K, 4, 32].
 
     Both factors convert exactly to FP32, so their product is exact before the
     single BF16 rounding.
@@ -174,7 +229,6 @@ def _dequant_global_rows(values, scales):
     # shape of v_pk_mul_f32, whose op_sel_hi:[1,0] reads that low half for both
     # products.
     scale = scale.to(gl.int32, bitcast=True).to(gl.int64)
-    values, scale = gl.broadcast(values, scale[:, :, :, None])
     # Each v_cvt_scalef32_pk_f32_fp4 turns one byte (op_sel picks it from the
     # word) into an FP32 pair at unit scale, and one v_pk_mul_f32 scales the
     # pair; results return as int64. Inline asm because Gluon has no FP4 dtype
@@ -203,58 +257,186 @@ def _dequant_global_rows(values, scales):
     low = gl.join(gl.join(low0, low2), gl.join(low1, low3))
     high = gl.join(gl.join(high0, high2), gl.join(high1, high3))
     kv = gl.join(low, high)
-    return kv.reshape([kv.shape[0], 512]).to(gl.bfloat16)
+    return kv.reshape([kv.shape[0], 4, 32]).to(gl.bfloat16)
 
 
 @gluon.jit
-def _attend_tile(
-    kv_shared,
-    valid_rows,
-    q_dot,
+def _query_chunks(q_tile, q_smem, READ_LAYOUT: gl.constexpr, DOT_LAYOUT: gl.constexpr):
+    """The four Q chunks [BLOCK_H, 128] in QK operand order, staged through LDS.
+
+    q_tile [BLOCK_H, 512] is a coalesced load. Operand dim 32t + 8g + j of
+    chunk c is head dim 128g + 32c + 8t + j, the order in which _key_operand
+    lays out a chunk's K: a lane of group g then holds K dims it loaded
+    itself, and the dot product is unchanged. Each lane reads the 256 bytes
+    of head dims 128g + [0, 128) it holds over all four chunks.
+    """
+    rows: gl.constexpr = q_tile.shape[0]
+    q_smem.store(q_tile)
+    q = q_smem.load(READ_LAYOUT).reshape([rows, 4, 2, 2, 4, 8])
+    # [rows, g, c // 2, c % 2, t, j] -> [rows, t, g, j, c // 2, c % 2]
+    even, odd = q.permute([0, 4, 1, 5, 2, 3]).split()
+    q0, q2 = even.split()
+    q1, q3 = odd.split()
+    return (
+        gl.convert_layout(q0.reshape([rows, 128]), DOT_LAYOUT),
+        gl.convert_layout(q1.reshape([rows, 128]), DOT_LAYOUT),
+        gl.convert_layout(q2.reshape([rows, 128]), DOT_LAYOUT),
+        gl.convert_layout(q3.reshape([rows, 128]), DOT_LAYOUT),
+    )
+
+
+@gluon.jit
+def _key_operand(kv, LAYOUT: gl.constexpr):
+    """K^T [128, TILE_K] of a chunk [TILE_K, 4, 32] in the order of _query_chunk."""
+    rows: gl.constexpr = kv.shape[0]
+    kt = kv.reshape([rows, 4, 4, 8]).permute([0, 2, 1, 3]).reshape([rows, 128])
+    return gl.convert_layout(kt.permute([1, 0]), LAYOUT)
+
+
+@gluon.jit
+def _chunk_scores(kv, kv_chunk, q_chunk, scores, active, LAYOUT: gl.constexpr):
+    """Store a dequantized chunk [TILE_K, 4, 32] for PV and add its Q.K^T."""
+    kv_chunk.store(kv.reshape([kv.shape[0], 128]))
+    if active:
+        scores = gl.amd.cdna4.mfma(q_chunk, _key_operand(kv, LAYOUT), scores)
+    return scores
+
+
+@gluon.jit
+def _rope_chunk(values, CHUNK: gl.constexpr, rope_row, ROPE_DIM: gl.constexpr):
+    """Inverse RoPE of a chunk tile [BLOCK_H, 128] (FP32); column n is head dim
+    128 (n // 32) + 32 CHUNK + n % 32, and a pair's columns share a lane."""
+    rows: gl.constexpr = values.shape[0]
+    even, odd = values.reshape([rows, 64, 2]).split()
+    pairs = gl.arange(0, 64, layout=gl.SliceLayout(0, even.type.layout))
+    dims = 128 * (pairs // 16) + 32 * CHUNK + 2 * (pairs % 16)
+    start: gl.constexpr = 512 - ROPE_DIM
+    rope = dims >= start
+    pair = gl.where(rope, (dims - start) // 2, 0)
+    cosine = gl.load(rope_row + pair, mask=rope, other=1.0)[None, :]
+    sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)[None, :]
+    rotated = gl.join(even * cosine - odd * sine, odd * cosine + even * sine)
+    return rotated.reshape([rows, 128])
+
+
+@gluon.jit
+def _store_chunk(
+    acc,
+    scale,
+    CHUNK: gl.constexpr,
+    base,
+    mask,
+    rope_row,
+    ROPE_DIM: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):
+    """Store a chunk tile [BLOCK_H, 128] times scale [BLOCK_H] at base + head dim.
+
+    base is [BLOCK_H, 1] row pointers (BF16 output or FP32 partials) and mask
+    [BLOCK_H] the stored heads; RoPE (BF16 output only) rotates the chunk if
+    it holds rope dims.
+    """
+    cols = gl.arange(0, 128, layout=gl.SliceLayout(0, LAYOUT))
+    dims = 128 * (cols // 32) + 32 * CHUNK + cols % 32
+    values = acc * scale[:, None]
+    if base.dtype.element_ty == gl.bfloat16:
+        values = values.to(gl.bfloat16)
+        if ROPE_DIM > 0:
+            if 3 * 128 + 32 * CHUNK + 31 >= 512 - ROPE_DIM:
+                values = _rope_chunk(
+                    values.to(gl.float32), CHUNK, rope_row, ROPE_DIM
+                ).to(gl.bfloat16)
+                values = gl.convert_layout(values, LAYOUT)
+    gl.store(base + dims[None, :], values, mask=mask[:, None])
+
+
+@gluon.jit
+def _assemble(c0, c1, c2, c3):
+    """[BLOCK_H, 512] head-dim order from chunk tiles [BLOCK_H, 128].
+
+    Column 32g + e of chunk c is head dim 128g + 32c + e.
+    """
+    rows: gl.constexpr = c0.shape[0]
+    x = gl.join(gl.join(c0, c2), gl.join(c1, c3))
+    return x.reshape([rows, 4, 32, 4]).permute([0, 1, 3, 2]).reshape([rows, 512])
+
+
+@gluon.jit
+def _softmax_pv(
+    scores,
+    score_valid,
     valid_heads,
-    softmax_scale,
+    scale_log2,
     max_value,
-    denominator,
-    accumulator,
-    row_sum,
+    partial_sum,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+    sum0,
+    sum1,
+    sum2,
+    sum3,
     row_count,
+    kv0,
+    kv1,
+    kv2,
+    kv3,
     active,
     with_row_sum,
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
     MFMA_LAYOUT: gl.constexpr,
 ):
-    """Fold the dequantized BF16 tile [TILE_K, 512] in kv_shared into the softmax."""
-    k_dot_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1, parent=MFMA_LAYOUT, k_width=8
-    )
+    """Fold a tile's scores into the base-2 online softmax and O += P.V per chunk.
+
+    partial_sum [BLOCK_H, TILE_K] keeps each lane's share of the denominator,
+    reduced once after the last tile, so a tile needs no cross-wave sum.
+    """
     p_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=MFMA_LAYOUT, k_width=8
     )
-    v_dot = kv_shared.load(k_dot_layout)
+    v_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=MFMA_LAYOUT, k_width=8
+    )
     if active:
-        k_dot = kv_shared.permute([1, 0]).load(k_dot_layout)
-        scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=MFMA_LAYOUT)
-        scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores) * softmax_scale
         scores = gl.where(
-            valid_heads[:, None] & valid_rows[None, :], scores, -float("inf")
+            valid_heads[:, None] & score_valid[None, :],
+            scores * scale_log2,
+            -float("inf"),
         )
-        tile_max = gl.max(scores, axis=1)
-        next_max = gl.maximum(max_value, tile_max)
-        safe_next_max = gl.where(next_max > -float("inf"), next_max, 0.0)
-        previous_scale = gl.exp(max_value - safe_next_max)
-        probabilities = gl.exp(scores - safe_next_max[:, None])
-        denominator = previous_scale * denominator + gl.sum(probabilities, axis=1)
-        accumulator *= previous_scale[:, None]
+        next_max = gl.maximum(max_value, gl.max(scores, axis=1))
+        safe_max = gl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = gl.exp2(max_value - safe_max)
+        probabilities = gl.exp2(scores - safe_max[:, None])
+        partial_sum = partial_sum * alpha[:, None] + probabilities
         p_dot = gl.convert_layout(probabilities.to(gl.bfloat16), p_dot_layout)
-        accumulator = gl.amd.cdna4.mfma(p_dot, v_dot, accumulator)
+        acc0 = gl.amd.cdna4.mfma(p_dot, kv0.load(v_dot_layout), acc0 * alpha[:, None])
+        acc1 = gl.amd.cdna4.mfma(p_dot, kv1.load(v_dot_layout), acc1 * alpha[:, None])
+        acc2 = gl.amd.cdna4.mfma(p_dot, kv2.load(v_dot_layout), acc2 * alpha[:, None])
+        acc3 = gl.amd.cdna4.mfma(p_dot, kv3.load(v_dot_layout), acc3 * alpha[:, None])
         max_value = next_max
     if with_row_sum:
         # Invalid rows dequantize to zero, so all-one weights give the V row sum.
         ones = gl.full([BLOCK_H, TILE_K], 1.0, dtype=gl.bfloat16, layout=p_dot_layout)
-        row_sum = gl.amd.cdna4.mfma(ones, v_dot, row_sum)
-        row_count += gl.sum(valid_rows.to(gl.int32), axis=0)
-    return max_value, denominator, accumulator, row_sum, row_count
+        sum0 = gl.amd.cdna4.mfma(ones, kv0.load(v_dot_layout), sum0)
+        sum1 = gl.amd.cdna4.mfma(ones, kv1.load(v_dot_layout), sum1)
+        sum2 = gl.amd.cdna4.mfma(ones, kv2.load(v_dot_layout), sum2)
+        sum3 = gl.amd.cdna4.mfma(ones, kv3.load(v_dot_layout), sum3)
+        row_count += gl.sum(score_valid.to(gl.int32), axis=0)
+    return (
+        max_value,
+        partial_sum,
+        acc0,
+        acc1,
+        acc2,
+        acc3,
+        sum0,
+        sum1,
+        sum2,
+        sum3,
+        row_count,
+    )
 
 
 @gluon.jit
@@ -352,9 +534,13 @@ def gluon_dsv41_selected_attention_gfx950(
 ):
     # Program (t, s, b) covers query row t, the s-th contiguous share of its
     # selected tiles (SWA tiles first, then global tiles) and head block b.
-    # With one split it adds the sink and writes the output; otherwise it
-    # writes partial softmax state for the reduce kernel. Four waves split a
-    # tile's rows for QK and the head dims for PV.
+    # Shares follow the slot widths, so the first slot loads need not wait for
+    # the lengths. With one split it adds the sink and writes the output;
+    # otherwise it writes partial softmax state for the reduce kernel.
+    # Each wave owns 16 rows of a 64-row tile: a lane loads a quarter of its
+    # row (128 SWA bytes, 64 global bytes), and per 128-dim chunk dequantizes
+    # it, runs QK on it from registers and stores it to LDS, from which every
+    # wave reads V for its head dims.
     mfma: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
@@ -366,24 +552,33 @@ def gluon_dsv41_selected_attention_gfx950(
         [1, 1, 8], [1, 1, 64], [1, 4, 1], [2, 1, 0]
     )
     swa_raw_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 2, 16], [4, 16, 1], [4, 1, 1], [2, 1, 0]
+        [1, 1, 32], [16, 4, 1], [4, 1, 1], [2, 0, 1]
     )
     global_raw_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 2, 2], [4, 16, 1, 1], [4, 1, 1, 1], [3, 2, 1, 0]
+        [1, 1, 4], [16, 4, 1], [4, 1, 1], [2, 0, 1]
     )
     swa_row_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, swa_raw_layout))
     global_row_layout: gl.constexpr = gl.SliceLayout(
-        1, gl.SliceLayout(2, gl.SliceLayout(3, global_raw_layout))
+        1, gl.SliceLayout(2, global_raw_layout)
     )
     score_row_layout: gl.constexpr = gl.SliceLayout(0, mfma)
     head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
-    # 8 elements of padding every 128 and 16 more every row spread the tile
-    # stores (32 or 64 contiguous bytes a lane) over the LDS banks.
+    # A chunk row is 256 bytes; 16 bytes of padding a row put the 16 rows of a
+    # store phase on distinct banks.
     kv_shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[128, 8], [512, 16]], [TILE_K, HEAD_DIM], [1, 0]
+        [[128, 8]], [TILE_K, 128], [1, 0]
     )
     q_dot_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=mfma, k_width=8
+    )
+    k_dot_layout: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma, k_width=8
+    )
+    # Q staging (in kv0's LDS before the first tile, so with its padding):
+    # lane h + 16g of every wave reads head h's dims 128g + [0, 128).
+    q_read_layout: gl.constexpr = gl.BlockedLayout([1, 128], [16, 4], [4, 1], [0, 1])
+    q_smem_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[128, 8]], [BLOCK_H, HEAD_DIM], [1, 0]
     )
 
     token_idx = gl.program_id(axis=0)
@@ -393,27 +588,29 @@ def gluon_dsv41_selected_attention_gfx950(
     head_base = head_block * (HEAD_GROUPS * BLOCK_H)
     single = num_splits == 1
     swa_len = gl.minimum(gl.maximum(gl.load(swa_lens + token_idx), 0), swa_width)
-    swa_tiles = gl.cdiv(swa_len, TILE_K)
+    swa_tiles = gl.cdiv(swa_width, TILE_K)
     swa_row = token_idx.to(tl.int64) * swa_slot_stride
     if HAS_GLOBAL:
         global_len = gl.minimum(
             gl.maximum(gl.load(global_lens + token_idx), 0), global_width
         )
         global_row = token_idx.to(tl.int64) * global_slot_stride
+        total_tiles = swa_tiles + gl.cdiv(global_width, TILE_K)
     else:
         global_len = 0
         global_row = token_idx.to(tl.int64) * 0
-    total_tiles = swa_tiles + gl.cdiv(global_len, TILE_K)
+        total_tiles = swa_tiles
     tile_begin = split_idx * total_tiles // num_splits
     tile_end = (split_idx + 1) * total_tiles // num_splits
     # This split's SWA tiles [swa_first, swa_stop) and global tiles
-    # [global_first, global_stop); rows past its share read as invalid.
+    # [global_first, global_stop); the loops end at the last tile with a row
+    # below the length.
     swa_first = gl.minimum(tile_begin, swa_tiles)
-    swa_stop = gl.minimum(tile_end, swa_tiles)
-    swa_bound = gl.minimum(swa_len, swa_stop * TILE_K)
+    swa_stop = gl.minimum(gl.minimum(tile_end, swa_tiles), gl.cdiv(swa_len, TILE_K))
     global_first = gl.maximum(tile_begin, swa_tiles) - swa_tiles
-    global_stop = gl.maximum(tile_end, swa_tiles) - swa_tiles
-    global_bound = gl.minimum(global_len, global_stop * TILE_K)
+    global_stop = gl.minimum(
+        gl.maximum(tile_end, swa_tiles) - swa_tiles, gl.cdiv(global_len, TILE_K)
+    )
 
     if HEAD_GROUPS > 1:
         # Bit g of active_groups marks a head group with a nonzero query, which
@@ -446,9 +643,11 @@ def gluon_dsv41_selected_attention_gfx950(
         # One group always runs; a zero query just scores zero.
         active_groups = 1
         need_row_sum = False
-    kv_shared = gl.allocate_shared_memory(
-        gl.bfloat16, [TILE_K, HEAD_DIM], layout=kv_shared_layout
-    )
+    # The tile's four 128-dim chunks [TILE_K, 128].
+    kv0 = gl.allocate_shared_memory(gl.bfloat16, [TILE_K, 128], layout=kv_shared_layout)
+    kv1 = gl.allocate_shared_memory(gl.bfloat16, [TILE_K, 128], layout=kv_shared_layout)
+    kv2 = gl.allocate_shared_memory(gl.bfloat16, [TILE_K, 128], layout=kv_shared_layout)
+    kv3 = gl.allocate_shared_memory(gl.bfloat16, [TILE_K, 128], layout=kv_shared_layout)
 
     q_heads = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_layout))
     q_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_layout))
@@ -462,8 +661,13 @@ def gluon_dsv41_selected_attention_gfx950(
         )
     # Partial rows are [token, split, head] ([token, split] for row sums).
     part_row = (token_idx * num_splits + split_idx).to(tl.int64)
-    row_sum = gl.zeros([BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma)
+    sum0 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
+    sum1 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
+    sum2 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
+    sum3 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
     row_count = 0
+    log2e: gl.constexpr = 1.4426950408889634
+    scale_log2 = softmax_scale * log2e
 
     for group in range(HEAD_GROUPS):
         active = ((active_groups >> group) & 1) != 0
@@ -475,15 +679,6 @@ def gluon_dsv41_selected_attention_gfx950(
                 + group * BLOCK_H
                 + gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, q_dot_layout))
             )
-            dot_dims = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, q_dot_layout))
-            q_dot = gl.load(
-                q
-                + token_idx.to(tl.int64) * stride_q_t
-                + dot_heads[:, None].to(tl.int64) * stride_q_h
-                + dot_dims[None, :],
-                mask=(dot_heads < num_heads)[:, None],
-                other=0.0,
-            )
             score_heads = (
                 head_base + group * BLOCK_H + gl.arange(0, BLOCK_H, layout=head_layout)
             )
@@ -493,240 +688,337 @@ def gluon_dsv41_selected_attention_gfx950(
             sink = gl.load(attn_sink + score_heads, mask=valid_heads, other=0.0).to(
                 gl.float32
             )
-            max_value = gl.where(single, sink, -float("inf"))
-            denominator = gl.where(single, 1.0, 0.0) + gl.zeros(
-                [BLOCK_H], dtype=gl.float32, layout=head_layout
-            )
-            accumulator = gl.zeros([BLOCK_H, HEAD_DIM], dtype=gl.float32, layout=mfma)
+            max_value = gl.where(single, sink * log2e, -float("inf"))
+            partial_sum = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma)
+            acc0 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
+            acc1 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
+            acc2 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
+            acc3 = gl.zeros([BLOCK_H, 128], dtype=gl.float32, layout=mfma)
 
-            # Software pipeline: slots are fetched two tiles ahead and rows one
-            # tile ahead of the tile being dequantized and attended. Both
-            # segments' first tiles are issued before the SWA loop.
+            q_tile = gl.load(
+                q
+                + token_idx.to(tl.int64) * stride_q_t
+                + heads[:, None].to(tl.int64) * stride_q_h
+                + q_dims[None, :],
+                mask=(heads < num_heads)[:, None],
+                other=0.0,
+            )
+            # Software pipeline: raw slots are fetched two tiles ahead and rows
+            # one tile ahead of the tile being dequantized and attended. Both
+            # segments' first tiles are issued before the SWA loop. Loaded values are checked only where they
+            # are used, so no wait covers loads issued after them.
             if HAS_GLOBAL:
-                g_slot, g_valid = _tile_slots(
-                    global_slots,
-                    global_row,
+                g_slot, g_valid = _slot_valid(
+                    _load_slots(
+                        global_slots,
+                        global_row,
+                        global_first,
+                        global_width,
+                        TILE_K,
+                        global_row_layout,
+                    ),
                     global_first,
-                    global_bound,
+                    global_len,
                     global_capacity,
                     TILE_K,
                     global_row_layout,
                 )
-                _, g_score = _tile_slots(
+                g_score = _load_slots(
                     global_slots,
                     global_row,
                     global_first,
-                    global_bound,
-                    global_capacity,
+                    global_width,
                     TILE_K,
                     score_row_layout,
                 )
-                g_values, g_scales = _load_global_rows(
-                    global_cache, g_slot, g_valid, global_page_stride, global_raw_layout
+                g_base, g_scale_base = _global_bases(g_slot, global_page_stride)
+                gv0 = _load_global_chunk(global_cache, g_base, 0, global_raw_layout)
+                gv1 = _load_global_chunk(global_cache, g_base, 1, global_raw_layout)
+                gv2 = _load_global_chunk(global_cache, g_base, 2, global_raw_layout)
+                gv3 = _load_global_chunk(global_cache, g_base, 3, global_raw_layout)
+                g_low, g_high = _load_global_scales(
+                    global_cache, g_scale_base, global_raw_layout
                 )
-            s_slot, s_valid = _tile_slots(
-                swa_slots,
-                swa_row,
+                g_next = _load_slots(
+                    global_slots,
+                    global_row,
+                    global_first + 1,
+                    global_width,
+                    TILE_K,
+                    global_row_layout,
+                )
+                g_next_score = _load_slots(
+                    global_slots,
+                    global_row,
+                    global_first + 1,
+                    global_width,
+                    TILE_K,
+                    score_row_layout,
+                )
+            s_slot, s_valid = _slot_valid(
+                _load_slots(
+                    swa_slots, swa_row, swa_first, swa_width, TILE_K, swa_row_layout
+                ),
                 swa_first,
-                swa_bound,
+                swa_len,
                 swa_capacity,
                 TILE_K,
                 swa_row_layout,
             )
-            _, s_score = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first,
-                swa_bound,
-                swa_capacity,
-                TILE_K,
-                score_row_layout,
+            s_score = _load_slots(
+                swa_slots, swa_row, swa_first, swa_width, TILE_K, score_row_layout
             )
-            s_values, s_scales = _load_swa_rows(
-                swa_cache, s_slot, s_valid, swa_page_stride, swa_raw_layout
+            s_base, s_scale_base = _swa_bases(s_slot, swa_page_stride)
+            sv0 = _load_swa_chunk(swa_cache, s_base, s_valid, 0, swa_raw_layout)
+            sv1 = _load_swa_chunk(swa_cache, s_base, s_valid, 1, swa_raw_layout)
+            sv2 = _load_swa_chunk(swa_cache, s_base, s_valid, 2, swa_raw_layout)
+            sv3 = _load_swa_chunk(swa_cache, s_base, s_valid, 3, swa_raw_layout)
+            s_scales = _load_swa_scales(swa_cache, s_scale_base, swa_raw_layout)
+            s_next = _load_slots(
+                swa_slots, swa_row, swa_first + 1, swa_width, TILE_K, swa_row_layout
             )
-            n_slot, n_valid = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first + 1,
-                swa_bound,
-                swa_capacity,
-                TILE_K,
-                swa_row_layout,
+            s_next_score = _load_slots(
+                swa_slots, swa_row, swa_first + 1, swa_width, TILE_K, score_row_layout
             )
-            _, n_score = _tile_slots(
-                swa_slots,
-                swa_row,
-                swa_first + 1,
-                swa_bound,
-                swa_capacity,
-                TILE_K,
-                score_row_layout,
+            q0, q1, q2, q3 = _query_chunks(
+                q_tile,
+                kv0.reinterpret(gl.bfloat16, [BLOCK_H, HEAD_DIM], q_smem_layout),
+                q_read_layout,
+                q_dot_layout,
             )
             for tile in range(swa_first, swa_stop):
-                nn_slot, nn_valid = _tile_slots(
-                    swa_slots,
-                    swa_row,
-                    tile + 2,
-                    swa_bound,
-                    swa_capacity,
-                    TILE_K,
-                    swa_row_layout,
+                s_after = _load_slots(
+                    swa_slots, swa_row, tile + 2, swa_width, TILE_K, swa_row_layout
                 )
-                _, nn_score = _tile_slots(
-                    swa_slots,
-                    swa_row,
-                    tile + 2,
-                    swa_bound,
-                    swa_capacity,
-                    TILE_K,
-                    score_row_layout,
+                s_after_score = _load_slots(
+                    swa_slots, swa_row, tile + 2, swa_width, TILE_K, score_row_layout
                 )
-                kv_shared.store(_dequant_swa_rows(s_values, s_scales))
-                # The next rows load once this tile is in LDS, so they do not
-                # overlap the BF16 tile in registers.
-                n_values, n_scales = _load_swa_rows(
-                    swa_cache, n_slot, n_valid, swa_page_stride, swa_raw_layout
+                n_slot, n_valid = _slot_valid(
+                    s_next, tile + 1, swa_len, swa_capacity, TILE_K, swa_row_layout
                 )
-                max_value, denominator, accumulator, row_sum, row_count = _attend_tile(
-                    kv_shared,
-                    s_score,
-                    q_dot,
-                    valid_heads,
-                    softmax_scale,
+                n_base, n_scale_base = _swa_bases(n_slot, swa_page_stride)
+                sc0 = _swa_scale(s_scales, 0)
+                sc1 = _swa_scale(s_scales, 1)
+                sc2 = _swa_scale(s_scales, 2)
+                sc3 = _swa_scale(s_scales, 3)
+                s_scales = _load_swa_scales(swa_cache, n_scale_base, swa_raw_layout)
+                # Each chunk of the next tile loads as soon as this tile's chunk
+                # is dequantized: same registers, nearly a tile of lead time.
+                scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma)
+                kv = _dequant_swa_chunk(sv0, sc0)
+                sv0 = _load_swa_chunk(swa_cache, n_base, n_valid, 0, swa_raw_layout)
+                scores = _chunk_scores(kv, kv0, q0, scores, active, k_dot_layout)
+                kv = _dequant_swa_chunk(sv1, sc1)
+                sv1 = _load_swa_chunk(swa_cache, n_base, n_valid, 1, swa_raw_layout)
+                scores = _chunk_scores(kv, kv1, q1, scores, active, k_dot_layout)
+                kv = _dequant_swa_chunk(sv2, sc2)
+                sv2 = _load_swa_chunk(swa_cache, n_base, n_valid, 2, swa_raw_layout)
+                scores = _chunk_scores(kv, kv2, q2, scores, active, k_dot_layout)
+                kv = _dequant_swa_chunk(sv3, sc3)
+                sv3 = _load_swa_chunk(swa_cache, n_base, n_valid, 3, swa_raw_layout)
+                scores = _chunk_scores(kv, kv3, q3, scores, active, k_dot_layout)
+                _, score_valid = _slot_valid(
+                    s_score, tile, swa_len, swa_capacity, TILE_K, score_row_layout
+                )
+                (
                     max_value,
-                    denominator,
-                    accumulator,
-                    row_sum,
+                    partial_sum,
+                    acc0,
+                    acc1,
+                    acc2,
+                    acc3,
+                    sum0,
+                    sum1,
+                    sum2,
+                    sum3,
                     row_count,
+                ) = _softmax_pv(
+                    scores,
+                    score_valid,
+                    valid_heads,
+                    scale_log2,
+                    max_value,
+                    partial_sum,
+                    acc0,
+                    acc1,
+                    acc2,
+                    acc3,
+                    sum0,
+                    sum1,
+                    sum2,
+                    sum3,
+                    row_count,
+                    kv0,
+                    kv1,
+                    kv2,
+                    kv3,
                     active,
                     with_row_sum,
                     BLOCK_H,
                     TILE_K,
                     mfma,
                 )
-                s_values, s_scales, s_score = n_values, n_scales, n_score
-                n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
+                s_score, s_next_score = s_next_score, s_after_score
+                s_next = s_after
             if HAS_GLOBAL:
-                n_slot, n_valid = _tile_slots(
-                    global_slots,
-                    global_row,
-                    global_first + 1,
-                    global_bound,
-                    global_capacity,
-                    TILE_K,
-                    global_row_layout,
-                )
-                _, n_score = _tile_slots(
-                    global_slots,
-                    global_row,
-                    global_first + 1,
-                    global_bound,
-                    global_capacity,
-                    TILE_K,
-                    score_row_layout,
-                )
                 for tile in range(global_first, global_stop):
-                    nn_slot, nn_valid = _tile_slots(
+                    g_after = _load_slots(
                         global_slots,
                         global_row,
                         tile + 2,
-                        global_bound,
+                        global_width,
+                        TILE_K,
+                        global_row_layout,
+                    )
+                    g_after_score = _load_slots(
+                        global_slots,
+                        global_row,
+                        tile + 2,
+                        global_width,
+                        TILE_K,
+                        score_row_layout,
+                    )
+                    n_slot, n_valid = _slot_valid(
+                        g_next,
+                        tile + 1,
+                        global_len,
                         global_capacity,
                         TILE_K,
                         global_row_layout,
                     )
-                    _, nn_score = _tile_slots(
-                        global_slots,
-                        global_row,
-                        tile + 2,
-                        global_bound,
+                    n_base, n_scale_base = _global_bases(n_slot, global_page_stride)
+                    gc0 = _global_scale(g_low, g_high, g_valid, 0, global_raw_layout)
+                    gc1 = _global_scale(g_low, g_high, g_valid, 1, global_raw_layout)
+                    gc2 = _global_scale(g_low, g_high, g_valid, 2, global_raw_layout)
+                    gc3 = _global_scale(g_low, g_high, g_valid, 3, global_raw_layout)
+                    g_low, g_high = _load_global_scales(
+                        global_cache, n_scale_base, global_raw_layout
+                    )
+                    scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma)
+                    kv = _dequant_global_chunk(gv0, gc0)
+                    gv0 = _load_global_chunk(global_cache, n_base, 0, global_raw_layout)
+                    scores = _chunk_scores(kv, kv0, q0, scores, active, k_dot_layout)
+                    kv = _dequant_global_chunk(gv1, gc1)
+                    gv1 = _load_global_chunk(global_cache, n_base, 1, global_raw_layout)
+                    scores = _chunk_scores(kv, kv1, q1, scores, active, k_dot_layout)
+                    kv = _dequant_global_chunk(gv2, gc2)
+                    gv2 = _load_global_chunk(global_cache, n_base, 2, global_raw_layout)
+                    scores = _chunk_scores(kv, kv2, q2, scores, active, k_dot_layout)
+                    kv = _dequant_global_chunk(gv3, gc3)
+                    gv3 = _load_global_chunk(global_cache, n_base, 3, global_raw_layout)
+                    scores = _chunk_scores(kv, kv3, q3, scores, active, k_dot_layout)
+                    _, score_valid = _slot_valid(
+                        g_score,
+                        tile,
+                        global_len,
                         global_capacity,
                         TILE_K,
                         score_row_layout,
                     )
-                    kv_shared.store(_dequant_global_rows(g_values, g_scales))
-                    n_values, n_scales = _load_global_rows(
-                        global_cache,
-                        n_slot,
-                        n_valid,
-                        global_page_stride,
-                        global_raw_layout,
+                    (
+                        max_value,
+                        partial_sum,
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
+                        sum0,
+                        sum1,
+                        sum2,
+                        sum3,
+                        row_count,
+                    ) = _softmax_pv(
+                        scores,
+                        score_valid,
+                        valid_heads,
+                        scale_log2,
+                        max_value,
+                        partial_sum,
+                        acc0,
+                        acc1,
+                        acc2,
+                        acc3,
+                        sum0,
+                        sum1,
+                        sum2,
+                        sum3,
+                        row_count,
+                        kv0,
+                        kv1,
+                        kv2,
+                        kv3,
+                        active,
+                        with_row_sum,
+                        BLOCK_H,
+                        TILE_K,
+                        mfma,
                     )
-                    max_value, denominator, accumulator, row_sum, row_count = (
-                        _attend_tile(
-                            kv_shared,
-                            g_score,
-                            q_dot,
-                            valid_heads,
-                            softmax_scale,
-                            max_value,
-                            denominator,
-                            accumulator,
-                            row_sum,
-                            row_count,
-                            active,
-                            with_row_sum,
-                            BLOCK_H,
-                            TILE_K,
-                            mfma,
-                        )
-                    )
-                    g_values, g_scales, g_score = n_values, n_scales, n_score
-                    n_slot, n_valid, n_score = nn_slot, nn_valid, nn_score
+                    g_valid = n_valid
+                    g_score, g_next_score = g_next_score, g_after_score
+                    g_next = g_after
 
             if active:
+                denominator = gl.sum(partial_sum, axis=1)
                 if single:
+                    denominator += gl.exp2(sink * log2e - max_value)
                     scale = gl.where(denominator > 0.0, 1.0 / denominator, 0.0)
-                    result = gl.convert_layout(
-                        (accumulator * scale[:, None]).to(gl.bfloat16), q_layout
+                    out_rows = (
+                        out
+                        + token_idx.to(tl.int64) * stride_o_t
+                        + score_heads[:, None].to(tl.int64) * stride_o_h
                     )
-                    if ROPE_DIM > 0:
-                        result = _inverse_rope(
-                            result, q_dims, heads, rope_row, 0, ROPE_DIM
-                        )
-                    gl.store(
-                        out_base + heads[:, None].to(tl.int64) * stride_o_h,
-                        result,
-                        mask=(heads < num_heads)[:, None],
+                    _store_chunk(
+                        acc0, scale, 0, out_rows, valid_heads, rope_row, ROPE_DIM, mfma
+                    )
+                    _store_chunk(
+                        acc1, scale, 1, out_rows, valid_heads, rope_row, ROPE_DIM, mfma
+                    )
+                    _store_chunk(
+                        acc2, scale, 2, out_rows, valid_heads, rope_row, ROPE_DIM, mfma
+                    )
+                    _store_chunk(
+                        acc3, scale, 3, out_rows, valid_heads, rope_row, ROPE_DIM, mfma
                     )
                 else:
+                    # Partial maxima are stored in natural-log units.
                     stats = part_stats + (part_row * num_heads + score_heads) * 2
-                    gl.store(stats, max_value, mask=valid_heads)
+                    gl.store(stats, max_value / log2e, mask=valid_heads)
                     gl.store(stats + 1, denominator, mask=valid_heads)
-                    gl.store(
+                    one = gl.full([BLOCK_H], 1.0, dtype=gl.float32, layout=head_layout)
+                    part_rows = (
                         part_acc
-                        + (part_row * num_heads + heads[:, None]) * HEAD_DIM
-                        + q_dims[None, :],
-                        gl.convert_layout(accumulator, q_layout),
-                        mask=(heads < num_heads)[:, None],
+                        + (part_row * num_heads + score_heads[:, None]) * HEAD_DIM
+                    )
+                    _store_chunk(
+                        acc0, one, 0, part_rows, valid_heads, rope_row, 0, mfma
+                    )
+                    _store_chunk(
+                        acc1, one, 1, part_rows, valid_heads, rope_row, 0, mfma
+                    )
+                    _store_chunk(
+                        acc2, one, 2, part_rows, valid_heads, rope_row, 0, mfma
+                    )
+                    _store_chunk(
+                        acc3, one, 3, part_rows, valid_heads, rope_row, 0, mfma
                     )
 
     if need_row_sum:
+        row_sum = gl.convert_layout(_assemble(sum0, sum1, sum2, sum3), q_layout)
         if single:
             # A zero query scores exactly zero on every valid row, so its output
             # is row_sum * e^-m / (count * e^-m + e^(sink - m)), m = max(sink, 0).
             count = row_count.to(gl.float32)
             for group in range(HEAD_GROUPS):
                 if ((active_groups >> group) & 1) == 0:
-                    score_heads = (
-                        head_base
-                        + group * BLOCK_H
-                        + gl.arange(0, BLOCK_H, layout=head_layout)
-                    )
+                    heads = head_base + group * BLOCK_H + q_heads
                     sink = gl.load(
-                        attn_sink + score_heads,
-                        mask=score_heads < num_heads,
-                        other=0.0,
+                        attn_sink + heads, mask=heads < num_heads, other=0.0
                     ).to(gl.float32)
                     frame = gl.maximum(sink, 0.0)
                     weight = gl.exp(-frame)
                     total = count * weight + gl.exp(sink - frame)
                     coefficient = gl.where(total > 0.0, weight / total, 0.0)
-                    heads = head_base + group * BLOCK_H + q_heads
-                    result = gl.convert_layout(
-                        (row_sum * coefficient[:, None]).to(gl.bfloat16), q_layout
-                    )
+                    result = (row_sum * coefficient[:, None]).to(gl.bfloat16)
                     if ROPE_DIM > 0:
                         result = _inverse_rope(
                             result, q_dims, heads, rope_row, 0, ROPE_DIM
@@ -743,7 +1035,7 @@ def gluon_dsv41_selected_attention_gfx950(
                 + part_row * HEAD_DIM
                 + q_dims[None, :]
                 + q_heads[:, None] * 0,
-                gl.convert_layout(row_sum, q_layout),
+                row_sum,
                 mask=(q_heads == 0)[:, None],
             )
             gl.store(part_count + part_row, row_count)
