@@ -1092,7 +1092,10 @@ def test_the_row_junction_mixes_at_most_its_sources(monkeypatch):
 
 
 def test_the_row_junction_takes_every_windowed_partial(monkeypatch):
-    """Windows were signalled to every rank, so a junction that would decline them fails instead."""
+    """Reject a windowed partial when its junction declines it.
+
+    Windows were signalled to every rank, so declining them must fail.
+    """
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm, RowWindowRound
 
     monkeypatch.setattr(K3AttnComm, "row_junction", _recording_row_junction(0))

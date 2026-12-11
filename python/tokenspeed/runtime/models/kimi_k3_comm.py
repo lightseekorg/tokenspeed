@@ -156,10 +156,12 @@ def moe_takes_owned_rows(mapping: Mapping) -> bool:
 
 
 def _share_windows(
-    x: torch.Tensor, rows: int, begin: int, end: int
+    tensor: torch.Tensor, rows: int, begin: int, end: int
 ) -> list[torch.Tensor]:
-    """Batched views of rows ``[begin, end)`` of every rank's share of ``x``'s first ``rows`` rows.
+    """Batched views of a row range from every rank's share.
 
+    The range is rows ``[begin, end)`` of each share of ``tensor``'s first
+    ``rows`` rows.
     Shares are the row junction's: ``ceil(rows / 8)`` rows each, the last one
     shorter, so the views are an ``[8, n, C]`` view of the rows every share
     holds and, where the range passes the last share's end, a ``[7, n, C]`` view
@@ -174,10 +176,10 @@ def _share_windows(
     ):
         if start < stop:
             views.append(
-                x.as_strided(
-                    (ranks, stop - start, x.shape[1]),
-                    (share * x.stride(0), x.stride(0), x.stride(1)),
-                    x.storage_offset() + start * x.stride(0),
+                tensor.as_strided(
+                    (ranks, stop - start, tensor.shape[1]),
+                    (share * tensor.stride(0), tensor.stride(0), tensor.stride(1)),
+                    tensor.storage_offset() + start * tensor.stride(0),
                 )
             )
     return views
@@ -185,7 +187,7 @@ def _share_windows(
 
 @dataclass(frozen=True)
 class RowWindows:
-    """A staged partial that ``K3AttnComm.mix_rows`` mixes window by window, as each window's GEMM lands.
+    """A staged partial that ``K3AttnComm.mix_rows`` mixes window by window.
 
     Window ``w`` is rows ``[w * window_rows, (w + 1) * window_rows)`` of every
     rank's row-junction share. ``project`` opens a round of ``junction``'s
@@ -212,7 +214,7 @@ class RowWindows:
         *,
         accumulate: bool,
     ) -> RowWindowRound:
-        """Store ``activation @ weight.T`` into ``out``'s rows of ``partial``, signalling each window.
+        """Store ``activation @ weight.T`` into ``out``, signalling each window.
 
         Args:
             activation: ``[rows, K]`` GEMM input.
@@ -244,7 +246,7 @@ class RowWindows:
 
 @dataclass(frozen=True)
 class ProjectedWindows:
-    """A partial that ``RowWindows.project`` stored, with the round its junction launch takes.
+    """A partial ``RowWindows.project`` stored, and the round it opened.
 
     Attributes:
         partial: The staged partial holding the projection.
@@ -435,7 +437,7 @@ class K3AttnComm:
         eps: float,
         out_norm_eps: float,
     ) -> RowWindows | None:
-        """Windows in which ``mix_rows`` takes a staged ``partial`` as their GEMMs land.
+        """Windows in which ``mix_rows`` takes a staged ``partial``.
 
         Args:
             partial: A staged partial, before its GEMM.

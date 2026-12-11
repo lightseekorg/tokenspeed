@@ -18,7 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""K3 row windows: a staged GEMM stored window by window, mixed by the row junction as the windows land.
+"""Validate K3 row-window projection and junction behavior.
+
+A staged GEMM is stored window by window and mixed by the row junction as the
+windows land.
 
 Without a GPU, the window rule must give each CTA of half the SMs three rows
 from three windows on and grow the window past sixteen of them, at the SM
@@ -102,7 +105,7 @@ def test_window_rule_at_its_edges(sms, rows, window):
 
 
 class _SignalSlots:
-    """The junction's round and signal calls without its process group, which one GPU lacks."""
+    """The junction's round and signal calls, for one GPU without a group."""
 
     def window_open(self, window_rows):
         return RowWindowRound(window_rows, torch.cuda.Event())
@@ -112,7 +115,7 @@ class _SignalSlots:
 
 
 def _case_rows(window_rows, case):
-    """Rows whose shares hold whole windows, end inside a window, or hold the most windows."""
+    """Rows whose shares hold whole windows, end mid-window, or most windows."""
     if case == "whole":
         return 8 * 4 * window_rows
     if case == "crossing":
@@ -207,9 +210,9 @@ def group():
         dist.destroy_process_group()
 
 
-def _same_bits(a, b):
+def _same_bits(actual, expected):
     return torch.equal(
-        a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)
+        actual.contiguous().view(torch.int16), expected.contiguous().view(torch.int16)
     )
 
 
@@ -220,7 +223,10 @@ def _agree(ok, what):
 
 
 class _Junction:
-    """One attention (o-projection) or MoE (latent-up) junction's inputs on this rank."""
+    """One attention or MoE junction's inputs on this rank.
+
+    The attention junction mixes the o-projection, the MoE one the latent-up.
+    """
 
     def __init__(self, group, kind, rows, sources):
         from tokenspeed_kernel.ops.communication.multimem import multimem_view
@@ -264,7 +270,7 @@ class _Junction:
         self.residual = torch.empty_like(self.prefix)
 
     def run(self, windowed, *, mixed, before_mix=None):
-        """The junction's residual rows and mix, with the GEMM stored window by window or whole.
+        """The junction's residual rows and mix, the GEMM windowed or whole.
 
         Without ``mixed`` only the GEMM runs, as if the junction launch never came;
         ``before_mix`` runs on the producer stream between the GEMM and the launch.
@@ -387,7 +393,10 @@ def test_windows_whose_junction_never_ran_do_not_satisfy_the_next(group, kind):
 @eight_ranks
 @pytest.mark.parametrize("kind", ["attention", "moe"])
 def test_the_launch_takes_the_windows_beside_the_producer_stream(group, kind):
-    """The producer stream sleeps after its windows, then spoils the partial: only a launch beside it reads them first."""
+    """Only a launch beside the producer reads the windows before they spoil.
+
+    The producer stream sleeps after its windows, then spoils the partial.
+    """
     junction = _Junction(group, kind, 8113, 9)
     expected = junction.snapshot(junction.run(windowed=False, mixed=True))
 
@@ -409,7 +418,10 @@ def test_the_launch_takes_the_windows_beside_the_producer_stream(group, kind):
 def test_rounds_past_32_bits_and_past_a_wrap_wait_for_their_windows(
     group, seed, next_round
 ):
-    """Over slots never signalled, a round truncated to 32 bits or wrapped onto 0 would not wait."""
+    """Rounds are neither truncated to 32 bits nor wrapped onto 0.
+
+    Over slots never signalled, either one would not wait.
+    """
     case = _Junction(group, "attention", 8113, 9)
     expected = case.snapshot(case.run(windowed=False, mixed=True))
     junction = K3AttnComm.row_junction
@@ -500,7 +512,10 @@ def _ordinary_bytes() -> int:
 
 
 def _check_row_junction_survives_release() -> None:
-    """One rank of eight, with memory-saver hooks: release and resume the prepared row junction."""
+    """Release and resume the prepared row junction on one rank of eight.
+
+    The rank runs with the memory-saver hooks.
+    """
     from tokenspeed_kernel.ops.communication.multimem import multimem_prealloc
 
     from tokenspeed.runtime.distributed.mapping import Mapping
