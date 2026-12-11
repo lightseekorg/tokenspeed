@@ -415,6 +415,24 @@ class GdnAttnBackend(CapacityPrefillBackend):
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
+        """Materialize retained GDN history into dense State pages for retraction.
+
+        Maps each requested State group's ``(page, execution_slot)`` pairs into
+        a per-group page table, filters to execution slots with at least one
+        positive page index, transfers the selected page and slot indices to
+        the backend device, and folds the retained recurrent and convolution
+        history into those pages in place.
+
+        Args:
+            state_folds: Mapping from cache group name to a 2D CPU tensor of
+                shape ``(num_folds, 2)`` where column 0 holds the destination
+                ``int32`` State page index and column 1 holds the execution-slot
+                index to fold.
+            stream: Device stream on which the host-to-device transfers and
+                in-place materialization kernels are enqueued so subsequent
+                snapshots, stores, or page reuse on ``stream`` observe the
+                folded dense state.
+        """
         history = self._retained_history
         if history is None:
             return

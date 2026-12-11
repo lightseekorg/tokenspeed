@@ -2615,7 +2615,7 @@ an old abort.
 
 ## Deferred recurrent state
 
-Retained KDA and GDN history use the same `ExecutionPlan.state_folds`. The
+Retained KDA and GDN histories use the same `ExecutionPlan.state_folds`. The
 device commits state for requests that end in a forward. A host-only end
 aborts without publishing a checkpoint. Retraction lists the victim's live
 State pages and execution slot, including when a publication survives a

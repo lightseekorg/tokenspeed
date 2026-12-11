@@ -2242,7 +2242,7 @@ KV arrival is measured separately.
 
 ## Recurrent-state materialization feedback
 
-Retained KDA and GDN history use scheduler cache operations for retraction
+Retained KDA and GDN histories use scheduler cache operations for retraction
 folds. The data plane records `StateCommitDone` after the fold, and peer
 exports wait on this acknowledgment for the affected State pages.
 

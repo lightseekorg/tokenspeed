@@ -121,6 +121,31 @@ class GdnRetainedHistory:
         history_capacity: int,
         verify_width: int,
     ) -> None:
+        """Allocate the retained GDN history arena and graph-stable metadata.
+
+        Args:
+            states: Per-layer ``(conv_state, recurrent_state)`` pool tensor
+                pairs on the target device, ordered by GDN layer. ``conv_state``
+                has shape ``(num_pages, channels, taps)`` and
+                ``recurrent_state`` has shape
+                ``(num_pages, value_heads, value_dim, key_dim)``.
+            group_indices: Cache-group index for each layer in ``states``, with
+                length ``len(states)`` and values in ``[0, group_count)``.
+            group_count: Total number of distinct State cache groups referenced
+                by ``group_indices``.
+            batch_capacity: Maximum decode batch size (number of active decode
+                rows per forward), sizing graph-stable per-batch buffers such
+                as ``decode_slots``, ``lengths``, and ``heads``.
+            execution_slot_count: Total execution-slot table capacity (active
+                request slots plus null and graph-padding slots), sizing the
+                per-slot ``records``, ``ring``, and ``slot_state`` tables.
+            history_capacity: Maximum number of FP32 decode records retained
+                per execution slot and layer, including the active verify
+                window.
+            verify_width: Number of tokens processed in a single decode or
+                speculative verification step (1 for ordinary decode), sizing
+                the per-slot convolution ring to ``taps + verify_width``.
+        """
         num_layers = len(states)
         self.group_count = group_count
         first_conv, first_state = states[0]
